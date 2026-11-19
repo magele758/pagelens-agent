@@ -9,11 +9,23 @@ const categoryPath = ["家居&生活", "厨房&餐厅", "饮具", "真空瓶和�
 
 function simulateFileInput(window, input) {
   Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
+  for (const [property, value] of [["complete", true], ["naturalWidth", 1000]]) {
+    Object.defineProperty(window.HTMLImageElement.prototype, property, { configurable: true,
+      get() { return /^https:\/\//u.test(this.src) ? value : property === "complete" ? false : 0; } });
+  }
   window.DataTransfer = class {
     files = [];
     items = { add: file => this.files.push(file) };
   };
   Object.defineProperty(input, "files", { value: [], writable: true });
+}
+
+function appendThumbnail(input, src) {
+  const holder = Object.assign(input.ownerDocument.createElement("div"), { className: "spmp_style__uploadImgItemExist--test" });
+  const image = Object.assign(input.ownerDocument.createElement("img"), { src });
+  holder.append(image);
+  input.parentElement.append(holder);
+  return { holder, image };
 }
 
 function fixture(t) {
@@ -109,9 +121,7 @@ test("binds the selected SKC image cell and waits for the remote preview instead
   let serverPreview = false;
   black.onchange = () => {
     called++;
-    const preview = document.createElement("img");
-    preview.src = "blob:https://sellerhub.shein.com/local";
-    black.parentElement.append(preview);
+    const { image: preview } = appendThumbnail(black, "blob:https://sellerhub.shein.com/local");
     setTimeout(() => {
       serverPreview = true;
       preview.src = "https://example.test/confirmed.png";
@@ -133,7 +143,7 @@ test("replays a main-spec image batch idempotently while its previews remain in 
   const red = document.getElementById('red-detail');
   simulateFileInput(window, black);
   black.accept = "image/jpeg,image/png,image/gif";
-  red.parentElement.append(Object.assign(document.createElement("img"), { src: "https://example.test/unverified-red-hero.png" }));
+  appendThumbnail(red, "https://example.test/unverified-red-hero.png");
   red.onchange = () => assert.fail("unverified red cover should not be altered");
   const files = [
     { name: "front.jpg", type: "image/jpeg", base64: "/9j/2Q==" },
@@ -145,10 +155,7 @@ test("replays a main-spec image batch idempotently while its previews remain in 
     assert.equal(black.files.length, 1);
     const [file] = black.files;
     uploaded.push(file.name);
-    const preview = Object.assign(document.createElement("img"), {
-      src: `https://example.test/shein/${uploaded.length}/${file.name}`,
-    });
-    black.parentElement.append(preview);
+    appendThumbnail(black, `https://example.test/shein/${uploaded.length}/${file.name}`);
   };
   const gallery = files => run({ kind: "upload", upload: { role: "detail", options: ["黑色"], files } });
   assert.equal((await run({ kind: "upload", upload: { role: "detail", options: ["红色"], files: [files[0]] } })).code,
@@ -162,7 +169,7 @@ test("replays a main-spec image batch idempotently while its previews remain in 
   black.parentElement.lastElementChild.remove();
   assert.deepEqual(await gallery(files), { ok: true, status: "verified" });
   assert.deepEqual(uploaded, ["front.jpg", "detail.png", "gallery.gif", "gallery.gif"]);
-  black.parentElement.querySelector('img').remove();
+  black.parentElement.querySelector('[class*="uploadImgItemExist"]').remove();
   assert.equal((await gallery(files)).code, "SHEIN_IMAGE_REVIEW");
   assert.equal(uploaded.length, 4);
   assert.equal(publishes() + saves(), 0);
@@ -185,4 +192,58 @@ test("requires currently accepted media types and a unique SKU image slot", asyn
   assert.deepEqual(await submit([file]), { ok: true, status: "unchanged" });
   assert.equal((await submit([{ ...file, base64: "iVBORw0KGgoA" }])).code, "SHEIN_IMAGE_OCCUPIED");
   assert.equal(changed, 1);
+});
+
+test("verifies a SHEIN-generated square only for its known hero in the same SKC row", async t => {
+  const { run, document, window } = fixture(t);
+  const detail = document.getElementById("black-detail");
+  const square = document.getElementById("black-square");
+  const redSquare = document.getElementById("red-square");
+  simulateFileInput(window, detail);
+  const base = "https://img.ltwebstatic.com/v4/j/spmp/photo";
+  const file = { name: "hero.png", type: "image/png", base64: "iVBORw0KGgo=" };
+  const visited = [];
+  for (const input of [detail, square, redSquare]) {
+    input.closest("td").scrollIntoView = () => visited.push(input.id);
+  }
+  detail.onchange = () => {
+    const { holder, image } = appendThumbnail(detail, "blob:https://sellerhub.shein.com/processing");
+    const notice = document.createTextNode("加载中...");
+    holder.append(notice);
+    setTimeout(() => {
+      notice.remove();
+      image.src = base + "_square.png";
+      appendThumbnail(square, base + ".png");
+      appendThumbnail(redSquare, base + ".png");
+      square.remove();
+    }, 150);
+  };
+  square.onchange = redSquare.onchange = () => assert.fail("should not overwrite an existing square preview");
+  const change = (role, options, file) => run({ kind: "upload", upload: { role, options, files: [file] } });
+  assert.deepEqual(await change("detail", ["黑色"], file), { ok: true, status: "verified" });
+  assert.deepEqual(await change("square", ["黑色"], file), { ok: true, status: "verified" });
+  assert.deepEqual(await change("square", ["黑色"], file), { ok: true, status: "unchanged" });
+  assert.equal((await change("square", ["红色"], file)).code, "SHEIN_IMAGE_OCCUPIED");
+  assert.equal((await change("square", ["黑色"], { ...file, base64: "iVBORw0KGgoA" })).code, "SHEIN_IMAGE_OCCUPIED");
+  assert.ok(visited.includes("black-detail") && visited.includes("black-square"));
+});
+
+test("waits for an existing gallery upload to settle before deciding whether to upload", async t => {
+  const { run, document, window } = fixture(t);
+  const detail = document.getElementById("black-detail");
+  simulateFileInput(window, detail);
+  const { holder, image } = appendThumbnail(detail, "blob:https://sellerhub.shein.com/processing");
+  const notice = document.createTextNode("加载中...");
+  holder.append(notice);
+  detail.onchange = () => assert.fail("an unverifiable previous upload should be left alone");
+  let loaded = false;
+  setTimeout(() => {
+    notice.remove();
+    image.src = "https://img.ltwebstatic.com/v4/j/spmp/other_square.jpg";
+    loaded = true;
+  }, 300);
+  const result = await run({ kind: "upload", upload: { role: "detail", options: ["黑色"],
+    files: [{ name: "hero.png", type: "image/png", base64: "iVBORw0KGgo=" }] } });
+  assert.equal(loaded, true);
+  assert.equal(result.code, "SHEIN_IMAGE_REVIEW");
 });

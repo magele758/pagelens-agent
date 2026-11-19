@@ -75,7 +75,7 @@ export function buildSheinImagePlan({ product = {}, variant = {}, rows = [], ima
   if (plans.length && !shared.length) {
     report("公共详情图", "MEDIA_SHARED_MISSING", "本次未读取到可复用的详情图，请在卖家页核对各主规格的详情图。");
   } else if (shared.length >= maxGalleryImages) {
-    report("公共详情图", "MEDIA_GALLERY_LIMIT", `SHEIN 每个主规格最多 ${maxGalleryImages} 张图，已按顺序为首图预留 1 张。`);
+    report("公共详情图", "MEDIA_GALLERY_LIMIT", `本次试填为每个主规格安排 ${maxGalleryImages} 张细节图，其中第一张是首图。`);
   }
 
   for (const { option, options, label, heroPath } of plans) {

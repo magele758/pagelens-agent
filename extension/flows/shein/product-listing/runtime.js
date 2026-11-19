@@ -43,7 +43,7 @@ export function normalizeSheinListingInput(raw) {
   const variantGroups = array(groups).flatMap(group => {
     const name = clean(group?.name);
     const options = array(group?.options).flatMap(option => {
-      const source = clean(option?.value ?? option?.name ?? option);
+      const source = clean(option?.value ?? option?.name ?? option?.option ?? option);
       const value = clean(option?.sheinValue) || source;
       return value ? [{ value, source, imagePath: clean(option?.imagePath),
         squareImagePath: clean(option?.squareImagePath), swatchImagePath: clean(option?.swatchImagePath) }] : [];
