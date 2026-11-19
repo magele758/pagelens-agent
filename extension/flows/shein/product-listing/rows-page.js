@@ -20,7 +20,8 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
   const live = () => onPage() && !blocked();
   if (!live()) return fail("SHEIN_EDIT_CONTEXT_CHANGED", "SHEIN 商品、类目或弹窗已变化。");
 
-  const columns = table => [...table.querySelectorAll('.so-table-head thead th')].filter(visible).map(cell => clean(cell.innerText || cell.textContent));
+  const columns = table => [...table?.querySelectorAll('.so-table-head thead th') || []]
+    .map(cell => visible(cell) ? clean(cell.innerText || cell.textContent) : "");
   const cellText = cell => clean((cell?.innerText || cell?.textContent || "").split(/\bSKC\s*[:：]/iu)[0]);
   const wrappers = () => [...document.querySelectorAll(".so-table")].filter(visible);
   const tableRows = table => [...table?.querySelectorAll("tbody tr") || []].filter(row =>
@@ -45,7 +46,7 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
   };
   const rowFor = (table, opts) => one(tableRows(table).filter(row => {
     const names = partition(table, row);
-    return names.length > 0 && names.length === opts.length && opts.every(opt => names.includes(clean(opt)));
+    return names.length > 0 && names.length === opts.length && opts.every((opt, index) => names[index] === clean(opt));
   }));
   const writeable = (cell, selector = 'input:not([type="file"]),textarea') =>
     one([...cell?.querySelectorAll(selector) || []].filter(editable));
@@ -83,15 +84,18 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
     first.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     first.dispatchEvent(new Event("change", { bubbles: true }));
     first.blur();
+    let agreedAt;
     if (await waitUntil(() => {
       const current = field();
-      return current && agrees(current);
+      if (!current || !agrees(current)) { agreedAt = undefined; return false; }
+      agreedAt ??= Date.now();
+      return Date.now() - agreedAt >= 120;
     })) items.push({ label, status: "filled" });
     else issues.push({ label, code: "SHEIN_ROW_READBACK", message: "SHEIN 未回显写入值。" });
   }
   const rowInput = (role, options, header, selector) => {
     const table = refs[role]();
-    const positions = columns(table || { querySelectorAll: () => [] }).flatMap((text, index) => header.test(text) ? [index] : []);
+    const positions = columns(table).flatMap((text, index) => header.test(text) ? [index] : []);
     const row = table && rowFor(table, options);
     return positions.length === 1 && row && writeable(row.cells[positions[0]], selector);
   };
