@@ -143,36 +143,94 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
 
   if (kind === "upload") {
     const { role, options, files } = upload || {};
+    const capacity = role === "detail" ? 5 : 1;
     if (!["detail", "square", "variant", "swatch"].includes(role) || !Array.isArray(options) || !options.length ||
-        !Array.isArray(files) || !files.length || files.length > (role === "detail" ? 5 : 1)) {
+        !Array.isArray(files) || !files.length || files.length > capacity) {
       return fail("SHEIN_IMAGE_INPUT", "请为当前规格选择合适的 SHEIN 图片。");
     }
-    const table = refs[role === "variant" ? "supply" : "media"]();
+    const tableRole = role === "variant" ? "supply" : "media";
     const pattern = { detail: /^细节图/u, square: /^方形图/u, swatch: /^色块图/u, variant: /^SKU图/u }[role];
-    const indices = table && columns(table).flatMap((header, index) => pattern.test(header) ? [index] : []);
-    const findCell = () => table && indices?.length === 1 ? rowFor(table, options)?.cells[indices[0]] : undefined;
-    const cell = findCell();
-    const field = one([...cell?.querySelectorAll('input[type="file"]') || []].filter(node => !node.disabled &&
-      visible(node.parentElement) && node.accept.includes("image/")));
-    if (!field) return fail("SHEIN_IMAGE_TARGET", "未定位到规格对应的唯一图片上传位置。");
-
-    const source = () => new Set([...findCell()?.querySelectorAll("img") || []].filter(visible)
-      .map(image => image.getAttribute("src")).filter(src => src && /^(?:https?:|blob:)/iu.test(src)));
-    const initial = source();
-    if (initial.size && role !== "detail") return fail("SHEIN_IMAGE_OCCUPIED", "该图片位置已有内容，请先核对当前图片。");
-    if (initial.size + files.length > (role === "detail" ? 5 : 1)) return fail("SHEIN_IMAGE_LIMIT", "图片数量超过当前位置的容量。");
-    const transfer = new DataTransfer();
-    for (const file of files) {
-      if (!/^[^/\\\0]{1,140}\.(?:jpe?g|png)$/iu.test(String(file.name)) || !/^image\/(?:png|jpeg)$/u.test(file.type) ||
-          typeof file.base64 !== "string" || file.base64.length > 12 * 1024 * 1024) return fail("SHEIN_IMAGE_FORMAT", "SHEIN 图片请使用 JPEG 或 PNG。");
-      const bytes = Uint8Array.from(atob(file.base64), char => char.charCodeAt(0));
-      transfer.items.add(new File([bytes], file.name, { type: file.type }));
+    const findCell = () => rowCell(tableRole, options, pattern);
+    const previews = () => [...findCell()?.querySelectorAll("img") || []].filter(visible)
+      .map(image => image.currentSrc || image.getAttribute("src"))
+      .filter(src => src && /^(?:https?:|blob:|\/\/)/iu.test(src)).map(src => src.startsWith("//") ? "https:" + src : src);
+    const initial = previews();
+    if (initial.some(src => src.startsWith("blob:"))) {
+      return fail("SHEIN_IMAGE_PENDING", "当前规格已有图片正在处理，请等结果回显后再试。");
     }
-    if (!live() || !field.isConnected || !findCell()?.contains(field)) return fail("SHEIN_IMAGE_TARGET", "图片位置已变化。");
-    field.files = transfer.files;
-    field.dispatchEvent(new Event("change", { bubbles: true }));
-    if (!await waitUntil(() => [...source()].filter(src => !initial.has(src) && /^https?:/iu.test(src)).length >= files.length, 8500)) {
-      return fail("SHEIN_IMAGE_READBACK", "未核对到 SHEIN 上传回显，请检查图片规格、平台提示和上传进度。");
+    const typeByExtension = { jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", gif: "image/gif" };
+    const decoded = [];
+    for (const file of files) {
+      const extension = /^[^/\\\0]{1,140}\.(jpe?g|png|gif)$/iu.exec(String(file?.name))?.[1]?.toLowerCase();
+      if (!extension || file.type !== typeByExtension[extension] || typeof file.base64 !== "string" ||
+          file.base64.length > 12 * 1024 * 1024) return fail("SHEIN_IMAGE_FORMAT", "SHEIN 图片请使用 JPEG、PNG 或 GIF。");
+      let bytes;
+      try { bytes = Uint8Array.from(atob(file.base64), char => char.charCodeAt(0)); }
+      catch { return fail("SHEIN_IMAGE_FORMAT", "无法读取本地图片数据。"); }
+      if (!bytes.length || bytes.length > 8 * 1024 * 1024) return fail("SHEIN_IMAGE_SIZE", "请选择 8 MB 以内的有效图片。");
+      if (!crypto.subtle) return fail("SHEIN_IMAGE_FINGERPRINT", "无法核对本地图片内容，请重新打开当前标签后重试。");
+      const digest = await crypto.subtle.digest("SHA-256", bytes);
+      const fingerprint = [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
+      decoded.push({ name: file.name, type: file.type, extension, bytes, fingerprint });
+    }
+    const fingerprints = decoded.map(file => file.fingerprint);
+    if (fingerprints.length !== new Set(fingerprints).size) return fail("SHEIN_IMAGE_INPUT", "同一规格内有内容相同的待上传图片。");
+    // The injection world is tied to this document. Receipts are only valid while the same thumbnails remain in the exact cell.
+    const mediaReceipts = Symbol.for("pagelens.shein.mediaReceipts.v2");
+    const receipts = document[mediaReceipts] ??= new Map();
+    const group = JSON.stringify([categoryPath, role, options.map(clean)]);
+    const active = (receipts.get(group) || []).filter(entry => initial.includes(entry.thumb));
+    const known = src => one(active.filter(entry => entry.thumb === src))?.fingerprint;
+    const expected = initial.slice();
+    const review = () => fail("SHEIN_IMAGE_REVIEW", "当前规格图与提供的顺序不一致。已保留原有图片，请在 SHEIN 核对。");
+    for (const [index, file] of decoded.entries()) {
+      const thumb = expected[index];
+      if (thumb && known(thumb) !== file.fingerprint) return role === "detail" ? review() :
+        fail("SHEIN_IMAGE_OCCUPIED", "该图片位置已有内容，请先核对当前图片。");
+      if (!thumb && active.some(entry => entry.fingerprint === file.fingerprint)) return review();
+    }
+    const pending = decoded.slice(initial.length);
+    if (!pending.length) return live() && findCell() ? { ok: true, status: "unchanged" } :
+      fail("SHEIN_IMAGE_TARGET", "图片位置已变化。");
+    if (initial.length + pending.length > capacity) return fail("SHEIN_IMAGE_LIMIT", "图片数量超过当前位置的容量。");
+    const slot = () => one([...findCell()?.querySelectorAll('input[type="file"]') || []].filter(node => !node.disabled &&
+      visible(node.parentElement) && /(?:image\/|\.(?:jpe?g|png|gif))/iu.test(node.accept)));
+    const accepts = (field, file) => {
+      const types = field.accept.toLowerCase().split(",").map(value => value.trim());
+      return types.includes("image/*") || types.includes(file.type) || types.includes("." + file.extension);
+    };
+    const first = slot();
+    if (!first) return fail("SHEIN_IMAGE_TARGET", "未定位到规格对应的唯一图片上传位置。");
+    if (pending.some(file => !accepts(first, file))) return fail("SHEIN_IMAGE_FORMAT", "图片类型不符合当前上传位置的要求。");
+    for (const file of pending) {
+      const field = slot();
+      const current = previews();
+      if (!live() || !field?.isConnected || !accepts(field, file) ||
+          current.length !== expected.length || expected.some((src, index) => src !== current[index])) {
+        return fail("SHEIN_IMAGE_TARGET", "图片位置或其原有图片已变化。");
+      }
+      // Wait for each file before selecting the next, so the gallery order follows the planned upload order.
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([file.bytes], file.name, { type: file.type }));
+      field.files = transfer.files;
+      field.dispatchEvent(new Event("change", { bubbles: true }));
+      let verified;
+      let readySince;
+      if (!await waitUntil(() => {
+        const displayed = previews();
+        const added = displayed[expected.length];
+        if (displayed.length !== expected.length + 1 || !/^https?:/iu.test(added) || expected.includes(added) ||
+            expected.some((src, index) => src !== displayed[index])) { readySince = undefined; return false; }
+        if (added !== verified) { verified = added; readySince = undefined; }
+        readySince ??= Date.now();
+        return Date.now() - readySince >= 120;
+      }, 8500)) {
+        return fail("SHEIN_IMAGE_READBACK", "未核对到 SHEIN 图片按预期顺序回显，请检查当前规格图片和上传进度。");
+      }
+      expected.push(verified);
+      active.push({ fingerprint: file.fingerprint, thumb: verified });
+      receipts.set(group, active);
+      if (receipts.size > 100) receipts.delete(receipts.keys().next().value);
     }
     return { ok: true, status: "verified" };
   }
