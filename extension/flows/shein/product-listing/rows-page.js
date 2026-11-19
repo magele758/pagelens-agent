@@ -2,6 +2,10 @@
 export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows = [], dimensions, upload, expectSupply = false } = {}) {
   const clean = value => String(value ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
   const measureHeaders = { widthCm: "宽度", lengthCm: "长度", heightCm: "高度", diameterCm: "直径" };
+  const supplyFields = [
+    { key: "priceUsd", header: /^价格\s*\(USD\)/u, label: "价格 (USD)", numeric: true },
+    { key: "sellerSku", header: /^商家SKU/u, label: "商家 SKU" },
+  ];
   const editable = node => node && !node.disabled && !node.readOnly && node.getClientRects().length;
   const visible = node => Boolean(node?.isConnected && node.getClientRects().length &&
     !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility !== "hidden");
@@ -33,9 +37,8 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
     media: () => one(wrappers().filter(table => table.closest(".detail_img_container") && columns(table).includes("方形图"))),
     size: () => one(wrappers().filter(table => table.closest('[class*="sizeContentBox--"]') && columns(table).some(h => /\(cm\)/iu.test(h)))),
   };
-  const partition = (table, row) => {
+  const partition = (table, row, headers = columns(table)) => {
     const names = [];
-    const headers = columns(table);
     for (const [index, title] of headers.entries()) {
       if (/^(?:颜色|规格|尺码|尺寸|尺寸大小|容量|款式|样式|Color|Size|Style)$/iu.test(title)) {
         const name = cellText(row.cells[index]);
@@ -44,12 +47,12 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
     }
     return names;
   };
-  const rowFor = (table, opts) => one(tableRows(table).filter(row => {
-    const names = partition(table, row);
-    return names.length > 0 && names.length === opts.length && opts.every((opt, index) => names[index] === clean(opt));
-  }));
-  const writeable = (cell, selector = 'input:not([type="file"]),textarea') =>
-    one([...cell?.querySelectorAll(selector) || []].filter(editable));
+  const sameOptions = (names, opts) => names.length > 0 && names.length === opts.length &&
+    opts.every((opt, index) => names[index] === clean(opt));
+  const rowFor = (table, opts) => one(tableRows(table).filter(row => sameOptions(partition(table, row), opts)));
+  const writeableInputs = (cell, selector = 'input:not([type="file"]),textarea') =>
+    [...cell?.querySelectorAll(selector) || []].filter(editable);
+  const writeable = (cell, selector) => one(writeableInputs(cell, selector));
   const safeNumber = (value, { integer = false, zero = false } = {}) => {
     const amount = clean(value);
     return /^\d{1,8}(?:\.\d{1,3})?$/u.test(amount) && Number(amount) >= (zero ? 0 : 0.001) &&
@@ -63,6 +66,34 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
       await new Promise(resolve => setTimeout(resolve, 60));
     } while (Date.now() < end);
     return false;
+  }
+  async function waitForSupply() {
+    const targets = rows.filter(row => row.options?.length).map(row => ({ options: row.options,
+      fields: supplyFields.filter(field => field.numeric ? safeNumber(row[field.key]) : clean(row[field.key])) }));
+    if (!targets.length) return;
+    const ambiguous = Symbol("ambiguous supply target");
+    let previous = [];
+    let since = 0;
+    await waitUntil(() => {
+      const table = refs.supply();
+      const headers = columns(table);
+      const current = tableRows(table).map(row => ({ node: row, options: partition(table, row, headers) }));
+      const snapshot = targets.flatMap(target => {
+        const found = current.filter(row => sameOptions(row.options, target.options));
+        if (found.length !== 1) return [found.length > 1 ? ambiguous : undefined];
+        const { node } = found[0];
+        return [node, ...target.fields.map(({ header }) => {
+          const positions = headers.flatMap((text, index) => header.test(text) ? [index] : []);
+          if (positions.length !== 1) return positions.length > 1 ? ambiguous : undefined;
+          const inputs = writeableInputs(node.cells[positions[0]]);
+          return inputs.length > 1 ? ambiguous : inputs[0];
+        })];
+      });
+      if (snapshot.some(target => !target) || snapshot.length !== previous.length ||
+          snapshot.some((node, index) => node !== previous[index])) since = Date.now();
+      previous = snapshot;
+      return Date.now() - since >= 120;
+    }, 5000);
   }
   async function write(field, value, label, options = {}) {
     if (value == null || clean(value) === "") return;
@@ -280,12 +311,7 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
   }
 
   if (kind !== "fill") return fail("SHEIN_ACTION_UNSUPPORTED", "此 SHEIN 表单操作不可用。");
-  if (expectSupply && rows.length) {
-    await waitUntil(() => {
-      const table = refs.supply();
-      return table && tableRows(table).length > 0;
-    }, 5000);
-  }
+  if (expectSupply) await waitForSupply();
   for (const row of rows) {
     if (!live()) return fail("SHEIN_EDIT_CONTEXT_CHANGED", "SHEIN 商品、类目或弹窗已变化。");
     const options = row.options || [];
@@ -295,8 +321,9 @@ export async function sheinRowsPage({ href, categoryPath, kind = "inspect", rows
       issues.push({ label, code: "SHEIN_SKU_MISSING", message: "当前表格未找到唯一对应规格。" });
       continue;
     }
-    await write(() => rowInput("supply", options, /^价格\s*\(USD\)/u), row.priceUsd, label + " 价格 (USD)", { numeric: true });
-    await write(() => rowInput("supply", options, /^商家SKU/u), row.sellerSku, label + " 商家 SKU");
+    for (const field of supplyFields) {
+      await write(() => rowInput("supply", options, field.header), row[field.key], label + " " + field.label, field);
+    }
     await write(() => rowInput("package", options, /^含包装重量/u), row.weightG, label + " 包装重量 (g)", { numeric: true });
     const edges = [["lengthCm", "长(最长边)"], ["widthCm", "宽(次长边)"], ["heightCm", "高(最短边)"]];
     if (edges.some(([key]) => clean(row[key])) && await useCentimeters(options, label + " 包装尺寸单位")) {

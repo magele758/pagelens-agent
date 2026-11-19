@@ -106,10 +106,36 @@ test("rejects unbound categories, duplicate SKU rows and invalid positive amount
   assert.equal((await run(request)).issues[0].code, "SHEIN_ROW_FIELD");
   const table = document.querySelector("#supply tbody");
   table.append(table.rows[0].cloneNode(true));
-  const duplicate = await run({ kind: "fill", rows: [{ options: ["黑色", "500 ml"], priceUsd: "1.29" }] });
+  const duplicate = await run({ kind: "fill", expectSupply: true, rows: [{ options: ["黑色", "500 ml"], priceUsd: "1.29" }] });
   assert.deepEqual(duplicate.items, []);
   assert.equal(duplicate.issues[0].code, "SHEIN_ROW_FIELD");
   assert.ok([...document.querySelectorAll("#supply input")].every(input => input.value === ""));
+});
+
+test("waits for the requested supply row and its price and merchant-code inputs, even when other SKUs are already visible", async t => {
+  const { run, document, publishes, saves } = fixture(t);
+  const body = document.querySelector("#supply tbody");
+  const black = body.rows[0];
+  const price = document.getElementById("black-price");
+  const code = document.getElementById("black-code");
+  black.remove();
+  price.remove();
+  code.disabled = true;
+  setTimeout(() => body.prepend(black), 90);
+  setTimeout(() => black.cells[2].append(price), 210);
+  setTimeout(() => { code.disabled = false; }, 280);
+
+  const result = await run({ kind: "fill", expectSupply: true, rows: [
+    { options: ["黑色", "500 ml"], priceUsd: "39.50", sellerSku: "PL-SHEIN-BK" },
+    { options: ["红色", "500 ml"], priceUsd: "42.00", sellerSku: "PL-SHEIN-RD" },
+  ] });
+  assert.deepEqual(result.issues, []);
+  assert.equal(result.items.length, 4);
+  assert.equal(price.value, "39.50");
+  assert.equal(code.value, "PL-SHEIN-BK");
+  assert.equal(document.getElementById("red-price").value, "42.00");
+  assert.equal(document.getElementById("red-code").value, "PL-SHEIN-RD");
+  assert.equal(publishes() + saves(), 0);
 });
 
 test("binds the selected SKC image cell and waits for the remote preview instead of counting the local blob", async t => {
