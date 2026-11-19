@@ -21,6 +21,9 @@ export const workflowPlatforms = [
     { id: "temu-finance-data", name: "资金数据", description: "读取资金中心、对账和结算页面中的数据。" },
     productCapture,
   ] },
+  { id: "shein", name: "SHEIN", icon: "shein.png", features: [
+    { id: "shein-product-listing", name: "商品上架", description: "读取当前类目的表单，用商品资料试填并核对结果。" },
+  ] },
   { id: "amazon", name: "Amazon", icon: "amazon.png", features: [productCapture] },
   { id: "tiktok-shop", name: "TikTok Shop", icon: "tiktok-shop.png", features: [
     { id: "tiktok-mx-draft", name: "墨西哥商品草稿", skillName: "TikTok 墨西哥商品草稿",

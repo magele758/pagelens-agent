@@ -58,6 +58,8 @@ import { bindWorkflowShortcuts } from "./workflow-shortcuts.js";
 import { bindTemuListingPanel } from "./temu-listing-panel.js";
 import { bindTemuSellerOperationsPanel } from "../flows/temu/seller-operations/panel.js";
 import { bindProductCapturePanel } from "./product-capture-panel.js";
+import { bindSheinListingPanel } from "../flows/shein/product-listing/sidepanel/listing-panel.js";
+import { inspectSheinListing, openSheinListingEditor, replaySheinListing } from "../flows/shein/product-listing/runtime.js";
 import { bindShopeeMarketingPanel } from "../flows/shopee/marketing-panel.js";
 import { bindPtcFlow } from "../flows/shopee/product-listing/sidepanel/flow-ui.js";
 import { skillCommandText } from "../lib/slash.js";
@@ -209,7 +211,15 @@ function wire() {
   const temuPanel = { getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => state.busy, downloadText, onBack };
   const openTemuListing = bindTemuListingPanel(temuPanel);
   const openTemuOperations = bindTemuSellerOperationsPanel(temuPanel);
-  const workflowHandlers = { openProductListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations, ...captureActions };
+  const openSheinListing = bindSheinListingPanel({
+    getTargetTab: pickTargetTab,
+    isAgentBusy: () => state.busy,
+    onBack,
+    openEditor: openSheinListingEditor,
+    inspect: inspectSheinListing,
+    replay: replaySheinListing,
+  });
+  const workflowHandlers = { openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations, ...captureActions };
   openCatalog = bindWorkflowCatalog(workflowHandlers);
   bindWorkflowShortcuts({ getTargetTab: pickTargetTab, handlers: workflowHandlers, onTabAccess: refreshTab });
   try {
