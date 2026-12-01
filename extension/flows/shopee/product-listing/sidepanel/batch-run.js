@@ -9,7 +9,7 @@ const READY =
 const TAB_READY_TIMEOUT = 45000;
 const FORM_READY_TIMEOUT = 30000;
 const EARLY_FORM_ERRORS = new Set(["control-changed", "control-missing", "field-missing", "field-kind-changed", "readback-mismatch"]);
-export const DEFAULT_CONCURRENCY = 5;
+export const DEFAULT_CONCURRENCY = 3;
 export const MAX_CONCURRENCY = 10;
 
 export function isReviewStatus(status) {
@@ -75,7 +75,7 @@ async function closeWorkerTab(tabs, tabId) {
 }
 
 export async function runProductBatch({
-  flow, shopId, sourceTab, products, uploadApproved, signal, onJob, mode = "create", concurrency = DEFAULT_CONCURRENCY,
+  flow, shopId, sourceTab, releaseSource, products, uploadApproved, signal, onJob, mode = "create", concurrency = DEFAULT_CONCURRENCY,
   prepareInput, completeChart, createAttributeAdvisor, tabs = chrome.tabs, replay = runFlow, createCall = createPtcToolCaller,
   submit = submitShopeeListing, reconcile = submit === submitShopeeListing ? reconcileShopeeCreated : null,
   checkPrevious = submit === submitShopeeListing ? checkShopeeSubmission : null,
@@ -91,6 +91,7 @@ export async function runProductBatch({
       !sourceShop || sourceShop !== shopId) {
     throw new Error("源标签或店铺已变化。");
   }
+  await releaseSource?.();
   const url = new URL(flow.path, flow.origin);
   url.searchParams.set("cnsc_shop_id", shopId);
   const inventory = mode === "create" ? await prepareCreationCheck?.({
@@ -98,6 +99,9 @@ export async function runProductBatch({
   }) : undefined;
   let next = 0;
   const uncertainCreations = [];
+  let retainedReview = false;
+  const itemUrl = id => /^\d+$/.test(id || "") ?
+    `https://seller.shopee.cn/portal/product/mtsku/${id}?cnsc_shop_id=${shopId}` : undefined;
 
   async function work(index) {
     const product = products[index];
@@ -105,6 +109,8 @@ export async function runProductBatch({
     let tabId = null;
     let receipt;
     let submissionStarted = false;
+    let filled = false;
+    let partial = false;
     try {
       signal.throwIfAborted();
       const approvedPaths = new Set(imagePathsFor(input));
@@ -154,6 +160,7 @@ export async function runProductBatch({
           signal.throwIfAborted();
           if (ready?.ok === true) {
             beforeFilling = false;
+            filled = true;
             receipt = await replay({
               flowId: flow.id, tabId, input: productInput, signal, call,
               onStep: ({ step, tool }) => onJob(index, { phase: "running", step, tool }),
@@ -166,9 +173,11 @@ export async function runProductBatch({
               details: timedOut ? undefined : ready?.error || "没有读到 Shopee 新增商品表单。" };
           }
         }
-        if (attempt || !receipt || !canTryNewForm(receipt)) break;
-        if (!await isUntouchedForm({ tabs, tabId, expectedUrl: url.href, windowId: source.windowId,
-          call: tab ? call : buildCall(), beforeFilling, signal })) break;
+        if (!receipt || !canTryNewForm(receipt)) break;
+        const untouched = await isUntouchedForm({ tabs, tabId, expectedUrl: url.href, windowId: source.windowId,
+          call: tab ? call : buildCall(), beforeFilling, signal });
+        partial = !untouched;
+        if (attempt || !untouched) break;
         signal.throwIfAborted();
         if (!await closeWorkerTab(tabs, tabId)) {
           receipt = { ...receipt, tabCleanupFailed: true };
@@ -196,12 +205,19 @@ export async function runProductBatch({
           : { status: "needs-review", code: "batch-product-error", details: error?.message || String(error) };
       }
     }
-    // A retained form is available for inspection and no longer counts as an active worker.
-    const keepForReview = tabId !== null && isReviewStatus(receipt.status);
-    const released = keepForReview || tabId === null || await closeWorkerTab(tabs, tabId);
+    // Keep one actionable partially filled form. Login redirects and blank failed forms
+    // do not help diagnose a product and should not accumulate across a batch.
+    const live = tabId == null ? null : await tabs.get(tabId).catch(() => null);
+    const owned = live && live.windowId === source.windowId && shopeeShopId(live.url || live.pendingUrl) === shopId;
+    const keepForReview = !retainedReview && owned && isReviewStatus(receipt.status) &&
+      (submissionStarted || filled && (!canTryNewForm(receipt) || partial));
+    if (keepForReview) retainedReview = true;
+    const sellerRedirect = live?.url?.startsWith(flow.origin + "/") && !shopeeShopId(live.url);
+    const moved = live && !owned && !sellerRedirect && live.url !== url.href && !canTryNewForm(receipt);
+    const released = keepForReview || moved || tabId === null || await closeWorkerTab(tabs, tabId);
     if (!released) receipt = { ...receipt, tabCleanupFailed: true };
     if (released && !keepForReview) tabId = null;
-    onJob(index, { phase: receipt.status, tabId, receipt });
+    onJob(index, { phase: receipt.status, tabId, receipt, url: itemUrl(receipt.globalItemId) });
     if (mode === "create" && !receipt.globalItemId && receipt.status === "submission-unknown" && input.sku) {
       uncertainCreations.push({ index, sku: input.sku, tabId, receipt });
     }
@@ -232,7 +248,7 @@ export async function runProductBatch({
         if (globalItemId) {
           const closed = tabId === null || await closeWorkerTab(tabs, tabId);
           const { code, details, ...verified } = receipt;
-          onJob(index, { phase: 'created', tabId: closed ? null : tabId,
+          onJob(index, { phase: 'created', url: itemUrl(globalItemId), tabId: closed ? null : tabId,
             receipt: { ...verified, status: 'created', globalItemId, ...(!closed && { tabCleanupFailed: true }) } });
         }
       }

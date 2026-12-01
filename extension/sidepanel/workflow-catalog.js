@@ -11,6 +11,7 @@ export async function launchWorkflowFeature(feature, platform, handlers) {
     "shein-product-listing": handlers.openSheinListing,
     "temu-product-listing": handlers.openTemuListing,
     "temu-pod": handlers.openTemuPod,
+    "temu-hosted": handlers.openTemuHosted,
     "product-capture": handlers.openProductCapture,
     "tiktok-mx-draft": handlers.openTiktokDraft,
   };

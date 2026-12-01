@@ -402,3 +402,57 @@ const input = {
 }
 
 console.log("Temu listing flow applies and verifies only its pinned newly created draft.");
+
+{
+  // Match the seller form: native percentage and Beast material share one red-star table.
+  const compositionDom = new JSDOM(`<main id="page_container_id"><div id="productName"><textarea>Test Hoodie</textarea></div>
+    <div data-testid="beast-core-form-item" id="productProperties[15]">
+      <span class="Form_itemRequired_test">*</span><label>成分<span>Composition</span></label>
+      <table><tbody></tbody></table></div></main>`, { url: editor, runScripts: "outside-only" });
+  const { window } = compositionDom;
+  window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+  const read = (fn, args) => window.eval(`(${fn.toString()})(${JSON.stringify({ href: editor, ...args })})`);
+  for (const [materials, expected] of [
+    [[["涤纶", "100.00"]], "ready-for-review"],
+    [[["棉", "60.25"], ["涤纶", "39.75"]], "ready-for-review"],
+    [[["", "100"]], "needs-review"],
+    [[["棉", ""]], "needs-review"],
+    [[["棉", "60"], ["涤纶", "39"]], "needs-review"],
+    [[], "needs-review"],
+  ]) {
+    window.document.querySelector("tbody").innerHTML = materials.map(([material, percent]) => `<tr><td>
+      <div class="ST_outerWrapper_test"><div class="ST_head_test"><div class="ST_selectValueSingle_test">
+      <input placeholder="请选择" data-testid="beast-core-select-htmlInput" value="${material}">
+      </div></div></div></td><td><input type="text" placeholder="请输入" value="${percent}"></td></tr>`).join("");
+    const editorState = await read(temuEditorPage, { kind: "inspect" });
+    const controls = await read(temuControls, { kind: "inspect", scope: { href: editor } });
+    const state = { ...editorState, fields: [...editorState.fields, ...controls.fields] };
+    assert.equal(state.compositionRequired, true);
+    assert.equal(state.unsupported.length, 0);
+    const receipt = await replayTemuListing({
+      tabId: 1, input: { title: "Test Hoodie", site: "美国站", categoryPath: ["男士帽衫"] },
+      async call(tool, args) {
+        if (tool === "temu_category") return { ok: true, href: editor };
+        if (tool === "temu_editor_state") return state;
+        if (tool === "temu_apparel" && args.kind === "composition-inspect") return read(temuApparelPage, { kind: args.kind });
+        throw new Error("unexpected action " + tool);
+      },
+    });
+    assert.equal(receipt.status, expected, JSON.stringify({ materials, issues: receipt.issues, missing: receipt.missing }));
+    assert.equal(receipt.missing.some(field => field.key === "composition"), expected === "needs-review");
+  }
+  compositionDom.window.close();
+}
+
+{
+  const mug = { sites: ["美国站"], title: "陶瓷马克杯", categoryPath: ["家居、厨房用品", "马克杯、咖啡杯"],
+    variantGroups: [{ name: "Color", options: [{ value: "白色" }] }] };
+  const state = { ok: true, fields: [], uploads: [], issues: [], validation: [] };
+  const receipt = await replayTemuListing({ tabId: 11, input: mug, async call(tool, args) {
+    if (tool === "temu_category") return { ok: true, href: editor };
+    if (tool === "temu_editor_state") return structuredClone(state);
+    if (tool === "temu_apparel" && args.kind === "inspect") return { ok: true, rows: [{ key: "color", value: "白色" }] };
+    throw new Error("A color-only mug must not open apparel size selectors: " + tool + "/" + args.kind);
+  } });
+  assert.equal(receipt.status, "ready-for-review", JSON.stringify(receipt.issues));
+}

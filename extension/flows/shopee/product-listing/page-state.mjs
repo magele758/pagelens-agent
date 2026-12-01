@@ -292,6 +292,7 @@ export function readPage(category) {
       count: count == null ? null : Number(count),
       cover: /封面/u.test(media.innerText ?? media.textContent),
       readyCount: ready.length,
+      pendingCount: shown('.shopee-image-manager__itembox.ignore-item', media).length,
       coverReady: ready.some(img => /封面/u.test(img.closest('.shopee-image-manager__itembox')?.textContent)),
       selector: selectorOf(control),
     };

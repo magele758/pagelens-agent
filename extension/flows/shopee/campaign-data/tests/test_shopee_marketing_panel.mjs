@@ -100,7 +100,7 @@ test("explicit workflows show only their own controls, find the same shop and re
 
   tab.url = base + "/vouchers/new?usecase=1&cnsc_shop_id=42";
   assert.equal(await open({ mode: "voucher-draft", force: true }), true);
-  assert.equal(byId("title").textContent, "优惠券表单试填");
+  assert.equal(byId("title").textContent, "填写优惠券表单");
   assert.equal(byId("inspect").disabled, false);
   assert.equal(byId("read").hidden, true);
   assert.equal(byId("translate").closest(".shopee-marketing-options").hidden, true);

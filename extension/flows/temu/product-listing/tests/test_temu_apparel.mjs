@@ -290,3 +290,15 @@ function sizeFixture(labels) {
 }
 
 console.log("Temu apparel verifies selected colors and maps sizes against visible exact labels and unique aliases.");
+
+{
+  const table = (id, label, value) => `<div id="productProperties[${id}]"><label>${label}</label><table><tbody>
+    <tr><td><input placeholder="请选择" value="棉"></td><td><input placeholder="请输入" value="${value}"></td></tr>
+    </tbody></table></div>`;
+  const page = fixture(table(15, "成分Composition", "80") + table(6547, "里衬成分Lining Ingredients", ""));
+  const result = await page.run({kind: "lining-composition-percentage", key: 0, value: "100"});
+  assert.equal(result.ok, true);
+  assert.equal((await page.run({kind: "lining-composition-inspect"})).rows[0].percent, "100");
+  assert.equal((await page.run({kind: "composition-inspect"})).rows[0].percent, "80");
+  page.close();
+}

@@ -4,7 +4,12 @@ export async function operateShopeeSizeChart(request, expectedUrl) {
   const clean = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
   const pathText = value => clean(value).replace(/\s*[＞>›»]\s*/gu, ' > ');
   const all = (q, root = document) => [...(root?.querySelectorAll(q) ?? [])];
-  const visible = node => Boolean(node && [...node.getClientRects()].some(rect => rect.width && rect.height)) &&
+  // Shopee can keep the zero-opacity mask mounted with its exit animation paused in background tabs.
+  const leavingChart = node => {
+    const mask = node?.closest('.size-chart-modal .eds-modal__mask[class*="-leave-"]');
+    return mask && getComputedStyle(mask).opacity === '0';
+  };
+  const visible = node => !leavingChart(node) && Boolean(node && [...node.getClientRects()].some(rect => rect.width && rect.height)) &&
     getComputedStyle(node).visibility === 'visible' &&
     !node.closest('[aria-hidden=true],[inert]');
   const shown = (q, root) => all(q, root).filter(visible);
@@ -187,7 +192,13 @@ export async function operateShopeeSizeChart(request, expectedUrl) {
   }
 
   switch (action) {
+    case 'dismiss-saved-blank':
     case 'dismiss': {
+      if (action === 'dismiss-saved-blank' && (!safeName(request.name) || chosen(listingSelect) !== request.name ||
+          fields.nameInput?.value !== '' || fields.rows.length !== 1 ||
+          [...fields.rows[0].values()].some(target => readValue(target)) || validation().length)) {
+        return failure('当前尺码表已有编辑内容或选中模板发生变化。');
+      }
       const button = exactButton(modal, '.size-chart-edit-modal-footer button[type=button]', '取消');
       if (!button) return failure('找不到尺码表取消按钮。');
       button.click();

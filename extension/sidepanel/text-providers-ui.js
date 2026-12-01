@@ -52,7 +52,7 @@ function fieldBlock(prefix, model, hints = {}) {
       <small>默认 200,000；超过才分段。按中英文估算，不含提示词和输出。</small>
     </label>` : ''}
     <div class="row-btns">
-      <button class="secondary" type="button" data-test="${prefix}">测试连接</button>
+      <button class="secondary" type="button" data-test="${prefix}">检查连接</button>
       <span class="status" data-test-status="${prefix}"></span>
     </div>
   `;

@@ -1,0 +1,5074 @@
+[
+  {
+    "id": "PL-D20-01",
+    "title": "男士藏蓝绒里拉链连帽衫",
+    "sourceImage": "images/01.jpg",
+    "source": "已保存极鲸云商品及先前生成的实测套图",
+    "snapshot": {
+      "goodsId": "606750950414840",
+      "weekSold": 1494
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士藏蓝绒里拉链连帽衫 · POD演示 PL-D20-01",
+      "englishTitle": "Men's Thick Sherpa Lined Hoodie Full Zip Winter Warm Fleece Jacket Norway Flag Graphic Casual Outerwear",
+      "sku": "PL-D20-01",
+      "sellerSku": "PL-D20-01",
+      "description": "男士藏蓝绒里拉链连帽衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士时尚帽衫和卫衣 > 男士时尚帽衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "外套款式": "其他",
+        "加大码": "否",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "已保存极鲸云商品及先前生成的实测套图"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士藏蓝绒里拉链连帽衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "site": "美国站",
+        "englishTitle": "Men's Thick Sherpa Lined Hoodie Full Zip Winter Warm Fleece Jacket Norway Flag Graphic Casual Outerwear",
+        "sizeSystem": "欧美尺码",
+        "sku": "PL-D20-01",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "manufacturingLocation": "中国大陆",
+        "sensitiveAttribute": "否",
+        "skuClassification": "单品",
+        "handlingTime": "1个工作日内发货",
+        "attributes": {
+          "材质": "聚酯纤维",
+          "风格": "休闲",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "护理说明": "可机洗且不可干洗",
+          "面料": "微弹",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "面料克重1": "260",
+          "里料纹理": "绒面/PU",
+          "袖长": "长袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维(涤纶）Polyester",
+            "percent": 100
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeChart": {
+          "name": "男士藏蓝绒里拉链连帽衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "categoryId": "30467",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士时尚帽衫和卫衣",
+          "男士时尚帽衫"
+        ]
+      },
+      "category": "男装 > 连帽衣&卫衣 > 连帽衣",
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "已保存极鲸云商品及先前生成的实测套图",
+        "snapshot": {
+          "goodsId": "606750950414840",
+          "weekSold": 1494
+        }
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖",
+          "加大码": "否"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-02",
+    "title": "松枝印花陶瓷马克杯",
+    "sourceImage": "images/02.jpg",
+    "source": "方舟 Seedream 原创演示设计，四视角生成图",
+    "snapshot": {},
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "mug",
+      "title": "松枝印花陶瓷马克杯 · POD演示 PL-D20-02",
+      "englishTitle": "Pine Branch Ceramic Coffee Mug",
+      "sku": "PL-D20-02",
+      "sellerSku": "PL-D20-02",
+      "description": "松枝印花陶瓷马克杯。杯身配手柄，无盖，手洗。 展示样品。",
+      "price": "39.90",
+      "quantity": "0",
+      "weight": "0.34",
+      "length": "14",
+      "width": "12",
+      "height": "12",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "家居、厨房用品 > 厨房和餐厅 > 餐具饮具 > 玻璃杯和饮具 > 杯子、马克杯和碟子 > 马克杯、咖啡杯",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "陶瓷的",
+        "是否带盖": "否",
+        "是否有手柄": "是",
+        "容量": "330ml",
+        "护理说明": "手洗",
+        "类型": "咖啡杯",
+        "件数": "1",
+        "茶杯，马克杯，玻璃杯种类": "马克杯"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "售价、库存、包装、容量、杯口直径、含柄宽、杯高及洗护为演示规格，未经过实物测量。",
+        "source": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "capacityMl": 330,
+      "temu": {
+        "attributes": {
+          "材质": "陶瓷",
+          "是否带盖": "否",
+          "是否有手柄": "是",
+          "容量": "330ml",
+          "护理说明": "只能手洗",
+          "类型": "咖啡杯",
+          "件数": "1",
+          "材料": "陶瓷",
+          "可重用性": "可重复使用的",
+          "产品推荐用途": "家庭",
+          "与食品接触部位材质": "陶瓷"
+        },
+        "site": "美国站",
+        "categoryId": "10585",
+        "categoryPath": [
+          "家居、厨房用品",
+          "厨房和餐厅",
+          "餐具饮具",
+          "玻璃杯和饮具",
+          "杯子、马克杯和碟子",
+          "马克杯、咖啡杯"
+        ],
+        "englishTitle": "Pine Branch Ceramic Coffee Mug",
+        "sku": "PL-D20-02",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "category": "家居生活 > 餐饮用品 > 水杯、马克杯与玻璃杯",
+      "productDimensions": {
+        "diameterCm": 8.3,
+        "widthWithHandleCm": 11.5,
+        "heightCm": 9.6
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "陶瓷的",
+          "茶杯，马克杯，玻璃杯种类": "马克杯"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-03",
+    "title": "男士橄榄绿多袋直筒工装裤",
+    "sourceImage": "images/03.jpg",
+    "source": "本地原始商品资料和实测套图",
+    "snapshot": {},
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士橄榄绿多袋直筒工装裤 · POD演示 PL-D20-03",
+      "englishTitle": "Men's Olive Straight-Leg Cargo Trousers with Side Flap Pockets – Test Sample",
+      "sku": "PL-D20-03",
+      "sellerSku": "PL-D20-03",
+      "description": "男士橄榄绿多袋直筒工装裤。男士休闲单品。 展示样品。",
+      "price": "79.90",
+      "quantity": "0",
+      "weight": "0.42",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士工装裤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "棉",
+        "适用人群": "男士"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "本地原始商品资料和实测套图"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士橄榄绿多袋直筒工装裤演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "腰围": "80",
+            "臀围": "104",
+            "裤长": "101",
+            "裤内长": "74"
+          },
+          {
+            "尺寸（国际）": "L",
+            "腰围": "84",
+            "臀围": "108",
+            "裤长": "102",
+            "裤内长": "75"
+          }
+        ],
+        "estimatedColumns": [
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "site": "美国站",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士工装裤"
+        ],
+        "englishTitle": "Men's Olive Straight-Leg Cargo Trousers with Side Flap Pockets – Test Sample",
+        "attributes": {
+          "材质": "棉",
+          "细节": "口袋",
+          "图案": "纯色",
+          "长度": "常规款",
+          "季节": "四季",
+          "风格": "休闲",
+          "面料": "无弹",
+          "适用人群": "男士",
+          "是否透明": "否",
+          "护理说明": "可机洗",
+          "版型": "常规",
+          "织造方式": "梭织",
+          "印花类型": "无印花",
+          "面料纹理1": "光面",
+          "里料纹理": "无里料/无内衬",
+          "类型": "工装裤",
+          "闭合方式": "内置拉链Zipper Fly"
+        },
+        "composition": [
+          {
+            "material": "棉",
+            "percent": "100"
+          }
+        ],
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "manufacturingLocation": "中国大陆",
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sku": "PL-D20-03",
+        "skuClassification": "单品",
+        "sensitiveAttribute": "否",
+        "handlingTime": "1个工作日内发货",
+        "sizeChartReviewed": true,
+        "sizeChart": {
+          "name": "男士橄榄绿多袋直筒工装裤演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "腰围": "80",
+              "臀围": "104",
+              "裤长": "101",
+              "裤内长": "74"
+            },
+            {
+              "尺寸（国际）": "L",
+              "腰围": "84",
+              "臀围": "108",
+              "裤长": "102",
+              "裤内长": "75"
+            }
+          ],
+          "estimatedColumns": [
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "categoryId": "30476"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "本地原始商品资料和实测套图"
+      },
+      "category": "男装 > 长裤 > 工装裤",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "棉"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-04",
+    "title": "男士迷彩拼袖抓绒连帽衫",
+    "sourceImage": "images/04.jpg",
+    "source": "已保存极鲸云商品及先前生成的实测套图",
+    "snapshot": {
+      "goodsId": "607382914604985",
+      "weekSold": 1531
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士迷彩拼袖抓绒连帽衫 · POD演示 PL-D20-04",
+      "englishTitle": "Men's Cozy Fleece Hoodie Cardigan Sweatshirt Men's Jacket for Autumn And Winter Winter Clothes for Men",
+      "sku": "PL-D20-04",
+      "sellerSku": "PL-D20-04",
+      "description": "男士迷彩拼袖抓绒连帽衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士时尚帽衫和卫衣 > 男士时尚帽衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "外套款式": "其他",
+        "加大码": "否",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "已保存极鲸云商品及先前生成的实测套图",
+        "temuApparelSample": "本演示款的护理、弹性、面料克重、织法、里料、成分及印花工艺为试填规格。"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士迷彩拼袖抓绒连帽衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "site": "美国站",
+        "englishTitle": "Men's Cozy Fleece Hoodie Cardigan Sweatshirt Men's Jacket for Autumn And Winter Winter Clothes for Men",
+        "sizeSystem": "欧美尺码",
+        "sku": "PL-D20-04",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "manufacturingLocation": "中国大陆",
+        "sensitiveAttribute": "否",
+        "skuClassification": "单品",
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeChart": {
+          "name": "男士迷彩拼袖抓绒连帽衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "handlingTime": "1个工作日内发货",
+        "attributes": {
+          "材质": "聚酯纤维",
+          "风格": "休闲",
+          "是否透明": "否",
+          "袖长": "长袖",
+          "护理说明": "可机洗且不可干洗",
+          "面料": "微弹",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "面料克重1": "300",
+          "版型": "常规",
+          "季节": "秋/冬",
+          "里料纹理": "绒面/PU",
+          "印花类型": "定位印花",
+          "图案": "迷彩图案",
+          "领型": "连帽",
+          "细节": "全拉链"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": 100
+          }
+        ],
+        "categoryId": "30467",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士时尚帽衫和卫衣",
+          "男士时尚帽衫"
+        ],
+        "liningComposition": [
+          {
+            "material": "聚酯纤维",
+            "percent": 100
+          }
+        ]
+      },
+      "category": "男装 > 连帽衣&卫衣 > 连帽衣",
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "已保存极鲸云商品及先前生成的实测套图",
+        "snapshot": {
+          "goodsId": "607382914604985",
+          "weekSold": 1531
+        }
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖",
+          "加大码": "否"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-05",
+    "title": "暖黄色条纹陶瓷马克杯",
+    "sourceImage": "images/05.jpg",
+    "source": "方舟 Seedream 原创演示设计，四视角生成图",
+    "snapshot": {},
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "mug",
+      "title": "暖黄色条纹陶瓷马克杯 · POD演示 PL-D20-05",
+      "englishTitle": "Ochre Stripe Ceramic Coffee Mug",
+      "sku": "PL-D20-05",
+      "sellerSku": "PL-D20-05",
+      "description": "暖黄色条纹陶瓷马克杯。杯身配手柄，无盖，手洗。 展示样品。",
+      "price": "39.90",
+      "quantity": "0",
+      "weight": "0.34",
+      "length": "14",
+      "width": "12",
+      "height": "12",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "家居、厨房用品 > 厨房和餐厅 > 餐具饮具 > 玻璃杯和饮具 > 杯子、马克杯和碟子 > 马克杯、咖啡杯",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "陶瓷的",
+        "是否带盖": "否",
+        "是否有手柄": "是",
+        "容量": "350ml",
+        "护理说明": "手洗",
+        "类型": "咖啡杯",
+        "件数": "1",
+        "茶杯，马克杯，玻璃杯种类": "马克杯"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "售价、库存、包装、容量、杯口直径、含柄宽、杯高及洗护为演示规格，未经过实物测量。",
+        "source": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "capacityMl": 350,
+      "temu": {
+        "attributes": {
+          "材质": "陶瓷",
+          "是否带盖": "否",
+          "是否有手柄": "是",
+          "容量": "350ml",
+          "护理说明": "只能手洗",
+          "类型": "咖啡杯",
+          "件数": "1",
+          "材料": "陶瓷",
+          "可重用性": "可重复使用的",
+          "产品推荐用途": "家庭",
+          "与食品接触部位材质": "陶瓷"
+        },
+        "site": "美国站",
+        "categoryId": "10585",
+        "categoryPath": [
+          "家居、厨房用品",
+          "厨房和餐厅",
+          "餐具饮具",
+          "玻璃杯和饮具",
+          "杯子、马克杯和碟子",
+          "马克杯、咖啡杯"
+        ],
+        "englishTitle": "Ochre Stripe Ceramic Coffee Mug",
+        "sku": "PL-D20-05",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "category": "家居生活 > 餐饮用品 > 水杯、马克杯与玻璃杯",
+      "productDimensions": {
+        "diameterCm": 8.4,
+        "widthWithHandleCm": 11.6,
+        "heightCm": 10.0
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "陶瓷的",
+          "茶杯，马克杯，玻璃杯种类": "马克杯"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-06",
+    "title": "男士圣诞松树鹿雪花半拉链绒衣",
+    "sourceImage": "images/06.jpg",
+    "source": "本地原始商品资料和实测套图",
+    "snapshot": {},
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士圣诞松树鹿雪花半拉链绒衣 · POD演示 PL-D20-06",
+      "englishTitle": "Men's Christmas Fair Isle Quarter-Zip Fleece Pullover – Test Sample",
+      "sku": "PL-D20-06",
+      "sellerSku": "PL-D20-06",
+      "description": "男士圣诞松树鹿雪花半拉链绒衣。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士外套 > 男士抓绒夹克和外套",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": [
+          "涤纶"
+        ],
+        "适用人群": "男士",
+        "图案": [
+          "条纹"
+        ],
+        "加大码": "否",
+        "外套款式": "其他",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "本地原始商品资料和实测套图"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士圣诞松树鹿雪花半拉链绒衣演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "site": "美国站",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士外套",
+          "男士抓绒夹克和外套"
+        ],
+        "englishTitle": "Men's Christmas Fair Isle Quarter-Zip Fleece Pullover – Test Sample",
+        "attributes": {
+          "材质": "聚酯纤维",
+          "图案": "圣诞节",
+          "袖长": "长袖",
+          "季节": "秋冬",
+          "风格": "休闲",
+          "门襟类型": "拉链"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维(涤纶）Polyester",
+            "percent": "100"
+          }
+        ],
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "manufacturingLocation": "中国大陆",
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sku": "PL-D20-06",
+        "skuClassification": "单品",
+        "sensitiveAttribute": "否",
+        "handlingTime": "1个工作日内发货",
+        "sizeChartReviewed": true,
+        "sizeChart": {
+          "name": "男士圣诞松树鹿雪花半拉链绒衣演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "categoryId": "30391"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "本地原始商品资料和实测套图"
+      },
+      "category": "男装 > 连帽衣&卫衣 > 卫衣",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": [
+            "涤纶"
+          ],
+          "袖长": "长袖",
+          "加大码": "否"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-07",
+    "title": "男士灰色户外拉链连帽衫",
+    "sourceImage": "images/07.jpg",
+    "source": "已保存极鲸云商品及先前生成的实测套图",
+    "snapshot": {
+      "goodsId": "601099663561476",
+      "weekSold": 1565
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士灰色户外拉链连帽衫 · POD演示 PL-D20-07",
+      "englishTitle": "Autumn-Winter Men's Fashion Hoodie, European and American Style Outdoor Zipper Casual Sweatshirt",
+      "sku": "PL-D20-07",
+      "sellerSku": "PL-D20-07",
+      "description": "男士灰色户外拉链连帽衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士时尚帽衫和卫衣 > 男士时尚帽衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "外套款式": "其他",
+        "加大码": "否",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "已保存极鲸云商品及先前生成的实测套图",
+        "temuApparelSample": "本演示款的护理、弹性、面料克重、织法、里料、成分及印花工艺为试填规格。"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士灰色户外拉链连帽衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "site": "美国站",
+        "englishTitle": "Autumn-Winter Men's Fashion Hoodie, European and American Style Outdoor Zipper Casual Sweatshirt",
+        "sizeSystem": "欧美尺码",
+        "sku": "PL-D20-07",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "manufacturingLocation": "中国大陆",
+        "sensitiveAttribute": "否",
+        "skuClassification": "单品",
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeChart": {
+          "name": "男士灰色户外拉链连帽衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "handlingTime": "1个工作日内发货",
+        "attributes": {
+          "材质": "聚酯纤维",
+          "风格": "休闲",
+          "是否透明": "否",
+          "袖长": "长袖",
+          "护理说明": "可机洗且不可干洗",
+          "面料": "微弹",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "面料克重1": "260",
+          "版型": "常规",
+          "季节": "秋/冬",
+          "里料纹理": "无里料/无内衬",
+          "印花类型": "无印花",
+          "图案": "纯色",
+          "领型": "连帽",
+          "细节": "1/4拉链"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": 100
+          }
+        ],
+        "categoryId": "30467",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士时尚帽衫和卫衣",
+          "男士时尚帽衫"
+        ]
+      },
+      "category": "男装 > 连帽衣&卫衣 > 连帽衣",
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "已保存极鲸云商品及先前生成的实测套图",
+        "snapshot": {
+          "goodsId": "601099663561476",
+          "weekSold": 1565
+        }
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖",
+          "加大码": "否"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-08",
+    "title": "钴蓝点纹陶瓷马克杯",
+    "sourceImage": "images/08.jpg",
+    "source": "方舟 Seedream 原创演示设计，四视角生成图",
+    "snapshot": {},
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "mug",
+      "title": "钴蓝点纹陶瓷马克杯 · POD演示 PL-D20-08",
+      "englishTitle": "Cobalt Dotted Ceramic Coffee Mug",
+      "sku": "PL-D20-08",
+      "sellerSku": "PL-D20-08",
+      "description": "钴蓝点纹陶瓷马克杯。杯身配手柄，无盖，手洗。 展示样品。",
+      "price": "39.90",
+      "quantity": "0",
+      "weight": "0.34",
+      "length": "14",
+      "width": "12",
+      "height": "12",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "家居、厨房用品 > 厨房和餐厅 > 餐具饮具 > 玻璃杯和饮具 > 杯子、马克杯和碟子 > 马克杯、咖啡杯",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "陶瓷的",
+        "是否带盖": "否",
+        "是否有手柄": "是",
+        "容量": "300ml",
+        "护理说明": "手洗",
+        "类型": "咖啡杯",
+        "件数": "1",
+        "茶杯，马克杯，玻璃杯种类": "马克杯"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "售价、库存、包装、容量、杯口直径、含柄宽、杯高及洗护为演示规格，未经过实物测量。",
+        "source": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "capacityMl": 300,
+      "temu": {
+        "attributes": {
+          "材质": "陶瓷",
+          "是否带盖": "否",
+          "是否有手柄": "是",
+          "容量": "300ml",
+          "护理说明": "只能手洗",
+          "类型": "咖啡杯",
+          "件数": "1",
+          "材料": "陶瓷",
+          "可重用性": "可重复使用的",
+          "产品推荐用途": "家庭",
+          "与食品接触部位材质": "陶瓷"
+        },
+        "site": "美国站",
+        "categoryId": "10585",
+        "categoryPath": [
+          "家居、厨房用品",
+          "厨房和餐厅",
+          "餐具饮具",
+          "玻璃杯和饮具",
+          "杯子、马克杯和碟子",
+          "马克杯、咖啡杯"
+        ],
+        "englishTitle": "Cobalt Dotted Ceramic Coffee Mug",
+        "sku": "PL-D20-08",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "category": "家居生活 > 餐饮用品 > 水杯、马克杯与玻璃杯",
+      "productDimensions": {
+        "diameterCm": 8.2,
+        "widthWithHandleCm": 11.4,
+        "heightCm": 9.1
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "陶瓷的",
+          "茶杯，马克杯，玻璃杯种类": "马克杯"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-09",
+    "title": "男士深绿半拉链连帽衫",
+    "sourceImage": "images/09.jpg",
+    "source": "已保存极鲸云商品及先前生成的实测套图",
+    "snapshot": {
+      "goodsId": "605564012721621",
+      "weekSold": 600
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士深绿半拉链连帽衫 · POD演示 PL-D20-09",
+      "englishTitle": "Cold Resistant and Warm! Men's Lined Half Zip Hoodie with Versatile Warm Base for Autumn and Winter, Outdoor Camping and Mountaineering Clot",
+      "sku": "PL-D20-09",
+      "sellerSku": "PL-D20-09",
+      "description": "男士深绿半拉链连帽衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士时尚帽衫和卫衣 > 男士时尚帽衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "外套款式": "其他",
+        "加大码": "否",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "已保存极鲸云商品及先前生成的实测套图"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士深绿半拉链连帽衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "site": "美国站",
+        "englishTitle": "Cold Resistant and Warm! Men's Lined Half Zip Hoodie with Versatile Warm Base for Autumn and Winter, Outdoor Camping and Mountaineering Clot",
+        "sizeSystem": "欧美尺码",
+        "sku": "PL-D20-09",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "manufacturingLocation": "中国大陆",
+        "sensitiveAttribute": "否",
+        "skuClassification": "单品",
+        "handlingTime": "1个工作日内发货",
+        "attributes": {
+          "材质": "聚酯纤维",
+          "风格": "休闲",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "护理说明": "可机洗且不可干洗",
+          "面料": "微弹",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "面料克重1": "260",
+          "里料纹理": "绒面/PU",
+          "袖长": "长袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维(涤纶）Polyester",
+            "percent": 100
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeChart": {
+          "name": "男士深绿半拉链连帽衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "categoryId": "30467",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士时尚帽衫和卫衣",
+          "男士时尚帽衫"
+        ]
+      },
+      "category": "男装 > 连帽衣&卫衣 > 连帽衣",
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "已保存极鲸云商品及先前生成的实测套图",
+        "snapshot": {
+          "goodsId": "605564012721621",
+          "weekSold": 600
+        }
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖",
+          "加大码": "否"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-10",
+    "title": "陶土双色釉陶瓷马克杯",
+    "sourceImage": "images/10.jpg",
+    "source": "方舟 Seedream 原创演示设计，四视角生成图",
+    "snapshot": {},
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "mug",
+      "title": "陶土双色釉陶瓷马克杯 · POD演示 PL-D20-10",
+      "englishTitle": "Terracotta Two-Tone Glaze Coffee Mug",
+      "sku": "PL-D20-10",
+      "sellerSku": "PL-D20-10",
+      "description": "陶土双色釉陶瓷马克杯。杯身配手柄，无盖，手洗。 展示样品。",
+      "price": "39.90",
+      "quantity": "0",
+      "weight": "0.34",
+      "length": "14",
+      "width": "12",
+      "height": "12",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "家居、厨房用品 > 厨房和餐厅 > 餐具饮具 > 玻璃杯和饮具 > 杯子、马克杯和碟子 > 马克杯、咖啡杯",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "陶瓷的",
+        "是否带盖": "否",
+        "是否有手柄": "是",
+        "容量": "360ml",
+        "护理说明": "手洗",
+        "类型": "咖啡杯",
+        "件数": "1",
+        "茶杯，马克杯，玻璃杯种类": "马克杯"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "售价、库存、包装、容量、杯口直径、含柄宽、杯高及洗护为演示规格，未经过实物测量。",
+        "source": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "capacityMl": 360,
+      "temu": {
+        "attributes": {
+          "材质": "陶瓷",
+          "是否带盖": "否",
+          "是否有手柄": "是",
+          "容量": "360ml",
+          "护理说明": "只能手洗",
+          "类型": "咖啡杯",
+          "件数": "1",
+          "材料": "陶瓷",
+          "可重用性": "可重复使用的",
+          "产品推荐用途": "家庭",
+          "与食品接触部位材质": "陶瓷"
+        },
+        "site": "美国站",
+        "categoryId": "10585",
+        "categoryPath": [
+          "家居、厨房用品",
+          "厨房和餐厅",
+          "餐具饮具",
+          "玻璃杯和饮具",
+          "杯子、马克杯和碟子",
+          "马克杯、咖啡杯"
+        ],
+        "englishTitle": "Terracotta Two-Tone Glaze Coffee Mug",
+        "sku": "PL-D20-10",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "方舟 Seedream 原创演示设计，四视角生成图"
+      },
+      "category": "家居生活 > 餐饮用品 > 水杯、马克杯与玻璃杯",
+      "productDimensions": {
+        "diameterCm": 8.6,
+        "widthWithHandleCm": 11.8,
+        "heightCm": 10.0
+      },
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "陶瓷的",
+          "茶杯，马克杯，玻璃杯种类": "马克杯"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-11",
+    "title": "男士侧袋保暖束脚裤",
+    "sourceImage": "images/11.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "607005393692641",
+      "siteId": 15,
+      "weekSold": 5946,
+      "monthSold": 17070,
+      "weekSoldRate": -0.0704,
+      "minPrice": 7.78,
+      "updateTime": "2026-11-04T04:51:20.181+00:00",
+      "goodsNameEn": "Men's Thermal Casual Jogger Pants - Suitable for Winter, Spring, and Autumn Wear, Featuring Oversized Side Pockets and an Adjustable Drawstring Waist, Outdoor Sports and Leisure Long Pants, A Must-Have Fashion Item for Holiday Outings, an Ideal Gift",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/a2883fd2-285f-4f59-ab49-6deef92b86d5.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士侧袋保暖束脚裤 · POD演示 PL-D20-11",
+      "englishTitle": "Men's Thermal Casual Jogger Pants - Suitable for Winter, Spring, and Autumn Wear, Featuring Oversized Side Pockets and an Adjustable Drawstr",
+      "sku": "PL-D20-11",
+      "sellerSku": "PL-D20-11",
+      "description": "男士侧袋保暖束脚裤。男士休闲单品。 展示样品。",
+      "price": "79.90",
+      "quantity": "0",
+      "weight": "0.42",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士休闲运动服 > 男士休闲运动长裤 > 男士运动长裤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士侧袋保暖束脚裤演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "腰围": "80",
+            "臀围": "104",
+            "裤长": "101",
+            "裤内长": "74"
+          },
+          {
+            "尺寸（国际）": "L",
+            "腰围": "84",
+            "臀围": "108",
+            "裤长": "102",
+            "裤内长": "75"
+          }
+        ],
+        "estimatedColumns": [
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "梭织",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士侧袋保暖束脚裤演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "腰围": "80",
+              "臀围": "104",
+              "裤长": "101",
+              "裤内长": "74"
+            },
+            {
+              "尺寸（国际）": "L",
+              "腰围": "84",
+              "臀围": "108",
+              "裤长": "102",
+              "裤内长": "75"
+            }
+          ],
+          "estimatedColumns": [
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30428",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士休闲运动服",
+          "男士休闲运动长裤",
+          "男士运动长裤"
+        ],
+        "englishTitle": "Men's Thermal Casual Jogger Pants - Suitable for Winter, Spring, and Autumn Wear, Featuring Oversized Side Pockets and an Adjustable Drawstr",
+        "sku": "PL-D20-11",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "607005393692641",
+          "siteId": 15,
+          "weekSold": 5946,
+          "monthSold": 17070,
+          "weekSoldRate": -0.0704,
+          "minPrice": 7.78,
+          "updateTime": "2026-11-04T04:51:20.181+00:00",
+          "goodsNameEn": "Men's Thermal Casual Jogger Pants - Suitable for Winter, Spring, and Autumn Wear, Featuring Oversized Side Pockets and an Adjustable Drawstring Waist, Outdoor Sports and Leisure Long Pants, A Must-Have Fashion Item for Holiday Outings, an Ideal Gift",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/a2883fd2-285f-4f59-ab49-6deef92b86d5.jpg"
+        }
+      },
+      "category": "男装 > 长裤 > 束脚裤",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-12",
+    "title": "男士华夫格抽绳运动短裤",
+    "sourceImage": "images/12.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "606558515777508",
+      "siteId": 15,
+      "weekSold": 4280,
+      "monthSold": 18519,
+      "weekSoldRate": 0.0021,
+      "minPrice": 6.9,
+      "updateTime": "2026-11-22T14:37:18.100+00:00",
+      "goodsNameEn": "1pc Men'S Waffle Texture Casual Athletic Shorts, Drawstring Waistband Design, Made of Lightweight Fabric, with Multi-Functional Pockets, Suitable for Daily Casual Wear, Running And Sports, Beach Or Outdoor Activities",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/690cd4b2-9c46-44a4-8404-b9d2e691b53d.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士华夫格抽绳运动短裤 · POD演示 PL-D20-12",
+      "englishTitle": "1pc Men'S Waffle Texture Casual Athletic Shorts, Drawstring Waistband Design, Made of Lightweight Fabric, with Multi-Functional Pockets, Sui",
+      "sku": "PL-D20-12",
+      "sellerSku": "PL-D20-12",
+      "description": "男士华夫格抽绳运动短裤。男士休闲单品。 展示样品。",
+      "price": "79.90",
+      "quantity": "0",
+      "weight": "0.42",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士休闲运动服 > 男士休闲运动短裤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士华夫格抽绳运动短裤演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "腰围": "80",
+            "臀围": "104",
+            "裤长": "47",
+            "裤内长": "21"
+          },
+          {
+            "尺寸（国际）": "L",
+            "腰围": "84",
+            "臀围": "108",
+            "裤长": "48",
+            "裤内长": "22"
+          }
+        ],
+        "estimatedColumns": [
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "梭织",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士华夫格抽绳运动短裤演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "腰围": "80",
+              "臀围": "104",
+              "裤长": "47",
+              "裤内长": "21"
+            },
+            {
+              "尺寸（国际）": "L",
+              "腰围": "84",
+              "臀围": "108",
+              "裤长": "48",
+              "裤内长": "22"
+            }
+          ],
+          "estimatedColumns": [
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30425",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士休闲运动服",
+          "男士休闲运动短裤"
+        ],
+        "englishTitle": "1pc Men'S Waffle Texture Casual Athletic Shorts, Drawstring Waistband Design, Made of Lightweight Fabric, with Multi-Functional Pockets, Sui",
+        "sku": "PL-D20-12",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "606558515777508",
+          "siteId": 15,
+          "weekSold": 4280,
+          "monthSold": 18519,
+          "weekSoldRate": 0.0021,
+          "minPrice": 6.9,
+          "updateTime": "2026-11-22T14:37:18.100+00:00",
+          "goodsNameEn": "1pc Men'S Waffle Texture Casual Athletic Shorts, Drawstring Waistband Design, Made of Lightweight Fabric, with Multi-Functional Pockets, Suitable for Daily Casual Wear, Running And Sports, Beach Or Outdoor Activities",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/690cd4b2-9c46-44a4-8404-b9d2e691b53d.jpg"
+        }
+      },
+      "category": "男装 > 短裤",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-13",
+    "title": "男士迷彩多袋工装裤",
+    "sourceImage": "images/13.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "605884457580890",
+      "siteId": 15,
+      "weekSold": 150,
+      "monthSold": 720,
+      "weekSoldRate": 20.4286,
+      "minPrice": 11.83,
+      "updateTime": "2026-11-08T04:00:49.655+00:00",
+      "goodsNameEn": "Men'S Cargo Pants Retro Street Trendy Camouflage Joggers, Multi-Pockets Elastic Waist Drawstring Closure Men'S Trousers, Suitable for Outings, Dates, Hiking, And Commuting",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/f3806365-f218-4139-8e15-464b5691900b.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士迷彩多袋工装裤 · POD演示 PL-D20-13",
+      "englishTitle": "Men'S Cargo Pants Retro Street Trendy Camouflage Joggers, Multi-Pockets Elastic Waist Drawstring Closure Men'S Trousers, Suitable for Outing",
+      "sku": "PL-D20-13",
+      "sellerSku": "PL-D20-13",
+      "description": "男士迷彩多袋工装裤。男士休闲单品。 展示样品。",
+      "price": "79.90",
+      "quantity": "0",
+      "weight": "0.42",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士工装裤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士迷彩多袋工装裤演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "腰围": "80",
+            "臀围": "104",
+            "裤长": "101",
+            "裤内长": "74"
+          },
+          {
+            "尺寸（国际）": "L",
+            "腰围": "84",
+            "臀围": "108",
+            "裤长": "102",
+            "裤内长": "75"
+          }
+        ],
+        "estimatedColumns": [
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "梭织",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士迷彩多袋工装裤演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "腰围": "80",
+              "臀围": "104",
+              "裤长": "101",
+              "裤内长": "74"
+            },
+            {
+              "尺寸（国际）": "L",
+              "腰围": "84",
+              "臀围": "108",
+              "裤长": "102",
+              "裤内长": "75"
+            }
+          ],
+          "estimatedColumns": [
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30476",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士工装裤"
+        ],
+        "englishTitle": "Men'S Cargo Pants Retro Street Trendy Camouflage Joggers, Multi-Pockets Elastic Waist Drawstring Closure Men'S Trousers, Suitable for Outing",
+        "sku": "PL-D20-13",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "605884457580890",
+          "siteId": 15,
+          "weekSold": 150,
+          "monthSold": 720,
+          "weekSoldRate": 20.4286,
+          "minPrice": 11.83,
+          "updateTime": "2026-11-08T04:00:49.655+00:00",
+          "goodsNameEn": "Men'S Cargo Pants Retro Street Trendy Camouflage Joggers, Multi-Pockets Elastic Waist Drawstring Closure Men'S Trousers, Suitable for Outings, Dates, Hiking, And Commuting",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/f3806365-f218-4139-8e15-464b5691900b.jpg"
+        }
+      },
+      "category": "男装 > 长裤 > 工装裤",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-14",
+    "title": "男士直筒加绒运动裤",
+    "sourceImage": "images/14.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "607539043356063",
+      "siteId": 15,
+      "weekSold": 4103,
+      "monthSold": 19511,
+      "weekSoldRate": -0.0607,
+      "minPrice": 9.6,
+      "updateTime": "2026-11-26T00:29:34.441+00:00",
+      "goodsNameEn": "Men'S Fashion Casual Athletic Running Trousers, Straight Cut, Fleece-Lined Warm, Double-Sided Letter Zipper Pockets, Elastic Drawstring Waistband, Perfect for Winter Wear, Ideal for Daily Sports And Outdoor Activities!",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/59f96eec-eece-49d5-b2c3-eb915422a346.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士直筒加绒运动裤 · POD演示 PL-D20-14",
+      "englishTitle": "Men'S Fashion Casual Athletic Running Trousers, Straight Cut, Fleece-Lined Warm, Double-Sided Letter Zipper Pockets, Elastic Drawstring Wais",
+      "sku": "PL-D20-14",
+      "sellerSku": "PL-D20-14",
+      "description": "男士直筒加绒运动裤。男士休闲单品。 展示样品。",
+      "price": "79.90",
+      "quantity": "0",
+      "weight": "0.42",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士休闲运动服 > 男士休闲运动长裤 > 男士运动长裤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士直筒加绒运动裤演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "腰围": "80",
+            "臀围": "104",
+            "裤长": "101",
+            "裤内长": "74"
+          },
+          {
+            "尺寸（国际）": "L",
+            "腰围": "84",
+            "臀围": "108",
+            "裤长": "102",
+            "裤内长": "75"
+          }
+        ],
+        "estimatedColumns": [
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "梭织",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士直筒加绒运动裤演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "腰围": "80",
+              "臀围": "104",
+              "裤长": "101",
+              "裤内长": "74"
+            },
+            {
+              "尺寸（国际）": "L",
+              "腰围": "84",
+              "臀围": "108",
+              "裤长": "102",
+              "裤内长": "75"
+            }
+          ],
+          "estimatedColumns": [
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30428",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士休闲运动服",
+          "男士休闲运动长裤",
+          "男士运动长裤"
+        ],
+        "englishTitle": "Men'S Fashion Casual Athletic Running Trousers, Straight Cut, Fleece-Lined Warm, Double-Sided Letter Zipper Pockets, Elastic Drawstring Wais",
+        "sku": "PL-D20-14",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "607539043356063",
+          "siteId": 15,
+          "weekSold": 4103,
+          "monthSold": 19511,
+          "weekSoldRate": -0.0607,
+          "minPrice": 9.6,
+          "updateTime": "2026-11-26T00:29:34.441+00:00",
+          "goodsNameEn": "Men'S Fashion Casual Athletic Running Trousers, Straight Cut, Fleece-Lined Warm, Double-Sided Letter Zipper Pockets, Elastic Drawstring Waistband, Perfect for Winter Wear, Ideal for Daily Sports And Outdoor Activities!",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/59f96eec-eece-49d5-b2c3-eb915422a346.jpg"
+        }
+      },
+      "category": "男装 > 长裤 > 长裤",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-15",
+    "title": "男士罗纹高领套头针织衫",
+    "sourceImage": "images/15.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "606956941077359",
+      "siteId": 15,
+      "weekSold": 868,
+      "weekSoldRate": 123,
+      "minPrice": 10.33,
+      "updateTime": "2026-11-23T05:42:13.406+00:00",
+      "goodsNameEn": "Men's High-neck Rib-knit Pullover, Slim-fit Long-sleeve Sweater, Solid-color Casual Base Layer Shirt, Suitable for Autumn and Winter Wear, for Outings, Daily Wear, and as an Inner Layer. Trendy Solid-color Cabled Brushed Long-sleeve T-shirt",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/743e6160-16a6-4eca-8e52-3f1f025b771e.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士罗纹高领套头针织衫 · POD演示 PL-D20-15",
+      "englishTitle": "Men's High-neck Rib-knit Pullover, Slim-fit Long-sleeve Sweater, Solid-color Casual Base Layer Shirt, Suitable for Autumn and Winter Wear, f",
+      "sku": "PL-D20-15",
+      "sellerSku": "PL-D20-15",
+      "description": "男士罗纹高领套头针织衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士毛衣 > 男装针织套头衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士罗纹高领套头针织衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款",
+          "领型": "圆领",
+          "袖长": "长袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士罗纹高领套头针织衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30334",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士毛衣",
+          "男装针织套头衫"
+        ],
+        "englishTitle": "Men's High-neck Rib-knit Pullover, Slim-fit Long-sleeve Sweater, Solid-color Casual Base Layer Shirt, Suitable for Autumn and Winter Wear, f",
+        "sku": "PL-D20-15",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "606956941077359",
+          "siteId": 15,
+          "weekSold": 868,
+          "weekSoldRate": 123,
+          "minPrice": 10.33,
+          "updateTime": "2026-11-23T05:42:13.406+00:00",
+          "goodsNameEn": "Men's High-neck Rib-knit Pullover, Slim-fit Long-sleeve Sweater, Solid-color Casual Base Layer Shirt, Suitable for Autumn and Winter Wear, for Outings, Daily Wear, and as an Inner Layer. Trendy Solid-color Cabled Brushed Long-sleeve T-shirt",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/743e6160-16a6-4eca-8e52-3f1f025b771e.jpg"
+        }
+      },
+      "category": "男装 > 毛衣&针织",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-16",
+    "title": "男士几何印花短袖Polo衫",
+    "sourceImage": "images/16.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "601099515620797",
+      "siteId": 15,
+      "weekSold": 82,
+      "monthSold": 89,
+      "weekSoldRate": 26.3333,
+      "minPrice": 9.99,
+      "updateTime": "2026-11-19T06:25:48.042+00:00",
+      "goodsNameEn": "Men'S Stylish Black & Golden Geometric Pattern Short Sleeve Polo Shirt - Casual Summer Wear, Regular Fit, Breathable Fabric, Perfect for Casual Attire, Summer Casual Wear | Geometric Pattern Shirt | Comfortable Fit",
+      "thumbnail": "https://img.kwcdn.com/product/Fancyalgo/VirtualModelMatting/7aef4cb768445b648fc2fa01aa4f4857.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士几何印花短袖Polo衫 · POD演示 PL-D20-16",
+      "englishTitle": "Men'S Stylish Black & Golden Geometric Pattern Short Sleeve Polo Shirt - Casual Summer Wear, Regular Fit, Breathable Fabric, Perfect for Cas",
+      "sku": "PL-D20-16",
+      "sellerSku": "PL-D20-16",
+      "description": "男士几何印花短袖Polo衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男装上衣、T恤、衬衫 > 男装Polo衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "袖长": "短袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士几何印花短袖Polo衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "22"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "23"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款",
+          "领型": "翻领",
+          "袖长": "短袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士几何印花短袖Polo衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "22"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "23"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30472",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男装上衣、T恤、衬衫",
+          "男装Polo衫"
+        ],
+        "englishTitle": "Men'S Stylish Black & Golden Geometric Pattern Short Sleeve Polo Shirt - Casual Summer Wear, Regular Fit, Breathable Fabric, Perfect for Cas",
+        "sku": "PL-D20-16",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "601099515620797",
+          "siteId": 15,
+          "weekSold": 82,
+          "monthSold": 89,
+          "weekSoldRate": 26.3333,
+          "minPrice": 9.99,
+          "updateTime": "2026-11-19T06:25:48.042+00:00",
+          "goodsNameEn": "Men'S Stylish Black & Golden Geometric Pattern Short Sleeve Polo Shirt - Casual Summer Wear, Regular Fit, Breathable Fabric, Perfect for Casual Attire, Summer Casual Wear | Geometric Pattern Shirt | Comfortable Fit",
+          "thumbnail": "https://img.kwcdn.com/product/Fancyalgo/VirtualModelMatting/7aef4cb768445b648fc2fa01aa4f4857.jpg"
+        }
+      },
+      "category": "男装 > 上衣 > Polo衫",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "短袖"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-17",
+    "title": "男士商务休闲Polo衫",
+    "sourceImage": "images/17.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "601100000906509",
+      "siteId": 15,
+      "weekSold": 91,
+      "monthSold": 105,
+      "weekSoldRate": 17.2,
+      "minPrice": 6.43,
+      "updateTime": "2026-11-19T02:03:00.432+00:00",
+      "goodsNameEn": "Men'S Casual Stylish Business Polo Shirt, a Easy And Fashionable Button Polo Shirt for Men",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/4b4ecb1d-c02c-4139-a101-97ef02cb590c.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士商务休闲Polo衫 · POD演示 PL-D20-17",
+      "englishTitle": "Men'S Casual Stylish Business Polo Shirt, a Easy And Fashionable Button Polo Shirt for Men",
+      "sku": "PL-D20-17",
+      "sellerSku": "PL-D20-17",
+      "description": "男士商务休闲Polo衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男装上衣、T恤、衬衫 > 男装Polo衫",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "袖长": "短袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "sleeveEvidence": "短袖依据为本地演示款背面图和演示衣袖测量。极鲸云主图为折叠状态，来源款袖长未确认。"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士商务休闲Polo衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "22"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "23"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款",
+          "领型": "翻领",
+          "袖长": "短袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士商务休闲Polo衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "22"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "23"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30472",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男装上衣、T恤、衬衫",
+          "男装Polo衫"
+        ],
+        "englishTitle": "Men'S Casual Stylish Business Polo Shirt, a Easy And Fashionable Button Polo Shirt for Men",
+        "sku": "PL-D20-17",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "601100000906509",
+          "siteId": 15,
+          "weekSold": 91,
+          "monthSold": 105,
+          "weekSoldRate": 17.2,
+          "minPrice": 6.43,
+          "updateTime": "2026-11-19T02:03:00.432+00:00",
+          "goodsNameEn": "Men'S Casual Stylish Business Polo Shirt, a Easy And Fashionable Button Polo Shirt for Men",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/4b4ecb1d-c02c-4139-a101-97ef02cb590c.jpg"
+        }
+      },
+      "category": "男装 > 上衣 > Polo衫",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "短袖"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-18",
+    "title": "男士飞行工装夹克",
+    "sourceImage": "images/18.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "607484282525268",
+      "siteId": 15,
+      "weekSold": 147,
+      "weekSoldRate": 20,
+      "minPrice": 27.65,
+      "updateTime": "2026-11-23T21:28:27.633+00:00",
+      "goodsNameEn": "Men's Flight Workwear Jacket, Spring Autumn Winter Outdoor Casual Fashion, Comfortable Solid Color Multi-Pocket Functional Flight Jacket Top, Streetwear Brand Men's Outerwear",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/3f7c8db5-ec65-4c0d-a7c3-4808bee67dd3.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士飞行工装夹克 · POD演示 PL-D20-18",
+      "englishTitle": "Men's Flight Workwear Jacket, Spring Autumn Winter Outdoor Casual Fashion, Comfortable Solid Color Multi-Pocket Functional Flight Jacket Top",
+      "sku": "PL-D20-18",
+      "sellerSku": "PL-D20-18",
+      "description": "男士飞行工装夹克。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士外套 > 男士运动装和功能夹克 > 男士运动型夹克",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士飞行工装夹克演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "62"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "63"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "梭织",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款",
+          "领型": "圆领",
+          "袖长": "长袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士飞行工装夹克演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "62"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "63"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30388",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士外套",
+          "男士运动装和功能夹克",
+          "男士运动型夹克"
+        ],
+        "englishTitle": "Men's Flight Workwear Jacket, Spring Autumn Winter Outdoor Casual Fashion, Comfortable Solid Color Multi-Pocket Functional Flight Jacket Top",
+        "sku": "PL-D20-18",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "607484282525268",
+          "siteId": 15,
+          "weekSold": 147,
+          "weekSoldRate": 20,
+          "minPrice": 27.65,
+          "updateTime": "2026-11-23T21:28:27.633+00:00",
+          "goodsNameEn": "Men's Flight Workwear Jacket, Spring Autumn Winter Outdoor Casual Fashion, Comfortable Solid Color Multi-Pocket Functional Flight Jacket Top, Streetwear Brand Men's Outerwear",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/3f7c8db5-ec65-4c0d-a7c3-4808bee67dd3.jpg"
+        }
+      },
+      "category": "男装 > 外套，风衣&马甲 > 外套",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-19",
+    "title": "男士几何沙滩运动短裤",
+    "sourceImage": "images/19.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "607094547787053",
+      "siteId": 15,
+      "weekSold": 60,
+      "monthSold": 240,
+      "weekSoldRate": 7.5714,
+      "minPrice": 19.62,
+      "updateTime": "2026-11-05T10:19:16.084+00:00",
+      "goodsNameEn": "Men'S Beach Shorts, Casual Athletic Shorts, Quick-Dry Breathable with Elastic Waist Drawstring, Minimalist Geometric Style Hiking Print, Outdoor Techwear Style, Beach Vacation Daily Street Summer Shorts Swimming Pool Summer Beach",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/8808888a-3b71-4c8f-855b-424a2ffd80cb.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士几何沙滩运动短裤 · POD演示 PL-D20-19",
+      "englishTitle": "Men'S Beach Shorts, Casual Athletic Shorts, Quick-Dry Breathable with Elastic Waist Drawstring, Minimalist Geometric Style Hiking Print, Out",
+      "sku": "PL-D20-19",
+      "sellerSku": "PL-D20-19",
+      "description": "男士几何沙滩运动短裤。男士休闲单品。 展示样品。",
+      "price": "79.90",
+      "quantity": "0",
+      "weight": "0.42",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男士休闲运动服 > 男士休闲运动短裤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士几何沙滩运动短裤演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "腰围": "80",
+            "臀围": "104",
+            "裤长": "47",
+            "裤内长": "21"
+          },
+          {
+            "尺寸（国际）": "L",
+            "腰围": "84",
+            "臀围": "108",
+            "裤长": "48",
+            "裤内长": "22"
+          }
+        ],
+        "estimatedColumns": [
+          "腰围",
+          "臀围",
+          "裤长",
+          "裤内长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "梭织",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士几何沙滩运动短裤演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "腰围": "80",
+              "臀围": "104",
+              "裤长": "47",
+              "裤内长": "21"
+            },
+            {
+              "尺寸（国际）": "L",
+              "腰围": "84",
+              "臀围": "108",
+              "裤长": "48",
+              "裤内长": "22"
+            }
+          ],
+          "estimatedColumns": [
+            "腰围",
+            "臀围",
+            "裤长",
+            "裤内长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30425",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男士休闲运动服",
+          "男士休闲运动短裤"
+        ],
+        "englishTitle": "Men'S Beach Shorts, Casual Athletic Shorts, Quick-Dry Breathable with Elastic Waist Drawstring, Minimalist Geometric Style Hiking Print, Out",
+        "sku": "PL-D20-19",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "607094547787053",
+          "siteId": 15,
+          "weekSold": 60,
+          "monthSold": 240,
+          "weekSoldRate": 7.5714,
+          "minPrice": 19.62,
+          "updateTime": "2026-11-05T10:19:16.084+00:00",
+          "goodsNameEn": "Men'S Beach Shorts, Casual Athletic Shorts, Quick-Dry Breathable with Elastic Waist Drawstring, Minimalist Geometric Style Hiking Print, Outdoor Techwear Style, Beach Vacation Daily Street Summer Shorts Swimming Pool Summer Beach",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/8808888a-3b71-4c8f-855b-424a2ffd80cb.jpg"
+        }
+      },
+      "category": "男装 > 短裤",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶"
+        }
+      }
+    }
+  },
+  {
+    "id": "PL-D20-20",
+    "title": "男士拼色半拉链长袖衫",
+    "sourceImage": "images/20.jpg",
+    "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+    "snapshot": {
+      "goodsId": "601099542735560",
+      "siteId": 15,
+      "weekSold": 65,
+      "monthSold": 85,
+      "weekSoldRate": 8.2857,
+      "minPrice": 13.89,
+      "updateTime": "2026-11-19T02:02:51.164+00:00",
+      "goodsNameEn": "Men's Color-Block Half-Open Collar Zip-Up Shirt, Spring/Autumn Casual Long-Sleeve Patchwork T-Shirt",
+      "thumbnail": "https://img.kwcdn.com/product/fancy/0936c0df-79a7-4262-8e04-5c0eda1fc0b9.jpg"
+    },
+    "product": {
+      "schemaVersion": 1,
+      "productFamily": "apparel",
+      "title": "男士拼色半拉链长袖衫 · POD演示 PL-D20-20",
+      "englishTitle": "Men's Color-Block Half-Open Collar Zip-Up Shirt, Spring/Autumn Casual Long-Sleeve Patchwork T-Shirt",
+      "sku": "PL-D20-20",
+      "sellerSku": "PL-D20-20",
+      "description": "男士拼色半拉链长袖衫。男士休闲单品。 展示样品。",
+      "price": "69.90",
+      "quantity": "0",
+      "weight": "0.46",
+      "length": "33",
+      "width": "26",
+      "height": "5",
+      "daysToShip": 1,
+      "brand": "NoBrand",
+      "sourceCategory": "服装、鞋靴和珠宝饰品 > 男士时尚 > 男装 > 男装上衣、T恤、衬衫 > 男装T恤",
+      "attributes": {
+        "品牌": "NoBrand",
+        "材质": "涤纶",
+        "适用人群": "男士",
+        "袖长": "长袖"
+      },
+      "testFixture": {
+        "draftOnly": true,
+        "note": "商品编号、报价、库存、材质、克重、包装、成衣测量及人体尺码区间均为演示规格。",
+        "source": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成"
+      },
+      "sizes": [
+        "M",
+        "L"
+      ],
+      "sizeChart": {
+        "name": "男士拼色半拉链长袖衫演示规格",
+        "unit": "cm",
+        "columns": [
+          "尺寸（国际）",
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "rows": [
+          {
+            "尺寸（国际）": "M",
+            "胸围": "108",
+            "上衣长度": "68",
+            "肩宽": "45",
+            "袖长": "22"
+          },
+          {
+            "尺寸（国际）": "L",
+            "胸围": "112",
+            "上衣长度": "70",
+            "肩宽": "46",
+            "袖长": "23"
+          }
+        ],
+        "estimatedColumns": [
+          "胸围",
+          "上衣长度",
+          "肩宽",
+          "袖长"
+        ],
+        "body": {
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": [
+                92,
+                96
+              ],
+              "腰围": [
+                76,
+                80
+              ],
+              "臀围": [
+                94,
+                98
+              ],
+              "身高": [
+                168,
+                174
+              ]
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": [
+                96,
+                100
+              ],
+              "腰围": [
+                80,
+                84
+              ],
+              "臀围": [
+                98,
+                102
+              ],
+              "身高": [
+                172,
+                178
+              ]
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "腰围",
+            "臀围",
+            "身高"
+          ]
+        }
+      },
+      "temu": {
+        "attributes": {
+          "材质": "聚酯纤维",
+          "面料": "微弹",
+          "是否透明": "否",
+          "适用人群": "男士",
+          "版型": "常规",
+          "风格": "休闲",
+          "季节": "四季",
+          "护理说明": "可机洗且不可干洗",
+          "织造方式": "针织(含钩织、毛织面料)",
+          "里料纹理": "无里料/无内衬",
+          "面料克重1": "220",
+          "面料纹理1": "光面",
+          "长度": "常规款",
+          "领型": "圆领",
+          "袖长": "长袖"
+        },
+        "composition": [
+          {
+            "material": "聚酯纤维",
+            "percent": "100"
+          }
+        ],
+        "sizes": [
+          "M",
+          "L"
+        ],
+        "sizeSystem": "欧美尺码",
+        "sizeChart": {
+          "name": "男士拼色半拉链长袖衫演示规格",
+          "unit": "cm",
+          "columns": [
+            "尺寸（国际）",
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "rows": [
+            {
+              "尺寸（国际）": "M",
+              "胸围": "108",
+              "上衣长度": "68",
+              "肩宽": "45",
+              "袖长": "22"
+            },
+            {
+              "尺寸（国际）": "L",
+              "胸围": "112",
+              "上衣长度": "70",
+              "肩宽": "46",
+              "袖长": "23"
+            }
+          ],
+          "estimatedColumns": [
+            "胸围",
+            "上衣长度",
+            "肩宽",
+            "袖长"
+          ],
+          "body": {
+            "unit": "cm",
+            "columns": [
+              "尺寸（国际）",
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ],
+            "rows": [
+              {
+                "尺寸（国际）": "M",
+                "胸围": [
+                  92,
+                  96
+                ],
+                "腰围": [
+                  76,
+                  80
+                ],
+                "臀围": [
+                  94,
+                  98
+                ],
+                "身高": [
+                  168,
+                  174
+                ]
+              },
+              {
+                "尺寸（国际）": "L",
+                "胸围": [
+                  96,
+                  100
+                ],
+                "腰围": [
+                  80,
+                  84
+                ],
+                "臀围": [
+                  98,
+                  102
+                ],
+                "身高": [
+                  172,
+                  178
+                ]
+              }
+            ],
+            "estimatedColumns": [
+              "胸围",
+              "腰围",
+              "臀围",
+              "身高"
+            ]
+          }
+        },
+        "site": "美国站",
+        "categoryId": "30469",
+        "categoryPath": [
+          "服装、鞋靴和珠宝饰品",
+          "男士时尚",
+          "男装",
+          "男装上衣、T恤、衬衫",
+          "男装T恤"
+        ],
+        "englishTitle": "Men's Color-Block Half-Open Collar Zip-Up Shirt, Spring/Autumn Casual Long-Sleeve Patchwork T-Shirt",
+        "sku": "PL-D20-20",
+        "origin": {
+          "country": "中国大陆",
+          "region": "浙江省"
+        },
+        "sensitiveAttribute": "否",
+        "manufacturingLocation": "中国大陆",
+        "handlingTime": "1个工作日内发货",
+        "skuClassification": "单品"
+      },
+      "marketResearch": {
+        "provider": "demo",
+        "provenance": "德国站极鲸云历史选品快照；同款演示商品图片由方舟 AI 参考原图生成",
+        "snapshot": {
+          "goodsId": "601099542735560",
+          "siteId": 15,
+          "weekSold": 65,
+          "monthSold": 85,
+          "weekSoldRate": 8.2857,
+          "minPrice": 13.89,
+          "updateTime": "2026-11-19T02:02:51.164+00:00",
+          "goodsNameEn": "Men's Color-Block Half-Open Collar Zip-Up Shirt, Spring/Autumn Casual Long-Sleeve Patchwork T-Shirt",
+          "thumbnail": "https://img.kwcdn.com/product/fancy/0936c0df-79a7-4262-8e04-5c0eda1fc0b9.jpg"
+        }
+      },
+      "category": "男装 > 连帽衣&卫衣 > 卫衣",
+      "shopee": {
+        "attributes": {
+          "品牌": "NoBrand",
+          "材质": "涤纶",
+          "袖长": "长袖",
+          "加大码": "否"
+        }
+      }
+    }
+  }
+]

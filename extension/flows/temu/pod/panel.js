@@ -1,3 +1,5 @@
+import { loadDemoProducts } from "../hosted/demo.js";
+import { mugViews, isMug } from "./drinkware.js";
 import { requireHostUrl } from "../../../lib/optional-permissions.js";
 import { geekbiSettingsKey, geekbiConfigured } from "../../../integrations/geekbi/client.js";
 import { requestGeekbi } from "../../../integrations/geekbi/runtime.js";
@@ -5,8 +7,7 @@ import { europeanSites, sourcingParams, imageSearchParams, normalizeCandidates, 
   candidateReviewPrompt, imageCheckPrompt, readPodCdn, resizePodImage, podImageData, productForCandidate, saveCandidate, mapPodJobs } from "./service.js";
 import { generatePodImage, imageChoices, podImagePreference, resolvePodImageModel } from "./image-model.js";
 import { readPodDirectory, saveArtwork, saveProductKit } from "./directory.js";
-import { createKit, estimatedPodProgress, kitTasks, kitViews, makeKitPlan, runKitTasks } from "./product-kit.js";
-import { resolveSizeChartModel } from "../../../lib/size-chart.mjs";
+import { createKit, estimatedPodProgress, kitComplete, kitOptions, kitTasks, kitViews, kitVisionModel, makeKitPlan, runKitTasks } from "./product-kit.js";
 
 function el(tag, label, className) {
   const node = document.createElement(tag);
@@ -95,7 +96,7 @@ export function bindTemuPod({ getSettings, onBack }) {
       <p class="hint" data-part="connection"></p>
       <section data-part="market">
         <form class="pod-form" data-part="search">
-          <label class="field">男装关键词<input name="keyword" list="pod-keywords" type="search" required maxlength="140" value="men's hoodie"></label>
+          <label class="field">商品关键词<input name="keyword" list="pod-keywords" type="search" required maxlength="140" value="men's hoodie"></label>
           <datalist id="pod-keywords"></datalist>
           <div class="pod-grid">
             <label class="field">站点<select name="site" aria-label="欧洲站点"></select></label>
@@ -103,7 +104,8 @@ export function bindTemuPod({ getSettings, onBack }) {
             <label class="field">最低周销量<input name="weekSoldMin" type="number" min="0" value="1"></label>
             <label class="field">最低周增长率（%）<input name="growth" type="number" step="any" placeholder="不限"></label>
           </div>
-          <button type="submit" class="primary" data-part="searchButton">搜索商品</button>
+          <div class="pod-actions"><button type="submit" class="primary" data-part="searchButton">搜索商品</button>
+            <button type="button" class="secondary" data-part="marketDemo">载入样品</button></div>
         </form>
         <div class="pod-section-heading"><h3 data-part="resultsTitle">候选商品</h3><span data-part="resultCount"></span></div>
         <div class="pod-actions">
@@ -114,9 +116,11 @@ export function bindTemuPod({ getSettings, onBack }) {
       </section>
       <section data-part="directory" hidden>
         <div class="pod-actions"><button type="button" class="secondary" data-part="choose">选择商品目录</button>
+          <button type="button" class="secondary" data-part="loadDemo">载入样品 · 20 件</button>
           <span data-part="directoryName" class="hint">未选择</span></div>
         <div class="pod-form">
           <label class="field">富图模型<select data-part="models"></select></label>
+          <p class="hint" data-part="visionModel" hidden></p>
           <div class="pod-reference" data-part="reference"></div>
           <label class="field">编辑方式<select data-part="mode"><option value="print">新增或替换印花</option><option value="plain">去掉印花，生成纯色底图</option><option value="kit">生成商品套图与 SKC</option></select></label>
           <label class="field" data-part="strengthField">印花裂变幅度<select data-part="strength"><option value="standard">标准 · 保留原印花构图</option><option value="advanced">进阶 · 重新设计印花</option></select></label>
@@ -138,7 +142,7 @@ export function bindTemuPod({ getSettings, onBack }) {
             <label class="field" data-part="baseColorField" hidden>底图颜色（可选）
               <input data-part="baseColor" maxlength="12" placeholder="例如黑色"></label>
             <label class="field" data-part="designField">印花（逗号分隔，可选）
-              <input data-part="kitDesigns" maxlength="360" placeholder="留空按原图微调；填写后按指定主题改印花"></label>
+              <input data-part="kitDesigns" maxlength="360" placeholder="留空由 AI 看图决定是否调整印花"></label>
             <label class="field">尺码（无尺码表时使用，可选）
               <input data-part="kitSizes" maxlength="150" placeholder="沿用商品尺码，缺失时默认 S、M、L、XL"></label>
           </div>
@@ -174,6 +178,20 @@ export function bindTemuPod({ getSettings, onBack }) {
     if (!photo || typeof photo === "string") return photo;
     if (!previews.has(photo)) previews.set(photo, URL.createObjectURL(photo));
     return previews.get(photo);
+  }
+
+  function releasePreview(photo) {
+    if (previews.has(photo)) {
+      URL.revokeObjectURL(previews.get(photo));
+      previews.delete(photo);
+    }
+  }
+
+  function releaseKitPreviews(kit) {
+    if (!kit) return;
+    for (const photo of [...Object.values(kit.photos), ...kit.variants.flatMap(variant => Object.values(variant.photos))]) {
+      releasePreview(photo);
+    }
   }
 
   function magnify(items) {
@@ -236,10 +254,17 @@ export function bindTemuPod({ getSettings, onBack }) {
     if (preferred) search.elements.site.value = String(preferred.siteId);
   }
 
-  function activeModel() {
+  let displayedSettings = {};
+
+  function showVisionModel(model) {
+    find("visionModel").textContent = model?.model ? `图案识别模型 · ${model.model}`
+      : "图案识别模型未配置，请在 PageLens 设置中选择支持看图的模型。";
+  }
+
+  function activeModel(settings = displayedSettings) {
     const value = find("models").value;
     const ref = value ? JSON.parse(value) : null;
-    return resolvePodImageModel(getSettings(), ref);
+    return resolvePodImageModel(settings, ref);
   }
 
   function refreshLimits() {
@@ -248,6 +273,7 @@ export function bindTemuPod({ getSettings, onBack }) {
     find("save").disabled = busy || !candidates.some(candidate => candidate.selected);
     find("generate").disabled = busy || !local.some(item => item.selected) || !activeModel()?.model;
     find("choose").disabled = busy;
+    find("marketDemo").disabled = busy;
   }
 
   async function execute(start, task, success) {
@@ -263,11 +289,11 @@ export function bindTemuPod({ getSettings, onBack }) {
     } finally { busy = false; render(); }
   }
 
-  async function trackGeneration(label, tasks, run) {
+  async function trackGeneration(label, tasks, run, expectedMs) {
     const running = new Map();
     let done = 0;
     const update = () => {
-      const percent = estimatedPodProgress(done, [...running.values()], tasks.length, Date.now());
+      const percent = estimatedPodProgress(done, [...running.values()], tasks.length, Date.now(), expectedMs);
       find("progress").value = percent;
       find("progressText").textContent = `${label} · 预计 ${percent}% · 已处理 ${done}/${tasks.length}`;
     };
@@ -284,20 +310,22 @@ export function bindTemuPod({ getSettings, onBack }) {
     finally { clearInterval(timer); find("progressArea").hidden = true; }
   }
 
-  function listSearch(data, site, origin, cached) {
-    candidates = normalizeCandidates(data.list, site).map(item => ({ ...item, selected: true }));
+  function listSearch(data, site, origin, cached, mug = false) {
+    const rows = normalizeCandidates(data.list, site, { mensOnly: !mug });
+    candidates = (mug ? rows.filter(item => isMug(undefined, item.title + " " + item.categories)) : rows)
+      .map(item => ({ ...item, selected: true }));
     searchLabel = origin;
     switchView("market");
-    return `${cached ? "已读缓存" : "已查询"} · 本页 ${data.list?.length || 0} 条，筛出 ${candidates.length} 条男装候选。`;
+    return `${cached ? "已读缓存" : "已查询"} · 本页 ${data.list?.length || 0} 条，筛出 ${candidates.length} 条${mug ? "马克杯" : "男装"}候选。`;
   }
 
-  function photoSearch(photo, label) {
+  function photoSearch(photo, label, item) {
     return execute("正在准备图搜…", async () => {
       await loadSites();
       const site = selectedSite();
       const { data, cached } = await requestGeekbi("image", imageSearchParams(site.siteId),
         await podImageData(await resizePodImage(photo)));
-      return listSearch(data, site, `图搜 · ${label}`, cached);
+      return listSearch(data, site, `图搜 · ${label}`, cached, isMug(item?.product, item?.name || label));
     });
   }
 
@@ -381,7 +409,8 @@ export function bindTemuPod({ getSettings, onBack }) {
         ? [find("referenceNotes").value.trim()]
         : [...new Set(find("themes").value.split(/\n/u).map(value => value.trim()).filter(Boolean))].slice(0, 5);
       if (!themes.length) throw new Error("请选择一个市场印花参考，或输入原创印花主题。");
-      const model = activeModel();
+      const settings = await getSettings();
+      const model = activeModel(settings);
       const strength = find("strength").value;
       await requirePodHost(model.baseUrl);
       const referencePhoto = trend?.photo;
@@ -390,10 +419,10 @@ export function bindTemuPod({ getSettings, onBack }) {
         weekSoldRate: trend.raw.weekSoldRate, url: trend.url || productForCandidate(trend).source.url,
       } : undefined;
       const tasks = items.flatMap(item => themes.map(theme => ({ run: async () => {
-        const photo = await generatePodImage(model, await resizePodImage(item.photo), theme, mode, { strength, referencePhoto });
+        const photo = await generatePodImage(model, await resizePodImage(item.photo), theme, mode, { strength, referencePhoto, mug: isMug(item.product, item.name) });
         const artwork = { photo, theme: theme || "参考图富图", model: model.model, approved: false, evidence, referencePhoto };
         item.artworks.push(artwork);
-        try { artwork.check = await compare(item, artwork); }
+        try { artwork.check = await compare(item, artwork, settings); }
         catch (error) { artwork.error = error.message; }
         return artwork;
       } })));
@@ -404,26 +433,50 @@ export function bindTemuPod({ getSettings, onBack }) {
   }
   function generateKits(items, retry = false) {
     return execute(retry ? "正在重试未完成素材…" : "正在准备商品套图…", async () => {
-      const model = activeModel();
+      const settings = await getSettings();
+      displayedSettings = settings;
+      const vision = kitVisionModel(settings);
+      showVisionModel(vision);
+      const model = activeModel(settings);
       await requirePodHost(model.baseUrl);
-      const settings = getSettings();
-      const vision = resolveSizeChartModel(settings) ?? settings.text;
-      const plan = retry ? null : makeKitPlan({
+      const options = retry ? null : kitOptions({
         source: find("sourceView").value, count: Number(find("skcCount").value),
         recolor: find("recolor").checked, redesign: find("redesign").checked,
         originalColor: find("baseColor").value, colorList: find("kitColors").value,
         designList: find("kitDesigns").value, sizeList: find("kitSizes").value,
       });
-      if (vision?.baseUrl) await requireHostUrl(vision.baseUrl, { interactive: false });
+      if (vision?.baseUrl) {
+        const denied = await requireHostUrl(vision.baseUrl);
+        if (denied) throw new Error(denied);
+      }
+      if (!retry) for (const item of items) {
+        releaseKitPreviews(item.kit);
+        item.kit = null;
+        item.kitOptions = options;
+      }
+      const pending = items.filter(item => !item.kit);
+      if (pending.length) {
+        for (const item of pending) delete item.kitError;
+        renderLocal();
+        setStatus("");
+        const analysisTasks = pending.map(item => ({ run: async () => {
+          item.kit = createKit(item, await makeKitPlan(item, settings, item.kitOptions));
+        } }));
+        const plans = await trackGeneration("正在识别原图印花和配色", analysisTasks,
+          tracked => mapPodJobs(tracked, 3, task => task.run()), 30000);
+        plans.forEach(({ error }, index) => { pending[index].kitError = error; });
+        renderLocal();
+      }
       const tasks = items.flatMap(item => {
-        if (!retry) item.kit = createKit(item, plan);
+        if (!item.kit) return [];
         item.kit.reviewed = false;
         return kitTasks(item, item.kit, model, settings);
       });
-      if (!tasks.length) return "图片和尺码表都已生成。";
+      const analysisFailures = items.filter(item => !item.kit).length;
+      if (!tasks.length) return analysisFailures ? "图案分析失败，请重试。" : "图片和尺码表都已生成。";
       const results = await trackGeneration("生成套图与尺码", tasks, runKitTasks);
       const failed = results.filter(result => result.error).length;
-      return `已处理 ${items.length} 件商品 · 完成 ${results.length - failed}/${results.length} 项${failed ? ` · ${failed} 项待重试` : " · 请核对套图与尺码"}。`;
+      return `已处理 ${items.length} 件商品 · 完成 ${results.length - failed}/${results.length} 项${analysisFailures ? ` · ${analysisFailures} 件图案分析失败` : ""}${failed ? ` · ${failed} 项待重试` : " · 请核对套图与尺码"}。`;
     });
   }
 
@@ -447,32 +500,48 @@ export function bindTemuPod({ getSettings, onBack }) {
     return execute("请选择套图保存目录…", async () => {
       const folder = await window.showDirectoryPicker({ id: "pagelens-pod-output", mode: "readwrite" });
       const name = await saveProductKit(folder, item, item.kit);
-      return `已保存到 ${folder.name}/${name}。${item.kit.size ? "" : "尺码表仍待补充。"}`;
+      return `已保存到 ${folder.name}/${name}。${item.kit.size || item.kit.plan.family === "mug" ? "" : "尺码表仍待补充。"}`;
     });
   }
 
   function renderKit(item) {
     const kit = item.kit;
+    const mug = kit.plan.family === "mug";
+    const views = mug ? mugViews : kitViews;
     const area = el("div", null, "pod-artwork");
     area.append(el("strong", "商品套图"));
     const images = el("div", null, "pod-kit-photos");
-    for (const [key, label] of Object.entries(kitViews)) {
+    for (const [key, label] of Object.entries(views)) {
       const tile = el("figure");
       tile.append(thumb(kit.photos[key], label, undefined, true), el("figcaption", label));
       images.append(tile);
     }
     area.append(images, el("strong", `SKC · ${kit.variants.length} 款`));
-    const variants = el("div", null, "pod-kit-photos");
+    const variants = el("div", null, "pod-kit-variants");
     for (const variant of kit.variants) {
-      const tile = el("figure");
-      const name = el("figcaption", variant.label);
-      name.title = variant.label;
-      tile.append(thumb(variant.photo, variant.label, undefined, true), name);
-      variants.append(tile);
+      const group = el("section");
+      const name = el("strong", variant.label);
+      const mode = { original: "原款", color_only: "只改颜色", print_only: "只改印花", color_and_print: "改色与印花" }[variant.mode];
+      group.append(name, el("p", mode, "hint"));
+      const gallery = el("div", null, "pod-kit-photos");
+      const photos = variant.mode === "original" ? kit.photos : variant.photos;
+      for (const [key, label] of Object.entries(views)) {
+        const tile = el("figure");
+        const photoLabel = `${variant.label} · ${label}`;
+        tile.append(thumb(photos[key], photoLabel, undefined, true), el("figcaption", label));
+        gallery.append(tile);
+      }
+      group.append(gallery);
+      variants.append(group);
     }
-    area.append(variants, el("p", "除 SKC 主图外，其余三张共用原款图。生成的未见角度及细节需对照实物。", "hint"));
+    const analysis = el("details");
+    const { coverage, evidence, unknown } = kit.plan.analysis;
+    const coverageLabel = { repeating: "环绕重复", localized: "局部图案", panelled: "分片拼色或印花", solid: "纯色", uncertain: "待确认" }[coverage];
+    analysis.append(el("summary", `原图印花 · ${coverageLabel}`), el("p", evidence));
+    if (unknown) analysis.append(el("p", unknown, "hint"));
+    area.append(variants, analysis, el("p", "生成的未见角度及细节需对照实物。", "hint"));
     if (new Set(kit.variants.map(variant => variant.color)).size !== kit.variants.length) {
-      area.append(el("p", "同色印花保留为独立 SKC。Temu 类目若要求色值唯一，试填时需先为这些款式分配不同的有效规格。", "hint"));
+      area.append(el("p", "同色印花保留为独立 SKC。Temu 类目若要求色值唯一，填写规格时需先为这些款式分配不同的有效规格。", "hint"));
     }
     if (kit.size) {
       const details = el("details");
@@ -499,26 +568,26 @@ export function bindTemuPod({ getSettings, onBack }) {
         updateSave();
       }));
       area.append(details);
-    } else area.append(el("p", "尺码表待补充。", "hint"));
-    for (const [key, error] of Object.entries(kit.errors)) area.append(el("p", `${kitViews[key] || (key === "size" ? "尺码表" : key.toUpperCase())} · ${error}`, "hint"));
+    } else if (!mug) area.append(el("p", "尺码表待补充。", "hint"));
+    for (const [key, error] of Object.entries(kit.errors)) area.append(el("p", `${views[key] || (key === "size" ? "尺码表" : key.toUpperCase())} · ${error}`, "hint"));
     const controls = el("div", null, "pod-actions");
-    const complete = Object.keys(kitViews).every(key => kit.photos[key]) && kit.variants.every(variant => variant.photo);
+    const complete = kitComplete(kit);
     const save = iconAction("save", "保存商品套图", () => void saveKit(item), { primary: true });
     const updateSave = () => { save.disabled = busy || !complete || !kit.reviewed || kit.size?.source === "estimated" && !kit.sizesReviewed; };
     updateSave();
     if (Object.keys(kit.errors).length) controls.append(action("重试缺项", () => void generateKits([item], true), { disabled: busy }));
-    controls.append(action("选择尺码图", () => chooseKitSize(item), { disabled: busy }));
+    if (!mug) controls.append(action("选择尺码图", () => chooseKitSize(item), { disabled: busy }));
     if (complete) controls.append(check("已核对套图", kit.reviewed, value => { kit.reviewed = value; updateSave(); }));
     controls.append(save);
     area.append(controls);
     return area;
   }
 
-  async function compare(item, artwork) {
+  async function compare(item, artwork, settings) {
     const sources = [item.photo, artwork.photo];
     if (artwork.referencePhoto) sources.push(artwork.referencePhoto);
     const photos = await Promise.all(sources.map(photo => resizePodImage(photo, 1050)));
-    return reviewPod(getSettings(), { prompt: imageCheckPrompt(artwork.theme, { hasReference: Boolean(artwork.referencePhoto) }), photos });
+    return reviewPod(settings ?? await getSettings(), { prompt: imageCheckPrompt(artwork.theme, { hasReference: Boolean(artwork.referencePhoto), mug: isMug(item.product, item.name) }), photos });
   }
 
   function checkExisting(item) {
@@ -563,7 +632,7 @@ export function bindTemuPod({ getSettings, onBack }) {
       }, true));
       const options = el("div", null, "pod-actions");
       options.append(iconAction("generate", "富图", () => void generate([item]), { disabled: busy || !activeModel()?.model }),
-        iconAction("search", "原图找同款", () => void photoSearch(item.photo, item.name), { disabled: busy || !providerReady }),
+        iconAction("search", "原图找同款", () => void photoSearch(item.photo, item.name, item), { disabled: busy || !providerReady }),
         iconAction("check", "检查已有图", () => checkExisting(item), { disabled: busy }));
       const evidence = item.product?.marketResearch;
       if (evidence?.site?.cnName && evidence.market?.goodsId) {
@@ -574,7 +643,16 @@ export function bindTemuPod({ getSettings, onBack }) {
         }), { disabled: busy }));
       }
       card.append(head, options);
+      if (evidence?.provider === "demo" && Number.isFinite(evidence.snapshot?.weekSold)) {
+        const snap = evidence.snapshot;
+        const metrics = [`周销量 ${format(snap.weekSold)}`];
+        if (Number.isFinite(snap.weekSoldRate)) metrics.push(`周增长 ${pct(snap.weekSoldRate)}`);
+        card.append(el("small", "历史快照 · " + metrics.join(" · "), "hint"));
+      }
       if (item.kit) card.append(renderKit(item));
+      else if (item.kitError) {
+        card.append(el("p", item.kitError, "hint"), action("重试图案分析", () => void generateKits([item], true), { disabled: busy }));
+      }
       for (const image of item.artworks) {
         const area = el("div", null, "pod-artwork");
         const title = el("div", null, "pod-card-head");
@@ -591,7 +669,7 @@ export function bindTemuPod({ getSettings, onBack }) {
           iconAction("check", "AI 复核", () => void execute("正在核对商品图…", async () => {
             image.check = await compare(item, image); image.error = "";
           }), { disabled: busy }),
-          iconAction("search", "富图找同款", () => void photoSearch(image.photo, image.theme), { disabled: busy || !providerReady }),
+          iconAction("search", "富图找同款", () => void photoSearch(image.photo, image.theme, item), { disabled: busy || !providerReady }),
           approval,
           iconAction("save", "保存", () => void saveArt(item, image), { disabled: busy || !image.approved, primary: true }));
         if (image.theme === "纯色底图") controls.append(iconAction("base", "用作新底图", () => {
@@ -622,10 +700,16 @@ export function bindTemuPod({ getSettings, onBack }) {
       reference.append(preview);
     } else reference.append(el("small", "可以在市场选品结果中指定一件参考款。"));
     const mode = find("mode").value;
+    const selected = local.filter(item => item.selected);
+    const allMugs = selected.length && selected.every(item => isMug(item.product, item.name));
+    for (const option of find("sourceView").options) option.textContent = (allMugs ? mugViews : kitViews)[option.value];
+    find("kitSizes").closest("label").hidden = Boolean(allMugs);
+    find("loadDemo").disabled = busy;
     for (const key of ["reference", "strengthField"]) find(key).hidden = mode !== "print";
     find("themesField").hidden = mode !== "print" || Boolean(styleReference);
     find("referenceNotesField").hidden = mode !== "print" || !styleReference;
     find("kitSettings").hidden = mode !== "kit";
+    find("visionModel").hidden = mode !== "kit";
     find("generate").textContent = mode === "kit" ? "批量生成商品套图" : "批量富图";
     find("colorField").hidden = !find("recolor").checked;
     find("baseColorField").hidden = find("recolor").checked;
@@ -650,14 +734,15 @@ export function bindTemuPod({ getSettings, onBack }) {
       const site = selectedSite();
       const fields = Object.fromEntries(new FormData(search));
       const { data, cached } = await requestGeekbi("search", sourcingParams({ ...fields, siteId: site.siteId }));
-      return listSearch(data, site, `关键词 · ${fields.keyword}`, cached);
+      return listSearch(data, site, `关键词 · ${fields.keyword}`, cached, isMug(undefined, fields.keyword));
     });
   };
-  find("analyze").onclick = () => void execute("正在分析男装主图…", async () => {
+  find("analyze").onclick = () => void execute("正在分析商品主图…", async () => {
     const selected = candidates.filter(item => item.selected && item.image);
+    const settings = await getSettings();
     await requirePodHost(selected[0]?.image);
     const results = await mapPodJobs(selected, 4, async item => {
-      item.review = await reviewPod(getSettings(), { prompt: candidateReviewPrompt(item),
+      item.review = await reviewPod(settings, { prompt: candidateReviewPrompt(item),
         photos: [await resizePodImage(await readPodCdn(item.image), 900)] });
       item.error = "";
       if (item.review.result === "不适合") item.selected = false;
@@ -674,16 +759,24 @@ export function bindTemuPod({ getSettings, onBack }) {
     const incomplete = results.filter(item => item.value?.failed.length).length;
     return `已保存 ${saved} 件到 ${folder.name}。${incomplete ? ` ${incomplete} 件有图片下载失败。` : ""}${saved < results.length ? ` ${results.length - saved} 件写入失败。` : ""}`;
   });
-  find("choose").onclick = () => void execute("请选择参考图或商品目录…", async () => {
-    const folder = await window.showDirectoryPicker({ id: "pagelens-pod-input", mode: "read" });
-    const items = await readPodDirectory(folder);
-    for (const item of local) for (const photo of [item.photo, ...item.artworks.map(artwork => artwork.photo),
-      ...Object.values(item.kit?.photos || {}), ...(item.kit?.variants || []).map(variant => variant.photo)]) {
-      if (previews.has(photo)) { URL.revokeObjectURL(previews.get(photo)); previews.delete(photo); }
+  function showLocalItems(items, source) {
+    for (const item of local) {
+      releaseKitPreviews(item.kit);
+      for (const photo of [item.photo, ...item.artworks.map(artwork => artwork.photo)]) releasePreview(photo);
     }
     local = items.map(item => ({ ...item, selected: true, artworks: [] }));
-    find("directoryName").textContent = `${folder.name} · ${local.length} 件`;
+    find("directoryName").textContent = `${source} · ${local.length} 件`;
+  }
+  find("choose").onclick = () => void execute("请选择参考图或商品目录…", async () => {
+    const folder = await window.showDirectoryPicker({ id: "pagelens-pod-input", mode: "read" });
+    showLocalItems(await readPodDirectory(folder), folder.name);
     return local.length ? "" : "目录没有可读的商品图。";
+  });
+  find("marketDemo").onclick = find("loadDemo").onclick = () => void execute("正在载入样品…", async () => {
+    showLocalItems(await loadDemoProducts(), "本地样品库");
+    switchView("directory");
+    find("mode").value = "kit";
+    return "已载入 20 件。富图将调用已配置的模型。";
   });
   find("mode").onchange = render;
   find("recolor").onchange = render;
@@ -700,21 +793,29 @@ export function bindTemuPod({ getSettings, onBack }) {
   };
 
   return async () => {
-    const settings = await chrome.storage.local.get([geekbiSettingsKey, podImagePreference]);
+    const [settings, latestSettings] = await Promise.all([
+      chrome.storage.local.get([geekbiSettingsKey, podImagePreference]), getSettings(),
+    ]);
+    displayedSettings = latestSettings;
+    showVisionModel(kitVisionModel(latestSettings));
     const connected = geekbiConfigured(settings[geekbiSettingsKey]);
     if (providerReady !== connected) sites = [];
     providerReady = connected;
     const models = find("models");
-    const current = getSettings().text?.model;
+    const current = displayedSettings.text?.model;
     models.replaceChildren(new Option(current ? `当前模型 · ${current}` : "请在设置中配置图片模型", ""),
-      ...imageChoices(getSettings()).map(({ providerId, modelId, name }) =>
+      ...imageChoices(displayedSettings).map(({ providerId, modelId, name }) =>
         new Option(name, JSON.stringify({ providerId, modelId }))));
     const saved = settings[podImagePreference];
     if (Array.from(models.options).some(item => item.value === saved)) models.value = saved;
+    else if (models.options.length > 1) models.selectedIndex = 1;
     switchView(view);
     render();
     if (!dialog.open) dialog.showModal();
-    if (providerReady && !sites.length && !busy) void execute("正在读取欧洲站点…", loadSites);
+    if (providerReady && !sites.length) {
+      search.elements.site.replaceChildren(new Option("德国（默认）", ""));
+      search.elements.site.onfocus = () => { if (!sites.length && !busy) void execute("正在读取欧洲站点…", loadSites); };
+    }
     return true;
   };
 }

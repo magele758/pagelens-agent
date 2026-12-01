@@ -65,6 +65,58 @@ test("identifies required attributes from their own group inside a shared form i
     [["细节 Details", true, ""], ["袖型 Sleeve Type", false, "帽袖"]]);
 });
 
+test("reads freight and manufacturing chips when the Beast input values stay empty", async t => {
+  const href = "https://agentseller.temu.com/goods/edit?productDraftId=chips";
+  const dom = new JSDOM(`<main id="page_container_id">
+    <div id="freightTemplateId"><label>运费模板</label><div class="ST_outerWrapper_test">
+      <div class="ST_head_test"><div class="ST_selectValueSingle_test">
+        <span>halig</span><input data-testid="beast-core-select-htmlInput" readonly>
+      </div></div></div></div>
+    <div id="manufacturingLocation"><label>制造地点</label><div class="ST_outerWrapper_test">
+      <div class="ST_head_test"><span class="ST_selectValueMultiple_test">
+        <span data-testid="beast-core-tagGroup-tag"><span>中国大陆</span></span>
+        <input data-testid="beast-core-select-htmlInput">
+      </span></div></div></div></main>`, { url: href, runScripts: "outside-only" });
+  t.after(() => dom.window.close());
+  dom.window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+  const result = await dom.window.eval(`(${temuControls.toString()})({kind:"inspect",scope:{href:${JSON.stringify(href)}}})`);
+  assert.deepEqual(JSON.parse(JSON.stringify(result.fields.map(({ key, value }) => [key, value]))),
+    [["freightTemplateId", "halig"], ["manufacturingLocation", ["中国大陆"]]]);
+});
+
+test("keeps the freight template dropdown open through discovery and commits a unique keyboard result", async t => {
+  const href = "https://agentseller.temu.com/goods/edit?productDraftId=freight";
+  const dom = new JSDOM(`<main id="page_container_id"><div id="freightTemplateId">
+    <label>运费模板</label><div class="ST_outerWrapper_test"><div class="ST_head_test">
+      <input aria-controls="freight-options" readonly><span class="ST_selectValueSingle_test"></span>
+    </div></div></div></main><div data-testid="beast-core-portal" hidden>
+      <input type="search"><div role="listbox" id="freight-options"><div role="option" data-value="abc">标准模板</div></div>
+    </div>`, { url: href, runScripts: "outside-only" });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+  const doc = window.document;
+  const portal = doc.querySelector("[data-testid=beast-core-portal]");
+  const events = [];
+  doc.querySelector("main input").onfocus = () => { portal.hidden = false; events.push("open"); };
+  const search = portal.querySelector("input");
+  search.oninput = () => { events.push(search.value); };
+  search.onkeydown = event => {
+    events.push(event.key);
+    if (event.key === "Enter") {
+      doc.querySelector(".ST_selectValueSingle_test").textContent = "标准模板";
+      portal.hidden = true;
+    }
+  };
+  portal.querySelector("[role=option]").onclick = () => assert.fail("The uniquely filtered option accepts keys");
+  const run = request => window.eval(`(${temuControls.toString()})(${JSON.stringify({ ...request, scope: { href } })})`);
+  const [field] = (await run({ kind: "inspect" })).fields;
+  assert.equal((await run({ kind: "probe", field, keepOpen: true })).open, true);
+  assert.equal((await run({ kind: "select", field, reuseMenu: true, value: "abc" })).status, "filled");
+  assert.equal((await run({ kind: "select", field, value: "标准模板" })).status, "unchanged");
+  assert.deepEqual(events, ["open", "标准模板", "ArrowDown", "Enter"]);
+});
+
 test("searches the active form control, waits for filtered options, and verifies the exact selection", async t => {
   const href = "https://agentseller.temu.com/goods/edit?productDraftId=test";
   const dom = new JSDOM(`<main id="page_container_id"><div data-testid="beast-core-form-item">
@@ -167,9 +219,14 @@ test("looks up Temu's local composition term for a sourced English fiber name", 
   const selection = document.querySelector('[class^="ST_selectValueSingle_"]');
   const queries = [];
   const clicks = [];
+  let polyesterMenu = false;
   document.querySelector('input[readonly]').addEventListener("focus", () => {
     dropdown.hidden = false;
-    menu.innerHTML = '<div role="option" data-value="cotton">棉 Cotton</div>';
+    menu.innerHTML = polyesterMenu ? [
+      '<div role="option" data-value="p1">聚酯纤维(涤纶）Polyester</div>',
+      '<div role="option" data-value="p2">涤纶（聚酯纤维）Polyester</div>',
+      '<div role="option" data-value="p3">聚酯纤维(涤纶)Polyester<span>Polyester</span></div>',
+    ].join("") : '<div role="option" data-value="cotton">棉 Cotton</div>';
   });
   search.addEventListener("input", () => {
     queries.push(search.value);
@@ -190,6 +247,13 @@ test("looks up Temu's local composition term for a sourced English fiber name", 
   assert.deepEqual(queries, ["Elastane", "氨纶"]);
   assert.deepEqual(clicks, ["fiber-4"]);
   assert.equal((await run({ kind: "inspect" })).fields[0].value, "氨纶");
+  polyesterMenu = true;
+  assert.equal((await run({ kind: "select", value: "聚酯纤维", field })).status, "filled");
+  assert.equal(clicks.at(-1), "p1");
+  document.activeElement.blur();
+  const synonym = await run({ kind: "select", value: "涤纶", field });
+  assert.equal(synonym.status, "filled", JSON.stringify(synonym));
+  assert.equal(clicks.at(-1), "p2");
 });
 
 test("resolves a full multiselect request before changing choices and verifies the selected chips", async t => {
@@ -376,7 +440,7 @@ test("caches category attribute observations only within a site and exact catego
   };
   let time = 100;
   const cache = createTemuOptionCache({ storage, now: () => time });
-  const field = { key: "productProperties[22]", label: "材质 Material" };
+  const field = { key: "productProperties[22]", label: "材质 Material", kind: "select" };
   const scope = { site: "US", categoryPath: ["Clothing", "Shirts"] };
   const options = [{ value: "polyester", label: "聚酯纤维 Polyester", aliases: ["Polyester"] }];
   const alternate = { ...field, key: "productProperties[23]" };
@@ -392,4 +456,104 @@ test("caches category attribute observations only within a site and exact catego
   assert.deepEqual(await cache.read(scope, field), options);
   time += 7 * 24 * 60 * 60_000;
   assert.equal(await cache.read(scope, field), undefined);
+});
+
+test("reuses real apparel choices after another required field appears", async () => {
+  const state = {};
+  const storage = {
+    async get() { return structuredClone(state); },
+    async set(update) { Object.assign(state, structuredClone(update)); },
+  };
+  const cache = createTemuOptionCache({ storage, now: () => 100 });
+  const categoryPath = ["服装、鞋靴和珠宝饰品", "男士时尚", "男装", "男士时尚帽衫和卫衣", "男士时尚帽衫"];
+  const first = { site: "US", categoryPath, attributeShape: "a".repeat(64) };
+  const expanded = { ...first, attributeShape: "b".repeat(64) };
+  const field = { key: "productProperties[26]", label: "图案 Pattern", kind: "select", required: true };
+  const options = [{ value: "solid", label: "纯色" }];
+  await cache.write(first, field, options);
+  assert.deepEqual(await cache.read(expanded, field), options);
+  assert.equal(await cache.read({ ...expanded, site: "DE" }, field), undefined);
+  assert.equal(await cache.read(expanded, { ...field, label: "面料 Fabric" }), undefined);
+});
+
+test("commits the combined apparel season after filtering settles and verifies the closed header", async t => {
+  const href = "https://agentseller.temu.com/goods/edit?productDraftId=seasons";
+  const dom = new JSDOM(`<main id="page_container_id"><div id="productProperties[51]">
+    <label>季节Season</label><div class="ST_outerWrapper_test"><div class="ST_head_test">
+    <span class="ST_selectValueSingle_test"><input data-testid="beast-core-select-htmlInput" aria-controls="seasons"></span>
+    </div></div></div></main><div class="ST_dropdown_test" hidden><div role="listbox" id="seasons"></div></div>`,
+  { url: href, runScripts: "outside-only" });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+  const document = window.document;
+  const menu = document.querySelector('[role="listbox"]');
+  const popup = menu.parentElement;
+  const input = document.querySelector("input");
+  const events = [];
+  const winter = '<div role="option"><span class="name-label_name__fixture">秋/冬<span class="name-label_enName__fixture">Fall/Winter</span></span></div>';
+  const list = winter + '<div role="option">春</div>';
+  input.onfocus = () => { popup.hidden = false; menu.innerHTML = list; };
+  input.oninput = () => { events.push(input.value); window.setTimeout(() => { menu.innerHTML = winter; }, 150); };
+  input.onkeydown = event => {
+    events.push(event.key);
+    if (event.key === "Enter") { input.value = "秋/冬"; popup.hidden = true; }
+  };
+  menu.onclick = () => assert.fail("this field only needs the keyboard");
+  const run = request => window.eval(`(${temuControls.toString()})(${JSON.stringify({ ...request, scope: { href } })})`);
+  const [field] = (await run({ kind: "inspect" })).fields;
+  const result = await run({ kind: "select", field, value: ["秋季", "冬季"] });
+  assert.equal(result.status, "filled", JSON.stringify(result));
+  assert.equal(result.committedValue, "秋/冬");
+  assert.deepEqual(events, ["秋/冬", "ArrowDown", "Enter"]);
+});
+
+test("a highlighted option with an empty closed header remains unverified", async t => {
+  const href = "https://agentseller.temu.com/goods/edit?productDraftId=highlight";
+  const dom = new JSDOM(`<main id="page_container_id"><div id="productProperties[22]">
+    <label>版型Fit Type</label><div class="ST_outerWrapper_test"><div class="ST_head_test">
+    <span class="ST_selectValueSingle_test"><input readonly aria-controls="fits"></span></div></div></div></main>
+    <div class="ST_dropdown_test" hidden><div role="listbox" id="fits">
+      <div role="option" aria-selected="true">常规</div>
+    </div></div>`, { url: href, runScripts: "outside-only" });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+  const input = window.document.querySelector("input");
+  const menu = window.document.querySelector(".ST_dropdown_test");
+  input.onfocus = () => { menu.hidden = false; };
+  input.onkeydown = event => { if (event.key === "Escape") menu.hidden = true; };
+  const run = request => window.eval(`(${temuControls.toString()})(${JSON.stringify({ ...request, scope: { href } })})`);
+  const [field] = (await run({ kind: "inspect" })).fields;
+  assert.equal((await run({ kind: "select", field, value: "常规" })).code, "READBACK_MISMATCH");
+});
+
+test("distinguishes a rendered placeholder from a saved option and associates a background tab's exact dropdown anchor", async t => {
+  const href = "https://agentseller.temu.com/goods/edit?productDraftId=bg";
+  const dom = new JSDOM(`<main id="page_container_id"><div id="productProperties[12]"><label>材质</label>
+    <div class="ST_outerWrapper_test"><div class="ST_head_test"><div class="ST_selectValueSingle_test">
+    <input data-testid="beast-core-select-htmlInput" placeholder="请选择"><span>请选择</span>
+    </div></div></div></div></main><div data-testid="beast-core-portal" hidden><div role="listbox">
+    <div role="option" data-value="cotton">棉</div></div></div>`, { url: href, runScripts: "outside-only" });
+  t.after(() => dom.window.close());
+  const { window } = dom;
+  const doc = window.document;
+  window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+  const head = doc.querySelector(".ST_head_test");
+  const menu = doc.querySelector("[role=listbox]");
+  const input = head.querySelector("input");
+  const portal = menu.parentElement;
+  head.getBoundingClientRect = () => ({ left: 180, right: 500, top: 150, bottom: 182, width: 320, height: 32 });
+  menu.getBoundingClientRect = () => ({ left: 180, right: 500, top: 186, bottom: 266, width: 320, height: 80 });
+  const schedule = window.setTimeout.bind(window);
+  window.setTimeout = (callback, delay, ...args) => schedule(callback, delay === 20 ? 180 : delay, ...args);
+  input.onfocus = () => { input.blur(); schedule(() => { portal.hidden = false; }, 40); };
+  doc.querySelector("main label").onmousedown = () => { portal.hidden = true; };
+  const run = options => window.eval(`(${temuControls.toString()})(${JSON.stringify({ ...options, scope: { href } })})`);
+  const [field] = (await run({ kind: "inspect" })).fields;
+  assert.equal(field.value, "");
+  const result = await run({ kind: "probe", field });
+  assert.equal(result.ok, true);
+  assert.equal(result.options[0].label, "棉");
+  assert.equal(portal.hidden, true);
 });

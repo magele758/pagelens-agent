@@ -63,3 +63,28 @@ assert.equal((await call({ kind: "write", key: "productEnName", value: "Ambiguou
 assert.equal(english.value, "Women's Stripe Tee");
 fit.window.close();
 console.log("Temu requires real title controls before editor replay and preserves SKU field identity.");
+
+// The live Temu Fabric Weight 1 input sits deep inside Beast Input. Its red star is a sibling of the label.
+const weightDom = new JSDOM('<main id="page_container_id"><div id="productName"><textarea></textarea></div></main>', { url: editor, runScripts: "outside-only" });
+weightDom.window.HTMLElement.prototype.getClientRects = function () { return [{}]; };
+const propertyDocument = weightDom.window.document;
+const readProperty = request => weightDom.window.eval(`(${temuEditorPage.toString()})(${JSON.stringify({ href: editor, ...request })})`);
+const propertyRow = propertyDocument.createElement("div");
+propertyRow.id = "productProperties[6930]";
+propertyRow.dataset.testid = "beast-core-form-item";
+propertyRow.innerHTML = '<div><span class="Form_itemRequired_5-125-0">*</span><label class="Form_itemLabelContent_5-125-0">面料克重1（g/m²）<span>Fabric Weight 1 (g/m²)</span></label></div>' +
+  '<div data-testid="beast-core-grid-row"><div class="Form_itemContentBody_test"><div data-testid="beast-core-input"><div class="IPT_reunitBlock_test"><div class="IPT_inputWrapper_test"><div class="IPT_inputBlock_test"><div class="IPT_inputBlockCell_test"><input type="text" data-testid="beast-core-input-htmlInput" placeholder="请输入(格式要求: 数字/字母/特殊符号)"></div></div></div></div><span>g/㎡</span></div></div></div>';
+propertyDocument.querySelector("#page_container_id").append(propertyRow);
+const fabricField = () => readProperty({ kind: "inspect" }).then(state => state.fields.find(field => field.key === propertyRow.id));
+assert.match((await fabricField()).label, /面料克重1/u);
+assert.equal((await fabricField()).required, true);
+assert.equal((await fabricField()).value, "");
+assert.equal((await readProperty({ kind: "write", key: propertyRow.id, value: 245 })).status, "filled");
+assert.equal((await fabricField()).value, "245");
+// A changed component with two identical, required numeric attributes cannot be silently accepted.
+const duplicate = propertyRow.cloneNode(true);
+duplicate.querySelector("input").value = "";
+propertyRow.after(duplicate);
+assert.ok((await readProperty({ kind: "inspect" })).unsupported.some(field => field.required && field.valuePresent === false));
+
+weightDom.window.close();

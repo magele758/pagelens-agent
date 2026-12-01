@@ -1,3 +1,4 @@
+import { isImageGenerationOnlyModel } from "./model-capabilities.js";
 import { modelsUrl, parseRemoteModelList } from "./text-providers.js";
 import { debugLog } from "./debug-log.js";
 import { requireHostUrl } from "./optional-permissions.js";
@@ -285,6 +286,9 @@ export async function completeChat(model, { messages, temperature = 0.2, maxToke
 }
 
 export async function testConnection(model) {
+  if (isImageGenerationOnlyModel(model?.model)) {
+    throw new Error("此模型用于生成图片。请在「工作流 → Temu → 选品与富图 → 目录富图」检查生图连接。");
+  }
   const url = chatCompletionsUrl(model.baseUrl);
   const controller = new AbortController();
   let timer;
@@ -419,6 +423,8 @@ export async function streamTurn(model, input, onTextDelta) {
     messages: input.messages,
     stream_options: { include_usage: true },
   };
+  if (input.thinking) body.thinking = input.thinking;
+  if (input.responseFormat) body.response_format = input.responseFormat;
   if (input.tools?.length) {
     body.tools = input.tools;
     body.tool_choice = "auto";

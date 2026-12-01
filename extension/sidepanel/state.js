@@ -4,6 +4,7 @@ import { defaultSettings } from "../lib/storage.js";
 
 const state = {
   settings: defaultSettings(),
+  customMultimodalDraft: null,
   tab: null,
   pack: null,
   share: true,

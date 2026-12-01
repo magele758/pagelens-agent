@@ -11,7 +11,7 @@
 }
 .daily-dialog[open] { display: flex; flex-direction: column; }
 .daily-dialog::backdrop { background: #1c19174d; }
-.daily-header, .daily-footer, .daily-section-heading, .daily-module-row, .daily-chat-header, .daily-progress-status {
+.daily-header, .daily-footer, .daily-section-heading, .daily-module-row, :is(.daily-report-header, .daily-chat-header), .daily-progress-status {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -19,10 +19,13 @@
 }
 .daily-header { padding: 12px 14px; border-bottom: 1px solid var(--line); }
 .daily-header h2 { flex: 1; margin: 0; font-size: 16px; }
+.daily-views { display: flex; gap: 6px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.daily-views button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
+.daily-dialog [hidden] { display: none; }
 .daily-body { min-height: 0; overflow: auto; padding: 14px; overscroll-behavior: contain; }
-.daily-body h3, .daily-chat h4 { margin: 0; font-size: 13px; }
+.daily-body h3, :is(.daily-report, .daily-chat) h4 { margin: 0; font-size: 13px; }
 .daily-section-heading { margin-bottom: 8px; }
-.daily-section-heading span, .daily-hint, .daily-total, .daily-chat-state {
+.daily-section-heading span, .daily-hint, .daily-total, :is(.daily-report-state, .daily-chat-state) {
   color: var(--muted);
   font-size: 12px;
 }
@@ -95,7 +98,7 @@
 .daily-footer { display: block; padding: 9px 14px 12px; border-top: 1px solid var(--line); }
 .daily-footer > div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .daily-footer [role="status"]:not(:empty) { display: block; margin-bottom: 7px; color: var(--muted); font-size: 12px; }
-.daily-chat {
+:is(.daily-report, .daily-chat) {
   box-sizing: border-box;
   margin: 4px 0 10px;
   border: 1px solid var(--line);
@@ -106,11 +109,11 @@
   overflow: hidden;
   min-width: 0;
 }
-.daily-chat-header { padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
-.daily-chat-header h3 { margin: 0; font-size: 14px; }
-.daily-chat-state { white-space: nowrap; }
-.daily-chat-body { padding: 11px 12px; font-size: 13px; }
-.daily-chat-body progress {
+:is(.daily-report-header, .daily-chat-header) { padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
+:is(.daily-report-header, .daily-chat-header) h3 { margin: 0; font-size: 14px; }
+:is(.daily-report-state, .daily-chat-state) { white-space: nowrap; }
+:is(.daily-report-body, .daily-chat-body) { padding: 11px 12px; font-size: 13px; }
+:is(.daily-report-body, .daily-chat-body) progress {
   display: block;
   width: 100%;
   height: 8px;
@@ -120,8 +123,8 @@
   background: var(--bg);
   accent-color: var(--accent);
 }
-.daily-chat-body progress::-webkit-progress-bar { border-radius: inherit; background: var(--bg); }
-.daily-chat-body progress::-webkit-progress-value { border-radius: inherit; background: var(--accent); transition: width .2s ease; }
+:is(.daily-report-body, .daily-chat-body) progress::-webkit-progress-bar { border-radius: inherit; background: var(--bg); }
+:is(.daily-report-body, .daily-chat-body) progress::-webkit-progress-value { border-radius: inherit; background: var(--accent); transition: width .2s ease; }
 .daily-progress-status { margin-top: 7px; font-size: 12px; }
 .daily-progress-status small { white-space: nowrap; color: var(--muted); }
 .daily-report-time { margin: 0 0 7px; }
@@ -171,6 +174,7 @@
 .daily-chart-track { display: flex; align-items: end; justify-content: center; background: var(--bg); border-radius: 4px; }
 .daily-chart-bar { width: min(65%, 18px); background: var(--accent); border-radius: 3px 3px 0 0; }
 .daily-records li { padding: 7px; margin: 5px 0; border: 1px solid var(--line); border-radius: 6px; }
+.daily-records button { margin-top: 7px; }
 .daily-records .daily-new { border-inline-start: 3px solid var(--accent); }
 .daily-records dl { display: grid; grid-template-columns: minmax(57px, auto) 1fr; gap: 3px 6px; margin: 0; }
 .daily-records dt { color: var(--muted); }
@@ -178,3 +182,49 @@
 @media (max-width: 285px) {
   .daily-form-grid { grid-template-columns: minmax(0, 1fr); }
 }
+
+.daily-brief {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  flex: 0 0 auto;
+  min-width: 0;
+  gap: 10px;
+  min-height: 34px;
+  width: calc(100% - 20px);
+  margin: 4px 10px;
+  padding: 5px 10px;
+  text-align: start;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 9px;
+  box-shadow: 0 2px 6px #0001;
+  cursor: pointer;
+}
+.daily-brief strong { flex: none; font-size: 12px; }
+.daily-brief span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; color: var(--muted); }
+.daily-brief i { color: var(--accent); font-size: 18px; line-height: 1; font-style: normal; }
+.daily-brief.is-running { border-color: var(--accent); }
+.daily-brief:focus-visible, .daily-focus-row:focus-visible { outline: 2px solid var(--accent); }
+.daily-empty { margin: 7px 0 14px; font-weight: 600; }
+.daily-focus-bars { display: grid; gap: 3px; margin: 5px 0 12px; }
+.daily-focus-row { display: grid; align-items: center; grid-template-columns: minmax(7em, 1.4fr) minmax(28px, 1fr) minmax(2.2em, auto); gap: 8px; width: 100%; padding: 5px 2px; text-align: start; border: 0; font: inherit; font-size: 12px; color: var(--ink); background: transparent; cursor: pointer; }
+.daily-focus-row:hover, .daily-campaign-link:hover { color: var(--accent); }
+.daily-focus-row strong { text-align: end; font-variant-numeric: tabular-nums; }
+.daily-focus-track { height: 6px; border-radius: 4px; overflow: hidden; background: var(--bg); }
+.daily-focus-track i { display: block; height: 100%; background: var(--accent); border-radius: inherit; min-width: 2px; }
+.daily-week { margin: 8px 0 12px; border-block-start: 1px solid var(--line); padding-block-start: 8px; }
+.daily-week figcaption, .daily-coverage, .daily-campaigns summary { font-size: 11px; color: var(--muted); }
+.daily-campaigns summary { cursor: pointer; }
+.daily-dialog .daily-campaign-link { white-space: normal; display: block; text-align: start; background: transparent; color: var(--ink); font-size: 12px; border: 0; cursor: pointer; }
+
+.daily-source-lanes:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(155px, 100%), 1fr));
+  gap: 8px 14px;
+  margin-block: 8px;
+}
+.daily-source-progress { min-width: 0; }
+.daily-source-progress progress { display: block; width: 100%; height: 5px; margin-block: 4px; accent-color: var(--accent, #c65c26); }
+.daily-source-progress small { color: var(--muted, #746d66); overflow-wrap: anywhere; }

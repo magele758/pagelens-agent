@@ -3,6 +3,7 @@ import { bindWindowMail } from "./window-mail.js";
 import { allowCurrentSite, renderAllowCurrentSite } from "./allow-current-site.js";
 import { bindMxApprovalPanel } from "./mx-approval-panel.js";
 import { createAgentGatewayPanel } from "./agent-gateway-panel.js";
+import { bindCrossBorderWorkerPanel } from "../integrations/cross-border/panel.js";
 import { captureTab, lastUserAskedForSkill, resumeInterruptedRun, sendPrompt } from "./agent-loop.js";
 import {
   closeClipModal,
@@ -39,8 +40,8 @@ import { bindMessageScroll, bindSettingsPage, messageScroll, settingsPage } from
 import { initReviewView } from "./review-view.js";
 import { classifyAgentPrompt, continueAgentPrompt } from "./panel-bridge.js";
 import { abortAllSideChats, applySession, downloadText, persistSession, resolveWindowId, setView, startNewSession } from "./session.js";
-import { renderMultimodalFields, renderSettingsForm } from "./settings-form.js";
-import { createSettingsPage } from "./settings-page.js";
+import { renderMultimodalFields, renderSettingsForm, stageCustomMultimodal } from "./settings-form.js";
+import { createSettingsPage, settingsFormPatch } from "./settings-page.js";
 import { initSideChat } from "./sidechat-ui.js";
 import { applyFolderPathsFromInputs, paintSkillFolderStatus } from "./skill-folder-ui.js";
 import {
@@ -58,6 +59,7 @@ import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
 import { bindGeekbiSettings } from "../integrations/geekbi/settings.js";
 import { bindTemuPod } from "../flows/temu/pod/panel.js";
+import { bindTemuHosted } from "../flows/temu/hosted/panel.js";
 import { bindDailyOperations } from "../skill-components/daily-operations/panel.js";
 import { bindWorkflowShortcuts } from "./workflow-shortcuts.js";
 import { bindTemuListingPanel } from "./temu-listing-panel.js";
@@ -194,7 +196,7 @@ function wire() {
     onMultimodalChange: async (value) => {
       const raw = String(value || "");
       if (raw === "__custom__") {
-        state.settings.multimodalRef = null;
+        stageCustomMultimodal();
         renderMultimodalFields();
         if ($("mm-fields")) $("mm-fields").hidden = Boolean(state.settings.multimodalSameAsText);
         renderModelLine();
@@ -204,6 +206,7 @@ function wire() {
       if (sep < 0) return;
       const picked = { providerId: raw.slice(0, sep), modelId: raw.slice(sep + 2) };
       state.settings.multimodalSameAsText = false;
+      state.customMultimodalDraft = null;
       state.settings.multimodalRef = picked;
       const slot = multimodalSlotFromRef(state.settings.textProviders, picked, state.settings.multimodal);
       if (slot) state.settings.multimodal = slot;
@@ -278,8 +281,9 @@ function wire() {
     replay: request => replaySheinListing({ ...request, settings: state.settings }),
   });
   const openDailyOperations = bindDailyOperations({ getTargetTab: pickTargetTab, onBack });
-  const openTemuPod = bindTemuPod({ getSettings: () => state.settings, onBack });
-  const workflowHandlers = { openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations, openDailyOperations, openTemuPod, ...captureActions };
+  const openTemuPod = bindTemuPod({ getSettings: loadSettings, onBack });
+  const openTemuHosted = bindTemuHosted({ getTargetTab: pickTargetTab, onBack });
+  const workflowHandlers = { openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations, openDailyOperations, openTemuPod, openTemuHosted, ...captureActions };
   openCatalog = bindWorkflowCatalog(workflowHandlers);
   bindWorkflowShortcuts({ getTargetTab: pickTargetTab, handlers: workflowHandlers, onTabAccess: refreshTab });
   try {
@@ -532,50 +536,15 @@ function wire() {
         if ($("langfuse-env")) state.settings.langfuse.environment = $("langfuse-env").value.trim();
       }
       const pathErrors = await applyFolderPathsFromInputs();
-      const form = {
-        skillsEnabled: state.settings.skillsEnabled,
-        dailyNotesFolder: state.settings.dailyNotesFolder,
-        langfuse: state.settings.langfuse,
-        shortcuts: state.settings.shortcuts,
-        answerLanguage: state.settings.answerLanguage,
-        uiFont: state.settings.uiFont,
-        multimodalSameAsText: state.settings.multimodalSameAsText,
-        multimodalRef: state.settings.multimodalRef,
-        multimodal: state.settings.multimodal,
-        jev: state.settings.jev,
-        nativeShell: state.settings.nativeShell,
-        cdpInput: state.settings.cdpInput,
-        agentBridgeEnabled: state.settings.agentBridgeEnabled,
-        agentInboxEnabled: state.settings.agentInboxEnabled,
-        hitlMode: state.settings.hitlMode,
-        irreversibleActions: state.settings.irreversibleActions,
-      };
+      const customMultimodalDraft = state.customMultimodalDraft;
+      const form = settingsFormPatch(state.settings, customMultimodalDraft);
       state.settings = await modifySettings((latest) => ({
         ...latest,
-        skillsEnabled: form.skillsEnabled,
-        dailyNotesFolder: form.dailyNotesFolder,
-        langfuse: {
-          ...latest.langfuse,
-          enabled: form.langfuse?.enabled,
-          baseUrl: form.langfuse?.baseUrl,
-          publicKey: form.langfuse?.publicKey,
-          secretKey: form.langfuse?.secretKey,
-          environment: form.langfuse?.environment,
-        },
-        shortcuts: form.shortcuts,
-        answerLanguage: form.answerLanguage,
-        uiFont: form.uiFont,
-        multimodalSameAsText: form.multimodalSameAsText,
-        multimodalRef: form.multimodalRef,
-        multimodal: form.multimodal,
-        jev: form.jev,
-        nativeShell: form.nativeShell,
-        cdpInput: form.cdpInput,
-        agentBridgeEnabled: form.agentBridgeEnabled,
-        agentInboxEnabled: form.agentInboxEnabled,
-        hitlMode: form.hitlMode,
-        irreversibleActions: form.irreversibleActions,
+        ...form,
+        langfuse: { ...latest.langfuse, ...form.langfuse },
       }));
+      if (state.customMultimodalDraft === customMultimodalDraft) state.customMultimodalDraft = null;
+      Object.assign(state.settings, state.customMultimodalDraft);
       applyUiFont(state.settings.uiFont);
       renderModelLine();
       renderShortcutList();
@@ -615,7 +584,7 @@ function wire() {
   $("btn-langfuse-test")?.addEventListener("click", async () => {
     const status = $("langfuse-status");
     if (!status) return;
-    status.textContent = "连接测试中…";
+    status.textContent = "正在检查连接…";
     status.className = "status";
     const cfg = {
       baseUrl: $("langfuse-url")?.value?.trim() || state.settings?.langfuse?.baseUrl,
@@ -628,6 +597,7 @@ function wire() {
   });
   on("mm-same", "change", async (e) => {
     const same = e.target.checked;
+    if (same) state.customMultimodalDraft = null;
     state.settings.multimodalSameAsText = same;
     if (!same && !state.settings.multimodalRef && !hasCustomMultimodal(state.settings.multimodal)) {
       const suggested = pickSuggestedMultimodalRef(state.settings.textProviders, state.settings.textRef);
@@ -637,13 +607,14 @@ function wire() {
         if (slot) state.settings.multimodal = slot;
       }
     }
-    const nextRef = state.settings.multimodalRef;
     renderModelLine();
     try {
       const saved = await modifySettings((latest) => ({
         ...latest,
         multimodalSameAsText: same,
-        multimodalRef: nextRef,
+        multimodalRef: !same && !latest.multimodalRef && !hasCustomMultimodal(latest.multimodal)
+          ? pickSuggestedMultimodalRef(latest.textProviders, latest.textRef)
+          : latest.multimodalRef,
       }));
       state.settings.multimodalSameAsText = saved.multimodalSameAsText;
       state.settings.multimodalRef = saved.multimodalRef;
@@ -699,7 +670,7 @@ function wire() {
     if (area === "session" && changes[DELEGATE_STORAGE_KEY]) delegatePanel.render();
     if (area === "local" && changes[ACTIVITY_KEY]) paintInboxActivity();
     if (area === "local" && changes.settings?.newValue) {
-      state.settings = normalizeSettings(changes.settings.newValue);
+      state.settings = { ...normalizeSettings(changes.settings.newValue), ...state.customMultimodalDraft };
       renderAllowCurrentSite($("btn-allow-current-site"), state.tab, state.settings);
       applyUiFont(state.settings.uiFont);
       applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
@@ -750,6 +721,7 @@ function wire() {
   paintInboxActivity();
   bindExternalPromptBridge();
   bindMxApprovalPanel($("settings-group-mx-approval"));
+  bindCrossBorderWorkerPanel($("block-cross-border-worker"));
   createAgentGatewayPanel({
     root: $("view-settings"),
     copyText,

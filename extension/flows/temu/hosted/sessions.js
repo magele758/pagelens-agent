@@ -1,0 +1,181 @@
+import { shopeeShopId } from "../../shopee/product-listing/definition.js";
+import { waitForTemu } from "../workflow-tab.js";
+
+export const defaultHostedShopId = "1901697826";
+const temuList = "https://agentseller.temu.com/goods/list";
+const shopName = platform => platform === "temu" ? "Temu" : "Shopee";
+export const hostedListUrl = (platform, shopId = defaultHostedShopId) => platform === "temu" ? temuList :
+  `https://seller.shopee.cn/portal/product/mtsku/list?cnsc_shop_id=${encodeURIComponent(shopId)}`;
+
+function urlOf(value) {
+  try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password ? url : null; }
+  catch { return null; }
+}
+
+function sameList(value, target) {
+  const url = urlOf(value);
+  return url && url.origin === target.origin && url.pathname.replace(/\/$/u, "") === target.pathname &&
+    (target.href === temuList || shopeeShopId(url.href) === shopeeShopId(target.href));
+}
+
+export function isHostedLoginUrl(value, platform) {
+  const url = urlOf(value);
+  if (!url) return false;
+  const allowed = platform === "temu" ? ["agentseller.temu.com", "agentseller-eu.temu.com", "seller.kuajingmaihuo.com", "passport.temu.com"] :
+    ["seller.shopee.cn", "account.seller.shopee.cn", "accounts.shopee.cn", "passport.shopee.cn"];
+  return allowed.includes(url.hostname) && /(?:^|\/)(?:login|sign[-_]?in|auth\/login|account\/signin)(?:[/.]|$)/iu.test(url.pathname);
+}
+
+// Serialized by chrome.scripting. Route, seller UI and sign-in evidence are checked separately.
+export function inspectHostedSellerPage(platform, { identityOnly = false } = {}) {
+  const visible = node => node.isConnected && node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
+    getComputedStyle(node).visibility !== "hidden";
+  const text = node => String(node?.innerText || node?.textContent || "").trim().replace(/\s+/gu, " ");
+  const shown = selector => [...document.querySelectorAll(selector)].filter(visible);
+  const body = document.body?.innerText || document.body?.textContent || "";
+  const loginForm = shown('input[type="password"],input[autocomplete="one-time-code"],input[placeholder*="验证码"]').length &&
+    /登录|登入|Sign\s*in|Log\s*in/iu.test(body);
+  if (loginForm) return { status: "login" };
+  if (!document.body || document.readyState === "loading") return { status: "loading" };
+  const isTemu = platform === "temu";
+  const identities = shown(isTemu ? '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]' :
+    'header [class*="shopName" i],header [class*="shop-name" i],[class*="header" i] [class*="shop-name" i],[class*="header" i] [class*="sellerName" i]');
+  const realName = label => label.length <= 80 && /[\p{L}\p{N}]/u.test(label) &&
+    !/^(?:n\/a|undefined|null|正在加载|加载中|loading)(?:[.…\s]*)$/iu.test(label);
+  const names = identities.map(text).filter(realName);
+  let name = names[0] || "";
+  if (identityOnly) {
+    const distinct = new Set(names.map(label => label.normalize('NFKC')));
+    return distinct.size === 1 ? { status: 'ready', name } : { status: 'loading' };
+  }
+  if (!isTemu && !name) {
+    const labels = shown('header,[role="banner"],[class*="header" i]').flatMap(el => text(el).split(/\s+/u));
+    name = labels.find(label => /^[\w.-]+:main$/iu.test(label)) || labels.find(label => /^[\p{Script=Han}A-Za-z0-9（）()·]{3,60}公司$/u.test(label)) || "";
+  }
+  const catalog = isTemu ? /商品列表|商品管理|Product List|Manage Products/iu : /全球商品|全球SKU|Global (?:Products?|SKU)|我的商品/iu;
+  const tools = isTemu ? /商品名称|商品ID|商品名称\/ID|商品状态|新增商品|发布商品|Product Name|Product ID/iu :
+    /全球商品编号|全球商品名称|全球商品货号|商品货号|创建全球商品|新增全球商品|添加全球商品|Global SKU|商品名称/iu;
+  if (catalog.test(body) && (name || tools.test(body))) return { status: "ready", name };
+  return { status: "loading" };
+}
+
+export async function hostedSession(platform, { shopId = defaultHostedShopId, windowId, signal,
+  create = true, timeout = 25000, chromeApi = chrome, previousTabId, previousOwned = false, keep = false } = {}) {
+  const target = new URL(hostedListUrl(platform, shopId));
+  const tabs = chromeApi.tabs;
+  const previous = Number.isInteger(previousTabId) && await tabs.get(previousTabId).catch(() => null);
+  const all = await tabs.query({ url: target.origin + "/*" });
+  const matching = all.filter(tab => sameList(tab.pendingUrl || tab.url, target));
+  matching.sort((a, b) => Number(b.windowId === windowId) - Number(a.windowId === windowId) ||
+    Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  let tab = matching[0] || (previous && isHostedLoginUrl(previous.pendingUrl || previous.url, platform) ? previous : null);
+  let owned = Boolean(tab && tab.id === previousTabId && previousOwned);
+  if (!tab && previous && previousOwned && urlOf(previous.url)?.origin === target.origin &&
+      ["/", "/portal", "/portal/", "/home", "/main"].includes(urlOf(previous.url).pathname)) {
+    tab = await tabs.update(previous.id, { url: target.href });
+    owned = true;
+  }
+  if (!tab && create) {
+    signal?.throwIfAborted();
+    tab = await tabs.create({ url: target.href, active: false, ...(Number.isInteger(windowId) && { windowId }) });
+    owned = true;
+  }
+  if (!tab) return null;
+  const startedAt = Date.now();
+  let nameDeadline;
+  let leaveForLogin = false;
+  let leased = false;
+  const release = async () => {
+    if (!owned) return;
+    const live = await tabs.get(tab.id).catch(() => null);
+    if (live && live.windowId === tab.windowId && sameList(live.pendingUrl || live.url, target)) await tabs.remove(tab.id).catch(() => {});
+  };
+  try {
+    do {
+      signal?.throwIfAborted();
+      const live = await tabs.get(tab.id).catch(() => null);
+      if (!live) throw new Error(`${shopName(platform)} 商品列表标签已关闭。`);
+      const url = live.url;
+      let view;
+      if (!live.pendingUrl && live.status !== "loading") {
+        if (isHostedLoginUrl(url, platform)) view = { status: "login" };
+        else if (sameList(url, target)) {
+          const results = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage, args: [platform] })
+            .catch(() => []);
+          if ((await tabs.get(live.id).catch(() => null))?.url === url) view = results[0]?.result;
+        }
+      }
+      if (view?.status === "ready") {
+        // Seller accounts hydrate independently from the product list on a new tab.
+        if (!view.name) {
+          nameDeadline ??= Math.min(startedAt + timeout, Date.now() + 3000);
+          const remaining = nameDeadline - Date.now();
+          if (remaining > 0) {
+            await waitForTemu(signal, Math.min(250, remaining));
+            continue;
+          }
+        }
+        leased = keep;
+        return { tab: live, id: platform === "shopee" ? shopeeShopId(url) : undefined,
+          name: view.name || `当前登录的 ${shopName(platform)} 店铺`, release };
+      }
+      if (view?.status === "login") {
+        leaveForLogin = true;
+        throw Object.assign(new Error(`请登录 ${shopName(platform)}，然后继续全托管。`), { code: "hosted-login",
+          login: { platform, tabId: live.id, windowId: live.windowId, owned: owned || undefined } });
+      }
+      if (!create) return null;
+      if (Date.now() - startedAt >= timeout) break;
+      await waitForTemu(signal, 250);
+    } while (true);
+    throw new Error(`${shopName(platform)} 商品列表尚未就绪，请稍后重试。`);
+  } finally {
+    if (!leaveForLogin && (!leased || signal?.aborted)) await release();
+  }
+}
+
+export async function verifyHostedSessions(config, options = {}, platforms = ["temu", "shopee"]) {
+  const shops = {};
+  for (const platform of platforms) {
+    const result = await hostedSession(platform, { ...options, shopId: config.shopId,
+      previousTabId: options.previous?.platform === platform ? options.previous.tabId : undefined,
+      previousOwned: options.previous?.platform === platform && options.previous.owned });
+    shops[platform] = { name: result.name, ...(result.id && { id: result.id }) };
+  }
+  return shops;
+}
+
+export async function openHostedLogin(login, shopId = defaultHostedShopId) {
+  if (!login || !["temu", "shopee"].includes(login.platform)) throw new Error("当前没有待登录的平台。");
+  const target = new URL(hostedListUrl(login.platform, shopId));
+  const tab = await chrome.tabs.get(login.tabId).catch(() => null);
+  if (tab && (isHostedLoginUrl(tab.pendingUrl || tab.url, login.platform) || sameList(tab.pendingUrl || tab.url, target))) {
+    await chrome.windows.update(tab.windowId, { focused: true });
+    await chrome.tabs.update(tab.id, { active: true });
+    return login;
+  }
+  const opened = await chrome.tabs.create({ url: target.href, active: true });
+  return { platform: login.platform, tabId: opened.id, windowId: opened.windowId, owned: true };
+}
+
+export function isHostedSellerUrl(value) {
+  const host = urlOf(value)?.hostname;
+  return host === "seller.shopee.cn" || host === "agentseller.temu.com";
+}
+
+export async function hostedLoginReturned(login, shopId = defaultHostedShopId, chromeApi = chrome) {
+  if (!login) return false;
+  const live = await chromeApi.tabs.get(login.tabId).catch(() => null);
+  if (!live || live.status === "loading" || live.pendingUrl || isHostedLoginUrl(live.url, login.platform)) return false;
+  const target = new URL(hostedListUrl(login.platform, shopId));
+  const url = urlOf(live.url);
+  if (!url || url.origin !== target.origin) return false;
+  if (sameList(live.url, target)) {
+    const replies = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage, args: [login.platform] })
+      .catch(() => []);
+    return replies[0]?.result?.status === "ready";
+  }
+  // A successful sign-in can land at the seller dashboard; the resumed preflight
+  // still verifies the exact product list and shop before any listings are run.
+  return ["/", "/main", "/home", "/portal", "/portal/"].includes(url.pathname);
+}

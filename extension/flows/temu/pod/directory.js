@@ -1,5 +1,6 @@
+import { squareMugPhoto, mugDimensionsPhoto } from "./drinkware.js";
 import { imageBytes, resizePodImage } from "./service.js";
-import { kitViews } from "./product-kit.js";
+import { kitComplete, kitCoverView, kitSizeLabels, kitViews } from "./product-kit.js";
 
 const imagePattern = /\.(?:jpe?g|png|webp|avif)$/iu;
 const displayFiles = names => [...names].sort((a, b) => a.localeCompare(b, "zh-CN", { numeric: true }));
@@ -115,52 +116,61 @@ async function writeKitPhoto(images, id, photo, resize) {
   return "images/" + file;
 }
 
-export async function saveProductKit(root, item, kit, { resize = resizePodImage } = {}) {
-  if (!kit.reviewed) throw new Error("请先核对套图和 SKC。");
-  if (Object.keys(kitViews).some(key => !kit.photos[key]) || kit.variants.some(variant => !variant.photo)) {
+export async function saveProductKit(root, item, kit, { resize = resizePodImage, hosted = false } = {}) {
+  if (!kit.reviewed && !(hosted && kit.hostedReview)) throw new Error("请先核对套图和 SKC。");
+  if (!kitComplete(kit)) {
     throw new Error("还缺少套图或 SKC 图片，请重试未完成的图片。");
   }
-  if (kit.size?.source === "estimated" && !kit.sizesReviewed) throw new Error("请先核对 AI 估算的尺码。");
-  const id = crypto.randomUUID().slice(0, 8);
+  if (kit.size?.source === "estimated" && !kit.sizesReviewed && !hosted) throw new Error("请先核对 AI 估算的尺码。");
+  const sizeChart = kit.size?.chart;
+  const sizes = kit.plan.family === "mug" ? [] : hosted || sizeChart ? kitSizeLabels(sizeChart, kit.plan.sizes) : kit.plan.sizes;
+  const fileId = crypto.randomUUID();
+  const id = fileId.slice(0, 8);
   const dir = await root.getDirectoryHandle(`${simple(item.name)}-商品套图-${id}`, { create: true });
   const images = await dir.getDirectoryHandle("images", { create: true });
+  const filename = stem => `${fileId}-${stem}`;
+  const mug = kit.plan.family === "mug";
+  const writeView = async (key, photo) => writeKitPhoto(images, filename(key), mug ? await squareMugPhoto(photo) : photo, resize);
+  const diagram = mug && await mugDimensionsPhoto(item.product?.productDimensions);
+  const dimensionPath = diagram && await writeKitPhoto(images, filename("mug-dimensions"), diagram, resize);
   const views = Object.fromEntries(await Promise.all(Object.keys(kitViews).map(async key => [
-    key, await writeKitPhoto(images, key, kit.photos[key], resize),
+    key, await writeView(key, kit.photos[key]),
   ])));
-  const coverView = ["front", "back"].includes(kit.plan.source) ? kit.plan.source : "front";
-  const sharedGalleryImages = Object.entries(views).filter(([key]) => key !== coverView).map(([, file]) => file);
-  const variants = await Promise.all(kit.variants.map(async (variant, index) => ({
-    value: variant.label,
-    color: variant.color,
-    print: variant.print,
-    imagePath: variant.photo === kit.photos[coverView] ? views[coverView] :
-      await writeKitPhoto(images, `skc-${index + 1}`, variant.photo, resize),
-  })));
-  const { imagePath } = variants[0];
+  const coverView = kitCoverView(kit.plan);
+  const variants = await Promise.all(kit.variants.map(async (variant, index) => {
+    const variantViews = variant.mode === "original" ? views : Object.fromEntries(await Promise.all(
+      Object.keys(kitViews).map(async key => [key,
+        await writeView(`skc-${index + 1}-${key}`, variant.photos[key]),
+      ]),
+    ));
+    const galleryImages = Object.entries(variantViews).filter(([key]) => key !== coverView).map(([, file]) => file);
+    if (dimensionPath) galleryImages.unshift(dimensionPath);
+    return { value: variant.label, mode: variant.mode, color: variant.color, print: variant.print,
+      imagePath: variantViews[coverView], galleryImages, views: variantViews };
+  }));
+  const { imagePath, galleryImages } = variants[0];
   const imageFiles = [
     { path: imagePath, role: "main" },
-    ...sharedGalleryImages.map(path => ({ path, role: "detail" })),
-    ...variants.map(variant => ({ path: variant.imagePath, role: "variant" })),
+    ...galleryImages.map(path => ({ path, role: "detail" })),
+    ...[...new Set(variants.flatMap(variant => [variant.imagePath, ...variant.galleryImages]))]
+      .map(path => ({ path, role: "variant" })),
   ];
-  const sizeChart = kit.size?.chart;
-  const sizeChartImagePath = item.size ? await writeKitPhoto(images, "size-chart", await resize(item.size, 1800), resize) : undefined;
-  const sizeColumn = sizeChart?.columns.find(column => column === "尺寸（国际）") ??
-    sizeChart?.columns.find(column => column.startsWith("尺寸（"));
-  const sizes = sizeColumn ? sizeChart.rows.map(row => row[sizeColumn]) : kit.plan.sizes;
+  const sizeChartImagePath = item.size ? await writeKitPhoto(images, filename("size-chart"), await resize(item.size, 1800), resize) : undefined;
   const source = item.product || {};
   const { imagePath: _image, images: _images, imageFiles: _files, mainImages: _main,
     detailImages: _detail, galleryImages: _gallery, sharedGalleryImages: _shared, sizeChart: _chart,
     sizeChartImagePath: _chartPath, sizeChartImage: _chartUrl, sku: _sku, skus: _skus, variant: _variant,
     variantGroups: _groups, sizes: _sizes, temu: _temu, pod: _pod, ...details } = source;
   const product = {
-    ...details, schemaVersion: 1, title: item.name.slice(0, 180).replace(/[\uD800-\uDBFF]$/u, ""), imagePath, imageFiles, mainImages: [imagePath, ...sharedGalleryImages],
-    galleryImages: sharedGalleryImages, detailImages: sharedGalleryImages, sharedGalleryImages,
+    ...details, schemaVersion: 1, title: item.name.slice(0, 180).replace(/[\uD800-\uDBFF]$/u, ""), imagePath, imageFiles, mainImages: [imagePath, ...galleryImages],
+    ...(hosted && _sku && { sku: _sku }),
+    galleryImages, detailImages: galleryImages,
     ...(sizes.length && { sizes }),
     ...(sizeChart && { sizeChart }),
     ...(sizeChartImagePath && { sizeChartImagePath }),
-    ...(_temu && { temu: { ..._temu, sizes: sizes.length ? sizes : undefined, sharedGalleryImages, sizeChart } }),
+    ...(_temu && { temu: { ..._temu, sizes: sizes.length ? sizes : undefined, sharedGalleryImages: undefined, sizeChart } }),
     variantGroups: [{ name: "颜色", options: variants.map(row => ({
-      value: row.value, imagePath: row.imagePath,
+      value: row.value, imagePath: row.imagePath, galleryImages: row.galleryImages,
       ...(row.color !== "原色" && { temuValue: row.color }),
     })) }],
     variant: { name: "款式", options: variants.map((row, index) => ({
@@ -174,8 +184,10 @@ export async function saveProductKit(root, item, kit, { resize = resizePodImage 
     }))),
     pod: {
       views, variants, sizeSource: kit.size?.source, sizeReviewed: kit.sizesReviewed,
+      ...(kit.size?.estimateMethod && { sizeEstimateMethod: kit.size.estimateMethod }),
       sourceView: kit.plan.source, unverifiedViews: Object.keys(kitViews).filter(key => key !== kit.plan.source),
-      sharedViewNote: "共用图基于底图原款生成，未随 SKC 改色。",
+      analysis: kit.plan.analysis,
+      ...(hosted && { automatedImageReview: kit.hostedReview }),
     },
   };
   await put(dir, "product.json", JSON.stringify(product, null, 2) + "\n");

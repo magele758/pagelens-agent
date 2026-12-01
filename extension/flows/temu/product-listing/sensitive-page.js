@@ -1,5 +1,5 @@
 /** Set the explicitly sourced non-sensitive choice for one SKU in the pinned Temu draft. */
-export async function temuSensitivePage({ href, key, value }) {
+export async function temuSensitivePage({ href, key, value, kind = "select" }) {
   const clean = text => String(text ?? "").normalize("NFKC").replace(/\s+/gu, " ").trim();
   const onPage = () => window === window.top && location.origin === "https://agentseller.temu.com" &&
     location.pathname === "/goods/edit" && location.href === href;
@@ -31,18 +31,24 @@ export async function temuSensitivePage({ href, key, value }) {
       (clean(input.placeholder) === "敏感属性" || readback && !clean(input.placeholder))));
   }
 
-  function negativeSelected(holder) {
-    const input = anchor(holder, true);
-    if (!input) return false;
-    if (["否", "非敏感品"].includes(clean(input.value))) return true;
-    const chips = [...holder.querySelectorAll('[class*="ST_selectValueMultipleItem_"],[class*="ST_selectValueSingle_"]')].filter(node =>
-      visible(node) && !node.closest(`${portalSelector},label,[role=radio]`) &&
-      ["否", "非敏感品"].includes(clean(node.textContent)));
-    if (chips.length) return chips.length === 1;
-    return [...holder.querySelectorAll('span,div')].some(node =>
-      visible(node) && !node.childElementCount && !node.closest(`${portalSelector},label,[role=radio]`) &&
-      ["否", "非敏感品"].includes(clean(node.textContent)));
+  function committed(holder) {
+    if (!holder) return "";
+    const parse = text => {
+      const label = clean(text).replace(/^是否敏感品\s*:\s*/u, "");
+      return /^(?:否|非敏感品)$/u.test(label) ? "否" : /^(?:是|敏感品)$/u.test(label) ? "是" : "";
+    };
+    const direct = parse(anchor(holder, true)?.value) || parse(holder.innerText);
+    if (direct) return direct;
+    // The committed SKU value can be a display-only chip with no remaining input.
+    const display = node => visible(node) && !node.closest(
+      `${portalSelector},label,button,[role="button"],[role="radio"],[role="listbox"],[role="option"]`,
+    );
+    const nodes = [holder, ...holder.querySelectorAll('span,div,p,em,strong,b,[aria-label],[title]')].filter(display);
+    const values = new Set(nodes.flatMap(node => [parse(node.innerText || node.textContent),
+      parse(node.getAttribute("aria-label")), parse(node.getAttribute("title"))]).filter(Boolean));
+    return values.size === 1 ? values.values().next().value : "";
   }
+  const negativeSelected = holder => committed(holder) === "否";
 
   function radioChoice(portal, name) {
     const choices = [...portal.querySelectorAll('input[type="radio"],[role="radio"]')].flatMap(radio => {
@@ -62,13 +68,13 @@ export async function temuSensitivePage({ href, key, value }) {
 
   async function waitFor(check, timeout = 1900) {
     const deadline = Date.now() + timeout;
-    do {
+    for (;;) {
       if (!onPage() || blocked()) return null;
       const state = check();
-      if (state) return state;
-      await new Promise(resolve => setTimeout(resolve, 65));
-    } while (Date.now() < deadline);
-    return null;
+      const remaining = deadline - Date.now();
+      if (state || remaining <= 0) return state || null;
+      await new Promise(resolve => setTimeout(resolve, Math.min(65, remaining)));
+    }
   }
 
   function dismiss(holder, portal) {
@@ -90,12 +96,21 @@ export async function temuSensitivePage({ href, key, value }) {
 
   if (!onPage()) return fail("PAGE_CHANGED", "Temu 草稿页已变化。");
   if (blocked()) return fail("MODAL_BLOCKED", "Temu 商品页当前有弹窗。");
+  if (kind === "inspect") {
+    const root = document.getElementById("page_container_id");
+    const values = [...root?.querySelectorAll('[id$=".sensitiveAttr"]') || []].filter(node =>
+      visible(node) && /^productSkuMap\.[\w-]{0,80}\.sensitiveAttr$/u.test(node.id) &&
+      document.querySelectorAll(`[id="${node.id}"]`).length === 1).map(node => [node.id, committed(node)]);
+    return { ok: true, values: Object.fromEntries(values) };
+  }
   if (typeof key !== "string" || !/^productSkuMap\.[\w-]{0,80}\.sensitiveAttr$/u.test(key) ||
       !["否", "非敏感品"].includes(clean(value))) {
     return fail("VALUE_INVALID", "请先根据商品资料确认该 SKU 为非敏感品。");
   }
+  const current = committed(field());
+  if (current === "否") return { ok: true, status: "unchanged", value: "非敏感品" };
+  if (current === "是") return fail("SENSITIVE_CONFLICT", "该 SKU 已标记为敏感品，请人工核对。");
   if (popovers().length) return fail("MENU_STILL_OPEN", "Temu 已打开敏感属性弹层，无法核对当前 SKU。");
-  if (negativeSelected(field())) return { ok: true, status: "unchanged", value: "非敏感品" };
   const input = anchor(field());
   if (!input) return fail("SENSITIVE_CONTROL_MISSING", "找不到当前 SKU 的敏感属性控件。");
   input.focus({ preventScroll: true });
@@ -118,14 +133,23 @@ export async function temuSensitivePage({ href, key, value }) {
       fail("MENU_STILL_OPEN", "当前 SKU 的敏感属性弹层尚未关闭。");
   }
   if (!checked(negative)) negative.target.click();
-  const applied = await waitFor(() => negativeSelected(field()) &&
-    (!visible(portal) || checked(radioChoice(portal, "否")) ||
-      [...portal.querySelectorAll(textNodes)].some(node => visible(node) && /^是否敏感品\s*:\s*否$/u.test(clean(node.textContent)))));
+  let checkedSince;
+  await waitFor(() => {
+    if (!visible(portal)) return negativeSelected(field());
+    if ([...portal.querySelectorAll(textNodes)].some(node =>
+      visible(node) && /^是否敏感品\s*:\s*否$/u.test(clean(node.textContent)))) return true;
+    if (!checked(radioChoice(portal, "否"))) {
+      checkedSince = undefined;
+      return false;
+    }
+    checkedSince ??= Date.now();
+    return Date.now() - checkedSince >= 100;
+  });
   if (!onPage() || blocked()) return fail("PAGE_CHANGED", "核对这条 SKU 时 Temu 草稿页已变化或弹出其他窗口。");
   if (!await close()) {
     return fail("MENU_STILL_OPEN", "当前 SKU 的敏感属性弹层尚未关闭。");
   }
-  if (!applied) return fail("READBACK_MISMATCH", "Temu 尚未回显此 SKU 的「否」。");
+  // Temu can commit the row value only after the popover closes.
   return await waitFor(() => negativeSelected(field()) && !popovers().length)
     ? { ok: true, status: "verified", value: "非敏感品" }
     : fail("READBACK_MISMATCH", "关闭弹层后未能核对此 SKU 的敏感属性。");

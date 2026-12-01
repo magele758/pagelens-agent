@@ -200,10 +200,15 @@ const thought = await streamTurn(model, { messages: [] }, (d) => thoughtDeltas.p
 assert.equal(thought.content, "先看标题");
 assert.deepEqual(thoughtDeltas, ["先看", "标题"]);
 
-globalThis.fetch = async () => Response.json({
-  choices: [{ message: { content: "非流式正文" }, finish_reason: "stop" }],
-});
+const turnBodies = [];
+globalThis.fetch = async (_url, init) => {
+  turnBodies.push(JSON.parse(init.body));
+  return Response.json({ choices: [{ message: { content: "非流式正文" }, finish_reason: "stop" }] });
+};
 assert.equal((await streamTurn(model, { messages: [] })).content, "非流式正文");
+await streamTurn(model, { messages: [], responseFormat: { type: "json_object" } });
+assert.equal(Object.hasOwn(turnBodies[0], "response_format"), false);
+assert.deepEqual(turnBodies[1].response_format, { type: "json_object" });
 
 const localModel = { baseUrl: "http://127.0.0.1:3425/v1", model: "auto/gpt-6.1-sol" };
 const requests = [
@@ -230,6 +235,12 @@ globalThis.fetch = async () => {
   fetches++;
   return Response.json({ data: [{ id: localModel.model }], choices: [{ message: { content: "OK" } }] });
 };
+for (const id of ["doubao-seedream-5-0-flash-260915", "openai/gpt-image-1", "qwen-image-edit-2509"]) {
+  await assert.rejects(() => testConnection({ ...localModel, model: id }), /目录富图.*检查生图连接/u);
+}
+assert.equal(fetches, 0, "settings never ping image-only models");
+assert.equal(allowed, false, "image-only tests do not request a host permission");
+requests.push(() => testConnection({ ...localModel, model: "ep-tenant-123" }));
 for (const request of requests) {
   resetPermissionPrompter();
   allowed = false;

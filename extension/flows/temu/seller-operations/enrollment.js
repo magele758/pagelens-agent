@@ -163,8 +163,8 @@ export function operateTemuEnrollment({ expectedUrl, action = "inspect", expecte
   });
   if (action === "inspect") return snapshot();
   if (key !== expectedKey) return error("enrollment-form-changed", "活动商品或步骤已更新，请先重新读取。");
-  if (!["fill", "next"].includes(action)) return error("unsupported-action", "活动流程只支持试填和明确的下一步。");
-  if (!Array.isArray(items) || !items.length || items.length > 200) return error("no-items", "请选择要试填的活动商品。");
+  if (!["fill", "next"].includes(action)) return error("unsupported-action", "可填写报名表，或继续到下一步。");
+  if (!Array.isArray(items) || !items.length || items.length > 200) return error("no-items", "请选择要填写报名信息的商品。");
   const verified = [];
   const failures = [];
   const write = (input, value) => {
@@ -178,11 +178,11 @@ export function operateTemuEnrollment({ expectedUrl, action = "inspect", expecte
   };
 
   const inputIds = new Set(items.map(item => item?.id));
-  if (inputIds.size !== items.length) return error("duplicate-items", "试填数据含重复的商品行。");
+  if (inputIds.size !== items.length) return error("duplicate-items", "报名表数据包含重复的商品。");
   const inputs = [];
   for (const item of items) {
     const row = uniqueRows.find(candidate => candidate.id === item?.id);
-    if (!row) return error("row-changed", "试填商品行已变化，请重新读取。");
+    if (!row) return error("row-changed", "报名商品已变化，请重新读取。");
     const price = String(item.price ?? "");
     const inventory = String(item.inventory ?? "");
     if (!/^\d+(?:\.\d{1,4})?$/u.test(price) || Number(price) <= 0 ||
@@ -195,7 +195,7 @@ export function operateTemuEnrollment({ expectedUrl, action = "inspect", expecte
     const current = readRow(row);
     if (action === "next") {
       if (!current.selected || Number(current.price) !== Number(price) || Number(current.inventory) !== Number(inventory)) {
-        return error("unverified-fields", "当前表单回读值和试填结果不同，已停在当前步骤。");
+        return error("unverified-fields", "表单内容与填写记录不符，已停在当前步骤。");
       }
       continue;
     }

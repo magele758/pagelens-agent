@@ -1,6 +1,6 @@
 import { loadSettings } from "../../../../lib/storage.js";
 import { requireOptionalFeature } from "../../../../lib/optional-permissions.js";
-import { parseSizeChartImage, resolveSizeChartModel } from "../../../../lib/size-chart.mjs";
+import { completeSizeChart, parseSizeChartImage, resolveSizeChartModel } from "../../../../lib/size-chart.mjs";
 import { createListingAdvisor } from "../../../shared/listing/listing-advisor.js";
 
 const absolute = /^(?:\/|[A-Za-z]:[\\/])/u;
@@ -181,7 +181,6 @@ async function cachedChart(settings, keyParts, compute, compatible) {
 
 export async function completeSizeChartInput({ chart, category, requiredColumns, optionsByColumn, productImageDataUrl, signal }) {
   const settings = await loadSettings();
-  const { completeSizeChart } = await import("../../../../lib/size-chart.mjs");
   const orderedOptions = Object.fromEntries(Object.entries(optionsByColumn ?? {}).map(([label, options]) =>
     [label, [...options].sort()]));
   const key = ["missing-required", category, chart, requiredColumns, orderedOptions];

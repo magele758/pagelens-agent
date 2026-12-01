@@ -41,11 +41,14 @@ function target(url, shopId) {
 }
 
 // Runs in the seller tab. All mutations are bound to an exact page, SKU and control.
-export function sellerSubmitPage({ action, expectedUrl, title, sku, expectedPage, allowCleanRetry = false,
+export function sellerSubmitPage({ action, expectedUrl, title, sku, expectedPage, expectedSite, allowCleanRetry = false,
   allowReviewSummary = false }) {
   const trim = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
-  const visible = el => el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
-    !el.closest('[hidden],[inert],[aria-hidden=true]');
+  const visible = el => {
+    const exiting = el.closest('.size-chart-modal .eds-modal__mask[class*="-leave-"]');
+    return el.getClientRects().length && getComputedStyle(el).visibility === 'visible' &&
+      !el.closest('[hidden],[inert],[aria-hidden=true]') && !(exiting && getComputedStyle(exiting).opacity === '0');
+  };
   const nodes = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
   const unique = values => values.length === 1 ? values[0] : null;
   const label = el => trim(el.innerText ?? el.textContent);
@@ -204,7 +207,8 @@ export function sellerSubmitPage({ action, expectedUrl, title, sku, expectedPage
         /item will be published to\s+1\s+shop\s+[A-Z]{2}\s+\S+/iu.test(label(modal))));
       if (confirmation) {
         const actual = label(confirmation).match(/item will be published to\s+1\s+shop\s+([A-Z]{2})\s+(\S+)/iu)?.slice(1);
-        const sameShop = shop && actual && actual[0] === shop[0] && actual[1] === shop[1];
+        const sameShop = shop && actual && actual[0] === shop[0] && actual[1] === shop[1] &&
+          (!expectedSite || actual[0] === expectedSite);
         const button = unique(buttons(confirmation, '确认'));
         if (action === 'confirm' && sameShop && button) {
           button.click();
@@ -213,7 +217,7 @@ export function sellerSubmitPage({ action, expectedUrl, title, sku, expectedPage
         return { stage: 'confirm-publish', itemId, sameShop };
       }
       const button = unique(buttons(document, '确认发布'));
-      const settled = shop && body.match(/发布至\s+[A-Z]{2}\s*-/gu)?.length === 1;
+      const settled = shop && (!expectedSite || shop[0] === expectedSite) && body.match(/发布至\s+[A-Z]{2}\s*-/gu)?.length === 1;
       if (action === 'review' && settled && button && !modals.length) {
         button.click();
         return { stage: 'clicked', itemId };
@@ -384,7 +388,7 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
         const [reply] = await scripting.executeScript({
           target: binding ? { tabId, documentIds: [binding.documentId] } : { tabId, frameIds: [0] },
           world: 'MAIN', func: sellerSubmitPage,
-          args: [{ action, expectedUrl: url.href, sku, title, allowCleanRetry, allowReviewSummary }],
+          args: [{ action, expectedUrl: url.href, sku, title, expectedSite: input.publishSite, allowCleanRetry, allowReviewSummary }],
         });
         if (reply && reply.frameId !== 0 || binding && reply?.documentId !== binding.documentId) {
           return { stage: 'page-changed' };

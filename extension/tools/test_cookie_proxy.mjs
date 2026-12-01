@@ -149,13 +149,13 @@ setPermissionPrompter(() => false);
   const env = chromeFor({ rows: [] });
   await assert.rejects(
     () => extractCookiesForModel({ authMode: "cookie-proxy", cookieUrl: COOKIE_URL }, env),
-    /登录/,
+    /提取到任何 Cookie/,
   );
   assert.deepEqual(env.getAllCalls, [{ url: COOKIE_URL }]);
   const probed = await probeCookiesForUrl(COOKIE_URL, env);
   assert.equal(probed.ok, false);
   assert.match(probed.error, /未能从 https:\/\/tango\.example\.com 提取到任何 Cookie/);
-  assert.match(probed.error, /登录/);
+  assert.doesNotMatch(probed.error, /请先.*登录/);
   assert.equal(Object.hasOwn(probed, "cookieHeader"), false);
 }
 
@@ -318,6 +318,36 @@ setPermissionPrompter(() => false);
   assert.equal(headerValue(seen.headers, "X-Forwarded-Cookie"), "theme=dark; sid=super-secret-cookie-value");
   assert.equal(headerValue(seen.headers, "Authorization"), undefined);
   assert.deepEqual(activeCookieProxyRuleIds(), []);
+}
+
+{
+  const model = { authMode: "cookie-proxy", cookieUrl: COOKIE_URL };
+  const target = COOKIE_URL + "/api/chat/completions";
+  const dnr = createDnr();
+  const env = chromeFor({ rows: [], dnr });
+  const response = await fetchWithCookieProxy(model, target, {
+    headers: { Cookie: "stripped", "X-Forwarded-Cookie": "stripped", Authorization: "Bearer local" },
+  }, {
+    ...env, fetchImpl: async (url, init) => {
+      assert.equal(url, target);
+      assert.equal(init.credentials, "include");
+      assert.equal(init.redirect, "error");
+      assert.deepEqual(init.headers, {});
+      return new Response(null, { status: 401 });
+    },
+  });
+  assert.equal(response.status, 401, "the server decides whether a session is required");
+  assert.deepEqual(dnr.calls, []);
+
+  const refuseFetch = () => assert.fail("should not reach the model server");
+  for (const other of [TARGET_URL, COOKIE_URL + ":8443/api", COOKIE_URL.replace("https:", "http:")]) {
+    await assert.rejects(fetchWithCookieProxy(model, other, {}, { ...env, fetchImpl: refuseFetch }), /提取到任何 Cookie/);
+  }
+  for (const opts of [{ hostGranted: false }, { cookiesGranted: false }]) {
+    await assert.rejects(fetchWithCookieProxy(model, target, {}, { ...chromeFor(opts), fetchImpl: refuseFetch }), /未授予权限/);
+  }
+  env.chromeApi.cookies.getAll = async () => { throw new Error("read failed"); };
+  await assert.rejects(fetchWithCookieProxy(model, target, {}, { ...env, fetchImpl: refuseFetch }), /读取浏览器 Cookie 失败/);
 }
 
 resetPermissionPrompter();

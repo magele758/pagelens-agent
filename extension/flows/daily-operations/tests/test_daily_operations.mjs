@@ -1,22 +1,53 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
-import { dailyPlan, dailySelectionKey, dailySourceForUrl, dailySources } from "../catalog.js";
+import { dailyPlan, dailySelectionKey, dailySelectionVersion, dailySourceForUrl, dailySources, savedDailyPlan } from "../catalog.js";
 import { readDailyPage } from "../page.js";
 import { addSnapshot, compareSnapshot, dailyScheduleKey, dailyStateKey, dayInChina } from "../history.js";
 import { dailyReportData, parseDailyHighlights } from "../report.js";
-import { handleDailyMessage, onDailyAlarm } from "../runtime.js";
-import { renderDailyChat } from "../../../skill-components/daily-operations/cards.js";
+import { handleDailyMessage, onDailyAlarm, readRequestedDailySections } from "../runtime.js";
+import { renderDailyChat, renderDailyReport } from "../../../skill-components/daily-operations/cards.js";
+import { bindDailyOperations } from "../../../skill-components/daily-operations/panel.js";
 
 test("the selected plan defaults to all and only keeps checked known sections", () => {
-  assert.equal(Object.values(dailyPlan()).flat().length, 30);
+  assert.equal(Object.values(dailyPlan()).flat().length, 39);
   assert.deepEqual(dailyPlan({ orders: ["全部", "全部", "unknown"], refunds: [], fake: ["全部"] }), { orders: ["全部"] });
   assert.deepEqual(dailyPlan({}), {});
+  assert.deepEqual(savedDailyPlan({ version: dailySelectionVersion, sources: {} }), {});
+  assert.deepEqual(savedDailyPlan({ version: 2, sources: {} }), { home: ["经营概览", "昨日流量"] });
+  assert.deepEqual(savedDailyPlan({ chat: ["待回复消息"] }).traffic, ["近1日", "近7日"]);
+  assert.equal(savedDailyPlan({ chat: ["待回复消息"] }).orders, undefined);
+});
+
+test("daily progress and completed reports remain inside their own dialog", async () => {
+  const prior = { chrome: globalThis.chrome, document: globalThis.document };
+  const { window } = new JSDOM('<div id="app"><header class="header"></header><div id="msgs">existing chat</div></div>');
+  const run = { running: true, startedAt: 1, plan: { chat: ["待回复消息"] }, results: {},
+    progress: { total: 1, done: 0, current: { id: "chat", section: "待回复消息" } } };
+  window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+  let observe;
+  globalThis.document = window.document;
+  globalThis.chrome = { storage: {
+    local: { get: async () => ({ [dailyStateKey]: run }) },
+    onChanged: { addListener: listener => { observe = listener; } },
+  } };
+  try {
+    await bindDailyOperations()();
+    assert.equal(document.querySelector("#msgs").textContent, "existing chat");
+    assert.ok(document.querySelector("dialog[open] article progress"));
+    observe({ [dailyStateKey]: { newValue: { ...run, running: false, finishedAt: 2,
+      report: { highlights: ["无待回复消息。"] },
+    } } }, "local");
+    assert.match(document.querySelector("dialog article").textContent, /本次暂无可用数据/u);
+    assert.ok(document.querySelector("#app > .header + button.daily-brief"));
+    assert.match(document.querySelector(".daily-brief").textContent, /本次暂无可用数据/u);
+    assert.equal(document.querySelector("#msgs").textContent, "existing chat");
+  } finally { Object.assign(globalThis, prior); }
 });
 
 test("manual runs and alarms only open selected sources and visit selected tabs", async () => {
   const previousChrome = globalThis.chrome;
-  const stored = { [dailySelectionKey]: { violations: ["店铺违规"] } };
+  const stored = { [dailySelectionKey]: { version: dailySelectionVersion, sources: { violations: ["店铺违规"] } } };
   const calls = [];
   let resolveAlarm;
   globalThis.chrome = {
@@ -53,7 +84,7 @@ test("manual runs and alarms only open selected sources and visit selected tabs"
   } finally { globalThis.chrome = previousChrome; }
 });
 
-test("the report uses aggregate facts and its cards link to and retry the selected sections", () => {
+test("the brief shows actionable counts with source shortcuts and keeps technical diagnostics separate", () => {
   const entry = { section: "待回复消息", complete: true, previousDelta: 1, added: ["secret"],
     records: [{ id: "secret", fields: { 最新消息: "customer private message" } }] };
   const state = {
@@ -74,16 +105,18 @@ test("the report uses aggregate facts and its cards link to and retry the select
   const action = [];
   try {
     const article = document.querySelector("article");
-    renderDailyChat(article, { ...state, running: true, phase: "collect", progress: {
+    renderDailyReport(article, { ...state, running: true, phase: "collect", progress: {
       current: { id: "chat", section: "待回复消息" }, done: 0, total: 2,
     } }, {});
     assert.equal(article.querySelector("progress").max, 2);
     assert.match(article.textContent, /正在查看 Temu › 客服 › 待回复消息/u);
-    renderDailyChat(article, state, { onOpen: (...args) => action.push(args), onRetry: plan => action.push(plan) });
+    assert.equal(article.querySelector('[aria-label="Temu采集进度"]').max, 2);
+    renderDailyReport(article, state, { onOpen: (...args) => action.push(args), onRetry: plan => action.push(plan) });
     assert.match(article.textContent, /AI 摘要/u);
-    article.querySelector(".daily-issues button").click();
-    [...article.querySelectorAll(".daily-issues button")].find(node => node.textContent === "重试").click();
-    assert.deepEqual(action, [["chat", "待回复消息"], { funds: ["限制记录"] }]);
+    article.querySelector(".daily-focus-row").click();
+    assert.deepEqual(action, [["chat", "待回复消息"]]);
+    assert.doesNotMatch(article.textContent, /customer private message|secret|重试|请登录/u);
+    assert.match(article.textContent, /1 项未完整读取/u);
   } finally { globalThis.document = previousDocument; }
 });
 
@@ -93,10 +126,87 @@ function fixture(source, html, markupVisible = () => true) {
   dom.window.HTMLElement.prototype.getClientRects = function () { return markupVisible(this) ? [{}] : []; };
   const run = params => dom.window.eval(`(${readDailyPage.toString()})`)({
     source, targetUrl: config.url, sections: config.sections, translations: config.translations,
-    header: config.header, allowedFields: config.fields?.source, ...params,
+    header: config.header, allowedFields: config.fields?.source, mode: config.mode, ...params,
   });
   return { run, doc: dom.window.document };
 }
+
+test("the traffic collector verifies the date and each card's selected period", () => {
+  const names = ["商品曝光量", "商品点击量", "支付订单数", "支付件数", "点击率", "点击订单转化率", "曝光订单转化率"];
+  const { run, doc } = fixture("traffic", `
+    <div class="_Wrz4-O9w">shop</div>
+    <section><div><span>汇总分析</span> 统计时间：北京时间 2026-11-24</div>
+      <div><span>实时</span><span>近1日</span><span id="summary">近7日</span><span>近30日</span><span>本周</span><span>本月</span></div>
+      <div>${names.map(name => `<div><span>${name}</span> <b>42</b> <small>较前1日 5%</small></div>`).join("")}</div>
+    </section>
+    <section><span>商品明细</span><span id="details">近7日</span></section>
+  `);
+  const reply = run({ section: "近1日" });
+  assert.equal(reply.ok, true);
+  assert.equal(reply.meta.date, "2026-11-24");
+  assert.equal(reply.records[0].fields.数值, "42");
+  assert.equal(run({ section: "近7日" }).code, "loading");
+  const clicks = [];
+  for (const node of doc.querySelectorAll("#summary,#details")) node.onclick = () => clicks.push(node.id);
+  assert.equal(run({ action: "section", section: "近7日" }).ok, true);
+  assert.deepEqual(clicks, ["summary"]);
+});
+
+test("Temu home separates the latest overview from dated yesterday traffic", () => {
+  const overview = ["待发货", "已售罄", "低库存预警", "售罄影响交易额占比", "库存可售天数", "在售商品数",
+    "今日销量", "近7日销量", "近30日销量", "近90日品质退货率"];
+  const traffic = ["商品访客数", "商品浏览量", "商品加购人数", "商品收藏人数", "商详支付买家数", "全部支付买家数"];
+  const cards = names => names.map((name, i) => `<div><span>${name}</span> <b>${i}</b></div>`).join("");
+  const { run, doc } = fixture("home", `
+    <div class="_Wrz4-O9w">shop</div><nav><div>待发货</div></nav>
+    <main>${cards(overview)}<section><h2>昨日流量</h2> <small id="date">统计日期2026-11-24</small>
+      ${cards(traffic)}</section></main>
+  `);
+  const summary = run({ section: "经营概览" });
+  assert.deepEqual(Array.from(summary.records, row => row.id), overview);
+  assert.equal(summary.records[0].fields.数值, "0");
+  assert.equal(summary.meta.date, undefined);
+  const yesterday = run({ section: "昨日流量" });
+  assert.equal(yesterday.meta.date, "2026-11-24");
+  assert.deepEqual(Array.from(yesterday.records, row => row.id), traffic);
+  doc.querySelector("#date").remove();
+  assert.equal(run({ section: "昨日流量" }).code, "loading");
+});
+
+test("campaign shortcuts match the unique row in the selected category and shop", () => {
+  const { run, doc } = fixture("campaigns", `
+    <div class="_Wrz4-O9w">shop</div>
+    <div><div class="card_active_x"><span>直降促销活动</span> 长期流量注入</div><div><span>专属补贴活动</span></div></div>
+    <div>符合条件的活动数量：2</div>
+    <table><tbody>
+      <tr><td>今日活动</td><td>2026-11-19 ～ 2026-11-25</td><td>≤ 7折</td><td>≥ 5件</td><td>0</td><td><a id="older">报名</a></td></tr>
+      <tr><td>今日活动</td><td>2026-11-27 ～ 2026-11-30</td><td>≤ 8折</td><td>≥ 5件</td><td>0</td><td><a id="target">报名</a></td></tr>
+    </tbody></table><button id="commit">同意活动规则，立即报名</button>
+  `);
+  const clicks = [];
+  for (const node of doc.querySelectorAll("a,button")) node.onclick = () => clicks.push(node.id);
+  const result = run({ section: "直降促销活动" });
+  assert.equal(result.total, 2);
+  assert.equal(result.records[1].action, "报名");
+  const shortcut = { action: "campaign-open", section: "直降促销活动", recordId: result.records[1].id };
+  assert.equal(run({ ...shortcut, expectedAccount: "other" }).code, "account-changed");
+  assert.equal(run({ ...shortcut, expectedAccount: "shop" }).ok, true);
+  assert.deepEqual(clicks, ["target"]);
+});
+
+test("a complete marketplace without an invitation entry skips only that section", () => {
+  const { run, doc } = fixture("campaigns", `
+    <div class="account-info_mallInfo__X">shop</div><h2>活动列表</h2>
+    <span>直降促销活动</span><span>专属补贴活动</span><p>符合条件的活动数量：1</p>
+    <table><tbody></tbody></table>`);
+  const query = { section: "邀约活动" };
+  assert.equal(run(query).code, "loading");
+  doc.querySelector("tbody").innerHTML = '<tr><td>官方大促</td><td>长期有效</td><td>≤7折</td><td>≥10个</td><td>0</td><td><button>报名</button></td></tr>';
+  assert.equal(run(query).code, "section-unavailable");
+  assert.equal(run(query).account, "shop");
+  doc.body.appendChild(doc.createElement("div")).textContent = "邀约潜力商品";
+  assert.equal(run(query).code, "loading");
+});
 
 test("the daily entry points are restricted to the business lists", () => {
   assert.equal(dailySourceForUrl(dailySources.violations.url + "?targetType=2"), "violations");
@@ -136,13 +246,42 @@ test("only pending chats are collected even when the all-conversations pane is o
 test("the Fangguo date popper remains available while the range is entered", () => {
   const { run } = fixture("orders", `
     <div class="avatar-box"><span class="name-line">account</span></div>
+    <div class="state-wrap"><div class="state active">全部</div></div>
     <div class="date-picker"><input class="el-range-input"><input class="el-range-input"></div>
     <span class="el-select__selected-item">付款时间</span><button>搜索</button>
     <div class="el-picker__popper" role="dialog">日期选择</div>
   `);
-  const result = run({ action: "focus-filter", field: "start", start: "2026-11-01 00:00:00" });
+  const result = run({ action: "focus-filter", section: "全部", field: "start", start: "2026-11-01 00:00:00" });
   assert.equal(result.ok, true);
   assert.equal(result.value, "2026-11-01 00:00:00");
+  assert.equal(run({ action: "focus-filter", section: "待整理", field: "start", start: "2026-11-01 00:00:00" }).code,
+    "section-pending");
+});
+
+test("a Temu global seller auth redirect keeps the user's tab and reports login required", async () => {
+  const previous = globalThis.chrome;
+  const anchor = { id: 10, windowId: 7, url: "https://agentseller.temu.com/goods/list", active: true };
+  const redirect = { id: 11, url: "https://agentseller.temu.com/auth/authentication" };
+  const removed = [];
+  try {
+    globalThis.chrome = {
+      permissions: { contains: async () => true },
+      tabs: {
+        query: async () => [anchor],
+        create: async (args) => {
+          assert.deepEqual(args, { url: dailySources.refunds.url, active: false, openerTabId: 10, windowId: 7 });
+          return redirect;
+        },
+        get: async () => redirect,
+        remove: async id => removed.push(id),
+      },
+      scripting: { executeScript: async () => { throw Error("must not inspect seller login page"); } },
+    };
+    const metrics = await readRequestedDailySections("refunds", ["待处理"], { signal: new AbortController().signal });
+    assert.equal(metrics[0].code, "login-required");
+    assert.match(metrics[0].message, /登录 Temu 卖家后台/u);
+    assert.deepEqual(removed, [11]);
+  } finally { globalThis.chrome = previous; }
 });
 
 test("the Fangguo order parser reads the virtual row and omits recipient data", () => {
@@ -248,4 +387,204 @@ test("daily collection schedules the next Beijing time and clears a disabled ala
     assert.equal(alarms.size, 0);
     assert.equal(storage[dailyScheduleKey].enabled, false);
   } finally { globalThis.chrome = previousChrome; }
+});
+
+test("independent collection windows overlap, preserve monotonic progress, and keep empty and unavailable distinct", async () => {
+  const previousChrome = globalThis.chrome;
+  const stored = {};
+  const tabs = new Map();
+  const byWindow = new Map();
+  const progress = [];
+  let next = 1;
+  const removed = [];
+  globalThis.chrome = {
+    storage: { local: {
+      get: async keys => Object.fromEntries([keys].flat().map(key => [key, stored[key]])),
+      set: async values => {
+        const state = structuredClone(values);
+        if (state[dailyStateKey]) progress.push(state[dailyStateKey].progress.done);
+        Object.assign(stored, state);
+      },
+    } },
+    permissions: { contains: async () => true },
+    windows: { create: async ({ url, focused }) => {
+      assert.equal(focused, false);
+      const id = next++;
+      const tab = { id: id * 10, url, status: "complete", windowId: id };
+      tabs.set(tab.id, tab);
+      byWindow.set(id, url);
+      return { id, tabs: [tab] };
+    } },
+    tabs: { get: async id => tabs.get(id), update: async (id, { url }) => {
+      const tab = tabs.get(id);
+      tab.url = url;
+      return tab;
+    }, remove: async id => { removed.push(id); tabs.delete(id); } },
+    scripting: { executeScript: async ({ target, args: [{ source, action, section }] }) => {
+      const tab = tabs.get(target.tabId);
+      assert.equal(tab.url, dailySources[source].url);
+      const result = source === "campaigns" && section === "邀约活动" && action === "read"
+        ? { ok: false, code: "section-unavailable", error: "未展示入口", account: "shop" }
+        : source === "funds" ? { ok: false, code: "unavailable", error: "区域未开通" } :
+        { ok: true, unchanged: action === "focus-filter", account: "shop", records: [], total: 0, next: false };
+      return [{ frameId: 0, documentId: String(target.tabId), result }];
+    } },
+  };
+  try {
+    const report = await handleDailyMessage({ type: "pl.daily.run", selection: {
+      chat: ["待回复消息"], funds: ["限制记录"], violations: ["店铺违规"], sales: ["销量概览"],
+    } });
+    assert.equal(report.progress.done, 4);
+    assert.equal(report.progress.total, 4);
+    assert.equal(report.collection.peak, 3);
+    assert.equal(report.collection.windows, 3);
+    assert.deepEqual(report.results.funds.skipped, ["限制记录"]);
+    assert.equal(report.results.funds.sections.length, 0);
+    assert.equal(report.results.violations.sections[0].complete, true);
+    assert.equal(tabs.size, 0);
+    assert.equal(new Set(removed).size, 3);
+    assert.deepEqual(progress, [...progress].sort((a, b) => a - b));
+    const frames = [];
+    let occupied = 1; // The hosted run is using its third slot for product work.
+    let peakOccupied = occupied;
+    const withBrowserSlot = async task => {
+      occupied++;
+      peakOccupied = Math.max(peakOccupied, occupied);
+      assert.ok(occupied <= 3);
+      try { return await task(); } finally { occupied--; }
+    };
+    const request = { type: "pl.daily.run", startDay: "2026-11-01", endDay: "2026-11-26",
+      selection: { orders: ["全部"], violations: ["店铺违规"], funds: ["限制记录"] } };
+    await handleDailyMessage(request, { withBrowserSlot, onProgress: async snapshot => frames.push(snapshot) });
+    assert.equal(peakOccupied, 3);
+    assert.equal(occupied, 1);
+    assert.equal(tabs.size, 0);
+    assert.ok(frames.some(({ platforms }) => platforms.temu.active.length && platforms.fangguo.active.length));
+    assert.deepEqual(frames[0].platforms.fangguo.active, []);
+    const final = frames.at(-1);
+    assert.equal(final.running, false);
+    assert.deepEqual(final.platforms.fangguo, { done: 1, total: 1, read: 1, skipped: 0, failed: 0, active: [] });
+    assert.deepEqual(final.platforms.temu, { done: 2, total: 2, read: 1, skipped: 1, failed: 0, active: [] });
+    for (const platform of ["temu", "fangguo"]) {
+      const counts = frames.map(frame => frame.platforms[platform].done);
+      assert.deepEqual(counts, [...counts].sort((a, b) => a - b));
+    }
+
+    const campaigns = await handleDailyMessage({ type: "pl.daily.run", selection: {
+      campaigns: ["邀约活动", "直降促销活动", "专属补贴活动"], funds: ["限制记录"],
+    } });
+    assert.deepEqual(campaigns.results.campaigns.skipped, ["邀约活动"]);
+    assert.equal(campaigns.results.campaigns.skipReasons["邀约活动"].account, "shop");
+    assert.deepEqual(campaigns.results.campaigns.sections.map(s => [s.section, s.complete]),
+      [["直降促销活动", true], ["专属补贴活动", true]]);
+    assert.deepEqual(campaigns.results.campaigns.errors, []);
+
+    const stop = new AbortController();
+    const interrupted = [];
+    await assert.rejects(handleDailyMessage(request, { withBrowserSlot, signal: stop.signal,
+      onProgress: snapshot => {
+        interrupted.push(snapshot);
+        if (Object.values(snapshot.platforms).some(group => group.active.some(item => !item.opening))) {
+          stop.abort(new Error("演示停止"));
+        }
+      },
+    }), /演示停止/u);
+    assert.equal(tabs.size, 0);
+    assert.equal(occupied, 1);
+    assert.equal(interrupted.at(-1).running, false);
+    assert.equal(stored[dailyStateKey].interrupted, true);
+    assert.equal(interrupted.at(-1).platforms.fangguo.failed, 0);
+  } finally { globalThis.chrome = previousChrome; }
+});
+
+test("Fangguo reuses only the order page and resumes collection after login in an owned tab", async () => {
+  const previousChrome = globalThis.chrome;
+  const orderUrl = dailySources.orders.url;
+  try {
+    for (const borrow of [true, false]) {
+      const unrelated = { id: 10, url: orderUrl + "-export", windowId: 7, active: true };
+      const userTab = { id: 12, url: orderUrl + "?view=mine", windowId: 7 };
+      const tabs = new Map([[10, unrelated], ...(borrow ? [[12, userTab]] : [])]);
+      const removed = [], created = [], visits = [], snapshots = [];
+      globalThis.chrome = {
+        storage: { local: { get: async () => ({}), set: async () => {} } },
+        permissions: { contains: async () => true },
+        windows: { update: async () => {} },
+        tabs: {
+          query: async () => [...tabs.values()],
+          get: async id => tabs.get(id),
+          create: async ({ url, windowId }) => {
+            created.push(url);
+            const tab = { id: 90, url: "https://fangguo.com/login", windowId };
+            tabs.set(tab.id, tab);
+            return tab;
+          },
+          update: async (id, patch) => {
+            const tab = tabs.get(id);
+            if (patch.active && tab.url.endsWith("/login")) tab.url = "https://fangguo.com/business/index";
+            if (patch.url) tab.url = patch.url;
+            visits.push([id, tab.url]);
+            return tab;
+          },
+          remove: async id => { removed.push(id); tabs.delete(id); },
+        },
+        scripting: { executeScript: async ({ target, args }) => {
+          const url = tabs.get(target.tabId).url;
+          if (!args) {
+            assert.equal(url, "https://fangguo.com/business/index");
+            return [{ result: { login: false, authenticated: true } }];
+          }
+          assert.equal(dailySourceForUrl(url), "orders");
+          return [{ frameId: 0, documentId: "orders-" + target.tabId, result: {
+            ok: true, unchanged: true, account: "shop", records: [], total: 0, next: false,
+          } }];
+        } },
+      };
+      const report = await handleDailyMessage({ type: "pl.daily.run", windowId: 7,
+        selection: { orders: ["全部"] }, startDay: "2026-11-01", endDay: "2026-11-27",
+      }, { onProgress: snapshot => snapshots.push(snapshot) });
+      assert.equal(report.results.orders.sections[0]?.complete, true);
+      assert.deepEqual(report.results.orders.errors, []);
+      assert.deepEqual(created, borrow ? [] : [orderUrl]);
+      assert.deepEqual(removed, borrow ? [] : [90]);
+      assert.equal(tabs.has(10), true);
+      assert.equal(tabs.has(12), borrow);
+      assert.equal(snapshots.some(s => s.platforms.fangguo.active.some(a => a.waitingLogin)), !borrow);
+      assert.deepEqual(visits, borrow ? [] : [[90, "https://fangguo.com/business/index"], [90, orderUrl]]);
+    }
+  } finally { globalThis.chrome = previousChrome; }
+});
+
+test("the report uses aggregate facts and its cards link to and retry the selected sections", () => {
+  const entry = { section: "待回复消息", complete: true, previousDelta: 1, added: ["secret"],
+    records: [{ id: "secret", fields: { 最新消息: "customer private message" } }] };
+  const state = {
+    startedAt: 1, finishedAt: 2,
+    plan: { chat: ["待回复消息"], funds: ["限制记录"] },
+    results: { chat: { sections: [entry], errors: [] },
+      funds: { sections: [], errors: [{ error: "请登录" }] } },
+    report: { highlights: ["请查看待回复消息。"] },
+  };
+  assert.deepEqual(parseDailyHighlights('<think>内部分析</think>{"要点":["核对待回复消息"]}'), ["核对待回复消息"]);
+  assert.deepEqual(parseDailyHighlights("不带结构的内部分析"), []);
+  const data = dailyReportData(state);
+  assert.equal(data[0].count, 1);
+  assert.equal(data[1].status, "未完成");
+  assert.doesNotMatch(JSON.stringify(data), /customer private message|secret|请登录/u);
+  const previousDocument = globalThis.document;
+  globalThis.document = new JSDOM("<article></article>").window.document;
+  const action = [];
+  try {
+    const article = document.querySelector("article");
+    renderDailyChat(article, { ...state, running: true, phase: "collect", progress: {
+      current: { id: "chat", section: "待回复消息" }, done: 0, total: 2,
+    } }, {});
+    assert.equal(article.querySelector("progress").max, 2);
+    assert.match(article.textContent, /正在查看 Temu › 客服 › 待回复消息/u);
+    renderDailyChat(article, state, { onOpen: (...args) => action.push(args), onRetry: plan => action.push(plan) });
+    assert.match(article.textContent, /AI 摘要/u);
+    article.querySelector(".daily-issues button").click();
+    [...article.querySelectorAll(".daily-issues button")].find(node => node.textContent === "重试").click();
+    assert.deepEqual(action, [["chat", "待回复消息"], { funds: ["限制记录"] }]);
+  } finally { globalThis.document = previousDocument; }
 });

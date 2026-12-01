@@ -1,3 +1,4 @@
+import { isImageGenerationOnlyModel } from "./model-capabilities.js";
 import { isCookieProxyModel, normalizeAuthMode } from "./cookie-proxy.js";
 
 export function newProviderId() {
@@ -189,8 +190,12 @@ export function pickMultimodalRef(providers, preferred) {
   return matched ? parsed : null;
 }
 
+export function enabledMultimodalOptions(providers) {
+  return enabledModelOptions(providers).filter((option) => !isImageGenerationOnlyModel(option.modelId));
+}
+
 export function pickSuggestedMultimodalRef(providers, textRef = null) {
-  const options = enabledModelOptions(providers);
+  const options = enabledMultimodalOptions(providers);
   if (!options.length) return null;
   const vision = options.find((opt) => VISION_MODEL_HINT.test(opt.modelId));
   if (vision) return { providerId: vision.providerId, modelId: vision.modelId };
