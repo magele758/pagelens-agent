@@ -39,6 +39,10 @@
 .pod-empty-img { display: grid; place-items: center; color: var(--muted); }
 .pod-check { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; }
 .pod-check input { margin: 0; flex: 0 0 auto; accent-color: var(--accent); }
+.hosted-checks { display: grid; gap: 8px; }
+.hosted-checks label { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 8px; font-size: 12px; line-height: 1.45; }
+.pod-form .hosted-checks input { width: 16px; height: 16px; margin: 1px 0 0; accent-color: var(--accent); }
+.hosted-dialog .pod-form textarea { min-height: 84px; resize: vertical; }
 .pod-metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(62px, 1fr)); gap: 4px; margin: 8px 0; }
 .pod-metrics div { padding: 5px; border-radius: 5px; background: var(--accent-soft); }
 .pod-metrics dt { color: var(--muted); font-size: 11px; }
@@ -111,6 +115,8 @@
 .pod-kit-form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .pod-kit-switches { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .pod-kit-switches input { width: 32px; }
+.pod-kit-variants { display: grid; gap: 8px; margin: 6px 0; }
+.pod-kit-variants section { min-width: 0; padding: 8px; border: 1px solid var(--line); border-radius: 8px; }
 .pod-kit-photos { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; margin: 6px 0; }
 .pod-kit-photos figure { min-width: 0; margin: 0; }
 .pod-kit-photos figcaption { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
@@ -121,3 +127,10 @@
 .pod-progress progress { width: 100%; height: 8px; accent-color: var(--accent); }
 .pod-card:has(.pod-kit-photos) { grid-column: 1 / -1; }
 .pod-artwork .hint { overflow-wrap: anywhere; }
+
+.hosted-dialog progress { display: block; width: 100%; height: 0.55rem; accent-color: var(--accent, #c4551d); }
+.hosted-dialog progress[hidden], .hosted-dialog .daily-report[hidden] { display: none; }
+.hosted-shop { border: 1px solid var(--border, #e5ddd3); border-radius: 8px; min-width: 0; }
+.hosted-shop summary { padding: 8px 10px; cursor: pointer; overflow-wrap: anywhere; }
+.hosted-shop-option { display: grid; grid-template-columns: 16px minmax(0, 1fr); gap: 6px; align-items: start; padding: 5px 10px 8px; }
+.hosted-shop .hosted-shop-option input { width: 16px; height: 16px; margin: 0; }

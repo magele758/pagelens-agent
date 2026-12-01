@@ -30,7 +30,7 @@ export const TEMU_SELLER_OPERATIONS = {
     kind: "products", title: "商品数据", href: seller + "/goods/list",
   },
   "temu-campaign-draft": {
-    kind: "enrollment", title: "活动报名试填", href: seller + "/activity/marketing-activity",
+    kind: "enrollment", title: "预填活动报名表", href: seller + "/activity/marketing-activity",
   },
 };
 

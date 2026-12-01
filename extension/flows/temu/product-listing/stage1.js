@@ -32,12 +32,12 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
 
   async function until(get, timeout = 1800) {
     const end = Date.now() + timeout;
-    do {
-      if (!onPage() || modal()) return null;
+    while (onPage() && !modal()) {
       const value = get();
       if (value) return value;
-      await pause(35);
-    } while (Date.now() < end);
+      if (Date.now() >= end) break;
+      await pause(90);
+    }
     return null;
   }
 
@@ -139,12 +139,23 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
 
   const categoryColumns = () => [...document.querySelectorAll(categorySearch)].filter(shown);
 
-  function categoryOption(input, label) {
+  const cascadeItem = '[data-testid="beast-core-cascader-list-item"]';
+  const cascadeColumn = '[class*="CSD_menuWrapper_"]';
+  function availableRow(scope, label) {
+    const matches = [...scope.querySelectorAll(cascadeItem)].filter(row =>
+      !unavailable(row) && clean(row.innerText || row.textContent) === clean(label) && shown(row));
+    return unique(matches);
+  }
+
+  function categoryOption(input, label, scope) {
+    const matchesWithin = (parent) => [...parent.querySelectorAll('*')].filter((item) => item.childElementCount <= 3 &&
+      !item.contains(input) && !item.closest('[data-testid="beast-core-input"],[class*="IPT_outerWrapper"],[class*="IPT_mirror"],[aria-disabled="true"],[data-disabled="true"],[disabled],a[href]') &&
+      clean(item.innerText || item.textContent) === clean(label) && shown(item) &&
+      ![...item.children].some((node) => clean(node.innerText || node.textContent) === clean(label)));
+    if (scope) return unique(matchesWithin(scope));
     for (let parent = input?.parentElement, depth = 0; parent && depth < 12; parent = parent.parentElement, depth++) {
       if (parent.querySelectorAll(categorySearch).length !== 1) break;
-      const matches = [...parent.querySelectorAll('*')].filter((item) => item.childElementCount <= 3 &&
-        clean(item.textContent) === clean(label) && shown(item) &&
-        ![...item.children].some((node) => clean(node.textContent) === clean(label)));
+      const matches = matchesWithin(parent);
       if (matches.length) return unique(matches);
     }
     return null;
@@ -156,7 +167,7 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
   }
 
   function pickedCategory(labels) {
-    const exact = (element) => clean(element.textContent);
+    const exact = (element) => clean(element.innerText || element.textContent);
     const key = value => clean(value).replace(/\s+/gu, "").replace(/[＞›→]/gu, ">");
     const textNodes = [...document.querySelectorAll('div,span')].filter((element) => shown(element) && element.childElementCount <= 6);
     const picked = textNodes.some(element => key(exact(element)) === `已选分类:${key(labels.at(-1))}`);
@@ -211,7 +222,7 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
   }
 
   const siteField = () => field("经营站点", "请选择") || field("经营站点");
-  const site = await until(siteField, kind === "next" ? 2000 : 10000);
+  const site = await until(siteField, kind === "next" ? 8000 : 30000);
   if (!site) return fail("未找到经营站点，请等 Temu 第一步加载后重试。");
   if (kind === "sites") {
     const opened = await open(site);
@@ -250,18 +261,51 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
   const siteMenu = relatedMenu(site);
   if (siteMenu && !await close(site, siteMenu)) return fail("请关闭当前经营站点菜单后再选类目。");
   if (!pickedCategory(category)) {
+    let previousColumn = null;
     for (const [index, label] of category.entries()) {
-      const column = await until(() => categoryColumns()[index], 3500);
-      if (!column) return fail(`当前站点尚未加载类目「${label}」所在层。`);
-      const find = () => categoryOption(categoryColumns()[index], label);
-      let option = find();
+      // The cascade can pre-mount empty columns and render a second hidden tree.
+      // Use the list items in the active branch, then search within that branch if needed.
+      const currentRoot = () => {
+        if (!previousColumn) return null;
+        const replaced = categoryColumns()[index - 1]?.closest(cascadeColumn);
+        const previous = previousColumn.isConnected ? previousColumn :
+          replaced && availableRow(replaced, category[index - 1]) && replaced;
+        let next = previous?.nextElementSibling;
+        while (next?.matches(cascadeColumn)) {
+          if (shown(next) && clean(next.innerText || next.textContent) ||
+              !next.nextElementSibling?.matches(cascadeColumn)) return next;
+          next = next.nextElementSibling;
+        }
+        return null;
+      };
+      const currentColumn = () => {
+        return previousColumn ? currentRoot()?.querySelector(categorySearch) : categoryColumns()[index];
+      };
+      const find = () => {
+        const column = currentColumn();
+        const scope = column?.closest(cascadeColumn);
+        const inBranch = scope && availableRow(scope, label);
+        return inBranch || categoryOption(column, label, scope);
+      };
+      let option = await until(find, 1800);
       if (!option) {
-        setSearch(column, label);
-        option = await until(find);
+        let searched = null;
+        option = await until(() => {
+          const match = find();
+          if (match) return match;
+          const column = currentColumn();
+          if (!column || !shown(column)) return null;
+          if (column !== searched || clean(column.value) !== clean(label)) {
+            searched = column;
+            setSearch(column, label);
+          }
+          return null;
+        }, 23000);
       }
       if (!option) return fail(`当前站点没有唯一匹配的类目「${label}」。`);
+      previousColumn = option.closest(cascadeColumn);
       option.click();
     }
   }
-  return await until(() => pickedCategory(category)) ? { ok: true } : fail("Temu 未确认完整类目，请检查当前站点的分类是否已更新。");
+  return await until(() => pickedCategory(category), 9000) ? { ok: true } : fail("Temu 未确认完整类目，请检查当前站点的分类是否已更新。");
 }

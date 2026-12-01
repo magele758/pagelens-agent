@@ -54,19 +54,19 @@ export async function operateShopeeCampaignDraft({ expectedUrl, operation = "rea
     : ["请在 Shopee 核对活动时间，添加商品并设置折扣。"];
   const result = () => ({
     ok: true, kind: "campaign-draft", title: `Shopee ${title}`, url: location.href,
-    fields: readFields(), ...(editable ? { sample: { name: `PageLens 试填 ${title}` } } : {}),
+    fields: readFields(), ...(editable ? { sample: { name: `${title}样例` } } : {}),
     blockers, submitted: false,
   });
   if (operation === "read") return result();
   if (!editable || !values || typeof values !== "object" || Array.isArray(values) ||
       Object.keys(values).length !== 1 || typeof values.name !== "string") {
-    return failure("campaign-fields-unsupported", "当前工作流仅支持试填普通折扣或全球商品折扣的活动名称。");
+    return failure("campaign-fields-unsupported", "当前工作流仅支持填写普通折扣或全球商品折扣的活动名称。");
   }
   const value = values.name.trim();
   if (!value || value.length > 150 || /[\u0000-\u001f\u007f]/u.test(value)) {
     return failure("campaign-name-invalid", "活动名称须为 1 至 150 个字符。");
   }
-  if (name.value && name.value !== value) return failure("campaign-draft-not-empty", "活动名称已有内容，请打开空白新建页试填。");
+  if (name.value && name.value !== value) return failure("campaign-draft-not-empty", "活动名称已有内容，请打开空白新建页填写。");
   if (!onDraft() || !name.isConnected || !visible(name)) return failure("page-changed", "活动表单已变化。");
   if (name.value !== value) {
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(name, value);

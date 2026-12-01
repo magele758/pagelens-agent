@@ -116,7 +116,7 @@ test("starts the selected write mode with a bounded concurrency and shows verifi
     const concurrency = byId("ptc-batch-concurrency");
     const create = byId("ptc-batch-start");
     const publish = byId("ptc-batch-publish");
-    assert.equal(concurrency.valueAsNumber, 5);
+    assert.equal(concurrency.valueAsNumber, 3);
     byId("ptc-load-directory").click();
     await nextTurn();
     concurrency.value = "11";

@@ -1,5 +1,5 @@
 /** The apparel editor renders SKC colors separately from its size selector. */
-export async function temuApparelPage({ href, kind, key, value, alternate, allowOpened = false }) {
+export async function temuApparelPage({ href, kind, key, value, alternate, allowOpened = false, recoverOpened = false }) {
   const onPage = () => window === window.top && location.origin === "https://agentseller.temu.com" &&
     location.pathname === "/goods/edit" && location.href === href;
   const visible = node => Boolean(node?.isConnected && node.getClientRects().length &&
@@ -74,18 +74,37 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
     if (!wrapper || !input || input.disabled || input.closest('[aria-disabled="true"],[data-disabled="true"]')) return null;
     return { holder, input, wrapper, trigger: input.closest(triggerSelector) };
   };
+  const colorMenuIds = anchor => [anchor.input, anchor.trigger, anchor.wrapper].flatMap(node =>
+    clean(node?.getAttribute("aria-controls") || node?.getAttribute("aria-owns")).split(/\s+/u)).filter(Boolean);
+  const ownsColorMenu = (anchor, menu, ids = colorMenuIds(anchor)) =>
+    anchor.holder.contains(menu) || ids.some(id => menu.id === id || document.getElementById(id)?.contains(menu));
+  const openedColorMenu = (anchor, trustedMenu) => {
+    if (!anchor?.wrapper.matches(colorComponent)) return null;
+    const active = document.activeElement;
+    const candidates = nativeMenus();
+    const owning = candidates.filter(menu => ownsColorMenu(anchor, menu));
+    if (owning.length === 1) return owning[0];
+    if (owning.length > 1) return null;
+    const [only] = candidates;
+    if (candidates.length === 1 && (anchor.wrapper.contains(active) ||
+        only === trustedMenu && only.contains(active))) return only;
+    return null;
+  };
 
   if (kind === "dismiss-size-tip") return dismissSizeTip();
   if (!onPage() || blocked()) return fail("PAGE_CHANGED", "Temu 服装规格页已切换或有弹窗。");
+  if (kind === "visibility") return { ok: true, visible: document.visibilityState === "visible" };
+  const lining = kind.startsWith("lining-composition-");
+  if (lining) kind = kind.slice("lining-".length);
   if (["composition-inspect", "composition-add", "composition-percentage"].includes(kind)) return composition();
   if (kind === "set-sizes" || kind === "inspect-sizes") return setSizes();
   if (kind === "select-size-chart" || kind === "create-size-chart") return selectChart();
   if (kind === "inspect") return { ok: true, rows: rows() };
   if (kind === "color-target") return colorTarget();
   if (kind === "set-color") return setColor();
-  if (kind !== "add-color") return fail("ACTION_UNSUPPORTED", "此操作不属于服装规格试填。");
+  if (kind !== "add-color") return fail("ACTION_UNSUPPORTED", "此操作不属于服装规格填表。");
   const before = holders();
-  if (!before.length || before.length >= 20) return fail("SPEC_VALUES_NOT_RENDERED", "当前服装颜色表缺失或已达到试填上限。");
+  if (!before.length || before.length >= 20) return fail("SPEC_VALUES_NOT_RENDERED", "当前服装颜色表缺失或已达到填写上限。");
   const first = before[0];
   for (let area = first.parentElement, depth = 0; area && area !== root && depth < 10; area = area.parentElement, depth++) {
     const links = [...area.querySelectorAll('[class^="product-skc_specItem__"] a,a[class^="product-skc_specItem__"]')].filter(node => visible(node) &&
@@ -109,31 +128,106 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
   return fail("SPEC_VALUES_NOT_RENDERED", "添加后没有出现新的服装颜色行。");
 
   async function colorTarget() {
-    const anchor = findAnchor();
+    let anchor = findAnchor();
     const resting = current => current?.wrapper.matches(colorComponent) && !selectedColor(current.holder) &&
       current.input.placeholder === emptyColor && !clean(current.input.value);
     const menuOpen = () => standardMenus().length || nativeMenus().length;
-    if (menuOpen()) return fail("MENU_STILL_OPEN", "存在下拉选项打开，请关闭后再选择颜色。");
+    const menuFailure = () => fail("MENU_STILL_OPEN", "存在下拉选项打开，请关闭后再选择颜色。");
+    if (menuOpen() && !recoverOpened) return menuFailure();
     if (!resting(anchor)) return fail("SPEC_CONTROL_MISSING", "当前颜色行没有可安全点按的空白输入框。");
+    if (menuOpen()) {
+      if (openedColorMenu(anchor)) return { ok: true, opened: true };
+      const native = nativeMenus();
+      await closeStaleMenu(anchor, native.length === 1 && native[0]);
+      if (!onPage() || blocked()) return fail("PAGE_CHANGED", "准备点按服装颜色时页面已切换。");
+      anchor = findAnchor();
+      if (!resting(anchor)) return fail("SPEC_CONTROL_MISSING", "当前颜色行的输入框已变化。");
+      if (openedColorMenu(anchor)) return { ok: true, opened: true };
+      if (menuOpen()) return menuFailure();
+    }
     anchor.input.scrollIntoView?.({ block: "center", inline: "nearest" });
     let previousPoint;
     const deadline = Date.now() + 600;
     do {
       if (!onPage() || blocked()) return fail("PAGE_CHANGED", "准备点按服装颜色时页面已切换。");
-      if (menuOpen()) return fail("MENU_STILL_OPEN", "存在下拉选项打开，请关闭后再选择颜色。");
       const current = findAnchor();
       if (!resting(current)) return fail("SPEC_CONTROL_MISSING", "当前颜色行的输入框已变化。");
-      const rect = current.input.getBoundingClientRect();
-      const x = rect.left + rect.width / 2;
-      const y = rect.top + rect.height / 2;
-      if (rect.width && rect.height && x >= 0 && y >= 0 && x < innerWidth && y < innerHeight &&
-          (typeof document.elementFromPoint !== "function" || document.elementFromPoint(x, y) === current.input)) {
+      // Scrolling can bring an already-mounted portal into the viewport.
+      if (recoverOpened && openedColorMenu(current)) return { ok: true, opened: true };
+      if (menuOpen()) return menuFailure();
+      const point = colorClickPoint(current.input);
+      if (point) {
+        const { x, y } = point;
         if (previousPoint?.x === x && previousPoint.y === y && previousPoint.input === current.input) return { ok: true, x, y };
         previousPoint = { x, y, input: current.input };
       } else previousPoint = undefined;
       await new Promise(resolve => setTimeout(resolve, 40));
     } while (Date.now() < deadline);
     return fail("SPEC_CONTROL_MISSING", "颜色输入框被遮挡或仍在视口外。");
+  }
+
+  function colorClickPoint(input) {
+    const { left, top, width, height } = input.getBoundingClientRect();
+    const xStart = Math.max(0, left);
+    const yStart = Math.max(0, top);
+    const xSpan = Math.min(innerWidth, left + width) - xStart;
+    const ySpan = Math.min(innerHeight, top + height) - yStart;
+    if (xSpan <= 0 || ySpan <= 0) return null;
+    // A fixed column or an input adornment can cover only part of the field.
+    // Every candidate must still hit this exact input before the native click.
+    for (const vertical of [0.5, 0.25, 0.75]) {
+      for (const horizontal of [0.5, 0.25, 0.75, 0.1, 0.9]) {
+        const x = xStart + xSpan * horizontal;
+        const y = yStart + ySpan * vertical;
+        if (document.elementFromPoint?.(x, y) === input) return { x, y };
+      }
+    }
+    return null;
+  }
+
+  async function closeStaleMenu(anchor, nativeMenu) {
+    const current = () => {
+      const menus = [...new Set([...standardMenus(), ...nativeMenus()])];
+      return menus.filter(menu => !menus.some(other => other !== menu && other.contains(menu)));
+    };
+    const menus = current();
+    if (menus.length !== 1) return;
+    const [menu] = menus;
+    const native = nativeMenu && (menu === nativeMenu || menu.contains(nativeMenu));
+    if (!native && !(menu.closest('[data-testid="beast-core-portal"],[class*="ST_dropdown_"]') &&
+        menu.querySelector('[role="option"],[data-testid="beast-core-select-option"]'))) return;
+    const safe = () => {
+      if (!onPage() || blocked()) return false;
+      const visible = current();
+      return visible.length === 1 && visible[0] === menu;
+    };
+    const settled = async (timeout) => {
+      const deadline = Date.now() + timeout;
+      do {
+        if (!onPage() || blocked()) return false;
+        if (!current().length) return true;
+        if (!safe()) return false;
+        await new Promise(resolve => setTimeout(resolve, 45));
+      } while (Date.now() < deadline);
+      return false;
+    };
+    const active = document.activeElement;
+    if (safe() && (menu.contains(active) || anchor.wrapper.contains(active))) {
+      active.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      if (safe()) active.blur();
+    }
+    if (await settled(180) || !safe()) return;
+    const headers = [...root.querySelectorAll('[class*="STP_stepsItemTitle_"]')].filter(node =>
+      visible(node) && !node.childElementCount && clean(node.textContent) === "基本信息" &&
+      !menu.contains(node) && !node.closest('a,button,input,label,[role="button"],[role="link"],[tabindex]'));
+    const outside = headers.length === 1 ? headers[0] : document.body;
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+      if (!safe()) break;
+      const EventType = type.startsWith("pointer") ? globalThis.PointerEvent || MouseEvent : MouseEvent;
+      outside.dispatchEvent(new EventType(type, { bubbles: true, composed: true, cancelable: true, button: 0, pointerType: "mouse" }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    }
+    await settled(420);
   }
 
   async function setColor() {
@@ -186,28 +280,26 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
       const nativePopover = wrapper.matches(colorComponent);
       const menus = () => (nativePopover ? nativeMenus() : standardMenus()).filter(menu =>
         (target()?.contains(menu) || menu.closest('[data-testid="beast-core-portal"],[class*="ST_dropdown_"]')));
-      let trustedMenu;
+      let trustedMenu = openedColorMenu(findAnchor());
+      const continuing = allowOpened || Boolean(trustedMenu);
       const related = () => {
         const anchor = findAnchor();
+        if (continuing) {
+          const owned = openedColorMenu(anchor, trustedMenu);
+          if (owned) trustedMenu = owned;
+          return owned;
+        }
         const visibleMenus = menus();
         if (!anchor || visibleMenus.length !== 1) return null;
-        const ids = [anchor.input, anchor.trigger, anchor.wrapper].flatMap(node =>
-          clean(node?.getAttribute("aria-controls") || node?.getAttribute("aria-owns")).split(/\s+/u)).filter(Boolean);
+        const ids = colorMenuIds(anchor);
         const [menu] = visibleMenus;
-        const owned = anchor.holder.contains(menu) || ids.some(id => menu.id === id || document.getElementById(id)?.contains(menu));
-        if (allowOpened) {
-          if (!nativePopover || standardMenus().some(other => other !== menu && !menu.contains(other) && !other.contains(menu))) return null;
-          const active = document.activeElement;
-          if (!anchor.wrapper.contains(active) && !((owned || trustedMenu === menu) && menu.contains(active))) return null;
-          trustedMenu = menu;
-          return menu;
-        }
+        const owned = ownsColorMenu(anchor, menu, ids);
         // The color-specific portal was absent before opening this single pinned row.
         return owned || nativePopover || !ids.length &&
           (anchor.holder.contains(document.activeElement) || menu.contains(document.activeElement)) ? menu : null;
       };
       let menu;
-      if (allowOpened) {
+      if (continuing) {
         menu = await waitFor(related, 1250);
         if (!menu && menus().length) return fail("MENU_STILL_OPEN", "无法确认已打开的颜色菜单属于当前行。");
       } else {
@@ -246,6 +338,23 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
           return false;
         }
         return null;
+      }
+      async function chooseFamily(label) {
+        if (!nativePopover) return null;
+        const hue = label.match(/(白|红|黑|花|黄|灰|蓝|绿|紫|棕|粉|橙)色?$/u)?.[1];
+        const family = hue ? hue + "色系" : label === "透明" ? "透明系" : "";
+        if (!family) return null;
+        const chooser = related();
+        const families = [...chooser?.querySelectorAll('[class*="colour-spec-select_groupItem__"]') || []]
+          .filter(node => visible(node) && clean(node.textContent) === family &&
+            !node.matches('[aria-disabled="true"],[data-disabled="true"],[disabled],a[href]') && !node.querySelector('a[href]'));
+        if (families.length !== 1 || !onPage() || blocked()) return null;
+        families[0].click();
+        const pick = await waitFor(() => {
+          const result = exactChoice();
+          return result === null ? null : { result };
+        }, 650);
+        return pick?.result ?? null;
       }
       async function search(label, timeout) {
         const currentMenu = related();
@@ -296,7 +405,11 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
         }
         return { ok: true, value: pick.value };
       }
-      let pick = alternateLabel ? await search(alternateLabel, 1000) : null;
+      let pick = exactChoice();
+      if (pick) return finish(pick);
+      if (pick !== false) pick = await chooseFamily(alternateLabel || wanted);
+      if (pick) return finish(pick);
+      if (pick !== false && alternateLabel) pick = await search(alternateLabel, 1000);
       if (pick) return finish(pick);
       if (pick !== false) pick = await search(value, 1450);
       if (pick) return finish(pick);
@@ -371,7 +484,7 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
     }
     const exact = (scope, selector, name) => {
       const matches = [...scope?.querySelectorAll(selector) || []].filter(node => {
-        const text = clean(node.textContent);
+        const text = clean(node.innerText || node.textContent);
         return visible(node) && (name instanceof RegExp ? name.test(text) : text === name) &&
           !node.disabled && !node.matches('[aria-disabled="true"],[data-disabled="true"]');
       });
@@ -412,14 +525,60 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
       activeTitle = editors.get(activeEditor);
       return activeEditor;
     };
-    const switcher = () => {
-      const matches = modals().filter(node => {
-        const message = clean(node.textContent).replace(/\s+/gu, "");
-        return message.includes("确认切换填写方式?") && message.includes("切换后将清空原填写的尺码和参数信息") &&
-          button(node, "确认") && button(node, "取消");
-      });
-      return matches.find(node => matches.every(other => other === node || other.contains(node))) || null;
-    };
+    // Size-chart confirmations can render as plain portal siblings of the drawer.
+    function promptFromText(fragment, matches) {
+      if (!document.body.textContent.includes(fragment)) return null;
+      const candidates = new Set();
+      const textNodes = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+      while (textNodes.nextNode()) {
+        if (!textNodes.currentNode.nodeValue.includes(fragment)) continue;
+        const label = textNodes.currentNode.parentElement;
+        if (!visiblePopup(label) || label.closest('a,button,[role="button"]')) continue;
+        for (let area = label, depth = 0; area && depth < 6 && area !== root && area !== document.body;
+          area = area.parentElement, depth++) {
+          if (activeEditor && area.contains(activeEditor)) break;
+          if (matches(area)) {
+            candidates.add(area);
+            break;
+          }
+        }
+      }
+      return candidates.size === 1 ? [...candidates][0] : null;
+    }
+    let switchPrompt;
+    function switcher(discover = false) {
+      const matchesPrompt = node => {
+        const text = clean(node?.textContent).replace(/\s+/gu, "");
+        return text.startsWith("确认切换填写方式?切换后将清空原填写的尺码和参数信息") &&
+          visiblePopup(node) && button(node, "确认") && button(node, "取消");
+      };
+      if (matchesPrompt(switchPrompt)) return switchPrompt;
+      if (!discover) return null;
+      switchPrompt = promptFromText("确认切换填写方式", matchesPrompt);
+      return switchPrompt;
+    }
+    const warningText = "请确认无误后再提交";
+    const warningTitle = /存在(\d{1,3})个异常,请确认无误后再提交/u;
+    function chartWarning() {
+      const headingCount = area => Number(clean(area.textContent).replace(/\s+/gu, "").match(warningTitle)?.[1]);
+      const pane = promptFromText(warningText, area => visiblePopup(area) && headingCount(area) > 0 &&
+        button(area, "再检查一下") && button(area, /^没问题,\s*继续提交$/u));
+      return pane && { pane, count: headingCount(pane) };
+    }
+    function chartWarningRows(pane) {
+      const headers = ["尺码参数", "尺码", "异常原因"];
+      const tables = [...pane.querySelectorAll('table,[role="table"],[role="grid"]')].filter(visible);
+      for (const table of tables) {
+        const rows = [...table.querySelectorAll('tr,[role="row"]')].filter(visible)
+          .map(row => [...row.children].filter(el => visible(el) &&
+            el.matches('th,td,[role="columnheader"],[role="cell"],[role="gridcell"]'))
+            .map(cell => clean(cell.textContent)));
+        const header = rows.findIndex(cells => cells.length === headers.length && headers.every((text, index) => cells[index] === text));
+        if (header >= 0) return rows.slice(header + 1).filter(cells => cells.length === headers.length && cells.every(Boolean))
+          .slice(0, 20).map(([measurement, sizes, reason]) => ({ measurement, sizes, reason }));
+      }
+      return [];
+    }
     const openMenu = () => standardMenus();
     async function waitFor(check, timeout = 2400) {
       const deadline = Date.now() + timeout;
@@ -431,15 +590,22 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
       } while (Date.now() < deadline);
       return null;
     }
-    const target = button(root, /^\+?\s*添加尺码表$/u);
-    if (!target) return attachedChart() ? fail("SIZE_CHART_ALREADY_ATTACHED", "页面已有尺码表，请核对现有模板。") :
+    const addChart = () => button(root, /^\+?\s*添加尺码表$/u);
+    const editAttached = () => !creating && attachedChart() && exact(document.getElementById("productSizeTemplateIds"),
+      'a,button,[role="button"],[role="link"]', "编辑");
+    if (!addChart() && !editAttached()) return attachedChart() ? fail("SIZE_CHART_ALREADY_ATTACHED", "页面已有尺码表，请核对现有模板。") :
       fail("SIZE_CHART_MISSING", "当前服装页没有可用的添加尺码表按钮。");
+    if (openMenu().length) await waitFor(() => blocked() || !openMenu().length, 1200);
+    if (!onPage() || blocked()) return fail("PAGE_CHANGED", "打开尺码表前 Temu 商品草稿已切换或出现弹窗。");
     if (openMenu().length) return fail("MENU_STILL_OPEN", "请关闭其他下拉后再添加尺码表。");
+    const target = addChart() || editAttached();
+    if (!target) return fail("SIZE_CHART_MISSING", "添加尺码表入口已变化。");
     target.click();
     const modal = await waitFor(picker);
     if (!modal) return fail("SIZE_CHART_MISSING", "未打开选择尺码表模板弹窗。");
     let verified = false;
     let created = false;
+    let keepWarningOpen = false;
     try {
       const tip = await dismissSizeTip();
       if (!tip.ok) return tip;
@@ -453,16 +619,26 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
         selection = await selectExisting(modal);
         if (!selection?.ok) return fail("SIZE_CHART_SAVED_UNVERIFIED", "模板保存后未能核对到同名选项，请检查尺码表模板后再重试。");
       }
+      // Beast renders the selected template label before its asynchronous measurement tables.
+      // Confirming while the cells are empty triggers validation and leaves the picker open.
+      if (/商品尺码表|基码表/u.test(modal.textContent)) {
+        const ready = await waitFor(() => picker() === modal && [...modal.querySelectorAll('table input:not([type="checkbox"]):not([type="radio"])')]
+          .some(input => visible(input) && /^\d+(?:\.\d+)?$/u.test(input.value.trim())), 6500);
+        if (!ready) return fail("SIZE_CHART_MISSING", "尺码模板的尺寸数据尚未加载。");
+      }
       const confirm = button(modal, "确认");
       if (!confirm || picker() !== modal || editor()) return fail("READBACK_MISMATCH", "未能核对已选尺码表模板。");
       confirm.click();
       verified = Boolean(await waitFor(() => !picker() && attachedChart(), 3500));
       return verified ? { ok: true, status: "verified", name, created } : fail("READBACK_MISMATCH", "模板确认后未能核对商品关联的尺码表。");
     } finally {
-      if (!verified && onPage()) {
+      if (!verified && !keepWarningOpen && onPage()) {
         for (const owned of [switcher, editor, picker]) {
           const dialog = owned();
-          if (dialog) button(dialog, "取消")?.click();
+          if (dialog && button(dialog, "取消")) {
+            button(dialog, "取消").click();
+            await waitFor(() => owned() !== dialog, 900);
+          }
         }
       }
     }
@@ -493,7 +669,7 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
         if (picker() !== modal || !openMenu().includes(menu)) return false;
         const options = candidates();
         const text = clean(menu.textContent);
-        if (!options.length && !/^(?:没有数据|暂无数据|无数据|暂无模板|没有可选模板|未找到任何结果)$/u.test(text)) return false;
+        if (!options.length && !/^(?:没有数据|暂无数据|无数据|无结果|暂无模板|没有可选模板|未找到任何结果)$/u.test(text)) return false;
         if (text !== previous) {
           previous = text;
           stableSince = Date.now();
@@ -501,13 +677,30 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
         return Date.now() - stableSince >= 120;
       }, 1800);
       if (!seen) return fail("SIZE_CHART_MISSING", "Temu 尚未返回尺码表模板列表。");
-      const option = exact(menu, selector, name);
+      // The first render can contain the old, shorter list while the template list loads.
+      let option = exact(menu, selector, name);
+      if (!option && (creating || kind === "select-size-chart")) option = await waitFor(() =>
+        picker() === modal && openMenu().includes(menu) && exact(menu, selector, name), 1300);
       if (!option && candidates().some(node => clean(node.textContent) === name)) {
         return fail("SIZE_CHART_MISSING", "Temu 同名尺码模板不唯一或暂不可选。");
       }
       if (!option) {
         trigger.click();
-        if (!await waitFor(() => !openMenu().length, 900)) return fail("MENU_STILL_OPEN", "尺码表模板菜单尚未收起。");
+        if (!await waitFor(() => !openMenu().length, 450) && picker() === modal && openMenu().includes(menu)) {
+          // Some Beast suffixes open the menu on each click. Use the picker's own
+          // non-interactive title as an outside click, without changing the template.
+          input.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+          if (openMenu().includes(menu)) {
+            const title = [...modal.querySelectorAll('span,div,h2,h3')].find(node => visible(node) &&
+              !node.children.length && !node.closest('a,button,[role="button"]') && clean(node.textContent) === "选择尺码表模板");
+            if (title) {
+              title.dispatchEvent(new MouseEvent("mousedown", { bubbles: true }));
+              title.dispatchEvent(new MouseEvent("mouseup", { bubbles: true }));
+              title.click();
+            }
+          }
+        }
+        if (!await waitFor(() => !openMenu().length, 1000)) return fail("MENU_STILL_OPEN", "尺码表模板菜单尚未收起。");
         return fail("SIZE_CHART_NOT_FOUND", "Temu 模板列表中没有同名尺码表。");
       }
       if (picker() !== modal || !openMenu().includes(menu)) return fail("PAGE_CHANGED", "尺码表模板列表已变化。");
@@ -517,14 +710,23 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
     }
 
     function attachedChart() {
-      const labels = [...root?.querySelectorAll("label,span,div") || []].filter(node => visible(node) && !node.childElementCount &&
-        /^\*?\s*尺码表$/u.test(clean(node.textContent)));
       const actions = 'a,button,[role="button"],[role="link"]';
+      const readAttached = area => {
+        const status = [...area.querySelectorAll('span,div,p,strong,[role="status"]')].some(node =>
+          visible(node) && clean(node.innerText || node.textContent) === "已添加");
+        if (!status) return false;
+        const names = [...area.querySelectorAll(actions)].filter(visible)
+          .map(node => clean(node.getAttribute("aria-label") || node.innerText || node.textContent));
+        return ["查看", "编辑", "删除"].every(action => names.filter(name => name === action).length === 1);
+      };
+      const areas = root.querySelectorAll('[id="productSizeTemplateIds"]');
+      if (areas.length > 1) return false;
+      if (areas.length === 1 && visible(areas[0]) && readAttached(areas[0])) return true;
+      const labels = [...root.querySelectorAll("label,span,div")].filter(node => visible(node) && !node.childElementCount &&
+        /^\*?\s*尺码表$/u.test(clean(node.textContent)));
       return labels.some(label => {
         for (let area = label.parentElement, depth = 0; area && area !== root && depth < 6; area = area.parentElement, depth++) {
-          const status = [...area.querySelectorAll("span,div")].find(node => visible(node) && !node.childElementCount &&
-            clean(node.textContent) === "已添加");
-          if (status && ["查看", "编辑", "删除"].every(action => exact(area, actions, action))) return true;
+          if (readAttached(area)) return true;
         }
         return false;
       });
@@ -559,7 +761,7 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
 
     function bodyColumns() {
       return { waist: ["腰围", "腰围全围"], hip: ["臀围", "臀围全围"], chest: ["胸围", "胸围全围"],
-        height: ["身高"], underbust: ["下胸围"], cup: ["罩杯", "杯型", "内衣罩杯"] };
+        height: ["身高", "高度"], underbust: ["下胸围"], cup: ["罩杯", "杯型", "内衣罩杯"] };
     }
 
     function measurement(raw, field) {
@@ -576,7 +778,8 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
 
     async function fillChart(form) {
       const garmentColumns = { chest: ["胸围全围", "胸围"], length: ["衣长", "上衣长度"], hem: ["下摆围"],
-        shoulder: ["肩宽"], sleeve: ["袖长"], waist: ["腰围全围", "腰围"], neck: ["领围"],
+        shoulder: ["肩宽"], sleeve: ["袖长"], waist: ["腰围全围", "腰围"],
+        hip: ["臀围全围", "臀围"], pantsLength: ["裤长"], inseam: ["裤内长"], neck: ["领围"],
         underbust: ["下胸围"], cuff: ["袖口围"] };
       const rows = new Map(chart.rows.map(row => [sizeKey(row?.size), row]));
       const inputSelector = 'input:not([type]),input[type="text"],input[type="number"]';
@@ -585,7 +788,8 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
       const enabled = node => !node.disabled && !node.readOnly && !node.closest('[aria-disabled="true"],[data-disabled="true"]');
       const labelKey = text => clean(text).replace(/\s+/gu, "").replace(/^\*/u, "").replace(/\((?:cm|厘米)\)$/iu, "");
       const textLabels = node => [node.getAttribute("aria-label"), node.textContent,
-        ...[...node.querySelectorAll("span,div")].filter(child => !child.childElementCount && belongs(child)).map(child => child.textContent)]
+        ...[node, ...node.querySelectorAll("span,div")].filter(belongs).flatMap(element =>
+          [...element.childNodes].filter(child => child.nodeType === 3).map(child => child.textContent))]
         .filter(Boolean).map(labelKey);
       const withLabel = (scope, type, names) => {
         const entries = [...scope.querySelectorAll('input[type="' + type + '"],[role="' + type + '"]')].flatMap(node => {
@@ -622,14 +826,22 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
           /模板名称/u.test(clean(node.getAttribute("aria-label") || node.placeholder)));
         return fields.length === 1 ? fields[0] : null;
       };
-      let manual = withLabel(form, "radio", ["手动录入"]);
-      if (!manual?.checked) {
-        if (!manual || !enabled(manual.node) || !active()) return fail("SIZE_CHART_CREATE_MISSING", "Temu 未提供手动录入尺码表。");
+      let manual = await waitFor(() => {
+        if (!active()) return null;
+        const current = withLabel(form, "radio", ["手动录入"]);
+        const defaultMode = withLabel(form, "radio", ["系统默认"]);
+        return current && defaultMode && current.checked !== defaultMode.checked ? current : null;
+      }, 4500);
+      if (!manual) return fail("SIZE_CHART_CREATE_MISSING", "Temu 未加载尺码表填写方式。");
+      if (!manual.checked) {
+        if (!enabled(manual.node) || !active() || switcher(true)) {
+          return fail("SIZE_CHART_CREATE_MISSING", "Temu 未提供手动录入尺码表。");
+        }
         manual.label.click();
-        await waitFor(() => switcher() || withLabel(form, "radio", ["手动录入"])?.checked);
+        await waitFor(() => switcher(true) || withLabel(form, "radio", ["手动录入"])?.checked, 4500);
         const change = switcher();
-        if (change) button(change, "确认")?.click();
-        manual = await waitFor(() => active() && withLabel(form, "radio", ["手动录入"])?.checked);
+        if (change && onPage() && editor() === form) button(change, "确认")?.click();
+        manual = await waitFor(() => active() && withLabel(form, "radio", ["手动录入"])?.checked, 4500);
         if (!manual) return fail("SIZE_CHART_CREATE_MISSING", "Temu 未切换到手动录入尺码表。");
       }
       const nameInput = findName();
@@ -671,9 +883,20 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
           }
           if (!active()) return fail("PAGE_CHANGED", "选择尺码参数时页面发生变化。");
           control.label.click();
-          if (!await waitFor(() => active() && getArea() && withLabel(getArea(), "checkbox", labels)?.checked === include, 1000)) {
-            return fail("READBACK_MISMATCH", "未核对尺码参数：" + labels[0] + "。");
+          const result = await waitFor(() => {
+            if (!include) {
+              const warning = promptFromText("取消勾选该参数", node => visiblePopup(node) &&
+                clean(node.textContent).includes(labels[0]) && button(node, "确认") && button(node, "取消"));
+              if (warning) return { warning };
+            }
+            return active() && getArea() && withLabel(getArea(), "checkbox", labels)?.checked === include;
+          }, 2000);
+          if (result?.warning) {
+            button(result.warning, "取消").click();
+            await waitFor(() => !visiblePopup(result.warning), 1800);
+            return fail("SIZE_CHART_MEASUREMENT_MISSING", "当前类目尺码表要求保留「" + labels[0] + "」，请补齐此项数据。");
           }
+          if (!result) return fail("READBACK_MISMATCH", "未核对尺码参数：" + labels[0] + "。");
         }
         const tableHeaders = () => active() && getArea() && layout(getArea(), section);
         const header = await waitFor(tableHeaders, 1700);
@@ -713,8 +936,24 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
       const confirm = active() && button(form, "确认");
       if (!confirm) return fail("SIZE_CHART_CREATE_MISSING", "尺码表模板确认按钮不可用。");
       confirm.click();
-      return await waitFor(() => !editor() && picker(), 5500) ? { ok: true } :
-        fail("SIZE_CHART_SAVE_UNVERIFIED", "Temu 未确认保存尺码表模板，请核对页面标出的尺码参数。");
+      const saved = await waitFor(() => chartWarning() || (!editor() && picker() && { saved: true }), 5500);
+      if (saved?.saved) return { ok: true };
+      if (saved?.pane) {
+        const warnings = chartWarningRows(saved.pane);
+        const details = warnings.map(({ measurement, sizes, reason }) => `${measurement}（${sizes}）${reason}`);
+        const result = {
+          ...fail("SIZE_CHART_VALIDATION_WARNING", [`Temu 提示 ${saved.count} 个尺码异常，请核对原始尺寸和尺码档差`, ...details].join("。") + "。"),
+          warnings,
+        };
+        const back = onPage() && editor() === form && button(saved.pane, "再检查一下");
+        keepWarningOpen = true;
+        if (back) {
+          back.click();
+          keepWarningOpen = !await waitFor(() => !visiblePopup(saved.pane), 2000);
+        }
+        return result;
+      }
+      return fail("SIZE_CHART_SAVE_UNVERIFIED", "Temu 未确认保存尺码表模板，请核对页面标出的尺码参数。");
 
       function layout(area, section) {
         const tables = [...area.querySelectorAll("table")].filter(belongs);
@@ -932,17 +1171,29 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
   }
 
   async function composition() {
-    const holder = document.getElementById("productProperties[15]");
+    const holders = [...root?.querySelectorAll('[id^="productProperties"]') || []].filter(node => {
+      const label = node.querySelector('label,[class*="Form_itemLabelContent_"]');
+      return visible(node) && node.querySelector("tbody") &&
+        (lining ? /^\s*[*＊]?\s*里衬成分(?:\s*Lining Ingredients)?\s*$/iu.test(label?.textContent || "") ||
+          !label && node.id === "productProperties[6547]" :
+          /^\s*[*＊]?\s*成分(?:\s*Composition)?\s*$/iu.test(label?.textContent || "") ||
+          !label && node.id === "productProperties[15]");
+    });
+    const holder = holders.length === 1 ? holders[0] : null;
     if (!holder || !root?.contains(holder) || !visible(holder)) return fail("COMPOSITION_MISSING", "当前类目没有可核对的成分比例表。");
     const fields = () => [...holder.querySelectorAll("tbody tr")].flatMap(row => {
-      const fields = [...row.querySelectorAll('input[placeholder="请输入"]')].filter(node =>
-        visible(node) && !node.disabled && !node.readOnly && ["text", "number"].includes(node.type));
-      const material = row.querySelectorAll('input[placeholder="请选择"]');
+      const material = [...row.querySelectorAll('input[data-testid="beast-core-select-htmlInput"],input[placeholder="请选择"]')].filter(visible);
+      const fields = [...row.querySelectorAll("input")].filter(node =>
+        visible(node) && !material.includes(node) && !node.disabled && !node.readOnly && ["text", "number"].includes(node.type));
       if (fields.length !== 1 || material.length !== 1) return [];
       return [{ index: row.sectionRowIndex, field: fields[0] }];
     });
     const snapshot = () => fields().map(({ index, field }) => ({ index, percent: field.value }));
-    if (kind === "composition-inspect") return { ok: true, rows: snapshot() };
+    if (kind === "composition-inspect") {
+      const rows = snapshot();
+      const visibleRows = [...holder.querySelectorAll("tbody tr")].filter(visible);
+      return { ok: true, rows, complete: rows.length === visibleRows.length };
+    }
     const completed = async (check) => {
       const deadline = Date.now() + 1600;
       do {
@@ -968,12 +1219,18 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
     const match = fields().filter(({ index }) => index === key);
     if (match.length !== 1) return fail("COMPOSITION_MISSING", "未找到唯一对应的成分百分比。");
     const [{ field }] = match;
-    if (field.value && Number(field.value) === Number(value)) return { ok: true, status: "unchanged" };
+    const rowError = () => [...holder.querySelectorAll('[data-status="error"],[class*="Form_error_"],[class*="Form_itemError_"],[data-testid*="error"]')]
+      .some(node => visible(node) && (node.getAttribute("data-status") === "error" || clean(node.textContent)));
+    if (field.value && Number(field.value) === Number(value) && !rowError()) return { ok: true, status: "unchanged" };
+    const decimal = field.value && rowError() ? Number(value).toFixed(2) : String(value);
     field.focus();
-    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set.call(field, value);
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set.call(field, decimal);
     field.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
     if (field.isConnected && onPage()) field.dispatchEvent(new Event("change", { bubbles: true }));
     field.blur();
+    if (field.isConnected && onPage() && document.activeElement !== field) {
+      field.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    }
     return await completed(() => fields().some(({ index, field }) => index === key && field.value &&
       Number(field.value) === Number(value) && field.getAttribute("aria-invalid") !== "true"))
       ? { ok: true, status: "filled" } : fail("READBACK_MISMATCH", "成分百分比未能读回。");

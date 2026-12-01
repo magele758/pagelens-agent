@@ -64,14 +64,14 @@ function panelMarkup() {
   next.type = "checkbox";
   const step = element("label", "", "temu-operations-pagination");
   step.append(next, document.createTextNode("回读成功后进入下一步"));
-  const note = element("p", "试填商品、申报价和库存，停在报名提交前。");
+  const note = element("p", "填写报名商品、申报价和库存，完成后待提交。");
 
   const actions = element("footer", "", "temu-operations-actions");
   const load = button("重新读取", "temu-operations-button is-primary");
   const stop = button("停止读取");
   const json = button("下载 JSON");
   const csv = button("下载 CSV");
-  const fill = button("试填已选商品", "temu-operations-button is-primary");
+  const fill = button("填写已选商品", "temu-operations-button is-primary");
   actions.append(stop, json, csv, load, fill);
   const body = element("div", "", "temu-operations-body");
   body.append(sources, note, preview, fields, step, status, pagination, actions);
@@ -175,7 +175,7 @@ export function bindTemuSellerOperationsPanel({ getTargetTab, isAgentBusy, downl
     editRows = current.items.map(createEnrollmentRow);
     panel.fields.replaceChildren(...editRows.map(item => item.row));
     panel.next.checked = false;
-    status(current.reason || (editRows.length ? "选择要试填的商品，核对活动价和库存。" : "正在等待报名表。"));
+    status(current.reason || (editRows.length ? "选择要报名的商品，核对活动价和库存。" : "正在等待报名表。"));
   }
 
   async function run(message, action) {
@@ -255,12 +255,12 @@ export function bindTemuSellerOperationsPanel({ getTargetTab, isAgentBusy, downl
     fill.addEventListener("click", () => {
       const chosen = editRows.filter(item => item.use.checked);
       if (!chosen.length) {
-        status("请先选择要试填的商品。", true);
+        status("请先选择要报名的商品。", true);
         return;
       }
       if (chosen.some(({ price, inventory }) => !price.reportValidity() || !inventory.reportValidity())) return;
       const values = chosen.map(item => ({ id: item.id, price: item.price.value, inventory: item.inventory.value }));
-      void run("正在试填活动报名表…", async signal => {
+      void run("正在填写活动报名表…", async signal => {
         active = await getTargetTab();
         const receipt = await trialTemuEnrollment({ tab: active, snapshot, values, next: next.checked, signal });
         const completed = receipt.verified.length + " 行已填写并回读。";

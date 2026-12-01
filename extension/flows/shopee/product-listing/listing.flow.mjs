@@ -55,7 +55,7 @@ function validate(input, tabId) {
       input.category != null && (typeof input.category !== 'string' || input.category.length > 220)) {
     throw new TypeError('店铺、标题、描述或类目参数格式不符');
   }
-  const fields = input.attributes ?? {};
+  const fields = input.shopee?.attributes ?? input.attributes ?? {};
   if (!fields || typeof fields !== 'object' || Array.isArray(fields) ||
     Object.entries(fields).some(([label, value]) => !label.trim() ||
       (typeof value === 'string' ? !value.trim() : typeof value !== 'boolean' && !Number.isFinite(value) &&
@@ -78,8 +78,16 @@ function validate(input, tabId) {
   return variants;
 }
 
-const sizeChartLabel = label => norm(label).normalize('NFKC').replace(/\s+/gu, '')
-  .replaceAll('下擺寬度', '下摆宽度').replaceAll('長', '长').replaceAll('國際', '国际');
+const pantsChartLabels = new Map([
+  ['下装长度', '裤长'], ['下裝长度', '裤长'],
+  ['裤内档长', '裤内长'], ['褲內檔长', '裤内长'],
+  ['裤脚宽度', '裤口宽'], ['褲腳寬度', '裤口宽'],
+]);
+const sizeChartLabel = label => {
+  const key = norm(label).normalize('NFKC').replace(/\s+/gu, '')
+    .replaceAll('下擺寬度', '下摆宽度').replaceAll('長', '长').replaceAll('國際', '国际');
+  return pantsChartLabels.get(key) ?? key;
+};
 
 async function scopedSizeChartName(chart, category) {
   const payload = [category, chart.unit, chart.rows.map(row => Object.entries(row).sort(([a], [b]) => a.localeCompare(b)))];
@@ -153,7 +161,15 @@ async function replaySizeChart({ chart, category, title, allowInference, native,
   }
 
   let name = await scopedSizeChartName(chart, category);
-  const first = await read();
+  const emptyAfterSave = current => current.selectedName === name && current.dialog?.name === '' &&
+    current.dialog.rows?.length === 1 && Object.values(current.dialog.rows[0]).every(value => !String(value ?? '').trim()) &&
+    !current.dialog.validation?.length;
+  async function dismissSavedBlank(current) {
+    if (!emptyAfterSave(current)) return current;
+    await act('dismiss-saved-blank', { name });
+    return waitFor(value => !value.dialog, 2500);
+  }
+  const first = await dismissSavedBlank(await read());
   if (!first.available) throw new Pause('size-chart-control-unavailable');
   if (first.dialog) throw new Pause('size-chart-dialog-already-open');
   if (first.selectedName && first.selectedName !== name) {
@@ -244,7 +260,8 @@ async function replaySizeChart({ chart, category, title, allowInference, native,
     'size-chart-readback', { name });
   if (dialog.validation?.length) throw new Pause('size-chart-validation', dialog.validation);
   await act('save', { name, unit: chart.unit, rows });
-  const saved = await waitFor(current => !current.dialog || current.dialog.validation?.length, 22000);
+  const saved = await dismissSavedBlank(await waitFor(current =>
+    !current.dialog || current.dialog.validation?.length || emptyAfterSave(current), 22000));
   if (saved.dialog?.validation?.length) throw new Pause('size-chart-validation', saved.dialog.validation);
   if (saved.dialog) throw new Pause('size-chart-save-unverified', { name });
   if (saved.selectedName !== name && !await selectExisting(name)) throw new Pause('size-chart-selection-unverified', { name });
@@ -407,11 +424,24 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
     if (menuOpen()) throw new Pause('unexpected-open-menu', { label });
   };
   const present = value => Array.isArray(value) ? value.length > 0 : value !== undefined && value !== null && value !== '';
-  const equalValue = (field, choice) => field.type === 'number' ? matchedNumber(field.value, choice) :
-    Array.isArray(choice) ? Array.isArray(field.value) && choice.length === field.value.length && choice.every(value => field.value.includes(value)) :
-      field.value === choice;
-  const setAttribute = async (label, choice, { preserve = false } = {}) => {
+  function choiceForField(field, supplied) {
+    if (field.type !== 'select') return supplied;
+    if (field.multiple && typeof supplied === 'string') return [supplied];
+    if (!field.multiple && Array.isArray(supplied) && supplied.length === 1) return supplied[0];
+    return supplied;
+  }
+  const equalValue = (field, supplied) => {
+    const choice = choiceForField(field, supplied);
+    if (field.type === 'number') return matchedNumber(field.value, choice);
+    return Array.isArray(choice) ? Array.isArray(field.value) && choice.length === field.value.length &&
+      choice.every(value => field.value.includes(value)) : field.value === choice;
+  };
+  const setAttribute = async (label, supplied, { preserve = false } = {}) => {
     const field = currentAttribute(label);
+    const choice = choiceForField(field, supplied);
+    if (field.type === 'select' && !field.multiple && Array.isArray(choice)) {
+      throw new Pause('attribute-option-changed', { label, choice });
+    }
     if (equalValue(field, choice)) {
       if (menuOpen() && state.optionOwner === label) await closeAttribute(label);
       return 'unchanged';
@@ -628,8 +658,9 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
     if (usedPicker || !input.category && allowAttributeAdvice) await native('flow_category_remember', { category });
 
     checkpoint('category-attributes');
-    const supplied = input.attributes ?? {};
-    const attributeTargets = new Map(Object.entries(supplied));
+    let supplied = input.shopee?.attributes ?? input.attributes ?? {};
+    const sharedCatalog = Boolean(input.attributesFromSharedCatalog || input.temu || input.shopee?.attributes);
+    const attributeTargets = new Map();
     const attributeFailures = new Map();
     let adviceFailure;
     const deferAttribute = async (label, error) => {
@@ -642,11 +673,21 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
     // Shopee can render sales controls before the category attribute panel is hydrated.
     // Wait for these category-specific controls instead of immediately treating them as missing.
     const requestedAttributes = Object.keys(supplied);
-    if (requestedAttributes.some(label => !state.attributes.some(field => field.label === label && field.selector))) {
+    if (sharedCatalog && state.categoryReady) {
+      if (requestedAttributes.length) {
+        const ready = current => input.shopee?.attributes
+          ? requestedAttributes.every(label => current.attributes.some(field => field.selector && field.label === label))
+          : current.attributes.some(field => field.selector);
+        if (!ready(state)) await readUntil(ready, 4800);
+      }
+      const labels = new Set(state.attributes.filter(field => field.selector).map(field => field.label));
+      supplied = Object.fromEntries(Object.entries(supplied).filter(([label]) => labels.has(label)));
+    } else if (requestedAttributes.some(label => !state.attributes.some(field => field.label === label && field.selector))) {
       await readUntil(current => requestedAttributes.every(label =>
         current.attributes.some(field => field.label === label && field.selector)), 4800);
     }
     for (const [label, choice] of Object.entries(supplied)) {
+      attributeTargets.set(label, choice);
       try { await setAttribute(label, choice); }
       catch (error) { await deferAttribute(label, error); }
     }
@@ -706,14 +747,35 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
     const gallery = [...new Set(input.galleryImages ?? [])].filter(path => path !== input.imagePath);
     const photosReady = (current, expectedCount) => current.image.cover && current.image.coverReady &&
       current.image.count === expectedCount && current.image.readyCount === expectedCount;
+    // Shopee counts the pending placeholder before its returned CDN thumbnail can load.
+    // A ten-tab batch can leave this placeholder for well over a minute. Never resubmit a pending file.
+    async function waitForPhotos(expectedCount, failureCode) {
+      const started = Date.now();
+      let deadline = started + 60000;
+      let queued = false;
+      while (!photosReady(state, expectedCount)) {
+        await read();
+        if (photosReady(state, expectedCount)) return;
+        const { count, pendingCount } = state.image;
+        if (count > expectedCount) break;
+        if (!queued && (pendingCount > 0 || count === expectedCount)) {
+          queued = true;
+          deadline = Math.min(started + 150000, Date.now() + 120000);
+        }
+        if (Date.now() >= deadline) break;
+        // Reduce layout and CDP contention across tabs while uploads are still queued.
+        await pause(Date.now() - started < 2500 ? 350 : 1000);
+      }
+      if (!photosReady(state, expectedCount)) throw new Pause(failureCode, { expected: expectedCount,
+        count: state.image.count, ready: state.image.readyCount, pending: state.image.pendingCount || 0 });
+    }
     if (input.imagePath && state.image.count == null) throw new Pause('cover-count-unknown');
     if (input.imagePath && state.image.count && !input.retainExistingCover) throw new Pause('cover-already-present');
     if (input.imagePath && !state.image.count) {
       await unique(state.image.selector, 'input');
       await native('upload_file', { selector: state.image.selector, paths: [input.imagePath] });
-      await readUntil(current => photosReady(current, 1), imageReadbackMs, imagePollMs);
-      coverUploaded = photosReady(state, 1);
-      if (!coverUploaded) throw new Pause('cover-readback');
+      await waitForPhotos(1, 'cover-readback');
+      coverUploaded = true;
     }
     if (gallery.length && (!input.imagePath || !photosReady(state, 1))) {
       throw new Pause('gallery-cover-unverified', { count: state.image.count });
@@ -722,8 +784,7 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
       const previous = state.image.count;
       await unique(state.image.selector, 'input');
       await native('upload_file', { selector: state.image.selector, paths: [path] });
-      await readUntil(current => photosReady(current, previous + 1), imageReadbackMs, imagePollMs);
-      if (!photosReady(state, previous + 1)) throw new Pause('gallery-upload-unverified', { count: state.image.readyCount });
+      await waitForPhotos(previous + 1, 'gallery-upload-unverified');
       galleryUploaded++;
     }
 
@@ -983,9 +1044,8 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
         step = 'sales';
       }
     }
-    if (input.imagePath && (!state.image.coverReady || state.image.readyCount !== state.image.count ||
-        (coverUploaded && !photosReady(state, gallery.length + 1)))) {
-      throw new Pause('gallery-upload-unverified', { count: state.image.readyCount });
+    if (input.imagePath) {
+      await waitForPhotos(coverUploaded ? gallery.length + 1 : state.image.count, 'gallery-upload-unverified');
     }
     completed.push(step);
     const receipt = { completed, category, coverUploaded, ...(galleryUploaded && { galleryUploaded }), skuRows,

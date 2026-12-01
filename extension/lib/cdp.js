@@ -21,7 +21,7 @@ export function createCdp({
   const session = (tabId) => {
     let s = sessions.get(tabId);
     if (!s) {
-      s = { attached: false, dialog: null, drag: null, dialogWaiters: new Set(), chooserWaiters: new Set(), timer: null };
+      s = { attached: false, borrowed: false, dialog: null, drag: null, dialogWaiters: new Set(), chooserWaiters: new Set(), timer: null };
       sessions.set(tabId, s);
     }
     return s;
@@ -44,12 +44,16 @@ export function createCdp({
         await api.attach({ tabId }, PROTOCOL);
       } catch (err) {
         const message = err?.message || String(err);
-        if (/already attached/i.test(message)) {
+        if (!/already attached/i.test(message)) throw new Error(`无法附加调试器：${message}`);
+        // A restored panel may share its own extension's existing browser session.
+        // Chrome rejects this read-only probe when DevTools or another extension owns it.
+        const probe = await rawSend(tabId, "Runtime.evaluate", { expression: "1", returnByValue: true }).catch(() => null);
+        if (probe?.result?.value !== 1) {
           const busy = new Error("该标签已被 DevTools 或其他调试器占用，请先关闭它的开发者工具。");
           busy.code = "DEBUGGER_BUSY";
           throw busy;
         }
-        throw new Error(`无法附加调试器：${message}`);
+        s.borrowed = true;
       }
       s.attached = true;
       await rawSend(tabId, "Page.enable").catch(() => {});
@@ -72,6 +76,10 @@ export function createCdp({
     s.attached = false;
     s.timer = null;
     s.dialog = null;
+    if (s.borrowed) {
+      s.borrowed = false;
+      return;
+    }
     try {
       await api.detach({ tabId });
     } catch {

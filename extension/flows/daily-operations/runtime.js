@@ -1,7 +1,9 @@
-import { dailyPlan, dailySelectionKey, dailySourceForUrl, dailySources } from "./catalog.js";
+import { dailyPlan, dailySelectionKey, dailySourceForUrl, dailySources, savedDailyPlan } from "./catalog.js";
 import { getCdp } from "../../lib/cdp.js";
+import { isHostedLoginUrl } from "../temu/hosted/sessions.js";
 import { readDailyPage } from "./page.js";
 import { addSnapshot, compareSnapshot, dailyHistoryKey, dailyScheduleKey, dailyStateKey, dayInChina } from "./history.js";
+import { dailyProgressSnapshot } from "./progress.js";
 import { summarizeDailyRun } from "./report.js";
 
 const alarmName = "pagelens.dailyOperations";
@@ -15,48 +17,169 @@ function orderFilters(startDay, endDay, number) {
   return { start: startDay + " 00:00:00", end: endDay + " 23:59:59", orderNumber: number };
 }
 
-async function openCollector(id, windowId, visible) {
+const collectingOrders = new Set();
+
+async function existingOrderTab(windowId) {
+  if (!chrome.tabs.query) return;
+  const candidates = await chrome.tabs.query({ url: dailySources.orders.url + "*" });
+  const orders = candidates.filter(tab => Number.isInteger(tab.id) && !collectingOrders.has(tab.id) &&
+    dailySourceForUrl(tab.url) === "orders" && (!tab.pendingUrl || tab.pendingUrl === tab.url));
+  return orders.find(tab => tab.windowId === windowId && tab.active) ||
+    orders.find(tab => tab.windowId === windowId) || orders.find(tab => !tab.incognito);
+}
+
+async function sellerWindow(source) {
+  if (!chrome.tabs.query) return;
+  const origin = new URL(dailySources[source].url).origin;
+  const tabs = await chrome.tabs.query({ url: origin + "/*" });
+  const matches = tabs.filter(tab => {
+    if (tab.incognito || !Number.isInteger(tab.id) || !Number.isInteger(tab.windowId) || tab.pendingUrl) return false;
+    const url = new URL(tab.url || "about:blank");
+    return url.origin === origin && !url.pathname.startsWith("/auth/") &&
+      !isHostedLoginUrl(tab.url, "temu");
+  });
+  matches.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
+  return matches[0];
+}
+
+async function openCollector(id, windowId, visible, lane, signal, onLogin, { reuseOrders = true } = {}) {
+  signal?.throwIfAborted();
   const config = dailySources[id];
   const permission = new URL(config.url).origin + "/*";
   if (!await chrome.permissions.contains({ origins: [permission] })) throw new Error("请在每日运营面板允许读取对应站点。");
-  const { id: tabId } = await chrome.tabs.create({ url: config.url, active: visible,
-    ...(Number.isInteger(windowId) && { windowId }) });
+  const existing = id === "orders" && reuseOrders ? await existingOrderTab(windowId) : undefined;
+  let tab = existing;
+  if (existing) {
+    if (!onLogin && visible) {
+      await chrome.windows.update(existing.windowId, { focused: true });
+      await chrome.tabs.update(existing.id, { active: true });
+    }
+  } else if (lane?.tabId != null) {
+    // Reuse the owned collector tab so switching modules never exceeds the three-tab limit.
+    tab = await chrome.tabs.update(lane.tabId, { url: config.url });
+  } else if (lane) {
+    const win = await chrome.windows.create({ url: config.url, type: "normal", focused: false });
+    tab = win.tabs?.[0] || (await chrome.tabs.query({ windowId: win.id }))[0];
+    if (!tab?.id) throw new Error("无法定位采集窗口的标签页。");
+    lane.windowId = win.id;
+    lane.tabId = tab.id;
+  } else {
+    const anchor = id !== "orders" && windowId === undefined ? await sellerWindow(id) : undefined;
+    tab = await chrome.tabs.create({ url: config.url, active: visible,
+      ...(Number.isInteger(windowId) && { windowId }),
+      ...(anchor && { windowId: anchor.windowId, openerTabId: anchor.id }) });
+  }
+  const tabId = tab.id;
   let documentId;
+  let pageReady = false;
+  let waitingForLogin = false;
+  let returnedToOrders = false;
+  if (id === "orders" && onLogin) collectingOrders.add(tabId);
   async function invoke(action, section, filters = {}) {
+    signal?.throwIfAborted();
     const tab = await chrome.tabs.get(tabId);
-    if (tab.pendingUrl || tab.status !== "complete") return { ok: false, code: "loading", error: "正在打开列表。" };
-    if (dailySourceForUrl(tab.url) !== id) throw new Error("页面跳转到了其他地址，请检查登录状态。");
+    // A seller dashboard can already be interactive while third-party images are still downloading.
+    // Run in the committed document, never the previous document of a navigating tab.
+    if (!tab.url || tab.url === "about:blank" || tab.pendingUrl && tab.pendingUrl !== tab.url) {
+      return { ok: false, code: "loading", error: "正在打开列表。" };
+    }
+    if (dailySourceForUrl(tab.url) !== id) {
+      const url = new URL(tab.url || "about:blank");
+      if (id === "orders" && url.origin === new URL(config.url).origin) {
+        const loginRoute = /(?:^|\/)(?:login|sign-in|signin|passport|auth)(?:[/?#]|$)/iu.test(url.pathname + url.hash);
+        if (loginRoute) return { ok: false, code: "login-required", error: "等待方果登录" };
+        const [auth] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: () => ({
+          login: [...document.querySelectorAll('input[type=password],input[autocomplete="one-time-code"]')].some(input => input.getClientRects().length),
+          authenticated: Boolean(document.querySelector(".avatar-box .name-line")?.textContent.trim()),
+        }) });
+        if (auth?.result?.login) return { ok: false, code: "login-required", error: "等待方果登录" };
+        if (waitingForLogin && auth?.result?.authenticated && !returnedToOrders) {
+          returnedToOrders = true;
+          await chrome.tabs.update(tabId, { url: config.url });
+          return { ok: false, code: "loading", error: "登录成功，正在打开方果订单" };
+        }
+        if (waitingForLogin) return { ok: false, code: "loading", error: "正在等待方果恢复订单页面" };
+      }
+      const regionRedirect = new URL(config.url).hostname === "agentseller-eu.temu.com" &&
+        url.hostname === "agentseller.temu.com" && (url.pathname === "/" || url.pathname === new URL(config.url).pathname);
+      const euAuthentication = url.hostname === "agentseller-eu.temu.com" && url.pathname === "/auth/authentication" &&
+        new URL(config.url).hostname === url.hostname;
+      if (euAuthentication) throw Object.assign(new Error("当前浏览器会话无法访问欧洲站。"), { code: "unavailable" });
+      if (regionRedirect) throw Object.assign(new Error("当前店铺未进入欧洲站。"), { code: "unavailable" });
+      if (id !== "orders" && (isHostedLoginUrl(tab.url, "temu") ||
+          url.origin === new URL(config.url).origin && url.pathname === "/auth/authentication")) {
+        return { ok: false, code: "login-required", error: "请在当前 Chrome 登录 Temu 卖家后台后重试。" };
+      }
+      throw new Error("页面跳转至 " + url.origin + url.pathname + "，请检查店铺访问权限或登录状态。");
+    }
     const [reply] = await chrome.scripting.executeScript({
-      target: documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
-      func: readDailyPage,
+      target: documentId && !waitingForLogin ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
+      injectImmediately: true, func: readDailyPage,
       args: [{ source: id, targetUrl: config.url, sections: config.sections, translations: config.translations,
-        header: config.header, allowedFields: config.fields?.source, action, section, ...filters }],
+        header: config.header, allowedFields: config.fields?.source, mode: config.mode, action, section, ...filters }],
     });
-    if (reply?.frameId !== 0 || !reply.documentId || documentId && reply.documentId !== documentId) {
+    if (reply?.frameId !== 0 || !reply.documentId || (!waitingForLogin && documentId && reply.documentId !== documentId)) {
       throw new Error("采集标签的页面已切换。");
     }
     documentId = reply.documentId;
     return reply.result;
   }
   async function ready(action, section, filters, accept = () => true) {
-    const deadline = Date.now() + 12000;
+    let deadline = Date.now() + (pageReady ? 20000 : 90000);
     let last;
     let closes = 0;
+    let sectionReselections = 0;
     let polished = false;
+    let missingSectionSince;
     while (Date.now() < deadline) {
       last = await invoke(action, section, filters);
-      if (last?.ok && accept(last)) return last;
+      if (id === "orders" && last?.code === "login-required" && onLogin) {
+        if (!waitingForLogin) {
+          waitingForLogin = true;
+          pageReady = false;
+          documentId = undefined;
+          returnedToOrders = false;
+          deadline = Date.now() + 5 * 60000;
+          await onLogin?.(true);
+          await chrome.windows.update(tab.windowId, { focused: true });
+          await chrome.tabs.update(tabId, { active: true });
+        }
+        await pause(650);
+        continue;
+      }
+      if (last?.code === "section-unavailable") {
+        // The invitation cards may render after the main catalog table.
+        missingSectionSince ??= Date.now();
+        if (Date.now() - missingSectionSince >= 1800) {
+          throw Object.assign(new Error(last.error), { code: last.code, account: last.account });
+        }
+        await pause(320);
+        continue;
+      }
+      missingSectionSince = undefined;
+      if (last?.ok && accept(last)) {
+        if (waitingForLogin) {
+          waitingForLogin = false;
+          await onLogin?.(false);
+        }
+        pageReady = true;
+        return last;
+      }
       if (last?.code === "dialog-open" && closes++ < 4) {
         const closed = await invoke("dismiss", section, filters);
         if (!closed?.ok) throw new Error(closed?.error || "未能验证弹窗关闭。");
         await pause(300);
         continue;
       }
-      if (last?.code === "chat-collapsed" && !polished) {
+      if (action === "read" && last?.code === "section-pending" && sectionReselections < 2) {
+        sectionReselections++;
+        await invoke("section", section, filters);
+        await pause(500);
+      } else if (last?.code === "chat-collapsed" && !polished) {
         polished = true;
         await invoke("section", section);
-      } else if (!last?.ok && !["loading", "chat-collapsed"].includes(last?.code)) {
-        throw new Error(last?.error || "未能读取页面。");
+      } else if (!last?.ok && !["loading", "chat-collapsed", "section-pending"].includes(last?.code)) {
+        throw Object.assign(new Error(last?.error || "未能读取页面。"), { code: last?.code });
       }
       await pause(240);
     }
@@ -74,11 +197,13 @@ async function openCollector(id, windowId, visible) {
     await cdp.send(tabId, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...key });
     await cdp.send(tabId, "Input.dispatchKeyEvent", { type: "keyUp", ...key });
   }
-  return { tabId, ready, typeFilter };
+  return { tabId, windowId: tab.windowId, borrowed: Boolean(existing), ready, typeFilter };
 }
 
 async function applyOrderFilters(collector, section, filters) {
   try {
+    await collector.ready("section", section, filters);
+    await collector.ready("order-section-ready", section, filters);
     for (const field of ["start", "end", "orderNumber"]) {
       if (filters[field]) await collector.typeFilter(section, filters, field);
     }
@@ -151,27 +276,78 @@ async function collectRows(id, collector, section, filters) {
         state.page > oldPage || state.records[0]?.id && state.records[0].id !== first);
     } else {
       const complete = !invalidRows && !result.more && (result.total == null || result.total === rows.size);
-      return { account, records: [...rows.values()], total: result.total, complete };
+      return { account, records: [...rows.values()], total: result.total, complete,
+        ...(result.meta && { meta: result.meta }) };
     }
   }
   return { account, records: [...rows.values()], total: result.total, complete: false };
 }
 
-export async function openDailyShortcut({ source, section, startDay, endDay, number, windowId }) {
+// Execute only the requested page/sections; a dispatcher owns planning and the final report.
+export async function readRequestedDailySections(source, sections, {
+  startDay, endDay, expectedAccount, signal, includeMetricValues = false,
+} = {}) {
+  const config = dailySources[source];
+  if (!config || sections.some(section => !config.sections.includes(section)))
+    throw Error("指定的数据模块或区块不存在。");
+  const filters = source === "orders" ? { ...orderFilters(startDay || dayInChina(), endDay || dayInChina()), expectedAccount } : { expectedAccount };
+  const collector = await openCollector(source, undefined, false, null, signal, undefined, { reuseOrders: false });
+  try {
+    if (source === "orders") await applyOrderFilters(collector, sections[0], filters);
+    const results = [];
+    for (const section of sections) {
+      signal?.throwIfAborted();
+      try {
+        let data;
+        try {
+          data = await collectSection(source, collector, section, filters);
+        } catch (error) {
+          if (source !== "orders" || error.code !== "filter-unverified") throw error;
+          await applyOrderFilters(collector, section, filters);
+          data = await collectSection(source, collector, section, filters);
+        }
+        results.push({
+          metric: source + ":" + section, complete: data.complete, total: data.total,
+          observedCount: data.records.length, account: data.account, capturedAt: new Date().toISOString(),
+          ...(config.mode === "analytics" && data.meta && { meta: data.meta }),
+          ...(includeMetricValues && config.mode === "analytics" && data.meta?.type === "metrics" && {
+            period: data.meta.date,
+            points: data.records.slice(0, 12).map(({ id, fields }) => ({ label: id, value: fields?.数值 })),
+          }),
+        });
+      } catch (error) {
+        signal?.throwIfAborted();
+        results.push({ metric: source + ":" + section, complete: false,
+          code: error.code || "read-failed", message: error.message });
+      }
+    }
+    return results;
+  } finally { await chrome.tabs.remove(collector.tabId).catch(() => {}); }
+}
+
+export async function openDailyShortcut({ source, section, startDay, endDay, number, recordId, windowId }) {
   const config = dailySources[source];
   if (!config?.sections.includes(section)) throw new Error("未知的数据入口。");
   const filters = source === "orders" ? orderFilters(startDay, endDay, number) : {};
+  let saved;
+  if (recordId !== undefined) {
+    if (config.mode !== "campaigns" || typeof recordId !== "string") throw new Error("无效的活动入口。");
+    const stored = await chrome.storage.local.get(dailyStateKey);
+    saved = stored[dailyStateKey]?.results?.[source]?.sections.find(item => item.section === section);
+    if (!saved?.records.some(row => row.id === recordId && row.action)) throw new Error("活动已刷新，请选择最新的记录。");
+  }
   const collector = await openCollector(source, windowId, true);
   if (source === "orders") await applyOrderFilters(collector, section, filters);
   await collector.ready("section", section, filters);
   await pause(850);
   await collector.ready("read", section, filters);
+  if (saved) await collector.ready("campaign-open", section, { recordId, expectedAccount: saved.account });
 }
 
 let running;
-function collectDaily(request) {
+function collectDaily(request, hooks) {
   if (running) throw new Error("已经有一个每日运营流程在运行。");
-  running = executeDaily(request).finally(() => { running = undefined; });
+  running = executeDaily(request, hooks).finally(() => { running = undefined; });
   return running;
 }
 
@@ -192,10 +368,12 @@ async function retryDailyReport(startedAt) {
   return state;
 }
 
-async function executeDaily({ source = "all", selection, startDay, endDay, windowId }) {
+async function executeDaily({ source = "all", selection, startDay, endDay, windowId },
+    { signal, withBrowserSlot, onProgress } = {}) {
+  signal?.throwIfAborted();
   if (source !== "all" && !Object.hasOwn(dailySources, source)) throw new Error("未知的每日运营来源。");
   const stored = await chrome.storage.local.get([dailyHistoryKey, dailySelectionKey]);
-  const plan = dailyPlan(selection ?? stored[dailySelectionKey], source);
+  const plan = dailyPlan(selection ?? savedDailyPlan(stored[dailySelectionKey]), source);
   const total = Object.values(plan).reduce((sum, sections) => sum + sections.length, 0);
   if (!total) throw new Error("请至少选择一项要采集的数据。");
   const filters = plan.orders ? orderFilters(startDay, endDay) : {};
@@ -205,57 +383,138 @@ async function executeDaily({ source = "all", selection, startDay, endDay, windo
     if (!entries.length || entries.at(-1).at < cutoff) delete history[key];
   }
   const state = { startedAt: Date.now(), running: true, phase: "collect", plan, results: {},
-    dates: { startDay, endDay }, windowId, progress: { done: 0, total } };
-  const save = (snapshotChanged = false) => chrome.storage.local.set({
-    [dailyStateKey]: state, ...(snapshotChanged && { [dailyHistoryKey]: history }),
+    dates: { startDay, endDay }, progress: { done: 0, total } };
+  // Fangguo and Temu share date/filter and active-section state across same-list tabs.
+  // Give each independent module its own window and traverse its section tabs in that window.
+  const jobs = Object.entries(plan).map(([id, sections]) => {
+    state.results[id] = { at: Date.now(), sections: [], errors: [] };
+    return { id, sections };
   });
+  const parallelism = Math.min(withBrowserSlot ? 2 : 3, jobs.length);
+  const active = new Map();
+  let write = Promise.resolve();
+  const save = (snapshotChanged = false) => {
+    // Share a single writer so a slow storage operation cannot put an older run state back.
+    const progress = onProgress && dailyProgressSnapshot(state);
+    write = write.then(async () => {
+      await chrome.storage.local.set({ [dailyStateKey]: state, ...(snapshotChanged && { [dailyHistoryKey]: history }) });
+      if (onProgress) await onProgress(progress);
+    });
+    return write;
+  };
   await save();
-  try {
-    for (const [id, sections] of Object.entries(plan)) {
-      const result = state.results[id] = { at: Date.now(), sections: [], errors: [] };
-      let collector;
-      try {
-        state.progress.current = { id, section: sections[0], opening: true };
-        await save();
-        // Fangguo renders its virtual list on animation frames. A background tab can report
-        // the new scroll position before its recycled rows update.
-        collector = await openCollector(id, windowId, id === "orders");
-        if (id === "orders") await applyOrderFilters(collector, sections[0], filters);
-        for (const section of sections) {
-          state.progress.current = { id, section };
+  let next = 0;
+  let peak = 0;
+  const liveTabs = new Set();
+  const usedWindows = new Set();
+  const note = (worker, id, section, opening = false, waitingLogin = false) => {
+    const current = { id, section, ...(opening && { opening }), ...(waitingLogin && { waitingLogin }) };
+    active.set(worker, current);
+    state.progress.active = [...active.values()];
+    state.progress.current = current;
+  };
+  async function worker(index) {
+    const lane = parallelism > 1 ? {} : null;
+    try {
+      while (next < jobs.length) {
+        signal?.throwIfAborted();
+        const { id, sections } = jobs[next++];
+        const result = state.results[id];
+        let collector;
+        let completed = 0;
+        try {
+          note(index, id, sections[0], true);
           await save();
-          try {
-            const snapshot = { at: Date.now(), section, ...await collectSection(id, collector, section, id === "orders" ? filters : {}) };
-            const range = id === "orders" ? [startDay, endDay === dayInChina(snapshot.at) ? null : endDay] : null;
-            const key = JSON.stringify([id, snapshot.account, section, range, id === "orders" ? 4 : 1]);
-            const entry = snapshot.complete ? { ...snapshot, ...compareSnapshot(history[key] || [], snapshot) } : snapshot;
-            result.sections.push(entry);
-            if (snapshot.complete) history[key] = addSnapshot(history[key] || [], snapshot);
-            state.progress.last = { id, section, count: entry.records.length,
-              added: entry.previousDelta != null ? entry.added.length : null, complete: entry.complete };
-          } catch (error) {
-            result.errors.push({ section, error: error.message });
-            state.progress.last = { id, section, failed: true };
+          collector = await openCollector(id, windowId, id === "orders", lane, signal, async waiting => {
+            note(index, id, active.get(index)?.section || sections[0], false, waiting);
+            await save();
+          });
+          liveTabs.add(collector.tabId);
+          if (collector.windowId != null) usedWindows.add(collector.windowId);
+          peak = Math.max(peak, liveTabs.size);
+          if (id === "orders") await applyOrderFilters(collector, sections[0], filters);
+          for (const section of sections) {
+            signal?.throwIfAborted();
+            note(index, id, section);
+            await save();
+            try {
+              let data;
+              try {
+                data = await collectSection(id, collector, section, id === "orders" ? filters : {});
+              } catch (error) {
+                if (id !== "orders" || error.code !== "filter-unverified") throw error;
+                // Some tab changes restore Fangguo's default date range; reapply before trusting results.
+                await applyOrderFilters(collector, section, filters);
+                data = await collectSection(id, collector, section, filters);
+              }
+              const snapshot = { at: Date.now(), section, ...data };
+              if (result.sections.some(entry => entry.account !== snapshot.account)) throw new Error("商家账号在采集中发生变化。");
+              const range = id === "orders" ? [startDay, endDay === dayInChina(snapshot.at) ? null : endDay] : null;
+              const key = JSON.stringify([id, snapshot.account, section, range, id === "orders" ? 4 : 1]);
+              const entry = snapshot.complete ? { ...snapshot, ...compareSnapshot(history[key] || [], snapshot) } : snapshot;
+              result.sections.push(entry);
+              if (snapshot.complete) history[key] = addSnapshot(history[key] || [], snapshot);
+              state.progress.last = { id, section, count: entry.records.length,
+                ...(entry.meta?.type && { type: entry.meta.type }),
+                added: entry.previousDelta != null ? entry.added.length : null, complete: entry.complete };
+            } catch (error) {
+              signal?.throwIfAborted();
+              if (["unavailable", "login-required"].includes(error.code)) throw error;
+              if (error.code === "section-unavailable") {
+                (result.skipped ??= []).push(section);
+                (result.skipReasons ??= {})[section] = { account: error.account, reason: error.message };
+                state.progress.last = { id, section, skipped: true };
+              } else {
+                result.errors.push({ section, error: error.message });
+                state.progress.last = { id, section, failed: true };
+              }
+            }
+            completed++;
+            state.progress.done++;
+            await save(true);
           }
-          state.progress.done++;
-          await save(true);
+        } catch (error) {
+          signal?.throwIfAborted();
+          const remaining = sections.slice(completed);
+          if (error.code === "unavailable") (result.skipped ??= []).push(...remaining);
+          else for (const section of remaining) result.errors.push({ section, error: error.message });
+          state.progress.last = { id, section: remaining[0] || sections[0], ...(error.code === "unavailable" ? { skipped: true } : { failed: true }) };
+          state.progress.done += remaining.length;
+        } finally {
+          if (collector) {
+            liveTabs.delete(collector.tabId);
+            if (id === "orders") collectingOrders.delete(collector.tabId);
+          }
+          active.delete(index);
+          state.progress.active = [...active.values()];
+          state.progress.current = state.progress.active[0];
+          if (!lane && collector && !collector.borrowed) await chrome.tabs.remove(collector.tabId).catch(() => {});
+          await save();
         }
-      } catch (error) {
-        result.errors.push({ error: error.message });
-        state.progress.last = { id, section: sections[0], failed: true };
-        state.progress.done += sections.length - result.sections.length - result.errors.filter(item => item.section).length;
       }
-      finally {
-        if (collector) await chrome.tabs.remove(collector.tabId).catch(() => {});
-        await save();
-      }
+    } finally {
+      // Removing just our tab also closes an otherwise empty worker window and preserves user-opened tabs.
+      if (lane?.tabId != null) await chrome.tabs.remove(lane.tabId).catch(() => {});
     }
+  }
+  try {
+    const settled = await Promise.allSettled(Array.from({ length: parallelism }, (_, i) =>
+      withBrowserSlot ? withBrowserSlot(() => worker(i), signal) : worker(i)));
+    const rejected = settled.find(result => result.status === "rejected");
+    if (rejected) throw rejected.reason;
+    signal?.throwIfAborted();
+    for (const [id, result] of Object.entries(state.results)) {
+      result.sections.sort((a, b) => plan[id].indexOf(a.section) - plan[id].indexOf(b.section));
+    }
+    state.collection = { parallelism, peak, windows: usedWindows.size };
+    delete state.progress.active;
     state.phase = "report";
     delete state.progress.current;
     await save();
-    state.report = await summarizeDailyRun(state);
+    state.report = await summarizeDailyRun(state, signal);
   } finally {
     state.running = false;
+    if (signal?.aborted) state.interrupted = true;
     state.finishedAt = Date.now();
     await save();
   }
@@ -288,8 +547,8 @@ export function onDailyAlarm(alarm) {
   void collectDaily({ source: "all", startDay: endDay.slice(0, 7) + "-01", endDay }).catch(() => {});
 }
 
-export async function handleDailyMessage(message) {
-  if (message.type === "pl.daily.run") return await collectDaily(message);
+export async function handleDailyMessage(message, hooks) {
+  if (message.type === "pl.daily.run") return await collectDaily(message, hooks);
   if (message.type === "pl.daily.report") {
     if (running) throw new Error("已经有一个每日运营流程在运行。");
     running = retryDailyReport(message.startedAt).finally(() => { running = undefined; });

@@ -20,6 +20,12 @@ export async function handleGeekbiMessage(message, sender) {
   return getClient().call(settings, action, params, photo);
 }
 
+export async function hostedGeekbi(action, params, { cacheOnly = false } = {}) {
+  if (!["sites", "search", "detail"].includes(action)) throw new Error("不支持的全托管数据源请求。");
+  const settings = (await chrome.storage.local.get(geekbiSettingsKey))[geekbiSettingsKey];
+  return getClient().call(settings, action, params, undefined, { cacheOnly });
+}
+
 export async function requestGeekbi(action, params, photo) {
   const result = await chrome.runtime.sendMessage({ type: "pl.geekbi", action, params, photo });
   if (!result?.ok) throw new Error(result?.error || "无法连接极鲸云。");

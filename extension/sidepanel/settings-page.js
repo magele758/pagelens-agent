@@ -1,4 +1,5 @@
-import { enabledModelOptions, hasCustomMultimodal } from "../lib/text-providers.js";
+import { isImageGenerationOnlyModel } from "../lib/model-capabilities.js";
+import { enabledModelOptions, enabledMultimodalOptions, hasCustomMultimodal } from "../lib/text-providers.js";
 import { isCookieProxyModel } from "../lib/cookie-proxy.js";
 import { isModelReady } from "../lib/storage.js";
 import { normalizeJevSettings, isJevConfigured, testJevConnection } from "../lib/jev.js";
@@ -19,6 +20,28 @@ function rememberDisclosures(root) {
       try { localStorage.setItem(key, node.open ? "open" : "collapsed"); } catch { /* 存储不可用时仍可展开 */ }
     });
   }
+}
+
+// Catalog choices and the follow-text switch persist on change. Only an edited
+// standalone vision connection belongs in an explicit settings form save.
+export function settingsFormPatch(settings, customMultimodalDraft) {
+  const { enabled, baseUrl, publicKey, secretKey, environment } = settings.langfuse || {};
+  return {
+    skillsEnabled: settings.skillsEnabled,
+    dailyNotesFolder: settings.dailyNotesFolder,
+    langfuse: { enabled, baseUrl, publicKey, secretKey, environment },
+    shortcuts: settings.shortcuts,
+    answerLanguage: settings.answerLanguage,
+    uiFont: settings.uiFont,
+    ...customMultimodalDraft,
+    jev: settings.jev,
+    nativeShell: settings.nativeShell,
+    cdpInput: settings.cdpInput,
+    agentBridgeEnabled: settings.agentBridgeEnabled,
+    agentInboxEnabled: settings.agentInboxEnabled,
+    hitlMode: settings.hitlMode,
+    irreversibleActions: settings.irreversibleActions,
+  };
 }
 
 /** Grouping is presentational: never recreate forms when switching tabs. */
@@ -102,22 +125,22 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
     const mmField = find("mm-model-field");
     const mmFields = find("mm-fields");
     if (mmSelect) {
+      const visionOptions = enabledMultimodalOptions(settings.textProviders);
       const ref = settings.multimodalRef;
+      const invalidModel = isImageGenerationOnlyModel(ref?.modelId || settings.multimodal?.model);
       const refKey = ref?.providerId && ref?.modelId ? `${ref.providerId}::${ref.modelId}` : "";
-      const hasRefOption = Boolean(refKey && options.some((o) => `${o.providerId}::${o.modelId}` === refKey));
+      const hasRefOption = Boolean(refKey && visionOptions.some((o) => `${o.providerId}::${o.modelId}` === refKey));
       if (hasRefOption) customMultimodal = false;
-      const showCustom = customMultimodal || (!hasRefOption && hasCustomMultimodal(settings.multimodal));
+      const showCustom = customMultimodal || (!hasRefOption && !invalidModel && hasCustomMultimodal(settings.multimodal));
       mmSelect.replaceChildren();
-      if (!options.length) {
-        const placeholder = new Option("请先在上方添加服务商和模型", "");
-        placeholder.disabled = true;
-        mmSelect.append(placeholder);
-      } else if (!hasRefOption && !showCustom) {
-        const placeholder = new Option("请选择已配置的模型", "");
+      if (!hasRefOption && !showCustom) {
+        let hint = visionOptions.length ? "请选择已配置的模型" : "请先添加支持图片理解的模型";
+        if (invalidModel) hint = "原模型仅支持生图，请重选图片理解模型";
+        const placeholder = new Option(hint, "");
         placeholder.disabled = true;
         mmSelect.append(placeholder);
       }
-      for (const option of options) {
+      for (const option of visionOptions) {
         mmSelect.append(new Option(`${option.providerName} · ${option.modelId}`, `${option.providerId}::${option.modelId}`));
       }
       mmSelect.append(new Option("独立连接配置（手动填写）", CUSTOM_MULTIMODAL_VALUE));
@@ -134,7 +157,7 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
 
   function render() {
     const settings = getSettings();
-    customMultimodal = !settings.multimodalRef && hasCustomMultimodal(settings.multimodal);
+    customMultimodal = !settings.multimodalRef && !isImageGenerationOnlyModel(settings.multimodal?.model) && hasCustomMultimodal(settings.multimodal);
     const jev = normalizeJevSettings(settings.jev);
     find("jev-enabled").checked = jev.enabled;
     find("jev-model").value = jev.model;
@@ -184,12 +207,12 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
     const button = find("btn-jev-test");
     const status = find("jev-test-status");
     button.disabled = true;
-    status.textContent = "连接测试中…";
+    status.textContent = "正在检查连接…";
     status.className = "status";
     try {
       const result = await testJevConnection(config);
       if (JSON.stringify(config) !== JSON.stringify(getSettings().jev)) {
-        status.textContent = "配置已更改，请重新测试。";
+        status.textContent = "配置已更改，请重新检查连接。";
       } else {
         status.textContent = `连接可用 · ${result.ms}ms（循环待接入）`;
         status.className = "status ok";

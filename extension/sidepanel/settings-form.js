@@ -34,6 +34,11 @@ function renderIrreversibleList() {
   );
 }
 
+export function stageCustomMultimodal() {
+  state.customMultimodalDraft = { multimodalSameAsText: false, multimodalRef: null, multimodal: { ...state.settings.multimodal } };
+  Object.assign(state.settings, state.customMultimodalDraft);
+}
+
 function renderMultimodalFields() {
   const box = $("mm-fields");
   if (!box) return;
@@ -106,7 +111,6 @@ function writeField(el) {
   const [group, key] = el.dataset.k.split(".");
   const prevPreset = state.settings[group]?.preset;
   if (!state.settings[group]) state.settings[group] = {};
-  if (group === "multimodal") state.settings.multimodalRef = null;
   if (key === "durationFactor") state.settings[group][key] = Number(el.value) || 1;
   else if (key === "summaryInputTokens") state.settings[group][key] = Number(el.value) || 200000;
   else if (key === "bufferSegments" || key === "bufferSeconds") state.settings[group][key] = Number(el.value) || 5;
@@ -126,6 +130,7 @@ function writeField(el) {
     }
   }
   if (key === "authMode") syncCookieFields(group);
+  if (group === "multimodal") stageCustomMultimodal();
 }
 
 function syncCookieFields(group) {
@@ -163,7 +168,7 @@ async function runTest(group) {
     status.className = "status bad";
     return;
   }
-  status.textContent = "测试中…";
+  status.textContent = "正在检查连接…";
   status.className = "status";
   try {
     const result = await testConnection(model);

@@ -22,7 +22,7 @@ export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now })
     return pending;
   };
 
-  async function call(settings, action, params = {}, photo) {
+  async function call(settings, action, params = {}, photo, { cacheOnly = false } = {}) {
     if (!geekbiConfigured(settings)) throw new Error("请先在设置中启用并配置极鲸云。");
     if (!Object.hasOwn(endpoints, action)) throw new Error("极鲸云接口不存在。");
     const app = (await sha(settings.appKey)).slice(0, 24);
@@ -40,22 +40,30 @@ export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now })
       bodyHash = await sha(entries.sort().join("&"));
     }
     const cacheKey = prefix + "cache." + app + "." + await sha(JSON.stringify([action, query, bodyHash]));
+    const cachedResult = (entry, time) => entry?.at + ttl > time && entry.data != null
+      ? { data: entry.data, cached: true, at: entry.at } : undefined;
+    if (cacheOnly) {
+      const saved = await storage.get([cacheKey]);
+      return cachedResult(saved[cacheKey], now());
+    }
     if (inFlight.has(cacheKey)) return inFlight.get(cacheKey);
     const pending = (async () => {
       const allowance = await serialized(async () => {
         const attemptKey = prefix + "attempts." + app + "." + action;
         const saved = await storage.get([cacheKey, attemptKey]);
         const time = now();
-        const cached = saved[cacheKey];
-        if (cached?.at + ttl > time) return { cached };
+        const cached = cachedResult(saved[cacheKey], time);
+        if (cached) return { cached };
         const attempts = (saved[attemptKey] || []).filter(at => at + ttl > time);
         if (action !== "sites" && attempts.length >= 2) {
-          throw new Error("此接口最近 12 小时已发起 2 次请求。相同查询仍可使用缓存。");
+          throw Object.assign(new Error("此接口最近 12 小时已发起 2 次请求。相同查询仍可使用缓存。"), {
+            code: "GEEKBI_QUOTA", retryAt: Math.min(...attempts) + ttl,
+          });
         }
         await storage.set({ [attemptKey]: [...attempts, time] });
         return {};
       });
-      if (allowance.cached) return { data: allowance.cached.data, cached: true, at: allowance.cached.at };
+      if (allowance.cached) return allowance.cached;
       const path = endpoints[action];
       const method = form ? "POST" : "GET";
       const timestamp = String(Math.floor(now() / 1000));

@@ -118,15 +118,15 @@ test("a Shopee product list can anchor workers, but a different shop or site can
   }
 });
 
-test("a redirected product keeps its own error and tab while the successful tab closes", async () => {
+test("a redirected product reports login failure and releases its owned tab", async () => {
   const { run, events, active, closed } = makeRun({ redirect: true });
   await run();
   assert.equal(active.length, 1);
   assert.equal(events.find(({ index, phase }) => index === 0 && phase === "created").tabId, null);
   const blocked = events.find(({ index, phase }) => index === 1 && phase === "needs-review");
-  assert.equal(blocked.tabId, 41);
+  assert.equal(blocked.tabId, null);
   assert.equal(blocked.receipt.tabCleanupFailed, undefined);
-  assert.deepEqual(closed, [40]);
+  assert.deepEqual(closed.toSorted(), [40, 41]);
   assert.match(blocked.receipt.details, /Shopee 登录/u);
 });
 
@@ -223,7 +223,7 @@ test("waits for the extended browser loading deadline before replacing an untouc
   assert.deepEqual(submissions.map(({ tabId }) => tabId), [41]);
 });
 
-test("retries an early failure only when the current form is empty and keeps the replacement if it still fails", async () => {
+test("retries an empty form once and keeps a meaningful partially filled form", async () => {
   const failure = { status: "needs-review", step: "basic", code: "readback-mismatch" };
   for (const occupiedBy of [null, "title", "weight", "photo", "variant"]) {
     const { run, events, active, closed, submissions } = makeRun({
@@ -239,13 +239,13 @@ test("retries an early failure only when the current form is empty and keeps the
     });
     await run(() => failure);
     assert.deepEqual(active.map(({ tabId }) => tabId), occupiedBy ? [40] : [40, 41]);
-    assert.deepEqual(closed, occupiedBy ? [] : [40]);
-    assert.equal(events.at(-1).tabId, occupiedBy ? 40 : 41);
+    assert.deepEqual(closed, occupiedBy ? [] : [40, 41]);
+    assert.equal(events.at(-1).tabId, occupiedBy ? 40 : null);
     assert.equal(submissions.length, 0);
   }
 });
 
-test("defaults to five open workers and rolls through thirty products without waiting for the first wave", async () => {
+test("defaults to three open workers and rolls through thirty products without waiting for the first wave", async () => {
   const gates = jobs(30).map(() => Promise.withResolvers());
   const removing = Promise.withResolvers();
   const { run, created, closed, events, peak, submissions } = makeRun({
@@ -253,17 +253,17 @@ test("defaults to five open workers and rolls through thirty products without wa
   });
   const pending = run(({ tabId }) => gates[tabId - 40].promise);
   await nextTick();
-  assert.equal(created.length, 5);
+  assert.equal(created.length, 3);
   assert.equal(submissions.length, 0);
   gates[2].resolve({ status: "verified" });
   await nextTick();
-  assert.equal(created.length, 5, "must finish closing this tab before opening its replacement");
+  assert.equal(created.length, 3, "must finish closing this tab before opening its replacement");
   removing.resolve();
   await nextTick();
-  assert.equal(created.length, 6, "the next product starts while the other four remain pending");
+  assert.equal(created.length, 4, "the next product starts while the other two remain pending");
   for (const gate of gates) gate.resolve({ status: "verified" });
   await pending;
-  assert.equal(peak(), 5);
+  assert.equal(peak(), 3);
   assert.equal(closed.length, 30);
   assert.equal(events.filter(({ phase }) => phase === "created").length, 30);
   assert.ok(submissions.every(({ mode }) => mode === "create"));
@@ -322,7 +322,7 @@ test("binds every repair callback to its own tab across 30 products with ten wor
   assert.equal(closed.length, 30);
 });
 
-test("keeps failed tabs without taking up the configured slot for the next product", async () => {
+test("keeps one useful failed form while completing the remaining products", async () => {
   const { run, events, submissions, closed } = makeRun({
     data: jobs(4), concurrency: 1,
     submit: ({ tabId }) => {
@@ -336,14 +336,14 @@ test("keeps failed tabs without taking up the configured slot for the next produ
     return { status: "verified" };
   });
   assert.deepEqual(submissions.map(({ tabId }) => tabId), [41, 43]);
-  assert.deepEqual(closed, [43]);
+  assert.deepEqual(closed, [41, 42, 43]);
   for (const [index, phase, details] of [
     [0, "needs-review", "仍有必填项"],
     [1, "submission-unknown", "回执连接中断"],
     [2, "deferred", "页面有弹窗"],
   ]) {
     const outcome = events.find(event => event.index === index && event.phase === phase);
-    assert.equal(outcome.tabId, 40 + index);
+    assert.equal(outcome.tabId, index === 0 ? 40 : null);
     assert.equal(outcome.receipt.details, details);
     assert.equal(outcome.receipt.tabCleanupFailed, undefined);
   }
@@ -356,18 +356,18 @@ test("closes a retained uncertain tab only when shared readback confirms creatio
     data, concurrency: 1, submit: () => ({ status: "submission-unknown" }),
     reconcile: async ({ skus, tabId }) => {
       assert.deepEqual(skus, ["SKU-0", "SKU-1"]);
-      assert.deepEqual(closed, []);
+      assert.deepEqual(closed, [41]);
       assert.equal(tabId, 42);
       return new Map([["SKU-0", "50001"]]);
     },
   });
   await run();
   assert.equal(submissions.length, 2);
-  assert.equal(peak(), 3);
-  assert.deepEqual(closed, [40, 42]);
+  assert.equal(peak(), 2);
+  assert.deepEqual(closed, [41, 40, 42]);
   assert.equal(events.findLast(({ index }) => index === 0).tabId, null);
   assert.equal(events.findLast(({ index }) => index === 0).receipt.globalItemId, "50001");
-  assert.equal(events.findLast(({ index }) => index === 1).tabId, 41);
+  assert.equal(events.findLast(({ index }) => index === 1).tabId, null);
   assert.equal(events.findLast(({ index }) => index === 1).receipt.status, "submission-unknown");
 });
 

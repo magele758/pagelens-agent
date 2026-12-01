@@ -58,7 +58,7 @@ export function formatCookieHeader(cookies) {
   return Array.from(cookiePairs(cookies), ([name, value]) => `${name}=${value}`).join("; ");
 }
 
-export async function extractCookiesForModel(model, deps = {}) {
+async function readCookiesForModel(model, deps) {
   const sourceUrl = resolveCookieSourceUrl(model);
   const permissionDeps = { ...deps, permissionsApi: deps.permissionsApi || deps.chromeApi?.permissions };
   const featureDenied = await requireOptionalFeature("cookies", permissionDeps);
@@ -76,16 +76,25 @@ export async function extractCookiesForModel(model, deps = {}) {
   } catch {
     throw new Error("读取浏览器 Cookie 失败。");
   }
+  if (!Array.isArray(rows)) throw new Error("读取浏览器 Cookie 失败。");
   const pairs = cookiePairs(rows);
-  if (!pairs.size) {
-    throw new Error(`未能从 ${new URL(sourceUrl).origin} 提取到任何 Cookie，请先在浏览器中登录目标站点后再试。`);
-  }
+  if (rows.length && !pairs.size) throw new Error("浏览器返回的 Cookie 格式无效。");
   return {
     cookieHeader: formatCookieHeader(rows),
     cookieCount: pairs.size,
     sourceUrl,
     cookieNames: [...pairs.keys()],
   };
+}
+
+function missingCookieError(sourceUrl) {
+  return new Error(`未能从 ${new URL(sourceUrl).origin} 提取到任何 Cookie。`);
+}
+
+export async function extractCookiesForModel(model, deps = {}) {
+  const result = await readCookiesForModel(model, deps);
+  if (!result.cookieCount) throw missingCookieError(result.sourceUrl);
+  return result;
 }
 
 export async function probeCookiesForUrl(url, deps = {}) {
@@ -196,12 +205,15 @@ export async function fetchWithCookieProxy(model, targetUrl, init = {}, deps = {
   if (!isValidHttpUrl(targetUrl)) {
     throw new Error("模型请求地址无效，请填写合法的 http(s) 地址。");
   }
-  const { cookieHeader, sourceUrl } = await extractCookiesForModel(model, deps);
+  const { cookieHeader, sourceUrl } = await readCookiesForModel(model, deps);
+  const sameOrigin = new URL(sourceUrl).origin === new URL(targetUrl).origin;
+  if (!cookieHeader && !sameOrigin) throw missingCookieError(sourceUrl);
   const options = (typeof init === "function" ? init() : init) || {};
   const headers = proxyHeaders(model, options.headers);
-  const sameOrigin = new URL(sourceUrl).origin === new URL(targetUrl).origin;
+  const fetchImpl = deps.fetchImpl || globalThis.fetch;
   const fetchInit = { ...options, headers, redirect: "error" };
   if (sameOrigin) fetchInit.credentials = "include";
+  if (!cookieHeader) return fetchImpl(targetUrl, fetchInit);
 
   const dnr = (deps.chromeApi || globalThis.chrome)?.declarativeNetRequest;
   let release = null;
@@ -214,7 +226,6 @@ export async function fetchWithCookieProxy(model, targetUrl, init = {}, deps = {
   }
   if (!sameOrigin || !release) headers[COOKIE_PROXY_HEADER] = cookieHeader;
 
-  const fetchImpl = deps.fetchImpl || globalThis.fetch;
   try {
     return await fetchImpl(targetUrl, fetchInit);
   } finally {

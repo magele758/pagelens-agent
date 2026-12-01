@@ -76,7 +76,7 @@ export function createPtcToolCaller({ tabId, signal, confirmUpload, completeChar
         return exec(operateShopeeSizeChart, [{ category: args.category }, url]);
       case "flow_size_chart_action": {
         const result = await exec(operateShopeeSizeChart, [args, url], "MAIN");
-        if (result?.ok && ["save", "dismiss"].includes(args.action)) {
+        if (result?.ok && ["save", "dismiss", "dismiss-saved-blank"].includes(args.action)) {
           // Chrome may postpone the modal-close animation until the tab is visible.
           await withShopeeTabFocus(chrome.tabs, tabId, async () => {
             if (!await readTab()) await chrome.tabs.update(tabId, { active: true }).catch(() => {});

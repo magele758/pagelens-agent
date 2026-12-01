@@ -2,14 +2,14 @@
 export async function temuControls(request) {
   const ORIGIN = "https://agentseller.temu.com";
   const PATH = "/goods/edit";
-  const WRAPPER = '[class*="ST_outerWrapper_"]';
-  const HEAD = '[class*="ST_head_"]';
+  const WRAPPER = ':is([data-testid="beast-core-select"],[class*="ST_outerWrapper_"])';
+  const HEAD = ':is([data-testid="beast-core-select-header"],[class*="ST_head_"])';
   const FORM_CONTROLS = 'input,textarea,select,[role="combobox"],[role="radio"],[role="checkbox"],[contenteditable="true"]';
   const MENU = '[data-testid="beast-core-portal"] [role="listbox"],[class*="ST_dropdown_"] [role="listbox"]';
   const OPTION = '[role="option"],[data-testid="beast-core-select-option"]';
   const LABEL = 'label,[data-field-label],[class*="Form_itemLabelContent_"],[class*="STF_label_"]';
   const FORM_ITEM = '[data-testid="beast-core-form-item"],[class*="Form_item_"]';
-  const REQUIRED = '[class*="Form_required"],[class*="itemLabelRequired"],[data-required="true"]';
+  const REQUIRED = '[class*="Form_itemRequired_"],[class*="Form_required"],[class*="itemLabelRequired"],[data-required="true"]';
   const MODAL = 'dialog[open],[role="alertdialog"],[aria-modal="true"],[data-testid="beast-core-modal-container"],[class*="MDL_inner_"]';
   const MAX_FIELDS = 100;
   const MAX_OPTIONS = 400;
@@ -84,16 +84,21 @@ export async function temuControls(request) {
 
   function structural(input) {
     const root = document.getElementById("page_container_id");
-    if (!root?.contains(input) || input.placeholder !== "请选择") return null;
-    const composition = input.closest('[id="productProperties[15]"]');
+    if (!root?.contains(input) || !input.matches('[data-testid="beast-core-select-htmlInput"],[placeholder="请选择"]')) return null;
+    const itemWithId = input.closest('[id^="productProperties"]');
+    const compositionLabel = itemWithId?.querySelector('label,[class*="Form_itemLabelContent_"]');
+    const lining = /^\s*[*＊]?\s*里衬成分(?:\s*Lining Ingredients)?\s*$/iu.test(compositionLabel?.textContent || "") ||
+      !compositionLabel && itemWithId?.id === "productProperties[6547]";
+    const composition = lining || /^\s*[*＊]?\s*成分(?:\s*Composition)?\s*$/iu.test(compositionLabel?.textContent || "") ||
+      !compositionLabel && itemWithId?.id === "productProperties[15]" ? itemWithId : null;
     const row = input.closest("tbody tr");
     const item = input.closest('[data-testid="beast-core-form-item"]');
     let label;
     let fieldKey;
     let holder;
-    if (composition?.contains(row) && row.querySelectorAll('input[placeholder="请选择"]').length === 1) {
-      fieldKey = `composition-material-${row.sectionRowIndex}`;
-      label = "成分材料";
+    if (composition?.contains(row) && row.querySelectorAll('input[data-testid="beast-core-select-htmlInput"],input[placeholder="请选择"]').length === 1) {
+      fieldKey = `${lining ? "lining-" : ""}composition-material-${row.sectionRowIndex}`;
+      label = lining ? "里衬成分材料" : "成分材料";
       holder = composition;
     } else if (item && /^[*＊]?\s*尺码\s*建议发布/u.test(clean(item.innerText || item.textContent)) &&
         item.querySelectorAll('input[placeholder="请选择"]').length === 1) {
@@ -118,12 +123,39 @@ export async function temuControls(request) {
     return { primary, translation };
   }
 
-  const readSelected = wrapper => {
-    const selected = [...wrapper.querySelectorAll('[class*="ST_selectValueSingle_"],[class*="ST_selectValueMultipleItem_"]')]
-      .filter(visible).map(node => materialLabelParts(node).primary || clean(node.textContent)).filter(Boolean);
-    if (selected.length) return selected;
+  const readSelected = (wrapper, input) => {
+    // In Beast select the closed single-value header renders the selection as the live input value.
+    // The same input can contain a search term while the dropdown is open.
+    const liveValue = input?.matches('[data-testid="beast-core-select-htmlInput"]') &&
+      input.closest('[class*="ST_selectValueSingle_"]');
+    const savedLabel = value => {
+      const text = clean(value);
+      return !text || text === clean(input?.placeholder) || /^(?:请选择|请输入|please select|select)$/iu.test(text) ? "" : text;
+    };
+    const read = node => {
+      if (liveValue === node) {
+        const saved = clean(input.value);
+        const searching = !input.readOnly && (wrapper.matches('[aria-expanded="true"]') ||
+          wrapper.querySelector('[aria-expanded="true"]') || wrapper.contains(document.activeElement) && menus().length);
+        if (searching) return "";
+        if (savedLabel(saved)) return saved;
+        // Custom single-value renderers (freight template and SKU classification) keep the input empty.
+      }
+      return savedLabel(materialLabelParts(node).primary || node.innerText || node.textContent);
+    };
+    const classification = wrapper.closest('[id$=".productSkuMultiPack.skuClassification"]');
+    if (classification) {
+      const labels = [...wrapper.querySelectorAll('[class*="sku-classification-select_selectInput__"]')]
+        .filter(visible).map(node => savedLabel(node.textContent)).filter(Boolean);
+      if (labels.length === 1) return labels;
+    }
+    const selected = [...wrapper.querySelectorAll(
+      '[class*="ST_selectValueSingle_"],[class*="ST_selectValueMultipleItem_"],[class*="ST_selectValueMultiple_"] [data-testid="beast-core-tagGroup-tag"]',
+    )]
+      .filter(visible).map(read).filter(Boolean);
+    if (selected.length) return [...new Set(selected)];
     const fallback = wrapper.querySelector('[class*="ST_selectValue_"]');
-    const value = visible(fallback) && (materialLabelParts(fallback).primary || clean(fallback.textContent));
+    const value = visible(fallback) && !(liveValue && fallback.contains(liveValue)) && read(fallback);
     return value ? [value] : [];
   };
   const labelItems = area => [...area?.querySelectorAll(LABEL) || []].filter(node => visible(node) &&
@@ -132,7 +164,7 @@ export async function temuControls(request) {
     node.getClientRects().length && !node.closest('[hidden],[inert]') && getComputedStyle(node).visibility !== "hidden");
 
   function isRequired(input, area, label) {
-    if (input.required || input.getAttribute("aria-required") === "true" || area?.matches('[data-required="true"]')) return true;
+    if (input.required || input.getAttribute("aria-required") === "true" || area?.matches('[data-required="true"],[aria-required="true"]')) return true;
     const labels = labelItems(area);
     const match = labels.filter(node => key(labelText(node)) === key(label));
     if (match.some(node => /^[*＊]/u.test(clean(node.textContent)) || node.matches(REQUIRED) || requiredMarker(node))) return true;
@@ -148,11 +180,13 @@ export async function temuControls(request) {
       /^productSkuMap\.[\w-]*\.sensitiveAttr$/u.test(group.id);
     const multiple = Boolean(wrapper.querySelector('[class*="ST_selectValueMultiple_"]') || input.getAttribute("aria-multiselectable") === "true");
     const locator = { adapter: "temu-select", tag: "input", type: input.type, role: "combobox", selector, label };
-    const selected = readSelected(wrapper);
+    const selected = readSelected(wrapper, input);
+    const box = input.getBoundingClientRect();
     const sku = /^productSkuMap\.([\w-]*)\.(sensitiveAttr|productSkuMultiPack\.skuClassification)$/u.exec(group.id);
     return { input, wrapper, holder: group, field: {
       key: fieldKey || group.id, kind: "select", label, locator, required: Boolean(required), multiple, value: multiple ? selected : selected[0] || "",
       constraints: { ...(required ? { required: true } : {}), ...(multiple ? { multiple: true } : {}) }, options: [],
+      ...(box.width && box.height && { position: [box.top, box.left] }),
       ...(sku && { skuGroup: sku[1], skuMember: sku[2], rowLabels: rowLabelsFor(group) }),
     } };
   }
@@ -190,7 +224,7 @@ export async function temuControls(request) {
         const item = input.closest(FORM_ITEM);
         const labels = [...new Set(labelItems(item).map(labelText).filter(Boolean))];
         const label = clean(input.getAttribute("aria-label")) || (labels.length === 1 ? labels[0] : "未命名下拉");
-        const selected = readSelected(input.closest(WRAPPER));
+        const selected = readSelected(input.closest(WRAPPER), input);
         unsupported.push({ label, kind: "custom-select", reason: "无法唯一定位此下拉控件。",
           required: isRequired(input, item, label), valuePresent: selected.length ? true : input.value ? null : false });
       }
@@ -254,13 +288,23 @@ export async function temuControls(request) {
   }
   async function poll(pick, ms = 280) {
     const deadline = Date.now() + ms;
-    do {
+    for (;;) {
       if (!validPage() || blocked()) return null;
       const value = pick();
-      if (value) return value;
-      await wait(20);
-    } while (Date.now() < deadline);
-    return null;
+      if (value || Date.now() >= deadline) return value || null;
+      // Background tabs may run a 20 ms timeout a second later. Wake on the React
+      // render and always inspect the DOM once more when the fallback timer fires.
+      await new Promise(resolve => {
+        const observer = new MutationObserver(done);
+        const timer = setTimeout(done, 20);
+        function done() {
+          observer.disconnect();
+          clearTimeout(timer);
+          resolve();
+        }
+        observer.observe(document.body, { childList: true, subtree: true, attributes: true, characterData: true });
+      });
+    }
   }
 
   async function settle(sample, timeout = 1400) {
@@ -294,6 +338,8 @@ export async function temuControls(request) {
   };
 
   async function readyOptions(control, menu, { allowEmpty = false } = {}) {
+    const needsHydration = control.field.key === "freightTemplateId" ||
+      control.field.skuMember === "productSkuMultiPack.skuClassification";
     return settle(() => {
       const current = owns(menu) ? menu : associatedMenu(control);
       if (!current || !owns(current)) return null;
@@ -302,7 +348,7 @@ export async function temuControls(request) {
       const rows = choices(current, control.field);
       if (!allowEmpty && !rows.length) return null;
       return { node: current, rows, signature: JSON.stringify([states, rows.map(({ value, label, disabled }) => [value, label, disabled])]) };
-    });
+    }, needsHydration ? 4200 : undefined);
   }
 
   function associatedMenu({ input, wrapper }) {
@@ -312,24 +358,56 @@ export async function temuControls(request) {
     const associated = openMenus.filter(menu => wrapper.contains(menu) ||
       ids.some(id => menu.id === id || document.getElementById(id)?.contains(menu)));
     if (associated.length) return associated.length === 1 ? associated[0] : null;
-    return !ids.length && openMenus.length === 1 && (wrapper.contains(document.activeElement) || popupFor(openMenus[0]).contains(document.activeElement))
-      ? openMenus[0] : null;
+    if (ids.length || openMenus.length !== 1) return null;
+    const [menu] = openMenus;
+    if (wrapper.contains(document.activeElement) || popupFor(menu).contains(document.activeElement)) return menu;
+    // Unlabelled Beast portals can move focus to the document body in a background tab.
+    // Match their physical anchor independent of document focus; neighbouring fields can share a row.
+    const popup = menu.getBoundingClientRect();
+    if (!popup.width || !popup.height) return null;
+    const anchors = [...document.querySelectorAll(HEAD)].filter(head => {
+      if (!visible(head)) return false;
+      const box = head.getBoundingClientRect();
+      if (!box.width || !box.height || Math.abs(box.left - popup.left) > 12) return false;
+      const overlap = Math.min(box.right, popup.right) - Math.max(box.left, popup.left);
+      const gap = Math.min(Math.abs(box.bottom - popup.top), Math.abs(box.top - popup.bottom));
+      return overlap >= Math.min(box.width, popup.width) * 0.8 && gap <= 12;
+    });
+    return anchors.length === 1 && anchors[0].closest(WRAPPER) === wrapper ? menu : null;
+  }
+
+  const controlHead = control => control.input.closest(HEAD) || control.wrapper;
+  function reachable(control) {
+    const { left, top, width, height } = controlHead(control).getBoundingClientRect();
+    if (!width || !height) return true;
+    const x = left + width / 2;
+    const y = top + height / 2;
+    if (x < 0 || y < 0 || x >= innerWidth || y >= innerHeight) return false;
+    const hit = document.elementFromPoint?.(x, y);
+    return !hit || control.wrapper.contains(hit) || hit.contains(control.wrapper);
   }
 
   async function open(control) {
     if (!validPage() || blocked() || !control?.input?.isConnected) return null;
     if (menus().length && !await poll(() => !menus().length, 400)) return null;
     if (!control.input.isConnected || !visible(control.input)) return null;
-    const { input, wrapper } = control;
-    const boundary = input.closest(HEAD) || wrapper;
-    const rect = boundary.getBoundingClientRect();
-    const x = rect.left + rect.width / 2;
-    const y = rect.top + rect.height / 2;
-    if (rect.width && rect.height && x >= 0 && y >= 0 && x < innerWidth && y < innerHeight &&
-      typeof document.elementFromPoint === "function") {
-      const hit = document.elementFromPoint(x, y);
-      if (hit && !wrapper.contains(hit) && !hit.contains(wrapper)) return null;
+    if (!reachable(control)) {
+      const boundary = controlHead(control);
+      if (typeof boundary.scrollIntoView !== "function") return null;
+      boundary.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
+      // Sticky bars can cover the control. Resolve its original locator again after scrolling.
+      const recovered = await settle(() => {
+        if (menus().length) return null;
+        const current = locate(control.field);
+        if (!current || !reachable(current)) return null;
+        const node = controlHead(current);
+        return { node, current, signature: JSON.stringify(geometry(node.getBoundingClientRect())) };
+      }, 650);
+      if (!recovered) return null;
+      Object.assign(control, recovered.current);
     }
+    if (!validPage() || blocked() || menus().length || !control.input.isConnected || !reachable(control)) return null;
+    const { input, wrapper } = control;
     const findMenu = () => associatedMenu(control);
     input.focus({ preventScroll: true });
     let menu = findMenu();
@@ -346,6 +424,12 @@ export async function temuControls(request) {
       }
     }
     return menu;
+  }
+
+  function failureToOpen() {
+    if (!validPage()) return fail("PAGE_CHANGED", "当前 Temu 商品草稿已变化。");
+    if (blocked()) return fail("MODAL_BLOCKED", "Temu 表单上有弹窗，请核对后继续。");
+    return fail("MENU_UNAVAILABLE", "无法安全打开该下拉选项列表。");
   }
 
   async function close(control, menu) {
@@ -400,15 +484,30 @@ export async function temuControls(request) {
     return !menuVisible(menu);
   }
 
+  const isSeason = field => /^(?:季节(?:\s*season)?|season)$/iu.test(field.label);
+  const seasons = [
+    ["春", "春季", "Spring"], ["夏", "夏季", "Summer"], ["秋", "秋季", "Autumn", "Fall"], ["冬", "冬季", "Winter"],
+  ];
+  const [spring, summer, autumn, winter] = seasons;
+  const seasonPairs = [
+    { seasons: [spring, summer], aliases: ["春夏", "春/夏", "春夏季", "春、夏", "春季、夏季", "Spring/Summer", "Spring and Summer"] },
+    { seasons: [autumn, winter], aliases: ["秋冬", "秋/冬", "秋冬季", "秋、冬", "秋季、冬季", "Autumn/Winter", "Fall/Winter", "Autumn and Winter", "Fall and Winter"] },
+  ];
+  const includesName = (group, value) => {
+    const normalized = key(value);
+    return group.some(name => key(name) === normalized);
+  };
+
   function exactAliases(field, value) {
-    const groups = /^(?:季节(?:\s*season)?|season)$/iu.test(field.label) ? [
-      ["春", "春季", "Spring"], ["夏", "夏季", "Summer"], ["秋", "秋季", "Autumn", "Fall"], ["冬", "冬季", "Winter"],
-    ] : /^(?:门襟类型(?:\s*placket\s*type)?|placket\s*type)$/iu.test(field.label) ? [
+    const groups = isSeason(field) ? [...seasons, ...seasonPairs.map(pair => pair.aliases)] :
+      /^(?:袖型(?:\s*sleeve\s*type)?|sleeve\s*type)$/iu.test(field.label) ? [
+        ["帽袖", "短帽袖", "Cap Sleeve", "Cap Sleeves"],
+      ] : /^(?:门襟类型(?:\s*placket\s*type)?|placket\s*type)$/iu.test(field.label) ? [
       ["套头", "套头衫", "Pullover", "Pullovers"],
-    ] : /^composition-material-\d+$/u.test(field.key) ? [
+    ] : /^(?:lining-)?composition-material-\d+$/u.test(field.key) ? [
       ["聚酯纤维", "涤纶", "Polyester"], ["氨纶", "Spandex", "Elastane"],
     ] : [];
-    return groups.find(group => group.some(alias => key(alias) === key(value))) || [];
+    return groups.find(group => includesName(group, value)) || [];
   }
 
   function choices(menu, field) {
@@ -422,15 +521,19 @@ export async function temuControls(request) {
       const qualified = /^([\p{Script=Han}\d\s]+?)\s*\([\p{Script=Han}\d\s]+\)$/u.exec(parts?.[1] || normalized);
       const childLabels = Array.from(element.querySelectorAll("span,[aria-label]"))
         .map((node) => clean(node.getAttribute("aria-label") || node.textContent));
-      const skuTitle = field.skuMember === "productSkuMultiPack.skuClassification" &&
-        /^(单品|同款多件装|混合套装)/u.exec(rendered)?.[1];
+      const skuTitle = (field.skuMember === "productSkuMultiPack.skuClassification" || field.key.endsWith(".productSkuMultiPack.skuClassification"))
+        ? /^(单品|同款多件装|混合套装)/u.exec(rendered)?.[1] : undefined;
       const names = [element.getAttribute("aria-label"), rendered, ...(parts?.slice(1) || []), qualified?.[1], translation, skuTitle, ...childLabels];
       const aliases = [...new Set([...names, ...[label, ...names].flatMap(name => exactAliases(field, name))])]
         .map(alias => clean(alias)).filter(alias => alias && key(alias) !== key(label)).slice(0, 16);
       const status = element.getAttribute("data-checked") ?? element.getAttribute("aria-selected");
       const disabled = element.matches('[data-disabled="true"],[aria-disabled="true"],[disabled],a[href]') ||
         Boolean(element.querySelector('a[href]'));
-      return { element, label, rendered, value, aliases, status, disabled };
+      // The composition menu can list the same fiber twice, with the Chinese names reversed.
+      const polyester = /^(聚酯纤维|涤纶)\((涤纶|聚酯纤维)\)(?:polyester){0,2}$/iu.exec(key(rendered));
+      const fiberName = /^(?:lining-)?composition-material-\d+$/u.test(field.key) &&
+        polyester && polyester[1] !== polyester[2] ? polyester[1] : undefined;
+      return { element, label, rendered, value, aliases, status, disabled, fiberName };
     }).filter((entry) => entry.label);
   }
 
@@ -451,7 +554,15 @@ export async function temuControls(request) {
       const exact = rows.filter(entry => key(entry[name]) === normalized);
       if (exact.length) return exact;
     }
-    return rows.filter(entry => entry.aliases.some(alias => key(alias) === normalized));
+    const aliases = rows.filter(entry => entry.aliases.some(alias => key(alias) === normalized));
+    if (aliases.length > 1 && ["聚酯纤维", "涤纶"].includes(normalized) && aliases.every(entry => entry.fiberName)) {
+      const exactFiber = aliases.filter(entry => entry.fiberName === normalized);
+      if (exactFiber.length === 1) return exactFiber;
+      // Some lining choices repeat the English translation inside the primary label.
+      const standardLabel = exactFiber.filter(entry => !/polyesterpolyester$/u.test(key(entry.rendered)));
+      if (standardLabel.length === 1) return standardLabel;
+    }
+    return aliases;
   }
 
   function pickOption(rows, value) {
@@ -503,7 +614,7 @@ export async function temuControls(request) {
 
   async function probe(control, query) {
     let menu = await open(control);
-    if (!menu) return fail("MENU_UNAVAILABLE", "无法安全打开该下拉选项列表。");
+    if (!menu) return failureToOpen();
     let result;
     let closed;
     try {
@@ -532,14 +643,19 @@ export async function temuControls(request) {
         }
       }
     } finally {
-      closed = await close(control, menu);
+      closed = request.keepOpen && result?.ok ? true : await close(control, menu);
     }
+    if (request.keepOpen && result?.ok) result.open = true;
     return closed || result?.code === "MODAL_BLOCKED" ? result : fail("MENU_STILL_OPEN", "Temu 的选项菜单尚未关闭。");
   }
 
   function checkValues(field, value) {
     const multiple = Boolean(field.constraints.multiple);
-    const values = Array.isArray(value) ? value : [value];
+    const requested = Array.isArray(value) ? value : [value];
+    // A single-select may offer a combined season. Both requested seasons must be represented.
+    const pair = !multiple && isSeason(field) && requested.length === 2 && seasonPairs.find(({ seasons }) =>
+      seasons.every(aliases => requested.some(season => includesName(aliases, season))));
+    const values = pair ? [pair.aliases[0]] : requested;
     if ((!multiple && values.length !== 1) || values.some((item) => (typeof item !== "string" && typeof item !== "number") || !key(item)) ||
       values.length > MAX_OPTIONS || new Set(values.map(key)).size !== values.length) {
       return fail("INPUT_TYPE", multiple ? "此多选下拉需要不重复的选项数组。" : "此下拉需要一个选项名称或选项值。");
@@ -549,11 +665,16 @@ export async function temuControls(request) {
   }
 
   async function select(control, field, value, query) {
-    let menu = await open(control);
-    if (!menu) return fail("MENU_UNAVAILABLE", "无法安全打开该下拉选项列表。");
+    const requested = (Array.isArray(value) ? value : [value]).map(key);
+    const committed = readSelected(control.wrapper, control.input).map(key);
+    if (requested.length === committed.length && requested.every(item => item && committed.includes(item)) &&
+        new Set(requested).size === requested.length) return { ok: true, status: "unchanged" };
+    let menu = request.reuseMenu ? associatedMenu(control) : await open(control);
+    if (!menu) return failureToOpen();
     let changed = false;
     let live = control;
     let ambiguous = [];
+    const desired = [];
     const same = (first, second) => key(first.value) === key(second.value) && key(first.label) === key(second.label);
     const selected = (rows) => rows.filter((row) => row.status === "true" || row.status === "checked");
     const matchesLabel = (value, option) => key(value) === key(option.label) || option.aliases.some(alias => key(value) === key(alias));
@@ -571,7 +692,16 @@ export async function temuControls(request) {
     }
     if (!validPage() || blocked()) return fail("PAGE_CHANGED", "页面或弹窗发生变化，请检查填写结果。", changed);
     if (!closed) return fail("MENU_STILL_OPEN", "Temu 的选项菜单尚未关闭。", changed);
-    return result?.ok ? { ...result, options: result.observed.options } : result;
+    if (!result?.ok) return result;
+    // Beast can highlight a menu row before committing to the form. Verify the closed header.
+    const saved = await poll(() => {
+      const actual = locate(field);
+      const labels = actual && readSelected(actual.wrapper, actual.input);
+      return labels && labelsMatch(labels, desired) ? { labels } : null;
+    }, 650);
+    if (!saved) return fail("READBACK_MISMATCH", "关闭下拉后未读回所选值，请核对当前字段。", changed);
+    return { ...result, options: result.observed.options,
+      committedValue: result.observed.multiple ? saved.labels : saved.labels[0] };
 
     async function find(value, term = value, known) {
       ambiguous = [];
@@ -588,7 +718,7 @@ export async function temuControls(request) {
       if (!menu) return null;
       const direct = option(choices(menu, field));
       if (direct || ambiguous.length) return direct;
-      if (!query && !/^(?:productProperties\[\d+\]|composition-material-\d+)$/u.test(field.key)) return null;
+      if (!query && !/^(?:productProperties\[\d+\]|(?:lining-)?composition-material-\d+)$/u.test(field.key)) return null;
       const terms = new Set([term, ...exactAliases(field, value)].map(item => clean(item, 120)).filter(Boolean));
       for (const candidate of terms) {
         const searched = await search(live, menu, candidate, value);
@@ -637,15 +767,13 @@ export async function temuControls(request) {
       const control = locate(field);
       if (!control) return null;
       live = control;
-      const labels = readSelected(live.wrapper);
+      const labels = readSelected(live.wrapper, live.input);
       const matches = owns(menu) ? choices(menu, field).filter(row => same(row, choice)) : [];
       return { labels, status: matches.length === 1 ? matches[0].status : null,
         present: labels.some(label => matchesLabel(label, choice)) };
     }
 
     async function applyChoice(choice, term, wanted, multiple) {
-      const ready = await readyToClick(choice, term);
-      if (!ready) return fail("OPTION_NOT_READY", "Temu 下拉选项还不可点击或已变化。", changed);
       const before = currentSelection(choice);
       if (!before) return fail("FIELD_MISSING", "填写前无法重新定位此字段。", changed);
       const checked = status => status === "true" || status === "checked";
@@ -659,7 +787,19 @@ export async function temuControls(request) {
           unchecked(actual.status) || before.present && !actual.present;
         return confirmed && { node: live.wrapper, signature: JSON.stringify([actual.labels, actual.status]) };
       }, 850);
-      ready.node.click();
+      if (!multiple && wanted && !before.present) {
+        const search = searchInput(live, menu);
+        if (search && menuVisible(menu)) {
+          const filtered = await selectByKeyboard(choice, search);
+          if (filtered === "selected") return { ok: true };
+          if (filtered === "uncertain") {
+            return fail("READBACK_MISMATCH", `Temu 没有回读按键选中的「${choice.label}」。`, true);
+          }
+        }
+      }
+      const target = await readyToClick(choice, term);
+      if (!target) return fail("OPTION_NOT_READY", "Temu 选项在键盘筛选后已变化。", changed);
+      target.node.click();
       changed = true;
       if (await waitForSelected()) return { ok: true };
       const unchanged = currentSelection(choice);
@@ -676,6 +816,42 @@ export async function temuControls(request) {
       return fail("READBACK_MISMATCH", `Temu 未确认「${choice.label}」的选中状态。`, changed);
     }
 
+    async function selectByKeyboard(choice, input) {
+      const current = choices(menu, field).filter(row => !row.disabled);
+      const filtered = input.value && current.some(row => same(row, choice))
+        ? menu : await search(live, menu, choice.label, choice.value);
+      if (!filtered) return "fallback";
+      menu = filtered;
+      // An already visible option does not mean the debounced search has finished filtering.
+      const onlyMatch = await poll(() => {
+        const current = associatedMenu(live);
+        if (!current || !owns(current)) return null;
+        const rows = choices(current, field).filter(row => !row.disabled);
+        return rows.length === 1 && same(rows[0], choice) ? current : null;
+      }, 480);
+      if (!onlyMatch) return "fallback";
+      menu = onlyMatch;
+      const keyboardInput = searchInput(live, menu);
+      if (!keyboardInput || keyboardInput !== input) return "fallback";
+      const keypress = key => keyboardInput.dispatchEvent(new KeyboardEvent("keydown", {
+        key, code: key, bubbles: true, cancelable: true, composed: true,
+        keyCode: key === "Enter" ? 13 : 40, which: key === "Enter" ? 13 : 40,
+      }));
+      keyboardInput.focus({ preventScroll: true });
+      keypress("ArrowDown");
+      const hovered = associatedMenu(live);
+      if (!hovered) return "fallback";
+      const now = choices(hovered, field).filter(row => !row.disabled);
+      if (now.length !== 1 || !same(now[0], choice)) return "fallback";
+      keypress("Enter");
+      const verified = await poll(() => {
+        const fieldNow = locate(field);
+        return fieldNow && readSelected(fieldNow.wrapper, fieldNow.input).some(label => matchesLabel(label, choice));
+      }, 400);
+      if (verified) { changed = true; return "selected"; }
+      return owns(menu) ? "fallback" : "uncertain";
+    }
+
     async function apply() {
       const ready = await readyOptions(control, menu);
       if (!ready) return fail("OPTIONS_NOT_READY", "Temu 下拉选项尚未完成加载。");
@@ -684,7 +860,6 @@ export async function temuControls(request) {
       const snapshot = observed(control, menu, rows);
       const checked = checkValues(snapshot, value);
       if (!checked.ok) return checked;
-      const desired = [];
       for (const item of checked.values) {
         ambiguous = matchingOptions(rows, item);
         const choice = ambiguous.length > 1 ? null :
@@ -729,7 +904,7 @@ export async function temuControls(request) {
       if (!live) return fail("READBACK_MISMATCH", "选择后无法重新定位此字段。", changed);
       if (await poll(() => {
         live = locate(field) || live;
-        return labelsMatch(readSelected(live.wrapper), desired);
+        return labelsMatch(readSelected(live.wrapper, live.input), desired);
       }, 400)) {
         return { ok: true, status: "filled", observed: snapshot };
       }
@@ -745,6 +920,7 @@ export async function temuControls(request) {
 
   if (!validPage()) return fail("PAGE_CHANGED", "当前 Temu 商品草稿已变化。");
   if (!document.body || blocked()) return fail("MODAL_BLOCKED", "目标表单未就绪或有弹窗遮挡。");
+  if (request.kind === "visibility") return { ok: true, visible: document.visibilityState === "visible" };
   if (request.kind === "inspect") {
     const { controls, unsupported, truncated } = scan();
     return { ok: true, fields: controls.map(({ field }) => field), unsupported, truncated };
@@ -753,6 +929,54 @@ export async function temuControls(request) {
   const { field, value, query } = request;
   const control = locate(field);
   if (!control) return fail("FIELD_MISSING", "无法在当前 Temu 表单唯一定位这个下拉控件。");
+  if (request.kind === "trusted-open" || request.kind === "trusted-option" || request.kind === "trusted-finish") {
+    const changed = () => fail("CONTROL_NOT_VISIBLE", "未能核对当前下拉控件或唯一选项的点击位置。");
+    const position = node => {
+      const { left, top, width, height } = node.getBoundingClientRect();
+      const x = left + width / 2;
+      const y = top + height / 2;
+      return validPage() && !blocked() && node.isConnected && node.contains(document.elementFromPoint?.(x, y)) ?
+        { ok: true, x, y } : changed();
+    };
+    if (request.kind === "trusted-open") {
+      if (menus().length || control.field.multiple || control.field.value) return changed();
+      const anchor = control.input.closest(HEAD) || control.wrapper;
+      anchor.scrollIntoView?.({ block: "center", inline: "nearest" });
+      if (locate(field)?.wrapper !== control.wrapper) return changed();
+      return position(anchor);
+    }
+    let menu = await poll(() => associatedMenu(control), 900);
+    if (request.kind === "trusted-finish") {
+      if (menu) await close(control, menu);
+      else if (menus().length) return changed();
+      const actual = locate(field);
+      const committed = actual && readSelected(actual.wrapper, actual.input);
+      return !menus().length && committed?.length === 1 &&
+        [request.label, ...(request.aliases || [])].some(label => key(label) === key(committed[0])) ?
+          { ok: true, status: "filled" } : fail("READBACK_MISMATCH", "实际点击后未能读回目标下拉值。", true);
+    }
+    if (!menu || !validPage() || blocked()) return changed();
+    if (control.field.skuMember === "productSkuMultiPack.skuClassification") {
+      const ready = await readyOptions(control, menu);
+      if (!ready) return fail("OPTIONS_NOT_READY", "Temu SKU 分类选项尚未完成加载。");
+      menu = ready.node;
+    }
+    let choice = pickOption(choices(menu, field), value);
+    if (!choice && matchingOptions(choices(menu, field), value).length === 0) {
+      menu = await search(control, menu, clean(query, 120) || clean(value, 120), value) || menu;
+      choice = pickOption(choices(menu, field), value);
+    }
+    if (!choice) return changed();
+    choice.element.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    const current = pickOption(choices(menu, field), value);
+    if (!current || current.element !== choice.element || !owns(menu)) return changed();
+    return { ...position(choice.element), label: choice.label, aliases: choice.aliases };
+  }
+  if (request.kind === "close") {
+    const menu = associatedMenu(control);
+    return (!menus().length || menu && await close(control, menu)) ?
+      { ok: true } : fail("MENU_STILL_OPEN", "未能关闭当前字段的下拉。");
+  }
   if (request.kind === "probe") return probe(control, query);
   if (request.kind === "select") return select(control, field, value, query);
   return fail("ACTION_UNSUPPORTED", "无效的 Temu 控件操作。");

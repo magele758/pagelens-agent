@@ -15,6 +15,8 @@ const standardColors = new Map([
 const standardColor = label => standardColors.get(keyOf(label.replace(/^[a-z]\s+-\s+/iu, "")));
 const stockMembers = new Set(["stock", "quantity"]);
 const categoryAttribute = /^productProperties\[\d+\]$/u;
+const repairableKinds = new Set(["select", "text", "checkbox", "radio"]);
+const changedOption = new Set(["OPTION_MISSING", "OPTION_AMBIGUOUS"]);
 const validationOf = state => Array.isArray(state.validation) ? state.validation :
   (state.issues || []).map(message => ({ message }));
 
@@ -35,6 +37,8 @@ function recoveryValue(field, raw) {
 
 function verifiesRecovery(field, wanted, actual) {
   if (!hasValue(actual)) return false;
+  if (field.kind === "text" && field.skuMember && !/skuCode|\.url$/u.test(field.skuMember) &&
+      Number.isFinite(Number(wanted)) && Number.isFinite(Number(actual))) return Number(wanted) === Number(actual);
   const observed = (Array.isArray(actual) ? actual : [actual]).map(keyOf);
   const expected = Array.isArray(wanted) ? wanted : [wanted];
   const unmatched = new Set(observed);
@@ -48,7 +52,7 @@ function verifiesRecovery(field, wanted, actual) {
 
 function optionAliases(value) {
   const alias = keyOf(value);
-  for (const group of [["颜色", "color", "colour"], ["尺码", "尺寸", "size"], ["款式", "style"], ["材质", "material"]]) {
+  for (const group of [["颜色", "color", "colour"], ["尺码", "尺寸", "size"], ["款式", "style"], ["材质", "material"], ["容量", "capacity", "volume"]]) {
     if (group.includes(alias)) return group;
   }
   return [alias];
@@ -99,19 +103,29 @@ function matchedSkuGroups(state, sources, colors) {
 }
 
 export async function replayTemuListing({ tabId, input, call, onStep, signal, suggestFields, shouldSuggestField,
-  readSizeChart, suggestSizeChart } = {}) {
+  readSizeChart, suggestSizeChart, resume, selectAllSizesWhenMissing = true } = {}) {
+  const attributesOnly = resume?.attributesOnly === true;
+  const draftAttribute = field => !field.skuMember && (field.key === "manufacturingLocation" ||
+    /^productProperties\[\d+\]$/u.test(field.key));
+  const gallerySnapshot = ({ uploads }) => JSON.stringify((uploads || [])
+    .filter(item => item.role === "variant" && /^productSkcList\[\d+\]\./u.test(item.key) && item.variant)
+    .map(({ key, variant, images }) => [key, variant, images]).sort(([a], [b]) => a.localeCompare(b)));
   const start = Date.now();
   const items = [];
   const issues = [];
   const attempted = new Set();
+  const pendingAttributeReadbacks = new Map();
+  const repairedValues = new Map();
+  const recoveryProbes = new Set();
   const colorLabels = new Map();
-  const popupStock = new Set();
   let step = "validate";
   let draftUrl;
   let missing = [];
   let verificationComplete = false;
   let verifiedSkuCount;
   let lastState;
+  let schemaCache;
+  let sizeChartReceipt;
   let apparelHandledSizeChart = false;
   const run = (tool, args) => {
     signal?.throwIfAborted();
@@ -127,7 +141,8 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
   });
   const result = (status, code) => ({
     status, step, ...(code && { code }), ...(draftUrl && { draftUrl }), items, issues, missing, verificationComplete, verifiedSkuCount,
-    elapsedMs: Date.now() - start, fieldCount: lastState?.fields.length || 0,
+    elapsedMs: Date.now() - start, fieldCount: lastState?.fields.length || 0, ...(schemaCache && { schemaCache }),
+    ...(sizeChartReceipt && { sizeChart: sizeChartReceipt }),
   });
   const stop = (label, failure) => {
     const problem = asIssue(label, failure);
@@ -146,7 +161,7 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     }
   };
   async function readEditor({ wait = false } = {}) {
-    const deadline = Date.now() + (wait ? 12000 : 0);
+    const deadline = Date.now() + (wait ? 45000 : 0);
     do {
       const state = await run("temu_editor_state");
       if (state?.ok) {
@@ -157,15 +172,23 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       await new Promise(resolve => setTimeout(resolve, 250));
     } while (true);
   }
-  async function applyField(field, value, { recovery = false } = {}) {
+  async function applyField(field, value, { recovery = false, reuseMenu = false } = {}) {
     if (!hasValue(value) || !recovery && attempted.has(field.key)) return;
     attempted.add(field.key);
+    const nonSensitive = field.skuMember === "sensitiveAttr" &&
+      ["否", "非敏感品"].includes(field.value) && ["否", "非敏感品"].includes(value);
+    if (nonSensitive || verifiesRecovery(field, value, field.value)) {
+      const outcome = { ok: true, status: "unchanged" };
+      record(field.label, outcome, field.key);
+      return outcome;
+    }
+
     const select = options => run("temu_select", { key: field.key, ...options });
     const requested = Array.isArray(value) ? value : [value];
     const hints = requested.map(item => (field.options || []).find(option => keyOf(option.value) === keyOf(item)));
-    const args = { value, ...(hints.length === 1 && hints[0]?.label && { query: hints[0].label }) };
+    const args = { value, ...(reuseMenu && { reuseMenu }), ...(hints.length === 1 && hints[0]?.label && { query: hints[0].label }) };
     let outcome = field.locator ? await select(args) : await run("temu_write", { key: field.key, value });
-    if (!recovery && field.locator && outcome?.code === "OPTION_MISSING" && !outcome.changed) {
+    if (!reuseMenu && !recovery && field.locator && changedOption.has(outcome?.code) && !outcome.changed) {
       const current = await run("temu_field_options", { key: field.key, forceLive: true });
       if (!current?.ok && fatal.has(current?.code)) outcome = current;
       if (current?.ok) {
@@ -183,6 +206,9 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       }
     }
     record(field.label, outcome, field.key);
+    if (attributesOnly && draftAttribute(field) && outcome?.code === "READBACK_MISMATCH") {
+      pendingAttributeReadbacks.set(field.key, { value, item: items.at(-1) });
+    }
     return outcome;
   }
   async function chooseCurrentOption(field, wanted) {
@@ -199,7 +225,7 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     let rows = apparel.rows;
     const colors = color?.options || [];
     if (colors.length > 20) {
-      record("服装颜色", { code: "COLOR_LIMIT", message: `商品资料有 ${colors.length} 个颜色，超过当前试填的 20 色上限。已保留原始规格，请精简该商品的颜色后再试填规格。` });
+      record("服装颜色", { code: "COLOR_LIMIT", message: `商品资料有 ${colors.length} 个颜色，超过当前表单的 20 色上限。已保留原始规格，请精简该商品的颜色后再填写规格。` });
     }
     const targets = colors.map(option => keyOf(option.temuValue || option.value));
     if (new Set(targets).size !== targets.length) {
@@ -236,10 +262,13 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       rows = live.rows;
     }
     const sizeGroup = groups.find(group => optionAliases(group.name).includes("尺码"));
+    const hasSizeControl = lastState.hasApparelSizes || lastState.fields.some(field => field.key === "apparel-size");
+    if (!hasSizeControl && !sizeGroup && !input.sizes?.length) return;
     const skuSizes = (input.skus || []).flatMap(row => Object.entries(row.options || {}).flatMap(([name, value]) =>
       optionAliases(name).includes("尺码") ? [value] : []));
     const sizes = [...new Set(input.sizes?.length ? input.sizes : sizeGroup?.options.length
       ? sizeGroup.options.map(option => option.value) : skuSizes)];
+    if (!sizes.length && !selectAllSizesWhenMissing) return;
     const system = input.sizeSystem || ((input.sites || [input.site]).includes("美国站") ? "欧美尺码" : "");
     const outcome = await run("temu_apparel", { kind: "set-sizes", value: { system, sizes, ...(!sizes.length && { all: true }) } });
     for (const item of outcome?.items || []) items.push(item);
@@ -249,8 +278,19 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
   }
   async function applySizeChart(sizes) {
     const label = "尺码表模板";
+    const attach = async (kind, value) => {
+      let outcome = await run("temu_apparel", { kind, value });
+      if (resume && kind === "create-size-chart" && outcome?.code === "SIZE_CHART_ALREADY_ATTACHED" && value?.name) {
+        // The resumed product identity was verified before entering the editor.
+        // Reuse this exact generated template if its form is already attached.
+        outcome = await run("temu_apparel", { kind: "select-size-chart", value: value.name });
+      }
+      record(label, outcome);
+      if (outcome?.ok && outcome.name) sizeChartReceipt = { name: outcome.name, created: Boolean(outcome.created) };
+      return outcome;
+    };
     if (input.sizeChartTemplate) {
-      record(label, await run("temu_apparel", { kind: "select-size-chart", value: input.sizeChartTemplate }));
+      await attach("select-size-chart", input.sizeChartTemplate);
       return;
     }
     let sizeChart = input.sizeChart;
@@ -264,17 +304,16 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
         imageError = error;
       }
     }
-    if (suggestSizeChart && !imageError) {
+    if (suggestSizeChart && !imageError && !input.sizeChartReviewed) {
       report("size-chart", "按当前尺码补齐成衣和人体参考数据");
       try {
         const suggested = await suggestSizeChart({ ...input, sizeChart, sizes }, { sizes, signal });
         if (!suggested?.ok) { record(label, suggested); return; }
         const chart = suggested.chart;
-        const outcome = await run("temu_apparel", { kind: "create-size-chart", value: chart });
-        record(label, outcome);
+        const outcome = await attach("create-size-chart", chart);
         if (outcome?.ok && suggested.estimatedCells?.length) {
-          issues.push(asIssue(label, { code: "SIZE_CHART_ESTIMATED",
-            message: `有 ${suggested.estimatedCells.length} 个尺码单元格使用 AI 参考值，请核对后再创建商品。` }));
+          issues.push({ ...asIssue(label, { code: "SIZE_CHART_ESTIMATED",
+            message: `有 ${suggested.estimatedCells.length} 个尺码单元格使用 AI 参考值，请核对后再创建商品。` }), severity: "notice" });
         }
         if (outcome?.ok && suggested.missingCells?.length) {
           issues.push(asIssue(label, { code: "SIZE_CHART_ESTIMATE_INCOMPLETE",
@@ -301,34 +340,47 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     const prepared = prepareTemuSizeChart({ ...input, sizes, sizeChart });
     if (!prepared.ok) { record(label, prepared); return; }
     report("size-chart", "添加并核对商品尺码表");
-    record(label, await run("temu_apparel", { kind: "create-size-chart", value: prepared.chart }));
+    await attach("create-size-chart", prepared.chart);
   }
   async function applyService(fields) {
     for (const field of fields.filter(isTemuServiceField)) {
-      const plan = await planTemuServiceField(input, field, () => field.locator
-        ? run("temu_field_options", { key: field.key, forceLive: true })
-        : { ok: true, options: field.options });
-      if (plan.kind === "select") await applyField(field, plan.value);
-      else if (plan.kind === "keep") record(field.label, { ok: true, status: "unchanged" }, field.key);
-      else record(field.label, plan, field.key);
+      if (field.key === "freightTemplateId" && field.locator && typeof input.freightTemplate === "string" &&
+          input.freightTemplate.trim()) {
+        // A supplied template can be selected and read back within one owned menu.
+        await applyField(field, input.freightTemplate);
+        continue;
+      }
+      let observed;
+      try {
+        const plan = await planTemuServiceField(input, field, async () => {
+          observed = field.locator ? await run("temu_field_options", { key: field.key, forceLive: true, keepOpen: true })
+            : { ok: true, options: field.options };
+          return observed;
+        });
+        if (plan.kind === "select") await applyField({ ...field, options: observed?.options }, plan.value,
+          { reuseMenu: observed?.open === true });
+        else if (plan.kind === "keep") record(field.label, { ok: true, status: "unchanged" }, field.key);
+        else record(field.label, plan, field.key);
+      } finally {
+        if (observed?.open) await run("temu_close_options", { key: field.key });
+      }
     }
   }
-  async function applyComposition() {
-    const entries = input.composition || [];
-    if (!entries.length) return;
+  async function applyComposition(entries, prefix = "") {
+    if (!entries?.length) return;
     if (entries.length > 8 || entries.some(entry => !entry.material || !(Number(entry.percent) > 0)) ||
         Math.abs(entries.reduce((sum, entry) => sum + Number(entry.percent), 0) - 100) > 0.001) {
       record("成分比例", { code: "COMPOSITION_INVALID", message: "请按商品资料提供总计 100% 的材料及比例。" });
       return;
     }
-    let current = await run("temu_apparel", { kind: "composition-inspect" });
+    let current = await run("temu_apparel", { kind: prefix + "composition-inspect" });
     for (const [index, entry] of entries.entries()) {
-      if (current?.ok && index >= current.rows.length) current = await run("temu_apparel", { kind: "composition-add" });
+      if (current?.ok && index >= current.rows.length) current = await run("temu_apparel", { kind: prefix + "composition-add" });
       if (!current?.ok) { record("成分比例", current); return; }
       const row = current.rows[index];
       const fresh = await readEditor();
       if (!fresh?.ok) { record("成分比例", fresh); return; }
-      const key = `composition-material-${row?.index}`;
+      const key = `${prefix}composition-material-${row?.index}`;
       const field = fresh.fields.find(field => field.key === key);
       if (!field) {
         record(entry.material, { code: "COMPOSITION_MISSING", message: "成分选项行尚未渲染。" });
@@ -336,7 +388,7 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       }
       const applied = await applyField(field, entry.material);
       if (!applied?.ok) return;
-      const percent = await run("temu_apparel", { kind: "composition-percentage", key: row.index, value: entry.percent });
+      const percent = await run("temu_apparel", { kind: prefix + "composition-percentage", key: row.index, value: entry.percent });
       record(`${entry.material} · ${entry.percent}%`, percent);
       if (!percent?.ok) return;
     }
@@ -350,6 +402,9 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       const apparel = await run("temu_apparel", { kind: "inspect" });
       if (!apparel?.ok) { record("商品规格", apparel); return; }
       if (apparel.rows.length) {
+        for (const group of groups.filter(group => !optionAliases(group.name).some(name => ["颜色", "尺码"].includes(name)))) {
+          record(group.name, { code: "SPEC_CONTROL_MISSING", message: "此类目的固定规格区未提供对应规格控件。" });
+        }
         await applyApparel(apparel, groups);
         return;
       }
@@ -450,22 +505,29 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     return undefined;
   }
 
-  async function recoverAttributes(state) {
+  async function recoverFields(state, round) {
     const invalid = new Set(validationOf(state).filter(issue => issue.key && issue.kind !== "upload").map(issue => issue.key));
+    const failed = new Set(issues.flatMap(issue => issue.key ? [issue.key] : []));
     const canSuggest = shouldSuggestField ?? createTemuSuggestionFilter(input);
-    const candidates = state.fields.filter(field => categoryAttribute.test(field.key) && !field.skuMember &&
-      ["select", "text", "checkbox", "radio"].includes(field.kind) && !isTemuServiceField(field) &&
-      state.fields.filter(other => other.key === field.key).length === 1 &&
-      (invalid.has(field.key) || field.required && !hasValue(field.value)) &&
-      (hasValue(explicitValue(field)) ||
-        typeof suggestFields === "function" && canSuggest(field))).slice(0, 10);
+    const keyCounts = new Map();
+    for (const { key } of state.fields) keyCounts.set(key, (keyCounts.get(key) || 0) + 1);
+    const candidates = state.fields.flatMap(field => {
+      if (["sensitiveAttr", "productSkuMultiPack.skuClassification"].includes(field.skuMember) || recoveryProbes.has(field.key) ||
+          !repairableKinds.has(field.kind) || keyCounts.get(field.key) !== 1 || isTemuServiceField(field) ||
+          field.key === "productOriginCode" || !invalid.has(field.key) &&
+          (hasValue(field.value) || !field.required && !failed.has(field.key))) return [];
+      const direct = explicitValue(field);
+      const maySuggest = !field.skuMember && categoryAttribute.test(field.key) && typeof suggestFields === "function" && canSuggest(field);
+      return hasValue(direct) || maySuggest ? [{ field, direct, maySuggest }] : [];
+    }).slice(0, 30);
     if (!candidates.length) return state;
-    report("repair", "补齐 Temu 当前类目遗漏的属性");
+    report("repair", `第 ${round} 轮复核并补填 Temu 表单`);
     const pending = [];
     const plan = [];
-    for (const field of candidates) {
+    for (const { field, direct, maySuggest } of candidates) {
+      recoveryProbes.add(field.key);
       let live = { ...field, options: field.options || [] };
-      if (field.locator) {
+      if (field.locator && !live.options.length) {
         const observed = await run("temu_field_options", { key: field.key, forceLive: true });
         if (!observed?.ok) {
           record(field.label, observed, field.key);
@@ -473,10 +535,13 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
         }
         live = { ...live, options: observed.options || [] };
       }
-      const direct = explicitValue(field);
       const value = recoveryValue(live, direct);
       if (hasValue(value)) plan.push({ field: live, value });
-      else if (!hasValue(direct) && typeof suggestFields === "function") {
+      else if (hasValue(direct) && field.locator) {
+        // The live control may know a safe alias or exact combined option that
+        // the generic type check cannot resolve (for example, a two-season label).
+        plan.push({ field: live, value: direct });
+      } else if (maySuggest) {
         pending.push({ ...live, required: true, value: "" });
       }
     }
@@ -492,12 +557,20 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
         issues.push(asIssue("类目资料补齐", { code: "SUGGEST_FAILED", message: error?.message }));
       }
     }
-    if (!plan.length) return state;
-
     const successful = [];
+    let wrote = false;
     for (const { field, value } of plan) {
-      if ((await applyField(field, value, { recovery: true }))?.ok) successful.push({ field, value, receipt: items.at(-1) });
+      const signature = JSON.stringify([value, field.value]);
+      if (repairedValues.get(field.key) === signature ||
+          repairedValues.has(field.key) && verifiesRecovery(field, value, field.value)) continue;
+      const outcome = await applyField(field, value, { recovery: true });
+      wrote = true;
+      if (outcome?.ok) {
+        repairedValues.set(field.key, signature);
+        successful.push({ field, value: outcome.committedValue ?? value, receipt: items.at(-1) });
+      }
     }
+    if (!wrote) return state;
     const after = await readEditor();
     if (!after?.ok) return after;
     const remaining = new Set(validationOf(after).map(issue => issue.key));
@@ -525,19 +598,95 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     if (!Number.isSafeInteger(tabId) || tabId < 1 || typeof call !== "function" ||
         typeof input?.title !== "string" || !input.title.trim() || !sites[0] || sites.length !== 1 ||
         !Array.isArray(input?.categoryPath) || input.categoryPath.length < 1 || !input.categoryPath.every(item => typeof item === "string" && item.trim())) {
-      return stop("试填参数", { code: "INPUT_REQUIRED", message: "选择一个经营站点和完整商品类目，再检查商品名称。" });
+      return stop("商品资料", { code: "INPUT_REQUIRED", message: "选择一个经营站点和完整商品类目，再检查商品名称。" });
     }
 
-    report("category", "选择经营站点和商品分类");
-    const moved = await run("temu_category", { site: sites[0], categoryPath: input.categoryPath });
-    if (!moved?.ok) return stop("经营站点与商品分类", moved);
-    draftUrl = moved.href;
-    record("经营站点与商品分类", moved);
+    if (resume) {
+      report("editor", "核对待续填商品");
+      const resumed = await run("temu_resume", { href: resume.href });
+      if (!resumed?.ok) return stop("核对待续填商品", resumed);
+      if (resumed.href !== resume.href) return stop("核对待续填商品", {
+        code: "PAGE_CHANGED", message: "待续填的 Temu 商品页已切换。",
+      });
+      draftUrl = resumed.href;
+      record("核对待续填商品", resumed);
+    } else {
+      report("category", "选择经营站点和商品分类");
+      const moved = await run("temu_category", { site: sites[0], categoryPath: input.categoryPath,
+        ...(input.categoryId && { categoryId: input.categoryId }) });
+      if (!moved?.ok) return stop("经营站点与商品分类", moved);
+      draftUrl = moved.href;
+      record("经营站点与商品分类", moved);
+    }
 
     report("editor", "读取商品类目表单");
     let first = await readEditor({ wait: true });
+    if (resume?.reviewOnly === true) {
+      if (!first?.ok || first.truncated) return stop("核对待续填商品", first);
+      const classification = "productSkuMultiPack.skuClassification";
+      const sources = input.skus || [];
+      const expectedByCode = new Map(sources.map(source => [keyOf(source.sellerSku), source]));
+      const groupsOf = state => new Map(state.fields.filter(field => field.skuMember === "skuCode")
+        .map(field => [field.skuGroup, keyOf(field.value)]));
+      const classificationsOf = state => state.fields.filter(field => field.skuMember === classification);
+      const originalGroups = groupsOf(first);
+      const originalClassifications = classificationsOf(first);
+      if (!sources.length || expectedByCode.has("") || expectedByCode.size !== sources.length ||
+          originalGroups.size !== sources.length || new Set(originalGroups.values()).size !== sources.length ||
+          originalClassifications.length !== sources.length ||
+          new Set(originalClassifications.map(field => field.skuGroup)).size !== sources.length ||
+          originalClassifications.some(field => !expectedByCode.has(originalGroups.get(field.skuGroup)))) {
+        return stop("SKU 核对", { code: "RESUME_SKUS_CHANGED", message: "当前表单的 SKU 与已确认商品不一致。" });
+      }
+      const values = new Map(originalClassifications.map(field =>
+        [field.key, skuValue(field, expectedByCode.get(originalGroups.get(field.skuGroup)), input)]));
+      if ([...values.values()].some(value => !hasValue(value))) {
+        return stop("SKU 分类", { code: "INPUT_REQUIRED", message: "续填商品缺少指定的 SKU 分类。" });
+      }
+      const galleries = gallerySnapshot(first);
+      report("variants", "补齐待核对的 SKU 分类");
+      for (const field of originalClassifications) {
+        if (hasValue(field.value) && !verifiesRecovery(field, values.get(field.key), field.value)) {
+          return stop("SKU 分类", { code: "RESUME_SKUS_CHANGED", message: "当前表单已有不同的 SKU 分类。" });
+        }
+        await applyField(field, values.get(field.key));
+      }
+      report("description", "补齐商品详情图文");
+      const decorImages = [...new Set(input.detailImages || [])].slice(0, 10);
+      const detail = await run("temu_description", { description: input.description, paths: decorImages });
+      record("详情图文", detail);
+      if (detail?.imageIssue) record("详情图", detail.imageIssue);
+      if (detail?.detailIssue) record("详情文字", detail.detailIssue);
+      report("verify", "复核续填表单");
+      const final = await readEditor();
+      if (!final?.ok) return stop("表单核对", final);
+      if (galleries !== gallerySnapshot(final)) {
+        return stop("两色规格图", { code: "RESUME_GALLERIES_CHANGED", message: "续填后规格图库发生变化。" });
+      }
+      const finalGroups = groupsOf(final);
+      const finalClassifications = classificationsOf(final);
+      verifiedSkuCount = [...originalGroups].filter(([group, code]) => finalGroups.get(group) === code).length;
+      for (const field of originalClassifications) {
+        const matches = finalClassifications.filter(candidate => candidate.key === field.key && candidate.skuGroup === field.skuGroup);
+        if (matches.length !== 1 || !verifiesRecovery(matches[0], values.get(field.key), matches[0].value)) {
+          issues.push(asIssue(field.label, { code: "READBACK_MISMATCH", message: "未回读到此 SKU 的指定分类。" }, field.key));
+          continue;
+        }
+        const prior = issues.findIndex(issue => issue.key === field.key &&
+          ["OPTIONS_NOT_READY", "OPTION_NOT_READY", "READBACK_MISMATCH"].includes(issue.code));
+        if (prior >= 0) issues.splice(prior, 1);
+      }
+      missing = listMissing();
+      const requiredUnsupported = (final.unsupported || []).filter(field => field.required);
+      verificationComplete = !final.truncated && verifiedSkuCount === sources.length && finalGroups.size === sources.length &&
+        requiredUnsupported.every(field => field.valuePresent === true);
+      for (const { key, label, message } of validationOf(final)) {
+        issues.push(asIssue(label || "Temu 页面提示", { code: "VALIDATION", message }, key));
+      }
+      return result(verificationComplete && !issues.length && !missing.length ? "ready-for-review" : "needs-review");
+    }
     const hasApparelSizes = first?.hasApparelSizes || first?.fields?.some(field => field.key === "apparel-size");
-    if (hasApparelSizes || first?.code === "MODAL_BLOCKED") {
+    if (!attributesOnly && (hasApparelSizes || first?.code === "MODAL_BLOCKED")) {
       const tip = await run("temu_apparel", { kind: "dismiss-size-tip" });
       if (!tip?.ok && fatal.has(tip?.code)) return stop("尺码教学提示", tip);
       if (tip?.status === "verified") {
@@ -546,6 +695,8 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       }
     }
     if (!first?.ok) return stop("商品表单", first);
+    const originalGalleries = attributesOnly ? gallerySnapshot(first) : undefined;
+    schemaCache = first.schemaCache;
     const country = input.origin?.country || (typeof input.origin === "string" ? input.origin.trim() : "");
     if (country) {
       const countryNames = /^(CN|中国|China|中国大陆)$/iu.test(country) ? [country, "中国", "中国大陆", "China", "中国（大陆）"] : [country];
@@ -556,25 +707,27 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       attempted.add("productOriginCode");
     }
 
-    report("basic", "填写商品名称和类目属性");
+    report("basic", attributesOnly ? "填写已有草稿的类目属性" : "填写商品名称和类目属性");
     for (let round = 0; round < 3; round++) {
       const live = round === 0 && !country ? first : await readEditor();
       if (!live?.ok) return stop("商品表单", live);
-      const explicit = live.fields.filter(field => !field.skuMember && !attempted.has(field.key) && hasValue(explicitValue(field)));
+      const explicit = live.fields.filter(field => !field.skuMember && !attempted.has(field.key) && hasValue(explicitValue(field)) &&
+        (!attributesOnly || (draftAttribute(field) && !hasValue(field.value))));
       if (!explicit.length) break;
       for (const field of explicit) await applyField(field, explicitValue(field));
     }
     const afterBasic = await readEditor();
     if (!afterBasic?.ok) return stop("已填商品复核", afterBasic);
-    await applyComposition();
-    await applyService(afterBasic.fields);
+    await applyComposition(input.composition);
+    if (afterBasic.liningCompositionRequired) await applyComposition(input.liningComposition, "lining-");
 
     if (typeof suggestFields === "function") {
       report("suggest", "补齐当前类目字段");
       const current = await readEditor();
       if (!current?.ok) return stop("类目资料补齐", current);
       const candidates = current.fields.filter(field => field.required && !field.skuMember && !isTemuServiceField(field) &&
-        !attempted.has(field.key) && !hasValue(field.value) && (shouldSuggestField?.(field) ?? true)).slice(0, 30);
+        !attempted.has(field.key) && !hasValue(field.value) && (shouldSuggestField?.(field) ?? true) &&
+        (!attributesOnly || draftAttribute(field))).slice(0, 30);
       const fields = [];
       for (const field of candidates) {
         if (field.locator && !field.options?.length) {
@@ -586,6 +739,9 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       if (fields.length) {
         try {
           const suggestion = await suggestFields(input, { fields }, { signal });
+          if (["model-failed", "model-unavailable", "invalid-response"].includes(suggestion?.modelStatus)) {
+            issues.push(asIssue("类目资料补齐", { code: "SUGGEST_FAILED", message: "模型未返回可用属性建议，请核对模型连接和商品资料。" }));
+          }
           for (const field of fields) if (Object.hasOwn(suggestion?.values || {}, field.key)) {
             await applyField(field, suggestion.values[field.key]);
           }
@@ -596,13 +752,46 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       }
     }
 
+    if (attributesOnly) {
+      report("verify", "核对已填的草稿属性");
+      const state = await readEditor();
+      if (!state?.ok) return stop("草稿属性回读", state);
+      if (originalGalleries !== gallerySnapshot(state)) {
+        return stop("两色规格图", { code: "RESUME_GALLERIES_CHANGED", message: "属性更新后图库发生变化，请在原草稿核对。" });
+      }
+      missing = listMissing();
+      const validation = validationOf(state);
+      for (const [key, { value, item }] of pendingAttributeReadbacks) {
+        const matches = state.fields.filter(field => field.key === key && draftAttribute(field));
+        if (matches.length !== 1 || validation.some(issue => issue.key === key)) continue;
+        const [field] = matches;
+        const exactOption = recoveryValue({ ...field, options: field.options || [] }, value);
+        if (!verifiesRecovery(field, value, field.value) &&
+            (!hasValue(exactOption) || !verifiesRecovery(field, exactOption, field.value))) continue;
+        item.status = "verified";
+        const index = issues.findIndex(issue => issue.key === key && issue.code === "READBACK_MISMATCH");
+        if (index >= 0) issues.splice(index, 1);
+      }
+      for (const { key, label, message } of validation.filter(issue => state.fields.some(field =>
+        issue.key === field.key && draftAttribute(field)))) {
+        issues.push(asIssue(label || state.fields.find(field => field.key === key)?.label || "商品属性",
+          { code: "VALIDATION", message }, key));
+      }
+      return result(issues.length || missing.length ? "needs-review" : "attributes-filled");
+    }
+
     report("variants", "按当前类目准备规格并填写匹配的 SKU 行");
     await applyVariantGroups();
     const afterVariants = await readEditor();
     if (!afterVariants?.ok) return stop("商品规格", afterVariants);
     const classification = afterVariants.fields.filter(field => field.skuMember === "productSkuMultiPack.skuClassification" &&
       hasValue(explicitValue(field)));
-    for (const field of classification) await applyField(field, explicitValue(field));
+    const classificationReadbacks = new Map();
+    for (const field of classification) {
+      const value = explicitValue(field);
+      const outcome = await applyField(field, value);
+      if (outcome) classificationReadbacks.set(field.key, { value, field, outcome, item: items.at(-1) });
+    }
     const skuEditor = classification.length ? await readEditor() : afterVariants;
     if (!skuEditor?.ok) return stop("SKU 联动字段", skuEditor);
     for (const field of skuEditor.fields.filter(field => field.skuMember)) await applyField(field, explicitValue(field));
@@ -619,9 +808,13 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       const [{ key, value }] = stockPlan;
       const outcome = stockPlan.length === 1 ? await run("temu_stock", { kind: "write", key, value })
         : await run("temu_stock", { kind: "write-batch", key, rows: stockPlan.map(({ key, labels, value }) => ({ key, labels, value })) });
-      for (const entry of stockPlan) {
-        record(entry.label, outcome, entry.key);
-        if (outcome?.ok) popupStock.add(entry.key);
+      if (outcome?.ok) {
+        for (const entry of stockPlan) {
+          const label = outcome.defaultedKeys?.includes(entry.key) ? entry.label + "（平台默认 0）" : entry.label;
+          record(label, outcome, entry.key);
+        }
+      } else {
+        record("SKU 库存", outcome);
       }
     }
     if (input.skus?.length && !input.price && input.skus.every(row => !row.price)) {
@@ -685,12 +878,38 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       if (description?.detailIssue) record("详情文字", description.detailIssue);
     }
 
-    report("verify", "复核试填表单");
+    const service = await readEditor();
+    if (!service?.ok) return stop("服务与承诺", service);
+    await applyService(service.fields);
+
+    report("verify", "核对商品表单");
     let final = await readEditor();
-    if (!final?.ok) return stop("试填回读", final);
-    final = await recoverAttributes(final);
-    if (!final?.ok) return stop("试填回读", final);
-    if (step !== "verify") report("verify", "复核试填表单");
+    if (!final?.ok) return stop("表单核对", final);
+    for (let round = 2; round <= 3; round++) {
+      const verified = await recoverFields(final, round);
+      if (!verified?.ok) return stop("表单核对", verified);
+      if (verified === final) break;
+      final = verified;
+    }
+    if (step !== "verify") report("verify", "核对商品表单");
+    const invalidFields = new Set(validationOf(final).map(issue => issue.key).filter(Boolean));
+    for (const [key, { value, field, outcome, item }] of classificationReadbacks) {
+      const matches = final.fields.filter(candidate => candidate.key === key);
+      const [confirmed] = matches;
+      const verified = matches.length === 1 && !invalidFields.has(key) && confirmed.skuMember === field.skuMember &&
+        confirmed.skuGroup === field.skuGroup && verifiesRecovery(confirmed, value, confirmed.value);
+      if (outcome.ok) {
+        if (!verified) {
+          item.status = "needs-review";
+          issues.push(asIssue(field.label, { code: "READBACK_MISMATCH", message: "当前 SKU 未回读到指定分类。" }, key));
+        }
+        continue;
+      }
+      if (!verified || !["READBACK_MISMATCH", "OPTIONS_NOT_READY", "OPTION_NOT_READY"].includes(outcome.code)) continue;
+      item.status = "verified";
+      const problem = issues.findIndex(issue => issue.key === key && issue.code === outcome.code);
+      if (problem >= 0) issues.splice(problem, 1);
+    }
     const skuFields = final.fields.filter(field => field.skuMember && field.skuGroup);
     const matched = matchedSkuGroups(final, sources, colorLabels);
     if (input.skus?.length) {
@@ -698,6 +917,10 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       if (verifiedSkuCount < sources.length) issues.push(asIssue("SKU", { code: "SKU_ROWS_MISSING",
         message: `有 ${sources.length - verifiedSkuCount} 个源 SKU 未唯一匹配到当前表格。` }));
     }
+    // Warehouse quantities can be editable even when the summary displays a dash.
+    const checkedStock = stockPlan.length ? await run("temu_stock", {
+      kind: "inspect-rows", key: stockPlan[0].key, rows: stockPlan.map(({ key, labels, value }) => ({ key, labels, value })),
+    }) : null;
     let missingStock = 0;
     for (const source of sources) {
       const expected = source.quantity ?? input.quantity;
@@ -706,13 +929,30 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
       const inline = skuFields.some(field => field.skuGroup === key && stockMembers.has(field.skuMember) &&
         hasValue(field.value) && Number(field.value) === Number(expected));
       if (inline) continue;
-      const stock = popupStock.has(key) && await run("temu_stock", { kind: "inspect", key });
-      if (!stock?.ok || !hasValue(stock.value) || Number(stock.value) !== Number(expected)) missingStock++;
+      const amount = checkedStock?.values?.[key];
+      if (!checkedStock?.ok || !hasValue(amount) || Number(amount) !== Number(expected)) missingStock++;
     }
     if (missingStock) issues.push(asIssue("库存", { code: "SKU_QUANTITY_UNVERIFIED",
       message: `有 ${missingStock} 个 SKU 未回读到指定库存，请在 Temu 核对库存列。` }));
     missing = listMissing();
     verificationComplete = !final.truncated;
+    for (const [required, prefix, label] of [[final.compositionRequired, "", "成分"], [final.liningCompositionRequired, "lining-", "里衬成分"]]) {
+      if (!required) continue;
+      const composition = await run("temu_apparel", { kind: prefix + "composition-inspect" });
+      const rows = composition?.rows || [];
+      const materials = rows.map(row => final.fields.filter(field => field.key === `${prefix}composition-material-${row.index}`));
+      if (!composition?.ok || !composition.complete || materials.some(matches => matches.length !== 1)) {
+        verificationComplete = false;
+        issues.push(asIssue(label, { code: "COMPOSITION_UNVERIFIED", message: "无法逐行核对成分表的材质与比例。" }));
+      } else {
+        const percentages = rows.map(row => Number(row.percent));
+        const total = percentages.reduce((sum, percent) => sum + Math.round(percent * 100), 0);
+        if (!rows.length || materials.some(([field]) => !hasValue(field.value)) ||
+          percentages.some(percent => !Number.isFinite(percent) || percent <= 0 || percent > 100) || total !== 10000) {
+          missing.push({ key: prefix + "composition", label: label + "（每行材质和比例都必填，合计须为 100%）" });
+        }
+      }
+    }
     const unsupportedRequired = final.unsupported?.filter(field => field.required) || [];
     for (const [index, field] of unsupportedRequired.entries()) {
       if (field.valuePresent === false && !missing.some(item => item.label === field.label)) {
@@ -723,7 +963,7 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     if (unknownRequired.length) {
       verificationComplete = false;
       issues.push(asIssue("必填控件", { code: "REQUIRED_CONTROL_UNKNOWN",
-        message: `有 ${unknownRequired.length} 个必填控件无法核对，请在 Temu 表单检查。` }));
+        message: `请在 Temu 表单核对以下必填控件：${[...new Set(unknownRequired.map(field => field.label))].join("、")}。` }));
     }
     for (const upload of final.uploads || []) {
       if (upload.minimum && upload.markers < upload.minimum) {
@@ -733,11 +973,11 @@ export async function replayTemuListing({ tabId, input, call, onStep, signal, su
     for (const { key, label, message } of validationOf(final)) {
       issues.push(asIssue(label || final.fields.find(field => field.key === key)?.label || "Temu 页面提示", { code: "VALIDATION", message }, key));
     }
-    if (final.truncated) issues.push(asIssue("商品表单", { code: "FIELD_LIMIT", message: "当前表单超出一次试填支持的控件数量。" }));
-    return result(issues.length || missing.length ? "needs-review" : "ready-for-review");
+    if (final.truncated) issues.push(asIssue("商品表单", { code: "FIELD_LIMIT", message: "当前表单超出一次填表支持的控件数量。" }));
+    return result(issues.some(issue => issue.severity !== "notice") || missing.length ? "needs-review" : "ready-for-review");
   } catch (error) {
     if (signal?.aborted) return result("cancelled", "CANCELLED");
     if (error?.workflowCode) return result("needs-review", error.workflowCode);
-    return stop("Temu 试填", { code: "ACTION_FAILED", message: error?.message });
+    return stop("Temu 商品填表", { code: "ACTION_FAILED", message: error?.message });
   }
 }

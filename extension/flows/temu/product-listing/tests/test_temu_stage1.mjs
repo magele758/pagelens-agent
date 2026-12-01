@@ -155,3 +155,61 @@ function dropdown(input, names, onSelect, { closeDelay = 0 } = {}) {
 }
 
 console.log("Temu stage one hydration, category commitment and origin control ownership verified.");
+
+{
+  const fixture = page(category, `<div><label>经营站点</label><div ${header}><input value="美国站"></div></div>
+    <div id="categories"><section id="level0"><div class="IPT_outerWrapper_1"><input placeholder="搜索类目"><span class="IPT_mirror_1"></span></div><div id="rows"></div></section></div>
+    <div id="trail"></div><div id="chosen"></div>`);
+  const { document } = fixture;
+  const root = document.querySelector("#level0 input");
+  const insert = (where, label, click) => {
+    const item = document.createElement("div");
+    item.textContent = label;
+    item.addEventListener("click", click);
+    where.append(item);
+  };
+  root.addEventListener("input", () => {
+    root.nextElementSibling.textContent = root.value;
+    setTimeout(() => insert(document.getElementById("rows"), "家居、厨房用品", () => {
+      document.getElementById("categories").insertAdjacentHTML("beforeend", '<section id="level1"><input placeholder="搜索类目"><div></div></section>');
+      const holder = document.getElementById("level1");
+      setTimeout(() => {
+        holder.innerHTML = '<input placeholder="搜索类目"><div></div>';
+        insert(holder.lastElementChild, "厨房和餐厅", () => {
+          document.getElementById("trail").textContent = "家居、厨房用品 > 厨房和餐厅";
+          document.getElementById("chosen").textContent = "已选分类：厨房和餐厅";
+        });
+      }, 200);
+    }), 180);
+  });
+  const outcome = await fixture.run({ kind: "select", siteId: "美国站", category: ["家居、厨房用品", "厨房和餐厅"] });
+  assert.equal(outcome.ok, true, outcome.message);
+  fixture.close();
+}
+
+{
+  const rootLabel = "服装、鞋靴和珠宝饰品";
+  const childLabel = "男士时尚";
+  const fixture = page(category, `<div><label>经营站点</label><div ${header}><input value="美国站"></div></div>
+    <div class="CSD_menuWrapper_test"><input placeholder="搜索类目"><li id="parent" data-testid="beast-core-cascader-list-item"></li></div>
+    <div class="CSD_menuWrapper_test"><input placeholder="搜索类目"></div>
+    <div class="CSD_menuWrapper_test"><input placeholder="搜索类目"><li hidden id="child" data-testid="beast-core-cascader-list-item"></li></div>
+    <span id="trail"></span><span id="picked"></span>`);
+  const { document } = fixture;
+  const row = (id, label) => {
+    const item = document.getElementById(id);
+    item.innerHTML = '<style>.ellipsis{display:block}</style><div>' + label + '</div>';
+    Object.defineProperty(item, "innerText", {value: label});
+    return item;
+  };
+  const parent = row("parent", rootLabel);
+  const child = row("child", childLabel);
+  parent.onclick = () => { parent.dataset.expand = "true"; child.hidden = false; };
+  child.onclick = () => {
+    document.getElementById("trail").textContent = rootLabel + " > " + childLabel;
+    document.getElementById("picked").textContent = "已选分类：" + childLabel;
+  };
+  const result = await fixture.run({ kind: "select", siteId: "美国站", category: [rootLabel, childLabel] });
+  assert.equal(result.ok, true, result.message);
+  fixture.close();
+}

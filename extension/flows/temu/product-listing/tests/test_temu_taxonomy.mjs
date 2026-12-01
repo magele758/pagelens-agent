@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test } from "node:test";
-import { suggestTemuCategory } from "../category-suggestion.js";
+import { isTemuPodCategory, suggestTemuCategory } from "../category-suggestion.js";
 import { loadTemuCategoryChildren, loadTemuCategoryRoots, loadTemuOrigins, resolveTemuCategory, resolveTemuOrigin, searchTemuCategories } from "../taxonomy.js";
 
 function localFetch(requests) {
@@ -93,6 +93,12 @@ test("locally matches cross-platform product titles and preserves an explicit Te
     assert.equal(suggestion.category.path.at(-1), label);
     assert.equal(suggestion.category.ids.at(-1), suggestion.category.id);
   }
+  const hoodie = { title: "男士连帽卫衣 · POD演示", categoryPath: ["男装", "连帽衣&卫衣", "连帽衣"] };
+  for (const menswear of [false, true]) {
+    const result = await suggestTemuCategory(hoodie, { ...options, menswear });
+    assert.equal(result.category.path[2], "男装");
+    assert.equal(result.category.path.at(-1), "男士时尚帽衫");
+  }
   const cup = await suggestTemuCategory({ title: "独立商品", categoryId: 31559 }, {
     ...options, settings: localSettings, useModel: true, request: assert.fail,
   });
@@ -146,4 +152,21 @@ test("cancels the pending category model when the selected product is replaced",
       signal.throwIfAborted();
     },
   }), /商品已切换/u);
+});
+
+test("preserves Temu's captured 414840 sweatshirt leaf even when Shopee's hoodie path differs", async () => {
+  const opts = { fetchImpl: localFetch([]), useModel: false };
+  const result = await suggestTemuCategory({ title: "男士连帽卫衣 · POD演示 414840",
+    categoryPath: ["男装", "连帽衣&卫衣", "连帽衣"],
+    sourceCategory: ["服装、鞋靴和珠宝饰品", "男士时尚", "男装", "男士时尚帽衫和卫衣", "男士时尚卫衣"] }, opts);
+  assert.equal(result.category.id, "30466");
+  assert.equal(isTemuPodCategory(result.category), true);
+  for (const title of ["陶瓷马克杯", "Printed ceramic mug"]) {
+    const mug = await suggestTemuCategory({ title }, opts);
+    assert.equal(mug.category.id, "10585");
+    assert.equal(isTemuPodCategory(mug.category), true);
+  }
+  const womenswear = await resolveTemuCategory({ id: "28950" }, opts);
+  assert.equal(isTemuPodCategory(womenswear), true);
+  assert.equal(isTemuPodCategory({ path: ["家居、厨房用品", "马克杯架"] }), false);
 });

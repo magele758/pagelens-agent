@@ -24,7 +24,7 @@ const result = await suggestTemuSizeChart(input, {
   },
 });
 assert.equal(result.ok, true);
-assert.match(result.chart.name, /-试填[a-f0-9]{8}$/u);
+assert.match(result.chart.name, /-参考[a-f0-9]{8}$/u);
 assert.ok(result.chart.name.length <= 20);
 assert.deepEqual(result.chart.rows[0], {
   size: "S", garment: { chest: "96.01", length: "67.01" },
@@ -98,6 +98,27 @@ for (const row of [
   assert.equal(rejected.code, "SIZE_CHART_ESTIMATE_FAILED");
 }
 
+// Exported POD kits can have an entire unreviewed garment chart and no body ranges.
+const kit = { ...input, sizeChart: { unit: "cm", columns: ["尺寸（国际）", "胸围", "上衣长度", "肩宽", "袖长"],
+  rows: [["S", 108, 68, 46, 62]], estimatedColumns: ["胸围", "上衣长度", "肩宽", "袖长"] } };
+const estimatedKit = await suggestTemuSizeChart(kit, { imageDataUrl, request({ prompt }) {
+  assert.deepEqual(prompt.measured, [{ size: "S", garment: {}, body: {} }]);
+  assert.equal(prompt.priorEstimates.length, 4);
+  assert.deepEqual(prompt.requests[0].garment, []);
+  return { rows: [{ size: "S", body: { chest: [90, 96], hip: [88, 96], waist: [74, 82], height: [162, 172] } }] };
+} });
+assert.equal(estimatedKit.ok, true);
+assert.deepEqual(estimatedKit.chart.rows[0].garment, { chest: "108", length: "68", shoulder: "46", sleeve: "62" });
+assert.equal(estimatedKit.estimatedCells.length, 8);
+assert.deepEqual(estimatedKit.missingCells, []);
+
+const trousers = await suggestTemuSizeChart({ title: "男士工装裤", sizes: ["M"] }, { imageDataUrl, request({ prompt }) {
+  assert.deepEqual(prompt.requests, [{ size: "M", garment: ["waist", "hip", "pantsLength", "inseam"], body: ["waist", "hip", "height"] }]);
+  return { rows: [{ size: "M", garment: { waist: 82, hip: 108, pantsLength: 103, inseam: 77 },
+    body: { waist: [78, 82], hip: [93, 98], height: [168, 176] } }] };
+} });
+assert.equal(trousers.chart.rows[0].garment.inseam, "77");
+
 const controller = new AbortController();
 await assert.rejects(suggestTemuSizeChart(input, {
   imageDataUrl,
@@ -106,3 +127,16 @@ await assert.rejects(suggestTemuSizeChart(input, {
 }), { name: "AbortError" });
 
 console.log("Temu chart estimates use one image request, retain measured cells, and track exact estimate provenance.");
+
+{
+  const original = { title: "男士连帽卫衣 · POD演示 414840", sizes: ["S"], sizeChart: {
+    unit: "cm", columns: ["尺寸（国际）", "胸围", "上衣长度"], rows: [["S", 108, 68]], estimatedColumns: ["胸围", "上衣长度"] } };
+  const result = await suggestTemuSizeChart(original, { imageDataUrl, request({ prompt }) {
+    assert.deepEqual(prompt.requests[0].garment, ["shoulder", "sleeve"]);
+    return { rows: [{ size: "S", garment: { shoulder: 46, sleeve: 62 },
+      body: { waist: [72, 80], hip: [85, 93], chest: [84, 92], height: [160, 168] } }] };
+  } });
+  assert.equal(result.ok, true);
+  assert.equal(result.chart.rows[0].garment.shoulder, "46");
+  assert.ok(result.estimatedCells.some(cell => cell.field === "shoulder"));
+}

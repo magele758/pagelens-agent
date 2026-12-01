@@ -297,7 +297,7 @@ function presentDraft(result) {
     readOnly: field.readOnly || field.editable === false,
     kind: "text",
   }));
-  const examples = { name: "PageLens 试填 店铺优惠券", codeSuffix: "TEST1", discountAmount: "10", minimumSpend: "99", quantity: "20", perBuyerLimit: "1" };
+  const examples = { name: "店铺优惠券样例", codeSuffix: "TEST1", discountAmount: "10", minimumSpend: "99", quantity: "20", perBuyerLimit: "1" };
   const sample = result.sample || (voucher
     ? Object.fromEntries(fields.filter(field => !field.readOnly && Object.hasOwn(examples, field.key)).map(field => [field.key, examples[field.key]]))
     : null);

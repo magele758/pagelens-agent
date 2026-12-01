@@ -51,6 +51,7 @@ test("selects a platform and opens the requested workflow without running it", a
   let capturePlatform;
   let openLibrary = false;
   let temuFlow;
+  let dailyOpened = false;
   const openProductListing = () => { listingOpened = true; return true; };
   const openSheinListing = (feature, platform) => {
     assert.equal(feature.id, "shein-product-listing");
@@ -73,6 +74,12 @@ test("selects a platform and opens the requested workflow without running it", a
       temuFlow = feature.id;
       return true;
     },
+    openTemuHosted: (feature, platform) => {
+      assert.equal(platform, "temu");
+      temuFlow = feature.id;
+      return true;
+    },
+    openDailyOperations: () => { dailyOpened = true; },
     openTemuOperations: ({ mode }) => (temuFlow = mode, true),
   });
 
@@ -93,7 +100,7 @@ test("selects a platform and opens the requested workflow without running it", a
   choosePlatform("temu");
   assert.deepEqual(selected(document), ["temu"]);
   assert.deepEqual(choices().map(item => item.dataset.workflow), [
-    "temu-pod", "temu-product-listing", "temu-product-data", "temu-campaign-data", "temu-campaign-draft",
+    "temu-pod", "temu-hosted", "temu-product-listing", "temu-product-data", "temu-campaign-data", "temu-campaign-draft",
     "temu-marketing-data", "temu-order-data", "temu-finance-data", "product-capture",
   ]);
   assert.equal(byId("workflow-feature-empty").hidden, true);
@@ -101,7 +108,7 @@ test("selects a platform and opens the requested workflow without running it", a
   byId("workflow-catalog-close").click();
   byId("btn-ptc-flow").click();
   assert.deepEqual(selected(document), ["temu"]);
-  for (const id of ["temu-pod", "temu-product-listing", "temu-campaign-draft", "temu-finance-data"]) {
+  for (const id of ["temu-pod", "temu-hosted", "temu-product-listing", "temu-campaign-draft", "temu-finance-data"]) {
     await launch(id);
     assert.equal(temuFlow, id);
     openCatalog();
@@ -116,6 +123,10 @@ test("selects a platform and opens the requested workflow without running it", a
   byId("workflow-catalog-library").click();
   assert.equal(byId("workflow-catalog-dialog").open, false);
   assert.equal(openLibrary, true);
+  openCatalog();
+  byId("workflow-catalog-daily").click();
+  assert.equal(byId("workflow-catalog-dialog").open, false);
+  assert.equal(dailyOpened, true);
   openCatalog();
   choosePlatform("shein");
   assert.equal(picker.querySelector('[data-platform="shein"] img').getAttribute("src"), "../flows/icons/shein.png");
@@ -134,9 +145,9 @@ test("selects a platform and opens the requested workflow without running it", a
 
   for (const [id, title, readVisible] of [
     ["campaign-data", "活动数据", true],
-    ["campaign-draft", "活动表单试填", false],
+    ["campaign-draft", "填写活动表单", false],
     ["voucher-data", "优惠券数据", true],
-    ["voucher-draft", "优惠券表单试填", false],
+    ["voucher-draft", "填写优惠券表单", false],
   ]) {
     await launch(id);
     assert.equal(byId("shopee-marketing-dialog").open, true);

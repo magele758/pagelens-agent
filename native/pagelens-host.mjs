@@ -299,6 +299,49 @@ function productDirectoryResponse(directory) {
   return directory;
 }
 
+function writeHostedFile({ root, rel, offset, data, final }) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || typeof final !== "boolean" ||
+      typeof data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/u.test(data) || data.length % 4 ||
+      data.length > 640 * 1024 || !/\.(?:jpe?g|png|webp|json)$/iu.test(rel || "")) {
+    throw new Error("全托管文件分块无效。");
+  }
+  const bytes = Buffer.from(data, "base64");
+  if (!bytes.length || offset + bytes.length > 8 * 1024 * 1024) throw new Error("全托管文件大小无效。");
+  const base = fs.realpathSync(resolveAbs(root));
+  const target = safeJoinRoot(base, rel);
+  const parent = path.dirname(target);
+  if (fs.realpathSync(parent).normalize("NFC") !== parent.normalize("NFC")) throw new Error("输出目录包含符号链接。");
+  const part = target + ".part";
+  const flags = fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | (offset === 0 ? fs.constants.O_CREAT | fs.constants.O_EXCL : 0);
+  const file = fs.openSync(part, flags, 0o600);
+  try {
+    const state = fs.fstatSync(file);
+    if (!state.isFile() || state.nlink !== 1 || state.size !== offset) throw new Error("全托管文件分块顺序已变化。");
+    if (fs.writeSync(file, bytes, 0, bytes.length, offset) !== bytes.length) throw new Error("全托管文件未完整写入。");
+  } finally { fs.closeSync(file); }
+  if (final) {
+    fs.linkSync(part, target);
+    fs.unlinkSync(part);
+  }
+  return { ok: true, offset: offset + bytes.length };
+}
+
+function handleCrossBorderMedia(action, req) {
+  const parent = fs.realpathSync(os.tmpdir());
+  if (action === "openCrossBorderMedia") {
+    const root = fs.mkdtempSync(path.join(parent, "pagelens-cross-border-"));
+    return { ok: true, root, folder: path.basename(root) };
+  }
+  if (!/^pagelens-cross-border-[A-Za-z0-9]{6}$/u.test(req.folder || "")) {
+    throw Error("无效的派单素材临时目录。");
+  }
+  const root = path.join(parent, req.folder);
+  if (!fs.existsSync(root)) return { ok: true };
+  if (fs.realpathSync(root) !== root) throw Error("派单素材目录不能是符号链接。");
+  fs.rmSync(root, { recursive: true });
+  return { ok: true };
+}
+
 export function handleFs(req) {
   const action = String(req?.action || "").trim();
   const agentScope = req?.scope === "agent";
@@ -312,9 +355,14 @@ export function handleFs(req) {
       const { folder, expectedPath, offset, revision, asset } = req;
       return readProductSizeChartChunk({ root: resolveAbs(req.root), folder, expectedPath, offset, revision, asset });
     }
-    if (agentScope && ["writeText", "deleteFile", "ensureDir", "claimInboxJob"].includes(action)) {
+    if (agentScope && ["writeText", "deleteFile", "ensureDir", "claimInboxJob", "writeHostedFile"].includes(action)) {
       return { ok: false, op: "fs", action, error: "已拦截：agent 不能通过此接口写文件。" };
     }
+    if (action === "openCrossBorderMedia" || action === "closeCrossBorderMedia") {
+      if (agentScope) throw Error("只能由扩展派单执行器访问临时素材。");
+      return handleCrossBorderMedia(action, req);
+    }
+    if (action === "writeHostedFile") return writeHostedFile(req);
     if (action === "stat") {
       const abs = resolveAbs(req.path);
       if (!fs.existsSync(abs)) return { ok: false, op: "fs", action, error: `路径不存在：${abs}` };

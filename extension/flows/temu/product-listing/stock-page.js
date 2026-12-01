@@ -76,9 +76,30 @@ export async function temuStockPage({ href, kind, key, value, rows, warehouse })
   }
 
   function listingStock(cell) {
-    const display = cell && unique([...cell.querySelectorAll('span[class^="sku-stock-input_stockView__"]')].filter(visible));
-    const current = clean(display?.textContent);
-    return numeric(current) ? current : undefined;
+    if (!cell) return null;
+    const named = [...cell.querySelectorAll('[class*="sku-stock-input_stockView__"]')].filter(visible);
+    let display = unique(named);
+    if (!named.length) {
+      const edit = unique([...cell.querySelectorAll('svg[data-testid="beast-core-icon-edit"]')].filter(visible));
+      if (!edit) return null;
+      // The editable summary also renders as <div><span>0</span><svg …/></div>.
+      const sibling = unique([...edit.parentElement.children].filter(node => node !== edit && visible(node)));
+      if (!sibling?.matches("span") || sibling.childElementCount ||
+          [...edit.parentElement.childNodes].some(node => node.nodeType === Node.TEXT_NODE && clean(node.textContent))) return null;
+      display = sibling;
+    }
+    if (!display) return null;
+    const current = clean(display.textContent);
+    if (numeric(current)) return { value: current, source: "listing" };
+    if (!["", "-", "—"].includes(current)) return null;
+    const td = cell.closest("td");
+    const table = td?.closest("table");
+    if (!table) return null;
+    const stockHeader = unique(headerCells(table).filter(header => header.colSpan === 1 && visible(header) &&
+      /^库存\s*\(/u.test(clean(header.textContent)) && /未填写则默认为\s*0(?:\D|$)/u.test(clean(header.textContent))));
+    if (!stockHeader) return null;
+    const row = tableRows(table).find(entry => entry.row === td.parentElement);
+    return row?.cells[columnIndex(table, stockHeader)] === td ? { value: "0", source: "platform-default" } : null;
   }
 
   function modalTargets(dialog, requested) {
@@ -136,12 +157,13 @@ export async function temuStockPage({ href, kind, key, value, rows, warehouse })
   if (!validKey(key)) return fail("VALUE_INVALID", "未提供唯一的 SKU 标识。");
   const cell = listingCell(key);
   if (!cell) return fail("SKU_STOCK_CONTROL_MISSING", "未找到当前 SKU 的库存列。");
-  if (kind === "inspect") return { ok: true, value: listingStock(cell) };
-  const batch = kind === "write-batch";
+  if (kind === "inspect") return { ok: true, ...listingStock(cell) };
+  const inspectRows = kind === "inspect-rows";
+  const batch = kind === "write-batch" || inspectRows;
   const changes = kind === "write" ? [{ key, value }] : rows;
   if ((!batch && kind !== "write") || !Array.isArray(changes) || changes[0]?.key !== key ||
       changes.some(request => !validKey(request?.key) || !numeric(request.value) ||
-        batch && (!Array.isArray(request.labels) || !request.labels.length ||
+        batch && (!Array.isArray(request.labels) || (changes.length > 1 && !request.labels.length) ||
           request.labels.some(label => typeof label !== "string" || !clean(label)))) ||
       new Set(changes.map(request => request.key)).size !== changes.length) {
     return fail("VALUE_INVALID", "请提供无重复、数量为非负整数的 SKU 库存。");
@@ -149,18 +171,37 @@ export async function temuStockPage({ href, kind, key, value, rows, warehouse })
   const requested = changes.map(({ key, value, labels }) => ({ key, value: Number(value), labels: new Set(labels?.map(labelKey)) }));
   if (requested.some(request => !listingCell(request.key))) return fail("SKU_STOCK_CONTROL_MISSING", "有 SKU 库存列无法核对。");
   const readback = () => {
-    const values = requested.map(request => [request.key, listingStock(listingCell(request.key))]);
-    return values.every(([, amount], index) => amount != null && Number(amount) === requested[index].value)
-      ? Object.fromEntries(values) : null;
+    const entries = requested.map(request => [request.key, listingStock(listingCell(request.key))]);
+    if (!entries.every(([, stock], index) => stock && Number(stock.value) === requested[index].value)) return null;
+    return { values: Object.fromEntries(entries.map(([key, stock]) => [key, stock.value])),
+      defaultedKeys: entries.flatMap(([key, stock]) => stock.source === "platform-default" ? [key] : []) };
   };
   const success = (status, values) => ({ ok: true, status, ...(batch ? { values } : { value: values[key] }) });
   const alreadySet = readback();
-  if (alreadySet) return success("unchanged", alreadySet);
+  if (alreadySet) return { ...success("unchanged", alreadySet.values), defaultedKeys: alreadySet.defaultedKeys };
 
-  const trigger = unique([...cell.querySelectorAll('svg[data-testid="beast-core-icon-edit"]')].filter(enabled));
-  if (!trigger) return fail("SKU_STOCK_CONTROL_MISSING", "未找到当前 SKU 唯一的库存编辑入口。");
-  trigger.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
-  const dialog = await waitFor(activeStock);
+  async function openStock() {
+    if (!onPage() || modals().length) return null;
+    const current = listingCell(key);
+    const trigger = current && unique([...current.querySelectorAll('svg[data-testid="beast-core-icon-edit"]')].filter(enabled));
+    if (!trigger) return null;
+    trigger.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+    return await waitFor(activeStock);
+  }
+  function storedValues(plan) {
+    if (!plan) return null;
+    const values = requested.map(({ key }) => [key, plan.get(key)?.value]);
+    return values.every(([, amount], index) => numeric(amount) && Number(amount) === requested[index].value)
+      ? Object.fromEntries(values) : null;
+  }
+  async function closeStock(dialog) {
+    if (!onPage() || !onlyStock(dialog) || activeStock() !== dialog) return false;
+    const cancel = action(dialog, "取消");
+    if (!cancel) return false;
+    cancel.click();
+    return Boolean(await waitFor(() => !modals().length));
+  }
+  const dialog = await openStock();
   if (!onlyStock(dialog)) return modals().length ? fail("MODAL_BLOCKED", "当前页弹窗已变化。")
     : fail("SKU_STOCK_CONTROL_MISSING", "未能打开当前 SKU 的填写库存弹窗。");
   let sent = false;
@@ -168,6 +209,15 @@ export async function temuStockPage({ href, kind, key, value, rows, warehouse })
     const targets = () => onlyStock(dialog) && activeStock() === dialog ? modalTargets(dialog, requested) : null;
     let plan = await waitFor(targets);
     if (!plan) return fail("SKU_STOCK_WAREHOUSE_REQUIRED", "无法逐一核对弹窗中的所有 SKU 与发货仓，库存未更改。");
+    const stored = storedValues(plan);
+    if (stored || inspectRows) {
+      const values = stored ?? Object.fromEntries(requested.map(({ key }) => {
+        const current = plan.get(key)?.value;
+        return [key, numeric(current) ? current : null];
+      }));
+      if (!await closeStock(dialog)) return fail("MODAL_BLOCKED", "核对发货仓后未能关闭库存弹窗。");
+      return success(stored ? "unchanged" : "inspected", values);
+    }
     for (const request of requested) {
       if (!onPage() || !onlyStock(dialog) || activeStock() !== dialog) {
         return fail("SKU_QUANTITY_UNVERIFIED", "填写时 SKU 或发货仓已变化。");
@@ -198,9 +248,17 @@ export async function temuStockPage({ href, kind, key, value, rows, warehouse })
     sent = true;
     confirm.click();
     const verified = await waitFor(() => !modals().length && readback());
-    return verified ? success("verified", verified)
-      : fail("SKU_QUANTITY_UNVERIFIED", "库存确认后，部分 SKU 未回显指定数量。");
+    if (verified) return { ...success("verified", verified.values), defaultedKeys: verified.defaultedKeys };
+    // Some summary cells omit quantities. A dash is never evidence of zero;
+    // re-open the confirmed warehouse grid once and read the actual inputs.
+    const verificationDialog = await openStock();
+    if (onlyStock(verificationDialog)) {
+      const persisted = await waitFor(() => onlyStock(verificationDialog) && activeStock() === verificationDialog &&
+        storedValues(modalTargets(verificationDialog, requested)));
+      if (await closeStock(verificationDialog) && persisted) return success("verified", persisted);
+    }
+    return fail("SKU_QUANTITY_UNVERIFIED", "库存确认后，未能从商品表格或发货仓核对全部 SKU 数量。");
   } finally {
-    if (!sent && onPage() && onlyStock(dialog) && activeStock() === dialog) action(dialog, "取消")?.click();
+    if (!sent && onPage() && onlyStock(dialog) && activeStock() === dialog) await closeStock(dialog);
   }
 }

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { JSDOM } from "jsdom";
 import { PRESETS, isModelReady, normalizeSettings, resolveModel } from "../lib/storage.js";
-import { createSettingsPage } from "../sidepanel/settings-page.js";
+import { createSettingsPage, settingsFormPatch } from "../sidepanel/settings-page.js";
 import {
   addProviderModel,
   enabledModelOptions,
@@ -285,6 +285,22 @@ assert.equal(mmProviderDeleted.multimodalRef, null, "deleting referenced provide
 
 assert.equal(multimodalSlotFromRef(proxyCatalog, { providerId: "missing", modelId: "x" }), null);
 
+// A general save in another window cannot undo an already persisted vision selection.
+const staleForm = { ...mmBound, multimodalRef: null, multimodal: { model: "doubao-seedream-5-0" }, multimodalSameAsText: true };
+const otherWindowSave = { ...mmBound, ...settingsFormPatch(staleForm, null) };
+assert.deepEqual(otherWindowSave.multimodal, mmBound.multimodal);
+assert.deepEqual(otherWindowSave.multimodalRef, mmBound.multimodalRef);
+assert.equal(otherWindowSave.multimodalSameAsText, false);
+const manualVision = { multimodalRef: null, multimodalSameAsText: false, multimodal: { model: "ep-custom-vision" } };
+const explicitSave = { ...mmBound, ...settingsFormPatch(staleForm, manualVision) };
+assert.deepEqual(explicitSave.multimodal, manualVision.multimodal);
+assert.equal(explicitSave.multimodalRef, null);
+
+const imageOnlyProvider = normalizeProvider({ id: "ark", models: [
+  { id: "doubao-seedream-5-0-flash", enabled: true }, { id: "gpt-image-1", enabled: true },
+] });
+assert.equal(pickSuggestedMultimodalRef([imageOnlyProvider]), null);
+
 // Settings page UI: multimodal model dropdown hides manual #mm-fields unless __custom__ is selected
 {
   const html = await readFile(new URL("../sidepanel/index.html", import.meta.url), "utf8");
@@ -332,6 +348,19 @@ assert.equal(multimodalSlotFromRef(proxyCatalog, { providerId: "missing", modelI
     mmSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
     assert.equal(mmSelect.value, "openai-key::gpt-4o-mini");
     assert.equal(mmFields.hidden, true, "manual form hides again after selecting a provider model");
+
+    currentSettings = normalizeSettings({
+      ...currentSettings, textProviders: [...proxyCatalog, imageOnlyProvider],
+      multimodalRef: { providerId: "ark", modelId: "doubao-seedream-5-0-flash" },
+    });
+    page.render();
+    assert.ok([...root.querySelector("#settings-text-model").options].some((o) => o.value === "ark::doubao-seedream-5-0-flash"));
+    assert.equal([...mmSelect.options].some((o) => o.value.startsWith("ark::")), false);
+    assert.equal(mmSelect.value, "");
+    assert.match(mmSelect.selectedOptions[0].text, /仅支持生图/);
+    mmSelect.value = "proxy-p1::kimi-k3";
+    mmSelect.dispatchEvent(new dom.window.Event("change", { bubbles: true }));
+    assert.equal(currentSettings.multimodal.model, "kimi-k3");
 
     currentSettings = { ...currentSettings, multimodalSameAsText: true };
     page.refreshModels();

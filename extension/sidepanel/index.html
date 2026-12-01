@@ -13,6 +13,7 @@
   <link rel="stylesheet" href="product-capture.css" />
   <link rel="stylesheet" href="../flows/shein/product-listing/sidepanel/listing-panel.css" />
   <link rel="stylesheet" href="../flows/temu/pod/panel.css" />
+  <link rel="stylesheet" href="../flows/temu/hosted/panel.css" />
   <link rel="stylesheet" href="temu-listing.css" />
   <link rel="stylesheet" href="../flows/shopee/marketing-panel.css" />
   <link rel="stylesheet" href="../vendor/katex/katex.min.css" />
@@ -506,7 +507,7 @@
                 <label class="field">服务地址<input id="jev-url" type="url" spellcheck="false" placeholder="https://api.typesafe.ai/v1/systemone" /></label>
                 <p class="hint">启用后，参与判断的上下文会发送至配置的服务。</p>
                 <div class="row" style="margin-top:8px">
-                  <button class="compact secondary" type="button" id="btn-jev-test">测试连接</button>
+                  <button class="compact secondary" type="button" id="btn-jev-test">检查连接</button>
                   <span class="status" id="jev-test-status" role="status"></span>
                 </div>
               </details>
@@ -646,7 +647,7 @@
                     <div class="row-btns" style="margin-top:6px">
                       <button class="compact secondary" type="button" id="btn-native-copy-id">复制扩展 ID</button>
                       <button class="compact secondary" type="button" id="btn-native-copy-install">复制安装命令</button>
-                      <button class="compact secondary" type="button" id="btn-native-test">测试 host</button>
+                      <button class="compact secondary" type="button" id="btn-native-test">检查本地连接</button>
                       <span class="status" id="native-host-status"></span>
                     </div>
                   </details>
@@ -701,6 +702,33 @@
                 </div>
 
                 <div class="divider"></div>
+                <section id="block-cross-border-worker">
+                  <h4>跨境 Bot 派单</h4>
+                  <p class="status" role="status" data-cross-border="status">未连接</p>
+                  <div data-cross-border="login">
+                    <p class="hint">从跨境 Bot 获取设备配对码。连接后，插件执行该 Bot 派发的读取和已确认刊登任务。</p>
+                    <label class="field">派单地址<input type="url" data-cross-border="url" spellcheck="false" placeholder="https://…/api/worker" /></label>
+                    <label class="field">设备名称<input type="text" data-cross-border="name" value="本机 Chrome" maxlength="60" /></label>
+                    <label class="field">一次性配对码<input type="text" data-cross-border="code" autocomplete="off" maxlength="160" /></label>
+                    <label class="field">允许读取的其他素材站点（每行一个 HTTPS 源）
+                      <textarea rows="2" data-cross-border="media" spellcheck="false" placeholder="https://assets.example.com"></textarea></label>
+                    <button class="compact" type="button" data-cross-border="pair">配对</button>
+                  </div>
+                  <div class="row-btns" data-cross-border="controls" hidden>
+                    <button class="compact" type="button" data-cross-border="poll">立即接收任务</button>
+                    <button class="compact secondary" type="button" data-cross-border="disconnect">断开连接</button>
+                  </div>
+                  <div class="row-btns" aria-label="按需授权">
+                    <button class="compact secondary" type="button" data-cross-border-access="fangguo">方果</button>
+                    <button class="compact secondary" type="button" data-cross-border-access="temu">Temu</button>
+                    <button class="compact secondary" type="button" data-cross-border-access="shopee">Shopee</button>
+                    <button class="compact secondary" type="button" data-cross-border-access="tencent">腾讯文档</button>
+                    <button class="compact secondary" type="button" data-cross-border-access="native">本机素材处理</button>
+                  </div>
+                  <p class="status" role="status" data-cross-border="access-status"></p>
+                </section>
+                <div class="divider"></div>
+
                 <h4>新建 token</h4>
                 <label class="field">名称（如 cursor、claude-code）
                   <input type="text" id="agent-token-name" maxlength="40" placeholder="cursor" spellcheck="false" />
@@ -832,7 +860,7 @@
                       <input id="langfuse-env" type="text" spellcheck="false" placeholder="development" />
                     </label>
                     <div class="row" style="margin-top:8px">
-                      <button type="button" class="compact secondary" id="btn-langfuse-test">测试连接</button>
+                      <button type="button" class="compact secondary" id="btn-langfuse-test">检查连接</button>
                       <span class="status" id="langfuse-status" role="status"></span>
                     </div>
                   </div>
@@ -1060,7 +1088,7 @@
         </div>
       </details>
       <details>
-        <summary>新增表单试填</summary>
+        <summary>填写新增表单</summary>
         <div class="shopee-marketing-links">
           <a data-marketing-path="/portal/marketing/discount/create" target="_blank" rel="noopener">折扣活动</a>
           <a data-marketing-path="/portal/marketing/global-discount/create" target="_blank" rel="noopener">全球商品折扣</a>
@@ -1071,7 +1099,7 @@
     </nav>
     <div class="shopee-marketing-actions">
       <button type="button" class="primary" id="shopee-marketing-read">读取并整理</button>
-      <button type="button" class="secondary" id="shopee-marketing-inspect">探测试填表单</button>
+      <button type="button" class="secondary" id="shopee-marketing-inspect">读取当前表单</button>
       <button type="button" class="secondary" id="shopee-marketing-stop" hidden>停止</button>
     </div>
     <div class="shopee-marketing-options">
@@ -1100,18 +1128,18 @@
     </section>
     <section id="shopee-marketing-preview" class="shopee-marketing-section" aria-labelledby="shopee-marketing-preview-title" hidden>
       <div class="shopee-marketing-section-heading">
-        <h3 id="shopee-marketing-preview-title">表单试填</h3>
-        <button type="button" class="secondary mini" id="shopee-marketing-sample" hidden>载入演示数据</button>
+        <h3 id="shopee-marketing-preview-title">填写表单</h3>
+        <button type="button" class="secondary mini" id="shopee-marketing-sample" hidden>载入样例数据</button>
       </div>
-      <p class="shopee-marketing-hint">适用于新增表单，试填后停在当前页面。</p>
+      <p class="shopee-marketing-hint">适用于新增表单，填写后保留当前页面供核对。</p>
       <form id="shopee-marketing-trial">
         <div id="shopee-marketing-fields" class="shopee-marketing-fields"></div>
         <details class="shopee-marketing-json-input">
-          <summary>以 JSON 覆盖本次试填值</summary>
+          <summary>用 JSON 替换本次填写内容</summary>
           <label for="shopee-marketing-trial-json">使用下方列出的字段名</label>
           <textarea id="shopee-marketing-trial-json" rows="3" spellcheck="false" placeholder="{}"></textarea>
         </details>
-        <button type="submit" class="primary" id="shopee-marketing-run">开始试填</button>
+        <button type="submit" class="primary" id="shopee-marketing-run">开始填写</button>
       </form>
       <div id="shopee-marketing-receipt" class="shopee-marketing-receipt" hidden></div>
     </section>

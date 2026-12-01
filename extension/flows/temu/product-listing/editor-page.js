@@ -10,8 +10,9 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
   const control = 'input,textarea,select,[contenteditable="true"],[contenteditable="plaintext-only"]';
   const labels = 'label,[data-field-label],[class*="Form_itemLabelContent_"],[class*="STF_label_"]';
   const formItem = '[data-testid="beast-core-form-item"],[class*="Form_item_"]';
+  const requiredMarker = '[class*="Form_itemRequired_"],[class*="Form_required"],[class*="itemLabelRequired"],[data-required="true"]';
   const modals = 'dialog[open],[role="alertdialog"],[aria-modal="true"],[data-testid="beast-core-modal-container"]';
-  const csselect = '[class*="ST_outerWrapper_"],[role="combobox"],[aria-haspopup="listbox"],[class*="colour-spec-select_colorSpecSelect__"]';
+  const csselect = '[data-testid="beast-core-select"],[class*="ST_outerWrapper_"],[role="combobox"],[aria-haspopup="listbox"],[class*="colour-spec-select_colorSpecSelect__"]';
   const root = document.getElementById("page_container_id");
   const blocked = () => [...document.querySelectorAll(modals)].some(visible);
   const ready = () => scope() && root && visible(root) && !blocked();
@@ -87,6 +88,28 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
     return new Map(titles.filter(([, input]) => titles.filter(([, other]) => other === input).length === 1));
   }
 
+  const propertyItem = '[id^="productProperties["],[class*="product-property_propertyItem__"]';
+  const markerSelector = '[class*="Form_itemRequired_"],[class*="Form_required"],[class*="itemLabelRequired"],[data-required="true"]';
+  const nativeInputs = item => [...item.querySelectorAll(control)].filter(el => visible(el) &&
+    !el.matches('[type="hidden"],:disabled') && !el.closest(csselect));
+  function propertyLabel(item) {
+    return item && [...new Set([...item.querySelectorAll(labels)].filter(el => visible(el) &&
+      !el.querySelector(control)).map(el => translated(el.textContent)).filter(Boolean))];
+  }
+  function signedRequired(item) {
+    return item && [...item.querySelectorAll(markerSelector)].some(el => el.getClientRects().length &&
+      !el.closest('[hidden],[inert]') && getComputedStyle(el).visibility !== "hidden");
+  }
+  function singleProperty(input) {
+    const item = input.closest(propertyItem);
+    if (!item || item.querySelector('table') || input.closest(csselect) || !root.contains(item)) return null;
+    const inputs = nativeInputs(item);
+    const names = propertyLabel(item);
+    if (inputs.length !== 1 || inputs[0] !== input || names.length !== 1) return null;
+    const id = isStable(item.id) && document.querySelectorAll(`[id="${item.id}"]`).length === 1 ? item.id : "temu-property:" + names[0];
+    return { key: id, label: names[0], required: signedRequired(item) };
+  }
+
   function holderFor(input) {
     let closest = null;
     for (let node = input, depth = 0; node && node !== root && depth < 12; node = node.parentElement, depth++) {
@@ -132,13 +155,14 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
 
   function fromField(input, titleKey) {
     const holder = holderFor(input);
-    const id = titleKey || holder?.id;
+    const property = !titleKey && singleProperty(input);
+    const id = titleKey || property?.key || holder?.id;
     if (!id || !titleKey && Object.hasOwn(titleLabels, id) || input.matches(':disabled,[readonly]') ||
         input.closest('[aria-disabled="true"],[aria-readonly="true"]')) return null;
     const section = input.closest(formItem);
     const sku = skuId(id);
     if (sku && input.closest('[data-placeholder="true"],[class*="skeleton" i]')) return null;
-    const label = names[id] || shipping[sku?.[2]] || skuNames[sku?.[2]] ||
+    const label = property?.label || names[id] || shipping[sku?.[2]] || skuNames[sku?.[2]] ||
       (sku?.[2]?.startsWith("siteSupplierPriceMap.") ? "申报价格（CNY）" : "") ||
       (/^productSkcList\[\d+\]\.extCode$/u.test(id) ? "颜色货号" : "") || nearby(input);
     let fieldKind;
@@ -146,19 +170,25 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
     else if (input.type === "checkbox" || input.type === "radio") fieldKind = input.type;
     else if (input.isContentEditable || input.matches('textarea,input[type="text"],input[type="number"],input[type="url"],input:not([type])')) fieldKind = "text";
     if (!fieldKind || input.closest(csselect) || !label || /密码|验证码|password|captcha|otp/iu.test(label)) return null;
-    const required = Boolean(titleKey || input.required || input.getAttribute("aria-required") === "true" ||
+    const required = Boolean(titleKey || property?.required || input.required || input.getAttribute("aria-required") === "true" ||
       shipping[sku?.[2]] || sku?.[2]?.startsWith("siteSupplierPriceMap.") ||
-      /^[*＊]/u.test(label) || section?.querySelector('[class*="Form_required"],[class*="itemLabelRequired"],[data-required="true"]'));
+      /^[*＊]/u.test(label) || [holder, section].some(area => area && (
+        area.matches('[aria-required="true"],[data-required="true"]') ||
+        [...area.querySelectorAll(control)].filter(visible).length === 1 &&
+        [...area.querySelectorAll(requiredMarker)].some(marker => marker.getClientRects().length &&
+          !marker.closest('[hidden],[inert]') && getComputedStyle(marker).visibility !== "hidden"))));
     const options = fieldKind === "select" ? [...input.options].filter(option => option.value && !option.disabled &&
       !option.closest("optgroup[disabled]")).map(option => ({ label: clean(option.textContent), value: option.value })) : [];
     const constraint = (attr) => input.hasAttribute(attr) && input.getAttribute(attr) !== "" && Number.isFinite(Number(input.getAttribute(attr)))
       ? Number(input.getAttribute(attr)) : undefined;
+    const box = input.getBoundingClientRect();
     return {
       input, field: {
         key: id, label: translated(label), kind: fieldKind, required,
         value: fieldKind === "checkbox" || fieldKind === "radio" ? input.checked :
           input.isContentEditable ? input.textContent : input.value,
         options, min: constraint("min"), max: constraint("max"), maxLength: constraint("maxlength"),
+        ...(box.width && box.height && { position: [box.top, box.left] }),
         ...(sku && { skuGroup: sku[1], skuMember: sku[2], rowLabels: rowLabelSet(holder) }),
       },
     };
@@ -175,6 +205,11 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       const title = resolveTitles().get(id);
       return title && fromField(title, id);
     }
+    if (id.startsWith("temu-property:")) {
+      const matches = [...root.querySelectorAll(control)].filter(visibleField)
+        .map(input => fromField(input)).filter(entry => entry?.field.key === id);
+      return matches.length === 1 ? matches[0] : null;
+    }
     const holder = document.getElementById(id);
     if (!holder || !root.contains(holder)) return null;
     const inputs = holder.matches(control) ? [holder] : [...holder.querySelectorAll(control)];
@@ -182,14 +217,14 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
     return matches.length === 1 ? matches[0] : null;
   };
   function validation(entries, media) {
-    const errors = root.querySelectorAll('[aria-invalid="true"],[data-invalid="true"],[data-testid*="error"],[role="alert"],[class*="Form_error_"],[class*="itemError_"]');
+    const marker = '[aria-invalid="true"],[data-invalid="true"],[data-testid*="error"],[role="alert"],[class*="Form_error_"],[class*="itemError_"],[data-testid="beast-core-select-header"][data-status="error"],[data-testid="beast-core-input"][data-status="error"]';
+    const wording = /请(?:输入|填写|选择|上传|补充|检查).+|必填|非空|不能为?空|不可为?空|不能为0|未填写|超出|有误|格式不正确|不符合|不合法|must be|required|out of range|invalid|please (?:enter|select|upload).+/iu;
+    const errors = [...root.querySelectorAll(marker)];
     const notifications = [...document.querySelectorAll('[role="alert"],[data-testid*="toast"],[class*="Toast_content"]')]
       .filter(el => /失败|错误|未成功|有误|超出|没有权限|error|failed|invalid/iu.test(clean(el.textContent)));
-    const present = [...new Set([...errors, ...notifications])].filter(visible);
-    if (!present.length) return [];
-
     const owners = entries.map(({ input, field }) => ({
       input, holder: holderFor(input) || input, key: field.key, label: field.label, kind: field.kind,
+      ...(field.skuGroup != null && { rowLabels: field.rowLabels }),
     }));
     // The dropdown adapter reads these controls separately. Use only unique platform attribute IDs to associate their errors.
     for (const holder of root.querySelectorAll('[id^="productProperties"]')) {
@@ -204,27 +239,91 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       const holder = document.getElementById(upload.key);
       if (holder && root.contains(holder)) {
         const label = upload.variant ? `${upload.variant}规格图` : uploadLabels[upload.role];
-        owners.push({ holder, key: upload.key, label, kind: "upload" });
+        owners.push({ holder, key: upload.key, label, kind: "upload", rowLabels: upload.rowLabels });
       }
     }
-    const referenceIds = input => [input?.getAttribute("aria-describedby"), input?.getAttribute("aria-errormessage")]
-      .filter(Boolean).flatMap(value => value.split(/\s+/u));
-    const rows = present.map(error => {
-      const item = error.closest(formItem);
-      const direct = owners.filter(({ input }) => input === error || error.id && referenceIds(input).includes(error.id));
-      const local = direct.length || !root.contains(error) ? direct : owners.filter(({ input, holder }) =>
-        holder.contains(error) || error.contains(input || holder) || item && (input || holder).closest(formItem) === item);
-      const owner = local.length === 1 ? local[0] : null;
-      const detail = owner && (owner.input === error || owner.holder === error) ?
-        referenceIds(owner.input).map(id => document.getElementById(id)).filter(el => visible(el) && root.contains(el))
-          .map(el => clean(el.textContent, 160)).find(Boolean) : "";
-      const message = detail || (!error.matches(control) ? clean(error.textContent, 160) : "") ||
-        clean(error.getAttribute("aria-label"), 160) || (owner ? "当前控件校验未通过" : nearby(error));
-      return message ? {
-        ...(owner && { key: owner.key, ...(owner.label && { label: translated(owner.label) }), kind: owner.kind }), message,
-      } : null;
-    }).filter(Boolean);
-    return [...new Map(rows.map(row => [JSON.stringify([row.key, row.message]), row])).values()].slice(0, 35);
+    const within = node => node.closest('td,[role="cell"]') || node.closest(formItem);
+    const scopes = new Map();
+    for (const owner of owners) {
+      owner.scope = within(owner.input || owner.holder) || owner.holder;
+      owner.references = [owner.input?.getAttribute("aria-describedby"), owner.input?.getAttribute("aria-errormessage")]
+        .filter(Boolean).flatMap(value => value.split(/\s+/u));
+      const list = scopes.get(owner.scope) || [];
+      list.push(owner);
+      scopes.set(owner.scope, list);
+    }
+    const only = options => options.length === 1 ? options[0] : null;
+    const ownerFor = error => {
+      const direct = owners.filter(owner => owner.input === error || error.id && owner.references.includes(error.id));
+      if (direct.length) return only(direct);
+      if (!root.contains(error)) return null;
+      const contained = owners.filter(({ holder }) => holder.contains(error));
+      if (contained.length) return only(contained);
+      return only(scopes.get(within(error)) || []);
+    };
+    const scopedMessage = "当前控件校验未通过";
+    const findings = [];
+    function add(owner, message) {
+      if (!message) return;
+      findings.push({
+        ...(owner && { key: owner.key, ...(owner.label && { label: translated(owner.label) }), kind: owner.kind,
+          ...(owner.rowLabels?.length && { rowLabels: owner.rowLabels }) }),
+        message,
+      });
+    }
+    for (const error of new Set([...errors, ...notifications])) {
+      if (!visible(error)) continue;
+      const owner = ownerFor(error);
+      const controlStatus = error.matches('[data-status="error"]');
+      const errorReferences = owner?.input?.getAttribute("aria-errormessage")?.split(/\s+/u) || [];
+      const detail = owner && (owner.input === error || owner.holder === error || controlStatus) &&
+        owner.references.map(id => document.getElementById(id)).filter(el => visible(el) && root.contains(el))
+          .filter(el => el.matches(marker) || errorReferences.includes(el.id) || wording.test(clean(el.textContent)))
+          .map(el => clean(el.textContent, 160)).find(Boolean);
+      add(owner, detail || (!controlStatus && !error.matches(control) ? clean(error.textContent, 160) : "") ||
+        clean(error.getAttribute("aria-label"), 160) || (owner ? scopedMessage : nearby(error)));
+    }
+
+    const styles = new Map();
+    const style = node => {
+      if (!styles.has(node)) styles.set(node, getComputedStyle(node));
+      return styles.get(node);
+    };
+    const red = color => {
+      const [r = 0, g = r, b = r, opacity = 1] = color?.match(/\d+(?:\.\d+)?/gu)?.map(Number) || [];
+      return opacity > 0 && r >= 150 && r > g + 65 && r > b + 65;
+    };
+    const foreign = labels + ',[role="listbox"],[role="option"],[role="tooltip"]';
+    for (const area of scopes.keys()) {
+      for (const node of area.querySelectorAll("p,small,span,div")) {
+        if (node.matches(marker) || node.closest(foreign)) continue;
+        const text = clean([...node.childNodes].filter(child => child.nodeType === 3).map(child => child.nodeValue).join(" "), 160);
+        if (!wording.test(text)) continue;
+        const owner = ownerFor(node);
+        if (owner && visible(node) && red(style(node).color)) add(owner, text);
+      }
+    }
+    for (const owner of owners) {
+      const input = owner.input;
+      if (input?.value && input.willValidate && !input.validity.valid) {
+        add(owner, clean(input.validationMessage, 160) || scopedMessage);
+      }
+      const singleField = scopes.get(owner.scope).length === 1;
+      for (let node = input || owner.holder; node && owner.scope.contains(node); node = node.parentElement) {
+        if ((!singleField && !owner.holder.contains(node)) || node.contains(document.activeElement)) continue;
+        const computed = style(node);
+        if (["Top", "Right", "Bottom", "Left"].some(side => red(computed[`border${side}Color`]) &&
+            !["none", "hidden"].includes(computed[`border${side}Style`]) &&
+            Number.parseFloat(computed[`border${side}Width`]) > 0)) {
+          add(owner, scopedMessage);
+          break;
+        }
+      }
+    }
+    const described = new Set(findings.filter(row => row.key && row.message !== scopedMessage).map(row => row.key));
+    const distinct = new Map(findings.filter(row => row.message !== scopedMessage || !described.has(row.key))
+      .map(row => [JSON.stringify([row.key, row.message]), row]));
+    return [...distinct.values()].slice(0, 35);
   }
 
   function uploads() {
@@ -308,6 +407,30 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
     for (const { field: { key } } of entries) counts.set(key, (counts.get(key) || 0) + 1);
     const uniqueFields = entries.filter(({ field }) => counts.get(field.key) === 1);
     const list = uniqueFields.map(({ field }) => field);
+    // Account for visible red-star native attributes even when unusual markup prevents safe binding.
+    const covered = new Set(uniqueFields.map(entry => entry.input));
+    const unsupported = [];
+    let compositionRequired = false;
+    let liningCompositionRequired = false;
+    const items = new Set([...root.querySelectorAll(markerSelector)].map(marker => marker.closest(propertyItem)).filter(Boolean));
+    for (const item of items) {
+      if (!signedRequired(item)) continue;
+      const names = propertyLabel(item);
+      if (item.querySelector("table") && (names.some(name => /^成分(?:\s*Composition)?$/iu.test(name)) ||
+          !names.length && item.id === "productProperties[15]")) {
+        compositionRequired = true;
+        continue;
+      }
+      if (item.querySelector("table") && (names.some(name => /^里衬成分(?:\s*Lining Ingredients)?$/iu.test(name)) ||
+          !names.length && item.id === "productProperties[6547]")) {
+        liningCompositionRequired = true;
+        continue;
+      }
+      const unbound = nativeInputs(item).filter(input => !covered.has(input));
+      if (!unbound.length) continue;
+      unsupported.push({ label: names.length === 1 ? names[0] : "未识别的必填商品属性", kind: "attribute",
+        required: true, valuePresent: unbound.some(input => input.value === "") ? false : null });
+    }
     const rows = new Map();
     for (const { input, field } of uniqueFields) {
       if (!field.skuGroup || !/^(?:siteSupplierPriceMap\.[\w-]+|stock|quantity)$/u.test(field.skuMember) ||
@@ -320,7 +443,7 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       visible(button) && /^\+?\s*添加尺码表$/u.test(clean(button.textContent)));
     const media = uploads();
     const findings = validation(uniqueFields, media);
-    return { ok: true, fields: list.slice(0, 400), skuRows, uploads: media, validation: findings,
+    return { ok: true, fields: list.slice(0, 400), unsupported, compositionRequired, liningCompositionRequired, skuRows, uploads: media, validation: findings,
       issues: [...new Set(findings.map(finding => finding.message))], hasApparelSizes,
       truncated: list.length > 400 };
   }

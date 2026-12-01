@@ -41,7 +41,10 @@ export async function planTemuServiceField(input, field, readOptions) {
   const requestedDays = service === shippingTime && !choice && /^\d+$/u.test(shipDays) ? Number(shipDays) : 0;
   const days = Number.isSafeInteger(requestedDays) && requestedDays > 0 ? requestedDays : 0;
   const existing = normalized(field.value);
-  if (!choice && !days && existing && !placeholder.test(existing)) return { kind: "keep" };
+  if (existing && !placeholder.test(existing) && (!choice && !days || existing === normalized(choice) ||
+      service === shippingTime && workdays(existing) != null && workdays(existing) === (workdays(choice) ?? days))) {
+    return { kind: "keep" };
+  }
 
   const live = await readOptions();
   if (!live?.ok) return { kind: "issue", code: live?.code || "SERVICE_OPTIONS_UNAVAILABLE",
