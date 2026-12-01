@@ -128,9 +128,9 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
   }
 
   async function openSource(id, section, { number, recordId } = {}) {
-    const isReport = !find("report-body").hidden;
+    const isReport = !dialog.open || !find("report-body").hidden;
     const status = !isReport ? showStatus : text => {
-      const node = article.querySelector("[data-daily-action-status]");
+      const node = (dialog.open ? article : chatReport).querySelector("[data-daily-action-status]");
       if (node) node.textContent = text;
     };
     try {
