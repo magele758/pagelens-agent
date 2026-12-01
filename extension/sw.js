@@ -12,7 +12,12 @@ import { AGENT_TASK_EVENTS, onAgentTaskEvent } from "./lib/agent/delegate.js";
 import { installWindowMail } from "./lib/window-mail.js";
 import { installDelegate } from "./lib/agent/delegate-sw.js";
 import { installAgentGateway } from "./lib/bridge/gateway.js";
+import { installCrossBorderWorker } from "./integrations/cross-border/worker.js";
+import { executeCrossBorderTask } from "./integrations/cross-border/task.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
+import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
+import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flows/daily-operations/runtime.js";
+import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
 
 applyOptionalLocalSettings().catch(() => {});
 installWindowMail(installDelegate());
@@ -20,8 +25,14 @@ onAgentTaskEvent((ev) => {
   if (ev.type === AGENT_TASK_EVENTS.FINISHED) completeHeadlessAgentPrompt().catch(() => {});
 });
 installAgentGateway(installBridge());
+installCrossBorderWorker({ execute: executeCrossBorderTask });
 installInboxConfirm();
 wireAgentInboxAlarm();
+chrome.alarms.onAlarm.addListener(onDailyAlarm);
+chrome.alarms.onAlarm.addListener(onHostedAlarm);
+chrome.tabs.onUpdated.addListener(onHostedTabUpdated);
+restoreDailyOperations().catch(() => {});
+restoreHosted().catch(() => {});
 syncAgentInboxAlarm().catch(() => {});
 // Kick once shortly after SW starts so agents do not wait a full alarm period (no-op when disabled).
 setTimeout(() => {
@@ -53,6 +64,23 @@ chrome.runtime.onStartup.addListener(() => {
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (typeof msg?.type === "string" && msg.type.startsWith("pl.hosted.")) {
+    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    handleHostedMessage(msg).then(value => sendResponse({ ok: true, value }),
+      error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (msg?.type === "pl.geekbi") {
+    handleGeekbiMessage(msg, _sender).then(value => sendResponse({ ok: true, value }),
+      error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (typeof msg?.type === "string" && msg.type.startsWith("pl.daily.")) {
+    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    handleDailyMessage(msg).then(value => sendResponse({ ok: true, value }),
+      error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (msg?.type === "pl.ptc.chooseDirectory") {
     if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
     chooseNativeProductDirectory().then(sendResponse, error => sendResponse({ ok: false, error: error.message }));

@@ -91,6 +91,16 @@ const busy = createCdp({
   idleMs: 0,
 });
 await assert.rejects(busy.send(9, "X"), /DevTools/);
+let detachedBorrowed = false;
+const restored = createCdp({
+  api: { ...api, attach: async () => { throw new Error("Already attached"); },
+    sendCommand: async (_target, method) => method === "Runtime.evaluate" ? { result: { value: 1 } } : {},
+    detach: async () => { detachedBorrowed = true; } },
+  idleMs: 0,
+});
+await restored.send(9, "Page.getLayoutMetrics");
+await restored.detach(9);
+assert.equal(detachedBorrowed, false, "a restored panel leaves the owning extension context's session attached");
 
 // ---- 工具 ----
 const tabsInfo = { 5: { id: 5, url: "https://a.example/", title: "A 页面" } };

@@ -17,11 +17,13 @@ const fit = "/products/shirt/shared/fit.jpg";
 const detail = "/products/shirt/details/front.jpg";
 const filename = path => path.split("/").at(-1).replace(/\.jpg$/u, "");
 
-async function listingFixture({ uploadError, writeError, permitted = true, automaticSelection = false } = {}) {
+async function listingFixture({ uploadError, writeError, permitted = true, automaticSelection = false, materialNames, trustedClickRequired = false } = {}) {
   let url = category;
   let documentId = "category-document";
   let selectedFile;
   let selected = [];
+  let clickToken;
+  const clickEvents = [];
   const events = [];
   const approvals = [];
   const actualUploads = [];
@@ -42,7 +44,7 @@ async function listingFixture({ uploadError, writeError, permitted = true, autom
       assert.equal(request.href, editor);
       assert.equal(request.kind, "upload-target");
       const gallery = slots.get(request.key) || [];
-      result = { ok: true, mode: "material", markers: gallery.length, images: gallery.map(card => card.src) };
+      result = { ok: true, mode: "material", markers: gallery.length, images: gallery.map(card => card.src.replace(/\/144x$/u, "")) };
     } else if (func === temuDecorationPage) {
       events.push(["decoration", request.kind, request]);
       assert.equal(request.href, editor);
@@ -61,13 +63,33 @@ async function listingFixture({ uploadError, writeError, permitted = true, autom
           assert.equal(key, "decoration-images");
           result = { ok: true, x: 103, y: 219 };
           break;
+        case "detail-click-target":
+          assert.equal(trustedClickRequired, true);
+          clickToken = request.gestureToken;
+          result = { ok: true, x: 104, y: 220 };
+          break;
         case "open":
-          assert.equal(request.trustedHover, key === "decoration-images");
+          if (trustedClickRequired && request.trustedHover) {
+            assert.equal(request.trustedClickAvailable, true);
+            result = { ok: false, code: "DETAIL_TRUSTED_CLICK_REQUIRED" };
+            break;
+          }
+          if (trustedClickRequired) {
+            assert.equal(request.gestureToken, clickToken);
+            assert.deepEqual(clickEvents, ["mouseMoved", "mousePressed", "mouseReleased"]);
+          } else assert.equal(request.trustedHover, key === "decoration-images");
           selected = [];
           result = snapshot();
           break;
         case "inspect":
           result = snapshot();
+          break;
+        case "match-approved":
+          assert.equal(baseline, selected.length);
+          result = { ok: true, cards: request.approvedNames.map((libraryFilename, index) => ({
+            filename: filenames[index], libraryFilename, identity: libraryFilename,
+            src: `https://cdn.invalid/${libraryFilename}.jpg/144x`,
+          })) };
           break;
         case "settle-upload": {
           assert.equal(name, filename(selectedFile));
@@ -86,6 +108,7 @@ async function listingFixture({ uploadError, writeError, permitted = true, autom
         case "select-new":
           assert.equal(baseline, selected.length);
           assert.deepEqual(expected.map(card => card.filename), filenames);
+          if (materialNames) assert.equal(request.verifySlots, true);
           selected.push(...expected);
           result = { ok: true, media: expected };
           break;
@@ -107,6 +130,10 @@ async function listingFixture({ uploadError, writeError, permitted = true, autom
   const cdp = { async send(target, command, params) {
     assert.equal(target, tabId);
     if (command === "Input.dispatchMouseEvent") {
+      if (trustedClickRequired && params.x === 104 && params.y === 220) {
+        clickEvents.push(params.type);
+        return {};
+      }
       assert.deepEqual(params, { type: "mouseMoved", x: 103, y: 219 });
       return {};
     }
@@ -120,13 +147,33 @@ async function listingFixture({ uploadError, writeError, permitted = true, autom
     } else assert.equal(command, "Runtime.releaseObject");
     return {};
   } };
-  const invoke = createTemuListingToolCaller({ tabId, url, api, cdp, confirmUpload: async request => {
+  const invoke = createTemuListingToolCaller({ tabId, url, api, cdp, materialNames, confirmUpload: async request => {
     approvals.push(request);
     return permitted;
   } });
   const call = (tool, args) => invoke(tool, { tabId, ...args });
   assert.equal((await call("temu_category", { site: "美国站", categoryPath: ["女装T恤"] })).href, editor);
   return { call, events, approvals, actualUploads, assets, slots };
+}
+
+{
+  const { call, actualUploads } = await listingFixture({ trustedClickRequired: true });
+  assert.equal((await call("temu_description", { description: "Confirmed after a physical click", paths: [detail] })).uploaded, 1);
+  assert.deepEqual(actualUploads, [detail]);
+}
+
+{
+  const materialNames = new Map([[red, "old-1"], [fabric, "old-5"], [fit, "old-3"]]);
+  const { call, slots, events, actualUploads } = await listingFixture({ materialNames });
+  const gallery = (key, paths) => call("temu_upload", { role: "variant", key, paths });
+  assert.equal((await gallery(redGallery, [red, fabric, fit])).status, "verified");
+  assert.deepEqual(slots.get(redGallery).map(card => card.libraryFilename), ["old-1", "old-5", "old-3"]);
+  assert.equal((await gallery(blueGallery, [blue, fabric, fit])).code, "UPLOAD_UNVERIFIED");
+  assert.equal(slots.has(blueGallery), false);
+  assert.deepEqual(actualUploads, [], "approved paths must reuse existing assets and never start duplicate uploads");
+  assert.deepEqual(events.filter(([, kind]) => kind === "match-approved").map(([, , args]) => args.approvedNames), [
+    ["old-1", "old-5", "old-3"],
+  ]);
 }
 
 {

@@ -32,7 +32,8 @@ function mockPage({ modal = null, newRequired = false, failWrite = false, delaye
     optionSearch: null,
     fields,
     attributes: attrs,
-    image: { count: Number(coverPresent), cover: coverPresent, selector: '#cover' },
+    image: { count: Number(coverPresent), readyCount: Number(coverPresent), pendingCount: 0,
+      cover: coverPresent, coverReady: coverPresent, selector: '#cover' },
     variant: { enable: '#enable', options: [], rows: [] },
   };
   const calls = [];
@@ -140,7 +141,7 @@ function mockPage({ modal = null, newRequired = false, failWrite = false, delaye
       case 'upload_file': {
         if (args.selector === '#cover') {
           assert.deepEqual(args.paths, [input.imagePath]);
-          Object.assign(state.image, { count: 1, cover: true });
+          Object.assign(state.image, { count: 1, readyCount: 1, cover: true, coverReady: true });
         } else {
           const row = state.variant.rows.find(row => row.image.selector === args.selector);
           assert.ok(row);
@@ -382,14 +383,16 @@ test('reports a modal before making changes', async () => {
   assert.deepEqual(page.calls.map(({ tool }) => tool), ['flow_page_state']);
 });
 
-test('pauses on a new required attribute without redoing form discovery', async () => {
+test('keeps a new required attribute pending while filling independent product fields', async () => {
   const page = mockPage({ newRequired: true });
   const receipt = await run(page);
   assert.equal(receipt.step, 'category-attributes');
   assert.equal(receipt.code, 'required-attribute-missing');
   assert.equal(receipt.details.label, '装订方式');
-  assert.equal(page.calls.some(({ tool }) => tool === 'upload_file'), false);
+  assert.equal(receipt.coverUploaded, true);
+  assert.deepEqual(receipt.skuRows, input.variant.options);
   assert.equal(page.calls.some(({ tool }) => tool === 'flow_attribute_advice'), false);
+  assert.ok(page.calls.every(({ args }) => args.selector !== '#submit'));
 });
 
 test('recovers a new red-required dropdown in the current category after model consent', async () => {
@@ -411,7 +414,9 @@ test('leaves a required dropdown pending when the model invents an option', asyn
   const receipt = await run(page, { ...input, completeMissingAttributes: true });
   assert.equal(receipt.code, 'required-attribute-missing');
   assert.equal(receipt.details.label, '装订方式');
-  assert.ok(!page.calls.some(({ args }) => args.selector === '#spiral' || args.selector === '#cover'));
+  assert.equal(receipt.coverUploaded, true);
+  assert.deepEqual(receipt.skuRows, input.variant.options);
+  assert.ok(page.calls.every(({ args }) => args.selector !== '#spiral' && args.selector !== '#submit'));
 });
 
 test('reconsiders an old supplied choice only against the current category dropdown', async () => {
@@ -490,4 +495,20 @@ test('reports observed paths without selecting a different recommendation', asyn
   assert.equal(receipt.code, 'category-option-missing');
   assert.deepEqual(receipt.details.recommendations, recommendations);
   assert.ok(!page.calls.some(({ tool }) => tool === 'trusted_click' || tool === 'flow_category_click'));
+});
+
+test('shared catalog only applies attributes present on the selected Shopee category', async () => {
+  const page = mockPage();
+  const receipt = await run(page, { ...input, temu: { categoryId: "10585" },
+    attributes: { 品牌: "NoBrand", 与食品接触部位材质: "陶瓷" } });
+  assert.equal(receipt.status, 'verified');
+  assert.ok(page.calls.every(({args}) => !JSON.stringify(args ?? {}).includes('与食品接触部位材质')));
+});
+
+test('explicit Shopee attributes override shared labels in either listing entry point', async () => {
+  const page = mockPage();
+  const receipt = await run(page, { ...input, attributes: { 品牌: "Other", 适用人群: "男士" },
+    shopee: {attributes: {品牌: "NoBrand"}} });
+  assert.equal(receipt.status, 'verified');
+  assert.equal(page.state.attributes[0].value, 'NoBrand');
 });

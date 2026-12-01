@@ -163,3 +163,14 @@ test('refuses to click through an unrelated visible modal', async t => {
   assert.equal((await act('dismiss')).code, 'modal');
   assert.deepEqual(clicks, { open: 1, chartSave: 0, listingSave: 0, listingCreate: 0 });
 });
+
+test('the exiting transparent Shopee size chart backdrop is ignored while a visible dialog is respected', async t => {
+  const { document, act } = fixture(t);
+  await act('open');
+  const mask = document.querySelector('.size-chart-modal .eds-modal__mask');
+  mask.classList.add('fade-fast-leave-active');
+  mask.style.opacity = '1';
+  assert.ok((await act('read')).dialog);
+  mask.style.opacity = '0';
+  assert.equal((await act('read')).dialog, null);
+});

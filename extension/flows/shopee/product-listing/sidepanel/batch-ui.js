@@ -1,15 +1,23 @@
 import { matchesFlowTarget } from "../../../../lib/flow/runtime.js";
 import { ensureOptionalAccess } from "../../../../lib/optional-permissions.js";
 import { $ } from "../../../../sidepanel/dom.js";
-import { imagePathsFor, runProductBatch } from "./batch-run.js";
-import { chooseShopeeProductDirectory, completeDirectorySizeChartInput, directoryAttributeAdvice, prepareSizeChartInput } from "./product-directory.js";
+import { shopeeShopId } from "../definition.js";
+import { imagePathsFor, isReviewStatus, runProductBatch } from "./batch-run.js";
+import { chooseShopeeProductDirectory, completeDirectorySizeChartInput, directoryAttributeAdvice, loadProductDirectory, prepareSizeChartInput } from "./product-directory.js";
 
 const STATUS = new Map([
   ["pending", "待执行"],
   ["preparing", "正在解析尺码图"],
   ["opening", "正在打开表单"],
+  ["reopening", "正在重新打开表单"],
   ["running", "正在填写"],
+  ["submitting", "正在提交"],
   ["verified", "已填写并核对"],
+  ["created", "已创建"],
+  ["published", "已提交上架"],
+  ["skipped", "已跳过"],
+  ["deferred", "待处理"],
+  ["submission-unknown", "提交结果待核实"],
   ["needs-review", "待处理"],
   ["cancelled", "已停止"],
 ]);
@@ -28,7 +36,11 @@ export function bindPtcBatch({
 }) {
   const form = $("ptc-batch-form");
   const scan = $("ptc-load-directory");
-  const start = $("ptc-batch-start");
+  const manualDirectory = $("ptc-manual-directory");
+  const manualLoad = $("ptc-load-manual-directory");
+  const create = $("ptc-batch-start");
+  const publish = $("ptc-batch-publish");
+  const concurrencyInput = $("ptc-batch-concurrency");
   const stop = $("ptc-batch-stop");
   const consent = $("ptc-batch-upload-consent");
   const consentRow = $("ptc-batch-consent-row");
@@ -54,7 +66,7 @@ export function bindPtcBatch({
     const hasChart = products.some(({ input }) => input.sizeChart != null || input.sizeChartImagePath);
     const hasChartWithCover = products.some(({ input }) => (input.sizeChart != null || input.sizeChartImagePath) && input.imagePath);
     return [
-      products.some(({ input }) => imagePathsFor(input).length) && "将下方商品的主图和 SKU 图上传到当前 Shopee 店铺",
+      products.some(({ input }) => imagePathsFor(input).length) && "将下方商品的主图、详情图和 SKU 图上传到当前 Shopee 店铺",
       products.some(({ input }) => input.sizeChartImagePath && input.sizeChart == null) && "用已配置的识图模型解析尺码图",
       hasChart && (hasChartWithCover
         ? "在需估算缺少的测量值时，将该商品主图发给已配置的识图模型"
@@ -68,16 +80,29 @@ export function bindPtcBatch({
     const { tab, shopId } = getTarget();
     const actions = consentActions();
     scan.disabled = busy || isBlocked();
-    start.disabled = busy || isBlocked() || !selectedRoot || !products.length || !tab?.id ||
+    manualLoad.disabled = scan.disabled || !manualDirectory.value.trim();
+    manualDirectory.disabled = busy;
+    create.disabled = publish.disabled = busy || isBlocked() || !selectedRoot || !products.length || !tab?.id ||
       Boolean(tab.url && !shopId) ||
-      actions.length > 0 && !consent.checked;
+      actions.length > 0 && !consent.checked || !concurrencyInput.validity.valid;
+    for (const [button, mode, label, running] of [
+      [create, "create", "创建商品", "创建中…"],
+      [publish, "publish", "创建并上架", "上架中…"],
+    ]) {
+      const submitting = run?.mode === mode;
+      if (submitting) button.setAttribute("aria-busy", "true");
+      else button.removeAttribute("aria-busy");
+      button.textContent = !submitting ? label : run.phase === "starting" ? "启动中…" :
+        run.phase === "stopping" ? "正在停止…" : running;
+    }
+    concurrencyInput.disabled = busy;
     consent.disabled = busy;
     consentRow.hidden = !selectedRoot || !actions.length;
     consentText.textContent = actions.length ? `同意${actions.join("，并")}` : "";
     ai.disabled = busy;
     aiRow.hidden = !selectedRoot;
     stop.hidden = !run;
-    stop.disabled = Boolean(run?.signal.aborted);
+    stop.disabled = run?.phase === "stopping";
   }
 
   function clearPreview() {
@@ -97,7 +122,15 @@ export function bindPtcBatch({
     job.node.dataset.state = job.phase;
     const label = STATUS.get(job.phase) || "";
     job.progress.textContent = [label, !job.receipt && stepLabel(job.step)].filter(Boolean).join(" · ");
-    job.details.textContent = job.receipt?.status === "needs-review" ? errorText(job.receipt) : "";
+    const status = job.receipt?.status;
+    const hasIssue = isReviewStatus(status);
+    const id = job.receipt?.globalItemId;
+    job.details.textContent = [
+      id && `全球商品 ID ${id}`,
+      hasIssue && errorText(job.receipt),
+      status === "skipped" && job.receipt.code && errorText(job.receipt),
+      job.receipt?.tabCleanupFailed && "此商品的标签未能自动关闭。",
+    ].filter(Boolean).join("\n");
     job.details.hidden = !job.details.textContent;
     job.inspect.hidden = !showLinks || !job.tabId;
     job.review.hidden = !showLinks || !job.tabId || !onReview || job.phase !== "needs-review";
@@ -122,8 +155,12 @@ export function bindPtcBatch({
     async function showTab(askAgent) {
       try {
         const tab = await chrome.tabs.get(job.tabId);
-        if (!matchesFlowTarget(flow.id, tab?.url, lastShop)) {
-          setStatus("needs-review", "该标签已离开本次任务的 Shopee 表单。");
+        const onForm = matchesFlowTarget(flow.id, tab?.url, lastShop);
+        const url = new URL(tab?.url);
+        const sameShop = url.origin === flow.origin && url.searchParams.getAll("cnsc_shop_id").length === 1 &&
+          url.searchParams.get("cnsc_shop_id") === lastShop;
+        if ((askAgent && !onForm) || !sameShop) {
+          setStatus("needs-review", "该标签已离开本次任务的 Shopee 店铺。");
           return;
         }
         await chrome.tabs.update(job.tabId, { active: true });
@@ -142,13 +179,13 @@ export function bindPtcBatch({
     return job;
   }
 
-  scan.addEventListener("click", async () => {
-    if (scan.disabled) return;
+  async function importDirectory(load, message) {
+    if (reading || run || isBlocked()) return;
     reading = true;
-    setStatus("running", "正在选择商品目录…");
+    setStatus("running", message);
     onChange();
     try {
-      const loaded = await chooseDirectory();
+      const loaded = await load();
       if (!loaded) {
         setStatus("idle", "");
         return;
@@ -176,61 +213,94 @@ export function bindPtcBatch({
       reading = false;
       onChange();
     }
+  }
+  scan.addEventListener("click", () => void importDirectory(chooseDirectory, "正在选择商品目录…"));
+  manualDirectory.addEventListener("input", updateControls);
+  manualDirectory.addEventListener("keydown", event => {
+    if (event.key !== "Enter") return;
+    event.preventDefault();
+    manualLoad.click();
+  });
+  manualLoad.addEventListener("click", () => {
+    if (!manualLoad.disabled) void importDirectory(() => loadProductDirectory(manualDirectory.value), "正在读取商品目录…");
   });
 
   consent.addEventListener("change", updateControls);
+  concurrencyInput.addEventListener("input", updateControls);
   stop.addEventListener("click", () => {
     if (!run) return;
-    run.abort();
+    run.phase = "stopping";
+    run.controller.abort();
     setStatus("running", "正在停止批量任务。");
     updateControls();
   });
 
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    if (start.disabled) return;
+    if (run || reading || isBlocked() || ![create, publish].includes(event.submitter) || event.submitter.disabled) return;
+    const mode = event.submitter === publish ? "publish" : "create";
+    const concurrency = concurrencyInput.valueAsNumber;
+    if (!concurrencyInput.validity.valid || !Number.isInteger(concurrency)) return;
     const { tab: sourceTab, shopId: originalShop } = getTarget();
     const uploadApproved = consent.checked;
     const modelApproved = ai.checked;
     const root = selectedRoot;
     if (!sourceTab || consentActions().length && !uploadApproved) return;
     const controller = new AbortController();
-    run = controller;
+    run = { controller, mode, phase: "starting", shopId: originalShop };
     lastShop = "";
     for (const job of jobs) {
       Object.assign(job, { phase: "pending", tabId: null, receipt: null, step: "", tool: "" });
       paintJob(job);
     }
-    setStatus("running", `正在填写 ${products.length} 个商品…`);
+    const runLabel = mode === "publish" ? "创建并上架" : "创建商品";
+    let settled = 0;
+    setStatus("running", `正在启动${runLabel}，检查 Shopee 站点权限…`);
     onChange();
     try {
       const access = await ensureOptionalAccess({ url: flow.origin, tabId: sourceTab.id, userGesture: true, force: true });
       controller.signal.throwIfAborted();
       if (!access.granted && !access.required) throw new Error(access.message || "Chrome 未授予此站点访问权限。");
       const [current] = await chrome.tabs.query({ active: true, windowId: sourceTab.windowId });
-      if (current?.id !== sourceTab.id || !matchesFlowTarget(flow.id, current?.url, originalShop || undefined)) {
-        throw new Error("当前标签或店铺已变化，请返回 Shopee 新增商品页后重试。");
+      controller.signal.throwIfAborted();
+      const shopId = shopeeShopId(current?.url);
+      if (current?.id !== sourceTab.id || !shopId || originalShop && shopId !== originalShop) {
+        throw new Error("当前标签或店铺已变化，请回到要操作的 Shopee 店铺后重试。");
       }
-      const shopId = new URL(current.url).searchParams.get("cnsc_shop_id");
       lastShop = shopId;
+      run.shopId = shopId;
+      run.phase = "running";
+      setStatus("running", `${runLabel} · 0/${products.length} 已处理 · ${concurrency} 并发`);
+      onChange();
       await startBatch({
-        flow, shopId, sourceTab, products, uploadApproved, signal: controller.signal,
+        flow, shopId, sourceTab: current, products, uploadApproved, mode, concurrency, signal: controller.signal,
         prepareInput: (product, signal) => prepareSizeChartInput(product, { root, signal }),
         completeChart: (product, requirements) => completeDirectorySizeChartInput(product, { ...requirements, root }),
         createAttributeAdvisor: modelApproved ? (product, signal) => directoryAttributeAdvice(product, { root, signal }) : undefined,
         onJob(index, event) {
           const job = jobs[index];
+          if (event.receipt && !job.receipt) settled++;
           Object.assign(job, event);
-          if (event.receipt) job.tool = "";
+          if (event.receipt) {
+            job.tool = "";
+            if (!controller.signal.aborted) {
+              setStatus("running", `${runLabel} · ${settled}/${jobs.length} 已处理 · ${concurrency} 并发`);
+            }
+          }
           paintJob(job);
         },
       });
-      const done = jobs.filter((job) => job.phase === "verified").length;
-      const blocked = jobs.filter((job) => job.phase === "needs-review").length;
+      const successfulPhase = mode === "publish" ? "published" : "created";
+      const done = jobs.filter((job) => job.phase === successfulPhase).length;
+      const blockedJobs = jobs.filter((job) => isReviewStatus(job.phase));
+      const blocked = blockedJobs.length;
+      const retained = blockedJobs.filter((job) => job.tabId).length;
       const stopped = jobs.filter((job) => job.phase === "cancelled").length;
+      const skipped = jobs.filter((job) => job.phase === "skipped").length;
       const summary = [
-        `已填写并核对 ${done}/${jobs.length}`, blocked ? `待处理 ${blocked}` : "",
-        stopped ? `已停止 ${stopped}` : "",
+        `${STATUS.get(successfulPhase)} ${done}/${jobs.length}`, blocked ? `待处理 ${blocked}` : "",
+        retained ? `保留 ${retained} 个标签` : "",
+        stopped ? `已停止 ${stopped}` : "", skipped ? `已跳过 ${skipped}` : "",
       ].filter(Boolean).join(" · ");
       setStatus(blocked ? "needs-review" : stopped ? "cancelled" : "verified", summary);
     } catch (error) {
@@ -247,6 +317,7 @@ export function bindPtcBatch({
 
   return {
     get busy() { return Boolean(run || reading); },
+    get runningShop() { return run?.shopId; },
     resetConsent: () => { consent.checked = ai.checked = false; },
     updateControls,
   };

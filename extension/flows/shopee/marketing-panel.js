@@ -14,7 +14,7 @@ const MARKETING_FEATURES = {
     hint: "请打开 Shopee 营销中心、官方活动或促销活动列表。",
   },
   "campaign-draft": {
-    title: "活动表单试填",
+    title: "填写活动表单",
     action: "draft",
     voucher: false,
     hint: "请打开 Shopee 折扣活动、全球商品折扣或店铺限时抢购的新建页。",
@@ -26,7 +26,7 @@ const MARKETING_FEATURES = {
     hint: "请打开 Shopee 优惠券列表。",
   },
   "voucher-draft": {
-    title: "优惠券表单试填",
+    title: "填写优惠券表单",
     action: "draft",
     voucher: true,
     hint: "请打开 Shopee 新建商店优惠券表单。",
@@ -441,14 +441,14 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
       if (!control.disabled) controls.set(key, { control, original: fieldValue(control) });
     }
     fields.replaceChildren(...fragments);
-    if (!fragments.length) fields.append(element("p", "当前页面没有发现可试填的字段。"));
+    if (!fragments.length) fields.append(element("p", "当前页面没有发现可填写的字段。"));
     form = { url: tab.url, tabId: tab.id, controls, sample: result.sample };
     sample.hidden = !result.sample || !Object.keys(result.sample).length;
     trialJson.value = "";
     receipt.hidden = true;
     preview.hidden = false;
     showNotices([...(result.warnings || []), ...(result.blockers || [])]);
-    showStatus(controls.size ? "verified" : "needs-review", `当前表单可试填 ${controls.size} 个字段。`);
+    showStatus(controls.size ? "verified" : "needs-review", `当前表单可填写 ${controls.size} 个字段。`);
   }
 
   function trialInput() {
@@ -459,17 +459,17 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
     const draft = trialJson.value.trim();
     if (draft) {
       let overrides;
-      try { overrides = JSON.parse(draft); } catch { throw new Error("试填 JSON 格式无效。"); }
+      try { overrides = JSON.parse(draft); } catch { throw new Error("JSON 格式无效。"); }
       if (!overrides || typeof overrides !== "object" || Array.isArray(overrides)) {
-        throw new Error("试填 JSON 需为对象。");
+        throw new Error("JSON 需为对象。");
       }
       for (const [key, value] of Object.entries(overrides)) {
-        if (!form.controls.has(key)) throw new Error(`字段「${key}」不在当前表单的可试填列表里。`);
+        if (!form.controls.has(key)) throw new Error(`字段「${key}」不在当前表单的可填写列表中。`);
         entries.push([key, value]);
       }
     }
     const values = Object.fromEntries(entries);
-    if (!Object.keys(values).length) throw new Error("请先输入要试填的值，或载入演示数据。");
+    if (!Object.keys(values).length) throw new Error("请先输入表单信息，或载入样例。");
     return values;
   }
 
@@ -494,7 +494,7 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
   });
   trialForm.addEventListener("submit", (event) => {
     event.preventDefault();
-    void operate("正在试填并回读…", async (context) => {
+    void operate("正在填写并核对表单…", async (context) => {
       if (!form || form.url !== context.tab.url || form.tabId !== context.tab.id) {
         throw new Error("表单标签页已变化，请重新探测。");
       }
@@ -503,7 +503,7 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
       showReceipt(receipt, result);
       showNotices(result.warnings);
       const blocked = Boolean(result.ok === false || result.blockers?.length || result.error || result.status === "needs-review");
-      showStatus(blocked ? "needs-review" : "verified", blocked ? "试填有待处理项。" : "试填完成，已回读表单。");
+      showStatus(blocked ? "needs-review" : "verified", blocked ? "表单还有待处理项。" : "表单已填写并核对。");
     });
   });
   for (const [button, ext, mime, serialize] of [

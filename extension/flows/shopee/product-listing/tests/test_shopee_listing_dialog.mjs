@@ -44,7 +44,7 @@ test("product view requires consent for an explicit size chart even without uplo
     await nextTurn();
     assert.equal(byId("ptc-input"), null);
     assert.equal(byId("ptc-directory-path"), null);
-    assert.equal(byId("ptc-batch-start").textContent, "开始上品");
+    assert.equal(byId("ptc-batch-start").textContent, "创建商品");
     assert.equal(byId("ptc-batch-start").disabled, true);
     byId("ptc-load-directory").click();
     await nextTurn();

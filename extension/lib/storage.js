@@ -1,11 +1,13 @@
 import { normalizeUiTheme, normalizeThemeColors } from "./ui-theme.js";
-import { hydrateTextCatalog } from "./text-providers.js";
+import { hydrateTextCatalog, multimodalSlotFromRef, pickMultimodalRef } from "./text-providers.js";
 import { normalizeJevSettings } from "./jev.js";
 import { normalizeBridgeSettings } from "./bridge/policy.js";
 import { defaultIrreversibleActions, normalizeIrreversibleActions } from "./agent/trust/irreversible.js";
+import { isCookieProxyModel, isValidHttpUrl, normalizeAuthMode } from "./cookie-proxy.js";
 
 export const PRESETS = [
   { id: "custom", name: "自定义", baseUrl: "" },
+  { id: "ai-agent-node", name: "ai-agent-node 代理（Cookie）", baseUrl: "http://127.0.0.1:8811/api/model-proxy/v1", authMode: "cookie-proxy" },
   { id: "local-mock", name: "本地 Mock（开发）", baseUrl: "http://127.0.0.1:18787/v1" },
   { id: "openai", name: "OpenAI", baseUrl: "https://api.openai.com/v1" },
   { id: "openrouter", name: "OpenRouter", baseUrl: "https://openrouter.ai/api/v1" },
@@ -115,6 +117,7 @@ export function defaultSettings() {
     shortcuts: [],
     textProviders: [],
     textRef: null,
+    multimodalRef: null,
   };
 }
 
@@ -130,9 +133,22 @@ export function normalizeSettings(raw) {
   const catalog = hydrateTextCatalog(raw || merged, merged.text);
   merged.textProviders = catalog.textProviders;
   merged.textRef = catalog.textRef;
-  merged.text = { ...merged.text, ...catalog.text };
+  // catalog.text already copied prev fields and stripped cookie keys for api-key providers.
+  merged.text = catalog.text;
   merged.text.summaryInputTokens = normalizeSummaryInputTokens(merged.text.summaryInputTokens);
-  merged.multimodal = { ...base.multimodal, ...(raw?.multimodal || {}) };
+  merged.multimodalRef = pickMultimodalRef(merged.textProviders, raw?.multimodalRef);
+  if (merged.multimodalRef) {
+    merged.multimodal = multimodalSlotFromRef(merged.textProviders, merged.multimodalRef, raw?.multimodal) || emptyModel();
+  } else {
+    merged.multimodal = { ...base.multimodal, ...(raw?.multimodal || {}) };
+    if (normalizeAuthMode(raw?.multimodal?.authMode) === "cookie-proxy") {
+      merged.multimodal.authMode = "cookie-proxy";
+      merged.multimodal.cookieUrl = String(raw?.multimodal?.cookieUrl || "").trim();
+    } else {
+      delete merged.multimodal.authMode;
+      delete merged.multimodal.cookieUrl;
+    }
+  }
   merged.asr = { ...base.asr, ...(raw?.asr || {}) };
   merged.tts = { ...base.tts, ...(raw?.tts || {}) };
   const factor = Number(merged.tts.durationFactor);
@@ -253,11 +269,21 @@ export function resolveModel(settings, kind) {
   if (kind === "multimodal" && settings.multimodalSameAsText) {
     return settings.text;
   }
+  if (kind === "multimodal" && settings?.multimodalRef) {
+    const slot = multimodalSlotFromRef(settings.textProviders, settings.multimodalRef, settings.multimodal);
+    if (slot) return slot;
+  }
   return kind === "multimodal" ? settings.multimodal : settings.text;
 }
 
 export function isModelReady(model) {
   if (!model?.baseUrl?.trim() || !model?.model?.trim()) return false;
+  if (isCookieProxyModel(model)) {
+    if (!isValidHttpUrl(model.baseUrl)) return false;
+    const cookieUrl = String(model.cookieUrl || "").trim();
+    if (cookieUrl && !isValidHttpUrl(cookieUrl)) return false;
+    return true;
+  }
   if (model.apiKey?.trim()) return true;
   try {
     const url = new URL(model.baseUrl);

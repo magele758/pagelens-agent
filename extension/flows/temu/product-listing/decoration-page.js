@@ -25,7 +25,7 @@ export async function temuDecorationPage({ href, description = "", kind = "fill"
   function imageIdentity(source) {
     try {
       const url = new URL(source);
-      return url.protocol === "https:" ? url.origin + url.pathname : "";
+      return url.protocol === "https:" ? url.origin + url.pathname.replace(/\/\d{2,4}x(?:\d{2,4})?$/u, "") : "";
     } catch { return ""; }
   }
 
@@ -108,7 +108,7 @@ export async function temuDecorationPage({ href, description = "", kind = "fill"
     }
     return write(dialog);
   }
-  if (modals().length) return fail("MODAL_BLOCKED", "页面已有弹窗，详情图文尚未开始试填。");
+  if (modals().length) return fail("MODAL_BLOCKED", "页面已有弹窗，详情图文尚未开始填写。");
   if (hasImages === false && [...root?.querySelectorAll("p,div,span") || []].some(node =>
     visible(node) && node.childElementCount <= 1 && /详情装修请同时具备图片展示及文字描述/u.test(clean(node.textContent)) &&
     clean(node.textContent).length <= 220)) {
@@ -147,7 +147,7 @@ export async function temuDecorationPage({ href, description = "", kind = "fill"
     const verified = await waitFor(() => decoration() === dialog && textControl(dialog)?.value === written);
     if (!verified) return recover("READBACK_MISMATCH", "平台未接受填写的详情图文。");
     const detailIssue = written.length < description.length ?
-      { code: "DESCRIPTION_TRUNCATED", message: `Temu 此组件限 ${input.maxLength} 字，已试填前 ${written.length} 字，原文保留在商品资料中。` } : null;
+      { code: "DESCRIPTION_TRUNCATED", message: `Temu 此组件限 ${input.maxLength} 字，已填写前 ${written.length} 字，原文保留在商品资料中。` } : null;
     if (kind === "fill") return apply(written);
     return { ok: true, status: "opened", written, ...(detailIssue && { detailIssue }) };
   }

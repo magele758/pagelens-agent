@@ -5,7 +5,7 @@ import { temuApparelPage } from "../apparel-page.js";
 const href = "https://agentseller.temu.com/goods/edit?productDraftId=101";
 const name = "PL女上装7ae31b";
 
-function fixture(existing) {
+function fixture(existing, delayedMeasurements = false) {
   const dom = new JSDOM('<main id="page_container_id">' + `
     <section id="attached"><span>* 尺码表</span><button id="open">+ 添加尺码表</button></section>
     <button id="publish">创建</button><button id="save-draft">保存草稿</button>
@@ -75,7 +75,12 @@ function fixture(existing) {
     const option = doc.createElement("div");
     option.setAttribute("role", "option");
     option.textContent = name;
-    option.addEventListener("click", () => { selector.value = name; menu.hidden = true; });
+    if (delayedMeasurements) picker.insertAdjacentHTML("beforeend", "<h3>商品尺码表</h3><table><tbody><tr><td><input></td></tr></tbody></table>");
+    option.addEventListener("click", () => {
+      selector.value = name;
+      menu.hidden = true;
+      if (delayedMeasurements) window.setTimeout(() => { picker.querySelector("table input").value = "96"; }, 210);
+    });
     menu.append(option);
   }
   id("create").addEventListener("click", () => {
@@ -108,6 +113,7 @@ function fixture(existing) {
   for (const modal of [picker, editor, id("switch")]) button(modal, "取消").addEventListener("click", () => { modal.hidden = true; });
   button(picker, "确认").addEventListener("click", () => {
     assert.equal(selector.value, name);
+    if (delayedMeasurements && !picker.querySelector("table input").value) return;
     actions.attached++;
     id("attached").innerHTML = '<span>* 尺码表</span><span>已添加</span><a>查看</a><a>编辑</a><a>删除</a>';
     picker.hidden = true;
@@ -120,6 +126,14 @@ function fixture(existing) {
     showTip: () => { id("notice").hidden = false; },
     actions,
   };
+}
+
+{
+  const page = fixture(true, true);
+  const result = await page.run({ kind: "select-size-chart", value: name });
+  assert.equal(result.status, "verified", result.message);
+  assert.equal(page.actions.attached, 1);
+  page.close();
 }
 
 const normalized = { name, unit: "cm", rows: [

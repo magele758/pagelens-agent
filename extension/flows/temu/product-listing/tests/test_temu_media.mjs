@@ -14,6 +14,153 @@ function fixture(html) {
   };
 }
 
+for (const duplicate of [null, "partial", "filtered", "detail", "renamed-lazy", "ambiguous"]) {
+  const detail = duplicate === "detail";
+  const renamed = duplicate === "renamed-lazy";
+  const ambiguous = duplicate === "ambiguous";
+  const allDuplicates = detail || duplicate === "filtered" || renamed || ambiguous;
+  const key = detail ? "decoration-images" : "productSkcList[0].carouselImgsI18n.common";
+  const filenames = ["front", "back"].map((view, index) => `5f178be1-0aa9-4bf0-a97c-43e12684997a-${renamed ? index + 1 : view}`);
+  const [front, back] = renamed ? ["12345", "23456"] : ["new-front", "new-back"];
+  const tile = (name, id, { source = id, lazy = false } = {}) => `
+    <div class="index-module_itemContainer__test"><div class="index-module_cardContainer__test" data-material-id="${id}">
+      <div class="index-module_cover__test"><div class="index-module_imageContainer__test"><img width="144" ${lazy ? "data-src" : "src"}="https://cdn.invalid/${source}/144x"></div></div>
+      <div class="index-module_itemContent__test"><div class="index-module_materialName__test"><div
+        data-testid="beast-core-ellipsis"><div class="elli_outerWrapper_test">${name}.jpg</div></div></div></div>
+    </div></div>`;
+  const { dom, doc, run } = fixture(`<div class="MDL_inner_picker"><h2>素材中心</h2>
+    <div class="UPD_outerWrapper_test"><input type="file" multiple></div>
+    <div id="library">${tile(filenames[0], "old-front")}</div><span id="refresh">刷新</span>
+    <p id="counter">已选 0 个，可选 10 个</p><button>确认</button></div>
+    ${duplicate ? `<div class="MDL_inner_duplicate">
+      <div data-testid="beast-core-modal-body"><div class="index-module_container__test">
+        <div class="index-module_title__test">素材中心已有如下素材，无需重复上传</div>
+        <div class="index-module_materialContainer__test"><div class="index-module_materialItem__test">
+          <img src="https://cdn.invalid/${front}?preview=1">
+          <div class="index-module_materialName__test">${filenames[0]}.jpg</div>
+        </div>${allDuplicates ? `<div class="index-module_materialItem__test">
+          <img src="https://cdn.invalid/${back}?preview=1">
+          <div class="index-module_materialName__test">${filenames[1]}.jpg</div>
+        </div>` : ""}</div>
+      </div></div><div class="MDL_bottom_test"><button id="close-duplicate">关闭</button>
+        <button id="show-filter">在列表中查看</button></div>
+    </div>` : ""}`);
+  if (!duplicate) {
+    const existing = await run(temuMediaPage, { key, kind: "match-kit", filenames: [filenames[0]], baseline: 0 });
+    assert.equal(existing.cards[0].identity, "old-front");
+    assert.equal(existing.cards[0].filename, filenames[0]);
+    const generic = await run(temuMediaPage, { key, kind: "match-kit", filenames: ["front"], baseline: 0 });
+    assert.equal(generic.cards.length, 0);
+  }
+  const calls = [];
+  const picked = [];
+  dom.window.HTMLElement.prototype.scrollIntoView = function () {
+    const image = this.querySelector("img[data-src]");
+    if (!image) return;
+    calls.push("warm:" + this.dataset.materialId);
+    image.src = image.dataset.src;
+  };
+  function renderSelection() {
+    doc.getElementById("counter").textContent = `已选 ${picked.length} 个，可选 ${10 - picked.length} 个`;
+    for (const card of doc.querySelectorAll("[data-material-id]")) {
+      const slot = picked.indexOf(card.dataset.materialId) + 1;
+      card.classList.toggle("index-module_checked__fixture", Boolean(slot));
+      card.querySelector(".index-module_checkedIcon__fixture")?.remove();
+      if (slot) card.insertAdjacentHTML("beforeend", `<b class="index-module_checkedIcon__fixture">${detail ? "✓" : slot}</b>`);
+    }
+  }
+  const media = args => run(temuMediaPage, { key, filenames, ...args });
+  const duplicateModal = doc.querySelector(".MDL_inner_duplicate");
+  if (duplicateModal) duplicateModal.hidden = true;
+  const previous = await media({ kind: "inspect" });
+  assert.equal(previous.multiple, true);
+  assert.equal(previous.knownMedia[0].identity, "old-front");
+  if (duplicateModal) {
+    duplicateModal.hidden = false;
+    doc.getElementById("close-duplicate").onclick = () => { duplicateModal.hidden = true; };
+    doc.getElementById("show-filter").onclick = () => {
+      assert.equal(allDuplicates, true);
+      duplicateModal.hidden = true;
+      calls.push("filter");
+      const counter = doc.getElementById("counter");
+      counter.textContent = "加载中";
+      dom.window.setTimeout(() => {
+        picked.push(back, front);
+        renderSelection();
+      }, 130);
+      const oldName = view => `6cf97a2a-c976-4c58-9618-9a3ae62ceca3-${view}`;
+      doc.getElementById("library").innerHTML = `<input placeholder="请输入素材ID" value="12345 23456">
+        <div>共有 2 条</div>${tile(renamed ? oldName(2) : "back", back, { lazy: renamed, source: ambiguous ? front : back })}
+        ${tile(renamed ? oldName(1) : "front", front, { lazy: renamed })}`;
+    };
+  }
+  doc.getElementById("refresh").onclick = () => {
+    calls.push("refresh");
+    doc.getElementById("library").insertAdjacentHTML("beforeend", tile(filenames[1], "new-back") +
+      tile(duplicate === "partial" ? "another-original-name" : filenames[0], "new-front"));
+  };
+  doc.getElementById("library").onclick = event => {
+    const id = event.target.closest("[data-material-id]")?.dataset.materialId;
+    if (!id) return;
+    const index = picked.indexOf(id);
+    calls.push(index >= 0 ? "uncheck:" + id : id);
+    if (index >= 0) picked.splice(index, 1);
+    else picked.push(id);
+    renderSelection();
+  };
+  doc.querySelector("button").onclick = () => { doc.querySelector(".MDL_inner_picker").hidden = true; };
+  const settled = await media({ kind: "settle-batch", previous: previous.knownMedia, baseline: 0 });
+  if (ambiguous) {
+    assert.equal(settled.ok, false);
+    assert.equal(settled.code, "UPLOAD_UNVERIFIED");
+    assert.deepEqual(calls, ["filter"], "must not select or guess between duplicated source identities");
+    dom.window.close();
+    continue;
+  }
+  assert.equal(settled.ok, true, settled.message);
+  assert.equal(settled.cards.map(card => card.identity).join(","), `${front},${back}`);
+  const receipt = await media({ kind: "select-new", expected: settled.cards, baseline: 0, reorderUploaded: true });
+  assert.equal(receipt.ok, true, receipt.message);
+  assert.equal((await media({ kind: "confirm", baseline: 0, added: 2 })).ok, true);
+  assert.deepEqual(calls, detail ? ["filter"] : allDuplicates ?
+    ["filter", ...(renamed ? [`warm:${back}`, `warm:${front}`] : []), `uncheck:${front}`, `uncheck:${back}`, front, back] :
+    ["refresh", front, back]);
+  assert.equal(receipt.media.map(card => card.identity).join(","), `${front},${back}`);
+  dom.window.close();
+}
+
+{
+  const names = ["approved-old-1", "approved-old-3"];
+  const filenames = ["local-front", "local-back"];
+  const tile = (name, id) => `<div class="index-module_itemContainer__test">
+    <div class="index-module_cardContainer__test" data-material-id="${id}">
+      <div class="index-module_cover__test"><div class="index-module_imageContainer__test"><img src="https://cdn.invalid/${id}.jpg/144x"></div></div>
+      <div class="index-module_itemContent__test"><div class="index-module_materialName__test">
+        <div data-testid="beast-core-ellipsis"><div class="elli_outerWrapper_test">${name}.jpg</div></div></div></div>
+    </div></div>`;
+  const { dom, doc, run } = fixture(`<div class="MDL_inner_picker"><h2>素材中心</h2><div id="library">
+    ${tile(names[1], "12346")}${tile(names[0], "12345")}</div><p id="counter">已选 0 个，可选 10 个</p><button>确认</button></div>`);
+  const media = args => run(temuMediaPage, { key: "productSkcList[0].carouselImgsI18n.common", filenames, ...args });
+  const picked = [];
+  doc.querySelector("#library").onclick = event => {
+    const card = event.target.closest("[data-material-id]");
+    if (!card) return;
+    picked.push(card.dataset.materialId);
+    card.classList.add("index-module_checked__fixture");
+    card.insertAdjacentHTML("beforeend", `<b class="index-module_checkedIcon__fixture">${picked.length}</b>`);
+    doc.querySelector("#counter").textContent = `已选 ${picked.length} 个，可选 ${10 - picked.length} 个`;
+  };
+  const matched = await media({ kind: "match-approved", approvedNames: names, baseline: 0 });
+  assert.equal(matched.ok, true, matched.message);
+  assert.deepEqual(Array.from(matched.cards.map(card => card.libraryFilename)), names);
+  assert.equal((await media({ kind: "select-new", expected: matched.cards, baseline: 0, verifySlots: true })).ok, true);
+  assert.deepEqual(picked, ["12345", "12346"]);
+  doc.querySelector("#library").insertAdjacentHTML("beforeend", tile(names[0], "12347"));
+  assert.equal((await media({ kind: "match-approved", approvedNames: names, baseline: 2 })).code, "UPLOAD_UNVERIFIED");
+  assert.deepEqual(picked, ["12345", "12346"], "ambiguous asset names must never be clicked");
+  dom.window.close();
+}
+
 {
   const key = "productSkcList[0].carouselImgsI18n.common";
   const filenames = ["red-main", "fabric", "fit"];
@@ -92,7 +239,9 @@ function fixture(html) {
   assert.equal(doc.querySelector(opened.selector).type, "file");
 
   unrelated.hidden = false;
-  assert.equal((await media({ kind: "settle-upload", name: filenames[0], previous: opened.knownMedia })).code, "MODAL_BLOCKED");
+  const blockedUpload = await media({ kind: "settle-upload", name: filenames[0], previous: opened.knownMedia });
+  assert.equal(blockedUpload.code, "MODAL_BLOCKED");
+  assert.match(blockedUpload.message, /其他弹窗/u);
   unrelated.hidden = true;
   const expected = [];
   for (const name of filenames) {
@@ -269,6 +418,60 @@ for (const menuLocation of ["synthetic", "same-mask", "body-portal"]) {
   dom.window.close();
 }
 
+for (const mode of ["inside-mask", "body-portal", "trusted-body-portal", "covered-owner", "ambiguous", "mixed-modal"]) {
+  const { dom, doc, run } = fixture(`
+    <div data-testid="beast-core-modal-mask" id="owned-mask">
+      <div data-testid="beast-core-modal"><div class="MDL_inner_decoration"><h2>详情页装修</h2>
+        <div draggable="true"><div class="side-left_sectionItem__test" id="image-tile"><span>图片</span></div></div>
+        <button id="stale">从素材中心添加</button>
+      </div></div>
+    </div>
+    <div class="MDL_inner_picker" hidden><h2>素材中心</h2><div class="UPD_outerWrapper_test"><input type="file"></div>
+      <span>已选 0 个，可选 10 个</span></div>`);
+  const actions = [];
+  const item = doc.querySelector("#image-tile");
+  const picker = doc.querySelector(".MDL_inner_picker");
+  const trusted = mode === "trusted-body-portal";
+  doc.querySelector("#stale").onclick = () => actions.push("stale");
+  item.getBoundingClientRect = () => ({ left: 40, right: 120, top: 120, bottom: 190 });
+  item.onclick = () => {
+    actions.push("image-component");
+    const parent = mode === "body-portal" || trusted ? doc.body : doc.querySelector("#owned-mask");
+    parent.insertAdjacentHTML("beforeend", `<div data-testid="beast-core-portal">
+      <button id="correct-entry">从素材中心添加</button>
+      ${mode === "ambiguous" ? "<button>从素材中心添加</button>" : ""}</div>`);
+    const entry = doc.querySelector("#correct-entry");
+    entry.getBoundingClientRect = () => ({ left: 50, top: trusted ? 64 : 194, width: 110, height: 20 });
+    doc.elementFromPoint = () => entry;
+    entry.onclick = () => {
+      actions.push("owned-entry");
+      picker.hidden = false;
+      if (mode === "covered-owner") doc.querySelector(".MDL_inner_decoration").setAttribute("aria-hidden", "true");
+      if (mode === "mixed-modal") doc.body.insertAdjacentHTML("beforeend", '<div class="MDL_inner_other"><h2>其它弹窗</h2></div>');
+    };
+  };
+  const media = args => run(temuMediaPage, { key: "decoration-images", filenames: ["detail"], ...args });
+  let result;
+  if (trusted) {
+    doc.querySelector(".MDL_inner_decoration").getBoundingClientRect = () => ({ left: 25, right: 780, top: 25, bottom: 600 });
+    doc.elementFromPoint = () => item.querySelector("span");
+    assert.equal((await media({ kind: "open", trustedHover: true, trustedClickAvailable: true })).code, "DETAIL_TRUSTED_CLICK_REQUIRED");
+    assert.deepEqual(actions, []);
+    const gestureToken = "2a297a4a-b5d2-4277-9306-319f0d341acd";
+    assert.deepEqual(Array.from(Object.values(await media({ kind: "detail-click-target", gestureToken }))), [true, 80, 155]);
+    item.querySelector("span").click();
+    result = await media({ kind: "open", gestureToken });
+  } else result = await media({ kind: "open", trustedHover: true });
+  if (mode === "ambiguous") {
+    assert.equal(result.code, "UPLOAD_UNVERIFIED");
+    assert.deepEqual(actions, ["image-component"]);
+  } else {
+    assert.equal(mode === "mixed-modal" ? result.code : result.ok, mode === "mixed-modal" ? "MODAL_BLOCKED" : true, result.message);
+    assert.deepEqual(actions, ["image-component", "owned-entry"]);
+  }
+  dom.window.close();
+}
+
 {
   const { dom, doc, run } = fixture(`
     <div class="decoration_operate__test"><button>开始装修</button></div>
@@ -289,7 +492,7 @@ for (const menuLocation of ["synthetic", "same-mask", "body-portal"]) {
   assert.equal((await decorate({ kind: "apply", images })).code, "DETAIL_IMAGE_REQUIRED");
   assert.equal(saved, "");
   doc.querySelector("#preview").innerHTML = `<img src="${images[0]}?width=600">`;
-  const written = await decorate({ kind: "write", images });
+  const written = await decorate({ kind: "write", images: [`${images[0]}/144x`] });
   assert.equal(written.written, description);
   assert.equal((await decorate({ kind: "apply", images, description: written.written })).status, "verified");
   assert.equal(saved, description);

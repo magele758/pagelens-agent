@@ -33,7 +33,29 @@
     "contextMenus",
     "unlimitedStorage",
     "offscreen",
-    "alarms",
+    "alarms"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "icons/*",
+        "skills/*"
+      ],
+      "matches": [
+        "<all_urls>"
+      ]
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+L",
+        "mac": "Alt+L"
+      },
+      "description": "打开 chrome-auto-agent 侧栏"
+    }
+  },
+  "optional_permissions": [
     "userScripts",
     "downloads",
     "cookies",
@@ -49,30 +71,13 @@
     "clipboardRead",
     "nativeMessaging",
     "webNavigation",
-    "favicon"
+    "favicon",
+    "declarativeNetRequestWithHostAccess"
   ],
-  "host_permissions": [
+  "optional_host_permissions": [
     "<all_urls>",
     "http://*/*",
     "https://*/*",
     "file://*/*"
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": [
-        "icons/*",
-        "skills/*"
-      ],
-      "matches": ["<all_urls>"]
-    }
-  ],
-  "commands": {
-    "_execute_action": {
-      "suggested_key": {
-        "default": "Alt+L",
-        "mac": "Alt+L"
-      },
-      "description": "打开 chrome-auto-agent 侧栏"
-    }
-  }
+  ]
 }

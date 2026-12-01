@@ -46,7 +46,7 @@ function renderNativeHostStatus() {
 }
 
 async function refreshNativeHost({ silent = false } = {}) {
-  if (!silent) paintNativeHostStatus(state.nativeHost, "测试中…");
+  if (!silent) paintNativeHostStatus(state.nativeHost, "正在检查连接…");
   const res = await pingNativeHost({ interactive: !silent, userGesture: !silent });
   state.nativeHost = {
     checked: true,

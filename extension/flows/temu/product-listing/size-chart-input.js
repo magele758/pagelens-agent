@@ -24,6 +24,9 @@ const garmentLabels = {
   shoulder: ["肩宽", "shoulder", "shoulder width"],
   sleeve: ["袖长", "sleeve", "sleeve length"],
   waist: ["腰围", "腰围全围", "waist", "waist circumference"],
+  hip: ["臀围", "臀围全围", "hip", "hip circumference"],
+  pantsLength: ["裤长", "pant length", "pants length", "trouser length"],
+  inseam: ["裤内长", "内侧裤长", "inseam", "inside leg length"],
   neck: ["领围", "颈围", "neck circumference", "collar circumference"],
   underbust: ["下胸围", "underbust", "under bust circumference"],
   cuff: ["袖口围", "cuff circumference", "sleeve opening circumference"],
@@ -61,17 +64,17 @@ function cmValue(value, factor) {
   return cm;
 }
 
-function chartRows(chart, requestedSizes, labels, inheritedUnit, allowPartial) {
+function chartRows(chart, requestedSizes, labels, inheritedUnit, allowPartial, reviewed, trialEstimates) {
   if (!chart || !Array.isArray(chart.columns) || chart.columns.some(label => typeof label !== "string") ||
       !Array.isArray(chart.rows) || !chart.rows.length ||
       chart.rows.some(row => !row || typeof row !== "object" || (Array.isArray(row) && row.length !== chart.columns.length))) {
     throw new TypeError("尺码表须包含有效的表头和数据行。");
   }
   const factor = unitFactor(chart.unit ?? inheritedUnit);
-  const estimated = new Set((Array.isArray(chart.estimatedColumns) ? chart.estimatedColumns : []).map(keyOf));
-  const headings = chart.columns.map((label, index) => ({ index, label, key: keyOf(label) })).filter(heading => !estimated.has(heading.key));
+  const estimated = new Set((!reviewed && Array.isArray(chart.estimatedColumns) ? chart.estimatedColumns : []).map(keyOf));
+  const headings = chart.columns.map((label, index) => ({ index, label, key: keyOf(label) }));
   const read = (row, heading) => Array.isArray(row) ? row[heading.index] : Object.hasOwn(row, heading.label) ? row[heading.label] : undefined;
-  let axes = headings.filter(heading => sizeHeadings.has(heading.key));
+  let axes = headings.filter(heading => sizeHeadings.has(heading.key) && !estimated.has(heading.key));
   if (!requestedSizes.length && axes.some(heading => internationalHeadings.has(heading.key))) {
     axes = axes.filter(heading => internationalHeadings.has(heading.key));
   }
@@ -97,21 +100,23 @@ function chartRows(chart, requestedSizes, labels, inheritedUnit, allowPartial) {
   const measurementHeadings = Object.entries(labels).flatMap(([field, aliases]) => {
     const names = new Set(aliases.map(keyOf));
     const matching = headings.filter(heading => names.has(measurementKey(heading.label)));
-    if ([...estimated].some(label => names.has(label))) return [];
+    const isEstimated = matching.some(heading => estimated.has(heading.key)) || [...estimated].some(label => names.has(label));
+    if (isEstimated && !trialEstimates) return [];
     if (matching.length > 1) throw new TypeError(`测量列「${matching[0].label}」重复。`);
     const declaredUnit = matching[0] && normalize(matching[0].label).match(unitSuffix)?.[1];
     if (declaredUnit && unitFactor(declaredUnit) !== factor) {
       throw new TypeError(`测量列「${matching[0].label}」的单位与尺码表不一致。`);
     }
-    return matching.length ? [[field, matching[0]]] : [];
+    return matching.length ? [[field, matching[0], isEstimated]] : [];
   });
   if (!measurementHeadings.length) throw new TypeError("尺码表缺少可用于 Temu 的实测尺寸列。");
   return sizes.map(size => {
     const row = bySize.get(temuSizeKey(size))?.row;
-    const measurements = Object.fromEntries(measurementHeadings.flatMap(([field, heading]) => {
+    const measurements = Object.fromEntries(measurementHeadings.flatMap(([field, heading, isEstimated]) => {
       if (!row) return [];
       const value = read(row, heading);
       if (allowPartial && (value == null || typeof value === "string" && !value.trim())) return [];
+      if (isEstimated) trialEstimates.push({ size, scope: labels === bodyLabels ? "body" : "garment", field });
       const range = labels === bodyLabels && (Array.isArray(value) ? value : typeof value === "string" &&
         value.match(/^\s*(\d+(?:\.\d+)?)\s*[-–—~～]\s*(\d+(?:\.\d+)?)\s*$/u)?.slice(1));
       if (!range) return [[field, cmValue(value, factor)]];
@@ -125,7 +130,9 @@ function chartRows(chart, requestedSizes, labels, inheritedUnit, allowPartial) {
 }
 
 function templateName(input, rows) {
-  const prefix = normalize(input.sizeChart.name ?? input.title) || "商品尺码表";
+  const title = normalize(input.sizeChart.name ?? input.title) || "商品尺码表";
+  const chartTitle = title.replace(/试填/gu, "参考");
+  const prefix = input.sizeChart.estimatedColumns?.length && !chartTitle.includes("参考") ? "参考 " + chartTitle : chartTitle;
   const source = JSON.stringify([input.categoryId || input.categoryPath || "", input.sizeSystem || "", rows]);
   let hash = 2166136261;
   for (const char of source) hash = Math.imul(hash ^ char.codePointAt(0), 16777619);
@@ -134,20 +141,23 @@ function templateName(input, rows) {
 }
 
 /** Project sourced garment and optional separate body measurements onto confirmed Temu sizes. */
-export function prepareTemuSizeChart(input, { allowPartial = false } = {}) {
+export function prepareTemuSizeChart(input, { allowPartial = false, includeTrialEstimates = false } = {}) {
   if (!input?.sizeChart) return failure("SIZE_CHART_INPUT_MISSING", "没有提取到结构化尺码数据。");
   const sizes = Array.isArray(input.sizes) ? input.sizes.map(normalize) : [];
   if (sizes.some(size => !sizeLabel.test(size)) || new Set(sizes.map(temuSizeKey)).size !== sizes.length) {
     return failure("SIZE_CHART_INPUT_INVALID", "商品规格尺码无效或重复。");
   }
   try {
-    const garment = chartRows(input.sizeChart, sizes, garmentLabels, undefined, allowPartial);
+    const reviewed = input.sizeChartReviewed === true;
+    const trialEstimates = includeTrialEstimates ? [] : undefined;
+    const garment = chartRows(input.sizeChart, sizes, garmentLabels, undefined, allowPartial, reviewed, trialEstimates);
     const body = input.sizeChart.body == null ? [] :
-      chartRows(input.sizeChart.body, garment.map(row => row.size), bodyLabels, input.sizeChart.unit, allowPartial);
+      chartRows(input.sizeChart.body, garment.map(row => row.size), bodyLabels, input.sizeChart.unit, allowPartial, reviewed, trialEstimates);
     const rows = garment.map(({ size, measurements }, index) => ({
       size, garment: measurements, body: body[index]?.measurements ?? {},
     }));
-    return { ok: true, chart: { name: templateName(input, rows), unit: "cm", rows } };
+    return { ok: true, chart: { name: templateName(input, rows), unit: "cm", rows },
+      ...(includeTrialEstimates && { estimatedCells: trialEstimates }) };
   } catch (error) {
     return failure("SIZE_CHART_INPUT_INVALID", error.message);
   }

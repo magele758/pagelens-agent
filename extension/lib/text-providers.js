@@ -1,9 +1,13 @@
+import { isImageGenerationOnlyModel } from "./model-capabilities.js";
+import { isCookieProxyModel, normalizeAuthMode } from "./cookie-proxy.js";
+
 export function newProviderId() {
   if (globalThis.crypto?.randomUUID) return crypto.randomUUID();
   return `p-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 export function suggestProviderName(baseUrl, preset) {
+  if (String(preset || "").trim() === "ai-agent-node") return "ai-agent-node";
   const raw = String(baseUrl || "").trim();
   if (raw) {
     try {
@@ -105,6 +109,8 @@ export function normalizeProvider(raw) {
     preset,
     baseUrl,
     apiKey: String(raw.apiKey || ""),
+    authMode: normalizeAuthMode(raw.authMode),
+    cookieUrl: String(raw.cookieUrl || "").trim(),
     models,
     scannedAt: String(raw.scannedAt || ""),
     scanError: String(raw.scanError || ""),
@@ -143,6 +149,8 @@ export function providerFromLegacyText(text) {
     preset: text?.preset || "custom",
     baseUrl: text?.baseUrl || "",
     apiKey: text?.apiKey || "",
+    authMode: text?.authMode,
+    cookieUrl: text?.cookieUrl,
     models: model ? [{ id: model, enabled: true }] : [],
   });
 }
@@ -171,15 +179,78 @@ export function pickDefaultRef(providers, preferred) {
   return first ? { providerId: first.providerId, modelId: first.modelId } : null;
 }
 
+const VISION_MODEL_HINT = /(?:^|[/:._-])(vl|vision|omni|kimi-k3|gpt-4o|gpt-4\.1|gpt-5|claude-3|claude-4|gemini|qwen[\d.]*-?max|multimodal)/i;
+
+export function pickMultimodalRef(providers, preferred) {
+  const parsed = parseModelRef(preferred);
+  if (!parsed) return null;
+  const matched = (providers || []).some(
+    (p) => p.id === parsed.providerId && (p.models || []).some((m) => m.id === parsed.modelId && m.enabled),
+  );
+  return matched ? parsed : null;
+}
+
+export function enabledMultimodalOptions(providers) {
+  return enabledModelOptions(providers).filter((option) => !isImageGenerationOnlyModel(option.modelId));
+}
+
+export function pickSuggestedMultimodalRef(providers, textRef = null) {
+  const options = enabledMultimodalOptions(providers);
+  if (!options.length) return null;
+  const vision = options.find((opt) => VISION_MODEL_HINT.test(opt.modelId));
+  if (vision) return { providerId: vision.providerId, modelId: vision.modelId };
+  const parsedText = parseModelRef(textRef);
+  if (parsedText && options.some((opt) => opt.providerId === parsedText.providerId && opt.modelId === parsedText.modelId)) {
+    return parsedText;
+  }
+  return { providerId: options[0].providerId, modelId: options[0].modelId };
+}
+
+export function hasCustomMultimodal(multimodal) {
+  if (!multimodal || typeof multimodal !== "object") return false;
+  return Boolean(
+    String(multimodal.baseUrl || "").trim()
+    || String(multimodal.model || "").trim()
+    || String(multimodal.apiKey || "").trim()
+    || String(multimodal.cookieUrl || "").trim(),
+  );
+}
+
+export function multimodalSlotFromRef(providers, ref, prevMultimodal = {}) {
+  const parsed = parseModelRef(ref);
+  const provider = parsed ? (providers || []).find((p) => p.id === parsed.providerId) : null;
+  if (!provider) return null;
+  const out = {
+    preset: provider.preset || prevMultimodal.preset || "custom",
+    baseUrl: provider.baseUrl || "",
+    model: parsed.modelId,
+    apiKey: provider.apiKey || "",
+  };
+  if (isCookieProxyModel(provider)) {
+    out.authMode = "cookie-proxy";
+    out.cookieUrl = String(provider.cookieUrl || "").trim();
+  }
+  return out;
+}
+
 export function textSlotFromRef(providers, ref, prevText = {}) {
   const provider = (providers || []).find((p) => p.id === ref?.providerId);
-  return {
+  const out = {
     ...prevText,
     preset: provider?.preset || prevText.preset || "custom",
     baseUrl: provider?.baseUrl || "",
     apiKey: provider ? provider.apiKey : "",
     model: ref?.modelId || "",
   };
+  // Drop leftover cookie fields when the selected provider is a normal API-key slot.
+  if (provider && isCookieProxyModel(provider)) {
+    out.authMode = "cookie-proxy";
+    out.cookieUrl = String(provider.cookieUrl || "").trim();
+  } else {
+    delete out.authMode;
+    delete out.cookieUrl;
+  }
+  return out;
 }
 
 export function hydrateTextCatalog(raw, text = {}) {

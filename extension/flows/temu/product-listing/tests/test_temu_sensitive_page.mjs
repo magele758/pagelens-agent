@@ -105,4 +105,18 @@ for (const focusOpens of [true, false]) {
   dom.window.close();
 }
 
+{
+  const { dom, doc, events, run } = fixture();
+  doc.querySelector("#selected").textContent = "是否敏感品：否";
+  const state = await run({ kind: "inspect" });
+  assert.equal(state.values[key], "否");
+  assert.equal(state.values["productSkuMap.111_222.sensitiveAttr"], "");
+  assert.equal((await run()).status, "unchanged");
+  doc.querySelector("#selected").textContent = "是否敏感品：是";
+  assert.equal((await run({ kind: "inspect" })).values[key], "是");
+  assert.equal((await run()).code, "SENSITIVE_CONFLICT");
+  assert.deepEqual(events, []);
+  dom.window.close();
+}
+
 console.log("Temu sensitive attributes are selected and verified only for the requested SKU.");

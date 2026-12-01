@@ -66,7 +66,7 @@ export async function operateShopeeVoucherDraft({ expectedUrl, operation = 'read
   const result = () => ({
     ok: true,
     kind: 'voucher-draft',
-    title: 'Shopee 店铺优惠券试填',
+    title: '填写 Shopee 店铺优惠券',
     url: location.href,
     fields: readFields(),
     meta: {
@@ -81,7 +81,7 @@ export async function operateShopeeVoucherDraft({ expectedUrl, operation = 'read
   if (operation === 'read') return result();
 
   if (!values || typeof values !== 'object' || Array.isArray(values) || !Object.keys(values).length) {
-    return failure('voucher-values-invalid', '请提供至少一项优惠券试填参数。');
+    return failure('voucher-values-invalid', '请提供至少一项优惠券信息。');
   }
   const inputByKey = new Map(definitions.map(field => [field.key, field]));
   const money = /^\d{1,9}(?:\.\d{1,2})?$/u;
@@ -115,7 +115,7 @@ export async function operateShopeeVoucherDraft({ expectedUrl, operation = 'read
     if (!field.defaults || !field.input) continue;
     const current = field.input.value;
     if (!field.defaults.includes(current) && current !== plannedValues.get(field.key)) {
-      return failure('voucher-draft-not-empty', `发现已填写的${field.label}，请在空白新建页试填。`, { fields: readFields() });
+      return failure('voucher-draft-not-empty', `发现已填写的${field.label}，请在空白新建页填写。`, { fields: readFields() });
     }
   }
   const nativeSet = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
@@ -124,7 +124,7 @@ export async function operateShopeeVoucherDraft({ expectedUrl, operation = 'read
   for (const [key, value] of plannedValues) {
     const field = inputByKey.get(key);
     if (!onNewRoute() || !visible(field.input) || !editable(field)) {
-      return failure('voucher-draft-changed', '优惠券表单已变化，试填已停止。', { fields: readFields(), applied });
+      return failure('voucher-draft-changed', '优惠券表单已变化，已停止填写。', { fields: readFields(), applied });
     }
     if (field.input.value !== value) {
       nativeSet.call(field.input, value);

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promis
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { chooseTemuProductDirectory, createTemuSuggestionFilter, loadTemuProductDirectory, normalizeTemuListingInput, suggestTemuFields } from "../input.js";
+import { chooseTemuProductDirectory, createTemuSuggestionFilter, loadTemuProductDirectory, normalizeTemuListingInput, readTemuAttributeValue, suggestTemuFields } from "../input.js";
 import { loadProductDirectory } from "../../../../../native/product-directory.mjs";
 import { handleRequest } from "../../../../../native/pagelens-host.mjs";
 import { pickProductDirectory } from "../../../../../native/product-directory-picker.mjs";
@@ -209,4 +209,51 @@ test("probes only fields supported by product evidence or enabled text suggestio
   assert.equal(local(season), false);
   assert.equal(withModel(location), false);
   assert.equal(withModel(season), true);
+});
+
+test("uses sourced apparel evidence and maps the conditional fabric weight independently of package weight", async () => {
+  const product = normalizeTemuListingInput({
+    title: "男士外套", marketResearch: { referenceTitle: "Autumn-Winter Men's Hooded Jacket",
+      referenceDescription: "Machine wash cold. Do not dry clean." },
+    temu: { attributes: { "面料克重1": "260" } },
+    pod: { analysis: { garment: "前中拉链，带帽", evidence: "原款印有文字" }, variants: [{ mode: "redesign" }] },
+  });
+  const weight = { key: "weight", label: "面料克重1（g/m²）Fabric Weight 1 (g/m²)", required: true, kind: "text" };
+  const collar = { key: "collar", label: "领型Collar Style", required: true, kind: "select", options: [{ label: "连帽", value: "hood" }] };
+  const season = { key: "season", label: "季节Season", required: true, kind: "select", multiple: true,
+    options: [{ label: "秋季", value: "autumn" }, { label: "冬季", value: "winter" }] };
+  const care = { key: "care", label: "护理说明Operation Instruction", required: true, kind: "select",
+    options: [{ label: "可机洗且不可干洗", value: "machine-no-dry" }] };
+  assert.equal(readTemuAttributeValue(product, weight), "260");
+  assert.equal(readTemuAttributeValue({ attributes: { "面料克重（g/m²）": "245" } }, weight), "245");
+  assert.equal(readTemuAttributeValue({ attributes: { GSM: "245 g/m²" } }, weight), "245");
+  assert.equal(readTemuAttributeValue({ attributes: { GSM: "4 oz" } }, weight), undefined);
+  assert.equal(readTemuAttributeValue({ attributes: { "包装重量": "450" } }, weight), undefined);
+  assert.equal(createTemuSuggestionFilter(product, { useModel: false })(collar), true);
+  assert.equal(product.printObservation, "");
+  let calls = 0;
+  const result = await suggestTemuFields(product, [weight, collar, season, care], {
+    settings: { text: { baseUrl: "https://model.example", model: "test", apiKey: "fixture" } },
+    request: async (_, { messages }) => {
+      calls++;
+      const prompt = JSON.parse(messages[1].content);
+      assert.equal(prompt.product.observedGarment, "前中拉链，带帽");
+      assert.match(prompt.product.sourceDescription, /Do not dry clean/u);
+      assert.deepEqual(prompt.fields.map(field => field.key), ["care"]);
+      return '{"care":"machine-no-dry"}';
+    },
+  });
+  assert.equal(calls, 1);
+  assert.deepEqual(result.values, { weight: "260", collar: "hood", season: ["autumn", "winter"], care: "machine-no-dry" });
+});
+
+test("uses Temu category ID independently of Shopee and reads declared cup attributes", () => {
+  const input = normalizeTemuListingInput({ title: "陶瓷咖啡杯", category: "居家生活 > 水杯",
+    temu: { categoryId: 10585, attributes: { "容量": "350 ml", "杯盖": "不带盖" } },
+    sourceCategory: ["家居、厨房用品", "厨房和餐厅"] });
+  assert.deepEqual(input.categoryPath, []);
+  assert.equal(input.categoryId, "10585");
+  assert.equal(input.sourceCategory, "家居、厨房用品 > 厨房和餐厅");
+  assert.equal(readTemuAttributeValue(input, { label: "Capacity" }), "350 ml");
+  assert.equal(readTemuAttributeValue(input, { label: "With Lid" }), "不带盖");
 });

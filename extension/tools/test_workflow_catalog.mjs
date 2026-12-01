@@ -74,13 +74,13 @@ test("selects a platform and opens the requested workflow without running it", a
   byId("btn-ptc-flow").click();
   assert.equal(byId("workflow-catalog-dialog").open, true);
   assert.deepEqual([...picker.querySelectorAll("button")].map(button => button.dataset.platform), [
-    "shopee", "temu", "amazon", "tiktok-shop", "zhfulfill",
+    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill",
   ]);
   assert.deepEqual(selected(document), ["shopee"]);
   choosePlatform("temu");
   assert.deepEqual(selected(document), ["temu"]);
   assert.deepEqual(choices().map(item => item.dataset.workflow), [
-    "temu-product-listing", "temu-product-data", "temu-campaign-data", "temu-campaign-draft",
+    "temu-pod", "temu-hosted", "temu-product-listing", "temu-product-data", "temu-campaign-data", "temu-campaign-draft",
     "temu-marketing-data", "temu-order-data", "temu-finance-data", "product-capture",
   ]);
   assert.equal(byId("workflow-feature-empty").hidden, true);
@@ -115,9 +115,9 @@ test("selects a platform and opens the requested workflow without running it", a
 
   for (const [id, title, readVisible] of [
     ["campaign-data", "活动数据", true],
-    ["campaign-draft", "活动表单试填", false],
+    ["campaign-draft", "填写活动表单", false],
     ["voucher-data", "优惠券数据", true],
-    ["voucher-draft", "优惠券表单试填", false],
+    ["voucher-draft", "填写优惠券表单", false],
   ]) {
     await launch(id);
     assert.equal(byId("shopee-marketing-dialog").open, true);

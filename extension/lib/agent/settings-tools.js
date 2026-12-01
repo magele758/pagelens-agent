@@ -17,9 +17,12 @@ export const AGENT_SETTINGS_SCHEMA = [
   { key: "textModel", label: "对话模型（providerId::modelId 或模型名）", type: "textModel" },
   { key: "text.summaryInputTokens", label: "总结输入上限（token）", type: "number", min: 1000, max: 2000000, integer: true },
   { key: "multimodalSameAsText", label: "多模态与对话模型相同", type: "boolean" },
+  { key: "multimodalModel", label: "图片理解模型（providerId::modelId 或模型名）", type: "textModel" },
   { key: "multimodal.model", label: "多模态模型名", type: "string", max: 200 },
   { key: "multimodal.baseUrl", label: "多模态服务地址", type: "url", sensitive: true },
   { key: "multimodal.apiKey", label: "多模态 API Key", type: "string", secret: true, sensitive: true },
+  { key: "multimodal.authMode", label: "多模态认证方式", type: "enum", values: ["api-key", "cookie-proxy"], sensitive: true },
+  { key: "multimodal.cookieUrl", label: "多模态 Cookie 提取地址", type: "url", sensitive: true },
   { key: "jev.enabled", label: "启用 JEV", type: "boolean" },
   { key: "jev.model", label: "JEV 模型名", type: "string", max: 200 },
   { key: "jev.baseUrl", label: "JEV 服务地址", type: "url", sensitive: true },
@@ -47,7 +50,7 @@ const SCHEMA_BY_KEY = new Map(AGENT_SETTINGS_SCHEMA.map((f) => [f.key, f]));
 export const AGENT_HIDDEN_SETTINGS = Object.freeze(["agentGatewayEnabled", "agentTokens"]);
 
 // Defence in depth: a future schema entry that forgets `sensitive` still gets flagged.
-const SENSITIVE_KEY = /key|secret|token|password|baseurl|endpoint|origin|allow|inbox|hitl|bridge|shell|cdp|irreversible|langfuse\.enabled/i;
+const SENSITIVE_KEY = /key|secret|token|password|cookie|authmode|baseurl|endpoint|origin|allow|inbox|hitl|bridge|shell|cdp|irreversible|langfuse\.enabled/i;
 
 /**
  * Safety settings the chat agent may never change, not even with confirmation: they decide what needs
@@ -82,13 +85,13 @@ function writePath(obj, key, value) {
   cur[parts[parts.length - 1]] = value;
 }
 
-function textModelValue(settings) {
-  const ref = settings?.textRef;
+function modelRefValue(ref) {
   return ref?.providerId && ref?.modelId ? `${ref.providerId}::${ref.modelId}` : "";
 }
 
 function currentValue(settings, field) {
-  if (field.type === "textModel") return textModelValue(settings);
+  if (field.key === "textModel") return modelRefValue(settings?.textRef);
+  if (field.key === "multimodalModel") return modelRefValue(settings?.multimodalRef);
   return readPath(settings, field.key);
 }
 
@@ -209,10 +212,14 @@ export function planSettingsChange(current, changes) {
     }
     const before = currentValue(base, field);
     if (sameValue(before, res.value)) continue;
-    if (field.type === "textModel") {
+    if (field.key === "textModel") {
       const sep = res.value.indexOf("::");
       next.textRef = { providerId: res.value.slice(0, sep), modelId: res.value.slice(sep + 2) };
+    } else if (field.key === "multimodalModel") {
+      const sep = res.value.indexOf("::");
+      next.multimodalRef = { providerId: res.value.slice(0, sep), modelId: res.value.slice(sep + 2) };
     } else {
+      if (key.startsWith("multimodal.")) next.multimodalRef = null;
       writePath(next, key, res.value);
     }
     diff.push({

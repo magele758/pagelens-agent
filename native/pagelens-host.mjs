@@ -11,7 +11,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SOCKET_PROTOCOL, connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
+import { MAX_PORT_MESSAGE_BYTES, SOCKET_PROTOCOL, connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
 import { shellPolicyBlock } from "../extension/lib/agent/shell-policy.js";
 import { loadProductDirectory, readProductSizeChartChunk } from "./product-directory.mjs";
 import { pickProductDirectory } from "./product-directory-picker.mjs";
@@ -292,22 +292,77 @@ function scanSkillTreeFromPath(root, { maxSkills = MAX_SKILL_COUNT, maxDepth = M
   return { files, truncated };
 }
 
+function productDirectoryResponse(directory) {
+  if (Buffer.byteLength(JSON.stringify(directory), "utf8") > MAX_PORT_MESSAGE_BYTES) {
+    return { ok: false, error: "商品目录资料超过 Chrome 单次读取上限，请分成较小的目录读取。" };
+  }
+  return directory;
+}
+
+function writeHostedFile({ root, rel, offset, data, final }) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || typeof final !== "boolean" ||
+      typeof data !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/u.test(data) || data.length % 4 ||
+      data.length > 640 * 1024 || !/\.(?:jpe?g|png|webp|json)$/iu.test(rel || "")) {
+    throw new Error("全托管文件分块无效。");
+  }
+  const bytes = Buffer.from(data, "base64");
+  if (!bytes.length || offset + bytes.length > 8 * 1024 * 1024) throw new Error("全托管文件大小无效。");
+  const base = fs.realpathSync(resolveAbs(root));
+  const target = safeJoinRoot(base, rel);
+  const parent = path.dirname(target);
+  if (fs.realpathSync(parent).normalize("NFC") !== parent.normalize("NFC")) throw new Error("输出目录包含符号链接。");
+  const part = target + ".part";
+  const flags = fs.constants.O_WRONLY | fs.constants.O_NOFOLLOW | (offset === 0 ? fs.constants.O_CREAT | fs.constants.O_EXCL : 0);
+  const file = fs.openSync(part, flags, 0o600);
+  try {
+    const state = fs.fstatSync(file);
+    if (!state.isFile() || state.nlink !== 1 || state.size !== offset) throw new Error("全托管文件分块顺序已变化。");
+    if (fs.writeSync(file, bytes, 0, bytes.length, offset) !== bytes.length) throw new Error("全托管文件未完整写入。");
+  } finally { fs.closeSync(file); }
+  if (final) {
+    fs.linkSync(part, target);
+    fs.unlinkSync(part);
+  }
+  return { ok: true, offset: offset + bytes.length };
+}
+
+function handleCrossBorderMedia(action, req) {
+  const parent = fs.realpathSync(os.tmpdir());
+  if (action === "openCrossBorderMedia") {
+    const root = fs.mkdtempSync(path.join(parent, "pagelens-cross-border-"));
+    return { ok: true, root, folder: path.basename(root) };
+  }
+  if (!/^pagelens-cross-border-[A-Za-z0-9]{6}$/u.test(req.folder || "")) {
+    throw Error("无效的派单素材临时目录。");
+  }
+  const root = path.join(parent, req.folder);
+  if (!fs.existsSync(root)) return { ok: true };
+  if (fs.realpathSync(root) !== root) throw Error("派单素材目录不能是符号链接。");
+  fs.rmSync(root, { recursive: true });
+  return { ok: true };
+}
+
 export function handleFs(req) {
   const action = String(req?.action || "").trim();
   const agentScope = req?.scope === "agent";
   try {
     if (action === "loadProductDirectory") {
       if (agentScope) return { ok: false, op: "fs", action, error: "请在 PageLens 中手动选择商品目录。" };
-      return loadProductDirectory(resolveAbs(req.path));
+      return productDirectoryResponse(loadProductDirectory(resolveAbs(req.path)));
     }
     if (action === "readProductSizeChartChunk") {
       if (agentScope) return { ok: false, op: "fs", action, error: "请通过 PageLens 商品目录读取图片。" };
       const { folder, expectedPath, offset, revision, asset } = req;
       return readProductSizeChartChunk({ root: resolveAbs(req.root), folder, expectedPath, offset, revision, asset });
     }
-    if (agentScope && ["writeText", "deleteFile", "ensureDir", "claimInboxJob"].includes(action)) {
+    if (agentScope && ["writeText", "deleteFile", "ensureDir", "claimInboxJob", "writeHostedFile"].includes(action)) {
       return { ok: false, op: "fs", action, error: "已拦截：agent 不能通过此接口写文件。" };
     }
+    if (action === "openCrossBorderMedia" || action === "closeCrossBorderMedia") {
+      if (agentScope) throw Error("只能由扩展派单执行器访问临时素材。");
+      return handleCrossBorderMedia(action, req);
+    }
+    if (action === "writeHostedFile") return writeHostedFile(req);
     if (action === "stat") {
       const abs = resolveAbs(req.path);
       if (!fs.existsSync(abs)) return { ok: false, op: "fs", action, error: `路径不存在：${abs}` };
@@ -495,7 +550,7 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory 
       if (typeof selected !== "string" || !path.isAbsolute(selected) || /[\0\r\n]/u.test(selected)) {
         return { ok: false, error: "系统返回了无效的商品目录。" };
       }
-      return { ...loadProductDirectory(selected), directoryName: path.basename(selected) };
+      return productDirectoryResponse({ ...loadProductDirectory(selected), directoryName: path.basename(selected) });
     } catch (error) {
       return { ok: false, error: error?.code === "ENOENT" ? "所选目录已不存在，请重新选择。" : error.message };
     }
@@ -971,7 +1026,7 @@ export function createHostMessageHandler({ write, socketPath = defaultSocketPath
 
   return {
     async onMessage(msg) {
-      if (msg?.type === "mx.create") {
+      if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
         try { write({ type: "mx.done", ok: true, result: await draft.start(msg) }); }
         catch (e) { write({ type: "mx.done", ok: false, error: e.message }); }
         return;
