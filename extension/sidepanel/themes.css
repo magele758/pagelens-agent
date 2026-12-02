@@ -150,3 +150,54 @@ html[data-custom-colors] .input-box textarea:focus-visible,
   outline: none !important;
   box-shadow: none !important;
 }
+
+/* Full-tab focus workspace. Higher specificity than focus-mode.css so theme shape survives either load order. */
+html[data-theme="cyber"][data-surface="tab"] .focus-sidebar{background:linear-gradient(180deg,rgba(163,107,255,.18),transparent 46%),linear-gradient(165deg,#2a1848 0%,#16132e 68%,#100c25 100%);border-right-color:#c293ff;color:var(--ink)}
+html[data-theme="cyber"][data-surface="tab"] .focus-rail-footer{border-top-color:#7750a4}
+html[data-theme="cyber"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.page-picker-menu,.surface-conflict-btn),
+html[data-theme="cyber"][data-surface="tab"] #btn-pick-page,
+html[data-theme="cyber"][data-surface="tab"] .composer .input-box{border-radius:2px 8px 2px 2px}
+html[data-theme="cyber"][data-surface="tab"] .focus-rail-item.is-active{background:#24183f;border-color:#a78bfa;box-shadow:0 0 0 1px rgba(194,147,255,.45),0 0 16px rgba(124,77,255,.28)}
+html[data-theme="cyber"][data-surface="tab"] .composer .input-box{box-shadow:0 8px 28px rgba(0,0,0,.32)}
+html[data-theme="terminal"][data-surface="tab"] .focus-sidebar{background:var(--bg);border-right-color:var(--strong-line);color:var(--ink)}
+html[data-theme="terminal"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.page-picker-menu,.surface-conflict-btn),
+html[data-theme="terminal"][data-surface="tab"] #btn-pick-page,
+html[data-theme="terminal"][data-surface="tab"] .composer .input-box{border-radius:2px}
+html[data-theme="terminal"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:transparent;border-radius:2px;box-shadow:inset 2px 0 var(--accent)}
+html[data-theme="terminal"][data-surface="tab"] .composer .input-box{box-shadow:0 8px 28px rgba(0,0,0,.32)}
+html[data-theme="warm"][data-surface="tab"] .focus-sidebar{background:#f6efe3;border-right-color:#e0d0ba;color:var(--ink);box-shadow:8px 0 28px rgba(74,61,48,.05)}
+html[data-theme="warm"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.focus-rail-item,.page-picker-btn,.surface-conflict-btn),
+html[data-theme="warm"][data-surface="tab"] #btn-pick-page{border-radius:10px 4px 10px 4px}
+html[data-theme="warm"][data-surface="tab"] .page-picker-menu{border-radius:14px 6px 14px 6px}
+html[data-theme="warm"][data-surface="tab"] .focus-rail-item.is-active{background:#fffaf3;border-color:#d7c4a8;box-shadow:inset 2px 0 var(--accent),0 1px 2px rgba(74,61,48,.06),0 10px 22px rgba(74,61,48,.06)}
+html[data-theme="warm"][data-surface="tab"] .composer .input-box{box-shadow:0 8px 22px rgba(74,61,48,.08)}
+html[data-theme="mint"][data-surface="tab"] .focus-sidebar{background:#f3f6d8;border-right-color:#d4dbaa;color:var(--ink)}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-top{padding:14px 14px 12px;gap:10px}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-scroll{padding:8px 10px 16px}
+html[data-theme="mint"][data-surface="tab"] :is(.focus-new-btn,.focus-rail-search,.page-picker-btn,.surface-conflict-btn),
+html[data-theme="mint"][data-surface="tab"] #btn-pick-page{border-radius:999px}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-item{border-radius:14px;padding-top:9px;padding-bottom:9px}
+html[data-theme="mint"][data-surface="tab"] .page-picker-menu{border-radius:16px}
+html[data-theme="mint"][data-surface="tab"] .focus-rail-item.is-active{background:#fcfdec;border-color:#c5d07a;box-shadow:inset 2px 0 var(--accent)}
+@media (max-width:960px){
+  html[data-theme="warm"][data-surface="tab"] #focus-sidebar{box-shadow:8px 0 28px rgba(74,61,48,.05),0 12px 32px rgba(0,0,0,0.18)}
+}
+html[data-custom-colors][data-surface="tab"] .focus-sidebar{background:var(--subtle-bg,var(--bg));border-right-color:var(--line);color:var(--ink);box-shadow:none}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .focus-sidebar{background:linear-gradient(180deg,var(--bg),var(--surface));border-right-color:var(--accent)}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .focus-rail-footer{border-top-color:var(--strong-line)}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:var(--accent);box-shadow:0 0 0 1px var(--accent),0 0 16px color-mix(in srgb,var(--accent) 32%,transparent)}
+html[data-custom-colors][data-theme="cyber"][data-surface="tab"] .composer .input-box{background:var(--subtle-bg);border-color:var(--strong-line);box-shadow:0 8px 28px rgba(0,0,0,.32)}
+html[data-custom-colors][data-theme="warm"][data-surface="tab"] .focus-sidebar{background:var(--subtle-bg,var(--bg));border-right-color:var(--line)}
+html[data-custom-colors][data-theme="warm"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:var(--strong-line);box-shadow:inset 2px 0 var(--accent),0 1px 2px color-mix(in srgb,var(--ink) 8%,transparent)}
+html[data-custom-colors][data-theme="mint"][data-surface="tab"] .focus-sidebar{background:var(--subtle-bg,var(--bg));border-right-color:var(--line)}
+html[data-custom-colors][data-theme="mint"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:var(--accent);box-shadow:inset 2px 0 var(--accent)}
+html[data-custom-colors][data-theme="terminal"][data-surface="tab"] .focus-rail-item.is-active{background:var(--surface);border-color:transparent;box-shadow:inset 2px 0 var(--accent)}
+html[data-custom-colors] .surface-conflict-bar,
+html[data-custom-colors] #surface-conflict-bar{background:var(--warning-bg);border-bottom-color:var(--warning-line);color:var(--warning-ink)}
+html[data-custom-colors] .surface-conflict-dot{background:var(--warning-ink)}
+html[data-custom-colors] .surface-conflict-btn{background:var(--surface);border-color:var(--warning-line);color:var(--warning-ink)}
+@media (max-width:960px){
+  html[data-custom-colors][data-surface="tab"] #focus-sidebar{box-shadow:0 12px 32px rgba(0,0,0,0.18)}
+  html[data-custom-colors][data-theme="cyber"][data-surface="tab"] #focus-sidebar{box-shadow:inset -1px 0 0 var(--accent),0 12px 32px rgba(0,0,0,0.18)}
+  html[data-custom-colors][data-theme="warm"][data-surface="tab"] #focus-sidebar{box-shadow:0 12px 32px rgba(0,0,0,0.18)}
+}
