@@ -34,4 +34,9 @@ jobs:
         run: node native/test_host.mjs
       - name: Native gateway (socket broker + MCP shim) tests
         run: node native/test_gateway.mjs
+      - name: Native Hub adapter, core & E2E tests
+        run: |
+          node native/test_hub_adapters.mjs
+          node native/test_hub_core.mjs
+          node native/test_hub_e2e.mjs
       - run: npm audit --audit-level=high
