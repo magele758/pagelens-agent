@@ -20,7 +20,10 @@ import {
   importAllToLibrary,
   importCurrentToLibrary,
   openHistoryView,
+  readHistorySortMode,
   renderHistory,
+  setHistorySortMode,
+  syncHistSortControls,
 } from "./history.js";
 import { updateHitlBadge } from "./hitl-ui.js";
 import { paintLibraryStatus, refreshLibraryStatus } from "./library-ui.js";
@@ -356,6 +359,11 @@ function wire() {
   on("hist-q", "input", () => {
     state.histQuery = $("hist-q").value;
     renderHistory();
+  });
+  document.querySelectorAll("button[data-hist-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setHistorySortMode(btn.dataset.histSort);
+    });
   });
   on("btn-library-pick", "click", async () => {
     const el = $("library-status");
@@ -812,7 +820,9 @@ async function boot() {
       state.settings = defaultSettings();
     }
     applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
+    state.histSort = readHistorySortMode();
     wire();
+    syncHistSortControls(state.histSort);
     markWired();
     renderComposerChip();
     syncComposerHints();

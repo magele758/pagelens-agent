@@ -84,7 +84,6 @@ export const CHROME_CALL_ALLOW = [
 
 export function restrictedUrl(url) {
   if (!url) return true;
-  if (/chrome\.google\.com\/webstore|chromewebstore\.google\.com/i.test(url)) return true;
   try {
     const parsed = new URL(url);
     const protocol = parsed.protocol;
@@ -97,7 +96,8 @@ export function restrictedUrl(url) {
     ) {
       return true;
     }
-    if (parsed.hostname === "newtab") return true;
+    if (parsed.hostname === "chromewebstore.google.com") return true;
+    if (parsed.hostname === "chrome.google.com" && /^\/webstore(?:\/|$)/i.test(parsed.pathname)) return true;
   } catch {
     return true;
   }
@@ -239,20 +239,26 @@ export function toToolText(value) {
   }
 }
 
-async function assertInjectable(tabId, { interactive = true } = {}) {
+async function assertInjectable(tabId, { interactive = true, windowId, expectedUrl } = {}) {
   if (!tabId) throw new Error("没有可操作的标签");
-  const tab = await chrome.tabs.get(tabId);
-  if (!tab?.url) throw new Error(await requestTabHostAccess(tabId, { interactive }));
+  const tab = await tabInWindow(tabId, windowId);
+  if (!tab?.url) {
+    throw Object.assign(new Error(await requestTabHostAccess(tabId, { interactive })), { code: "PAGE_ACCESS_DENIED" });
+  }
+  if (expectedUrl && tab.url !== expectedUrl) {
+    throw Object.assign(new Error("标签页已导航。"), { code: "PAGE_CHANGED" });
+  }
   if (restrictedUrl(tab.url)) throw new Error(`受限页，无法注入：${tab.url}`);
   const hostDenied = await requireHostUrl(tab.url, { interactive, tabId });
-  if (hostDenied) throw new Error(hostDenied);
+  if (hostDenied) throw Object.assign(new Error(hostDenied), { code: "PAGE_ACCESS_DENIED" });
 }
 
-export async function inject(tabId, func, args = [], { world, frameId, interactive } = {}) {
-  await assertInjectable(tabId, { interactive });
+export async function inject(tabId, func, args = [], { world, frameId, interactive, windowId, expectedUrl, injectImmediately } = {}) {
+  await assertInjectable(tabId, { interactive, windowId, expectedUrl });
   const target = Number.isInteger(frameId) && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
   const opts = { target, func, args };
   if (world) opts.world = world;
+  if (injectImmediately) opts.injectImmediately = true;
   const [entry] = await chrome.scripting.executeScript(opts);
   return entry?.result;
 }
@@ -364,34 +370,30 @@ export function isWindowScopedChromeMethod(method) {
   return WINDOW_SCOPED_CHROME_PREFIX.test(String(method || "").trim());
 }
 
-export async function ensureTaskGroup(tabId, { groupId, title, color, windowId } = {}) {
-  if (!tabId || typeof chrome.tabs?.group !== "function") return null;
-  const denied = await requireOptionalFeature("tabGroups");
+export async function ensureTaskGroup(tabIds, { groupId, title, windowId, signal } = {}) {
+  const list = Array.isArray(tabIds) ? tabIds : tabIds != null ? [tabIds] : [];
+  if (!list.length || typeof chrome.tabs?.group !== "function") return null;
+  const denied = await requireOptionalFeature("tabGroups", { interactive: false });
   if (denied) return null;
-  const tab = await tabInWindow(tabId, windowId);
-  const targetWindowId = isBoundWindowId(windowId) ? windowId : tab.windowId;
   try {
-    let id = Number.isInteger(groupId) && groupId >= 0 ? groupId : null;
-    if (id != null) {
-      try {
-        const group = await chrome.tabGroups.get(id);
-        if (targetWindowId != null && group.windowId !== targetWindowId) throw new Error("标签组已移出任务窗口");
-        await chrome.tabs.group({ tabIds: [tabId], groupId: id });
-        return id;
-      } catch {
-        id = null;
-      }
+    const tabs = await Promise.all(list.map((id) => tabInWindow(id, windowId)));
+    const targetWindowId = isBoundWindowId(windowId) ? windowId : tabs[0]?.windowId;
+    if (signal?.aborted || tabs.some((tab) => tab.groupId >= 0)) return null;
+    if (groupId != null) {
+      const group = await chrome.tabGroups.get(groupId);
+      if (signal?.aborted || (targetWindowId != null && group.windowId !== targetWindowId)) return null;
+      return await chrome.tabs.group({ tabIds: list, groupId });
     }
     const created = await chrome.tabs.group({
-      tabIds: [tabId],
+      tabIds: list,
       createProperties: targetWindowId != null ? { windowId: targetWindowId } : undefined,
     });
     if (chrome.tabGroups?.update) {
       const label = String(title || "PageLens").replace(/\s+/g, " ").trim().slice(0, 40);
       await chrome.tabGroups.update(created, {
         title: label || "PageLens",
-        color: color || GROUP_COLORS[created % GROUP_COLORS.length] || "orange",
-      });
+        color: GROUP_COLORS[created % GROUP_COLORS.length] || "orange",
+      }).catch(() => {});
     }
     return created;
   } catch {

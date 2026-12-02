@@ -9,7 +9,7 @@ import { loadTabPack } from "../page-pack.js";
 import { streamTurn } from "../openai.js";
 import { systemPrompt } from "../prompts.js";
 import { isModelReady, loadSettings, resolveModel } from "../storage.js";
-import { createAgentTools, resolveActiveTools } from "./tools.js";
+import { createAgentTools, createTaskTabGroups, resolveActiveTools } from "./tools.js";
 import { describeCapsule } from "./trust/capsule.js";
 import { chromeStorageAdapter, createApprovalQueue } from "./trust/approval-queue.js";
 import { DelegateError, createDelegateManager, sessionTaskStorage, setDelegateManager } from "./delegate.js";
@@ -58,8 +58,11 @@ export async function createSwRun({ task, settings, signal }) {
   }
   // 没有调用方 windowId、也没有 tab 所在窗口时，不改写到焦点窗口，也不占侧栏那把锁。
   let refLabel = null;
-  let taskGroupId = null;
   const requestedDomains = new Set();
+  const taskTabGroups = createTaskTabGroups({
+    getWindowId: () => windowId,
+    getTitle: () => `PL · 委托${task.agentName ? ` · ${task.agentName}` : ""}`.slice(0, 40),
+  });
   const tools = createAgentTools({
     getTabId: () => currentTabId,
     getWindowId: () => windowId,
@@ -67,11 +70,7 @@ export async function createSwRun({ task, settings, signal }) {
     capture: (tabId) => captureTab(tabId || task.tabId, windowId),
     setImage: () => {},
     onTabsMutated: async (id) => { if (id != null) currentTabId = id; },
-    getTaskGroupId: () => taskGroupId,
-    setTaskGroupId: (id) => {
-      taskGroupId = id;
-    },
-    getTaskGroupTitle: () => `PL · 委托${task.agentName ? ` · ${task.agentName}` : ""}`.slice(0, 40),
+    taskTabGroups,
     getAbortSignal: () => signal,
     getSessionId: () => task.id,
     onRequestToolsets: (domains) => {
@@ -100,17 +99,7 @@ export async function createSwRun({ task, settings, signal }) {
       runTurn: ({ messages, tools: turnTools, signal: turnSignal, onTextDelta, onReasoningDelta }) =>
         streamTurn(model, { messages, tools: turnTools, signal: turnSignal, onReasoningDelta }, onTextDelta),
     },
-    async cleanup() {
-      if (taskGroupId == null || taskGroupId < 0) return;
-      const gid = taskGroupId;
-      taskGroupId = null;
-      const query = windowId != null ? { windowId, groupId: gid } : { groupId: gid };
-      const tabs = (await chrome.tabs?.query?.(query).catch(() => [])) || [];
-      const ids = tabs.map((t) => t.id).filter((id) => Number.isInteger(id));
-      if (ids.length && typeof chrome.tabs?.ungroup === "function") {
-        await chrome.tabs.ungroup(ids).catch(() => {});
-      }
-    },
+    cleanup: taskTabGroups.cleanup,
   };
 }
 

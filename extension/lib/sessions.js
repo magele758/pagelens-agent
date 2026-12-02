@@ -151,6 +151,7 @@ export function normalizeRun(raw, now = Date.now()) {
   return {
     status: "running",
     ...(Number.isInteger(raw.tabId) ? { tabId: raw.tabId } : {}),
+    ...(Number.isInteger(raw.tabId) && typeof raw.summaryPageUrl === "string" && raw.summaryPageUrl ? { summaryPageUrl: raw.summaryPageUrl } : {}),
     ...(Number.isInteger(raw.windowId) ? { windowId: raw.windowId } : {}),
     // Browser-process token. Session storage drops it on quit; the run record must still carry it.
     ...(nonce.length >= 8 && nonce.length <= 80 && !/[\s\u0000-\u001f]/.test(nonce) ? { nonce } : {}),
@@ -356,6 +357,58 @@ export function filterSessions(index, query) {
       .join(" ")
       .toLowerCase();
     return blob.includes(q);
+  });
+}
+
+export const DEFAULT_HISTORY_SORT = "recent";
+export const HISTORY_SORT_MODES = ["recent", "domain"];
+
+export function normalizeHistorySortMode(mode) {
+  return mode === "domain" ? "domain" : DEFAULT_HISTORY_SORT;
+}
+
+export function sessionHosts(item) {
+  return [...new Set((item?.pages || []).map((page) => page?.hostname).filter(Boolean))];
+}
+
+export function primaryHost(item) {
+  return sessionHosts(item)[0] || "未分享页面";
+}
+
+export function sessionSortTime(item) {
+  const updated = Number(item?.updatedAt);
+  if (Number.isFinite(updated) && updated > 0) return updated;
+  const created = Number(item?.createdAt);
+  if (Number.isFinite(created) && created > 0) return created;
+  return 0;
+}
+
+export function sortSessionsByRecent(items) {
+  return [...(items || [])].sort((a, b) => {
+    const dt = sessionSortTime(b) - sessionSortTime(a);
+    if (dt !== 0) return dt;
+    const dc = (Number(b?.createdAt) || 0) - (Number(a?.createdAt) || 0);
+    if (dc !== 0) return dc;
+    return String(a?.id || "").localeCompare(String(b?.id || ""));
+  });
+}
+
+export function groupSessionsByDomain(items) {
+  const sorted = sortSessionsByRecent(items);
+  const groups = new Map();
+  for (const item of sorted) {
+    const name = primaryHost(item);
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(item);
+  }
+  return [...groups.entries()].sort((a, b) => {
+    if (a[0] === "未分享页面") return 1;
+    if (b[0] === "未分享页面") return -1;
+    return (
+      b[1].length - a[1].length ||
+      sessionSortTime(b[1][0]) - sessionSortTime(a[1][0]) ||
+      a[0].localeCompare(b[0], "zh")
+    );
   });
 }
 
@@ -628,8 +681,12 @@ export function openSessionInWindow(id, windowId) {
   return withSessionIndexLock(async () => {
     const session = await loadSession(id);
     if (!session) return null;
-    if (await occupiedElsewhere(session, windowId, await processEpoch())) forkSession(session);
-    return storeSession(session, { windowId });
+    let forked = false;
+    if (await occupiedElsewhere(session, windowId, await processEpoch())) {
+      forked = true;
+      forkSession(session);
+    }
+    return storeSession(session, { windowId, preserveUpdatedAt: !forked });
   });
 }
 
@@ -690,9 +747,11 @@ export function saveSession(raw, options = {}) {
   return withSessionIndexLock(() => storeSession(raw, options));
 }
 
-async function storeSession(raw, options) {
+async function storeSession(raw, options = {}) {
   const session = normalizeSession(raw);
-  session.updatedAt = Date.now();
+  if (!options.preserveUpdatedAt || !(Number(raw?.updatedAt) > 0)) {
+    session.updatedAt = Date.now();
+  }
   session.title = sessionTitle(session);
   if (!session.messages.length) return session;
 

@@ -895,7 +895,14 @@
           <button class="secondary" type="button" id="btn-import-all-obsidian">全部入库</button>
           <span class="status" id="hist-status"></span>
         </div>
-        <div id="hist-list" aria-label="按网站分组的对话"></div>
+        <div class="hist-toolbar">
+          <div class="mode-seg hist-sort-seg" role="group" aria-label="历史排序方式">
+            <button type="button" class="hist-sort-btn" id="btn-hist-sort-recent" data-hist-sort="recent" aria-pressed="true" title="按最后更新时间倒序排列，最新对话排在最前面">按时间倒序</button>
+            <button type="button" class="hist-sort-btn" id="btn-hist-sort-domain" data-hist-sort="domain" aria-pressed="false" title="按来源域名分组展示，并显示网页关系图">按域名分组</button>
+          </div>
+          <span class="hist-count" id="hist-count" aria-live="polite"></span>
+        </div>
+        <div id="hist-list" data-sort-mode="recent" aria-label="按时间倒序排列的对话"></div>
       </section>
 
       <section id="view-review" class="settings hidden">

@@ -4,6 +4,8 @@ import { enrichPackWithPdf, hostnameOf } from "./pdf-text.js";
 
 function emptyPack(tab) {
   return {
+    tabId: tab?.id,
+    domAvailable: false,
     title: tab?.title || "",
     url: tab?.url || "",
     hostname: hostnameOf(tab?.url || ""),
@@ -14,19 +16,23 @@ function emptyPack(tab) {
   };
 }
 
-export async function loadTabPack(tabId, options = {}) {
+export async function loadTabPack(tabId, { fullArticle = false, summarySource = false, signal, ...options } = {}) {
+  signal?.throwIfAborted();
   if (!tabId) throw new Error("没有可操作的标签");
   const tab = await chrome.tabs.get(tabId);
+  signal?.throwIfAborted();
   if (restrictedUrl(tab?.url)) {
     return emptyPack(tab);
   }
   let pack;
   try {
-    pack = await inject(tabId, extractPage, [], options);
+    pack = await inject(tabId, extractPage, fullArticle || summarySource ? [{ fullArticle, summarySource }] : [], options);
   } catch {
     pack = null;
   }
-  pack = pack && typeof pack === "object" ? { ...pack } : emptyPack(tab);
+  signal?.throwIfAborted();
+  pack = pack && typeof pack === "object" ? { ...pack, domAvailable: true } : emptyPack(tab);
+  pack.tabId = tabId;
   pack.title = pack.title || tab.title || "";
   pack.url = pack.url || tab.url || "";
   pack.hostname = pack.hostname || hostnameOf(pack.url);
@@ -34,9 +40,11 @@ export async function loadTabPack(tabId, options = {}) {
   pack.quotes = Array.isArray(pack.quotes) ? pack.quotes : [];
   pack.kind = pack.kind || "generic";
   try {
-    pack = await enrichPackWithPdf(pack);
+    pack = await enrichPackWithPdf(pack, { summarySource, signal });
   } catch (err) {
+    signal?.throwIfAborted();
     pack.pdfError = err?.message || String(err);
   }
-  return pack;
+  signal?.throwIfAborted();
+  return fullArticle ? { ...pack, fullArticle: true } : pack;
 }
