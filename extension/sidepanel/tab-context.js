@@ -10,14 +10,35 @@ import { loadTabPack } from "../lib/page-pack.js";
 import { renderWorkflowShortcuts } from "./workflow-shortcuts.js";
 
 async function pickTargetTab() {
+  if (state.surfaceMode === "tab") {
+    const pinnedTabId = state.pinnedTabId;
+    const revision = state.pageRevision;
+    if (Number.isInteger(pinnedTabId)) {
+      const pinned = await chrome.tabs.get(pinnedTabId).catch(() => null);
+      if (state.pinnedTabId !== pinnedTabId) return null;
+      if (pinned && !restrictedUrl(pinned.url)) return pinned;
+      if (revision === state.pageRevision) {
+        state.pinnedTabId = null;
+        state.share = false;
+      }
+      return null;
+    }
+    if (!state.share) return null;
+    const windowId = await resolveWindowId();
+    const tabs = await chrome.tabs.query({ windowId });
+    if (!state.share || state.pinnedTabId !== pinnedTabId) return null;
+    return tabs.find((tab) => tab.id !== state.surfaceTabId && !restrictedUrl(tab.url)) || null;
+  }
   const windowId = await resolveWindowId();
   const [active] = await chrome.tabs.query({ active: true, windowId });
   return active?.windowId === windowId ? active : null;
 }
 
 async function refreshTab({ interactive = false } = {}) {
+  const focusRevision = state.surfaceMode === "tab" ? ++state.pageRevision : null;
   const tab = await pickTargetTab();
-  if (!state.share && state.dismissedPage && tab && (tab.id !== state.dismissedPage.id || tab.url !== state.dismissedPage.url)) {
+  if (focusRevision !== null && focusRevision !== state.pageRevision) return;
+  if (state.surfaceMode !== "tab" && !state.share && state.dismissedPage && tab && (tab.id !== state.dismissedPage.id || tab.url !== state.dismissedPage.url)) {
     state.share = true;
     state.dismissedPage = null;
   }
@@ -25,7 +46,7 @@ async function refreshTab({ interactive = false } = {}) {
   const prevUrl = state.tab?.url;
   const changed = tab?.id !== prevId || tab?.url !== prevUrl;
 
-  const revision = ++state.pageRevision;
+  const revision = focusRevision ?? ++state.pageRevision;
   state.tab = tab || null;
   renderWorkflowShortcuts(state.tab);
 
@@ -76,10 +97,35 @@ async function refreshTab({ interactive = false } = {}) {
   renderContext();
   renderSkills();
   if (tab?.url) {
-    checkSmartRecall(tab.url).catch(() => {});
+    await refreshPageRecall(tab.url);
   } else {
     $("recall-banner")?.classList.add("hidden");
   }
+}
+
+async function refreshPageRecall(url) {
+  await checkSmartRecall(url).catch(() => {});
+  if (state.surfaceMode === "tab" && !state.share) $("recall-banner")?.classList.add("hidden");
+}
+
+async function bindPinnedTab(tabId) {
+  state.pinnedTabId = Number(tabId);
+  state.share = true;
+  state.dismissedPage = null;
+  await refreshTab();
+}
+
+async function clearPinnedTab() {
+  state.pageRevision++;
+  state.pinnedTabId = null;
+  state.share = false;
+  state.dismissedPage = null;
+  state.tab = null;
+  state.pack = null;
+  renderWorkflowShortcuts(null);
+  $("recall-banner")?.classList.add("hidden");
+  renderContext();
+  renderSkills();
 }
 
 function snapshotTab(tab) {
@@ -90,5 +136,7 @@ function snapshotTab(tab) {
 export {
   pickTargetTab,
   refreshTab,
+  bindPinnedTab,
+  clearPinnedTab,
   snapshotTab,
 };

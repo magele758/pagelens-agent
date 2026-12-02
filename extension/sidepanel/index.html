@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PageLens</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="focus-mode.css" />
   <link rel="stylesheet" href="themes.css" />
   <link rel="stylesheet" href="sidechat.css" />
   <link rel="stylesheet" href="hub.css" />
@@ -57,8 +58,12 @@
 
   <div id="app">
     <header class="header">
+      <button type="button" id="btn-focus-rail-toggle" class="icon-btn focus-only-btn" aria-expanded="true" aria-controls="focus-sidebar" aria-label="收起对话列表" data-tooltip="收起对话列表">
+        <svg class="ico"><use href="#i-log"/></svg>
+      </button>
       <div class="brand">
         <span class="mark" aria-hidden="true"></span><span class="brand-name">PageLens</span>
+        <span class="focus-mode-badge" id="focus-mode-badge">专注</span>
         <span class="hitl-badge hidden" id="hitl-badge" title="当前处于全自动模式">⚡️全自动</span>
       </div>
       <button type="button" id="btn-sidechat-header" class="sc-header-btn" aria-expanded="false" aria-label="SideChat 旁注分支" data-tooltip="SideChat 旁注分支">
@@ -84,6 +89,9 @@
         <button type="button" id="btn-ptc-flow" class="icon-btn" aria-label="工作流" aria-haspopup="dialog" aria-controls="workflow-catalog-dialog" data-tooltip="工作流">
           <svg class="ico"><use href="#i-activity"/></svg>
         </button>
+        <button type="button" id="btn-open-tab" class="icon-btn sidepanel-only-btn" aria-label="在独立标签页打开" data-tooltip="在独立标签页打开">
+          <svg class="ico"><use href="#i-link"/></svg>
+        </button>
         <button type="button" id="btn-settings" class="icon-btn" aria-label="设置" data-tooltip="设置">
           <svg class="ico"><use href="#i-gear"/></svg>
         </button>
@@ -107,6 +115,31 @@
     <button type="button" class="secondary mini" id="btn-allow-current-site" hidden></button>
 
     <div id="workspace" class="workspace">
+      <div id="focus-rail-backdrop" class="focus-rail-backdrop hidden" hidden></div>
+      <aside id="focus-sidebar" class="focus-sidebar hidden" hidden aria-label="专注模式对话列表">
+        <div class="focus-rail-top">
+          <button type="button" id="btn-focus-new" class="focus-new-btn">
+            <svg class="ico tiny" aria-hidden="true"><use href="#i-plus"/></svg>
+            <span>新建对话</span>
+          </button>
+          <input id="focus-rail-search" class="focus-rail-search" type="search" placeholder="搜索对话…" aria-label="搜索专注侧栏对话" />
+        </div>
+        <div class="focus-rail-scroll">
+          <div id="focus-rail-open-section" class="focus-rail-section hidden" hidden>
+            <div class="focus-rail-heading">进行中 / 已打开</div>
+            <div id="focus-rail-open-list" class="focus-rail-list" role="list"></div>
+          </div>
+          <div class="focus-rail-section">
+            <div class="focus-rail-heading">最近对话</div>
+            <div id="focus-rail-history-list" class="focus-rail-list" role="list"></div>
+          </div>
+        </div>
+        <div class="focus-rail-footer">
+          <span id="focus-rail-count" class="focus-rail-count"></span>
+          <button type="button" id="btn-focus-history" class="focus-rail-link">全部历史与图谱</button>
+        </div>
+      </aside>
+      <div class="focus-stage">
       <section id="view-chat" class="view">
         <div id="hitl-modal" class="hitl-modal hidden">
           <div class="hitl-card">
@@ -203,6 +236,7 @@
           </button>
         </div>
         <section id="origin-pacer-bar" class="origin-pacer-bar hidden" hidden aria-label="站点限流与停机状态" aria-live="polite"></section>
+        <div id="surface-conflict-bar" class="surface-conflict-bar hidden" hidden role="status" aria-live="polite"></div>
         <div class="messages-area">
           <div class="msgs" id="msgs" tabindex="0" aria-label="会话消息"></div>
           <div id="sc-margin-rail" class="sc-margin-rail hidden" aria-label="旁注定位轨"></div>
@@ -276,6 +310,10 @@
                   <svg class="ico tiny"><use href="#i-file"/></svg>
                   <span id="compose-chip-label">当前网页</span>
                   <button type="button" id="btn-clear-ref" class="chip-x" aria-label="去掉网页上下文" data-tooltip="去掉网页上下文">×</button>
+                </div>
+                <div class="page-picker-wrap">
+                  <button type="button" id="btn-pick-page" class="page-picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="page-picker-menu">关联网页 ▾</button>
+                  <div id="page-picker-menu" class="page-picker-menu hidden" hidden role="listbox" aria-label="选择要关联的网页标签"></div>
                 </div>
                 <div class="compose-chip is-hub-target hidden" id="hub-target-chip" role="status">
                   <span id="hub-target-chip-label"></span>
@@ -1039,6 +1077,7 @@
           <div id="review-sc-list" class="review-sc-list"></div>
         </div>
       </section>
+      </div>
     </div>
   </div>
   <dialog id="workflow-catalog-dialog" aria-labelledby="workflow-catalog-title">

@@ -1,4 +1,5 @@
 import { DELEGATE_STORAGE_KEY, MAX_CONCURRENT_TASKS, TASK_STATUS } from "./agent/delegate.js";
+import { isExtensionPanelSender, resolvePanelSenderWindowId } from "./panel-sender.js";
 
 export const mailKey = (id) => `pl.windowMail.${id}`;
 const WINDOW_MAIL_PORT = "pagelens-window-mail";
@@ -46,7 +47,7 @@ async function recoverFailedAutoWindow(windowId) {
 }
 
 async function runningWindowIds() {
-  const data = await chrome.storage.session.get(DELEGATE_STORAGE_KEY);
+  const data = await chrome.storage.session.get([DELEGATE_STORAGE_KEY]);
   const tasks = Array.isArray(data?.[DELEGATE_STORAGE_KEY]) ? data[DELEGATE_STORAGE_KEY] : [];
   return new Set(tasks.filter(t => t?.status === TASK_STATUS.RUNNING && Number.isInteger(t.windowId)).map(t => t.windowId));
 }
@@ -97,8 +98,15 @@ function requestThroughPanelPort(request) {
   });
 }
 
+function dispatchWindowMail(request) {
+  // Production and the port-identity tests always connect. Callers without connect
+  // (standalone tab unit fixtures) fall back to the same onMessage handler.
+  if (typeof chrome.runtime.connect === "function") return requestThroughPanelPort(request);
+  return chrome.runtime.sendMessage(request);
+}
+
 export async function sendWindowMail(from, to, kind, text, capsule, requestKey, extra = {}) {
-  const response = await requestThroughPanelPort({
+  const response = await dispatchWindowMail({
     type: "pl.windowMail.send", from, to, kind, text, capsule, requestKey,
     ephemeral: Boolean(extra?.ephemeral), parentLeaseId: extra?.parentLeaseId || null,
   });
@@ -107,7 +115,7 @@ export async function sendWindowMail(from, to, kind, text, capsule, requestKey, 
 }
 
 export function cancelWindowMail(from, id) {
-  return requestThroughPanelPort({ type: "pl.windowMail.cancel", from, id });
+  return dispatchWindowMail({ type: "pl.windowMail.cancel", from, id });
 }
 
 // Subscribe before the first read so a fast return cannot race the subscription.
@@ -140,8 +148,7 @@ export function waitForWindowResult(from, id, signal) {
 }
 
 function requireSidePanelSender(sender) {
-  const panelUrl = chrome.runtime.getURL("sidepanel/index.html");
-  if (!sender || sender.tab || sender.url !== panelUrl) throw new Error("仅侧栏可发送窗口消息。");
+  if (!isExtensionPanelSender(sender)) throw new Error("仅侧栏或独立标签页可发送窗口消息。");
 }
 
 function identifyPortWindow(port) {
@@ -169,20 +176,28 @@ function identifyPortWindow(port) {
 
 async function boundWindowId(sender, claimedWindowId, port) {
   if (!Number.isInteger(claimedWindowId) || claimedWindowId < 0 || (!sender.documentId && !port)) return null;
-  const panelUrl = chrome.runtime.getURL("sidepanel/index.html");
-  const panels = await chrome.runtime.getContexts({
-    contextTypes: ["SIDE_PANEL"], documentUrls: [panelUrl],
-    ...(sender.documentId ? { documentIds: [sender.documentId] } : {}),
-  });
-  if (!panels.length) return null;
+  if (!isExtensionPanelSender(sender)) return null;
   if (sender.documentId) {
-    const mine = panels.find(p => p.documentId === sender.documentId);
-    if (!mine || !Number.isInteger(mine.windowId)) return null;
-    if (mine.windowId !== -1) return mine.windowId >= 0 ? mine.windowId : null;
+    const resolved = await resolvePanelSenderWindowId(sender);
+    if (resolved != null) return resolved;
+    // Full-tab senders must resolve to a real TAB window. Side panels may still
+    // report windowId -1; only that case may ask the port which window it is.
+    if (sender.tab) return null;
+    const panels = await chrome.runtime.getContexts({
+      contextTypes: ["SIDE_PANEL"], documentIds: [sender.documentId],
+    });
+    const mine = (panels || []).find(p => p.documentId === sender.documentId);
+    if (!mine || mine.windowId !== -1) return null;
+    return port ? identifyPortWindow(port) : null;
   }
-  // Chrome can omit both IDs for side-panel senders. The browser-owned port scopes the
+  if (sender.tab) return null;
+  // Chrome can omit documentId for side-panel senders. The browser-owned port scopes the
   // reply to this extension page, which resolves its own window with chrome.windows.getCurrent().
-  return port ? identifyPortWindow(port) : null;
+  const panels = await chrome.runtime.getContexts({
+    contextTypes: ["SIDE_PANEL"], documentUrls: [chrome.runtime.getURL("sidepanel/index.html")],
+  });
+  if (!panels?.length || !port) return null;
+  return identifyPortWindow(port);
 }
 
 export function installWindowMail(manager, researchWindows = null, options = {}) {
