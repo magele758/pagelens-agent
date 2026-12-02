@@ -8,10 +8,10 @@ export function withWindowTask(windowId, run) {
 }
 
 // Window-bound browser operations always use the window captured by the caller.
-export async function tabInWindow(tabId, windowId) {
-  const tab = await chrome.tabs.get(tabId);
+export async function tabInWindow(tabId, windowId, api = globalThis.chrome) {
+  const tab = await api.tabs.get(tabId);
   if (windowId != null && tab?.windowId !== windowId) {
-    throw new Error("标签页不在任务所属窗口，已停止操作该页。");
+    throw Object.assign(new Error("标签页不在任务所属窗口，已停止操作该页。"), { code: "WINDOW_SCOPE" });
   }
   return tab;
 }

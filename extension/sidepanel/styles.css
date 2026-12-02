@@ -1160,7 +1160,71 @@ label.field input, label.field select {
 .status { font-size: 12px; color: var(--muted); }
 .status.ok { color: var(--ok); }
 .status.bad { color: var(--danger); }
-.hist-actions { flex-wrap: wrap; margin-bottom: 12px; }
+.hist-toolbar {
+  display: flex;
+  align-items: safe center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  margin-bottom: 10px;
+  min-width: 0;
+}
+.hist-sort-seg {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  gap: 2px;
+  padding: 3px;
+  background: var(--line);
+  border-radius: 8px;
+}
+.hist-sort-btn {
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+  white-space: nowrap;
+  outline-offset: -2px;
+  flex: none;
+}
+.hist-sort-btn:hover { color: var(--ink); }
+.hist-sort-btn[aria-pressed="true"] {
+  background: var(--surface);
+  color: var(--accent);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.06);
+}
+.hist-count { color: var(--muted); font-size: 12px; white-space: nowrap; flex: none; }
+.hist-flat-list { border-top: 1px solid var(--line); }
+.row-btns.hist-actions {
+  flex-wrap: nowrap;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  padding: 4px;
+  margin-bottom: 12px;
+  min-width: 0;
+}
+.row-btns.hist-actions > button {
+  flex: none;
+  height: 28px;
+  min-height: 28px;
+  max-width: 12rem;
+  padding: 0 8px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  outline-offset: -2px;
+}
+.hist-actions > .status { flex: none; white-space: nowrap; }
+.hist-actions > .status:empty { display: none; }
 .lab-network { margin: 0 0 12px; }
 .lab-board {
   position: relative;

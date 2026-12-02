@@ -808,6 +808,7 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
   const events = [];
   const previousChrome = globalThis.chrome;
   const swTabs = [{ id: 11, windowId: 4, url: "https://news.example/a", groupId: -1 }];
+  let nextSwTabId = 12;
   globalThis.chrome = {
     permissions: { contains: async () => true, request: async () => true },
     windows: {
@@ -816,7 +817,7 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
     tabs: {
       get: async (id) => swTabs.find((t) => t.id === id),
       create: async (props) => {
-        const tab = { id: 12, windowId: props.windowId ?? 4, url: props.url, groupId: -1 };
+        const tab = { id: nextSwTabId++, windowId: props.windowId ?? 4, url: props.url, groupId: -1 };
         swTabs.push(tab);
         return tab;
       },
@@ -847,7 +848,7 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
   try {
     const { createSwRun } = await import("../lib/agent/delegate-sw.js");
     const settings = { text: { baseUrl: "http://127.0.0.1:11434/v1", model: "m", apiKey: "" }, nativeShell: false };
-    const capsule = resolveDelegateCapsule({ prompt: "打开 https://news.example/b" }).capsule;
+    const capsule = resolveDelegateCapsule({ prompt: "打开 https://news.example/b 和 https://news.example/c" }).capsule;
     let cleanupRuns = 0;
     let lockHeldDuringCleanup = false;
     const manager = createDelegateManager({
@@ -858,7 +859,10 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
         const run = await createSwRun({ task, settings, signal });
         return {
           ...run,
-          model: scriptedModel([[{ name: "open_tab", args: { url: "https://news.example/b" } }]]),
+          model: scriptedModel([[
+            { name: "open_tab", args: { url: "https://news.example/b", taskGroup: true } },
+            { name: "open_tab", args: { url: "https://news.example/c", taskGroup: true } },
+          ]]),
           cleanup: async () => {
             cleanupRuns++;
             lockHeldDuringCleanup = await withWindowTask(task.windowId, () => false).catch((err) => err.code === "WINDOW_BUSY");
@@ -868,7 +872,7 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
       },
     });
     const started = await manager.start({
-      prompt: "打开 https://news.example/b",
+      prompt: "打开 https://news.example/b 和 https://news.example/c",
       capsule,
       tabId: 11,
       windowId: 4,
@@ -878,8 +882,9 @@ const toolMessages = (seen) => seen.flatMap((s) => s.messages.filter((m) => m.ro
     assert.equal(done.status, TASK_STATUS.DONE);
     assert.equal(cleanupRuns, 1, "delegate executes run.cleanup() in finally");
     assert.equal(lockHeldDuringCleanup, true, "delegate still owns the window lock during cleanup");
-    assert.deepEqual(events.at(-1), ["ungroup", [12]], "delegate cleanup dissolves generated task tab group");
+    assert.deepEqual(events.at(-1), ["ungroup", [12, 13]], "delegate cleanup dissolves generated task tab group");
     assert.equal(swTabs.find((t) => t.id === 12).groupId, -1);
+    assert.equal(swTabs.find((t) => t.id === 13).groupId, -1);
     await withWindowTask(4, () => {});
   } finally {
     globalThis.chrome = previousChrome;
