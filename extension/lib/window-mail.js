@@ -97,8 +97,11 @@ function requestThroughPanelPort(request) {
   });
 }
 
-export async function sendWindowMail(from, to, kind, text, capsule, requestKey) {
-  const response = await requestThroughPanelPort({ type: "pl.windowMail.send", from, to, kind, text, capsule, requestKey });
+export async function sendWindowMail(from, to, kind, text, capsule, requestKey, extra = {}) {
+  const response = await requestThroughPanelPort({
+    type: "pl.windowMail.send", from, to, kind, text, capsule, requestKey,
+    ephemeral: Boolean(extra?.ephemeral), parentLeaseId: extra?.parentLeaseId || null,
+  });
   if (!response?.ok) throw new Error(response?.error || "窗口消息发送失败。");
   return response.entry;
 }
@@ -182,7 +185,10 @@ async function boundWindowId(sender, claimedWindowId, port) {
   return port ? identifyPortWindow(port) : null;
 }
 
-export function installWindowMail(manager) {
+export function installWindowMail(manager, researchWindows = null, options = {}) {
+  const minGapMs = options.minWindowGapMs ?? 250;
+  const maxGapMs = options.maxWindowGapMs ?? 550;
+  let lastWindowCreateAt = 0;
   async function deliver(msg, sender, port) {
     const { from, to, kind } = msg;
     requireSidePanelSender(sender);
@@ -191,12 +197,14 @@ export function installWindowMail(manager) {
     const text = String(msg.text ?? "").trim();
     if (!text || text.length > 8000) throw new Error("消息长度须为 1 至 8000 个字符。");
     const requestKey = typeof msg.requestKey === "string" ? msg.requestKey.slice(0, 500) : "";
-    async function startInWindow(windowId) {
+    async function startInWindow(windowId, { ephemeral = false, blankTabId = null } = {}) {
       const [tab] = await chrome.tabs.query({ windowId, active: true });
       const task = await manager.start({
         peerRequestKey: requestKey, requesterWindowId: from, windowId, tabId: tab?.id, sourceUrl: tab?.url || "",
         prompt: text, capsule: kind === "auto_task" ? (msg.capsule || {}) : msg.capsule,
         session: { agentName: `窗口 ${from}`, tokenId: `panel-window:${from}`, modelPlanned: kind === "auto_task" || kind === "task" },
+        ephemeral: Boolean(ephemeral),
+        blankTabId,
       });
       return taskEntry(task);
     }
@@ -210,9 +218,33 @@ export function installWindowMail(manager) {
         if (manager.runningCount() >= MAX_CONCURRENT_TASKS) throw new Error("后台委托任务已满，请等待已有任务完成。");
         const parent = await chrome.windows.get(from);
         if (parent.type !== "normal") throw new Error("请从普通浏览器窗口发起自动分工。");
-        const win = await chrome.windows.create({ type: "normal", incognito: parent.incognito, focused: false, url: "about:blank" });
+        if (options.minWindowGapMs !== 0 && lastWindowCreateAt) {
+          const gap = minGapMs + Math.random() * (maxGapMs - minGapMs);
+          const remain = lastWindowCreateAt + gap - Date.now();
+          if (remain > 0) await new Promise((r) => setTimeout(r, remain));
+        }
+        lastWindowCreateAt = Date.now();
+        // A fullscreen parent steals focus if the child is created focused or even unfocused-normal.
+        const win = await chrome.windows.create(msg.ephemeral === true && parent.state === "fullscreen"
+          ? { type: "normal", state: "minimized", incognito: parent.incognito, url: "about:blank" }
+          : { type: "normal", incognito: parent.incognito, focused: false, url: "about:blank" });
+        const blankTabId = win.tabs?.[0]?.id ?? null;
         try {
-          return await startInWindow(win.id);
+          const entry = await startInWindow(win.id, { ephemeral: Boolean(msg.ephemeral), blankTabId });
+          if (msg.ephemeral === true && researchWindows?.registerParallelWindow) {
+            await researchWindows.registerParallelWindow({
+              leaseId: `pt_${entry.id}`,
+              ownerWindowId: from,
+              sessionId: entry.id,
+              runId: msg.parentLeaseId || entry.id,
+              taskId: entry.id,
+              windowId: win.id,
+              anchorTabId: blankTabId,
+              incognito: Boolean(parent.incognito),
+              mode: "ephemeral",
+            }).catch(() => {});
+          }
+          return entry;
         } catch (err) {
           await recoverFailedAutoWindow(win.id);
           throw err;
@@ -257,7 +289,7 @@ export function installWindowMail(manager) {
     return true;
   }
   chrome.runtime.onMessage.addListener((msg, sender, respond) => respondToWindowMail(msg, sender, respond));
-  chrome.runtime.onConnect.addListener(port => {
+  chrome.runtime.onConnect?.addListener(port => {
     if (port.name !== WINDOW_MAIL_PORT) return;
     const receive = (msg) => {
       port.onMessage.removeListener(receive);
@@ -270,6 +302,8 @@ export function installWindowMail(manager) {
   chrome.windows.onRemoved.addListener(async id => {
     try {
       await chrome.storage.session.remove(mailKey(id));
+      // Host teardown closes this window itself. Cancelling here would race a normal finish.
+      if (researchWindows?.isDisposingWindow?.(id)) return;
       const tasks = await manager.list();
       await Promise.all(tasks.filter(t => t.requesterWindowId != null && t.status === "running" &&
         (t.windowId === id || t.requesterWindowId === id)).map(t => manager.cancel(t.id)));

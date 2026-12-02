@@ -42,7 +42,19 @@ import { copyText, nativeInstallCommand, paintNativeHostStatus, refreshNativeHos
 import { bindMessageScroll, bindSettingsPage, messageScroll, settingsPage } from "./panel-refs.js";
 import { initReviewView } from "./review-view.js";
 import { classifyAgentPrompt, continueAgentPrompt } from "./panel-bridge.js";
-import { abortAllSideChats, applySession, downloadText, persistSession, resolveWindowId, setView, startNewSession } from "./session.js";
+import {
+  abortAllSessionsSideChats,
+  applySession,
+  downloadText,
+  persistAllSessions,
+  persistSession,
+  resolveWindowId,
+  setView,
+  startNewSession,
+} from "./session.js";
+import { hasAnyBusySession } from "./session-store.js";
+import { initSessionTabs } from "./session-tabs.js";
+import { initOriginPacerBar } from "./origin-pacer-bar.js";
 import { renderMultimodalFields, renderSettingsForm, stageCustomMultimodal } from "./settings-form.js";
 import { createSettingsPage, settingsFormPatch } from "./settings-page.js";
 import { initSideChat } from "./sidechat-ui.js";
@@ -131,11 +143,11 @@ function bindExternalPromptBridge() {
   let externalRun = null;
   const reply = (msg, windowId, sendResponse) => {
     if (msg?.type === "pl.agentPrompt.ping") {
-      sendResponse({ ok: true, busy: state.busy || externalRun != null, windowId });
+      sendResponse({ ok: true, busy: hasAnyBusySession() || externalRun != null, windowId });
       return true;
     }
     if (msg?.type === "pl.agentPrompt.run") {
-      if (state.busy || externalRun != null) {
+      if (hasAnyBusySession() || externalRun != null) {
         sendResponse({ ok: false, code: "AGENT_BUSY", error: "侧栏 Agent 正在执行其他任务" });
         return true;
       }
@@ -237,12 +249,14 @@ function wire() {
   });
   bindComposer();
   bindGeekbiSettings($("settings-group-geekbi"));
+  initSessionTabs();
+  const pacerBar = initOriginPacerBar();
   let openCatalog;
   const onBack = () => openCatalog();
   const openMarketing = bindShopeeMarketingPanel({
     getTargetTab: pickTargetTab,
     getSettings: () => state.settings,
-    isAgentBusy: () => state.busy,
+    isAgentBusy: () => hasAnyBusySession(),
     downloadText,
     onBack,
   });
@@ -260,7 +274,7 @@ function wire() {
   };
   const openProductListing = bindPtcFlow({
     getTargetTab: pickTargetTab,
-    isAgentBusy: () => state.busy,
+    isAgentBusy: () => hasAnyBusySession(),
     onBack,
     onReview: ({ step, code, details }) => {
       const input = $("input");
@@ -274,12 +288,12 @@ function wire() {
     },
   });
   const captureActions = bindProductCapturePanel({ getTargetTab: pickTargetTab, downloadText });
-  const temuPanel = { getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => state.busy, downloadText, onBack };
+  const temuPanel = { getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack };
   const openTemuListing = bindTemuListingPanel(temuPanel);
   const openTemuOperations = bindTemuSellerOperationsPanel(temuPanel);
   const openSheinListing = bindSheinListingPanel({
     getTargetTab: pickTargetTab,
-    isAgentBusy: () => state.busy,
+    isAgentBusy: () => hasAnyBusySession(),
     onBack,
     replay: request => replaySheinListing({ ...request, settings: state.settings }),
   });
@@ -316,7 +330,7 @@ function wire() {
     renderShortcutList();
   });
   on("btn-new", "click", () => {
-    startNewSession();
+    startNewSession().catch((err) => flashStatus(err.message || String(err), false));
   });
   on("btn-history", "click", () => {
     if (state.view === "history") {
@@ -550,6 +564,8 @@ function wire() {
         ...latest,
         ...form,
         langfuse: { ...latest.langfuse, ...form.langfuse },
+        researchWindowEnabled: state.settings.researchWindowEnabled,
+        researchWindowCleanup: state.settings.researchWindowCleanup,
       }));
       if (state.customMultimodalDraft === customMultimodalDraft) state.customMultimodalDraft = null;
       Object.assign(state.settings, state.customMultimodalDraft);
@@ -763,8 +779,9 @@ function wire() {
     }
   });
   window.addEventListener("pagehide", () => {
-    persistSession();
-    abortAllSideChats();
+    pacerBar?.dispose?.();
+    persistAllSessions({ ifDirty: true });
+    abortAllSessionsSideChats();
     state.recordAbort?.abort();
     state.workAbort?.abort();
   });

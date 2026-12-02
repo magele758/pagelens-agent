@@ -246,6 +246,11 @@
   border-color: var(--accent);
 }
 
+#view-settings .field :is(input:not([type="checkbox"], [type="radio"], [type="color"]), select):disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 #view-settings :where(.field select, .field textarea, .field input:not([type="checkbox"], [type="radio"], [type="color"])) {
   max-width: 100%;
 }
