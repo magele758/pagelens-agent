@@ -197,6 +197,7 @@ function execFileAsync(execFileImpl, file, args, opts = {}) {
       }
     });
     if (opts.input !== undefined && child?.stdin) {
+      child.stdin.on?.("error", () => {});
       child.stdin.end(String(opts.input));
     }
   });
