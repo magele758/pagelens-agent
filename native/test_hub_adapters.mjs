@@ -741,6 +741,38 @@ try {
     assert.ok(yoloFiles.every((f) => detectYoloFlags(f.content) === true));
   });
 
+  await test("Herdr probe handles async stdin EPIPE when hc exits immediately without crashing", async () => {
+    const adapter = createHerdrAdapter({
+      binResolver: { resolve: (name) => (name === "hc" ? "/fake/hc" : null) },
+      spawnImpl: () => {
+        const stdin = new EventEmitter();
+        stdin.write = () => {
+          queueMicrotask(() => {
+            const err = new Error("write EPIPE");
+            err.code = "EPIPE";
+            stdin.emit("error", err);
+            child.emit("exit", 1, null);
+          });
+          return false;
+        };
+        stdin.end = () => {};
+        const child = new EventEmitter();
+        child.stdin = stdin;
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        return child;
+      },
+    });
+    try {
+      const res = await adapter.probe();
+      assert.equal(res.available, false);
+      assert.match(String(res.reason || ""), /EPIPE|exited/);
+    } finally {
+      adapter.close();
+    }
+  });
+
   console.log("\n3) OPC OS / Zoom adapter tests");
 
   await test("OPC OS never hardcodes port 8791, rejects non-loopback KUNLUN_URL, degrades gracefully when offline", async () => {

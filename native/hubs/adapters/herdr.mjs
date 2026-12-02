@@ -504,6 +504,9 @@ function createHcRpcConnection({ hcBin, spawnImpl, env, role, onNotification, on
       if (typeof onClose === "function") onClose(errMsg);
     };
 
+    child.stdin?.on?.("error", (err) =>
+      onTermination(err?.message || `hc connect (${role}) stdin error`),
+    );
     child.on?.("error", (err) => onTermination(err?.message || "hc connect spawn failed"));
     child.on?.("exit", (code, sig) =>
       onTermination(`hc connect (${role}) exited (${sig || code})`),
