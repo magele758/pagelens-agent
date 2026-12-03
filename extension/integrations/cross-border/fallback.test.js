@@ -1,13 +1,94 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { JSDOM } from 'jsdom';
 import { executeListing, listTemu } from './list.js';
 import { executePricingPreview } from './pricing-preview.js';
 import { executeCrossBorderTask } from './task.js';
+import { inspectTemuSellerSite, readCurrentSellerSite } from './temu-current-site.js';
+import { executeTemuShopProbe } from './temu-shop-probe.js';
 
 const signal = new AbortController().signal;
 const category = 'https://agentseller.temu.com/goods/create/category';
 const editor = 'https://agentseller.temu.com/goods/edit?productDraftId=123';
 const pricing = 'https://agentseller.temu.com/newon/product-select';
+
+test('read-only shop probe reports only verified selectable sites and closes only its own tab', async () => {
+  const tab = { url: category, id: 27, status: 'complete', windowId: 4 };
+  let sellerName = 'Sample Shop A';
+  const closed = [];
+  const deps = {
+    api: {
+      permissions: { contains: async () => true },
+      tabs: { create: async options => {
+        assert.deepEqual(options, { url: category, active: false, windowId: 4 });
+        return tab;
+      }, get: async () => tab, remove: async id => { closed.push(id); } },
+      scripting: { executeScript: async () => [{ result: { status: 'ready', name: sellerName } }] },
+    },
+    session: async () => ({ name: 'Sample Shop A', tab: { windowId: 4 }, release: async () => { closed.push('session'); } }),
+    readCurrentSite: async () => '菲律宾',
+    createCaller: () => async (name, args) => {
+      assert.equal(name, 'temu_sites');
+      assert.deepEqual(args, { tabId: 27 });
+      return { ok: true, sites: [{ id: '英国站', disabled: false, selected: true },
+        { id: '美国站', disabled: true }, { id: '菲律宾站', disabled: false }] };
+    },
+  };
+  const input = { platform: 'temu' };
+  const result = await executeCrossBorderTask({ action: 'temu_shop_probe', params: input }, { signal }, {
+    temuShopProbe: (params, context) => executeTemuShopProbe(params, context, deps),
+  });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.data, { platform: 'temu', shopName: 'Sample Shop A', sites: [
+    { code: 'UK', name: '英国站' }, { code: 'PH', name: '菲律宾站' },
+  ], currentSite: 'PH' });
+  assert.deepEqual(closed, [27, 'session']);
+  const moved = await executeTemuShopProbe(input, { signal }, { ...deps, createCaller: () => async () => {
+    sellerName = '切换后的店铺';
+    return { ok: true, sites: [{ id: '英国站', disabled: false }] };
+  } });
+  assert.equal(moved.status, 'needs_review');
+  assert.deepEqual(moved.data, { platform: 'temu', sites: [] });
+});
+
+test('reads the active market in the authenticated seller tab, never the new-product form default', () => {
+  const navigation = active => `<nav>${['全球', '美国', '欧区', '商家中心'].map(label =>
+    `<div class="index-module__drItem___2UzKL${label === active ? ' index-module__active___3Jovd' : ''}">${label}</div>`).join('')}</nav>`;
+  const filter = value => `<div><label>站点</label><div data-testid="beast-core-select-header"><input value="${value}"></div></div>`;
+  const marketing = 'https://agentseller.temu.com/activity/marketing-activity';
+  const inspect = (markup, url = marketing) => {
+    const dom = new JSDOM(markup, { url, runScripts: 'outside-only' });
+    dom.window.HTMLElement.prototype.getClientRects = function () { return this.closest('[hidden]') ? [] : [{}]; };
+    try { return dom.window.eval(`(${inspectTemuSellerSite})()`); }
+    finally { dom.window.close(); }
+  };
+  assert.equal(inspect(navigation('全球') + filter('')), '');
+  assert.equal(inspect(navigation('全球') + filter('英国站')), '英国站');
+  assert.equal(inspect(navigation('欧区')), '');
+  assert.equal(inspect(navigation('美国')), '美国站');
+  assert.equal(inspect(navigation('美国') + filter('英国站')), '');
+  assert.equal(inspect(navigation('全球') + filter('英国站') + filter('美国站')), '');
+  assert.equal(inspect(navigation('美国') + filter('英国站'), category), '');
+});
+
+test('the latest same-window seller tab must still show the paired shop', async () => {
+  const older = { id: 26, url: 'https://agentseller.temu.com/goods/list', status: 'complete', lastAccessed: 2 };
+  const newer = { ...older, id: 27, active: true, lastAccessed: 1 };
+  let currentName = 'Sample Shop A';
+  const api = {
+    permissions: { contains: async () => true },
+    tabs: { query: async ({ windowId }) => { assert.equal(windowId, 4); return [older, newer]; },
+      get: async () => newer },
+    scripting: { executeScript: async ({ target, func }) => {
+      assert.equal(target.tabId, newer.id);
+      return [{ result: func === inspectTemuSellerSite ? '英国站' : { status: 'ready', name: currentName } }];
+    } },
+  };
+  const seller = { tab: { windowId: 4 }, name: currentName };
+  assert.equal(await readCurrentSellerSite(api, seller, signal), '英国站');
+  currentName = 'Different shop';
+  assert.equal(await readCurrentSellerSite(api, seller, signal), '');
+});
 
 test('runs the existing price preview with the synced quote, local binding, and verified current shop', async () => {
   const quote = { style: '卫衣', country: '美国', currency: 'CNY', listing: 20, floor: 15 };

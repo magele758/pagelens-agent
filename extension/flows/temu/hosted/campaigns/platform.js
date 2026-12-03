@@ -2,10 +2,17 @@ import { readDailyPage } from "../../../daily-operations/page.js";
 import { dailySources } from "../../../daily-operations/catalog.js";
 import { readShopeeCampaigns } from "../../../shopee/campaign-data/page-state.js";
 import { campaignPage } from "./pages.js";
+import { createTemuCampaignRuleCache, createTemuPublicCampaignCatalog, temuRegistrationWindow } from "./campaign-rule-cache.js";
+import { openTemuInventoryWorker, readTemuInventory } from "./inventory.js";
+import { loadTemuCampaignInventory } from "./inventory-cache.js";
+import { operateTemuEnrollment } from "../../seller-operations/enrollment.js";
+import { temuProductMatchesMarket } from "./markets.js";
 
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const temuMarket = dailySources.campaigns.url;
 const shopeeOrigin = "https://seller.shopee.cn";
+const variantKey = (item) => JSON.stringify([item.productId, item.skuId]);
+const marketKey = (item, market) => JSON.stringify([variantKey(item), market]);
 function urls(platform, shopId) {
   if (platform === "temu") return { catalog: temuMarket, goods: "https://agentseller.temu.com/goods/list" };
   if (platform !== "shopee" || !/^\d+$/u.test(String(shopId || "")))
@@ -67,12 +74,13 @@ export function applyVerifiedFormRules(campaign, form) {
     (offer) =>
       offer.currency &&
       offer.currency === rules.currency &&
+      (campaign.platform !== "temu" || rules.minQuantity != null || positive(offer.minQuantity)) &&
       (positive(rules.maxPrice) ||
         positive(offer.maxPrice) ||
         (positive(rules.minDiscountPct) &&
           (positive(offer.referencePrice) || rules.discountBasis === "current-price"))),
   );
-  rules.confirmed = verifiable && (campaign.platform !== "temu" || rules.minQuantity != null);
+  rules.confirmed = verifiable;
   campaign.reason =
     form.reason || (rules.confirmed ? "" : "活动的 SKU、币种、折扣基准或最高申报价尚未完整核实");
 }
@@ -144,33 +152,49 @@ const readTemu = (tabId, section, action, signal, extra = {}) =>
     signal,
   );
 
-async function temuRecords(tabId, section, signal) {
+async function temuRecords(tabId, section, signal, viewOnly, expectedAccount) {
   const selected = await wait(
-    () => readTemu(tabId, section, "section", signal),
+    () => readTemu(tabId, section, "section", signal, { expectedAccount }),
     (v) => v?.ok || v?.code === "dialog-open",
     signal,
   );
   if (!selected?.ok && selected?.code === "dialog-open") {
-    const closed = await readTemu(tabId, section, "dismiss", signal);
+    const closed = await readTemu(tabId, section, "dismiss", signal, { expectedAccount });
     if (!closed?.ok) return closed;
-    await readTemu(tabId, section, "section", signal);
+    await readTemu(tabId, section, "section", signal, { expectedAccount });
   }
   return wait(
-    () => readTemu(tabId, section, "read", signal),
+    () => readTemu(tabId, section, "read", signal, { viewOnly, expectedAccount }),
     (v) => v?.ok,
     signal,
     section === "邀约活动" ? 1300 : 8000,
   );
 }
 
-async function readCatalog({ platform, shopId, tabId, signal }, catalog) {
+async function readCatalog({ platform, shopId, tabId, signal, requireSafeView, expectedAccount, site, now, onProgress, requireShopRegistration }, catalog) {
   const actual = await navigate(tabId, catalog, signal);
   const campaigns = [],
     issues = [];
+  let campaignRuleCache;
   if (platform === "temu") {
+    const cache = await createTemuCampaignRuleCache({ shopName: expectedAccount, site, now });
+    const regional = requireSafeView ? await createTemuPublicCampaignCatalog({ shopName: expectedAccount, site, now }) : null;
     for (const section of dailySources.campaigns.sections) {
-      const row = await temuRecords(tabId, section, signal);
+      const savedSection = regional?.read(catalog, section, { requireShopRegistration });
+      if (savedSection) {
+        const shared = regional.stats.sections[section].source === "region-cache";
+        campaigns.push(...savedSection);
+        await onProgress?.("复用今日活动目录", { step: "复用活动目录", detail: shared
+          ? `${savedSection.length} 个本区域公开活动` : `${section} · ${savedSection.length} 个活动`, tabId });
+        continue;
+      }
+      await onProgress?.(`读取活动目录 · ${section}`, { step: "读取活动目录", detail: section, tabId });
+      const row = await temuRecords(tabId, section, signal, requireSafeView, expectedAccount);
       if (!row?.ok) {
+        if (requireSafeView && row?.code === "section-unavailable" && row.account === expectedAccount) {
+          regional?.record([], 0, section);
+          continue;
+        }
         issues.push(
           section === "邀约活动" && row?.code === "loading"
             ? "页面未显示可核实的邀约活动入口"
@@ -178,8 +202,11 @@ async function readCatalog({ platform, shopId, tabId, signal }, catalog) {
         );
         continue;
       }
+      if (requireSafeView && row.total > row.records.length)
+        issues.push(section + "：目录尚有活动未读取");
+      const seen = [];
       for (const rec of row.records) {
-        campaigns.push({
+        const campaign = {
           platform,
           id: JSON.stringify([section, rec.id]),
           recordId: rec.id,
@@ -188,13 +215,20 @@ async function readCatalog({ platform, shopId, tabId, signal }, catalog) {
           section,
           account: row.account,
           action: rec.action,
+          ...temuRegistrationWindow(rec, now),
+          ...(requireSafeView && { readableView: rec.readable }),
           dates: rec.fields.活动周期,
-          rules: campaignRules(rec.fields),
           eligibleIds: [],
           offers: [],
-        });
+        };
+        campaign.rules = cache.observe(campaign, rec.fields, campaignRules);
+        seen.push(campaign);
       }
+      campaigns.push(...seen);
+      regional?.record(seen, row.total, section);
     }
+    await Promise.all([cache.save(), regional?.save()]);
+    campaignRuleCache = { ...cache.stats, ...regional?.stats };
   } else {
     const read = () => page(tabId, readShopeeCampaigns, [actual], signal);
     const seen = new Set();
@@ -246,7 +280,7 @@ async function readCatalog({ platform, shopId, tabId, signal }, catalog) {
       issues.push("可报名活动均未提供商品提报");
     if (!campaigns.length) issues.push("未读到可报名的商品活动");
   }
-  return { campaigns, issues };
+  return { campaigns, issues, ...(campaignRuleCache && { campaignRuleCache }) };
 }
 
 async function recentProducts({ platform, tabId, signal, now, expectedAccount }, goods) {
@@ -292,21 +326,24 @@ async function recentProducts({ platform, tabId, signal, now, expectedAccount },
   return { products: [...byId.values()], issues, empty: result.empty === true };
 }
 
-export async function openHostedCampaignDetails({ tabId, platform, shopId, campaign, signal }) {
+export async function openHostedCampaignDetails({ tabId, platform, shopId, campaign, signal, requireSafeView = false }) {
   const { catalog } = urls(platform, shopId);
   if (campaign.platform !== platform) throw new Error("活动所属平台不匹配");
+  let catalogRules;
   if (platform === "temu") {
     await navigate(tabId, catalog, signal);
-    const rows = await temuRecords(tabId, campaign.section, signal);
+    const rows = await temuRecords(tabId, campaign.section, signal, requireSafeView, campaign.account);
     const found = rows?.records?.find(
       (r) => r.id === campaign.recordId && r.fields.活动名称 === campaign.name && r.action,
     );
     if (!found || rows.account !== campaign.account) throw new Error("活动或店铺已变化");
-    const opened = await readTemu(tabId, campaign.section, "campaign-open", signal, {
+    catalogRules = campaignRules(found.fields);
+    const opened = await readTemu(tabId, campaign.section, requireSafeView ? "campaign-view" : "campaign-open", signal, {
       recordId: found.id,
       expectedAccount: rows.account,
     });
-    if (!opened?.ok) throw new Error(opened?.error || "未能打开活动详情");
+    if (!opened?.ok) throw Object.assign(new Error(opened?.error || "未能打开活动详情"), { code: opened?.code });
+    if (requireSafeView && opened.url) await navigate(tabId, opened.url, signal);
   } else {
     const link = new URL(campaign.url);
     if (campaign.shopId !== String(shopId)) throw new Error("活动店铺不同");
@@ -322,11 +359,11 @@ export async function openHostedCampaignDetails({ tabId, platform, shopId, campa
     link.searchParams.set("cnsc_shop_id", shopId);
     await navigate(tabId, link.href, signal);
   }
-  return { status: "opened", url: (await chrome.tabs.get(tabId)).url, issues: [] };
+  return { status: "opened", url: (await chrome.tabs.get(tabId)).url, issues: [], ...(catalogRules && { catalogRules }) };
 }
 
 async function openForm(ctx) {
-  const { tabId, platform, campaign, shopId, signal } = ctx;
+  const { tabId, platform, campaign, shopId, signal, readOnlySuggestedPrices, verifySeller = false } = ctx;
   const opened = await openHostedCampaignDetails(ctx);
   if (opened.status !== "opened") return { ok: false, url: opened.url, reason: opened.issues.join("、") };
   const inspect = async () => {
@@ -339,17 +376,21 @@ async function openForm(ctx) {
         : current.origin !== shopeeOrigin || current.searchParams.get("cnsc_shop_id") !== String(shopId)
     )
       throw new Error("当前提报名单或店铺已切换");
-    return {
-      url: tab.url,
-      ...(await page(
-        tabId,
-        campaignPage,
-        [{ action: "form", expectedUrl: tab.url, platform, name: campaign.name }],
-        signal,
-      )),
-    };
+    if (readOnlySuggestedPrices) {
+      const result = await page(tabId, operateTemuEnrollment, [{
+        action: "inspect", expectedUrl: tab.url, explicitSuggestions: true,
+        ...(campaign.section === "邀约活动" && { invitationName: campaign.name }),
+      }], signal);
+      if (result?.suggestionCoverage === "complete") return result;
+      const form = await page(tabId, campaignPage, [{ action: "form", expectedUrl: tab.url, platform, name: campaign.name }], signal);
+      return { ...result, gate: form?.gate };
+    }
+    const form = await page(tabId, campaignPage, [{ action: "form", expectedUrl: tab.url, platform, name: campaign.name,
+      ...(verifySeller && { expectedAccount: campaign.account }) }], signal);
+    return { url: tab.url, ...form, catalogRules: opened.catalogRules };
   };
-  return wait(inspect, (r) => r.gate || r.ok, signal, 3500);
+  return wait(inspect, (r) => r.gate ||
+    (readOnlySuggestedPrices ? r.suggestionCoverage === "complete" : r.ok && (r.offers?.length || r.noOffers)), signal, 3500);
 }
 
 export async function collectHostedCampaigns({
@@ -358,11 +399,26 @@ export async function collectHostedCampaigns({
   shopId,
   expectedAccount,
   matchCampaign,
+  fullInventory = false,
+  activeInventory = false,
+  readOnlySuggestedPrices = false,
+  preferWorkbook = false,
+  workbookReference = false,
+  site,
+  skuPrefix,
+  parallelRead = false,
+  windowId,
+  inventoryTabs = 5,
+  inventoryPageSize = "auto",
+  inventoryWorkerMode = "tabs",
   signal,
   now = Date.now(),
   onProgress,
 }) {
-  const ctx = { platform, tabId, shopId, signal, now, expectedAccount };
+  const requireSafeView = readOnlySuggestedPrices || platform === "temu" && fullInventory;
+  const ctx = { platform, tabId, shopId, site, signal, now, expectedAccount, readOnlySuggestedPrices, requireSafeView,
+    onProgress, requireShopRegistration: platform === "temu" && fullInventory && (preferWorkbook || workbookReference),
+    verifySeller: parallelRead && platform === "temu" };
   const { goods, catalog } = urls(platform, shopId);
   const out = {
     platform,
@@ -371,75 +427,236 @@ export async function collectHostedCampaigns({
     coverage: { catalog: false, products: false },
     issues: [],
   };
-  await onProgress?.("读取可报名活动和门槛");
-  try {
-    const found = await readCatalog(ctx, catalog);
-    if (expectedAccount && found.campaigns.some((campaign) => campaign.account !== expectedAccount))
-      throw new Error("活动目录的店铺与本轮核对的店铺不同");
-    out.campaigns = found.campaigns;
-    out.issues.push(...found.issues);
-    out.coverage.catalog = true;
-  } catch (e) {
-    signal?.throwIfAborted();
-    out.issues.push(e.message);
-  }
-  await onProgress?.("核对近七天已上架商品");
-  try {
-    const found = await recentProducts(ctx, goods);
-    out.products = found.products;
-    out.issues.push(...found.issues);
-    out.coverage.products = found.empty || found.products.length > 0;
-  } catch (e) {
-    signal?.throwIfAborted();
-    out.issues.push(e.message);
-  }
-  if (out.products.length)
-    for (const c of out.campaigns) {
+  let catalogIssues = [], inventoryIssues = [];
+  async function loadCatalog() {
+    await onProgress?.("读取可报名活动和门槛", { tabId });
+    try {
+      const found = await readCatalog(ctx, catalog);
+      if (expectedAccount && found.campaigns.some((campaign) => campaign.account !== expectedAccount))
+        throw new Error("活动目录的店铺与本轮核对的店铺不同");
+      out.campaigns = found.campaigns;
+      if (found.campaignRuleCache) out.campaignRuleCache = found.campaignRuleCache;
+      catalogIssues = found.issues;
+      out.coverage.catalog = !requireSafeView || !found.issues.length;
+    } catch (e) {
       signal?.throwIfAborted();
+      catalogIssues = [e.message];
+    }
+  }
+
+  function useInventory({ products, issues = [], ...inventory }, source) {
+    out.inventory = { ...inventory, source };
+    out.products = products;
+    out.coverage.products = inventory.complete === true;
+    if (source === "live") inventoryIssues = issues;
+  }
+
+  async function loadInventory(inventoryTabId, workerMode = "tabs") {
+    await onProgress?.(activeInventory ? "核对当前店铺的全部在售商品" : "核对当前店铺的全部商品",
+      { tabId: inventoryTabId });
+    try {
+      const inventory = await readTemuInventory({ tabId: inventoryTabId, expectedAccount, signal, activeOnly: activeInventory,
+        preferPageSize: inventoryPageSize, concurrency: inventoryTabs, cacheMode: "full", accelerateViewport: parallelRead,
+        workerMode, workerAnchor: windowId,
+        onProgress: ({ pages, total, skcCount, pageSize, tabId }) => onProgress?.(`已读取 ${pages} 页 · ${skcCount} / ${total} 商品规格`, {
+          step: "读取在售商品分页",
+          tabId: tabId ?? inventoryTabId, detail: `已读取 ${pages} 页 · ${skcCount} / ${total} 商品规格`,
+          ...(pageSize > 0 && total > 0 && { current: pages, total: Math.max(pages, Math.ceil(total / pageSize)) }),
+        }) });
+      useInventory(inventory, "live");
+    } catch (e) {
+      signal?.throwIfAborted();
+      inventoryIssues = [e.message];
+    }
+  }
+  if (platform === "temu" && fullInventory && activeInventory) {
+    const forNativeWorkbook = workbookReference === true && !readOnlySuggestedPrices && !skuPrefix;
+    const cached = await loadTemuCampaignInventory(expectedAccount, { now, signal, forNativeWorkbook }).catch(() => {
+      signal?.throwIfAborted();
+      return null;
+    });
+    // A market missing from the cached identities may have new products. Refresh that inventory.
+    if (cached && (!forNativeWorkbook || cached.products.some(row => row.skuId && temuProductMatchesMarket(row, site)))) {
+      useInventory(cached, "cache");
+      if (forNativeWorkbook) out.inventory.workbookIdentityCache = true;
+      await onProgress?.(forNativeWorkbook ? "复用最近完整盘点，按当前 Temu 模板核价" : "复用今日在售商品", { tabId });
+    }
+  }
+  let inventoryTab;
+  if (platform === "temu" && fullInventory && !out.coverage.products && parallelRead && Number.isInteger(windowId)) {
+    signal?.throwIfAborted();
+    try { inventoryTab = await openTemuInventoryWorker(chrome, { url: "about:blank", windowId,
+      mode: inventoryWorkerMode, count: inventoryTabs,
+      visible: inventoryWorkerMode === "tabs" && inventoryTabs === 1 && inventoryPageSize === 500 }); }
+    catch { /* The same inventory scan can run sequentially in the main tab. */ }
+  }
+  if (inventoryTab) {
+    try { await Promise.allSettled([loadCatalog(), loadInventory(inventoryTab.id, inventoryWorkerMode)]); }
+    finally { await chrome.tabs.remove(inventoryTab.id).catch(() => {}); }
+    signal?.throwIfAborted();
+    if (!out.coverage.catalog) await loadCatalog();
+    if (!out.coverage.products && !out.inventory?.pages) await loadInventory(tabId);
+  } else {
+    await loadCatalog();
+    if (platform === "temu" && fullInventory && !out.coverage.products) await loadInventory(tabId);
+  }
+  out.issues.push(...catalogIssues, ...inventoryIssues);
+  if (platform !== "temu" || !fullInventory) {
+    await onProgress?.("核对近七天已上架商品", { tabId });
+    try {
+      const found = await recentProducts(ctx, goods);
+      out.products = found.products;
+      out.issues.push(...found.issues);
+      out.coverage.products = found.empty || found.products.length > 0;
+    } catch (e) {
+      signal?.throwIfAborted();
+      out.issues.push(e.message);
+    }
+  }
+  const hasCandidates = requireSafeView
+    ? out.products.some(product => product.skuId &&
+      temuProductMatchesMarket(product, site) && (!skuPrefix || product.sourceSku?.startsWith(skuPrefix)))
+    : out.products.length > 0;
+  if (platform === "temu" && fullInventory && (preferWorkbook || out.inventory?.workbookIdentityCache) && !readOnlySuggestedPrices && hasCandidates) {
+    // The native workbook flow opens the current seller's rules and eligible
+    // product picker itself. Avoid reading the per-activity forms twice.
+    out.workbookOnly = true;
+    return out;
+  }
+  const detailDeadline = Date.now() + 195_000;
+  async function readDetail(c, detailTabId) {
+    signal?.throwIfAborted();
+    if (requireSafeView && c.readableView === false) {
+      c.suggestionGate = true;
+      c.reason = "平台未提供可直接打开的活动详情，未点击报名";
+      return;
+    }
+    const remaining = detailDeadline - Date.now();
+    if (requireSafeView && remaining <= 0) {
+      out.coverage.catalog = false;
+      return;
+    }
+    const boundedSignal = requireSafeView
+      ? AbortSignal.any([...(signal ? [signal] : []), AbortSignal.timeout(remaining)])
+      : signal;
+    await onProgress?.("核实可提报商品 · " + c.name, { step: "核实可提报商品", tabId: detailTabId, detail: c.name });
+    try {
+      const form = await openForm({ ...ctx, tabId: detailTabId, campaign: c, signal: boundedSignal });
+      if (readOnlySuggestedPrices) {
+        c.offers = form.items || [];
+        c.suggestionCoverage = form.suggestionCoverage;
+        if (form.priceObservations?.length) c.priceObservations = form.priceObservations;
+        if (form.noOffers) c.noEligibleOffers = true;
+        if (form.gate) {
+          c.suggestionGate = true;
+          c.reason = "平台要求先同意活动规则，未进入报名";
+        }
+      } else if (form.gate) {
+        c.suggestionGate = true;
+        c.reason = form.reason;
+      } else {
+        if (form.catalogRules) c.rules = form.catalogRules;
+        applyVerifiedFormRules(c, form);
+      }
+    } catch (e) {
+      signal?.throwIfAborted();
+      if (e.code === "requires-enrollment") c.suggestionGate = true;
+      c.reason = e.message;
+    }
+  }
+  if (hasCandidates) {
+    const readable = [];
+    for (const c of out.campaigns) {
       if (matchCampaign && !await matchCampaign(c)) continue;
       if (c.platform === "shopee" && c.reason === "此活动类型未提供商品提报") continue;
-      await onProgress?.("核实可提报商品 · " + c.name);
-      try {
-        const form = await openForm({ ...ctx, campaign: c });
-        applyVerifiedFormRules(c, form);
-      } catch (e) {
-        signal?.throwIfAborted();
-        c.reason = e.message;
+      if (requireSafeView && c.readableView === false) await readDetail(c, tabId);
+      else readable.push(c);
+    }
+    const helpers = [];
+    if (parallelRead && Number.isInteger(windowId) && readable.length > 1) {
+      for (let index = 1; index < Math.min(readable.length, 3); index++) {
+        try {
+          signal?.throwIfAborted();
+          const helper = await chrome.tabs.create({ url: "about:blank", active: false, windowId });
+          helpers.push(helper.id);
+        } catch { break; }
       }
     }
+    let next = 0;
+    try {
+      await Promise.all([tabId, ...helpers].map(async id => {
+        while (next < readable.length) {
+          const remaining = detailDeadline - Date.now();
+          if (requireSafeView && remaining <= 0) break;
+          await readDetail(readable[next++], id);
+        }
+      }));
+      if (next < readable.length) {
+        out.coverage.catalog = false;
+        out.issues.push("已保留本轮核实结果，剩余活动尚未读取。");
+      }
+    } finally {
+      await Promise.all(helpers.map(id => chrome.tabs.remove(id).catch(() => {})));
+    }
+  }
   return out;
 }
 
-export async function prefillHostedCampaign({ tabId, platform, shopId, campaign, items, signal }) {
+export async function prefillHostedCampaign({ tabId, platform, shopId, campaign, items, signal, requireSafeView = false, verifySeller = false }) {
   if (!Array.isArray(items) || !items.length || campaign.rules?.confirmed !== true)
     throw new Error("活动门槛或推荐商品尚未核实");
+  const indexedOffers = new Map();
+  const indexedMarkets = new Map();
+  for (const offer of campaign.offers || []) {
+    const key = variantKey(offer);
+    indexedOffers.set(key, indexedOffers.has(key) ? null : offer);
+    const market = marketKey(offer, offer.market || "");
+    indexedMarkets.set(market, indexedMarkets.has(market) ? null : offer);
+  }
+  const lookupOffer = (item, bySku, byMarket) => item.formMarket === undefined
+    ? bySku.get(variantKey(item)) : byMarket.get(marketKey(item, item.formMarket));
+  const eligible = new Set(campaign.eligibleIds);
   if (
     items.some(
       (i) =>
-        !campaign.eligibleIds.includes(i.productId) ||
-        !campaign.offers.some(
-          (o) => o.productId === i.productId && o.skuId === i.skuId && o.currency === i.currency,
-        ) ||
+        !eligible.has(i.productId) ||
+        lookupOffer(i, indexedOffers, indexedMarkets)?.currency !== i.currency ||
         i.quantity < (campaign.rules.minQuantity ?? 1) ||
         (campaign.rules.maxPrice != null && i.price > campaign.rules.maxPrice),
     )
   )
     throw new Error("候选商品或活动门槛已变化");
-  const form = await openForm({ tabId, platform, shopId, campaign, signal });
+  const form = await openForm({ tabId, platform, shopId, campaign, signal, requireSafeView, verifySeller });
   if (!form.ok || form.gate || !form.offers?.length)
     return { status: "blocked", filled: [], issues: [form.reason || "平台没有可添加到报名表的商品"], url: form.url };
+  const currentOffers = new Map();
+  const currentMarkets = new Map();
+  for (const offer of form.offers) {
+    const key = variantKey(offer);
+    currentOffers.set(key, currentOffers.has(key) ? null : offer);
+    const market = marketKey(offer, offer.market || "");
+    currentMarkets.set(market, currentMarkets.has(market) ? null : offer);
+  }
+  const rebuiltRules = form.catalogRules && { ...campaign, rules: form.catalogRules };
+  if (rebuiltRules) applyVerifiedFormRules(rebuiltRules, form);
+  const changedRules = rebuiltRules && (rebuiltRules.rules.confirmed !== true ||
+    ["minQuantity", "maxPrice", "minDiscountPct", "currency", "discountBasis"]
+      .some(field => rebuiltRules.rules[field] !== campaign.rules[field]));
   const changed = items.some((item) => {
-    const match = (o) => o.productId === item.productId && o.skuId === item.skuId;
-    const previous = campaign.offers.find(match);
-    const current = form.offers.find(match);
+    const previous = lookupOffer(item, indexedOffers, indexedMarkets);
+    const current = lookupOffer(item, currentOffers, currentMarkets);
     return (
       !current ||
       current.currency !== item.currency ||
       previous.referencePrice !== current.referencePrice ||
-      previous.maxPrice !== current.maxPrice
+      previous.maxPrice !== current.maxPrice ||
+      previous.minQuantity !== current.minQuantity ||
+      (item.quoteSource === "seller-suggestion" && (current.suggestedPrice !== item.price || current.suggestedCurrency !== "CNY")) ||
+      (item.liveOfferRequired && !Number.isSafeInteger(current.availableStock)) ||
+      (Number.isSafeInteger(current.availableStock) && current.availableStock < item.quantity)
     );
   });
-  if (changed || (form.basisEvidence && campaign.rules.discountBasis !== form.discountBasis)) {
+  if (changed || changedRules || (form.basisEvidence && campaign.rules.discountBasis !== form.discountBasis)) {
     return {
       status: "blocked",
       filled: [],
@@ -447,17 +664,21 @@ export async function prefillHostedCampaign({ tabId, platform, shopId, campaign,
       url: form.url,
     };
   }
-  const request = { platform, expectedUrl: form.url, name: campaign.name, wanted: items };
+  const request = { platform, expectedUrl: form.url, name: campaign.name, wanted: items,
+    ...(verifySeller && { expectedAccount: campaign.account }) };
   let result = await page(tabId, campaignPage, [{ ...request, action: "form" }], signal);
-  if (result.ok) {
+  const initialIssue = result.reason;
+  const mayBeFilled = new Set((result.filled || []).map(variantKey));
+  const verifyItems = result.ok ? items : items.filter(item => mayBeFilled.has(variantKey(item)));
+  if (verifyItems.length) {
     await delay(300);
-    result = await page(tabId, campaignPage, [{ ...request, action: "verify" }], signal);
+    result = await page(tabId, campaignPage, [{ ...request, action: "verify", wanted: verifyItems }], signal);
   }
   const verified = result.ok && result.filled?.length === items.length;
   return {
     status: verified ? "prefilled" : "blocked",
     filled: result.filled || [],
-    issues: verified ? [] : [result.reason || "活动报名表尚未核对完整"],
+    issues: verified ? [] : [result.reason || initialIssue || "活动报名表尚未核对完整"],
     url: form.url,
   };
 }

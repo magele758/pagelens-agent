@@ -78,6 +78,27 @@ test("the observed Temu consent gate never proceeds; editable rows are matched a
   assert.equal(submits, 0);
 });
 
+test("grouped Temu nomination rows support a 260-SKU fill on the exact seller form without submitting", () => {
+  const headers = ["商品ID", "SKU ID", "活动申报价(CNY)", "活动库存", "申报价上限(CNY)", "建议申报价(CNY)", "可用库存"];
+  const items = Array.from({ length: 260 }, (_, index) => ({
+    productId: "101", skuId: String(5000 + index), price: 28, quantity: 30, currency: "CNY", quoteSource: "seller-suggestion",
+  }));
+  const rows = items.map(({ skuId }, index) => `<tr>${index === 0 ? '<td rowspan="260">101</td>' : ''}
+    <td>${skuId}</td><td><input type="text"></td><td><input type="number"><input type="checkbox"></td><td>35</td><td>28</td><td>50</td></tr>`);
+  const { doc, read } = fixture(`<span class="_Wrz4-O9w">Sample Shop A</span><div role="dialog"><h2>UK 新品</h2>
+    <form><table><thead><tr>${headers.map(label => `<th>${label}</th>`).join('')}</tr></thead><tbody>${rows.join('')}</tbody></table>
+    <button type="submit">提交报名</button></form></div>`, catalog);
+  let submits = 0;
+  doc.querySelector("form").onsubmit = () => { submits++; return false; };
+  const request = { action: "form", platform: "temu", name: "UK 新品", expectedAccount: "Sample Shop A" };
+  assert.equal(read(request).offers.length, 260);
+  assert.equal(read({ ...request, expectedAccount: "另一家", wanted: items }).ok, false);
+  assert.equal(read({ ...request, wanted: items.map(item => ({ ...item, price: 29 })) }).ok, false);
+  assert.equal(read({ ...request, wanted: items }).filled.length, 260);
+  assert.equal(read({ ...request, action: "verify", wanted: items }).filled.length, 260);
+  assert.equal(submits, 0);
+});
+
 test("a rendered table cannot finish collection before the asynchronously loaded live count", async () => {
   const previous = globalThis.chrome;
   let url,
