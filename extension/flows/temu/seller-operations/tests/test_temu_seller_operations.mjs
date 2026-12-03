@@ -67,6 +67,148 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
 }
 
 {
+  const dom = fixture(goods, `<span class="account-info_mallInfo__test">测试店铺</span>
+    <div role="tablist"><button role="tab" aria-selected="true">全部 (4,420)</button><button role="tab">在售 (4,420)</button></div>
+    <table><thead><tr><th>商品信息</th><th>SKU ID</th><th>操作</th></tr></thead>
+    <tbody><tr><td>测试商品 SPU ID: 101 SKC ID: 102</td><td>103</td><td><button id="delete">删除</button></td></tr></tbody></table>
+    <ul data-testid="beast-core-pagination"></ul>`);
+  const previousWindow = globalThis.window;
+  globalThis.window = dom.window;
+  document.querySelector('[class*="account-info_mallInfo__"]').getClientRects = () => [{}];
+  const list = document.querySelector('[data-testid="beast-core-pagination"]');
+  const clicks = [];
+  list.addEventListener("click", event => clicks.push(event.target.dataset.control || event.target.textContent));
+  document.getElementById("delete").addEventListener("click", () => assert.fail("Product mutations are outside paging"));
+  const pager = (page, markup) => {
+    list.innerHTML = `<li>共有 4,420 条</li>${markup}<li>每页 20 条</li>`;
+    [...list.children].find(node => node.textContent === String(page))?.setAttribute("aria-current", "page");
+  };
+  const scope = { inventoryAccount: "测试店铺" };
+  const seek = (targetPage, extras) => read(goods, "products", { ...scope, action: "inventory-seek",
+    targetPage, expectedPageKey: read(goods, "products", scope).pageKey, ...extras });
+  pager(1, '<li>1</li><li>2</li><li>3</li><li>4</li><li>5</li><li data-control="forward">•••</li><li>221</li>');
+  assert.deepEqual(seek(11), { ok: true, page: 6, targetPage: 11, strategy: "jump" });
+  assert.deepEqual(seek(4), { ok: true, page: 4, targetPage: 4, strategy: "number" });
+  assert.equal(seek(4, { expectedPageKey: "stale" }).code, "pager-changed");
+  assert.equal(seek(222).code, "pagination-target");
+  assert.equal(seek(2, { inventoryAccount: "另一家店" }).code, "shop-changed");
+  pager(6, '<li>1</li><li data-control="back">⋯</li><li>4</li><li>5</li><li>6</li><li>7</li><li>8</li><li data-control="forward">...</li><li>221</li>');
+  assert.deepEqual(seek(11), { ok: true, page: 11, targetPage: 11, strategy: "jump" });
+  assert.deepEqual(seek(1), { ok: true, page: 1, targetPage: 1, strategy: "number" });
+  pager(11, '<li>1</li><li data-control="back">⋯</li><li>9</li><li>10</li><li>11</li><li>12</li><li>13</li><li>⋯</li><li>221</li>');
+  assert.deepEqual(seek(6), { ok: true, page: 6, targetPage: 6, strategy: "jump" });
+  assert.deepEqual(seek(11), { ok: true, page: 11, targetPage: 11, strategy: "already" });
+  pager(218, '<li>1</li><li>⋯</li><li>216</li><li>217</li><li>218</li><li>219</li><li data-control="forward" data-testid="beast-core-pagination-jump-next">...</li><li aria-disabled="true">221</li>');
+  assert.deepEqual(seek(221), { ok: true, page: 221, targetPage: 221, strategy: "jump" });
+  pager(7, '<li>1</li><li>⋯</li><li>5</li><li>6</li><li>7</li><li>8</li><li><a data-control="unsafe" href="/goods/list?delete=1">...</a></li><li>221</li>');
+  assert.deepEqual(seek(12), { ok: true, page: 8, targetPage: 12, strategy: "number" });
+  assert.deepEqual(clicks, ['forward', '4', 'forward', '1', 'back', 'forward', '8']);
+  globalThis.window = previousWindow;
+  dom.window.close();
+}
+
+{
+  const dom = fixture(goods, `<span class="account-info_mallInfo__test">测试店铺</span>
+    <div role="tablist"><button role="tab" aria-selected="true">全部 (1)</button><button role="tab">在售 (1)</button></div>
+    <table><thead><tr><th>商品信息</th><th>SKU ID</th><th>经营站点</th><th>创建时间</th></tr></thead><tbody>
+      <tr><td>测试商品类目：马克杯、咖啡杯商品SPU ID：101 商品SKC ID：102</td><td>103</td><td>美国站、英国站</td><td>2026-12-02 08:00:00</td></tr>
+      <tr id="hidden"><td colspan="4"><a id="expand">展开剩余 2 个</a></td></tr>
+    </tbody></table>
+    <a id="other">展开剩余 3 个</a>
+    <ul data-testid="beast-core-pagination"><li>共有 1 条</li><li aria-current="page">1</li><li>每页 20 条</li></ul>`);
+  const previousWindow = globalThis.window;
+  globalThis.window = dom.window;
+  document.querySelector('[class*="account-info_mallInfo__"]').getClientRects = () => [{}];
+  document.getElementById("other").addEventListener("click", () => assert.fail("Expansion must stay in the verified product table"));
+  const scope = { inventoryAccount: "测试店铺" };
+  const before = read(goods, "products", scope);
+  assert.equal(before.records.length, 1, "A collapsed variant placeholder is not an inventory record");
+  assert.equal(before.hiddenVariantRows, 2);
+  assert.equal(before.records[0].fields.类目, "马克杯、咖啡杯");
+  assert.equal(before.records[0].fields.经营站点, "美国站、英国站");
+  assert.equal(before.records[0].fields.创建时间, "2026-12-02 08:00:00");
+  const expand = expectedPageKey => read(goods, "products", { ...scope, action: "inventory-expand", expectedPageKey });
+  assert.equal(expand("stale").code, "pager-changed");
+  const control = document.getElementById("expand");
+  let expanded = 0;
+  control.addEventListener("click", () => {
+    expanded++;
+    document.getElementById("hidden").remove();
+  });
+  control.href = "/goods/list?delete=1";
+  assert.equal(expand(before.pageKey).code, "expansion-control");
+  assert.equal(expanded, 0);
+  control.removeAttribute("href");
+  assert.deepEqual(expand(before.pageKey), { ok: true, expandedGroups: 1, hiddenVariantRows: 2 });
+  assert.equal(read(goods, "products", scope).hiddenVariantRows, 0);
+  assert.equal(expanded, 1);
+  globalThis.window = previousWindow;
+  dom.window.close();
+}
+
+{
+  const dom = fixture(goods, `<span class="account-info_mallInfo__test">测试店铺</span>
+    <div role="tablist"><button role="tab" aria-selected="true">全部 (3)</button><button role="tab">在售 (3)</button></div>
+    <section id="outer" style="overflow-y:auto">
+      <div id="width" style="overflow-y:auto;overflow-x:auto"><table>
+      <thead><tr><th>商品信息</th><th>SKU ID</th></tr></thead>
+      <tbody id="viewport" class="TB_virtualBody_test" style="overflow-y:hidden;min-height:72px">
+        <tr><td>测试商品 SPU ID: 101 SKC ID: 102</td><td>103</td></tr>
+        <tr><td>测试商品 SPU ID: 101 SKC ID: 102</td><td>104</td></tr>
+        <tr><td>测试商品 SPU ID: 201 SKC ID: 202</td><td>203</td></tr>
+      </tbody></table></div>
+      <ul data-testid="beast-core-pagination"><li>共有 3 条</li><li aria-current="page">1</li><li>每页 20 条</li></ul>
+    </section>`);
+  const previousWindow = globalThis.window;
+  globalThis.window = dom.window;
+  document.querySelector('[class*="account-info_mallInfo__"]').getClientRects = () => [{}];
+  const viewport = document.getElementById("viewport");
+  const outer = document.getElementById("outer");
+  const width = document.getElementById("width");
+  for (const [node, clientHeight, scrollHeight] of [[viewport, 100, 250], [outer, 500, 1500], [width, 105, 110]]) {
+    Object.defineProperties(node, { clientHeight: { value: clientHeight }, scrollHeight: { value: scrollHeight, configurable: true } });
+  }
+  viewport.getBoundingClientRect = () => ({ top: 0 });
+  viewport.rows[0].getBoundingClientRect = () => ({ top: 0, height: 40 });
+  viewport.rows[2].getBoundingClientRect = () => ({ bottom: 250, height: 40 });
+  const scope = { inventoryAccount: "测试店铺" };
+  const first = read(goods, "products", { ...scope, inventoryDiagnostics: true });
+  assert.deepEqual(first.scroll, { top: 0, end: 150, height: 100 });
+  assert.equal(first.fullyRendered, false, "Three mounted SKU rows for two SKCs cannot prove full page coverage");
+  assert.equal(first.viewportDiagnostic.mountedSkcs, 2);
+  assert.equal(first.viewportDiagnostic.expectedSkcs, 3);
+  assert.equal(first.viewportDiagnostic.ancestors.find(row => row.selected).tag, "TBODY");
+  assert.equal(first.viewportDiagnostic.ancestors.find(row => row.scrollHeight === 1500).outside, true);
+  assert.equal(read(goods, "products", scope).viewportDiagnostic, undefined);
+  assert.deepEqual(read(goods, "products", { ...scope, action: "inventory-scroll", expectedPageKey: first.pageKey, scrollTop: 400 }),
+    { ok: true, top: 150 });
+  assert.equal(viewport.scrollTop, 150);
+  assert.equal(outer.scrollTop, 0);
+  assert.equal(width.scrollTop, 0);
+  const resize = args => read(goods, "products", { ...scope, expectedPageKey: first.pageKey, action: "inventory-viewport", ...args });
+  const restore = args => read(goods, "products", { ...scope, action: "inventory-viewport-reset", ...args });
+  assert.equal(resize({ expectedPageKey: "stale" }).code, "pager-changed");
+  assert.equal(resize({ inventoryScope: "active" }).code, "pager-changed");
+  assert.deepEqual(resize(), { ok: true, applied: true, reason: "expanded", height: 290, previousHeight: 100,
+    scrollHeight: 250, style: "min-height" });
+  assert.equal(viewport.style.getPropertyValue("min-height"), "290px");
+  assert.equal(viewport.style.getPropertyPriority("min-height"), "important");
+  assert.equal(outer.style.minHeight, "");
+  assert.equal(width.style.minHeight, "");
+  assert.deepEqual(resize(), { ok: true, applied: false, reason: "unchanged" });
+  Object.defineProperty(viewport, "scrollHeight", { value: 20_000, configurable: true });
+  assert.equal(resize().height, 14_000);
+  assert.equal(restore({ inventoryAccount: "另一家店" }).code, "shop-changed");
+  document.querySelector("main").insertAdjacentHTML("beforeend", '<aside role="dialog">页面当前弹窗</aside>');
+  assert.deepEqual(restore(), { ok: true, restored: true });
+  assert.equal(viewport.style.minHeight, "72px");
+  assert.equal(viewport.style.getPropertyPriority("min-height"), "");
+  assert.deepEqual(restore(), { ok: true, restored: false });
+  globalThis.window = previousWindow;
+  dom.window.close();
+}
+
+{
   const dom = fixture(orders, [
     "<h1>卖家履约订单</h1>",
     "<table><thead><tr><th>订单信息</th><th>订单状态</th><th>收货信息</th><th>备注</th></tr></thead>",
@@ -132,6 +274,30 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
 }
 
 {
+  const dom = fixture(campaigns, [
+    "<aside role='dialog'><h2>清仓甩卖</h2><p>申报折扣 ≤ 7折</p>",
+    "<table><thead><tr><th>商品信息</th><th>报名站点</th><th>SKC信息</th><th>SKU属性集</th>",
+    "<th>活动申报价格</th><th>场次共用活动库存</th></tr></thead>",
+    "<tbody><tr><td>马克杯 SPU ID: 1004</td><td>英国站</td><td>SKC ID: 1040</td>",
+    "<td>容量: 12oz 货号: UK-mug</td><td>日常价：¥29.00 参考价：¥20.30 <input disabled></td>",
+    "<td>参考库存 10 销售库存 99</td></tr></tbody></table><button>接受邀约</button></aside>",
+  ].join("\n"));
+  document.querySelector("button").onclick = () => assert.fail("Invite acknowledgement must stay untouched");
+  const inspect = name => operateTemuEnrollment({ expectedUrl: campaigns, explicitSuggestions: true, invitationName: name });
+  const observed = inspect("清仓甩卖");
+  assert.deepEqual(observed.priceObservations, [{
+    productId: "1004", skcId: "1040", country: "英国站", sourceSku: "UK-mug",
+    dailyPrice: 29, referencePrice: 20.30, maxRate: 7, currency: undefined,
+  }]);
+  assert.deepEqual(observed.items, []);
+  assert.equal(observed.suggestionCoverage, "partial");
+  assert.equal(inspect("其他活动").priceObservations, undefined);
+  document.querySelector("aside p").textContent = "清仓甩卖七折";
+  assert.equal(inspect("清仓甩卖").priceObservations, undefined);
+  dom.window.close();
+}
+
+{
   const dom = fixture(signup, [
     "<h1>活动报名</h1>",
     "<button type='button'>同意活动规则，立即报名</button>",
@@ -181,6 +347,57 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
   assert.equal(operateTemuEnrollment({ expectedUrl: campaigns }).ready, false);
   assert.equal(operateTemuEnrollment({ expectedUrl: campaigns, action: "fill", items: [] }).ok, false);
   assert.equal(clicks, 0);
+  dom.window.close();
+}
+
+{
+  const dom = fixture(signup, [
+    "<aside role='dialog'><button role='tab' aria-selected='true'>可报名商品</button>",
+    "<table><thead><tr><th>SKU ID</th><th>商品ID</th><th>报名站点</th><th>建议申报价格（CNY）</th><th>日常申报价（人民币）</th><th>建议活动折扣</th><th>参考价</th></tr></thead>",
+    "<tbody><tr><td>1001</td><td>87</td><td>英国站</td><td>¥28.00</td><td>100</td><td>8.5折</td><td>40</td></tr>",
+    "<tr><td>1002</td><td>87</td><td>英国站</td><td>--</td><td>33.92</td><td>85%</td><td>40</td></tr>",
+    "<tr><td>1003</td><td>87</td><td>英国站</td><td>£28</td><td>--</td><td>--</td><td>40</td></tr>",
+    "<tr><td>1004</td><td>87</td><td>英国站</td><td>28–35</td><td>--</td><td>--</td><td>60</td></tr>",
+    "<tr><td>1005</td><td>87</td><td>英国站</td><td>--</td><td>--</td><td>--</td><td>100</td></tr></tbody></table>",
+    "<button>同意活动规则，立即报名</button><button disabled aria-label='下一页'></button></aside>",
+  ].join("\n"));
+  let clicks = 0;
+  document.querySelectorAll("button").forEach(button => button.addEventListener("click", () => clicks++));
+  const strategyRead = (action = "inspect") => operateTemuEnrollment({
+    expectedUrl: signup, explicitSuggestions: true, action,
+  });
+  const initial = strategyRead();
+  assert.equal(initial.suggestionCoverage, "complete");
+  assert.deepEqual(initial.items.map(row => row.suggestedPrice), [28, 28.83, undefined, undefined, undefined]);
+  assert.equal(initial.items[0].suggestedPriceSource, undefined);
+  assert.equal(initial.items[1].suggestedPriceSource, "official-daily-discount");
+  assert.equal(initial.items[1].skuId, "1002");
+  assert.equal(initial.items[1].productId, "87");
+  assert.equal(initial.items[1].country, "英国站");
+  assert.equal(initial.items[1].eligible, true);
+  assert.equal(strategyRead("fill").ok, false);
+  assert.equal(strategyRead("next").ok, false);
+  assert.equal(clicks, 0);
+  document.querySelector("[aria-label='下一页']").disabled = false;
+  assert.equal(strategyRead().suggestionCoverage, "partial");
+  dom.window.close();
+}
+
+{
+  const dom = fixture(campaigns, [
+    "<aside role='dialog'><h2>邀约详情</h2><div>报名站点 英国站</div><div>申报折扣 8.5折</div>",
+    "<div role='tablist'><button role='tab' aria-selected='true'>可报名商品</button>",
+    "<button role='tab' aria-selected='false'>不可报名商品</button></div><p>暂无可报名商品</p>",
+    "<button type='button'>接受邀约</button></aside>",
+  ].join("\n"));
+  const inspect = () => operateTemuEnrollment({ expectedUrl: campaigns, explicitSuggestions: true });
+  assert.equal(inspect().suggestionCoverage, "complete");
+  assert.equal(inspect().noOffers, true);
+  assert.deepEqual(inspect().items, []);
+  const tab = document.querySelector("[role='tab']");
+  tab.setAttribute("aria-selected", "false");
+  assert.equal(inspect().suggestionCoverage, "partial");
+  assert.equal(inspect().noOffers, false);
   dom.window.close();
 }
 

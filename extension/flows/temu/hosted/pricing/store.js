@@ -1,9 +1,12 @@
+import { nativeSend } from "../../../../lib/native-host.js";
+
 export const bookKey = "pagelens.temuHosted.pricing.book";
 const bindingKey = "pagelens.temuHosted.pricing.bindings";
 const settingsKey = "pagelens.temuHosted.pricing.options";
 const tidy = v => String(v ?? "").normalize("NFKC").trim();
 const key = v => tidy(v).replace(/\s+/gu, "").toLowerCase();
-const countryAliases = {de:"德国",germany:"德国",us:"美国",usa:"美国","unitedstates":"美国",gb:"英国",uk:"英国",fr:"法国",it:"意大利",es:"西班牙",jp:"日本",ca:"加拿大",au:"澳大利亚"};
+const countryAliases = {de:"德国",germany:"德国",us:"美国",usa:"美国","unitedstates":"美国",gb:"英国",uk:"英国",fr:"法国",it:"意大利",es:"西班牙",jp:"日本",ca:"加拿大",au:"澳大利亚",
+  ph:"菲律宾",my:"马来西亚",sg:"新加坡",br:"巴西",mx:"墨西哥",global:"全球",eu:"欧洲",欧盟:"欧洲"};
 export function countryName(val) {
   const s = tidy(val).replace(/\s+/gu," ").replace(/站点$|站$/u,"").trim();
   return countryAliases[key(s)] || s;
@@ -49,11 +52,10 @@ export function indexWorkbook({sheets}, source) {
 }
 export async function loadPricingState({book} = {}) {
   const hostedKey = "pagelens.temuHosted.config";
-  const keys = book ? [bindingKey,settingsKey] : [bookKey,bindingKey,settingsKey,hostedKey];
+  const keys = book ? [bindingKey,settingsKey,hostedKey] : [bookKey,bindingKey,settingsKey,hostedKey];
   const data = await chrome.storage.local.get(keys);
   const root = data[hostedKey]?.root;
-  if (!data[bookKey] && root) {
-    const {nativeSend} = await import("../../../../lib/native-host.js");
+  if (!book && !data[bookKey] && root) {
     const disk = await nativeSend({op:"fs",action:"readText",root,rel:"核价源表索引.json"},{interactive:false});
     if (disk.ok && disk.text) {
       const book = JSON.parse(disk.text);
@@ -66,7 +68,9 @@ export async function loadPricingState({book} = {}) {
   }
   const settings = data[settingsKey];
   const options = {decrement:1,enabled:true,...settings,executionMode:settings?.executionMode === 'live' ? 'live' : 'demo'};
-  return {book:book || data[bookKey],bindings:data[bindingKey] || [],options};
+  const margin = data[hostedKey]?.marginPct;
+  return {book:book || data[bookKey],bindings:data[bindingKey] || [],options,
+    ...(Number.isFinite(margin) && margin >= 0 && margin < 100 && { campaignMarginPct: margin })};
 }
 export const saveBook = book => chrome.storage.local.set({[bookKey]:book});
 export async function savePricingOptions(options) {
@@ -98,6 +102,7 @@ export function lookupProductQuote(state, product = {}) {
   if (sites.length>1) return null;
   const country = sites[0], mapped = (state.bindings || []).filter(b=>aliases.includes(b.alias) && (!country || countryName(b.country)===country));
   const explicit = product.pricingStyle || product.input?.pricingStyle;
+  if (!explicit && !mapped.length) return null;
   const matches = state.book.quotes.filter(q=>{
     const quotedCountry = countryName(q.country);
     return (!country || quotedCountry===country) && (explicit ? !!country && q.style===explicit :

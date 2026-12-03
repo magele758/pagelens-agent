@@ -9,6 +9,7 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
     url.origin !== origins[platform] ||
     url.origin !== expected.origin ||
     url.pathname !== expected.pathname ||
+    (platform === "temu" && expectedAccount && url.href !== expected.href) ||
     (platform === "shopee" &&
       (!expected.searchParams.get("cnsc_shop_id") ||
         url.searchParams.get("cnsc_shop_id") !== expected.searchParams.get("cnsc_shop_id")))
@@ -38,7 +39,7 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
   const currencies = (s) =>
     [
       ...new Set(
-        (s || "").toUpperCase().match(/\b(?:CNY|RMB|USD|EUR|THB|MYR|SGD|PHP|TWD|BRL|VND|IDR)\b/gu) || [],
+        (s || "").toUpperCase().replaceAll("人民币", " CNY ").match(/\b(?:CNY|RMB|USD|EUR|GBP|JPY|CAD|AUD|THB|MYR|SGD|PHP|TWD|BRL|VND|IDR)\b/gu) || [],
       ),
     ].map((c) => (c === "RMB" ? "CNY" : c));
   if (list) {
@@ -172,6 +173,9 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
       (n) => name && text(n).includes(name) && /(?:活动申报价|活动价格|Campaign Price)/iu.test(text(n)),
     );
     const scope = identified.find((n) => !identified.some((other) => other !== n && n.contains(other)));
+    const emptyEvidence = /(?:暂无|没有|无)(?:符合条件的|可)报名商品|(?:共|有)\s*0\s*个商品可报名/u;
+    if (!scope && scopes.some(node => text(node).includes(name) && emptyEvidence.test(text(node))))
+      return { ok: true, offers: [], noOffers: true, reason: "当前活动没有可报名商品" };
     if (!scope || identified.some((n) => !n.contains(scope) && !scope.contains(n)))
       return fail("页面没有与活动名称对应的唯一商品报名表");
     const basisPrefixes = /^(?:折扣基准(?:价)?|折扣计算基准|Discount basis)\s*[:：]\s*(.+)$/iu;
@@ -186,15 +190,48 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
         ? "current-price"
         : undefined;
     const numericMoney = (value) => {
-      const cleaned = value.replace(/^(?:[A-Z]{3}|[¥￥$฿])\s*|\s*[A-Z]{3}$/giu, "").trim();
+      const cleaned = value.replace(/(?:\b[A-Z]{3}\b|人民币|[¥￥$฿元]\s*)/giu, "").trim();
       if (!/^(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d+)?$/u.test(cleaned)) return null;
       const n = Number(cleaned.replaceAll(",", ""));
       return Number.isFinite(n) && n > 0 ? n : null;
     };
+    function expandRows(rows) {
+      const grid = [];
+      for (const [index, row] of rows.entries()) {
+        const cells = [...row.children].filter(cell => cell.matches("th,td,[role=gridcell],[role=cell],[role=columnheader]"));
+        const next = grid[index] ||= [];
+        let start = 0;
+        for (const cell of cells) {
+          while (next[start]) start++;
+          const width = Math.max(1, Math.min(80, Number(cell.getAttribute("colspan") || cell.getAttribute("aria-colspan")) || 1));
+          const height = Math.max(1, Math.min(rows.length - index, Number(cell.getAttribute("rowspan") || cell.getAttribute("aria-rowspan")) || 1));
+          for (let vertical = 0; vertical < height; vertical++) {
+            const target = grid[index + vertical] ||= [];
+            for (let horizontal = 0; horizontal < width; horizontal++) target[start + horizontal] = cell;
+          }
+          start += width;
+        }
+      }
+      return grid;
+    }
+    const tableSelector = 'table,[role=grid],[role=table]';
+    const ownRows = table => all('tr,[role=row]', table).filter(row => row.closest(tableSelector) === table);
+    const isHeading = row => [...row.children].some(node => node.matches('th,[role=columnheader]'));
     const offers = [];
-    for (const table of all("table", scope)) {
-      const headers = [...(table.tHead?.rows[0]?.cells || [])].map(text);
-      const col = (re) => headers.findIndex((x) => re.test(x));
+    const nominationTables = all(tableSelector, scope);
+    for (const [index, table] of nominationTables.entries()) {
+      const rows = ownRows(table);
+      const headerCells = expandRows(rows.filter(isHeading));
+      if (!headerCells.length) continue;
+      const width = Math.max(...headerCells.map(row => row.length));
+      const headers = Array.from({ length: width }, (_, column) => {
+        const values = headerCells.flatMap(row => row[column] ? [text(row[column])] : []);
+        return [...new Set(values)];
+      });
+      const col = (re) => {
+        const matches = headers.flatMap((labels, column) => labels.some(label => re.test(label)) ? [column] : []);
+        return matches.length === 1 ? matches[0] : -1;
+      };
       const id = col(/^(商品ID|SPU ID|Item ID)$/iu),
         sku = col(/^(SKU ID|变体ID|Model ID)$/iu);
       const price = col(/^(?:活动申报价|活动价格|Campaign Price)(?:\s*[（(].+[)）])?$/iu);
@@ -205,21 +242,37 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
       const cap = col(
         /^(?:申报价上限|最高活动价|最高申报价|Maximum Campaign Price)(?:\s*[（(].+[)）])?$/iu,
       );
+      const suggestion = col(
+        /^(?:(?:平台)?(?:建议(?:活动|商品)?申报|建议活动|活动建议)价(?:格)?|(?:Suggested|Recommended) (?:campaign|enrollment|declaration) price)(?:\s*[（(].+[)）])?$/iu,
+      );
+      const stock = col(/^(?:可报名库存|可用库存|可售库存|Available stock|Available inventory)$/iu);
+      const market = col(/^(?:报名站点|经营站点|销售国家|站点|国家\/地区|Market|Marketplace|Country)$/iu);
       if ([id, sku, price, qty].some((i) => i < 0)) continue;
-      for (const row of all("tbody tr", table)) {
-        if (row.cells.length !== headers.length) continue;
-        const cell = (i) => text(row.cells[i]);
+      let bodyRows = rows.filter(row => !isHeading(row));
+      const following = nominationTables[index + 1];
+      if (!bodyRows.length && following && table.parentElement?.parentElement === following.parentElement?.parentElement) {
+        const available = ownRows(following);
+        if (!available.some(isHeading)) bodyRows = available;
+      }
+      for (const [rowIndex, rowCells] of expandRows(bodyRows).entries()) {
+        const row = bodyRows[rowIndex];
+        const cell = (i) => text(rowCells[i]);
         const productId = cell(id),
           skuId = cell(sku);
         if (!/^\d+$/u.test(productId) || !/^\d+$/u.test(skuId)) continue;
         const unit = (i) => {
           if (i < 0) return null;
-          const codes = new Set(currencies(headers[i] + " " + cell(i)));
-          return codes.size === 1 ? [...codes][0] : null;
+          const codes = new Set(currencies(headers[i].join(" ") + " " + cell(i)));
+          const [currency] = codes;
+          if (codes.size !== 1 || /[$€£]|美元|欧元|英镑|日元/u.test(cell(i)) && currency === "CNY") return null;
+          return currency;
         };
         const currency = unit(price);
         const ref = reference >= 0 ? numericMoney(cell(reference)) : null;
         const upper = cap >= 0 ? numericMoney(cell(cap)) : null;
+        const official = suggestion >= 0 && unit(suggestion) === "CNY" &&
+          !/[€$£]|美元|欧元|英镑|日元/u.test(cell(suggestion)) ? numericMoney(cell(suggestion)) : null;
+        const stockValue = stock >= 0 && cell(stock).match(/^(\d+(?:,\d{3})*)\s*(?:[件个])?$/u)?.[1];
         if (cap >= 0 && upper == null && !/^(?:|[-—–]|无上限|不限)$/u.test(cell(cap))) continue;
         // Comparing a cap or a reference in another (or unknown) currency would change the price.
         if (
@@ -228,20 +281,30 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
           (upper != null && unit(cap) !== currency)
         )
           continue;
-        const input = (i) =>
-          all("input:not([type]),input[type=text],input[type=number]", row.cells[i]).filter(
+        const input = (i) => rowCells[i] ?
+          all("input:not([type]),input[type=text],input[type=number],input[type=tel]", rowCells[i]).filter(
             (n) => enabled(n) && !n.readOnly,
-          );
+          ) : [];
         const p = input(price),
           q = input(qty),
           checks = all("input[type=checkbox],[role=checkbox]", row);
-        if (p.length !== 1 || q.length !== 1 || checks.length > 1) continue;
+        if (p.length !== 1 || q.length !== 1 || p[0] === q[0] ||
+            !row.contains(p[0]) || !row.contains(q[0]) || checks.length > 1) continue;
+        const nativePriceCap = numericMoney(p[0].getAttribute("max") || "");
+        const nativeMinimum = Number(q[0].getAttribute("min"));
+        const nativeStock = q[0].hasAttribute("max") ? Number(q[0].getAttribute("max")) : NaN;
+        const limits = [stockValue && Number(stockValue.replaceAll(",", "")), nativeStock]
+          .filter(value => Number.isSafeInteger(value) && value >= 0);
         offers.push({
           productId,
           skuId,
           currency,
           referencePrice: ref,
-          maxPrice: upper,
+          maxPrice: upper && nativePriceCap ? Math.min(upper, nativePriceCap) : upper || nativePriceCap,
+          ...(cell(market) && { market: cell(market) }),
+          ...(Number.isSafeInteger(nativeMinimum) && nativeMinimum > 0 && { minQuantity: nativeMinimum }),
+          ...(official && { suggestedPrice: official, suggestedCurrency: "CNY" }),
+          ...(limits.length && { availableStock: Math.min(...limits) }),
           p: p[0],
           q: q[0],
           check: checks[0],
@@ -253,25 +316,41 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
       return {
         ok: true,
         offers: sanitized,
+        ...(!offers.length && emptyEvidence.test(text(scope)) && { noOffers: true }),
         ...(basisEvidence && { basisEvidence, discountBasis }),
         reason: offers.length ? "" : "活动表内没有可精确关联的商品及 SKU",
       };
     const matches = [];
+    const indexed = new Map();
+    const bySku = new Map();
+    for (const row of offers) {
+      const sku = JSON.stringify([row.productId, row.skuId]);
+      const key = JSON.stringify([sku, row.market || ""]);
+      indexed.set(key, indexed.has(key) ? null : row);
+      bySku.set(sku, bySku.has(sku) ? null : row);
+    }
+    const seen = new Set();
     for (const item of wanted) {
-      const rows = offers.filter((r) => r.productId === item.productId && r.skuId === item.skuId);
-      const r = rows[0];
+      const sku = JSON.stringify([item.productId, item.skuId]);
+      const key = JSON.stringify([sku, item.formMarket || ""]);
+      const r = item.formMarket === undefined ? bySku.get(sku) : indexed.get(key);
       if (
-        rows.length !== 1 ||
+        !r || seen.has(key) ||
         !r.currency ||
         r.currency !== item.currency ||
         !Number.isFinite(item.price) ||
         item.price <= 0 ||
         (r.maxPrice != null && item.price > r.maxPrice) ||
+        (item.quoteSource === "seller-suggestion" && (r.suggestedCurrency !== "CNY" || r.suggestedPrice !== item.price)) ||
         !Number.isInteger(item.quantity) ||
         item.quantity <= 0 ||
+        (r.minQuantity && item.quantity < r.minQuantity) ||
+        (item.liveOfferRequired && !Number.isSafeInteger(r.availableStock)) ||
+        (Number.isSafeInteger(r.availableStock) && r.availableStock < item.quantity) ||
         (r.check && !enabled(r.check))
       )
         return fail("商品身份、币种、库存或活动价未通过回读核对");
+      seen.add(key);
       matches.push([r, item]);
     }
     const write = (node, value) => {
@@ -293,6 +372,7 @@ export function campaignPage({ action, expectedUrl, platform, section, name, wan
         !r.p.isConnected ||
         Number(r.p.value) !== item.price ||
         Number(r.q.value) !== item.quantity ||
+        !r.p.validity.valid || !r.q.validity.valid ||
         (r.check && !(r.check.checked || r.check.getAttribute("aria-checked") === "true"))
       )
         return { ok: false, filled, reason: "未核实页面回读值" };

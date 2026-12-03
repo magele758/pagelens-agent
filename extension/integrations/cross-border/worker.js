@@ -5,6 +5,14 @@ const CONFIG = 'pl.crossBorderWorker.connection';
 const JOURNAL = 'pl.crossBorderWorker.journal';
 const STATUS = 'pl.crossBorderWorker.status';
 const tokenFormat = /^[A-Za-z0-9._~-]{24,700}$/u;
+const nextWaitMs = 18000;
+const nextRequestTimeout = 24000;
+const retryMinMs = 1500;
+const retryMaxMs = 60000;
+const legacyRetryMs = 5000;
+const focusPollMs = 2000;
+const progressTimeoutMs = 2400;
+const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory']);
 
 export function workerEndpoint(input) {
   const url = new URL(input);
@@ -18,18 +26,29 @@ export function workerEndpoint(input) {
 }
 
 export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm,
-    interval = setInterval, clearInterval: clear = clearInterval } = {}) {
+    focusTab = async () => false,
+    interval = setInterval, clearInterval: clear = clearInterval,
+    schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
+  let receiving;
   let pairing;
+  let retryTimer;
+  let failures = 0;
+  let legacyUntil = 0;
   const current = async () => (await storage.get([CONFIG, JOURNAL, STATUS]));
   const record = async (device, status) => storage.set({ [STATUS]: { deviceName: device?.name, ...status } });
+  function cancelRetry() {
+    if (retryTimer !== undefined) unschedule(retryTimer);
+    retryTimer = undefined;
+  }
 
-  async function post(base, route, body, token) {
+  async function post(base, route, body, token, { timeout = 12000, signal } = {}) {
+    const deadline = AbortSignal.timeout(timeout);
     const response = await fetcher(base + '/' + route, {
       method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
       headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(12000),
+      signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     });
     if (!response.ok) throw Object.assign(new Error('任务服务请求失败（HTTP ' + response.status + '）。'), { status: response.status });
     return response.json();
@@ -49,23 +68,41 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     await record(config, { status: entry.result.status, taskId: entry.id });
   }
 
-  async function receive() {
-    if (pairing) return;
+  async function nextTask(config, signal) {
+    if (now() >= legacyUntil) {
+      try {
+        return await post(config.base, 'next', { waitMs: nextWaitMs }, config.token,
+          { timeout: nextRequestTimeout, signal });
+      } catch (error) {
+        if (error?.status !== 400) throw error;
+        // Hosts predating waitMs reject additional fields. Recheck on a later request.
+        legacyUntil = now() + 5 * 60 * 1000;
+      }
+    }
+    return post(config.base, 'next', {}, config.token, { signal });
+  }
+
+  async function receive(signal) {
     const stored = await current();
     const config = stored[CONFIG];
-    if (!config) return;
+    if (!config || signal.aborted) return;
     const previous = stored[JOURNAL];
     if (previous?.deviceId === config.deviceId) {
+      receiving = undefined;
       // A worker process may be stopped during a browser operation. Recover only
       // the receipt; never repeat a listing whose click may already have happened.
       const result = previous.result || (previous.action === 'list'
         ? { status: 'submission_unknown', message: '插件在刊登期间重启，请按货号核对平台记录。' }
         : { status: 'failed', message: '插件在读取期间重启，请重新派发读取任务。' });
       await complete(config, { ...previous, result });
-      return;
+      return 0;
     }
-    const { task } = await post(config.base, 'next', {}, config.token);
-    if (!task) return;
+    const { task } = await nextTask(config, signal);
+    if (!task) {
+      if (!signal.aborted && stored[STATUS]?.status === 'connection-error') await record(config, { status: 'paired' });
+      return now() < legacyUntil ? legacyRetryMs : 500;
+    }
+    receiving = undefined;
     if (typeof task.id !== 'string' || !task.id || typeof task.lease !== 'string' || !task.lease) {
       throw new Error('收到无效的任务或租约。');
     }
@@ -78,27 +115,94 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       renewing = renewing.then(() => post(config.base, 'renew', { id: task.id, lease: task.lease }, config.token))
         .catch(() => controller.abort(new Error('任务租约无法续期。')));
     }, 30000);
+    const supportsProgress = progressActions.has(task.action);
+    const leaseBody = { id: task.id, lease: task.lease };
+    let progressAvailable = supportsProgress;
+    let progressActive = true;
+    let lastFocus;
+    let tabId;
+    let pending = 0;
+    let reporting = Promise.resolve();
+    const isActiveTab = target => progressActive && !controller.signal.aborted && tabId === target;
+    const sendProgress = body => post(config.base, 'progress', { ...leaseBody, ...body }, config.token,
+      { timeout: progressTimeoutMs, signal: controller.signal });
+    function syncProgress(progress) {
+      if (!progressAvailable || !progressActive) return Promise.resolve();
+      pending++;
+      reporting = reporting.then(async () => {
+        if (!progressAvailable || !progressActive) return;
+        const { focus } = await sendProgress(progress ? { progress } : {});
+        if (!progressActive || typeof focus?.id !== 'string' || !Number.isSafeInteger(focus.tabId)) return;
+        if (lastFocus?.id !== focus.id) {
+          let focused = false;
+          if (isActiveTab(focus.tabId)) {
+            try { focused = await focusTab(focus.tabId, () => isActiveTab(focus.tabId)); } catch { /* Closed or changed tab. */ }
+          }
+          lastFocus = { id: focus.id, status: focused ? 'focused' : 'unavailable' };
+        }
+        if (progressActive) await sendProgress({ focusResult: lastFocus });
+      }).catch(error => {
+        if (error?.status === 404) progressAvailable = false;
+      }).finally(() => { pending--; });
+      return reporting;
+    }
+    function reportProgress(progress) {
+      tabId = Number.isSafeInteger(progress?.tabId) && progress.tabId > 0 ? progress.tabId : undefined;
+      return syncProgress(progress);
+    }
+    const focusPoll = supportsProgress ? interval(() => {
+      if (tabId !== undefined && pending === 0) void syncProgress();
+    }, focusPollMs) : undefined;
     let result;
     try {
-      result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins, workerOrigin: new URL(config.base).origin });
+      result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins, workerOrigin: new URL(config.base).origin,
+        ...(supportsProgress && { reportProgress }) });
     } catch (error) {
       result = { status: task.action === 'list' && controller.signal.aborted
         ? 'submission_unknown' : 'failed',
       message: controller.signal.aborted ? '插件失去任务租约，请核对结果。'
         : String(error?.message || '插件动作未完成。').slice(0, 400) };
     } finally {
+      progressActive = false;
+      if (focusPoll !== undefined) clear(focusPoll);
       clear(renew);
       await renewing;
+      await reporting;
     }
     await storage.set({ [JOURNAL]: { ...entry, result } });
     await complete(config, { ...entry, result });
+    return 0;
   }
 
   function tick() {
-    running ??= receive().catch(async error => {
-      const config = (await current())[CONFIG];
-      await record(config, { status: 'connection-error', message: error.message });
-    }).finally(() => { running = undefined; });
+    if (running || pairing) return running;
+    cancelRetry();
+    const controller = new AbortController();
+    receiving = controller;
+    running = receive(controller.signal).then(delay => {
+      failures = 0;
+      return delay;
+    }).catch(async error => {
+      if (controller.signal.aborted) return;
+      try {
+        const state = await current();
+        const last = state[STATUS];
+        const message = error?.message || '暂时无法连接任务服务。';
+        if (last?.status !== 'connection-error' || last.message !== message)
+          await record(state[CONFIG], { status: 'connection-error', message });
+      } catch { /* The next connection attempt also reopens local storage. */ }
+      if (error?.status === 401 || error?.status === 403) return retryMaxMs;
+      failures = Math.min(failures + 1, 7);
+      return Math.min(retryMaxMs, retryMinMs * 2 ** (failures - 1));
+    }).then(delay => {
+      running = receiving = undefined;
+      if (!pairing && delay !== undefined) {
+        retryTimer = schedule(() => {
+          retryTimer = undefined;
+          void tick();
+        }, delay);
+      }
+    });
     return running;
   }
 
@@ -106,27 +210,33 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     if (type === 'pl.crossBorder.status') {
       const state = await current();
       const config = state[CONFIG];
-      return { paired: Boolean(config), name: config?.name, ...(state[STATUS] || {}) };
+      return { paired: Boolean(config), name: config?.name, ...(state[STATUS] || {}), campaignImportMode: "independent-sites" };
     }
     if (type === 'pl.crossBorder.poll') {
       void tick();
       return { queued: true };
     }
-    if (running || pairing) throw new Error('请等待当前插件任务结束。');
-    if (type === 'pl.crossBorder.disconnect') {
-      await storage.remove([CONFIG, JOURNAL, STATUS]);
-      await clearAlarm();
-      return { paired: false };
-    }
-    if (type !== 'pl.crossBorder.pair') throw new Error('未知的派单设置。');
-    const base = workerEndpoint(url);
-    const origins = normalizeMediaOrigins(mediaOrigins);
-    const deviceName = String(name || '').trim().slice(0, 60);
-    if (!deviceName || typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,160}$/u.test(code.trim())) {
-      throw new Error('请填写 Bot 提供的配对码和设备名称。');
-    }
+    const disconnect = type === 'pl.crossBorder.disconnect';
+    if (!disconnect && type !== 'pl.crossBorder.pair') throw new Error('未知的派单设置。');
+    if (pairing || running && !receiving) throw new Error('请等待当前插件任务结束。');
     pairing = true;
+    cancelRetry();
+    receiving?.abort();
+    let connected = true;
     try {
+      await running;
+      if (disconnect) {
+        await storage.remove([CONFIG, JOURNAL, STATUS]);
+        await clearAlarm();
+        connected = false;
+        return { paired: false };
+      }
+      const base = workerEndpoint(url);
+      const origins = normalizeMediaOrigins(mediaOrigins);
+      const deviceName = String(name || '').trim().slice(0, 60);
+      if (!deviceName || typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,160}$/u.test(code.trim())) {
+        throw new Error('请填写 Bot 提供的配对码和设备名称。');
+      }
       const { token, deviceId } = await post(base, 'pair', { code: code.trim(), deviceName });
       if (!tokenFormat.test(token || '') || typeof deviceId !== 'string' || !deviceId) throw new Error('配对响应无效。');
       const config = { base, name: deviceName, deviceId, token, mediaOrigins: origins };
@@ -134,9 +244,12 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       await storage.set({ [CONFIG]: config });
       await record(config, { status: 'paired' });
       await setAlarm();
-    } finally { pairing = false; }
-    void tick();
-    return { paired: true, name: deviceName };
+      return { paired: true, name: deviceName };
+    } finally {
+      pairing = false;
+      failures = legacyUntil = 0;
+      if (connected) void tick();
+    }
   }
 
   return { manage, tick, async start() {
@@ -150,10 +263,14 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 export function installCrossBorderWorker({ api = chrome, execute }) {
   const worker = createCrossBorderWorker({
     storage: api.storage.local, execute,
-    setAlarm: () => api.alarms.create(WORKER_ALARM, { periodInMinutes: 1 }),
+    focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
+    setAlarm: async () => {
+      if (!await api.alarms.get(WORKER_ALARM)) await api.alarms.create(WORKER_ALARM, { periodInMinutes: 1 });
+    },
     clearAlarm: () => api.alarms.clear(WORKER_ALARM),
   });
   api.alarms.onAlarm.addListener(alarm => { if (alarm.name === WORKER_ALARM) void worker.tick(); });
+  api.runtime.onStartup?.addListener(() => { worker.start().catch(() => {}); });
   api.runtime.onMessage.addListener((message, sender, respond) => {
     if (!message?.type?.startsWith?.('pl.crossBorder.') || sender?.id !== api.runtime.id ||
         sender.url !== api.runtime.getURL('sidepanel/index.html')) return false;
@@ -162,4 +279,21 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
   });
   worker.start().catch(() => {});
   return worker;
+}
+
+export async function focusTemuTaskTab(api, tabId, isCurrent) {
+  const matches = value => {
+    try {
+      const url = new URL(value);
+      return ['https://agentseller.temu.com', 'https://agentseller-eu.temu.com', 'https://agentseller-us.temu.com'].includes(url.origin) &&
+        !url.username && !url.password;
+    } catch { return false; }
+  };
+  const tab = await api.tabs.get(tabId);
+  if (!isCurrent() || !matches(tab.url) || tab.pendingUrl && !matches(tab.pendingUrl) || !Number.isInteger(tab.windowId)) return false;
+  const activated = await api.tabs.update(tabId, { active: true });
+  if (!isCurrent() || !matches(activated?.url) || activated.windowId !== tab.windowId ||
+      activated.pendingUrl && !matches(activated.pendingUrl)) return false;
+  const focused = await api.windows.update(tab.windowId, { focused: true });
+  return focused?.focused === true;
 }

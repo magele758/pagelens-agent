@@ -1,15 +1,22 @@
 import { campaignMatches } from '../../flows/temu/hosted/campaigns/costs.js';
+import { campaignPriceResolver } from '../../flows/temu/hosted/campaigns/campaign-price-policy.js';
+import { isTemuCampaignGroup, scopeTemuCampaignProducts, temuCampaignMarket, temuCountryInMarket } from '../../flows/temu/hosted/campaigns/markets.js';
 import {
   collectHostedCampaigns, prefillHostedCampaign,
 } from '../../flows/temu/hosted/campaigns/platform.js';
 import { linkCostRows } from '../../flows/temu/hosted/campaigns/runtime.js';
+import { prepareHostedTemuExcel } from '../../flows/temu/hosted/campaigns/excel-template-runtime.js';
+import { prepareHostedTemuExcelBySite } from '../../flows/temu/hosted/campaigns/excel-site-runtime.js';
+import { readHostedTemuTraffic } from '../../flows/temu/hosted/campaigns/traffic-runtime.js';
 import { countryName, loadPricingState, lookupProductQuote } from '../../flows/temu/hosted/pricing/store.js';
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
 import { onlinePricingBook } from './pricing-sheet-read.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
+import { calculateSkuCampaigns, validSkuCampaignStrategy } from './campaign-sku-strategy.js';
 
 const temuOrigin = 'https://agentseller.temu.com';
 const campaignRefPattern = /^[a-f0-9]{64}$/u;
+const maxOpenForms = 3;
 const shortText = (value, length = 200) =>
   typeof value === 'string' ? value.replace(/[\u0000-\u001f\u007f]/gu, ' ').trim().slice(0, length) : '';
 const bookSource = (book) => {
@@ -46,95 +53,278 @@ function previewLine({ title, sourceSku, style, country, price, currency, quanti
   };
 }
 
-export async function executeCampaignPreview(params, { signal, approved }, {
+function validEnrollmentPolicy(policy) {
+  if (policy?.kind !== 'suggestedPrice') return false;
+  const { kind, requiredCategory, ...strategy } = policy;
+  return validSkuCampaignStrategy(strategy) && (requiredCategory === undefined ||
+    typeof requiredCategory === 'string' && requiredCategory.length <= 120 && requiredCategory.trim() === requiredCategory && !!requiredCategory);
+}
+
+export async function executeCampaignPreview(params, { signal, approved, reportProgress }, {
   api = globalThis.chrome,
   session = hostedSession,
   loadPricing = loadPricingState,
   link = linkCostRows,
   scan = collectHostedCampaigns,
   prefill = prefillHostedCampaign,
+  prepareExcel = (scope, createTab) => scope.policy?.kind === 'workbookReference'
+    ? prepareHostedTemuExcelBySite(scope, { api, createTab, freshCountryTabs: true })
+    : prepareHostedTemuExcel(scope, { api }),
+  traffic = (scope) => readHostedTemuTraffic(scope, { api }),
   now = Date.now,
 } = {}) {
-  const { platform, phase, shopName, campaignRef: requestedRef, minMargin = 20, pricingSource, pricingSheet,
-    site, keyword, activityIds, spuIds } = params || {};
-  if (platform !== 'temu' || !['scan', 'prefill'].includes(phase) ||
-    !Number.isFinite(minMargin) || minMargin < 0 || minMargin >= 100 ||
+  const { platform, phase, shopName, campaignRef: requestedRef, minMargin: requestedMargin, pricingSource, pricingSheet,
+    site, keyword, activityIds, spuIds, strategy, fullInventory, enrollmentPolicy, program, inventoryTabs = 5,
+    inventoryPageSize = 'auto', inventoryWorkerMode = 'windows' } = params || {};
+  const fixed = strategy !== undefined;
+  const auto = phase === 'auto';
+  if (platform !== 'temu' || !['scan', 'prefill', 'auto'].includes(phase) ||
+    !Number.isSafeInteger(inventoryTabs) || inventoryTabs < 1 || inventoryTabs > 10 ||
+    !['auto', 20, 50, 100, 200, 500].includes(inventoryPageSize) || !['windows', 'tabs'].includes(inventoryWorkerMode) ||
+    (requestedMargin !== undefined && (!Number.isFinite(requestedMargin) || requestedMargin < 0 || requestedMargin >= 100)) ||
     (shopName != null && (!normalizeShop(shopName) || shopName.length > 120)) ||
     (site !== undefined && (typeof site !== 'string' || site !== shortText(site, 64))) ||
     (keyword !== undefined && (typeof keyword !== 'string' || keyword !== shortText(keyword, 120))) ||
     (site !== undefined && !site) || (keyword !== undefined && !keyword) ||
     !idList(activityIds, /^[\w.-]{1,128}$/u) || !idList(spuIds, /^[1-9]\d{0,23}$/u) ||
     (requestedRef != null && (phase !== 'prefill' || !campaignRefPattern.test(requestedRef))) ||
-    (pricingSource != null && pricingSource !== 'online')) {
+    (pricingSource != null && pricingSource !== 'online') ||
+    (program !== undefined && (program !== 'traffic' || !auto)) ||
+    (auto && (fullInventory !== true || !shopName || !site || keyword !== undefined || activityIds !== undefined)) ||
+    (enrollmentPolicy !== undefined && (!auto || !validEnrollmentPolicy(enrollmentPolicy))) ||
+    (fullInventory !== undefined && (fullInventory !== true || fixed || !shopName || !site || spuIds ||
+      (phase === 'prefill' && !requestedRef))) ||
+    (fixed && (!validSkuCampaignStrategy(strategy) || phase !== 'scan' || !shopName || !site ||
+      pricingSource !== undefined || pricingSheet !== undefined || params.minMargin !== undefined || requestedRef !== undefined ||
+      spuIds !== undefined))) {
     throw Error('活动核算参数不正确。');
   }
   if (phase === 'prefill' && approved !== true) throw Error('请先确认预填活动报名表。');
-  const timeout = AbortSignal.timeout(225_000);
+  const timeout = AbortSignal.timeout(auto && !program ? 57 * 60_000 : fixed || fullInventory ? 18 * 60_000 : 225_000);
   signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const data = { platform, phase, minMargin, issues: [], eligibleCampaigns: [] };
-  const country = countryName(site);
+  const data = {
+    platform, phase, ...(fixed && { shopName, site, strategy }),
+    ...(fullInventory && { fullInventory, shopName, site, inventoryComplete: false }), issues: [], eligibleCampaigns: [],
+    ...(auto && { forms: [], filledSkuCount: 0, eligibleCampaignCount: 0, pendingFormCount: 0 }),
+    ...(program && { program }),
+    ...(enrollmentPolicy && { enrollmentPolicy }),
+  };
+  const country = fixed || !fullInventory ? countryName(site) : temuCampaignMarket(site);
   const search = normalizeShopName(keyword).toLowerCase();
   const requiredActivities = [...new Set(activityIds)].sort();
   const requiredProducts = [...new Set(spuIds)].sort();
   const scoped = country || search || requiredActivities.length || requiredProducts.length
-    ? [country, search, requiredActivities, requiredProducts] : undefined;
+    ? [country, search, requiredActivities, requiredProducts, ...(fullInventory ? ['full-inventory'] : [])] : undefined;
   const matchesActivity = (campaign, id) => campaign.id === id || campaign.recordId === id;
   const meetsScope = (campaign) => (!search || normalizeShopName(campaign.name).toLowerCase().includes(search)) &&
     (!requiredActivities.length || requiredActivities.some(id => matchesActivity(campaign, id)));
   const review = (message) => ({ status: 'needs_review', message, data });
+  const progress = (label, { step = label, detail, tabId, current, total } = {}) =>
+    reportProgress?.({ step, detail: shortText(detail), tabId, current, total });
   signal.throwIfAborted();
+  await progress('读取活动报价规则');
   const onlineBook = pricingSource === 'online' ? onlinePricingBook(pricingSheet) : undefined;
-  if (pricingSource === 'online' && !onlineBook) return review('没有可用于本次活动核算的腾讯核价表，请先同步。');
-  const local = await loadPricing(onlineBook ? { book: onlineBook } : undefined);
+  if (!auto && pricingSource === 'online' && !onlineBook) return review('没有可用于本次活动核算的腾讯核价表，请先同步。');
+  let local;
+  try {
+    local = fixed ? undefined : await loadPricing(onlineBook ? { book: onlineBook } : undefined);
+  } catch (error) {
+    if (!auto) throw error;
+    data.issues.push('当前本地报价无法读取。');
+  }
+  const minMargin = requestedMargin ?? (auto ? local?.campaignMarginPct : undefined) ?? 20;
+  if (!fixed) data.minMargin = minMargin;
   const book = onlineBook || local?.book;
-  if (!book?.quotes?.length) {
+  if (!auto && !fixed && !book?.quotes?.length) {
     data.issues.push('请在浏览器助手的「款式核价与活动价」导入本地 Excel 并关联商品货号，然后重新核算。');
     return review('未读取到活动核价表。');
   }
   const pricing = { book, bindings: local?.bindings };
-  const source = onlineBook ? '腾讯文档' : bookSource(book);
-  data.book = {
-    styleCount: new Set(book.quotes.map((quote) => quote.style)).size,
-    quoteCount: book.quotes.length,
-    ...(source && { source }),
-    ...(onlineBook && { readAt: onlineBook.at }),
-  };
+  const referencePolicy = auto && !enrollmentPolicy && book?.quotes?.length
+    ? { kind: 'workbookReference', book: { quotes: book.quotes }, bindings: local?.bindings || [], marginPct: minMargin } : undefined;
+  const workbookReference = referencePolicy?.book.quotes.some(row => row.currency === 'CNY' &&
+    Number.isFinite(row.floor) && row.floor > 0 && Number.isFinite(row.listing) && row.listing >= row.floor &&
+    temuCountryInMarket(row.country, country)) === true;
+  if (referencePolicy) data.referencePricing = true;
+  const resolveQuote = campaignPriceResolver(pricing, { reference: Boolean(referencePolicy) });
+  if (book) {
+    const source = onlineBook ? '腾讯文档' : bookSource(book);
+    data.book = {
+      styleCount: new Set(book.quotes.map((quote) => quote.style)).size,
+      quoteCount: book.quotes.length,
+      ...(source && { source }),
+      ...(onlineBook && { readAt: onlineBook.at, ...(auto && { url: pricingSheet.sourceUrl }) }),
+    };
+  }
   if (!await api.permissions.contains({ origins: [temuOrigin + '/*'] }))
     return review('浏览器助手尚未获得 Temu 店铺访问权限。');
+  await progress('核对 Temu 店铺和站点', { detail: country });
   const seller = await session('temu', { signal, keep: true });
   let tab, keep = false;
+  const created = [];
+  const retained = [];
+  async function createFormTab(seller, initialUrl = 'about:blank') {
+    signal.throwIfAborted();
+    const next = await api.tabs.create({ url: initialUrl, active: false, windowId: seller.tab.windowId });
+    created.push(next);
+    return next;
+  }
   try {
     const account = normalizeShop(seller.name);
     data.shopName = account;
     if (!isVerifiedTemuShop(account) ||
-      (shopName && normalizeShop(shopName) !== account))
+      (shopName && normalizeShop(shopName).toLowerCase() !== account.toLowerCase()))
       return review('未能核实任务指定的 Temu 店铺。');
     signal.throwIfAborted();
-    tab = await api.tabs.create({ url: 'about:blank', active: false, windowId: seller.tab.windowId });
+    tab = await createFormTab(seller);
+    if (program === 'traffic') {
+      await progress('读取 Temu 流量加速入口', { tabId: tab.id });
+      const inspected = await traffic({ tabId: tab.id, seller, site, pricing, policy: enrollmentPolicy,
+        fallbackPricing: onlineBook ? () => loadPricing().catch(() => undefined) : undefined, minMargin, signal, link });
+      data.traffic = inspected.data;
+      data.issues.push(...inspected.issues.map(issue => shortText(issue)));
+      return review(inspected.data.status === 'empty' ? '已读取 Temu 商品流量页，当前待开启商品列表为空。'
+        : '已核对当前店铺的流量加速入口和报价资料。');
+    }
     const refFor = id => campaignRef(account, id, onlineBook?.snapshotId, scoped);
     const matchCampaign = async campaign => meetsScope(campaign) && (!requestedRef || await refFor(campaign.id) === requestedRef);
-    const read = await scan({ platform, tabId: tab.id, signal, now: now(), expectedAccount: seller.name, matchCampaign });
+    const read = await scan({
+      platform, tabId: tab.id, signal, now: now(), expectedAccount: seller.name, matchCampaign,
+      ...(reportProgress && { onProgress: progress }),
+      ...(fullInventory && { fullInventory, activeInventory: true, site: country, inventoryTabs, inventoryPageSize, inventoryWorkerMode }),
+      ...(fixed && { fullInventory: true, readOnlySuggestedPrices: true, site: country, skuPrefix: strategy.skuPrefix }),
+      ...(auto && { parallelRead: true, windowId: seller.tab.windowId, skuPrefix: enrollmentPolicy?.skuPrefix,
+        ...(referencePolicy && { workbookReference, preferWorkbook: isTemuCampaignGroup(country) }) }),
+    });
     if (read.campaigns.some((item) => item.account !== seller.name))
       return review('活动目录的店铺与本轮核对的店铺不同。');
-    const snapshot = await link({ ...read,
+    await progress('按店铺策略筛选活动和商品', { tabId: tab.id,
+      detail: `${read.campaigns.length} 个活动 · ${read.inventory?.productCount ?? read.products.length} 件商品` });
+    const metrics = { inventorySource: read.inventory?.source, inventoryScannedAt: read.inventory?.scannedAt,
+      inventorySkcCount: read.inventory?.skcCount, inventorySkuCount: read.inventory?.skuCount };
+    for (const [key, value] of Object.entries(metrics)) if (value !== undefined) data[key] = value;
+    const scopedRead = { ...read,
       campaigns: read.campaigns.filter(meetsScope),
-      products: requiredProducts.length ? read.products.filter(row => requiredProducts.includes(String(row.id))) : read.products,
-    });
+      products: fullInventory ? scopeTemuCampaignProducts(read.products, country)
+        : requiredProducts.length ? read.products.filter(row => requiredProducts.includes(String(row.id))) : read.products,
+    };
+    if (fullInventory) {
+      const scopedSkcs = new Set();
+      for (const product of scopedRead.products) {
+        if (typeof product.skuId === 'string' && product.skuId.trim() &&
+            typeof product.skcId === 'string' && product.skcId.trim()) scopedSkcs.add(product.skcId.trim());
+      }
+      if (scopedSkcs.size) data.scopedSkcCount = scopedSkcs.size;
+    }
+    if (fixed) {
+      const { derivedQualifyingSkuCount, priceAdvisories, ...calculated } = calculateSkuCampaigns(scopedRead, strategy, country);
+      Object.assign(data, calculated);
+      data.inventoryComplete = read.coverage?.products === true && read.inventory?.complete === true;
+      if (Number.isSafeInteger(read.inventory?.pages)) data.inventoryPages = read.inventory.pages;
+      if (Number.isSafeInteger(read.inventory?.pageSize)) data.inventoryPageSize = read.inventory.pageSize;
+      if (Number.isSafeInteger(read.inventory?.productCount)) data.inventoryProductCount = read.inventory.productCount;
+      if (Number.isSafeInteger(read.inventory?.concurrency)) data.inventoryConcurrency = read.inventory.concurrency;
+      if (read.inventory?.workerMode) data.inventoryWorkerMode = read.inventory.workerMode;
+      data.issues = (read.issues || []).map(issue => shortText(issue)).filter(Boolean).slice(0, 8);
+      if (derivedQualifyingSkuCount) {
+        data.issues.push(`符合价格条件的活动规格中，有 ${derivedQualifyingSkuCount} 条依据活动页的日常价和建议折扣换算。`);
+      }
+      const emptyCampaigns = scopedRead.campaigns.filter(campaign => campaign.noEligibleOffers === true);
+      if (emptyCampaigns.length) {
+        const examples = emptyCampaigns.slice(0, 3).map(campaign => shortText(campaign.name, 42)).filter(Boolean).join('、');
+        const details = examples ? '（' + examples + (emptyCampaigns.length > 3 ? '等' : '') + '）' : '';
+        data.issues.push(`已核实 ${emptyCampaigns.length} 个活动暂无可报名商品${details}。`);
+      }
+      if (data.unverifiedCampaignCount) {
+        data.issues.push(`${data.unverifiedCampaignCount} 个活动的可报名规格或人民币建议申报价未能完整核实。`);
+      }
+      if (data.gatedCampaignCount) {
+        data.issues.push(`${data.gatedCampaignCount} 个活动没有可直接查看的详情，或平台要求先同意规则才能进入报名。`);
+      }
+      data.issues.push(...priceAdvisories);
+      if (data.unresolvedSkuCount) {
+        data.issues.push(`${data.unresolvedSkuCount} 条匹配前缀的规格缺少可核实的站点、SKU 或销售状态。`);
+      }
+      if (data.eligibleCampaignCount > data.eligibleCampaigns.length ||
+          data.eligibleCampaigns.some(campaign => campaign.qualifyingSkuCount > campaign.items.length)) {
+        data.issues.push('回执中的活动和规格列表仅展示部分结果，统计包含本次已核实的全部记录。');
+      }
+      if (!read.coverage?.catalog || !data.inventoryComplete || data.unverifiedCampaignCount || data.unresolvedSkuCount ||
+        requiredActivities.some(id => !scopedRead.campaigns.some(campaign => matchesActivity(campaign, id))) ||
+        requiredProducts.some(id => !scopedRead.products.some(row => String(row.id) === id))) {
+        return review(`已核实 ${data.eligibleCampaignCount} 个活动符合规则，其余范围仍待核对。`);
+      }
+      return {
+        status: 'completed',
+        message: `已核对 ${data.skuCount} 个符合前缀的在售 SKU，其中 ${data.eligibleCampaignCount} 个活动有规格达到人民币 ${strategy.minimumSuggestedCny} 元。`,
+        data,
+      };
+    }
+    const snapshot = await link(scopedRead);
     data.campaignCount = snapshot.campaigns.length;
+    if (read.campaignRuleCache) data.campaignRuleCache = read.campaignRuleCache;
     data.productCount = new Set(snapshot.products.map((product) => product.id)).size;
-    data.issues = (snapshot.issues || []).map((issue) => shortText(issue)).filter(Boolean).slice(0, 12);
+    data.issues.push(...(snapshot.issues || []).map((issue) => shortText(issue)).filter(Boolean).slice(0, 12));
+    let unverifiedCampaigns = 0;
+    if (fullInventory) {
+      data.inventoryComplete = snapshot.coverage?.products === true && read.inventory?.complete === true;
+      if (Number.isSafeInteger(read.inventory?.pages)) data.inventoryPages = read.inventory.pages;
+      if (Number.isSafeInteger(read.inventory?.pageSize)) data.inventoryPageSize = read.inventory.pageSize;
+      if (Number.isSafeInteger(read.inventory?.productCount)) data.inventoryProductCount = read.inventory.productCount;
+      if (Number.isSafeInteger(read.inventory?.concurrency)) data.inventoryConcurrency = read.inventory.concurrency;
+      if (read.inventory?.workerMode) data.inventoryWorkerMode = read.inventory.workerMode;
+      if ((phase === 'scan' || auto) && !read.workbookOnly) {
+        const unresolved = snapshot.campaigns.filter(campaign => campaign.rules?.confirmed !== true);
+        unverifiedCampaigns = unresolved.length;
+        const gated = unresolved.filter(campaign => campaign.suggestionGate).length;
+        if (auto) Object.assign(data, { unverifiedCampaignCount: unverifiedCampaigns, gatedCampaignCount: gated });
+        if (gated) data.issues.push(`${gated} 个活动需要在 Temu 中打开报名入口或确认规则，尚未核实。`);
+        if (unverifiedCampaigns > gated) data.issues.push(`${unverifiedCampaigns - gated} 个活动的报名规格或价格条件尚未核实。`);
+      }
+    }
     const missingActivities = requiredActivities.some(id => !snapshot.campaigns.some(campaign => matchesActivity(campaign, id)));
     const missingProducts = requiredProducts.some(id => !snapshot.products.some(row => String(row.id) === id));
     if (missingActivities) data.issues.push('未从当前店铺核实部分指定活动，请核对 Temu 活动编号。');
     if (missingProducts) data.issues.push('未从当前店铺近七天在售商品核实部分指定商品编号。');
-    const quotes = new Map(snapshot.products.map(product => [product, lookupProductQuote(pricing, product)]));
-    data.unmatchedProducts = new Set(snapshot.products.filter((product) => !quotes.get(product)).map((product) => product.id)).size;
-    if (data.unmatchedProducts)
+    const category = enrollmentPolicy?.requiredCategory;
+    const allowed = product => product.sourceSku?.startsWith(enrollmentPolicy.skuPrefix) &&
+      (!category || product.category?.normalize('NFKC').trim() === category.normalize('NFKC'));
+    const excludedProducts = category ? new Set(snapshot.products.filter(product => !allowed(product)).map(product => product.id)) : new Set();
+    const scopedProducts = enrollmentPolicy ? snapshot.products.filter(product => allowed(product) && !excludedProducts.has(product.id))
+      : snapshot.products;
+    const quotes = new Map(scopedProducts.map(product => [product, lookupProductQuote(pricing, product)]));
+    if (auto && onlineBook && [...quotes.values()].some(quote => !quote)) {
+      let localPricing;
+      try { localPricing = await loadPricing(); }
+      catch { /* A missing local workbook does not invalidate the synchronized workbook. */ }
+      if (localPricing?.book?.quotes?.length) {
+        let localMatches = 0;
+        for (const [product, quote] of quotes) {
+          if (quote) continue;
+          const fallback = lookupProductQuote(localPricing, product);
+          if (!fallback) continue;
+          quotes.set(product, fallback);
+          localMatches++;
+        }
+        if (localMatches) data.localQuoteMatchCount = localMatches;
+      }
+    }
+    data.unmatchedProducts = new Set(scopedProducts.filter((product) => !quotes.get(product)).map((product) => product.id)).size;
+    if (data.unmatchedProducts && !referencePolicy)
       data.issues.push(`${data.unmatchedProducts} 件商品缺少作业簿款式和站点关联。`);
-    const matches = campaignMatches(snapshot, (product) => {
+    const matches = campaignMatches({ ...snapshot, products: scopedProducts }, (product, offer, matchedCountry) => {
+      if (auto && matchedCountry) {
+        const quote = quotes.get(product);
+        if (quote && temuCampaignMarket(quote.country) === matchedCountry) return quote;
+        const priceBasis = offer?.referencePrice ?? (read.inventory?.source === 'cache' ? undefined : product.price);
+        return resolveQuote(product, matchedCountry, { priceBasis, currency: offer?.currency });
+      }
       const quote = quotes.get(product);
       return quote && (!country || countryName(quote.country) === country) ? quote : undefined;
-    }, now(), minMargin);
+    }, now(), minMargin, { fullInventory, enrollmentPolicy,
+      ...(auto && { selectedMarket: country, requireLiveOffer: read.inventory?.source === 'cache' }) });
+    if (enrollmentPolicy) data.sellerSuggestionMatchCount = new Set(matches.filter(item => item.quoteSource === 'seller-suggestion')
+      .map(item => item.skuId)).size;
     const byCampaign = new Map();
     for (const item of matches) {
       const items = byCampaign.get(item.campaignId) || [];
@@ -154,22 +344,147 @@ export async function executeCampaignPreview(params, { signal, approved }, {
       items: items.slice(0, 8).map(previewLine),
     }));
     if (choices.length > 25) data.issues.push('本次回执展示前 25 个符合条件的活动。');
-    if (!snapshot.coverage?.catalog || !snapshot.coverage?.products)
+    if ((!auto && !snapshot.coverage?.catalog) || !snapshot.coverage?.products || (fullInventory && !data.inventoryComplete))
       return review('部分活动或在售商品未读全，请核对回执后重试。');
     if (missingActivities || missingProducts) return review('未核实本次指定的活动或商品范围。');
-    if (!choices.length) {
-      const message = '活动核算完成，当前没有可确认符合条件的规格。';
-      return phase === 'scan' ? { status: 'completed', message, data } : review(message);
+    if (!choices.length || (auto && referencePolicy && (workbookReference || isTemuCampaignGroup(country) || read.workbookOnly))) {
+      if (auto && (enrollmentPolicy || referencePolicy) && scopedProducts.length) {
+        try {
+          const excel = await prepareExcel({ tabId: tab.id, shopName: account, site, inventory: snapshot.products,
+            policy: enrollmentPolicy || { ...referencePolicy, ...(read.inventory?.workbookIdentityCache && { requireNativePriceBasis: true }) },
+            campaigns: snapshot.campaigns, signal, reportProgress },
+          initialUrl => createFormTab(seller, initialUrl));
+          data.officialTemplate = excel;
+          if (excel.issue) data.issues.push(shortText(excel.issue));
+          if (excel.templateProductCount && excel.uninspectedProductCount > 0)
+            data.issues.push(`另有 ${excel.uninspectedProductCount} 款未纳入本批模板核算。`);
+          if (excel.skippedTopicCount) data.issues.push(shortText(`${excel.skippedTopicCount} 个专题活动尚未纳入本轮模板。${excel.topicIssue || ''}`));
+          if (excel.qualifyingSkuCount > 0) {
+            data.eligibleCampaignCount = excel.themes?.length || 1;
+            data.pendingFormCount = excel.status === 'staged' && !excel.issue ? 0 : 1;
+          }
+          const independentSites = excel.importMode === 'independent-sites';
+          const consolidated = excel.importMode === 'consolidated-workbook';
+          if (independentSites) {
+            for (const id of excel.preservedTabIds || []) {
+              const own = created.find(current => current.id === id);
+              if (own && !retained.includes(own)) retained.push(own);
+            }
+            for (const item of (excel.siteResults || []).flatMap(row => [row, ...(row.batches || [])])) {
+              const opened = created.find(current => current.id === item.tabId);
+              if (opened && !retained.includes(opened)) retained.push(opened);
+            }
+          }
+          const preview = excel.lastVerified || excel;
+          const previewTab = excel.tabId === undefined || excel.tabId === tab.id ? tab :
+            created.find(current => current.id === excel.tabId);
+          if (previewTab && ['attached', 'staged', 'partial'].includes(excel.status) &&
+              Number.isSafeInteger(preview.filledCount) && preview.filledCount > 0 && campaignFormUrl(excel.url)) {
+            if (consolidated) {
+              for (const item of excel.previewTabs || []) {
+                const opened = created.find(current => current.id === item.tabId);
+                if (opened && campaignFormUrl(item.url) && !retained.includes(opened)) retained.push(opened);
+              }
+            }
+            if (!retained.includes(previewTab)) retained.push(previewTab);
+            data.filledSkuCount = excel.filledCount;
+            data.forms = independentSites ? excel.previewTabs.map(item => ({
+              name: item.site + '活动报名' + (item.batch ? ' · 第 ' + item.batch + ' 批' : ''), url: item.url, filledCount: item.filledCount, expectedCount: item.qualifyingSkuCount,
+              complete: item.validated, site: item.site, tabId: item.tabId, ...(item.batch && { batch:item.batch }),
+            })) : consolidated && Array.isArray(excel.previewTabs) ? excel.previewTabs.slice(0, maxOpenForms).map((item, index) => ({
+              name: excel.fileCount > 1 ? `Temu 报名 Excel ${index + 1}` : 'Temu 汇总报名 Excel', url: item.url,
+              filledCount: item.filledCount, expectedCount: item.filledCount, complete: item.importStatus === 'validated',
+            })) : [{ name: shortText(excel.activityTheme || excel.activityType), url: excel.url,
+              filledCount: preview.filledCount, expectedCount: preview.qualifyingSkuCount || preview.filledCount,
+              complete: preview.importStatus === 'validated' || excel.status === 'staged' && !excel.issue }];
+            await api.tabs.update(previewTab.id, { active: true }).catch(() => {});
+            await api.windows.update(previewTab.windowId, { focused: true }).catch(() => {});
+            const message = Array.isArray(excel.batches) && Number.isSafeInteger(excel.importAccepted)
+              ? `已核算 ${excel.coveredProductCount}/${excel.plannedProductCount} 款，Temu 校验通过 ${excel.importAccepted} 条报名项。`
+              : Number.isSafeInteger(excel.importAccepted)
+              ? `Temu 导入校验通过 ${excel.importAccepted} 条报名项，未通过 ${excel.importRejected ?? 0} 条。` : excel.status === 'staged'
+              ? `已准备 ${excel.filledCount} 条报名报价${excel.sessionCount ? `，选定 ${excel.sessionCount} 个活动场次` : ''}，暂无校验回执。`
+              : `已在 Temu 报名表放入 ${excel.filledCount} 条报价，场次尚未核实。`;
+            return excel.status !== 'staged' || excel.issue || excel.uninspectedProductCount > 0 || unverifiedCampaigns || !snapshot.coverage?.catalog
+              ? review(message) : { status: 'completed', message, data };
+          }
+          if (excel.qualifyingSkuCount > 0)
+            return review(`已核实 ${excel.qualifyingSkuCount} 个符合报价门槛的规格，报名文件尚未放入表单。`);
+          if (referencePolicy && excel.status !== 'no-match')
+            return review('已核对当前站点商品，Temu 尚未返回可用于报名的官方模板。');
+        } catch (error) {
+          signal.throwIfAborted();
+          data.issues.push(shortText(error.message));
+          if (referencePolicy && read.workbookOnly)
+            return review('当前 Temu 官方模板未完成核算，请查看本轮校验结果。');
+        }
+      }
+      if (unverifiedCampaigns) return review('部分活动条件尚未核实，暂时没有可预填的活动。');
+      const message = referencePolicy && data.officialTemplate?.status === 'no-match'
+        ? '本批官方模板没有同时达到申报价底线及活动条件的规格。'
+        : '活动核算完成，当前没有可确认符合条件的规格。';
+      if (auto && (data.unmatchedProducts || data.officialTemplate?.uninspectedProductCount > 0 || !snapshot.coverage?.catalog))
+        return review(message);
+      return phase === 'scan' || auto ? { status: 'completed', message, data } : review(message);
     }
     if (phase === 'scan') return {
       status: 'completed', message: `已核算出 ${choices.length} 个可报名活动。`, data,
     };
+    if (auto) {
+      data.eligibleCampaignCount = choices.length;
+      let next = 0;
+      const results = new Map();
+      const fillNext = async (current) => {
+        // Successful forms stay open. A slot with no verifiable form can move to the next campaign.
+        while (next < choices.length && !signal.aborted) {
+          const index = next++;
+          const selected = choices[index];
+          try {
+            await progress('预填活动报名表', { tabId: current.id, detail: selected.campaign.name });
+            const result = await prefill({ platform, tabId: current.id, signal, ...selected, requireSafeView: true, verifySeller: true });
+            const url = campaignFormUrl(result.url);
+            const filledCount = result.filled?.length || 0;
+            (result.issues || []).slice(0, 2).forEach(issue => {
+              if (data.issues.length < 18) data.issues.push(`${shortText(selected.campaign.name, 80)}：${shortText(issue, 140)}`);
+            });
+            if (url && filledCount) {
+              retained.push(current);
+              results.set(index, { name: shortText(selected.campaign.name), url, filledCount,
+                expectedCount: selected.items.length, complete: result.status === 'prefilled' && filledCount === selected.items.length });
+              return;
+            }
+          } catch (error) {
+            if (!signal.aborted && data.issues.length < 18)
+              data.issues.push(`${shortText(selected.campaign.name, 80)}：${shortText(error.message, 140)}`);
+          }
+        }
+      };
+      const tabs = [tab];
+      for (let index = 1; index < Math.min(maxOpenForms, choices.length); index++) {
+        if (signal.aborted) break;
+        try { tabs.push(await createFormTab(seller)); }
+        catch { break; }
+      }
+      await Promise.all(tabs.map(fillNext));
+      data.forms = [...results.entries()].sort(([a], [b]) => a - b).map(([, form]) => form);
+      data.filledSkuCount = data.forms.reduce((count, form) => count + form.filledCount, 0);
+      const completeForms = data.forms.filter(form => form.complete).length;
+      data.pendingFormCount = choices.length - completeForms;
+      if (retained.length) {
+        await api.tabs.update(retained[0].id, { active: true }).catch(() => {});
+        await api.windows.update(retained[0].windowId, { focused: true }).catch(() => {});
+      }
+      const incomplete = data.pendingFormCount || unverifiedCampaigns || !snapshot.coverage?.catalog || signal.aborted;
+      const message = completeForms ? `已预填 ${completeForms} 个活动的 ${data.filledSkuCount} 个规格。`
+        : '当前没有完成预填的活动表单。';
+      return incomplete ? review(message) : { status: 'completed', message, data };
+    }
     const selected = requestedRef ? choices.find(({ ref }) => ref === requestedRef)
       : choices.length === 1 ? choices[0] : undefined;
     if (!selected) return review(requestedRef
       ? '复核后该活动暂不可预填，请重新核算。' : '多项活动符合条件，请选择要预填的报名表。');
     signal.throwIfAborted();
-    const result = await prefill({ platform, tabId: tab.id, signal, ...selected });
+    const result = await prefill({ platform, tabId: tab.id, signal, ...selected, ...(fullInventory && { requireSafeView: true }) });
     const formUrl = campaignFormUrl(result.url);
     const filledCount = result.filled?.length || 0;
     if (formUrl) {
@@ -185,7 +500,8 @@ export async function executeCampaignPreview(params, { signal, approved }, {
       return review('活动表单还有项目待核对。');
     return { status: 'completed', message: `已预填并核对 ${filledCount} 个规格，活动尚未提交。`, data };
   } finally {
-    if (tab && !keep) await api.tabs.remove(tab.id).catch(() => {});
+    await Promise.all(created.filter(value => !retained.includes(value) && !(value === tab && keep))
+      .map(value => api.tabs.remove(value.id).catch(() => {})));
     await seller.release();
   }
 }

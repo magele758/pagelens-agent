@@ -1,6 +1,6 @@
 // Serialized into the seller tab. Commands here operate only on the configured list.
 export function readDailyPage({ source, targetUrl, sections, translations, header, allowedFields, mode,
-  action = "read", section, start, end, orderNumber, field, recordId, expectedAccount }) {
+  action = "read", section, start, end, orderNumber, field, recordId, expectedAccount, viewOnly }) {
   const target = new URL(targetUrl);
   const failure = (code, error) => ({ ok: false, code, error });
   if (window !== window.top || location.origin !== target.origin || location.pathname !== target.pathname) {
@@ -309,6 +309,9 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
   function campaigns() {
     const invitation = section === "邀约活动";
     const controlName = invitation ? "邀约详情" : "报名";
+    const readOnlyView = viewOnly || action === "campaign-view";
+    const detailed = /^(?:活动详情|查看活动详情|查看详情)$/u;
+    const actionSelector = 'button,a,[role="button"]';
     const categoryNames = ["直降促销活动", "专属补贴活动"];
     const categoryCards = [];
     if (!invitation) {
@@ -345,10 +348,12 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
       }
       if (!active(current) || active(other)) return failure("loading", "正在核对活动类型是否已切换。");
     } else if (action === "section") return { ok: true };
-    if (action !== "read" && action !== "campaign-open") return failure("unsupported", "不支持此活动操作。");
+    if (!["read", "campaign-open", "campaign-view"].includes(action)) return failure("unsupported", "不支持此活动操作。");
 
-    const actions = nodes(document, 'button,a,[role="button"]').filter(node => text(node) === controlName);
+    const actions = nodes(document, actionSelector).filter(node => text(node) === controlName ||
+      (readOnlyView && !invitation && detailed.test(text(node))));
     const rows = [];
+    const visited = new Set();
     for (const control of actions) {
       let card = invitation ? control.parentElement : control.closest("tr");
       for (let depth = 0; card && depth < (invitation ? 7 : 1); depth++, card = card.parentElement) {
@@ -359,13 +364,24 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
           /\d{4}-\d{2}-\d{2}\s*[~～至-]\s*\d{4}-\d{2}-\d{2}|长期有效/u)?.[0];
         if (invitation && (!dates || !body.includes("邀约潜力商品") || !body.includes("活动详情"))) continue;
         if (!invitation && (cells.length !== 6 || !cells.at(-1).contains(control) || !dates)) break;
+        let rowControl = control;
+        if (!invitation && readOnlyView) {
+          if (visited.has(card)) break;
+          visited.add(card);
+          const local = nodes(cells.at(-1), actionSelector).filter(validAction);
+          const named = local.filter(node => detailed.test(text(node)));
+          rowControl = unique(named.filter(campaignViewUrl)) || unique(named.filter(dedicatedView)) ||
+            unique(local.filter(node => text(node) === controlName));
+        }
         const name = (invitation ? body.split("活动详情")[0] : text(cells[0])).replace(/\s+NEW$/iu, "").trim();
         if (!name) break;
         const id = JSON.stringify([name, dates.replace(/\s/gu, "")]);
         const discount = invitation ? body.match(/申报折扣\s*([≤≥<>]?\s*\d+(?:\.\d+)?\s*折)/u)?.[1] : text(cells[2]);
         const potential = body.match(/邀约潜力商品\s*(\d+\s*\/\s*\d+)/u)?.[1];
         const deadline = body.match(/\d+\s*(?:天|小时|分钟)后截止/u)?.[0];
-        rows.push({ control, id, fields: { 活动名称: name, 活动周期: dates,
+        const registrationButton = !invitation && unique(nodes(cells.at(-1), actionSelector)
+          .filter(node => text(node) === "报名" && validAction(node)));
+        rows.push({ control: rowControl, canRegister: Boolean(registrationButton), id, fields: { 活动名称: name, 活动周期: dates,
           ...(discount && { 申报条件: discount }), ...(potential && { 邀约潜力商品: potential }),
           ...(deadline && { 报名截止: deadline }),
           ...(!invitation && { 库存条件: text(cells[3]), 已报名: text(cells[4]) }),
@@ -375,6 +391,7 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
     }
 
     function validAction(node) {
+      if (!node) return false;
       const href = node.getAttribute("href");
       if (!enabled(node) || node.form) return false;
       if (!href || href === "#" || /^javascript:void\(0\);?$/iu.test(href)) return true;
@@ -386,10 +403,32 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
       }
     }
 
-    if (action === "campaign-open") {
+    function campaignViewUrl(node) {
+      if (!node.matches("a[href]")) return undefined;
+      try {
+        const url = new URL(node.getAttribute("href"), location.href);
+        if (url.origin === location.origin && /^\/activity\/marketing-activity\/detail\/?$/u.test(url.pathname) &&
+          !url.username && !url.password) return url.href;
+      } catch { /* An invalid href cannot be used for read-only navigation. */ }
+    }
+
+    function dedicatedView(node) {
+      const href = node.getAttribute("href");
+      return detailed.test(text(node)) && validAction(node) && !node.matches('[type="submit"]') &&
+        (!href || href === "#" || /^javascript:void\(0\);?$/iu.test(href));
+    }
+
+    if (action === "campaign-open" || action === "campaign-view") {
       if (account !== expectedAccount) return failure("account-changed", "当前店铺与报告中的店铺不同。");
       const row = unique(rows.filter(row => row.id === recordId && validAction(row.control)));
       if (!row) return failure("not-matched", "未找到唯一且可用的活动按钮，请在活动页确认。");
+      if (action === "campaign-view" && !invitation) {
+        const url = campaignViewUrl(row.control);
+        if (url) return { ok: true, url };
+        if (!dedicatedView(row.control) ||
+          nodes(row.control.closest("td"), actionSelector).filter(dedicatedView).length !== 1)
+          return failure("requires-enrollment", "平台未提供可直接打开的活动详情，未点击报名。");
+      }
       row.control.click();
       return { ok: true };
     }
@@ -409,7 +448,12 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
     for (const row of rows) counts.set(row.id, (counts.get(row.id) || 0) + 1);
     const records = [...new Map(rows.map(row => [row.id, {
       id: row.id, fields: row.fields,
-      ...(counts.get(row.id) === 1 && validAction(row.control) && { action: controlName }),
+      ...(counts.get(row.id) === 1 && row.canRegister && { canRegister: true }),
+      ...(counts.get(row.id) === 1 && validAction(row.control) && {
+        action: readOnlyView ? text(row.control) : controlName,
+        ...(viewOnly && { readable: invitation || Boolean(campaignViewUrl(row.control)) ||
+          dedicatedView(row.control) && nodes(row.control.closest("td"), actionSelector).filter(dedicatedView).length === 1 }),
+      }),
     }])).values()];
     return { ok: true, account, records, total: total ?? records.length, next: false, more: false };
   }
