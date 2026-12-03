@@ -1,5 +1,4 @@
-import { hostedSession, inspectHostedSellerPage, isHostedLoginUrl } from '../../flows/temu/hosted/sessions.js';
-import { isTemuCategoryPage } from '../../flows/temu/product-listing/stage1.js';
+import { hostedSession } from '../../flows/temu/hosted/sessions.js';
 import { createTemuListingToolCaller, isTemuDraftEditor } from '../../flows/temu/product-listing/tool-adapter.js';
 import { replayTemuListing } from '../../flows/temu/product-listing/listing.flow.mjs';
 import { createTemuVisibleAttributeSuggestions, normalizeTemuListingInput } from '../../flows/temu/product-listing/input.js';
@@ -7,10 +6,9 @@ import { runProductBatch } from '../../flows/shopee/product-listing/sidepanel/ba
 import { shopeeProductListing } from '../../flows/shopee/product-listing/definition.js';
 import { materializeProduct } from './media.js';
 import { submitTemuByReceipt } from './temu-submit.js';
-import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
+import { confirmTemuPageShop, isVerifiedTemuShop, normalizeShopName, temuCategoryUrl, waitTemuCategory } from './temu-shop.js';
 import { countryName } from '../../flows/temu/hosted/pricing/store.js';
 
-const SEMIHOST = 'https://agentseller.temu.com/goods/create/category';
 const text = (value) => typeof value === 'string' ? value.trim() : '';
 
 function currentTemuSite(sites = [], requested) {
@@ -22,33 +20,6 @@ function currentTemuSite(sites = [], requested) {
   const selected = available.filter(site => site.selected === true);
   if (selected.length === 1) return selected[0].id;
   if (available.length === 1) return available[0].id;
-}
-
-async function confirmTemuPageShop(live, shopName, signal, api) {
-  const deadline = Date.now() + 4_000;
-  do {
-    signal.throwIfAborted();
-    const page = await api.tabs.get(live.id);
-    if (page.url !== live.url || page.pendingUrl) return false;
-    const [reply] = await api.scripting.executeScript({ target: { tabId: live.id, frameIds: [0] },
-      func: inspectHostedSellerPage, args: ['temu', { identityOnly: true }] });
-    if (reply?.result?.status === 'ready') return normalizeShopName(reply.result.name) === normalizeShopName(shopName);
-    await new Promise(resolve => setTimeout(resolve, 250));
-  } while (Date.now() < deadline);
-  return false;
-}
-
-async function waitTemuCategory(tabId, signal, tabs) {
-  for (let i = 0; i < 90; i++) {
-    signal.throwIfAborted();
-    const tab = await tabs.get(tabId);
-    if (isHostedLoginUrl(tab.url, 'temu')) throw Object.assign(Error('请先登录 Temu 卖家中心。'), { code: 'login-required' });
-    if (!tab.pendingUrl && isTemuCategoryPage(tab.url) && tab.status === 'complete') return tab;
-    if (!tab.pendingUrl && tab.url && tab.url !== 'about:blank' && !isTemuCategoryPage(tab.url))
-      throw Error('Temu 页面离开了商品类目选择。');
-    await new Promise(resolve => setTimeout(resolve, 300));
-  }
-  throw Error('Temu 类目选择页未就绪。');
 }
 
 function listingResult(params, extra) {
@@ -129,7 +100,7 @@ export async function listTemu(params, staged, { signal }, {
         ...(reviewOnly && { reviewOnly, galleries }),
       };
     } else {
-      tab = await api.tabs.create({ url: SEMIHOST, active: false, windowId: session.tab.windowId });
+      tab = await api.tabs.create({ url: temuCategoryUrl, active: false, windowId: session.tab.windowId });
       live = await waitTemuCategory(tab.id, signal, api.tabs);
     }
     if (params.useCurrentShop === true && !await confirmTemuPageShop(live, shopName, signal, api))

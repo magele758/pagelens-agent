@@ -1,5 +1,9 @@
 // Executed in the seller tab. Keep this function independent of extension state.
-export function operateTemuSellerData({ expectedUrl, kind, action = "read", expectedPageKey } = {}) {
+export function operateTemuSellerData({
+  expectedUrl, kind, action = "read", expectedPageKey, inventoryAccount, inventoryScope = "all", scrollTop, pageSizeChoice = 500, targetPage,
+  inventoryDiagnostics = false,
+} = {}) {
+  const inventory = Boolean(inventoryAccount);
   const origin = location.origin;
   if (location.href !== expectedUrl || !["https://agentseller.temu.com", "https://seller.kuajingmaihuo.com",
       "https://ads.temu.com"].includes(origin)) {
@@ -8,14 +12,48 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
 
   const compact = value => String(value ?? "").replace(/\s+/gu, " ").trim();
   const text = node => compact(node?.innerText ?? node?.textContent);
+  const visibility = new WeakMap();
   const rendered = node => {
-    for (let current = node; current?.nodeType === 1; current = current.parentElement) {
-      if (current.hidden || current.getAttribute("aria-hidden") === "true") return false;
-      const style = getComputedStyle(current);
-      if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse") return false;
-    }
-    return Boolean(node?.isConnected);
+    if (!node?.isConnected) return false;
+    if (node.nodeType !== 1) return true;
+    if (visibility.has(node)) return visibility.get(node);
+    const style = getComputedStyle(node);
+    const visible = !node.hidden && node.getAttribute("aria-hidden") !== "true" && style.display !== "none" &&
+      style.visibility !== "hidden" && style.visibility !== "collapse" && (!node.parentElement || rendered(node.parentElement));
+    visibility.set(node, visible);
+    return visible;
   };
+  const viewportStateKey = Symbol.for("pagelens.temu.inventoryViewport");
+  const viewportProperty = "min-height";
+  function restoreInventoryViewport() {
+    const state = window[viewportStateKey];
+    if (!state || state.account !== inventoryAccount) return false;
+    delete window[viewportStateKey];
+    const style = state.node.style;
+    if (style.getPropertyValue(viewportProperty) !== `${state.height}px` ||
+        style.getPropertyPriority(viewportProperty) !== "important") return false;
+    if (state.original) style.setProperty(viewportProperty, state.original, state.priority);
+    else style.removeProperty(viewportProperty);
+    return true;
+  }
+  if (inventory) {
+    if (window.top !== window || origin !== "https://agentseller.temu.com" || location.pathname.replace(/\/$/u, "") !== "/goods/list")
+      return { ok: false, code: "page-changed", error: "Temu 商品列表已跳转。" };
+    const identities = [...document.querySelectorAll(
+      '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]',
+    )].filter(node => rendered(node) && node.getClientRects().length && !node.closest("[inert]"))
+      .map(node => text(node).normalize("NFKC"));
+    // Match the same first visible seller identity used to open the goods-list session.
+    // The header also renders nested or secondary shop labels that aren't the active identity.
+    const account = identities.find(label => label.length <= 80 && /[\p{L}\p{N}]/u.test(label) &&
+      !/^(?:n\/a|undefined|null|正在加载|加载中|loading)(?:[.…\s]*)$/iu.test(label));
+    if (!account)
+      return { ok: false, code: "loading", error: "正在核实 Temu 店铺名称。" };
+    if (account !== inventoryAccount)
+      return { ok: false, code: "shop-changed", error: "Temu 商品列表与任务店铺不同。" };
+    if (kind === "products" && action === "inventory-viewport-reset")
+      return { ok: true, restored: restoreInventoryViewport() };
+  }
   const disabled = node => Boolean(node?.closest("[disabled],[aria-disabled='true'],[inert]")) ||
     /disabled/iu.test(String(node?.className || ""));
 
@@ -80,7 +118,7 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
     if (kind !== "products" || !fields.商品信息) return fields;
     const value = fields.商品信息;
     const productName = value.match(/^(.*?)\s*类目\s*[:：]/u)?.[1];
-    const category = value.match(/类目\s*[:：]\s*(.+?)(?=\s+(?:商品)?SPU\s*ID|$)/iu)?.[1];
+    const category = value.match(/类目\s*[:：]\s*(.+?)(?=\s*(?:商品)?(?:SPU|SKC)\s*ID\s*[:：]|$)/iu)?.[1];
     const spu = value.match(/(?:商品)?SPU\s*ID\s*[:：]\s*(\d+)/iu)?.[1];
     const skc = value.match(/(?:商品)?SKC\s*ID\s*[:：]\s*(\d+)/iu)?.[1];
     return {
@@ -94,6 +132,8 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
 
   const warnings = [];
   const groups = [];
+  let productBody, productTableRows = [];
+  const rowLimit = inventory ? 10000 : 500;
   const parts = [...main.querySelectorAll("table,[role='grid'],[role='table']")]
     .filter(table => rendered(table) && !table.parentElement?.closest("table,[role='grid'],[role='table']"))
     .map(tableParts);
@@ -115,8 +155,13 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
         i++;
       }
     }
-    if (body.length > 500) warnings.push("表格每页最多读取 500 行。");
-    const expanded = flattened(body.slice(0, 500));
+    if (body.length > rowLimit) warnings.push(inventory ? "可读取的表格行数超过单次上限。" : "表格每页最多读取 500 行。");
+    if (inventory && headings.flat().some(value => /^商品信息$/u.test(value)) &&
+        headings.flat().some(value => /^SKU\s*ID$/iu.test(value))) {
+      productBody = body[0]?.closest("table,[role='grid'],[role='table']") ?? part.table;
+      productTableRows = body.filter(row => row.children.length > 1);
+    }
+    const expanded = flattened(body.slice(0, rowLimit));
     const width = Math.max(headerWidth, 0, ...expanded.map(row => row.length));
     const columns = columnNames(headings, width);
     const records = expanded.filter(row => row.some(Boolean) &&
@@ -138,7 +183,7 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
   )) || undefined;
   const overlayLoading = [...main.querySelectorAll("[role='progressbar'],[aria-busy='true'],[class*='spinning']")]
     .some(rendered);
-  if (overlayLoading && !groups.some(group => group.records.length)) {
+  if (overlayLoading && (inventory || !groups.some(group => group.records.length))) {
     return { ok: false, code: "loading", error: "Temu 正在加载数据。" };
   }
 
@@ -229,7 +274,7 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
   const filters = [...main.querySelectorAll("[role='tab'][aria-selected='true'],select")]
     .filter(rendered).map(control => control.tagName === "SELECT"
       ? text(control.selectedOptions[0]) : text(control)).filter(Boolean).slice(0, 25);
-  const pagers = [...main.querySelectorAll("[data-testid='beast-core-pagination'],[class*='pagination' i],[aria-label*='分页']")].filter(rendered);
+  const pagers = [...main.querySelectorAll("[data-testid='beast-core-pagination'],[class*='pagination' i],[class*='PGT_outerWrapper_'],[aria-label*='分页']")].filter(rendered);
 
   function safePaginationTarget(node) {
     const submit = node.closest("button,input");
@@ -271,6 +316,327 @@ export function operateTemuSellerData({ expectedUrl, kind, action = "read", expe
     table: group.table, fields: row,
   })));
   const reportKey = JSON.stringify([page, records.length, records.slice(0, 2), records.at(-1)]);
+  if (inventory) {
+    const remainingVariants = value => {
+      const count = Number(/^展开剩余\s*([\d,]+)\s*个$/u.exec(compact(value))?.[1]?.replaceAll(",", ""));
+      return Number.isSafeInteger(count) && count > 0 ? count : 0;
+    };
+    const productRows = records.filter(({ fields }) => {
+      const sku = Object.keys(fields).find(key => /^SKU\s*ID$/iu.test(key));
+      return Object.hasOwn(fields, "商品信息") && sku && !remainingVariants(fields[sku]) &&
+        !(!fields[sku] && remainingVariants(fields.商品信息));
+    });
+    const variantToggles = [...(productBody?.querySelectorAll('a,button,[role="button"],[role="link"]') || [])].filter(node =>
+      rendered(node) && remainingVariants(text(node)) > 0 &&
+      node.closest("table,[role='grid'],[role='table']") === productBody && node.closest("tbody,[role='rowgroup'],tr,[role='row']"));
+    const expandable = variantToggles.filter(node => !variantToggles.some(inner => inner !== node && node.contains(inner)));
+    const hiddenVariantRows = expandable.reduce((sum, node) => sum + remainingVariants(text(node)), 0);
+    const zone = [...new Set(pagers.map(pager => pager.closest(
+      '[data-testid="beast-core-pagination"],[class*="PGT_outerWrapper_"],[class*="PGT_pagination_"]',
+    ) || pager).filter(pager => pager.querySelector("[data-testid='beast-core-pagination-next']") ||
+      /每页/u.test(text(pager))))];
+    const footer = zone.find(node => /每页/u.test(text(node))) || zone[0];
+    const pageSizeValue = node => {
+      const value = text(node?.selectedOptions?.[0]) || node?.querySelector("input")?.value || node?.value || text(node);
+      const match = /^(?:每页\s*)?([\d,]+)\s*(?:条(?:\s*\/\s*页)?)?$/u.exec(compact(value));
+      return match ? Number(match[1].replaceAll(",", "")) : null;
+    };
+    const choices = [...(footer?.querySelectorAll(
+      'select,[data-testid="beast-core-select-header"],[role="combobox"],[data-testid="beast-core-select-htmlInput"],input[readonly]',
+    ) || [])].filter(node => rendered(node) && pageSizeValue(node) > 0);
+    const controls = choices.filter(node => !choices.some(other => other !== node && other.contains(node)));
+    const sizeControl = controls.length === 1 ? controls[0] : null;
+    const sizeLabel = footer && text(footer).match(/每页\s*([\d,]+)\s*条/u);
+    const size = pageSizeValue(sizeControl) || Number(sizeLabel?.[1]?.replaceAll(",", "") || 0) || null;
+    const sizeChoices = [20, 50, 100, 200, 300, 500];
+    const sizeOptionSelector = '[role="option"],[data-testid="beast-core-select-option"],[class*="ST_option_"]';
+    const popupSelector = '[role="listbox"],[data-testid="beast-core-select-options"],[class*="ST_dropdown_"]';
+    function sizeMenu() {
+      const owner = sizeControl?.getAttribute("aria-controls") || sizeControl?.querySelector("[aria-controls]")?.getAttribute("aria-controls");
+      const ownedPopup = owner && document.getElementById(owner);
+      if (ownedPopup && rendered(ownedPopup) && ownedPopup.matches(popupSelector)) return ownedPopup;
+      const menus = [...document.querySelectorAll(popupSelector)].filter(node => {
+        if (!rendered(node) || text(node).length > 100) return false;
+        const values = text(node).match(/\d+/gu)?.map(Number) || [];
+        return new Set(values).size === values.length && values.length > 1 && values.includes(size) &&
+          values.every(value => sizeChoices.includes(value)) && !/[\p{L}&&[^条页]]/v.test(text(node));
+      });
+      const innermostMenus = menus.filter(node => !menus.some(other => other !== node && node.contains(other)));
+      return innermostMenus.length === 1 ? innermostMenus[0] : null;
+    }
+    const exactTotal = footer && text(footer).match(/共有?\s*([\d,]+)\s*条/u);
+    const rowTotal = exactTotal ? Number(exactTotal[1].replaceAll(",", "")) : total;
+
+    const allLabel = /^(?:全部|全部商品)\s*[（(]?\s*(?:[\d,]+\s*[)）]?)?$/u;
+    const liveLabel = /^在售中?\s*[（(]?\s*([\d,]+)\s*[)）]?$/u;
+    const selectedTabs = [...main.querySelectorAll(
+      '[role="tab"][aria-selected="true"],[role="tab"][data-state="active"],[class*="TAB_active_"],[class*="tab--active"]',
+    )].filter(rendered);
+    const tabLabels = selectedTabs.map(text);
+    const selectedAll = tabLabels.some(label => allLabel.test(label));
+    // Temu's goods status strip also uses plain sibling divs. Identify the
+    // strip from a verified selected status, before looking for a click target.
+    const statusGroups = new Set();
+    for (const node of selectedTabs) {
+      const label = text(node);
+      const counterpart = allLabel.test(label) ? liveLabel : liveLabel.test(label) ? allLabel : null;
+      if (!counterpart) continue;
+      for (let tab = node; tab !== main && tab.parentElement && text(tab) === label; tab = tab.parentElement) {
+        const siblings = [...tab.parentElement.children];
+        if (siblings.some(other => other !== tab && counterpart.test(text(other)) && rendered(other))) {
+          statusGroups.add(tab.parentElement);
+          break;
+        }
+      }
+    }
+    const [statusGroup] = statusGroups;
+    const statusTabs = statusGroups.size === 1 ? [...statusGroup.children].filter(rendered) : [];
+    const liveTabs = statusTabs.filter(tab => liveLabel.test(text(tab)));
+    const selectedLive = liveTabs.length === 1 && selectedTabs.some(node => liveTabs[0].contains(node));
+    const bucketLabels = statusTabs.length ? statusTabs.map(text) : [...main.querySelectorAll(
+      '[role="tab"],[class*="TAB_tab_"],button,span,div,li',
+    )].map(node => ({ node, label: text(node) })).filter(({ node, label }) =>
+      label.length < 30 && /^(?:全部|在售)/u.test(label) && rendered(node)).map(({ label }) => label);
+    const matchingCounts = pattern => bucketLabels.map(label => pattern.exec(label))
+      .filter(Boolean).map(match => Number(match[1].replaceAll(",", "")));
+    const allCandidates = matchingCounts(/^(?:全部|全部商品)\s*[（(]?\s*([\d,]+)\s*[)）]?$/u);
+    const liveCandidates = matchingCounts(liveLabel);
+    const liveCounts = new Set(liveCandidates);
+    const liveCount = liveCounts.size === 1 ? liveCandidates[0] : null;
+    const counts = new Set(allCandidates);
+    const allCount = counts.size === 1 ? allCandidates[0] : null;
+    const activeFilters = tabLabels.filter(label => !/^(?:全部|全部商品)(?:$|[^\p{L}])/u.test(label));
+    const allScope = !activeFilters.length && (selectedAll || allCount !== null && allCount === rowTotal);
+    const liveScope = selectedLive && liveCount !== null && liveCount === rowTotal;
+    const verifiedScope = inventoryScope === "active" ? liveScope : allScope;
+    const mountedSkcs = new Set(productRows.map(({ fields }) => fields["SKC ID"]).filter(Boolean)).size;
+    const expectedSkcs = Number.isSafeInteger(rowTotal) && size > 0
+      ? Math.max(0, Math.min(size, rowTotal - ((page ?? 1) - 1) * size)) : null;
+    const tableAncestors = [];
+    const tableStart = productTableRows[0]?.parentElement || productBody;
+    for (let node = tableStart; node && node !== main && node !== document.body; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      tableAncestors.push({ node, height: node.clientHeight, scrollHeight: node.scrollHeight, top: node.scrollTop,
+        overflowY: style.overflowY || style.overflow, overflowX: style.overflowX || style.overflow,
+        outside: footer ? node.contains(footer) : zone.some(item => node.contains(item)) });
+      if (tableAncestors.length === 16) break;
+    }
+    const scrollable = tableAncestors.filter(item => !item.outside && item.height > 0 && item.scrollHeight - item.height > 2 &&
+      /^(?:auto|scroll|overlay|hidden)$/u.test(item.overflowY));
+    // The body may scroll while the header and footer remain fixed. A table
+    // also has horizontal wrappers that appear vertically scrollable by only
+    // a few pixels. Prefer the actual vertical travel inside the table scope.
+    const travel = item => item.scrollHeight - item.height;
+    scrollable.sort((a, b) => travel(b) - travel(a) || Number(a.overflowY === "hidden") - Number(b.overflowY === "hidden"));
+    const scrollOwner = scrollable[0];
+    const viewport = scrollOwner?.node;
+    const scroll = scrollOwner ? { top: scrollOwner.top, height: scrollOwner.height, end: travel(scrollOwner) } : null;
+    const viewportDiagnostic = inventoryDiagnostics === true && {
+      mountedSkcs, expectedSkcs, mountedRows: productTableRows.length,
+      ancestors: tableAncestors.map(({ node, height, scrollHeight, top, overflowY, overflowX, outside }) => ({
+        tag: node.tagName, role: node.getAttribute("role") || "", classes: [...node.classList].slice(0, 4).map(name => name.slice(0, 48)),
+        height, scrollHeight, top, overflowY, overflowX, outside, selected: node === viewport,
+      })),
+    };
+    const recordsKey = JSON.stringify([
+      productRows.length, productRows.slice(0, 2).map(row => row.fields), productRows.at(-1)?.fields,
+    ]);
+    const inventoryKey = JSON.stringify([page, rowTotal, size, recordsKey]);
+    let prior;
+    try { prior = JSON.parse(expectedPageKey); } catch { /* Missing proof for state changes. */ }
+    const samePage = verifiedScope && Array.isArray(prior) && prior[0] === page && prior[1] === rowTotal &&
+      (prior[2] == null || size == null || prior[2] === size);
+    if (action === "inventory-viewport") {
+      if (!samePage || prior[2] !== size || !productBody || kind !== "products")
+        return { ok: false, code: "pager-changed", error: "调整可视区域前未能核实商品列表的页码和筛选范围。" };
+      if (expectedSkcs != null && mountedSkcs >= expectedSkcs) return { ok: true, applied: false, reason: "already-complete" };
+      if (!scrollOwner || !expectedSkcs) return { ok: true, applied: false, reason: "unavailable" };
+      const height = Math.min(14_000, scrollOwner.scrollHeight + 40);
+      const state = window[viewportStateKey];
+      const style = viewport.style;
+      const stillApplied = state?.account === inventoryAccount && state.node === viewport &&
+        style.getPropertyValue(viewportProperty) === `${state.height}px` && style.getPropertyPriority(viewportProperty) === "important";
+      if (height <= scrollOwner.height || stillApplied && height <= state.height)
+        return { ok: true, applied: false, reason: "unchanged" };
+      // The caller owns this work tab. Resize only the verified table body
+      // and leave its original inline value available for cleanup across pages.
+      if (!stillApplied) {
+        restoreInventoryViewport();
+        window[viewportStateKey] = { account: inventoryAccount, node: viewport,
+          original: style.getPropertyValue(viewportProperty), priority: style.getPropertyPriority(viewportProperty), height };
+      } else state.height = height;
+      style.setProperty(viewportProperty, `${height}px`, "important");
+      return { ok: true, applied: true, reason: "expanded", height, previousHeight: scrollOwner.height,
+        scrollHeight: scrollOwner.scrollHeight, style: viewportProperty };
+    }
+    if (action === "inventory-live") {
+      if (inventoryScope !== "active" || !selectedAll || !allScope || liveCount === null || expectedPageKey !== inventoryKey)
+        return { ok: false, code: "scope-unavailable", error: "未能核实 Temu 在售商品筛选。" };
+      if (liveTabs.length !== 1 || !safePaginationTarget(liveTabs[0]))
+        return { ok: false, code: "scope-unavailable", error: "未能唯一核对 Temu 在售商品页签。" };
+      liveTabs[0].click();
+      return { ok: true };
+    }
+    if (action === "inventory-scroll") {
+      // Virtual rows can refresh between a read and a scroll. The account,
+      // scope, page, total and size must still agree with the readback.
+      if (!samePage || prior[2] !== size || !Number.isFinite(scrollTop) || scrollTop < 0)
+        return { ok: false, code: "pager-changed", error: "无法核对商品列表滚动位置。" };
+      if (!scroll && scrollTop > 0)
+        return { ok: false, code: "scroll-unavailable", error: "未找到商品表格内可以滚动的区域。" };
+      const top = Math.min(scrollTop, scroll?.end ?? 0);
+      if (scroll && typeof viewport.scrollTo === "function") viewport.scrollTo({ top, behavior: "instant" });
+      else if (scroll) viewport.scrollTop = top;
+      return { ok: true, top };
+    }
+    if (action === "inventory-expand") {
+      if (!samePage || prior[2] !== size || expectedPageKey !== inventoryKey || !productBody || kind !== "products")
+        return { ok: false, code: "pager-changed", error: "展开规格前未能核实商品列表的可见数据和筛选范围。" };
+      let expandedGroups = 0;
+      for (const control of expandable) {
+        // A native toggle can synchronously replace its row group. Check that
+        // remaining controls still belong to the same table before using them.
+        if (!productBody.contains(control) || !remainingVariants(text(control)) || !safePaginationTarget(control)) continue;
+        control.click();
+        expandedGroups++;
+      }
+      if (hiddenVariantRows && !expandedGroups)
+        return { ok: false, code: "expansion-control", error: "未能核实可以安全展开的商品规格控件。", hiddenVariantRows };
+      return { ok: true, expandedGroups, hiddenVariantRows };
+    }
+    if (action === "inventory-size" || action === "inventory-size-option") {
+      const unavailable = { ok: false, code: "size-unavailable" };
+      if (!verifiedScope || !sizeChoices.includes(pageSizeChoice)) return unavailable;
+      if (size === pageSizeChoice) return { ok: true };
+      if (!samePage) return unavailable;
+      const matches = node => pageSizeValue(node) === pageSizeChoice;
+      if (action === "inventory-size") {
+        if (!sizeControl || disabled(sizeControl)) return unavailable;
+        if (sizeControl.tagName !== "SELECT") {
+          // The caller may try another size on the same open menu when Temu
+          // doesn't offer its preferred value. Do not toggle that menu closed.
+          const expanded = sizeControl.matches('[aria-expanded="true"]') || sizeControl.querySelector('[aria-expanded="true"]') || sizeMenu();
+          if (!expanded) sizeControl.click();
+          return { ok: true };
+        }
+        const option = [...sizeControl.options].find(item => !item.disabled && matches(item));
+        if (!option) return unavailable;
+        sizeControl.value = option.value;
+        sizeControl.dispatchEvent(new Event("change", { bubbles: true }));
+        return { ok: true };
+      }
+      if (!sizeControl || disabled(sizeControl)) return unavailable;
+      const menu = sizeMenu();
+      const options = [...(menu || document).querySelectorAll(menu ? `${sizeOptionSelector},button,li,div,span` : sizeOptionSelector)]
+        .filter(node => safePaginationTarget(node) && matches(node));
+      const unique = options.filter(node => !options.some(other => other !== node && node.contains(other)));
+      if (unique.length !== 1) return unavailable;
+      unique[0].click();
+      return { ok: true };
+    }
+    if (action === "inventory-seek") {
+      if (!samePage || prior[2] !== size || !productBody || kind !== "products")
+        return { ok: false, code: "pager-changed", error: "翻页前未能核实商品列表的页码和筛选范围。" };
+      const lastPage = Number.isSafeInteger(rowTotal) && size > 0 ? Math.max(1, Math.ceil(rowTotal / size)) : null;
+      const current = page ?? (lastPage === 1 ? 1 : null);
+      if (!Number.isSafeInteger(lastPage) || !Number.isSafeInteger(current) || current < 1 || current > lastPage ||
+          !Number.isSafeInteger(targetPage) || targetPage < 1 || targetPage > lastPage)
+        return { ok: false, code: "pagination-target", error: "请求页码超出已经核实的商品页数。" };
+      if (current === targetPage) return { ok: true, page: current, targetPage, strategy: "already" };
+
+      const containing = pagers.filter(pager => pager !== activePageNode && pager.contains(activePageNode) &&
+        !pager.matches('button,a,li,[role="button"]'));
+      const scopes = containing.filter(pager => !containing.some(inner => inner !== pager && pager.contains(inner)));
+      const pager = scopes.length === 1 && scopes[0];
+      if (!pager) return { ok: false, code: "pagination-control", error: "未能唯一核实商品列表的分页控件。" };
+      const controlSelector = 'button,a,[role="button"],li,[data-testid*="beast-core-pagination-"],[class*="PGT_pagerItem"]';
+      const candidates = [...pager.querySelectorAll(controlSelector)].filter(node =>
+        node.namespaceURI === pager.namespaceURI && !node.closest('select,[role="combobox"],[role="listbox"],[role="option"]'));
+      const innermost = nodes => nodes.filter(node => !nodes.some(inner => inner !== node && node.contains(inner)));
+      const numeric = innermost(candidates.filter(node => rendered(node) && /^[1-9]\d*$/u.test(text(node))))
+        .map(node => ({ node, number: Number(text(node)) })).filter(item => item.number <= lastPage);
+      const direction = Math.sign(targetPage - current);
+      const toward = number => Math.sign(number - current) === direction && (targetPage - number) * direction >= 0;
+      const labelled = numeric.filter(({ node, number }) => toward(number) && safePaginationTarget(node) &&
+        numeric.filter(item => item.number === number).length === 1)
+        .map(({ node, number }) => ({ node, number, strategy: "number" }));
+
+      // Jump controls have either a native directional marker or a unique gap
+      // between the middle numbers and a fixed endpoint. Never infer direction
+      // from an unrelated ellipsis or jump past the requested page.
+      const labels = node => compact([node.getAttribute("title"), node.getAttribute("aria-label"),
+        node.getAttribute("data-tooltip-content"), text(node)].filter(Boolean).join(" "));
+      const marker = node => `${node.getAttribute("data-testid") || ""} ${node.getAttribute("class") || ""}`;
+      const prevJump = /jump[-_ ]?(?:prev|back)|(?:prev|back)[-_ ]?jump|向前跳|上一组|previous 5 pages/iu;
+      const nextJump = /jump[-_ ]?(?:next|forward)|(?:next|forward)[-_ ]?jump|向后跳|下一组|next 5 pages/iu;
+      const jumpCandidates = innermost(candidates.filter(node => safePaginationTarget(node) &&
+        (prevJump.test(marker(node) + ' ' + labels(node)) || nextJump.test(marker(node) + ' ' + labels(node)) ||
+          /^\s*(?:\.{3}|…{1,3}|⋯{1,3}|[·•]{3})\s*$/u.test(text(node)))));
+      function jumpDirection(node) {
+        const description = marker(node) + ' ' + labels(node);
+        const previous = prevJump.test(description), next = nextJump.test(description);
+        const pages = labels(node).match(/(\d+)\s*(?:页|pages?)/iu)?.[1];
+        if (previous && next || pages && Number(pages) !== 5) return 0;
+        if (previous || next) return previous ? -1 : 1;
+        const before = numeric.filter(({ node: item }) => item.compareDocumentPosition(node) & 4).at(-1)?.number;
+        const after = numeric.find(({ node: item }) => node.compareDocumentPosition(item) & 4)?.number;
+        if (before === 1 && after > 2 && after <= current) return -1;
+        if (after === lastPage && before >= current && before + 1 < lastPage) return 1;
+        return 0;
+      }
+      const jump = jumpCandidates.filter(node => jumpDirection(node) === direction);
+      const jumpingTo = Math.max(1, Math.min(lastPage, current + direction * 5));
+      if (jump.length === 1 && toward(jumpingTo)) labelled.push({ node: jump[0], number: jumpingTo, strategy: "jump" });
+      const adjacent = direction > 0 ? nextButtons.filter(node => pager.contains(node)) : innermost(candidates.filter(node =>
+        safePaginationTarget(node) && (/^(上一页|Prev(?:ious)?(?: page)?|Go to previous page)$/iu.test(labels(node)) ||
+          /beast-core-pagination-prev\b|PGT_pagerItemPrev_|\bpagination[-_]+prev\b/iu.test(marker(node)))));
+      if (adjacent.length === 1) labelled.push({ node: adjacent[0], number: current + direction, strategy: direction > 0 ? "next" : "previous" });
+
+      labelled.sort((a, b) => Math.abs(targetPage - a.number) - Math.abs(targetPage - b.number));
+      const choice = labelled[0];
+      if (!choice) return { ok: false, code: "pagination-control", error: `未能核实前往第 ${targetPage} 页的分页控件。` };
+      choice.node.click();
+      return { ok: true, page: choice.number, targetPage, strategy: choice.strategy };
+    }
+    if (action === "inventory-next" || action === "inventory-first") {
+      if (!samePage) {
+        return { ok: false, code: "pager-changed",
+          error: `翻页前范围或页码变化（当前页 ${page}，共 ${rowTotal} 条，每页 ${size}）。` };
+      }
+      const desired = action === "inventory-first" ? 1 : page + 1;
+      const labelled = zone.flatMap(node => [...node.querySelectorAll(
+        'button,a,[role="button"],li,[data-testid="beast-core-pagination-item"],[class*="PGT_pagerItem_"]',
+      )]).filter(node => text(node) === String(desired) && safePaginationTarget(node));
+      const numbered = [...new Set(labelled)].filter(node => !labelled.some(other => other !== node && node.contains(other)));
+      const controls = action === "inventory-next" && nextButtons.length === 1 ? nextButtons : numbered;
+      if (controls.length !== 1) {
+        return { ok: false, code: "pagination-control",
+          error: `未能唯一核对第 ${desired} 页的分页按钮（下一页 ${nextButtons.length}，页码 ${numbered.length}）。` };
+      }
+      controls[0].click();
+      return { ok: true };
+    }
+    const more = nextButtons.length > 0 || Number.isInteger(page) && size > 0 && page * size < rowTotal;
+    let fullyRendered = false;
+    if (scroll && productTableRows.length && scroll.top <= 2 && expectedSkcs > 0 && mountedSkcs >= expectedSkcs) {
+      const first = productTableRows[0].getBoundingClientRect();
+      const last = productTableRows.at(-1).getBoundingClientRect();
+      const track = viewport.getBoundingClientRect();
+      // The scroll extent includes spacer elements when the grid only mounts a
+      // slice. Require data rows themselves to reach the bottom before skipping.
+      fullyRendered = first.height > 0 && last.height > 0 && first.top - track.top >= -2 && first.top - track.top <= 160 &&
+        last.bottom - track.top >= viewport.scrollHeight - 16;
+    }
+    return {
+      ok: true, records: productRows, empty: Boolean(emptyMessage), page, total: rowTotal, size,
+      more, allScope, selectedAll, allCount, liveCount, liveScope,
+      confirmedEmpty: Boolean(emptyMessage && exactTotal && rowTotal === 0 &&
+        (inventoryScope === "active" ? liveScope : selectedAll && allCount === 0)),
+      tableFound: Boolean(productBody), pageKey: inventoryKey, recordsKey, fullyRendered, scroll, warnings,
+      expectedSkcs, hiddenVariantRows, expandableGroupCount: expandable.length, visibility: document.visibilityState,
+      ...(viewportDiagnostic && { viewportDiagnostic }),
+    };
+  }
   if (action === "next-page") {
     if (!records.length || nextButtons.length !== 1 || expectedPageKey !== reportKey) {
       return { ok: false, code: "pager-changed", error: "未能验证当前表格的下一页，已停止翻页。" };
