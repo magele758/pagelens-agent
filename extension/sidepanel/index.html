@@ -798,6 +798,10 @@
                 <section id="block-cross-border-worker">
                   <h4>跨境 Bot 派单</h4>
                   <p class="status" role="status" data-cross-border="status">未连接</p>
+                  <label class="field">工作台地址（可选）
+                    <input type="url" data-cross-border="workbench" spellcheck="false" />
+                  </label>
+                  <p class="hint">填写与派单地址同源的工作台网址后，插件通过该网页的登录会话接单。留空时直接连接派单服务。</p>
                   <div data-cross-border="login">
                     <p class="hint">从跨境 Bot 获取设备配对码。连接后，插件执行该 Bot 派发的读取和已确认刊登任务。</p>
                     <label class="field">派单地址<input type="url" data-cross-border="url" spellcheck="false" placeholder="https://…/api/worker" /></label>
@@ -808,6 +812,7 @@
                     <button class="compact" type="button" data-cross-border="pair">配对</button>
                   </div>
                   <div class="row-btns" data-cross-border="controls" hidden>
+                    <button class="compact secondary" type="button" data-cross-border="save-workbench">保存连接方式</button>
                     <button class="compact" type="button" data-cross-border="poll">立即接收任务</button>
                     <button class="compact secondary" type="button" data-cross-border="disconnect">断开连接</button>
                   </div>

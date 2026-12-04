@@ -10,10 +10,11 @@ const journalKey = 'pl.crossBorderWorker.journal';
 const token = 'x'.repeat(43);
 const job = { id: 'test-task', action: 'collect', lease: 'test-lease' };
 const json = value => Response.json(value);
-const test2Origin = 'https://10.2.31.12:21006';
-const test2Worker = test2Origin + '/aipaas-cgw/ai-agent-node/api/worker';
-const test2Workbench = test2Origin + '/ai-shop-cross-country/#/ai-tools-kj-cross?view=tools&menu=market';
-const productionWorker = 'https://allinone.uban360.com/aipaas-cgw/ai-agent-node/api/worker';
+const workbenchOrigin = 'https://workbench.example:8443';
+const gatewayWorker = workbenchOrigin + '/gateway/api/worker';
+const workbenchUrl = workbenchOrigin + '/workspace/bot';
+const workbenchTab = workbenchUrl + '/?view=tools#/market';
+const directWorker = 'https://worker.example/api/worker';
 
 function fixture({ fetcher, execute, focusTab, now } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
@@ -85,59 +86,63 @@ test('an idle worker coalesces alarm and manual polls, then drains the queue aft
   assert.equal(instance.timer.delay, 500);
 });
 
-test('Test2 gateway pairing uses the browser session and polling sends its Worker token only in the body', async () => {
+test('configured gateway pairing uses the browser session and polling sends its Worker token only in the body', async () => {
   const requests = [];
   const instance = fixture({
-    fetcher: async (url, options) => {
-      requests.push({ url, credentials: options.credentials, redirect: options.redirect, headers: options.headers, body: options.body });
+    fetcher: async (url, options, transport) => {
+      requests.push({ url, workbenchUrl: transport.workbenchUrl, credentials: options.credentials,
+        redirect: options.redirect, headers: options.headers, body: options.body });
       return url.endsWith('/pair') ? json({ token, deviceId: 'device' }) : json({ task: null });
     },
   });
   delete instance.state[configKey];
   await instance.worker.manage({
-    type: 'pl.crossBorder.pair', url: test2Worker, code: 'sample-pair-code', name: 'Chrome',
+    type: 'pl.crossBorder.pair', url: gatewayWorker, code: 'sample-pair-code', name: 'Chrome',
+    workbenchUrl: workbenchUrl + '?view=tools#/market',
   });
   await instance.worker.tick();
+  assert.equal(instance.state[configKey].workbenchUrl, workbenchUrl);
   assert.deepEqual(requests, [
     {
-      url: test2Worker + '/pair', credentials: 'include', redirect: 'error',
+      url: gatewayWorker + '/pair', workbenchUrl, credentials: 'include', redirect: 'error',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ code: 'sample-pair-code', deviceName: 'Chrome' }),
     },
     {
-      url: test2Worker + '/next', credentials: 'include', redirect: 'error',
+      url: gatewayWorker + '/next', workbenchUrl, credentials: 'include', redirect: 'error',
       headers: { 'Content-Type': 'application/x-kj-worker+json' },
       body: token + '\n' + JSON.stringify({ waitMs: 18000 }),
     },
   ]);
 });
 
-test('the production gateway retains the original bearer protocol', async () => {
+test('an unconfigured worker retains the original bearer protocol', async () => {
   const instance = fixture({ fetcher: async (url, options) => {
-    assert.equal(url, productionWorker + '/next');
+    assert.equal(url, directWorker + '/next');
     assert.equal(options.credentials, 'omit');
     assert.deepEqual(options.headers, { 'Content-Type': 'application/json', Authorization: 'Bearer ' + token });
     assert.deepEqual(JSON.parse(options.body), { waitMs: 18000 });
     return json({ task: null });
   } });
-  instance.state[configKey].base = productionWorker;
+  instance.state[configKey].base = directWorker;
   await instance.worker.tick();
   assert.equal(instance.timer.delay, 500);
 });
 
-test('Test2 relays pair and poll through the exact workbench origin', async () => {
+test('the relay posts through the configured workbench origin and exact page', async () => {
   const relayed = [];
-  const portMismatch = test2Workbench.replace(':21006', ':21009');
-  let currentLocation = test2Workbench;
+  const portMismatch = workbenchTab.replace(':8443', ':8444');
+  const nestedPage = workbenchUrl + '/other';
+  let currentLocation = workbenchTab;
   const api = {
     tabs: {
       async query() {
         return [
           { id: 10, url: portMismatch, active: true, status: 'complete' },
-          { id: 11, url: test2Origin + '/login', active: true, status: 'complete' },
-          { id: 14, url: test2Workbench, active: true, incognito: true },
-          { id: 15, url: test2Workbench, active: true, pendingUrl: 'https://example.com/' },
-          { id: 12, url: test2Workbench, active: true, status: 'complete' },
+          { id: 11, url: nestedPage, active: true, status: 'complete' },
+          { id: 14, url: workbenchTab, active: true, incognito: true },
+          { id: 15, url: workbenchTab, active: true, pendingUrl: 'https://other.example/' },
+          { id: 12, url: workbenchTab, active: true, status: 'complete' },
         ];
       },
     },
@@ -155,7 +160,7 @@ test('Test2 relays pair and poll through the exact workbench origin', async () =
           clearTimeout,
           async fetch(path, request) {
             relayed.push({
-              url: new URL(path, test2Workbench).href,
+              url: new URL(path, workbenchTab).href,
               method: request.method,
               credentials: request.credentials,
               redirect: request.redirect,
@@ -169,32 +174,35 @@ test('Test2 relays pair and poll through the exact workbench origin', async () =
       },
     },
   };
-  const fetchWorker = createWorkerFetcher(api, () => assert.fail('Test2 request left the workbench'));
+  const fetchWorker = createWorkerFetcher(api, () => assert.fail('The configured request left the workbench'));
+  const transport = { workbenchUrl, timeout: 24_000 };
   for (const [route, contentType, body] of [
     ['pair', 'application/json', '{"code":"sample-pair-code","deviceName":"Chrome"}'],
     ['next', 'application/x-kj-worker+json', token + '\n{"waitMs":18000}'],
   ]) {
     const request = { method: 'POST', headers: { 'Content-Type': contentType }, body,
       signal: new AbortController().signal };
-    const response = await fetchWorker(test2Worker + '/' + route, request, 24_000);
+    const response = await fetchWorker(gatewayWorker + '/' + route, request, transport);
     assert.deepEqual(await response.json(), { task: null });
     assert.deepEqual(relayed.at(-1), {
-      url: test2Worker + '/' + route, method: 'POST', credentials: 'same-origin',
+      url: gatewayWorker + '/' + route, method: 'POST', credentials: 'same-origin',
       redirect: 'error', contentType, body,
     });
   }
   assert.equal(relayed.length, 2);
-  currentLocation = portMismatch;
-  await assert.rejects(fetchWorker(test2Worker + '/pair', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
-    signal: new AbortController().signal,
-  }, 12_000), /测.?2|工作台/u);
+  for (const location of [portMismatch, nestedPage]) {
+    currentLocation = location;
+    await assert.rejects(fetchWorker(gatewayWorker + '/pair', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+      signal: new AbortController().signal,
+    }, transport), /工作台/u);
+  }
   assert.equal(relayed.length, 2);
 });
 
-test('Test2 requires a workbench tab and other environments retain the direct transport', async () => {
+test('the configured relay requires its workbench tab and is opt-in for the same worker address', async () => {
   const api = {
-    tabs: { query: async () => [{ id: 1, url: test2Origin + '/login', status: 'complete' }] },
+    tabs: { query: async () => [{ id: 1, url: workbenchOrigin + '/login', status: 'complete' }] },
     scripting: { executeScript: async () => assert.fail('An unrelated tab must not receive Worker data') },
   };
   const directRequests = [];
@@ -204,22 +212,54 @@ test('Test2 requires a workbench tab and other environments retain the direct tr
   });
   const options = { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
     signal: new AbortController().signal };
-  await assert.rejects(fetchWorker(test2Worker + '/pair', options, 12_000), /测.?2|工作台/u);
-  await assert.rejects(fetchWorker(test2Worker + '/unknown', options, 12_000), /未知/u);
+  const url = gatewayWorker + '/pair';
+  const transport = { workbenchUrl, timeout: 12_000 };
+  await assert.rejects(fetchWorker(url, options, transport), /工作台/u);
+  await assert.rejects(fetchWorker(gatewayWorker + '/unknown', options, transport), /未知/u);
   assert.deepEqual(directRequests, []);
-  const url = productionWorker + '/pair';
-  assert.deepEqual(await (await fetchWorker(url, options, 12_000)).json(), { task: null });
+  assert.deepEqual(await (await fetchWorker(url, options, { timeout: 12_000 })).json(), { task: null });
   assert.deepEqual(directRequests, [{ url, options }]);
+});
+
+test('the worker rejects a cross-origin workbench before pairing', async () => {
+  const instance = fixture({
+    fetcher: () => assert.fail('The worker sent the pairing code for an invalid workbench'),
+  });
+  delete instance.state[configKey];
+  await assert.rejects(instance.worker.manage({
+    type: 'pl.crossBorder.pair', url: gatewayWorker, code: 'sample-pair-code', name: 'Chrome',
+    workbenchUrl: 'https://other.example/workspace/bot',
+  }), /工作台/u);
+  assert.equal(instance.state[configKey], undefined);
+});
+
+test('updating a connected workbench keeps the device credentials and uses the new page on the next poll', async () => {
+  const polls = [];
+  const instance = fixture({ fetcher: async (url, options, transport) => {
+    assert.equal(url, gatewayWorker + '/next');
+    polls.push({ body: options.body, workbenchUrl: transport.workbenchUrl });
+    return json({ task: null });
+  } });
+  const connection = { base: gatewayWorker, deviceId: 'existing-device', name: 'Chrome', token,
+    mediaOrigins: ['https://images.example'], workbenchUrl };
+  instance.state[configKey] = { ...connection };
+  const nextPage = workbenchOrigin + '/workspace/other';
+  await instance.worker.manage({
+    type: 'pl.crossBorder.configure-workbench', workbenchUrl: nextPage + '?view=tasks#latest',
+  });
+  await instance.worker.tick();
+  assert.deepEqual(instance.state[configKey], { ...connection, workbenchUrl: nextPage });
+  assert.deepEqual(polls, [{ body: token + '\n' + JSON.stringify({ waitMs: 18000 }), workbenchUrl: nextPage }]);
 });
 
 test('only the gateway login failure asks the user to log into the workbench', async () => {
   for (const [body, expected] of [
-    [{ code: -702, msg: 'token校验失败' }, '请先在当前 Chrome 登录测 2 跨境工作台。'],
-    [{ code: -702, msg: 'token不存在' }, '请先在当前 Chrome 登录测 2 跨境工作台。'],
+    [{ code: -702, msg: 'token校验失败' }, '请先在当前 Chrome 登录已配置的工作台。'],
+    [{ code: -702, msg: 'token不存在' }, '请先在当前 Chrome 登录已配置的工作台。'],
     [{ error: '插件凭据缺失。' }, '任务服务请求失败（HTTP 401）。'],
   ]) {
     const instance = fixture({ fetcher: async () => Response.json(body, { status: 401 }) });
-    instance.state[configKey].base = test2Worker;
+    Object.assign(instance.state[configKey], { base: gatewayWorker, workbenchUrl });
     await instance.worker.tick();
     assert.equal(instance.state[statusKey].message, expected);
   }

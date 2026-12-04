@@ -182,7 +182,7 @@ try {
     assert.equal(assertLoopbackEndpoint("http://[::1]:37070"), "http://[::1]:37070");
 
     const badUrls = [
-      "http://192.168.1.5:37070",
+      "http://192.0.2.5:37070",
       "http://0.0.0.0:37070",
       "https://evil.example.com",
       "http://127.0.0.1.evil.com:37070",
@@ -785,7 +785,7 @@ try {
     // Non-loopback KUNLUN_URL rejected with INVALID_ENDPOINT.
     const badOpc = createOpcZoomAdapter({
       binResolver: { resolve: () => null },
-      env: { KUNLUN_URL: "http://10.0.0.5:9000" },
+      env: { KUNLUN_URL: "http://192.0.2.5:9000" },
     });
     await assert.rejects(
       () => badOpc.probe(),
