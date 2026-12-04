@@ -1,6 +1,7 @@
 import { originPatternFromUrl } from '../../lib/optional-permissions.js';
 import { workerEndpoint } from './worker.js';
 import { normalizeMediaOrigins } from './media.js';
+import { workbenchEndpoint } from './worker-transport.js';
 
 const sellerOrigins = {
   fangguo: ['https://fangguo.com/*'],
@@ -23,6 +24,8 @@ const stateLabel = {
 export function bindCrossBorderWorkerPanel(root, api = chrome) {
   if (!root) return;
   const get = key => root.querySelector('[data-cross-border="' + key + '"]');
+  const workbench = get('workbench');
+  let savedWorkbench = '';
   const send = async (name, fields) => {
     const answer = await api.runtime.sendMessage({ type: 'pl.crossBorder.' + name, ...fields });
     if (!answer?.ok) throw Error(answer?.error || '插件任务服务未响应。');
@@ -34,6 +37,11 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
       : '未连接';
     get('login').hidden = data.paired;
     get('controls').hidden = !data.paired;
+    const value = data.workbenchUrl || '';
+    if (value !== savedWorkbench) {
+      savedWorkbench = value;
+      workbench.value = value;
+    }
   };
   const sync = () => send('status').then(paint, error => { get('status').textContent = error.message; });
   const connect = get('pair');
@@ -42,16 +50,27 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     connect.disabled = true;
     try {
       const url = workerEndpoint(get('url').value.trim());
+      const workbenchUrl = workbenchEndpoint(workbench.value, url);
       const media = normalizeMediaOrigins(get('media').value);
       const origins = media.map(originPatternFromUrl);
+      if (workbenchUrl) origins.push(originPatternFromUrl(workbenchUrl));
       if (origins.length && api.permissions?.request && !await api.permissions.request({ origins }))
-        throw Error('尚未允许读取这些素材站点。');
+        throw Error('尚未允许访问工作台或素材站点。');
       await send('pair', { url, code: get('code').value,
-        name: get('name').value, mediaOrigins: get('media').value });
+        name: get('name').value, mediaOrigins: get('media').value, workbenchUrl });
       get('code').value = '';
       await sync();
     } catch (error) { get('status').textContent = error.message; }
     finally { connect.disabled = false; }
+  });
+  const saveWorkbench = get('save-workbench');
+  saveWorkbench.addEventListener('click', async () => {
+    saveWorkbench.disabled = true;
+    try {
+      await send('configure-workbench', { workbenchUrl: workbench.value });
+      await sync();
+    } catch (error) { get('status').textContent = error.message; }
+    finally { saveWorkbench.disabled = false; }
   });
   for (const button of root.querySelectorAll('[data-cross-border-access]')) {
     button.addEventListener('click', async () => {

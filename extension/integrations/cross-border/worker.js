@@ -1,5 +1,5 @@
 import { normalizeMediaOrigins } from './media.js';
-import { CGW_WORKER_CONTENT_TYPE, createWorkerFetcher, gatewayWorkerBody, usesTest2Session } from './worker-transport.js';
+import { CGW_WORKER_CONTENT_TYPE, createWorkerFetcher, gatewayWorkerBody, workbenchEndpoint } from './worker-transport.js';
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
@@ -43,24 +43,23 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     retryTimer = undefined;
   }
 
-  async function post(base, route, body, token, { timeout = 12000, signal } = {}) {
+  async function post({ base, token, workbenchUrl }, route, body, { timeout = 12000, signal } = {}) {
     const deadline = AbortSignal.timeout(timeout);
-    const test2Session = usesTest2Session(base);
-    const test2Token = test2Session && token;
+    const gatewayToken = workbenchUrl && token;
     const response = await fetcher(base + '/' + route, {
-      method: 'POST', credentials: test2Session ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
+      method: 'POST', credentials: workbenchUrl ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
       headers: {
-        'Content-Type': test2Token ? CGW_WORKER_CONTENT_TYPE : 'application/json',
-        ...(!test2Session && token && { Authorization: 'Bearer ' + token }),
+        'Content-Type': gatewayToken ? CGW_WORKER_CONTENT_TYPE : 'application/json',
+        ...(!workbenchUrl && token && { Authorization: 'Bearer ' + token }),
       },
-      body: test2Token ? gatewayWorkerBody(token, body) : JSON.stringify(body),
+      body: gatewayToken ? gatewayWorkerBody(token, body) : JSON.stringify(body),
       signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
-    }, timeout);
+    }, { workbenchUrl, timeout });
     if (!response.ok) {
       let message = '任务服务请求失败（HTTP ' + response.status + '）。';
-      if (test2Session && response.status === 401) {
+      if (workbenchUrl && response.status === 401) {
         const error = await response.json().catch(() => null);
-        if (String(error?.code) === '-702') message = '请先在当前 Chrome 登录测 2 跨境工作台。';
+        if (String(error?.code) === '-702') message = '请先在当前 Chrome 登录已配置的工作台。';
       }
       throw Object.assign(new Error(message), { status: response.status });
     }
@@ -69,7 +68,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 
   async function complete(config, entry) {
     try {
-      await post(config.base, 'complete', { id: entry.id, lease: entry.lease, result: entry.result }, config.token);
+      await post(config, 'complete', { id: entry.id, lease: entry.lease, result: entry.result });
     } catch (error) {
       if (![404, 409, 410].includes(error.status)) throw error;
       // Stale work has already been reconciled by the task service.
@@ -84,7 +83,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
   async function nextTask(config, signal) {
     if (now() >= legacyUntil) {
       try {
-        return await post(config.base, 'next', { waitMs: nextWaitMs }, config.token,
+        return await post(config, 'next', { waitMs: nextWaitMs },
           { timeout: nextRequestTimeout, signal });
       } catch (error) {
         if (error?.status !== 400) throw error;
@@ -92,7 +91,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         legacyUntil = now() + 5 * 60 * 1000;
       }
     }
-    return post(config.base, 'next', {}, config.token, { signal });
+    return post(config, 'next', {}, { signal });
   }
 
   async function receive(signal) {
@@ -125,7 +124,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     const controller = new AbortController();
     let renewing = Promise.resolve();
     const renew = interval(() => {
-      renewing = renewing.then(() => post(config.base, 'renew', { id: task.id, lease: task.lease }, config.token))
+      renewing = renewing.then(() => post(config, 'renew', { id: task.id, lease: task.lease }))
         .catch(() => controller.abort(new Error('任务租约无法续期。')));
     }, 30000);
     const supportsProgress = progressActions.has(task.action);
@@ -137,7 +136,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     let pending = 0;
     let reporting = Promise.resolve();
     const isActiveTab = target => progressActive && !controller.signal.aborted && tabId === target;
-    const sendProgress = body => post(config.base, 'progress', { ...leaseBody, ...body }, config.token,
+    const sendProgress = body => post(config, 'progress', { ...leaseBody, ...body },
       { timeout: progressTimeoutMs, signal: controller.signal });
     function syncProgress(progress) {
       if (!progressAvailable || !progressActive) return Promise.resolve();
@@ -219,18 +218,20 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return running;
   }
 
-  async function manage({ type, url, code, name, mediaOrigins }) {
+  async function manage({ type, url, code, name, mediaOrigins, workbenchUrl }) {
     if (type === 'pl.crossBorder.status') {
       const state = await current();
       const config = state[CONFIG];
-      return { paired: Boolean(config), name: config?.name, ...(state[STATUS] || {}), campaignImportMode: "independent-sites" };
+      return { paired: Boolean(config), name: config?.name, workbenchUrl: config?.workbenchUrl,
+        ...(state[STATUS] || {}), campaignImportMode: "independent-sites" };
     }
     if (type === 'pl.crossBorder.poll') {
       void tick();
       return { queued: true };
     }
     const disconnect = type === 'pl.crossBorder.disconnect';
-    if (!disconnect && type !== 'pl.crossBorder.pair') throw new Error('未知的派单设置。');
+    const configureWorkbench = type === 'pl.crossBorder.configure-workbench';
+    if (!disconnect && !configureWorkbench && type !== 'pl.crossBorder.pair') throw new Error('未知的派单设置。');
     if (pairing || running && !receiving) throw new Error('请等待当前插件任务结束。');
     pairing = true;
     cancelRetry();
@@ -244,15 +245,23 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         connected = false;
         return { paired: false };
       }
+      if (configureWorkbench) {
+        const config = (await current())[CONFIG];
+        if (!config) throw new Error('请先连接派单服务。');
+        await storage.set({ [CONFIG]: { ...config, workbenchUrl: workbenchEndpoint(workbenchUrl, config.base) } });
+        await record(config, { status: 'paired' });
+        return { paired: true };
+      }
       const base = workerEndpoint(url);
       const origins = normalizeMediaOrigins(mediaOrigins);
       const deviceName = String(name || '').trim().slice(0, 60);
       if (!deviceName || typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,160}$/u.test(code.trim())) {
         throw new Error('请填写 Bot 提供的配对码和设备名称。');
       }
-      const { token, deviceId } = await post(base, 'pair', { code: code.trim(), deviceName });
+      const connection = { base, workbenchUrl: workbenchEndpoint(workbenchUrl, base) };
+      const { token, deviceId } = await post(connection, 'pair', { code: code.trim(), deviceName });
       if (!tokenFormat.test(token || '') || typeof deviceId !== 'string' || !deviceId) throw new Error('配对响应无效。');
-      const config = { base, name: deviceName, deviceId, token, mediaOrigins: origins };
+      const config = { ...connection, name: deviceName, deviceId, token, mediaOrigins: origins };
       await storage.remove(JOURNAL);
       await storage.set({ [CONFIG]: config });
       await record(config, { status: 'paired' });
