@@ -1,5 +1,6 @@
 import { originPatternFromUrl } from '../../lib/optional-permissions.js';
 import { workerEndpoint } from './worker.js';
+import { usesGatewaySession } from './worker-transport.js';
 import { normalizeMediaOrigins } from './media.js';
 
 const sellerOrigins = {
@@ -43,9 +44,12 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     try {
       const url = workerEndpoint(get('url').value.trim());
       const media = normalizeMediaOrigins(get('media').value);
-      const origins = media.map(originPatternFromUrl);
+      const origins = [...new Set([
+        ...(usesGatewaySession(url) ? [originPatternFromUrl(url)] : []),
+        ...media.map(originPatternFromUrl),
+      ])];
       if (origins.length && api.permissions?.request && !await api.permissions.request({ origins }))
-        throw Error('尚未允许读取这些素材站点。');
+        throw Error('尚未允许访问派单或素材站点。');
       await send('pair', { url, code: get('code').value,
         name: get('name').value, mediaOrigins: get('media').value });
       get('code').value = '';
