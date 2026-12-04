@@ -1,4 +1,5 @@
 import { normalizeMediaOrigins } from './media.js';
+import { CGW_WORKER_CONTENT_TYPE, createWorkerFetcher, gatewayWorkerBody, usesTest2Session } from './worker-transport.js';
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
@@ -44,13 +45,25 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 
   async function post(base, route, body, token, { timeout = 12000, signal } = {}) {
     const deadline = AbortSignal.timeout(timeout);
+    const test2Session = usesTest2Session(base);
+    const test2Token = test2Session && token;
     const response = await fetcher(base + '/' + route, {
-      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
-      body: JSON.stringify(body),
+      method: 'POST', credentials: test2Session ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
+      headers: {
+        'Content-Type': test2Token ? CGW_WORKER_CONTENT_TYPE : 'application/json',
+        ...(!test2Session && token && { Authorization: 'Bearer ' + token }),
+      },
+      body: test2Token ? gatewayWorkerBody(token, body) : JSON.stringify(body),
       signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
-    });
-    if (!response.ok) throw Object.assign(new Error('任务服务请求失败（HTTP ' + response.status + '）。'), { status: response.status });
+    }, timeout);
+    if (!response.ok) {
+      let message = '任务服务请求失败（HTTP ' + response.status + '）。';
+      if (test2Session && response.status === 401) {
+        const error = await response.json().catch(() => null);
+        if (String(error?.code) === '-702') message = '请先在当前 Chrome 登录测 2 跨境工作台。';
+      }
+      throw Object.assign(new Error(message), { status: response.status });
+    }
     return response.json();
   }
 
@@ -262,7 +275,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 
 export function installCrossBorderWorker({ api = chrome, execute }) {
   const worker = createCrossBorderWorker({
-    storage: api.storage.local, execute,
+    storage: api.storage.local, fetcher: createWorkerFetcher(api), execute,
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
     setAlarm: async () => {
       if (!await api.alarms.get(WORKER_ALARM)) await api.alarms.create(WORKER_ALARM, { periodInMinutes: 1 });
