@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { materializeProduct } from './media.js';
 import { createCrossBorderWorker, focusTemuTaskTab } from './worker.js';
 
 const configKey = 'pl.crossBorderWorker.connection';
@@ -8,6 +9,8 @@ const journalKey = 'pl.crossBorderWorker.journal';
 const token = 'x'.repeat(43);
 const job = { id: 'test-task', action: 'collect', lease: 'test-lease' };
 const json = value => Response.json(value);
+const gatewayOrigin = 'https://test.example:21006';
+const gatewayWorker = gatewayOrigin + '/aipaas-cgw/ai-agent-node/api/worker';
 
 function fixture({ fetcher, execute, focusTab, now } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
@@ -46,6 +49,7 @@ test('an idle worker coalesces alarm and manual polls, then drains the queue aft
     fetcher: async (url, options) => {
       requests.push(JSON.parse(options.body));
       assert.equal(options.headers.Authorization, 'Bearer ' + token);
+      assert.equal(options.credentials, 'omit');
       if (url.endsWith('/next')) {
         if (requests.length > 1) return json({ task: null });
         pollStarted();
@@ -77,6 +81,88 @@ test('an idle worker coalesces alarm and manual polls, then drains the queue aft
   instance.timer.run();
   await instance.worker.tick();
   assert.equal(instance.timer.delay, 500);
+});
+
+test('gateway pairing uses the browser session and polling sends its Worker token only in the body', async () => {
+  const requests = [];
+  const instance = fixture({
+    fetcher: async (url, options) => {
+      requests.push({ url, credentials: options.credentials, redirect: options.redirect, headers: options.headers, body: options.body });
+      return url.endsWith('/pair') ? json({ token, deviceId: 'device' }) : json({ task: null });
+    },
+  });
+  delete instance.state[configKey];
+  await instance.worker.manage({
+    type: 'pl.crossBorder.pair', url: gatewayWorker, code: 'sample-pair-code', name: 'Chrome',
+  });
+  await instance.worker.tick();
+  assert.deepEqual(requests, [
+    {
+      url: gatewayWorker + '/pair', credentials: 'include', redirect: 'error',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ code: 'sample-pair-code', deviceName: 'Chrome' }),
+    },
+    {
+      url: gatewayWorker + '/next', credentials: 'include', redirect: 'error',
+      headers: { 'Content-Type': 'application/x-kj-worker+json' },
+      body: token + '\n' + JSON.stringify({ waitMs: 18000 }),
+    },
+  ]);
+});
+
+test('only the gateway login failure asks the user to log into the workbench', async () => {
+  for (const [body, expected] of [
+    [{ code: -702, msg: 'token校验失败' }, '请先在当前 Chrome 登录派单地址所属的跨境工作台，再接收任务。'],
+    [{ code: -702, msg: 'token不存在' }, '请先在当前 Chrome 登录派单地址所属的跨境工作台，再接收任务。'],
+    [{ error: '插件凭据缺失。' }, '任务服务请求失败（HTTP 401）。'],
+  ]) {
+    const instance = fixture({ fetcher: async () => Response.json(body, { status: 401 }) });
+    instance.state[configKey].base = gatewayWorker;
+    await instance.worker.tick();
+    assert.equal(instance.state[statusKey].message, expected);
+  }
+});
+
+test('gateway media uses a fixed URL and body token while legacy and ordinary images use anonymous GET', async () => {
+  const mediaPath = '/media/' + token + '/0.jpg';
+  const requests = [];
+  const plainImages = [
+    gatewayOrigin + '/ai-shop-cross-country/api/worker' + mediaPath,
+    gatewayOrigin + '/images/main.jpg',
+    'https://assets.example/main.jpg',
+  ];
+  const context = {
+    signal: new AbortController().signal,
+    workerBase: gatewayWorker,
+    workerOrigin: gatewayOrigin,
+    mediaOrigins: ['https://assets.example'],
+    fetcher: async (url, options) => {
+      const { signal, cache, ...request } = options;
+      requests.push({ url, ...request });
+      return new Response(new Uint8Array([255, 216, 255, 1]));
+    },
+    fs: async (action, input) => {
+      if (action === 'openCrossBorderMedia') return { root: '/tmp', folder: 'gateway-media' };
+      if (action === 'writeHostedFile') return { offset: input.offset + Buffer.from(input.data, 'base64').byteLength };
+      return {};
+    },
+  };
+  const staged = await materializeProduct({ mainImages: [gatewayWorker + mediaPath, ...plainImages] }, context);
+  await staged.release();
+  assert.deepEqual(requests, [
+    {
+      url: gatewayWorker + '/media', credentials: 'include', redirect: 'error', method: 'POST',
+      headers: { 'Content-Type': 'application/x-kj-worker+json' },
+      body: token + '\n' + JSON.stringify({ index: 0 }),
+    },
+    ...plainImages.map(url => ({ url, credentials: 'omit', redirect: 'error' })),
+  ]);
+  requests.length = 0;
+  for (const url of [gatewayWorker + mediaPath + '?other=1', gatewayWorker + '/media/not-signed/0.jpg',
+    gatewayWorker.replace(gatewayOrigin, 'https://assets.example') + mediaPath]) {
+    await assert.rejects(materializeProduct({ mainImages: [url] }, context), /派单素材链接无效或与当前工作台不匹配/u);
+  }
+  assert.equal(requests.length, 0);
 });
 
 test('disconnect cancels an idle request and its retries but preserves the running-task guard', async () => {

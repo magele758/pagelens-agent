@@ -1,4 +1,5 @@
 import { normalizeMediaOrigins } from './media.js';
+import { CGW_WORKER_CONTENT_TYPE, gatewayWorkerBody, usesGatewaySession } from './worker-transport.js';
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
@@ -46,13 +47,26 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 
   async function post(base, route, body, token, { timeout = 12000, signal } = {}) {
     const deadline = AbortSignal.timeout(timeout);
+    const gatewaySession = usesGatewaySession(base);
+    const gatewayToken = gatewaySession && token;
     const response = await fetcher(base + '/' + route, {
-      method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
-      headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }) },
-      body: JSON.stringify(body),
+      method: 'POST', credentials: gatewaySession ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
+      headers: {
+        'Content-Type': gatewayToken ? CGW_WORKER_CONTENT_TYPE : 'application/json',
+        ...(!gatewaySession && token && { Authorization: 'Bearer ' + token }),
+      },
+      body: gatewayToken ? gatewayWorkerBody(token, body) : JSON.stringify(body),
       signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     });
-    if (!response.ok) throw Object.assign(new Error('任务服务请求失败（HTTP ' + response.status + '）。'), { status: response.status });
+    if (!response.ok) {
+      let message = '任务服务请求失败（HTTP ' + response.status + '）。';
+      if (gatewaySession && response.status === 401) {
+        const error = await response.json().catch(() => null);
+        if (String(error?.code) === '-702')
+          message = '请先在当前 Chrome 登录派单地址所属的跨境工作台，再接收任务。';
+      }
+      throw Object.assign(new Error(message), { status: response.status });
+    }
     return response.json();
   }
 
@@ -157,7 +171,8 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     }, focusPollMs) : undefined;
     let result;
     try {
-      result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins, workerOrigin: new URL(config.base).origin,
+      result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins,
+        workerOrigin: new URL(config.base).origin, workerBase: config.base,
         ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
           uploadInventory: fields => post(config.base, 'inventory-snapshot', { ...fields, ...leaseBody }, config.token,
             { signal: controller.signal }),

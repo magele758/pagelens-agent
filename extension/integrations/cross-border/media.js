@@ -1,9 +1,12 @@
 import { hostedFs } from '../../flows/temu/hosted/output.js';
+import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, gatewayWorkerBody, usesGatewaySession } from './worker-transport.js';
 
 const MAX_ASSET = 8 * 1024 * 1024;
 const MAX_TOTAL = 48 * 1024 * 1024;
 const MAX_COUNT = 24;
 const WORKER_MEDIA_PATH = /^\/api\/worker\/media\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_-]{1,100}\.jpg$/u;
+const GATEWAY_MEDIA_PREFIX = CGW_NODE_PATH + '/api/worker/media/';
+const GATEWAY_MEDIA_REFERENCE = /^([A-Za-z0-9_-]{43})\/(\d{1,2})\.jpg$/u;
 
 function isLoopbackWorkerMedia(url, workerOrigin) {
   return url.protocol === 'http:' && url.origin === workerOrigin &&
@@ -34,10 +37,11 @@ function extension(bytes) {
   throw Error('素材格式无法识别，须为 PNG、JPEG 或 WebP。');
 }
 
-async function readImage(url, limit, signal, fetcher) {
+async function readImage(url, request, limit, signal, fetcher) {
   const response = await fetcher(url, {
+    ...request,
     signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
-    credentials: 'omit', redirect: 'error', cache: 'no-store',
+    redirect: 'error', cache: 'no-store',
   });
   if (!response.ok || !response.body || Number(response.headers.get('Content-Length')) > limit) {
     throw Error('素材下载失败或超出大小限制。');
@@ -63,9 +67,10 @@ async function readImage(url, limit, signal, fetcher) {
   return bytes;
 }
 
-export async function materializeProduct(raw, { signal, mediaOrigins, workerOrigin, fs = hostedFs,
+export async function materializeProduct(raw, { signal, mediaOrigins, workerOrigin, workerBase, fs = hostedFs,
     fetcher = fetch } = {}) {
   const allowed = new Set([...(mediaOrigins || []), workerOrigin]);
+  const gatewayOrigin = workerBase && usesGatewaySession(workerBase) ? new URL(workerBase).origin : undefined;
   let work;
   const batchId = crypto.randomUUID();
   const files = new Map();
@@ -81,7 +86,20 @@ export async function materializeProduct(raw, { signal, mediaOrigins, workerOrig
     }
     if (files.has(url.href)) return files.get(url.href);
     if (files.size >= MAX_COUNT || total >= MAX_TOTAL) throw Error('商品素材超出数量或总大小限制。');
-    const bytes = await readImage(url.href, Math.min(MAX_ASSET, MAX_TOTAL - total), signal, fetcher);
+    let downloadUrl = url.href;
+    let request = { credentials: 'omit' };
+    if (url.pathname.startsWith(GATEWAY_MEDIA_PREFIX)) {
+      const reference = GATEWAY_MEDIA_REFERENCE.exec(url.pathname.slice(GATEWAY_MEDIA_PREFIX.length));
+      if (!reference || url.origin !== gatewayOrigin || url.href !== url.origin + url.pathname)
+        throw Error('派单素材链接无效或与当前工作台不匹配。');
+      downloadUrl = workerBase + '/media';
+      request = {
+        method: 'POST', credentials: 'include',
+        headers: { 'Content-Type': CGW_WORKER_CONTENT_TYPE },
+        body: gatewayWorkerBody(reference[1], { index: Number(reference[2]) }),
+      };
+    }
+    const bytes = await readImage(downloadUrl, request, Math.min(MAX_ASSET, MAX_TOTAL - total), signal, fetcher);
     const index = files.size + 1;
     // Temu's material library shows basenames across products and browser tabs.
     const name = `${batchId}-${index}.${extension(bytes)}`;
