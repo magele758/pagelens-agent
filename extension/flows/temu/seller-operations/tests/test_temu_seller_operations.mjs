@@ -87,6 +87,25 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
   const seek = (targetPage, extras) => read(goods, "products", { ...scope, action: "inventory-seek",
     targetPage, expectedPageKey: read(goods, "products", scope).pageKey, ...extras });
   pager(1, '<li>1</li><li>2</li><li>3</li><li>4</li><li>5</li><li data-control="forward">•••</li><li>221</li>');
+  const ready = read(goods, "products", scope);
+  const spinner = document.createElement("div");
+  document.querySelector("main").append(spinner);
+  for (const name of ["beast-core-loading", "beast-core-spin"]) {
+    spinner.dataset.testid = name;
+    for (const action of ["read", "inventory-scroll", "inventory-viewport", "inventory-seek"]) {
+      const result = read(goods, "products", {
+        ...scope, action, expectedPageKey: ready.pageKey, scrollTop: 100, targetPage: 2,
+      });
+      assert.equal(result.code, "loading");
+      assert.equal(result.records, undefined, "Rows below the loading overlay are stale");
+    }
+  }
+  assert.deepEqual(clicks, []);
+  spinner.hidden = true;
+  assert.equal(read(goods, "products", scope).ok, true);
+  document.querySelector("main").setAttribute("aria-busy", "true");
+  assert.equal(read(goods, "products", scope).code, "loading");
+  document.querySelector("main").removeAttribute("aria-busy");
   assert.deepEqual(seek(11), { ok: true, page: 6, targetPage: 11, strategy: "jump" });
   assert.deepEqual(seek(4), { ok: true, page: 4, targetPage: 4, strategy: "number" });
   assert.equal(seek(4, { expectedPageKey: "stale" }).code, "pager-changed");

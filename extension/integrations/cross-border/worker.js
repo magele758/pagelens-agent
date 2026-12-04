@@ -12,7 +12,9 @@ const retryMaxMs = 60000;
 const legacyRetryMs = 5000;
 const focusPollMs = 2000;
 const progressTimeoutMs = 2400;
-const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory']);
+const mutatingActions = new Set(['list', 'temu_seller_support', 'temu_seller_support_batch']);
+const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory', 'temu_listing_review',
+  'temu_seller_support', 'temu_seller_support_batch']);
 
 export function workerEndpoint(input) {
   const url = new URL(input);
@@ -90,9 +92,9 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     if (previous?.deviceId === config.deviceId) {
       receiving = undefined;
       // A worker process may be stopped during a browser operation. Recover only
-      // the receipt; never repeat a listing whose click may already have happened.
-      const result = previous.result || (previous.action === 'list'
-        ? { status: 'submission_unknown', message: '插件在刊登期间重启，请按货号核对平台记录。' }
+      // the receipt when a final click may already have happened.
+      const result = previous.result || (mutatingActions.has(previous.action)
+        ? { status: 'submission_unknown', message: '插件在操作期间重启，请核对 Temu 操作回执。' }
         : { status: 'failed', message: '插件在读取期间重启，请重新派发读取任务。' });
       await complete(config, { ...previous, result });
       return 0;
@@ -156,9 +158,13 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     let result;
     try {
       result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins, workerOrigin: new URL(config.base).origin,
+        ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
+          uploadInventory: fields => post(config.base, 'inventory-snapshot', { ...fields, ...leaseBody }, config.token,
+            { signal: controller.signal }),
+        }),
         ...(supportsProgress && { reportProgress }) });
     } catch (error) {
-      result = { status: task.action === 'list' && controller.signal.aborted
+      result = { status: mutatingActions.has(task.action) && controller.signal.aborted
         ? 'submission_unknown' : 'failed',
       message: controller.signal.aborted ? '插件失去任务租约，请核对结果。'
         : String(error?.message || '插件动作未完成。').slice(0, 400) };
