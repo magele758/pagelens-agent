@@ -1,6 +1,10 @@
 export const XHS_ORIGIN = "https://www.xiaohongshu.com";
 export const XHS_EXPLORE_URL = `${XHS_ORIGIN}/explore`;
 
+const XHS_HOSTS = new Set(["www.xiaohongshu.com", "xiaohongshu.com"]);
+const TAB_TIMEOUT_MS = 16000;
+const TAB_POLL_MS = 200;
+
 export const XHS_SEARCH_SORTS = Object.freeze({
   general: "general",
   hot: "popularity_descending",
@@ -18,7 +22,11 @@ export const XHS_FEATURES = Object.freeze({
 export function isXiaohongshuUrl(raw) {
   try {
     const url = new URL(raw);
-    return url.protocol === "https:" && (url.hostname === "www.xiaohongshu.com" || url.hostname === "xiaohongshu.com");
+    if (url.protocol !== "https:") return false;
+    if (!XHS_HOSTS.has(url.hostname)) return false;
+    if (url.port) return false;
+    if (url.username || url.password) return false;
+    return true;
   } catch {
     return false;
   }
@@ -39,15 +47,24 @@ export function isXiaohongshuProfileUrl(raw) {
   return /^\/user\/profile\/[a-zA-Z0-9]+/u.test(new URL(raw).pathname);
 }
 
+function isAbsoluteUrl(raw) {
+  const text = String(raw).trim();
+  return /^[a-z][a-z0-9+.-]*:/iu.test(text) || text.startsWith("//");
+}
+
 export function extractNoteId(raw) {
   if (!raw) return null;
-  const match = String(raw).match(/\/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/u);
+  const text = String(raw).trim();
+  if (isAbsoluteUrl(text) && !isXiaohongshuUrl(text)) return null;
+  const match = text.match(/\/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/u);
   return match ? match[1] : null;
 }
 
 export function extractUserId(raw) {
   if (!raw) return null;
-  const match = String(raw).match(/\/user\/profile\/([a-zA-Z0-9]+)/u);
+  const text = String(raw).trim();
+  if (isAbsoluteUrl(text) && !isXiaohongshuUrl(text)) return null;
+  const match = text.match(/\/user\/profile\/([a-zA-Z0-9]+)/u);
   return match ? match[1] : null;
 }
 
@@ -69,6 +86,7 @@ export function normalizeNoteUrl(raw, { xsecToken } = {}) {
   const url = new URL(`${XHS_ORIGIN}/explore/${id}`);
   try {
     const parsed = new URL(raw, XHS_ORIGIN);
+    if (isAbsoluteUrl(raw) && !isXiaohongshuUrl(parsed.href)) return null;
     const token = xsecToken || parsed.searchParams.get("xsec_token");
     const source = parsed.searchParams.get("xsec_source");
     if (token) url.searchParams.set("xsec_token", token);
@@ -80,6 +98,7 @@ export function normalizeNoteUrl(raw, { xsecToken } = {}) {
 export function normalizeUserProfileUrl(rawOrId) {
   if (!rawOrId) return null;
   const str = String(rawOrId).trim();
+  if (isAbsoluteUrl(str) && !isXiaohongshuUrl(str)) return null;
   const extracted = extractUserId(str);
   const id = extracted || (/^[a-zA-Z0-9]{8,}$/u.test(str) ? str : null);
   return id ? `${XHS_ORIGIN}/user/profile/${id}` : null;
@@ -100,6 +119,80 @@ export function waitWithAbort(signal, ms) {
   });
 }
 
-export async function openXhsWorkflowTab({ tab, href = XHS_EXPLORE_URL, accepts = isXiaohongshuUrl, signal, tabs = chrome.tabs } = {}) {
-  throw new Error("Wave 0 stub: implement in policy subtask");
+function tabApiOf(tabs) {
+  return tabs || globalThis.chrome?.tabs || null;
+}
+
+function matchesPage(candidate, accepts) {
+  if (!candidate || typeof accepts !== "function") return false;
+  if (!accepts(candidate.url)) return false;
+  if (candidate.pendingUrl && !accepts(candidate.pendingUrl)) return false;
+  return true;
+}
+
+function onXiaohongshuTab(candidate) {
+  return matchesPage(candidate, isXiaohongshuUrl);
+}
+
+function sameLocation(left, right) {
+  try {
+    return new URL(left).href === new URL(right).href;
+  } catch {
+    return false;
+  }
+}
+
+export async function openXhsWorkflowTab({
+  tab,
+  href = XHS_EXPLORE_URL,
+  accepts = isXiaohongshuUrl,
+  signal,
+  tabs,
+  navigateIfMatched = false,
+  timeoutMs = TAB_TIMEOUT_MS,
+} = {}) {
+  signal?.throwIfAborted();
+  const accept = typeof accepts === "function" ? accepts : isXiaohongshuUrl;
+  if (!isXiaohongshuUrl(href) || !accept(href)) throw new Error("小红书工作流地址无效。");
+  const tabApi = tabApiOf(tabs);
+  if (!tabApi || typeof tabApi.get !== "function" || typeof tabApi.create !== "function") {
+    throw new Error("无法打开小红书标签页。");
+  }
+
+  const active = Number.isInteger(tab?.id) && tab.active === true;
+  const matched = active && matchesPage(tab, accept);
+  const reuseInPlace = matched && (!navigateIfMatched || sameLocation(tab.url, href));
+  let target;
+  if (reuseInPlace) {
+    target = tab;
+  } else if (active && onXiaohongshuTab(tab) && typeof tabApi.update === "function") {
+    target = await tabApi.update(tab.id, { url: href, active: true });
+    if (!Number.isInteger(target?.id)) target = { ...tab, id: tab.id, url: href, active: true, status: "loading" };
+  } else {
+    target = await tabApi.create({
+      url: href,
+      active: true,
+      ...(Number.isInteger(tab?.windowId) ? { windowId: tab.windowId } : {}),
+    });
+  }
+  if (!Number.isInteger(target?.id)) throw new Error("无法打开小红书标签页。");
+
+  const deadline = Date.now() + (Number.isFinite(timeoutMs) && timeoutMs >= 0 ? timeoutMs : TAB_TIMEOUT_MS);
+  for (;;) {
+    signal?.throwIfAborted();
+    const current = await tabApi.get(target.id).catch(() => null);
+    signal?.throwIfAborted();
+    if (!current || current.id !== target.id || current.active !== true) {
+      throw new Error("小红书标签已关闭或切换，请重试。");
+    }
+    if (current.status !== "loading") {
+      if (matchesPage(current, accept)) return current;
+      if (current.url && /^https?:/iu.test(current.url) && !current.pendingUrl) {
+        throw new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await waitWithAbort(signal, TAB_POLL_MS);
+  }
+  throw new Error("小红书页面加载超时，请检查登录状态或页面访问权限后重试。");
 }
