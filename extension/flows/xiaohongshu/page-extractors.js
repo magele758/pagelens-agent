@@ -106,17 +106,18 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
       const topic = normalizeTopic(raw);
       if (topic) found.push({ topic, source });
     };
-    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, nav, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
+    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
     const groups = [
-      ["#channel-container .channel, .feeds-page .channel-container .channel, .channel-container .channel, .channel-list .channel, .channel-list a, a.channel", "channel"],
+      ["#channel-container .channel, .channel-container .channel, .content-container .channel, .feeds-page .channel, [class*='channel-scroll'] .channel, [class*='channel-container'] .channel, [id^='homefeed.'], .channel-list .channel, .channel-list a, a.channel", "channel"],
       [".hot-tag, .trending a, .trending-item, .trending li", "trending"],
       [".search-suggest a, .search-suggest span, .sug-item, .related-search a, .related-search span, .topic-chip, .tag-chip", "suggestion"],
     ];
     for (const [selector, source] of groups) {
       for (const el of document.querySelectorAll(selector)) {
-        if (!isVisible(el) || el.closest(noiseContainer)) continue;
+        if (!isVisible(el) || el.closest(noiseContainer) || el.children.length > 2) continue;
         const href = String(el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "");
-        if (/beian\.miit|12377\.cn|shjbzx|homefeed_recommend|\/notification|\/creator/iu.test(href)) continue;
+        if (/beian\.miit|12377\.cn|shjbzx|\/notification|\/creator/iu.test(href)) continue;
+        if (/homefeed_recommend/iu.test(href) && el.closest(".link-wrapper")) continue;
         push(el.textContent, source);
       }
     }
@@ -288,17 +289,18 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const topic = normalizeTopic(raw);
       if (topic) found.push({ topic, source });
     };
-    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, nav, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
+    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
     const groups = [
-      ["#channel-container .channel, .feeds-page .channel-container .channel, .channel-container .channel, .channel-list .channel, .channel-list a, a.channel", "channel"],
+      ["#channel-container .channel, .channel-container .channel, .content-container .channel, .feeds-page .channel, [class*='channel-scroll'] .channel, [class*='channel-container'] .channel, [id^='homefeed.'], .channel-list .channel, .channel-list a, a.channel", "channel"],
       [".hot-tag, .trending a, .trending-item, .trending li", "trending"],
       [".search-suggest a, .search-suggest span, .sug-item, .related-search a, .related-search span, .topic-chip, .tag-chip", "suggestion"],
     ];
     for (const [selector, source] of groups) {
       for (const el of document.querySelectorAll(selector)) {
-        if (!isVisible(el) || el.closest(noiseContainer)) continue;
+        if (!isVisible(el) || el.closest(noiseContainer) || el.children.length > 2) continue;
         const href = String(el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "");
-        if (/beian\.miit|12377\.cn|shjbzx|homefeed_recommend|\/notification|\/creator/iu.test(href)) continue;
+        if (/beian\.miit|12377\.cn|shjbzx|\/notification|\/creator/iu.test(href)) continue;
+        if (/homefeed_recommend/iu.test(href) && el.closest(".link-wrapper")) continue;
         push(el.textContent, source);
       }
     }

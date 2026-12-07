@@ -277,7 +277,15 @@ export async function collectXhsHotTopics({ tab, signal, pacer, tabs, scripting,
     const denied = await checkPermission(ctx);
     if (denied) return { ...base, error: denied, warnings: [denied] };
     try {
-      const inPlace = Number.isInteger(ctx.tab?.id) && (ctx.tab.active === true || ctx.allowInactive) && isXiaohongshuUrl(ctx.tab.url);
+      const currentPath = (() => {
+        try { return new URL(ctx.tab?.url || "").pathname || ""; } catch { return ""; }
+      })();
+      const readableTopicPage = currentPath === "/" || currentPath === "/explore" || currentPath === "/explore/"
+        || currentPath.startsWith("/search_result") || /^\/(?:explore|discovery\/item)\/[A-Za-z0-9]+/u.test(currentPath);
+      const inPlace = Number.isInteger(ctx.tab?.id)
+        && (ctx.tab.active === true || ctx.allowInactive)
+        && isXiaohongshuUrl(ctx.tab.url)
+        && readableTopicPage;
       if (!inPlace) await navigate(ctx, XHS_EXPLORE_URL);
       const expectedUrl = ctx.tab.url || XHS_EXPLORE_URL;
       const status = await guarded(ctx, () => runInTab(ctx, inspectXhsPageStatus, { expectedUrl }));

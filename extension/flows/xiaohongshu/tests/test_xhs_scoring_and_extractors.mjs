@@ -803,11 +803,15 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
         <span class="channel">职场</span>
       </div>
     </div>
+    <nav class="content-container">
+      <div id="homefeed.fashion_v3" class="channel">穿搭</div>
+      <div id="homefeed.food_v3" class="channel">美食</div>
+    </nav>
   `);
   try {
     const res = realExploreNoise.run(inspectXhsPageStatus, { expectedUrl: `${ORIGIN}/explore` });
     const names = res.hotTopics.map(t => t.topic);
-    assert.deepEqual(names, ["科技", "职场"]);
+    assert.deepEqual(names, ["穿搭", "科技", "美食", "职场"]);
   } finally {
     realExploreNoise.close();
   }
