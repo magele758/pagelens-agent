@@ -32,4 +32,7 @@ export const workflowPlatforms = [
       description: "打开草稿技能，在对话中补充商品链接后发送。" },
   ] },
   { id: "zhfulfill", name: "智猴云仓", icon: "zhfulfill.png", features: [productCapture] },
+  { id: "xiaohongshu", name: "小红书", icon: "xiaohongshu.png", features: [
+    { id: "xhs-lead-discovery", name: "热点话题获客", description: "搜索热点与关键词话题，筛选高质笔记并收集潜在用户，内置防封频控与发送开关。" },
+  ] },
 ];

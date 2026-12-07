@@ -1,6 +1,7 @@
 import { workflowPlatforms } from "./catalog.js";
 import { dailySourceForUrl } from "./daily-operations/catalog.js";
 import { isTemuEnrollmentPage, temuSellerDataPage, TEMU_SELLER_OPERATIONS } from "./temu/seller-operations/routes.js";
+import { isXiaohongshuUrl } from "./xiaohongshu/routes.js";
 
 const AMAZON_STOREFRONTS = new Set([
   "amazon.com", "amazon.ca", "amazon.co.uk", "amazon.de", "amazon.fr", "amazon.it",
@@ -19,6 +20,7 @@ export function identifyWorkflowPage(raw) {
   const { hostname, pathname, origin, hash } = url;
   const site = hostname.replace(/^(?:www|m)\./u, "");
   const context = (platform, surface, productId, sourceUrl) => ({ platform, surface, productId, sourceUrl });
+  if (isXiaohongshuUrl(url)) return { platform: "xiaohongshu", surface: "community" };
   if (hostname === "seller.shopee.cn") return context("shopee", "seller");
   if (origin === "https://fangguo.com" && dailySourceForUrl(url.href) === "orders") return context("fangguo", "seller");
   if (origin === "https://sellerhub.shein.com") return context("shein", "seller");
@@ -52,6 +54,7 @@ export function shortcutsForPage(url) {
   const canStartTemuListing = /^https:\/\/agentseller\.temu\.com\/(?:goods\/(?:list|create\/category)\/?(?:[?#]|$)|[?#]|$)/u.test(url || "");
   const features = platform?.features.filter(feature => {
     if (feature.id === "product-capture") return Boolean(page.productId);
+    if (platform.id === "xiaohongshu" && page.surface === "community") return feature.id === "xhs-lead-discovery";
     if (page.surface !== "seller") return false;
     if (platform.id !== "temu") return true;
     if (feature.id === "temu-product-listing") return canStartTemuListing;
