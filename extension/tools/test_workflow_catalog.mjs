@@ -3,8 +3,10 @@ import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { test } from "node:test";
 import { bindShopeeMarketingPanel } from "../flows/shopee/marketing-panel.js";
+import { bindXiaohongshuLeadPanel } from "../flows/xiaohongshu/panel.js";
 import { shortcutsForPage } from "../flows/workflow-context.js";
 import { bindWorkflowCatalog } from "../sidepanel/workflow-catalog.js";
+import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "../sidepanel/workflow-shortcuts.js";
 
 const { JSDOM } = createRequire(import.meta.url)("jsdom");
 
@@ -94,7 +96,7 @@ test("selects a platform and opens the requested workflow without running it", a
   byId("btn-ptc-flow").click();
   assert.equal(byId("workflow-catalog-dialog").open, true);
   assert.deepEqual([...picker.querySelectorAll("button")].map(button => button.dataset.platform), [
-    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill",
+    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu",
   ]);
   assert.deepEqual(selected(document), ["shopee"]);
   choosePlatform("temu");
@@ -173,6 +175,53 @@ test("shows the SHEIN listing shortcut only on the HTTPS seller site", () => {
   for (const url of ["http://sellerhub.shein.com/", "https://sellerhub.shein.com:444/", "https://sellerhub.shein.com.example.org/", "https://www.shein.com/"]) {
     assert.equal(shortcutsForPage(url).features.length, 0, url);
   }
+});
+
+test("identifies the HTTPS Xiaohongshu community and rejects other origins and credentials", () => {
+  for (const url of ["https://www.xiaohongshu.com/", "https://xiaohongshu.com/explore", "https://www.xiaohongshu.com:443/"]) {
+    const { page, platform, features } = shortcutsForPage(url);
+    assert.deepEqual(page, { platform: "xiaohongshu", surface: "community" }, url);
+    assert.equal(platform.name, "小红书");
+    assert.deepEqual(features.map(feature => feature.id), ["xhs-lead-discovery"], url);
+  }
+  for (const url of [
+    "http://www.xiaohongshu.com/", "http://xiaohongshu.com/", "https://www.xiaohongshu.com:444/",
+    "https://user:pass@www.xiaohongshu.com/", "https://www.xiaohongshu.com.example.org/",
+    "https://m.xiaohongshu.com/", "https://creator.xiaohongshu.com/",
+  ]) {
+    assert.equal(shortcutsForPage(url).page, null, url);
+    assert.equal(shortcutsForPage(url).features.length, 0, url);
+  }
+});
+
+test("opens the Xiaohongshu panel from the catalog and the community shortcut", async t => {
+  const { document, byId } = mountCatalog(t);
+  const tab = { id: 7, url: "https://www.xiaohongshu.com/" };
+  const getTargetTab = async () => tab;
+  const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
+    getTargetTab, loadReport: async () => null, loadLedger: async () => ({ entries: [], reachedUsers: {} }),
+    onBack: () => openCatalog(),
+  });
+  const handlers = { openXiaohongshuLeadDiscovery };
+  const openCatalog = bindWorkflowCatalog(handlers);
+  bindWorkflowShortcuts({ getTargetTab, handlers, findReference: async () => null });
+  openCatalog();
+  const platform = document.querySelector('#workflow-platform [data-platform="xiaohongshu"]');
+  assert.equal(platform.querySelector("img").getAttribute("src"), "../flows/icons/xiaohongshu.png");
+  platform.click();
+  document.querySelector('#workflow-feature-list [data-workflow="xhs-lead-discovery"]').click();
+  await t.waitFor(() => assert.equal(byId("xhs-lead-dialog")?.open, true));
+  assert.equal(byId("workflow-catalog-dialog").open, false);
+  byId("xhs-back").click();
+  assert.equal(byId("workflow-catalog-dialog").open, true);
+  assert.deepEqual(selected(document), ["xiaohongshu"]);
+  byId("workflow-catalog-close").click();
+
+  renderWorkflowShortcuts(tab, { skipHubLookup: true });
+  assert.equal(byId("workflow-shortcut-site").title, "小红书 社区内容");
+  document.querySelector('#workflow-shortcuts [data-workflow="xhs-lead-discovery"]').click();
+  await t.waitFor(() => assert.equal(byId("xhs-lead-dialog").open, true));
+  assert.equal(byId("workflow-catalog-dialog").open, false);
 });
 
 test("restores a saved platform when the sidebar starts", t => {

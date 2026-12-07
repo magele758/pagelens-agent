@@ -6,6 +6,7 @@ import { hubDisplayName, isSafeHttpUrl } from "./hub-task-card.js";
 import { launchWorkflowFeature } from "./workflow-catalog.js";
 
 const IDENTIFY_TAB = "identify-tab";
+const SURFACE_LABELS = { seller: "商家后台", community: "社区内容" };
 
 let hubLookupSeq = 0;
 let cachedHubLookup = { tabId: null, url: "", match: null };
@@ -60,7 +61,7 @@ function paintWorkflowShortcuts(tab, hubMatch) {
     name.hidden = canIdentify;
     name.textContent = platform?.name || (hubMatch ? "本机 Agent" : "");
     name.title = platform
-      ? `${platform.name} ${page.surface === "seller" ? "商家后台" : "商品详情"}`
+      ? `${platform.name} ${SURFACE_LABELS[page.surface] ?? "商品详情"}`
       : hubMatch
         ? `当前网页已关联 ${hubDisplayName(hubMatch.hubId)}`
         : "";

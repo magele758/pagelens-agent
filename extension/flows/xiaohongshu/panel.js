@@ -1,0 +1,601 @@
+import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
+
+const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察" };
+const OUTREACH_LABELS = {
+  dry_run_ready: "演练可触达",
+  scheduled: "已计划",
+  prefilled: "已预填",
+  sent: "已发送",
+  failed: "失败",
+  halted: "已停止",
+  blocked_quiet_hours: "夜间静默",
+  blocked_sensitive: "敏感词拦截",
+  blocked_duplicate_text: "话术过于相似",
+  skipped_cooldown: "冷却中",
+  skipped_stranger_limit: "陌生人未回复",
+  skipped_quota: "已达配额",
+};
+
+function element(tag, text, className) {
+  const node = document.createElement(tag);
+  if (text) node.textContent = text;
+  if (className) node.className = className;
+  return node;
+}
+
+function panelMarkup(policy, scoring) {
+  const css = element("link");
+  css.rel = "stylesheet";
+  css.href = new URL("./panel.css", import.meta.url).href;
+  document.head.append(css);
+
+  const dialog = element("dialog");
+  dialog.id = "xhs-lead-dialog";
+  dialog.setAttribute("aria-labelledby", "xhs-title");
+  dialog.innerHTML = `
+    <header class="xhs-heading">
+      <button id="xhs-back" class="icon-btn" type="button" aria-label="返回工作流" title="返回工作流">
+        <svg class="ico" aria-hidden="true"><use href="#i-back"></use></svg>
+      </button>
+      <h2 id="xhs-title"></h2>
+      <button id="xhs-close" class="icon-btn" type="button" aria-label="关闭小红书工作流" title="关闭">
+        <svg class="ico" aria-hidden="true"><use href="#i-close"></use></svg>
+      </button>
+    </header>
+    <div class="xhs-body">
+      <section aria-labelledby="xhs-collection-title">
+        <h3 id="xhs-collection-title">热点话题与高质量笔记采集</h3>
+        <label class="xhs-field">关键词或话题
+          <textarea id="xhs-keywords" rows="2" placeholder="AI工具, 独立开发, 效率神器" aria-label="关键词或话题" aria-describedby="xhs-keywords-hint"></textarea>
+        </label>
+        <p id="xhs-keywords-hint" class="xhs-muted">以逗号或换行分隔。留空时从发现页选取热点。</p>
+        <div id="xhs-hot-topics" class="xhs-row" role="group" aria-label="发现页热点话题" hidden></div>
+        <div class="xhs-grid">
+          <label class="xhs-field">排序
+            <select id="xhs-sort" aria-label="排序">
+              <option value="general">综合推荐</option>
+              <option value="hot">最热</option>
+              <option value="latest">最新</option>
+            </select>
+          </label>
+          <label class="xhs-field">最低点赞
+            <input id="xhs-min-likes" type="number" min="0" step="1" required aria-label="最低点赞">
+          </label>
+          <label class="xhs-field">最低评论
+            <input id="xhs-min-comments" type="number" min="0" step="1" required aria-label="最低评论">
+          </label>
+          <label class="xhs-field">采集笔记上限
+            <input id="xhs-max-notes" type="number" min="1" step="1" required aria-label="采集笔记上限">
+          </label>
+        </div>
+        <label class="xhs-check">
+          <input id="xhs-include-authors" type="checkbox" aria-label="包含笔记作者">包含笔记作者
+        </label>
+        <label class="xhs-field">意向关键词
+          <textarea id="xhs-intent-keywords" rows="2" aria-label="意向关键词"></textarea>
+        </label>
+        <div class="xhs-row">
+          <button id="xhs-fetch-topics" type="button" aria-label="读取当前页热点">读取当前页热点</button>
+          <button id="xhs-collect" class="xhs-primary" type="button" aria-label="开始搜索并收集潜在用户">开始搜索并收集潜在用户</button>
+          <button id="xhs-stop" type="button" aria-label="停止当前操作" hidden>停止</button>
+        </div>
+      </section>
+      <section aria-labelledby="xhs-results-title">
+        <h3 id="xhs-results-title">潜在用户列表与导出</h3>
+        <p id="xhs-summary" class="xhs-caption"></p>
+        <p id="xhs-status" role="status" aria-label="工作流状态"></p>
+        <div class="xhs-row">
+          <label class="xhs-field">意向筛选
+            <select id="xhs-intent-filter" aria-label="意向筛选">
+              <option value="all">全部</option>
+              <option value="signaled">有信号（&gt;0分）</option>
+              <option value="high">高意向</option>
+              <option value="medium">中意向</option>
+            </select>
+          </label>
+          <button id="xhs-select-all" type="button" aria-label="全选当前筛选结果">全选</button>
+          <button id="xhs-invert-selection" type="button" aria-label="反选当前筛选结果">反选</button>
+        </div>
+        <ul id="xhs-lead-list" aria-label="潜在用户列表"></ul>
+        <div class="xhs-row">
+          <button id="xhs-export-json" type="button" aria-label="导出 JSON">导出 JSON</button>
+          <button id="xhs-export-csv" type="button" aria-label="导出 CSV">导出 CSV</button>
+        </div>
+      </section>
+      <section aria-labelledby="xhs-outreach-title">
+        <h3 id="xhs-outreach-title">安全触达策略</h3>
+        <label class="xhs-field">账号风控档位
+          <select id="xhs-policy-tier" aria-label="账号风控档位"></select>
+        </label>
+        <p id="xhs-policy-summary" class="xhs-muted"></p>
+        <p id="xhs-quota-status" class="xhs-caption" role="status" aria-label="剩余配额"></p>
+        <div class="xhs-grid">
+          <label class="xhs-field">触达渠道
+            <select id="xhs-channel" aria-label="触达渠道">
+              <option value="comment_reply">评论区回复</option>
+              <option value="dm">私信触达</option>
+            </select>
+          </label>
+          <label class="xhs-field">执行方式
+            <select id="xhs-exec-mode" aria-label="执行方式">
+              <option value="prefill_only">仅预填不点发送</option>
+              <option value="live_send">受控自动发送</option>
+            </select>
+          </label>
+        </div>
+        <label class="xhs-check">
+          <input id="xhs-real-send-toggle" type="checkbox" autocomplete="off" aria-label="允许真实发送运营消息（默认关闭，开启前仅演练不发送）">
+          允许真实发送运营消息（默认关闭，开启前仅演练不发送）
+        </label>
+        <p id="xhs-dry-run-hint" class="xhs-caption">当前为演练模式（防封号保护）：不会向小红书发送任何真实消息</p>
+        <div id="xhs-live-warning" class="xhs-warning" hidden>
+          <p>已开启真实触达。选择自动发送会直接发出评论或私信，请核对话术、所选用户与执行方式。</p>
+          <label class="xhs-check">
+            <input id="xhs-live-confirm" type="checkbox" autocomplete="off" aria-label="确认按当前设置执行本次触达">
+            确认按当前设置执行本次触达
+          </label>
+        </div>
+        <label class="xhs-field">话术模板（每行一条）
+          <textarea id="xhs-templates" rows="4" aria-label="话术模板（每行一条）" aria-describedby="xhs-safety-check"></textarea>
+        </label>
+        <p id="xhs-safety-check" role="status" aria-label="敏感词检测"></p>
+        <div class="xhs-row">
+          <button id="xhs-run-outreach" class="xhs-primary" type="button"></button>
+          <button id="xhs-stop-outreach" type="button" aria-label="停止触达" hidden>停止触达</button>
+        </div>
+        <div id="xhs-outreach-preview" class="xhs-preview" role="region" aria-label="触达计划与回执" hidden></div>
+      </section>
+    </div>`;
+  document.body.append(dialog);
+  const panel = Object.fromEntries([...dialog.querySelectorAll("[id]")].map(node => [node.id.slice(4), node]));
+  panel.title.textContent = XHS_FEATURES["xhs-lead-discovery"].title;
+  const defaults = scoring.DEFAULT_COLLECTION_CRITERIA;
+  panel["min-likes"].value = defaults.minLikes;
+  panel["min-comments"].value = defaults.minComments;
+  panel["max-notes"].value = defaults.maxNotes;
+  panel["include-authors"].checked = defaults.includeAuthors;
+  panel["intent-keywords"].value = defaults.intentKeywords.join("，");
+  panel.templates.value = policy.DEFAULT_MESSAGE_TEMPLATES.join("\n");
+  for (const { id, label } of Object.values(policy.XHS_OUTREACH_TIERS)) {
+    const option = element("option", label);
+    option.value = id;
+    panel["policy-tier"].append(option);
+  }
+  return { panel, dialog };
+}
+
+function inCooldown(record, days, now) {
+  const duration = days * 24 * 60 * 60 * 1000;
+  if (typeof record === "number") return record + duration > now;
+  if (!record || !(record.realTouch || record.mode === "live_send" || record.lastMode === "live_send")) return false;
+  const until = Number(record.cooldownUntil ?? record.until);
+  return (Number.isFinite(until) && until > 0 ? until : Number(record.lastAt ?? record.at) + duration) > now;
+}
+
+function leadRow(index, lead, checked, cooldown, onSelect) {
+  const row = element("li", "", "xhs-lead");
+  const label = element("label", "", "xhs-check");
+  const check = element("input");
+  const name = lead.nickname || "未显示昵称";
+  check.id = `xhs-lead-select-${index}`;
+  check.type = "checkbox";
+  check.checked = checked;
+  check.setAttribute("aria-label", `选择 ${name}`);
+  check.addEventListener("change", () => onSelect(index, check.checked));
+  const identity = element("span", "", "xhs-row");
+  const intent = element("span", `${INTENT_LABELS[lead.tier] ?? "观察"} · ${lead.intentScore ?? 0} 分`, "xhs-badge");
+  intent.dataset.intent = lead.tier || "watch";
+  identity.append(element("strong", name), element("span", lead.role === "author" ? "作者" : "评论用户", "xhs-badge"), intent);
+  if (cooldown) identity.append(element("span", "冷却中", "xhs-badge xhs-warning"));
+  label.append(check, identity);
+  row.append(label);
+  if (isXiaohongshuNoteUrl(lead.sourceNoteUrl)) {
+    const link = element("a", lead.sourceNoteTitle || "来源笔记");
+    link.id = `xhs-lead-note-${index}`;
+    link.href = lead.sourceNoteUrl;
+    link.target = "_blank";
+    link.rel = "noopener";
+    link.setAttribute("aria-label", `查看来源笔记 ${link.textContent}`);
+    row.append(link);
+  } else if (lead.sourceNoteTitle) {
+    row.append(element("p", lead.sourceNoteTitle));
+  }
+  if (lead.commentExcerpt) row.append(element("p", lead.commentExcerpt));
+  if (lead.intentKeywords?.length) row.append(element("p", `命中意向词　${lead.intentKeywords.join("、")}`, "xhs-muted"));
+  return row;
+}
+
+function showReceipt(target, receipt) {
+  const { mode, results = [], summary = {}, plan, warnings = [] } = receipt;
+  const titles = { dry_run: "演练计划", prefill_only: "预填回执", live_send: "发送回执" };
+  const counts = mode === "dry_run" ? `可触达 ${summary.dryRunReady ?? 0} 条 · 跳过 ${summary.skipped ?? 0} 条`
+    : `已发送 ${summary.sent ?? 0} 条 · 已预填 ${summary.prefilled ?? 0} 条 · 失败 ${summary.failed ?? 0} 条`;
+  const list = element("ol");
+  for (const item of results) {
+    const row = element("li");
+    const nickname = plan?.items?.[item.index]?.lead?.nickname || item.userId;
+    const delay = item.delaySec > 0
+      ? `预计等待 ${item.delaySec} 秒`
+      : (item.status === "dry_run_ready" || item.status === "scheduled")
+        ? "预计等待 0 秒（首条）"
+        : "";
+    row.append(element("strong", [nickname, OUTREACH_LABELS[item.status] || item.status, delay].filter(Boolean).join(" · ")));
+    if (item.message) row.append(element("p", item.message));
+    for (const detail of [item.error, ...(item.reasons || []), ...(item.warnings || [])].filter(Boolean)) {
+      row.append(element("p", detail, "xhs-muted"));
+    }
+    list.append(row);
+  }
+  const notices = [...new Set([receipt.error, receipt.blockedAllReason, ...warnings,
+    plan?.activeHoursOk === false && mode !== "live_send" ? "当前处于夜间静默时段" : "",
+  ].filter(Boolean))];
+  target.replaceChildren(element("strong", `${titles[mode] ?? "触达结果"} · ${counts}`),
+    ...notices.map(text => element("p", text, "xhs-muted")), list);
+  target.hidden = false;
+}
+
+function connectPanel(deps, policy, scoring) {
+  const { getTargetTab, isAgentBusy, downloadText, onBack, storage,
+    collectTopics, discoverLeads, runOutreach, loadReport, loadLedger } = deps;
+  const { panel: p, dialog } = panelMarkup(policy, scoring);
+  const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
+  const filter = p["intent-filter"];
+  const selected = new Set();
+  const toggle = p["real-send-toggle"];
+  const confirm = p["live-confirm"];
+  const executionMode = p["exec-mode"];
+  const outreach = p["run-outreach"];
+  const preview = p["outreach-preview"];
+  const tier = () => policy.XHS_OUTREACH_TIERS[p["policy-tier"].value];
+  const leads = () => report?.leads ?? [];
+  const visibleIndices = () => leads().map((_, index) => index)
+    .filter(index => {
+      if (filter.value === "all") return true;
+      if (filter.value === "signaled") return Number(leads()[index].intentScore || 0) > 0;
+      return leads()[index].tier === filter.value;
+    });
+  let report, ledger, working;
+  let topics = [];
+  let templateErrors = [];
+  let generation = 0;
+  let restoring = false;
+
+  function status(message, failed = false) {
+    p.status.textContent = message || "";
+    p.status.toggleAttribute("data-error", failed);
+  }
+
+  function renderPolicy() {
+    const spec = tier();
+    const rest = `${spec.restBreakMinSec / 60}–${spec.restBreakMaxSec / 60} 分钟`;
+    p["policy-summary"].textContent =
+      `私信 ${spec.dm.hourlyCap} 人/小时 · ${spec.dm.dailyCap} 人/日 · 间隔 ${spec.dm.minIntervalSec}–${spec.dm.maxIntervalSec} 秒。\n` +
+      `评论 ${spec.comment.hourlyCap} 条/小时 · ${spec.comment.dailyCap} 条/日 · 间隔 ${spec.comment.minIntervalSec}–${spec.comment.maxIntervalSec} 秒。\n` +
+      `达到 ${spec.sessionBurstLimit} 条或累计间隔 20 分钟后休息 ${rest}。真实发送限本机时间 08:30–22:30，同一用户冷却 ${spec.userCooldownDays} 天，陌生人未回复前最多 1 条私信。`;
+    if (!ledger) {
+      p["quota-status"].textContent = restoring ? "正在读取触达配额…" : "暂时无法读取触达配额。";
+      return;
+    }
+    const { hourly, daily } = policy.getQuotaSnapshot(ledger, { tier: spec.id, channel: p.channel.value });
+    p["quota-status"].textContent = `剩余配额　小时 ${hourly.remaining}/${hourly.cap} · 今日 ${daily.remaining}/${daily.cap}`;
+  }
+
+  function renderControls() {
+    const busy = Boolean(working);
+    const unavailable = busy || restoring;
+    p["fetch-topics"].disabled = p.collect.disabled = unavailable;
+    p.stop.hidden = !busy;
+    p.stop.disabled = busy && working.controller.signal.aborted;
+    p["stop-outreach"].hidden = working?.kind !== "outreach";
+    p["stop-outreach"].disabled = p.stop.disabled;
+    for (const input of [p.keywords, p.sort, ...numberFields, p["include-authors"], p["intent-keywords"],
+      p["policy-tier"], p.channel, toggle, p.templates, ...p["hot-topics"].children, ...p["lead-list"].querySelectorAll("input")]) {
+      input.disabled = busy;
+    }
+    filter.disabled = busy;
+    const hasVisible = visibleIndices().length > 0;
+    p["select-all"].disabled = p["invert-selection"].disabled = busy || !hasVisible;
+    p["export-json"].disabled = p["export-csv"].disabled = !report || !downloadText;
+    p["dry-run-hint"].hidden = toggle.checked;
+    p["live-warning"].hidden = !toggle.checked;
+    confirm.disabled = executionMode.disabled = busy || !toggle.checked;
+    outreach.disabled = unavailable || !selected.size || Boolean(templateErrors.length) || (toggle.checked && !confirm.checked);
+    outreach.textContent = toggle.checked ? "按频控执行触达" : "演练生成安全发送计划";
+    outreach.setAttribute("aria-label", outreach.textContent);
+  }
+
+  function renderSummary() {
+    if (!report) {
+      p.summary.textContent = restoring ? "正在恢复上次采集结果…" : "暂无采集结果。";
+      return;
+    }
+    const count = intent => leads().filter(lead => lead.tier === intent).length;
+    p.summary.textContent = `扫描 ${report.scannedNotes ?? 0} 篇 · 入选 ${report.qualifiedNotes ?? 0} 篇 · 潜在用户 ${leads().length} 位\n` +
+      `高意向 ${count("high")} · 中意向 ${count("medium")} · 已选 ${selected.size} 位`;
+  }
+
+  function renderLeads() {
+    const now = Date.now();
+    const rows = visibleIndices().map(index => {
+      const lead = leads()[index];
+      const cooldown = inCooldown(ledger?.reachedUsers?.[lead.userId], tier().userCooldownDays, now);
+      return leadRow(index, lead, selected.has(index), cooldown, (id, checked) => {
+        if (checked) selected.add(id);
+        else selected.delete(id);
+        confirm.checked = false;
+        renderSummary();
+        renderControls();
+      });
+    });
+    if (report && !rows.length) rows.push(element("li", "当前筛选没有潜在用户。", "xhs-muted"));
+    p["lead-list"].replaceChildren(...rows);
+    renderSummary();
+    renderControls();
+  }
+
+  function renderTopics() {
+    const container = p["hot-topics"];
+    container.replaceChildren(...topics.map(({ topic }, index) => {
+      const chip = element("button", topic, "xhs-topic");
+      chip.id = `xhs-topic-${index}`;
+      chip.type = "button";
+      chip.setAttribute("aria-label", `添加热点话题 ${topic}`);
+      chip.addEventListener("click", () => {
+        p.keywords.value = scoring.parseKeywordList([...scoring.parseKeywordList(p.keywords.value), topic]).join("\n");
+        p.keywords.focus();
+      });
+      return chip;
+    }));
+    container.hidden = !topics.length;
+  }
+
+  function showReport(value) {
+    report = value;
+    selected.clear();
+    confirm.checked = false;
+    filter.value = "all";
+    if (report?.hotTopics?.length) {
+      topics = scoring.mergeHotTopics(topics, report.hotTopics);
+      renderTopics();
+    }
+    renderLeads();
+  }
+
+  function templates() {
+    return p.templates.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  }
+
+  function checkTemplates() {
+    const lines = templates();
+    templateErrors = [...new Set((lines.length ? lines : [""]).flatMap(line => policy.checkMessageSafety(line).reasons))];
+    p.templates.setAttribute("aria-invalid", String(Boolean(templateErrors.length)));
+    p["safety-check"].toggleAttribute("data-error", Boolean(templateErrors.length));
+    p["safety-check"].textContent = templateErrors.length ? `已拦截　${templateErrors.join("、")}` : "话术模板已通过敏感词检查。";
+  }
+
+  function stillOpen(current) {
+    return current === generation && dialog.open;
+  }
+
+  async function refreshLedger(current) {
+    const result = await Promise.resolve().then(() => loadLedger(storage)).catch(() => null);
+    if (!stillOpen(current)) return;
+    ledger = result;
+    renderPolicy();
+    renderLeads();
+  }
+
+  async function run({ kind, message, needsPage = true, action, onResult, onPartial }) {
+    if (working || restoring || !dialog.open) return;
+    if (needsPage && isAgentBusy?.()) {
+      const busyMessage = "当前聊天正在使用网页，请等操作结束后重试。";
+      status(busyMessage, true);
+      if (kind === "outreach") {
+        preview.hidden = false;
+        preview.textContent = busyMessage;
+      }
+      return;
+    }
+    const controller = new AbortController();
+    const { signal } = controller;
+    const current = generation;
+    working = { controller, kind };
+    status(message);
+    if (kind === "outreach") {
+      preview.hidden = false;
+      preview.textContent = message;
+    }
+    renderControls();
+    const onProgress = ({ message: update }) => {
+      if (!stillOpen(current) || signal.aborted || !update) return;
+      status(update);
+      if (kind === "outreach") preview.textContent = update;
+    };
+    try {
+      const tab = needsPage ? await getTargetTab?.() : undefined;
+      signal.throwIfAborted();
+      const result = await action({ tab, signal, onProgress });
+      if (!stillOpen(current)) return;
+      onResult(result);
+      if (signal.aborted) status("已停止。");
+    } catch (error) {
+      if (!stillOpen(current)) return;
+      if (signal.aborted) onPartial?.(error);
+      const message = signal.aborted ? "已停止。" : error?.message || "小红书工作流执行失败。";
+      status(message, !signal.aborted);
+      if (kind === "outreach" && !(signal.aborted && error?.partialReceipt)) preview.textContent = message;
+    } finally {
+      if (kind === "outreach" && needsPage && stillOpen(current)) await refreshLedger(current);
+      working = undefined;
+      if (dialog.open) renderControls();
+    }
+  }
+
+  function stop() {
+    if (!working || working.controller.signal.aborted) return;
+    working.controller.abort();
+    status("正在停止…");
+    renderControls();
+  }
+
+  function resetLive() {
+    toggle.checked = false;
+    confirm.checked = false;
+    executionMode.value = "prefill_only";
+  }
+
+  function dismiss() {
+    stop();
+    resetLive();
+    generation += 1;
+  }
+
+  p.close.addEventListener("click", () => { dismiss(); dialog.close(); });
+  p.back.addEventListener("click", () => { dismiss(); dialog.close(); onBack?.(); });
+  dialog.addEventListener("cancel", dismiss);
+  p.stop.addEventListener("click", stop);
+  p["stop-outreach"].addEventListener("click", stop);
+  p["fetch-topics"].addEventListener("click", () => void run({
+    kind: "topics",
+    message: "正在读取当前页热点…",
+    action: request => collectTopics(request),
+    onResult(result) {
+      topics = scoring.mergeHotTopics(result.hotTopics);
+      renderTopics();
+      status(result.error || (topics.length ? `已读取 ${topics.length} 个热点话题。` : "当前页没有读取到热点话题。"),
+        result.ok === false);
+    },
+  }));
+  p.collect.addEventListener("click", () => {
+    if (numberFields.some(input => !input.reportValidity())) return;
+    void run({
+      kind: "collection",
+      message: "正在搜索话题与笔记…",
+      action: request => discoverLeads({
+        ...request, storage, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
+        criteria: {
+          minLikes: p["min-likes"].valueAsNumber, minComments: p["min-comments"].valueAsNumber,
+          maxNotes: p["max-notes"].valueAsNumber, includeAuthors: p["include-authors"].checked,
+          intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
+        },
+      }),
+      onResult(result) {
+        if (result.ok !== false || result.riskSignal || result.leads?.length) showReport(result);
+        const message = result.error || [`采集完成，识别 ${leads().length} 位潜在用户。`, ...(result.warnings || [])].join(" ");
+        status(message, result.ok === false);
+      },
+      onPartial: error => { if (error?.partialReport) showReport(error.partialReport); },
+    });
+  });
+  filter.addEventListener("change", renderLeads);
+  for (const [button, invert] of [[p["select-all"], false], [p["invert-selection"], true]]) {
+    button.addEventListener("click", () => {
+      for (const index of visibleIndices()) {
+        if (invert && selected.has(index)) selected.delete(index);
+        else selected.add(index);
+      }
+      confirm.checked = false;
+      renderLeads();
+    });
+  }
+  p["export-json"].addEventListener("click", () => {
+    if (report) downloadText?.("xiaohongshu-leads.json", JSON.stringify(report, null, 2) + "\n", "application/json");
+  });
+  p["export-csv"].addEventListener("click", () => {
+    if (report) downloadText?.("xiaohongshu-leads.csv", scoring.xhsLeadsToCsv(report), "text/csv");
+  });
+  for (const control of [p["policy-tier"], p.channel, executionMode, toggle]) {
+    control.addEventListener("change", () => {
+      confirm.checked = false;
+      if (!toggle.checked) executionMode.value = "prefill_only";
+      renderPolicy();
+      renderLeads();
+    });
+  }
+  confirm.addEventListener("change", renderControls);
+  p.templates.addEventListener("input", () => {
+    confirm.checked = false;
+    checkTemplates();
+    renderControls();
+  });
+  outreach.addEventListener("click", () => {
+    checkTemplates();
+    const realSendEnabled = toggle.checked === true;
+    const confirmLiveSend = realSendEnabled && confirm.checked === true;
+    if (!selected.size || templateErrors.length || (realSendEnabled && !confirmLiveSend)) {
+      renderControls();
+      return;
+    }
+    const config = {
+      realSendEnabled, tier: tier().id, channel: p.channel.value,
+      executionMode: realSendEnabled ? executionMode.value : "dry_run", templates: templates(),
+    };
+    const chosen = leads().filter((_, index) => selected.has(index)).map(lead => ({
+      ...lead,
+      noteTitle: lead.sourceNoteTitle,
+      topic: lead.matchedTopic || lead.matchedTopics?.[0],
+      commentSnippet: lead.commentExcerpt,
+      intent: lead.intentKeywords?.join("、"),
+    }));
+    void run({
+      kind: "outreach", needsPage: realSendEnabled,
+      message: realSendEnabled ? "正在按频控执行触达…" : "正在生成演练计划…",
+      action: request => runOutreach({
+        ...request, leads: chosen, config, storage, confirmLiveSend,
+      }),
+      onResult(receipt) {
+        showReceipt(preview, receipt);
+        status(receipt.error || receipt.blockedAllReason || (realSendEnabled ? "触达结束，请查看回执。" : "演练完成。"),
+          receipt.ok === false);
+      },
+      onPartial: error => { if (error?.partialReceipt) showReceipt(preview, error.partialReceipt); },
+    });
+    confirm.checked = false;
+    renderControls();
+  });
+
+  return async function open() {
+    if (dialog.open) return true;
+    const current = ++generation;
+    resetLive();
+    checkTemplates();
+    restoring = true;
+    ledger = undefined;
+    status("");
+    preview.hidden = true;
+    topics = [];
+    renderTopics();
+    showReport(null);
+    renderPolicy();
+    dialog.showModal();
+    const [saved] = await Promise.allSettled([Promise.resolve().then(() => loadReport(storage)), refreshLedger(current)]);
+    if (stillOpen(current)) {
+      restoring = false;
+      showReport(saved.status === "fulfilled" ? saved.value : null);
+      if (saved.status === "rejected") status("暂时无法读取上次采集结果。", true);
+      renderPolicy();
+    }
+    return true;
+  };
+}
+
+export function bindXiaohongshuLeadPanel({
+  getTargetTab, isAgentBusy, downloadText, onBack, storage,
+  collectTopics = request => import("./runtime.js").then(module => module.collectXhsHotTopics(request)),
+  discoverLeads = request => import("./runtime.js").then(module => module.runXhsLeadDiscovery(request)),
+  runOutreach = request => import("./runtime.js").then(module => module.runXhsOutreach(request)),
+  loadReport = storage => import("./runtime.js").then(module => module.loadLastXhsReport(storage)),
+  loadLedger,
+} = {}) {
+  let open;
+  return async function openXiaohongshuLeadDiscovery() {
+    if (!open) {
+      const [policy, scoring] = await Promise.all([import("./outreach-policy.js"), import("./scoring.js")]);
+      open ??= connectPanel({
+        getTargetTab, isAgentBusy, downloadText, onBack, storage, collectTopics, discoverLeads, runOutreach,
+        loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
+      }, policy, scoring);
+    }
+    return open();
+  };
+}
