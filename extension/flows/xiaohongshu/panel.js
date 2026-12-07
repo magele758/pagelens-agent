@@ -88,6 +88,7 @@ function panelMarkup(policy, scoring) {
           <label class="xhs-field">意向筛选
             <select id="xhs-intent-filter" aria-label="意向筛选">
               <option value="all">全部</option>
+              <option value="signaled">有信号（&gt;0分）</option>
               <option value="high">高意向</option>
               <option value="medium">中意向</option>
             </select>
@@ -248,7 +249,11 @@ function connectPanel(deps, policy, scoring) {
   const tier = () => policy.XHS_OUTREACH_TIERS[p["policy-tier"].value];
   const leads = () => report?.leads ?? [];
   const visibleIndices = () => leads().map((_, index) => index)
-    .filter(index => filter.value === "all" || leads()[index].tier === filter.value);
+    .filter(index => {
+      if (filter.value === "all") return true;
+      if (filter.value === "signaled") return Number(leads()[index].intentScore || 0) > 0;
+      return leads()[index].tier === filter.value;
+    });
   let report, ledger, working;
   let topics = [];
   let templateErrors = [];

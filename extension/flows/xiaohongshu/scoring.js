@@ -31,13 +31,39 @@ function cleanText(value) {
   return String(value ?? "").replace(/\s+/g, " ").trim();
 }
 
+const PLATFORM_BOT_IDS = new Set([
+  "6183ecf0000000001000a284", // 点点 AI 助手
+]);
+const PLATFORM_BOT_NAME_RE = /^(?:点点|点点ai|小红书助手|薯队长|社区小助手|小红书官方|小红书客服)$/iu;
+
+function isPlatformBot({ userId, nickname }) {
+  if (userId && PLATFORM_BOT_IDS.has(String(userId))) return true;
+  if (nickname && PLATFORM_BOT_NAME_RE.test(cleanText(nickname))) return true;
+  return false;
+}
+
+function decodeTopicSafe(raw) {
+  let text = String(raw ?? "");
+  for (let i = 0; i < 2 && /%[0-9A-Fa-f]{2}/u.test(text); i += 1) {
+    try {
+      const next = decodeURIComponent(text);
+      if (next === text) break;
+      text = next;
+    } catch {
+      break;
+    }
+  }
+  return text;
+}
+
 function uniqueTexts(values) {
   const seen = new Set();
   const out = [];
   for (const value of values) {
-    const text = cleanText(value).replace(/^#+/u, "").replace(/#+$/u, "").trim();
-    if (!text || seen.has(text)) continue;
-    seen.add(text);
+    const text = cleanText(decodeTopicSafe(value)).replace(/^#+/u, "").replace(/#+$/u, "").trim();
+    const key = text.toLowerCase();
+    if (!text || seen.has(key)) continue;
+    seen.add(key);
     out.push(text);
   }
   return out;
@@ -132,7 +158,7 @@ function resolveComments(note) {
 }
 
 function normalizeTopicLabel(raw) {
-  const text = cleanText(raw).replace(/^#+/u, "").replace(/#+$/u, "").trim();
+  const text = cleanText(decodeTopicSafe(raw)).replace(/^#+/u, "").replace(/#+$/u, "").trim();
   if (!text || text.length > 40) return "";
   return text;
 }
@@ -210,7 +236,9 @@ function asDetailNote(entry) {
     merged.commentsKnown = true;
   }
   merged.noteId = cleanText(merged.noteId || merged.id);
-  merged.url = cleanText(merged.url || merged.noteUrl || entry.url || entry.sourceNoteUrl);
+  const urlCandidates = [entry.url, entry.sourceNoteUrl, nested.url, detail.url, merged.url, merged.noteUrl]
+    .map(cleanText).filter(Boolean);
+  merged.url = urlCandidates.find(item => /xsec_token=/u.test(item)) || cleanText(merged.url || merged.noteUrl || entry.url || entry.sourceNoteUrl);
   merged.title = cleanText(merged.title || entry.title);
   merged.content = cleanText(merged.content || merged.desc || merged.text || "");
   return merged;
@@ -421,6 +449,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
     });
   };
 
+  let excludedBots = 0;
   for (const entry of entries) {
     const note = asDetailNote(entry);
     if (!note) continue;
@@ -439,7 +468,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
     const authorId = canonicalUserId(note.authorId || author.userId || author.id, note.authorProfileUrl || author.profileUrl || author.url);
     const authorName = cleanText(note.authorName || author.nickname || author.name);
     const authorProfile = cleanText(note.authorProfileUrl || author.profileUrl || author.url);
-    if (rules.includeAuthors && (authorId || authorProfile || authorName)) {
+    if (rules.includeAuthors && (authorId || authorProfile || authorName) && !isPlatformBot({ userId: authorId, nickname: authorName })) {
       const authorText = [note.title, note.content, topics.map(topic => `#${topic}`).join(" ")].filter(Boolean).join("\n");
       const intent = scoreLeadIntent(authorText, rules.intentKeywords);
       remember({
@@ -471,6 +500,10 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
       const userId = canonicalUserId(comment.userId, profileUrl);
       if (!userId && !profileUrl && !nickname) continue;
       if (!text && !nickname) continue;
+      if (isPlatformBot({ userId, nickname })) {
+        excludedBots += 1;
+        continue;
+      }
       const intent = scoreLeadIntent(text, rules.intentKeywords);
       remember({
         userId,
@@ -509,6 +542,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
       watchIntent: leads.filter(lead => lead.tier === "watch").length,
       commenterLeads: leads.filter(lead => lead.role === "commenter").length,
       authorLeads: leads.filter(lead => lead.role === "author").length,
+      ...(excludedBots > 0 ? { excludedBots } : {}),
     },
   };
 }
@@ -518,11 +552,12 @@ export function mergeHotTopics(...lists) {
   const add = (raw, count, source) => {
     const topic = normalizeTopicLabel(raw);
     if (!topic) return;
+    const key = topic.toLowerCase();
     const safeCount = Number.isFinite(count) && count > 0 ? Math.round(count) : 1;
     const origin = cleanText(source) || "keyword";
-    const previous = bag.get(topic);
+    const previous = bag.get(key);
     if (!previous) {
-      bag.set(topic, { topic, count: safeCount, source: origin });
+      bag.set(key, { topic, count: safeCount, source: origin });
       return;
     }
     previous.count += safeCount;

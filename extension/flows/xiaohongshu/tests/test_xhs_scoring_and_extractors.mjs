@@ -786,6 +786,60 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
   } finally {
     emptyDetail.close();
   }
+
+  const realExploreNoise = mount(`${ORIGIN}/explore`, `
+    <div class="side-bar">
+      <div class="channel-list">
+        <a class="link-wrapper" href="/explore?channel_id=homefeed_recommend"><span class="channel">首页</span></a>
+        <a class="link-wrapper" href="/notification"><span class="channel">消息</span></a>
+        <a class="icp-text" href="//beian.miit.gov.cn/">沪ICP备13030189号</a>
+        <a class="channel" href="/license">网络文化经营许可证：沪网文[2021]1545-113号</a>
+        <a class="channel" href="/about">点点ai</a>
+      </div>
+    </div>
+    <div id="channel-container">
+      <div class="channel-list">
+        <span class="channel">科技</span>
+        <span class="channel">职场</span>
+      </div>
+    </div>
+  `);
+  try {
+    const res = realExploreNoise.run(inspectXhsPageStatus, { expectedUrl: `${ORIGIN}/explore` });
+    const names = res.hotTopics.map(t => t.topic);
+    assert.deepEqual(names, ["科技", "职场"]);
+  } finally {
+    realExploreNoise.close();
+  }
+
+  const encodedTags = mount(`${ORIGIN}/explore/noteEnc1`, `
+    <div id="noteContainer">
+      <h1 id="detail-title">实测 #AI工具</h1>
+      <div id="detail-desc">
+        <a id="hash-tag" href="/search_result?keyword=AI%25E5%25B7%25A5%25E5%2585%25B7&type=54">#AI工具</a>
+        <a id="hash-tag" href="/search_result?keyword=ai%25E5%2585%25A5%25E9%2597%25A8&type=54">#ai入门</a>
+      </div>
+    </div>
+  `);
+  try {
+    const det = encodedTags.run(readXhsNoteDetailAndComments, { expectedUrl: `${ORIGIN}/explore/noteEnc1` });
+    assert.deepEqual(det.note.hashtags, ["AI工具", "ai入门"]);
+  } finally {
+    encodedTags.close();
+  }
+
+  const botFiltered = extractAndRankLeads([{
+    noteId: "nBot1",
+    url: `${ORIGIN}/explore/nBot1?xsec_token=KEEPTOK&xsec_source=pc_search`,
+    note: { noteId: "nBot1", url: `${ORIGIN}/explore/nBot1?xsec_source=pc_feed`, title: "AI工具合集", likes: 500, comments: 2 },
+    comments: [
+      { userId: "6183ecf0000000001000a284", nickname: "点点", text: "你希望每天几点收到呀？" },
+      { userId: "realUser99", nickname: "真实用户", text: "请问多少钱求链接" },
+    ],
+  }], { minLikes: 10, minComments: 1, includeAuthors: false });
+  assert.equal(botFiltered.summary.excludedBots, 1);
+  assert.deepEqual(botFiltered.leads.map(l => l.userId), ["realUser99"]);
+  assert.match(botFiltered.leads[0].sourceNoteUrl, /xsec_token=KEEPTOK/);
 });
 
 test("executeXhsOutreachAction prefills without sending and only sends in send mode", () => {

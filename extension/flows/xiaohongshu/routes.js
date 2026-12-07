@@ -39,7 +39,7 @@ export function isXiaohongshuSearchUrl(raw) {
 
 export function isXiaohongshuNoteUrl(raw) {
   if (!isXiaohongshuUrl(raw)) return false;
-  return /^\/(?:explore|discovery\/item)\/[a-zA-Z0-9]+/u.test(new URL(raw).pathname);
+  return /^\/(?:explore|discovery\/item|search_result)\/[a-zA-Z0-9]+/u.test(new URL(raw).pathname);
 }
 
 export function isXiaohongshuProfileUrl(raw) {
@@ -56,7 +56,7 @@ export function extractNoteId(raw) {
   if (!raw) return null;
   const text = String(raw).trim();
   if (isAbsoluteUrl(text) && !isXiaohongshuUrl(text)) return null;
-  const match = text.match(/\/(?:explore|discovery\/item)\/([a-zA-Z0-9]+)/u);
+  const match = text.match(/\/(?:explore|discovery\/item|search_result)\/([a-zA-Z0-9]+)/u);
   return match ? match[1] : null;
 }
 
@@ -88,7 +88,7 @@ export function normalizeNoteUrl(raw, { xsecToken } = {}) {
     const parsed = new URL(raw, XHS_ORIGIN);
     if (isAbsoluteUrl(raw) && !isXiaohongshuUrl(parsed.href)) return null;
     const token = xsecToken || parsed.searchParams.get("xsec_token");
-    const source = parsed.searchParams.get("xsec_source");
+    const source = parsed.searchParams.get("xsec_source") || (token && parsed.pathname.startsWith("/search_result/") ? "pc_search" : "");
     if (token) url.searchParams.set("xsec_token", token);
     if (source) url.searchParams.set("xsec_source", source);
   } catch { /* keep canonical url */ }

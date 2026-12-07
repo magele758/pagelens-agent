@@ -497,8 +497,12 @@ export async function runXhsLeadDiscovery({
         }
         details.push({
           ...note,
+          url,
           matchedTopic: noteKeyword.get(String(note.noteId)) || "",
-          note: detail.note,
+          note: {
+            ...detail.note,
+            url: /xsec_token=/u.test(String(detail.note.url || "")) ? detail.note.url : url,
+          },
           comments: detail.comments || [],
         });
         topicLists.push(detail.hotTopics);

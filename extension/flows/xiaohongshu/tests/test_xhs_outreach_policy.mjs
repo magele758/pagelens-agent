@@ -152,6 +152,10 @@ check("note and profile helpers reject spoofed origins", () => {
   const note = "https://www.xiaohongshu.com/explore/abc123?xsec_token=tok&xsec_source=pc";
   assert.equal(isXiaohongshuNoteUrl(note), true);
   assert.equal(isXiaohongshuNoteUrl("https://www.xiaohongshu.com/discovery/item/abc123"), true);
+  assert.equal(isXiaohongshuNoteUrl("https://www.xiaohongshu.com/search_result/6aeb03d10000000003003530?xsec_token=ABdsA26&xsec_source="), true);
+  assert.equal(extractNoteId("https://www.xiaohongshu.com/search_result/6aeb03d10000000003003530?xsec_token=ABdsA26"), "6aeb03d10000000003003530");
+  const normalizedSearchNote = normalizeNoteUrl("https://www.xiaohongshu.com/search_result/6aeb03d10000000003003530?xsec_token=ABdsA26&xsec_source=");
+  assert.equal(normalizedSearchNote, "https://www.xiaohongshu.com/explore/6aeb03d10000000003003530?xsec_token=ABdsA26&xsec_source=pc_search");
   assert.equal(isXiaohongshuNoteUrl("http://www.xiaohongshu.com/explore/abc123"), false);
   assert.equal(extractNoteId(note), "abc123");
   assert.equal(extractNoteId("/explore/abc123"), "abc123");

@@ -79,10 +79,24 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
     if (path === "/" || path === "/explore" || path === "/explore/") return "explore";
     return "other";
   };
+  const decodeTopic = (raw) => {
+    let text = String(raw || "");
+    for (let i = 0; i < 2 && /%[0-9A-Fa-f]{2}/u.test(text); i += 1) {
+      try {
+        const next = decodeURIComponent(text);
+        if (next === text) break;
+        text = next;
+      } catch {
+        break;
+      }
+    }
+    return text;
+  };
   const normalizeTopic = (raw) => {
-    const text = String(raw || "").replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
-    if (!text || text.length > 40) return "";
-    if (/^(登录|发送|综合|最热|最新|发现|全部|默认|发布|通知|我)$/u.test(text)) return "";
+    const text = decodeTopic(raw).replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
+    if (!text || text.length > 24) return "";
+    if (/^(登录|发送|综合|最热|最新|发现|全部|默认|发布|通知|我|首页|消息|直播|RED|点点|点点ai|营业执照|自营经营者信息|创作中心|业务合作|关于我们|下载App|隐私政策|用户协议|更多|设置)$/iu.test(text)) return "";
+    if (/ICP备|公网安备|网信算备|许可证|资格证书|平台备字|举报|违法不良|营业执照|经营者信息|400\d{7}|[：:]/u.test(text)) return "";
     if (/^[\d.+＋+万千亿wWkK]+$/u.test(text)) return "";
     return text;
   };
@@ -92,14 +106,17 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
       const topic = normalizeTopic(raw);
       if (topic) found.push({ topic, source });
     };
+    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, nav, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
     const groups = [
-      [".channel-list a, .channel-list .channel, a.channel", "channel"],
+      ["#channel-container .channel, .feeds-page .channel-container .channel, .channel-container .channel, .channel-list .channel, .channel-list a, a.channel", "channel"],
       [".hot-tag, .trending a, .trending-item, .trending li", "trending"],
       [".search-suggest a, .search-suggest span, .sug-item, .related-search a, .related-search span, .topic-chip, .tag-chip", "suggestion"],
     ];
     for (const [selector, source] of groups) {
       for (const el of document.querySelectorAll(selector)) {
-        if (!isVisible(el) || el.closest(".comment-item, .comments-container")) continue;
+        if (!isVisible(el) || el.closest(noiseContainer)) continue;
+        const href = String(el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "");
+        if (/beian\.miit|12377\.cn|shjbzx|homefeed_recommend|\/notification|\/creator/iu.test(href)) continue;
         push(el.textContent, source);
       }
     }
@@ -109,8 +126,9 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
     }
     const map = new Map();
     for (const item of found) {
-      const prev = map.get(item.topic);
-      if (!prev) map.set(item.topic, { topic: item.topic, count: 1, source: item.source });
+      const key = item.topic.toLowerCase();
+      const prev = map.get(key);
+      if (!prev) map.set(key, { topic: item.topic, count: 1, source: item.source });
       else {
         prev.count += 1;
         if (!prev.source.split(" · ").includes(item.source)) prev.source = `${prev.source} · ${item.source}`;
@@ -243,10 +261,24 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     if (path === "/" || path === "/explore" || path === "/explore/") return "explore";
     return "other";
   };
+  const decodeTopic = (raw) => {
+    let text = String(raw || "");
+    for (let i = 0; i < 2 && /%[0-9A-Fa-f]{2}/u.test(text); i += 1) {
+      try {
+        const next = decodeURIComponent(text);
+        if (next === text) break;
+        text = next;
+      } catch {
+        break;
+      }
+    }
+    return text;
+  };
   const normalizeTopic = (raw) => {
-    const text = String(raw || "").replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
-    if (!text || text.length > 40) return "";
-    if (/^(登录|发送|综合|最热|最新|发现|全部|默认|发布|通知|我)$/u.test(text)) return "";
+    const text = decodeTopic(raw).replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
+    if (!text || text.length > 24) return "";
+    if (/^(登录|发送|综合|最热|最新|发现|全部|默认|发布|通知|我|首页|消息|直播|RED|点点|点点ai|营业执照|自营经营者信息|创作中心|业务合作|关于我们|下载App|隐私政策|用户协议|更多|设置)$/iu.test(text)) return "";
+    if (/ICP备|公网安备|网信算备|许可证|资格证书|平台备字|举报|违法不良|营业执照|经营者信息|400\d{7}|[：:]/u.test(text)) return "";
     if (/^[\d.+＋+万千亿wWkK]+$/u.test(text)) return "";
     return text;
   };
@@ -256,14 +288,17 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const topic = normalizeTopic(raw);
       if (topic) found.push({ topic, source });
     };
+    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, nav, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
     const groups = [
-      [".channel-list a, .channel-list .channel, a.channel", "channel"],
+      ["#channel-container .channel, .feeds-page .channel-container .channel, .channel-container .channel, .channel-list .channel, .channel-list a, a.channel", "channel"],
       [".hot-tag, .trending a, .trending-item, .trending li", "trending"],
       [".search-suggest a, .search-suggest span, .sug-item, .related-search a, .related-search span, .topic-chip, .tag-chip", "suggestion"],
     ];
     for (const [selector, source] of groups) {
       for (const el of document.querySelectorAll(selector)) {
-        if (!isVisible(el) || el.closest(".comment-item, .comments-container")) continue;
+        if (!isVisible(el) || el.closest(noiseContainer)) continue;
+        const href = String(el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "");
+        if (/beian\.miit|12377\.cn|shjbzx|homefeed_recommend|\/notification|\/creator/iu.test(href)) continue;
         push(el.textContent, source);
       }
     }
@@ -273,8 +308,9 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     }
     const map = new Map();
     for (const item of found) {
-      const prev = map.get(item.topic);
-      if (!prev) map.set(item.topic, { topic: item.topic, count: 1, source: item.source });
+      const key = item.topic.toLowerCase();
+      const prev = map.get(key);
+      if (!prev) map.set(key, { topic: item.topic, count: 1, source: item.source });
       else {
         prev.count += 1;
         if (!prev.source.split(" · ").includes(item.source)) prev.source = `${prev.source} · ${item.source}`;
@@ -513,9 +549,24 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
   const noteText = desc?.querySelector(".note-text");
   const content = textOf(noteText) || textOf(desc);
   const tagSet = [];
+  const seenTags = new Set();
   const pushTag = (raw) => {
-    const text = String(raw || "").replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
-    if (text && text.length <= 40 && !tagSet.includes(text)) tagSet.push(text);
+    let decoded = String(raw || "");
+    for (let i = 0; i < 2 && /%[0-9A-Fa-f]{2}/u.test(decoded); i += 1) {
+      try {
+        const next = decodeURIComponent(decoded);
+        if (next === decoded) break;
+        decoded = next;
+      } catch {
+        break;
+      }
+    }
+    const text = decoded.replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
+    const key = text.toLowerCase();
+    if (text && text.length <= 40 && !seenTags.has(key)) {
+      seenTags.add(key);
+      tagSet.push(text);
+    }
   };
   for (const match of `${title}\n${content}`.matchAll(/#([^\s#]{1,40})#?/gu)) pushTag(match[1]);
   const tagRoot = document.querySelector("#detail-desc, .note-content") || document;
