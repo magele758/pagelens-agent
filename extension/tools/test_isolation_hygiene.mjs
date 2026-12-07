@@ -62,7 +62,7 @@ assert.equal(strippedSample.includes("data-pagelens-player"), false);
 assert.equal(strippedSample.includes("data-pagelens-hl"), false);
 assert.equal(strippedSample.includes("data-pagelens-category-search"), true);
 
-// 1. Manifest 资源隔离，权限不被改坏。
+// 1. Manifest 资源隔离。按需权限由 test_optional_permissions.mjs 覆盖。
 {
   const manifest = JSON.parse(read("extension/manifest.json"));
   const wars = manifest.web_accessible_resources;
@@ -77,12 +77,6 @@ assert.equal(strippedSample.includes("data-pagelens-category-search"), true);
   assert.deepEqual(seller.resources, ["skills/tiktok-mx-draft/seller-product-list.mjs"]);
   assert.deepEqual(seller.matches, ["https://seller.tiktokshopglobalselling.com/*"]);
   assert.equal(seller.use_dynamic_url, true);
-  const installApi = ["activeTab", "alarms", "contextMenus", "debugger", "declarativeNetRequestWithHostAccess", "offscreen", "scripting", "sidePanel", "storage", "unlimitedStorage"];
-  const optionalApi = ["bookmarks", "clipboardRead", "clipboardWrite", "cookies", "downloads", "favicon", "history", "nativeMessaging", "notifications", "pageCapture", "search", "sessions", "tabGroups", "tabs", "userScripts", "webNavigation"];
-  assert.deepEqual([...manifest.permissions].sort(), [...installApi, ...optionalApi].sort());
-  assert.deepEqual([...(manifest.optional_permissions || [])], []);
-  assert.deepEqual([...(manifest.host_permissions || [])].sort(), ["<all_urls>", "file://*/*", "http://*/*", "https://*/*"]);
-  assert.deepEqual([...(manifest.optional_host_permissions || [])], []);
 }
 
 // 2. 宿主 DOM 不再写品牌属性。tiktok-mx-native.mjs 的 data-pagelens-mx-delist 不在本次扫描范围。
