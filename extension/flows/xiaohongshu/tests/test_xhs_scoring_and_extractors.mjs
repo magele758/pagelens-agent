@@ -788,30 +788,34 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
   }
 
   const realExploreNoise = mount(`${ORIGIN}/explore`, `
-    <div class="side-bar">
-      <div class="channel-list">
-        <a class="link-wrapper" href="/explore?channel_id=homefeed_recommend"><span class="channel">首页</span></a>
-        <a class="link-wrapper" href="/notification"><span class="channel">消息</span></a>
-        <a class="icp-text" href="//beian.miit.gov.cn/">沪ICP备13030189号</a>
-        <a class="channel" href="/license">网络文化经营许可证：沪网文[2021]1545-113号</a>
-        <a class="channel" href="/about">点点ai</a>
+    <div class="main-container with-side-bar">
+      <div class="side-bar">
+        <div class="channel-list">
+          <a class="link-wrapper" href="/explore?channel_id=homefeed_recommend"><span class="channel">首页</span></a>
+          <a class="link-wrapper" href="/notification"><span class="channel">消息</span></a>
+          <a class="icp-text" href="//beian.miit.gov.cn/">沪ICP备13030189号</a>
+          <a class="channel" href="/license">网络文化经营许可证：沪网文[2021]1545-113号</a>
+          <a class="channel" href="/about">点点ai</a>
+        </div>
+      </div>
+      <div class="feeds-page">
+        <div class="channel-container">
+          <div class="scroll-container channel-scroll-container-ai" id="channel-container">
+            <div class="content-container">
+              <div id="homefeed.fashion_v3" class="channel"><div class="channel-content active"> 穿搭 </div></div>
+              <div id="homefeed.food_v3" class="channel"><div class="channel-content"> 美食 </div></div>
+              <div id="homefeed.career_v3" class="channel"><div class="channel-content"> 职场 </div></div>
+              <div class="channel" aria-hidden="true"><div class="channel-content"> 隐藏占位 </div></div>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-    <div id="channel-container">
-      <div class="channel-list">
-        <span class="channel">科技</span>
-        <span class="channel">职场</span>
-      </div>
-    </div>
-    <nav class="content-container">
-      <div id="homefeed.fashion_v3" class="channel">穿搭</div>
-      <div id="homefeed.food_v3" class="channel">美食</div>
-    </nav>
   `);
   try {
     const res = realExploreNoise.run(inspectXhsPageStatus, { expectedUrl: `${ORIGIN}/explore` });
     const names = res.hotTopics.map(t => t.topic);
-    assert.deepEqual(names, ["穿搭", "科技", "美食", "职场"]);
+    assert.deepEqual(names, ["穿搭", "美食", "职场"]);
   } finally {
     realExploreNoise.close();
   }

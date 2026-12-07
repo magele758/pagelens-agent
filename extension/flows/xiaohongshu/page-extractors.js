@@ -106,7 +106,7 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
       const topic = normalizeTopic(raw);
       if (topic) found.push({ topic, source });
     };
-    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
+    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, .side-bar-wrapper";
     const groups = [
       ["#channel-container .channel, .channel-container .channel, .content-container .channel, .feeds-page .channel, [class*='channel-scroll'] .channel, [class*='channel-container'] .channel, [id^='homefeed.'], .channel-list .channel, .channel-list a, a.channel", "channel"],
       [".hot-tag, .trending a, .trending-item, .trending li", "trending"],
@@ -289,7 +289,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const topic = normalizeTopic(raw);
       if (topic) found.push({ topic, source });
     };
-    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, [class*='side-bar'], [class*='sidebar'], [class*='beian'], [class*='icp'], [class*='popover'], [class*='bottom-footer']";
+    const noiseContainer = ".comment-item, .comments-container, .side-bar, .sidebar, aside, footer, .bottom-footer, .icp, .icp-text, .beian, .information-wrapper, .more-popover, .dropdown, .popover, .side-bar-wrapper";
     const groups = [
       ["#channel-container .channel, .channel-container .channel, .content-container .channel, .feeds-page .channel, [class*='channel-scroll'] .channel, [class*='channel-container'] .channel, [id^='homefeed.'], .channel-list .channel, .channel-list a, a.channel", "channel"],
       [".hot-tag, .trending a, .trending-item, .trending li", "trending"],
