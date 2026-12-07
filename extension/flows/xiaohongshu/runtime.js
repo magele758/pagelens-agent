@@ -123,6 +123,7 @@ function makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, 
   const randomFn = typeof random === "function" ? random : Math.random;
   const ctx = {
     tab: tab || null,
+    allowInactive: Boolean(tab && Number.isInteger(tab.id) && tab.active === false),
     signal,
     tabs,
     scripting,
@@ -208,6 +209,7 @@ async function navigate(ctx, href) {
     signal: ctx.signal,
     tabs: ctx.tabs,
     navigateIfMatched: true,
+    allowInactive: ctx.allowInactive,
   }));
   ctx.tab = next;
   return next;
@@ -275,7 +277,7 @@ export async function collectXhsHotTopics({ tab, signal, pacer, tabs, scripting,
     const denied = await checkPermission(ctx);
     if (denied) return { ...base, error: denied, warnings: [denied] };
     try {
-      const inPlace = ctx.tab?.active === true && Number.isInteger(ctx.tab.id) && isXiaohongshuUrl(ctx.tab.url);
+      const inPlace = Number.isInteger(ctx.tab?.id) && (ctx.tab.active === true || ctx.allowInactive) && isXiaohongshuUrl(ctx.tab.url);
       if (!inPlace) await navigate(ctx, XHS_EXPLORE_URL);
       const expectedUrl = ctx.tab.url || XHS_EXPLORE_URL;
       const status = await guarded(ctx, () => runInTab(ctx, inspectXhsPageStatus, { expectedUrl }));

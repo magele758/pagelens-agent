@@ -719,6 +719,19 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
     limited.close();
   }
 
+  const securityLimit = mount(
+    `${ORIGIN}/website-login/error?redirectPath=${encodeURIComponent(`${ORIGIN}/explore`)}&error_code=300012`,
+    `<title>安全限制</title><div>安全限制 当前网络存在风险，请切换可靠网络后重试 300012</div>`,
+  );
+  try {
+    const res = securityLimit.run(inspectXhsPageStatus, {});
+    assert.equal(res.ok, false);
+    assert.equal(res.riskSignal.kind, "captcha");
+    assert.equal(res.riskSignal.code, "XHS_CAPTCHA");
+  } finally {
+    securityLimit.close();
+  }
+
   const like429 = mount(`${ORIGIN}/search_result?keyword=AI`, `
     <div class="feeds-container">
       <section class="note-item">

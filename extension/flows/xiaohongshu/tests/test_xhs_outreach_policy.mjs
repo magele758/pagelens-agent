@@ -237,6 +237,20 @@ await checkAsync("openXhsWorkflowTab reuses, updates, or creates", async () => {
   await openXhsWorkflowTab({ tab: inactive.tabs[0], href: XHS_EXPLORE_URL, tabs: inactive });
   assert.equal(inactive.calls.create.length, 1);
   assert.equal(inactive.calls.update.length, 0);
+
+  const boundBg = tabDouble([{ id: 8, active: false, windowId: 2, url: XHS_EXPLORE_URL }]);
+  const movedBg = await openXhsWorkflowTab({
+    tab: boundBg.tabs[0],
+    href: search,
+    navigateIfMatched: true,
+    allowInactive: true,
+    tabs: boundBg,
+  });
+  assert.equal(movedBg.id, 8);
+  assert.equal(movedBg.url, search);
+  assert.equal(boundBg.calls.create.length, 0);
+  assert.equal(boundBg.calls.update.length, 1);
+  assert.deepEqual(boundBg.calls.update[0].props, { url: search, active: false });
 });
 
 await checkAsync("openXhsWorkflowTab rejects bad urls, redirects, close, abort, and timeout", async () => {

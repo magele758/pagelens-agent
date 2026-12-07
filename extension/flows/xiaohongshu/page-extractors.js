@@ -35,8 +35,10 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
       return isVisible(el);
     });
     const loginNode = [...document.querySelectorAll(".login-container, .login-modal, .login-modal-container")].find(isVisible);
-    if (captchaNode || /滑动验证|安全验证|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(blob)) {
-      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或人机校验" };
+    const currentHref = String(view?.location?.href || "");
+    const titleText = String(document.title || "");
+    if (captchaNode || /\/website-login\/(?:captcha|error)\b|[?&]error_code=(?:30001[1235]|-104)\b/iu.test(currentHref) || /滑动验证|安全验证|安全限制|当前网络存在风险|请切换可靠网络|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(`${titleText}\n${blob}`)) {
+      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或安全限制拦截" };
     }
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
@@ -80,7 +82,7 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
   const normalizeTopic = (raw) => {
     const text = String(raw || "").replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
     if (!text || text.length > 40) return "";
-    if (/^(登录|发送|综合|最热|最新)$/u.test(text)) return "";
+    if (/^(登录|发送|综合|最热|最新|发现|全部|默认|发布|通知|我)$/u.test(text)) return "";
     if (/^[\d.+＋+万千亿wWkK]+$/u.test(text)) return "";
     return text;
   };
@@ -182,8 +184,10 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       return isVisible(el);
     });
     const loginNode = [...document.querySelectorAll(".login-container, .login-modal, .login-modal-container")].find(isVisible);
-    if (captchaNode || /滑动验证|安全验证|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(blob)) {
-      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或人机校验" };
+    const currentHref = String(view?.location?.href || "");
+    const titleText = String(document.title || "");
+    if (captchaNode || /\/website-login\/(?:captcha|error)\b|[?&]error_code=(?:30001[1235]|-104)\b/iu.test(currentHref) || /滑动验证|安全验证|安全限制|当前网络存在风险|请切换可靠网络|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(`${titleText}\n${blob}`)) {
+      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或安全限制拦截" };
     }
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
@@ -242,7 +246,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   const normalizeTopic = (raw) => {
     const text = String(raw || "").replace(/\s+/g, " ").trim().replace(/^#+/u, "").replace(/#+$/u, "").trim();
     if (!text || text.length > 40) return "";
-    if (/^(登录|发送|综合|最热|最新)$/u.test(text)) return "";
+    if (/^(登录|发送|综合|最热|最新|发现|全部|默认|发布|通知|我)$/u.test(text)) return "";
     if (/^[\d.+＋+万千亿wWkK]+$/u.test(text)) return "";
     return text;
   };
@@ -434,8 +438,10 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
       return isVisible(el);
     });
     const loginNode = [...document.querySelectorAll(".login-container, .login-modal, .login-modal-container")].find(isVisible);
-    if (captchaNode || /滑动验证|安全验证|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(blob)) {
-      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或人机校验" };
+    const currentHref = String(view?.location?.href || "");
+    const titleText = String(document.title || "");
+    if (captchaNode || /\/website-login\/(?:captcha|error)\b|[?&]error_code=(?:30001[1235]|-104)\b/iu.test(currentHref) || /滑动验证|安全验证|安全限制|当前网络存在风险|请切换可靠网络|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(`${titleText}\n${blob}`)) {
+      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或安全限制拦截" };
     }
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
@@ -690,8 +696,10 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
       return isVisible(el);
     });
     const loginNode = [...document.querySelectorAll(".login-container, .login-modal, .login-modal-container")].find(isVisible);
-    if (captchaNode || /滑动验证|安全验证|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(blob)) {
-      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或人机校验" };
+    const currentHref = String(view?.location?.href || "");
+    const titleText = String(document.title || "");
+    if (captchaNode || /\/website-login\/(?:captcha|error)\b|[?&]error_code=(?:30001[1235]|-104)\b/iu.test(currentHref) || /滑动验证|安全验证|安全限制|当前网络存在风险|请切换可靠网络|访问异常|人机验证|人机校验|请完成验证|拖动滑块|请输入验证码/u.test(`${titleText}\n${blob}`)) {
+      return { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或安全限制拦截" };
     }
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };

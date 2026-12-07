@@ -149,6 +149,7 @@ export async function openXhsWorkflowTab({
   signal,
   tabs,
   navigateIfMatched = false,
+  allowInactive = false,
   timeoutMs = TAB_TIMEOUT_MS,
 } = {}) {
   signal?.throwIfAborted();
@@ -159,19 +160,20 @@ export async function openXhsWorkflowTab({
     throw new Error("无法打开小红书标签页。");
   }
 
-  const active = Number.isInteger(tab?.id) && tab.active === true;
-  const matched = active && matchesPage(tab, accept);
+  const usable = Number.isInteger(tab?.id) && (tab.active === true || allowInactive === true);
+  const wantActive = !(allowInactive === true && tab?.active === false);
+  const matched = usable && matchesPage(tab, accept);
   const reuseInPlace = matched && (!navigateIfMatched || sameLocation(tab.url, href));
   let target;
   if (reuseInPlace) {
     target = tab;
-  } else if (active && onXiaohongshuTab(tab) && typeof tabApi.update === "function") {
-    target = await tabApi.update(tab.id, { url: href, active: true });
-    if (!Number.isInteger(target?.id)) target = { ...tab, id: tab.id, url: href, active: true, status: "loading" };
+  } else if (usable && onXiaohongshuTab(tab) && typeof tabApi.update === "function") {
+    target = await tabApi.update(tab.id, { url: href, active: wantActive });
+    if (!Number.isInteger(target?.id)) target = { ...tab, id: tab.id, url: href, active: wantActive, status: "loading" };
   } else {
     target = await tabApi.create({
       url: href,
-      active: true,
+      active: wantActive,
       ...(Number.isInteger(tab?.windowId) ? { windowId: tab.windowId } : {}),
     });
   }
@@ -182,7 +184,7 @@ export async function openXhsWorkflowTab({
     signal?.throwIfAborted();
     const current = await tabApi.get(target.id).catch(() => null);
     signal?.throwIfAborted();
-    if (!current || current.id !== target.id || current.active !== true) {
+    if (!current || current.id !== target.id || (wantActive && current.active !== true)) {
       throw new Error("小红书标签已关闭或切换，请重试。");
     }
     if (current.status !== "loading") {
