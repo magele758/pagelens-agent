@@ -1,5 +1,8 @@
 import { normalizeMediaOrigins } from './media.js';
-import { CGW_WORKER_CONTENT_TYPE, createWorkerFetcher, gatewayWorkerBody, workbenchEndpoint } from './worker-transport.js';
+import { CGW_WORKER_CONTENT_TYPE, createWorkerFetcher, gatewayWorkerBody, usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
+import { createTemuLoginAccounts } from './temu-login-accounts.js';
+import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
+  platformAccountFailure, platformAccountRequest, platformAccountSender, readPlatformAccountScope } from './platform-account-bridge.js';
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
@@ -13,7 +16,11 @@ const retryMaxMs = 60000;
 const legacyRetryMs = 5000;
 const focusPollMs = 2000;
 const progressTimeoutMs = 2400;
-const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory']);
+const mutatingActions = new Set(['list', 'temu_seller_support', 'temu_seller_support_batch']);
+const temuSessionActions = new Set(['list', 'campaign_preview', 'pricing_preview', 'temu_shop_probe',
+  'temu_inventory', 'temu_listing_review', 'temu_seller_support', 'temu_seller_support_batch']);
+const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory', 'temu_listing_review',
+  'temu_seller_support', 'temu_seller_support_batch']);
 
 export function workerEndpoint(input) {
   const url = new URL(input);
@@ -26,8 +33,9 @@ export function workerEndpoint(input) {
   return url.href.replace(/\/$/u, '');
 }
 
-export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm,
+export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm, temuLogin,
     focusTab = async () => false,
+    readWorkbenchScope,
     interval = setInterval, clearInterval: clear = clearInterval,
     schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
@@ -45,19 +53,20 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 
   async function post({ base, token, workbenchUrl }, route, body, { timeout = 12000, signal } = {}) {
     const deadline = AbortSignal.timeout(timeout);
-    const gatewayToken = workbenchUrl && token;
+    const gatewaySession = workbenchUrl || usesGatewaySession(base);
+    const gatewayToken = gatewaySession && token;
     const response = await fetcher(base + '/' + route, {
-      method: 'POST', credentials: workbenchUrl ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
+      method: 'POST', credentials: gatewaySession ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
       headers: {
         'Content-Type': gatewayToken ? CGW_WORKER_CONTENT_TYPE : 'application/json',
-        ...(!workbenchUrl && token && { Authorization: 'Bearer ' + token }),
+        ...(!gatewaySession && token && { Authorization: 'Bearer ' + token }),
       },
       body: gatewayToken ? gatewayWorkerBody(token, body) : JSON.stringify(body),
       signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     }, { workbenchUrl, timeout });
     if (!response.ok) {
       let message = '任务服务请求失败（HTTP ' + response.status + '）。';
-      if (workbenchUrl && response.status === 401) {
+      if (gatewaySession && response.status === 401) {
         const error = await response.json().catch(() => null);
         if (String(error?.code) === '-702') message = '请先在当前 Chrome 登录已配置的工作台。';
       }
@@ -102,9 +111,9 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     if (previous?.deviceId === config.deviceId) {
       receiving = undefined;
       // A worker process may be stopped during a browser operation. Recover only
-      // the receipt; never repeat a listing whose click may already have happened.
-      const result = previous.result || (previous.action === 'list'
-        ? { status: 'submission_unknown', message: '插件在刊登期间重启，请按货号核对平台记录。' }
+      // the receipt when a final click may already have happened.
+      const result = previous.result || (mutatingActions.has(previous.action)
+        ? { status: 'submission_unknown', message: '插件在操作期间重启，请核对 Temu 操作回执。' }
         : { status: 'failed', message: '插件在读取期间重启，请重新派发读取任务。' });
       await complete(config, { ...previous, result });
       return 0;
@@ -167,10 +176,22 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     }, focusPollMs) : undefined;
     let result;
     try {
-      result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins, workerOrigin: new URL(config.base).origin,
+      result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins,
+        workerOrigin: new URL(config.base).origin, workerBase: config.base,
+        ...(task.action === 'temu_shop_probe' && temuLogin && {
+          recoverTemuLogin: input => temuLogin.recoverForBot(config, input),
+        }),
+        ...(temuSessionActions.has(task.action) && task.params?.platform === 'temu' && temuLogin && {
+          recoverAuthorizedTemuLogin: input => temuLogin.recoverForBot(config, { ...input, requireAuthorization: true }),
+          validateTemuSession: shop => temuLogin.validateBotSession(config, shop),
+        }),
+        ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
+          uploadInventory: fields => post(config, 'inventory-snapshot', { ...fields, ...leaseBody },
+            { signal: controller.signal }),
+        }),
         ...(supportsProgress && { reportProgress }) });
     } catch (error) {
-      result = { status: task.action === 'list' && controller.signal.aborted
+      result = { status: mutatingActions.has(task.action) && controller.signal.aborted
         ? 'submission_unknown' : 'failed',
       message: controller.signal.aborted ? '插件失去任务租约，请核对结果。'
         : String(error?.message || '插件动作未完成。').slice(0, 400) };
@@ -189,6 +210,10 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
   function tick() {
     if (running || pairing) return running;
     cancelRetry();
+    if (temuLogin?.isSwitching()) {
+      retryTimer = schedule(() => { retryTimer = undefined; void tick(); }, 1500);
+      return;
+    }
     const controller = new AbortController();
     receiving = controller;
     running = receive(controller.signal).then(delay => {
@@ -218,7 +243,23 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return running;
   }
 
-  async function manage({ type, url, code, name, mediaOrigins, workbenchUrl }) {
+  async function manage(message) {
+    const { type, url, code, name, mediaOrigins, workbenchUrl } = message;
+    if (temuLogin && type.startsWith('pl.crossBorder.temu-login-')) {
+      const config = (await current())[CONFIG];
+      if (type === 'pl.crossBorder.temu-login-status') return temuLogin.status(config);
+      if (pairing || running && !receiving) throw Error('请等待当前浏览器任务结束后再操作 Temu 账号。');
+      pairing = true;
+      cancelRetry();
+      receiving?.abort();
+      try {
+        await running;
+        return await temuLogin.manage(message, config);
+      } finally {
+        pairing = false;
+        if (config) void tick();
+      }
+    }
     if (type === 'pl.crossBorder.status') {
       const state = await current();
       const config = state[CONFIG];
@@ -232,7 +273,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     const disconnect = type === 'pl.crossBorder.disconnect';
     const configureWorkbench = type === 'pl.crossBorder.configure-workbench';
     if (!disconnect && !configureWorkbench && type !== 'pl.crossBorder.pair') throw new Error('未知的派单设置。');
-    if (pairing || running && !receiving) throw new Error('请等待当前插件任务结束。');
+    if (pairing || running && !receiving || temuLogin?.isSwitching()) throw new Error('请等待当前插件任务结束。');
     pairing = true;
     cancelRetry();
     receiving?.abort();
@@ -274,7 +315,44 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     }
   }
 
-  return { manage, tick, async start() {
+  async function managePlatformAccounts(input, sender) {
+    const { action, payload } = platformAccountRequest(input);
+    if (!temuLogin?.managePlatformAccounts || !readWorkbenchScope)
+      throw platformAccountError('platform-account-unavailable');
+    const config = (await current())[CONFIG];
+    checkPlatformAccountPairing(config, sender.page);
+    const { scope } = await post(config, 'device-scope', {}).catch(error => {
+      if ([401, 403].includes(error?.status)) throw platformAccountError('platform-account-pairing');
+      throw error;
+    });
+    const browserScope = await readWorkbenchScope(sender);
+    if (!matchesPlatformAccountScope(scope, browserScope))
+      throw platformAccountError('platform-account-identity');
+
+    const invoke = async (operation = action) => {
+      const latest = (await current())[CONFIG];
+      if (!latest || latest.token !== config.token || latest.deviceId !== config.deviceId ||
+          latest.base !== config.base || latest.workbenchUrl !== config.workbenchUrl)
+        throw platformAccountError('platform-account-pairing');
+      return temuLogin.managePlatformAccounts(operation, payload, latest, browserScope);
+    };
+    if (action === 'list' || action === 'open') return invoke();
+    if (action === 'refresh' && temuLogin.isSwitching()) return invoke('list');
+    if (pairing || (running && !receiving) || temuLogin.isSwitching())
+      throw platformAccountError('platform-account-busy');
+    pairing = true;
+    cancelRetry();
+    receiving?.abort();
+    try {
+      await running;
+      return await invoke();
+    } finally {
+      pairing = false;
+      void tick();
+    }
+  }
+
+  return { manage, managePlatformAccounts, tick, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();
@@ -285,7 +363,9 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 export function installCrossBorderWorker({ api = chrome, execute }) {
   const worker = createCrossBorderWorker({
     storage: api.storage.local, fetcher: createWorkerFetcher(api), execute,
+    temuLogin: api.storage.session && createTemuLoginAccounts(api),
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
+    readWorkbenchScope: sender => readPlatformAccountScope(api, sender),
     setAlarm: async () => {
       if (!await api.alarms.get(WORKER_ALARM)) await api.alarms.create(WORKER_ALARM, { periodInMinutes: 1 });
     },
@@ -299,6 +379,14 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
     worker.manage(message).then(value => respond({ ok: true, value }), error => respond({ ok: false, error: error.message }));
     return true;
   });
+  api.runtime.onMessageExternal?.addListener((message, sender, respond) => {
+    if (message?.type !== PLATFORM_ACCOUNT_MESSAGE) return false;
+    const trustedSender = platformAccountSender(sender);
+    if (!trustedSender) return false;
+    void worker.managePlatformAccounts(message.payload, trustedSender)
+      .then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
+    return true;
+  });
   worker.start().catch(() => {});
   return worker;
 }
@@ -307,6 +395,8 @@ export async function focusTemuTaskTab(api, tabId, isCurrent) {
   const matches = value => {
     try {
       const url = new URL(value);
+      if (url.origin === 'https://seller.kuajingmaihuo.com')
+        return url.pathname === '/settle/seller-login' && !url.username && !url.password;
       return ['https://agentseller.temu.com', 'https://agentseller-eu.temu.com', 'https://agentseller-us.temu.com'].includes(url.origin) &&
         !url.username && !url.password;
     } catch { return false; }

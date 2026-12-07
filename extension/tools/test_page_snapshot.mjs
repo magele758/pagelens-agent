@@ -9,6 +9,7 @@ const { JSDOM } = require("jsdom");
 const dom = new JSDOM(
   `<body>
   <label for="mail">邮箱</label><input id="mail" data-r="10,10,200,30">
+  <input type="tel" value="12345678901" aria-label="账号手机号" data-pl-private-field data-r="10,80,200,18">
   <input id="pw" type="password" value="s3cret" aria-label="密码" data-r="10,50,200,30">
   <button id="go" data-r="10,100,80,30">登录</button>
   <button id="off" disabled data-r="10,140,80,30">禁用</button>
@@ -92,6 +93,8 @@ assert.equal(byLabel["很远"], undefined, "offscreen skipped by default");
 assert.ok(byLabel["影子按钮"], "shadow DOM control included");
 assert.equal(byLabel["密码"].secret, true);
 assert.equal(byLabel["密码"].value, undefined, "password value never leaves the page");
+assert.equal(byLabel["账号手机号"].secret, true);
+assert.equal(byLabel["账号手机号"].value, undefined, "account form value stays in the form");
 assert.equal(byLabel["城市"].kind, "select");
 assert.deepEqual(byLabel["城市"].options.map((o) => o.label), ["北京", "上海"]);
 assert.equal(byLabel["同意条款"].role, "checkbox");

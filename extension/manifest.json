@@ -24,6 +24,24 @@
     "service_worker": "sw.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://allinone.uban360.com/ai-shop-cross-country*",
+        "http://127.0.0.1/ai-shop-cross-country*",
+        "http://localhost/ai-shop-cross-country*"
+      ],
+      "js": ["integrations/cross-border/platform-account-marker.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "externally_connectable": {
+    "matches": [
+      "https://allinone.uban360.com/ai-shop-cross-country*",
+      "http://127.0.0.1/ai-shop-cross-country*",
+      "http://localhost/ai-shop-cross-country*"
+    ]
+  },
   "permissions": [
     "activeTab",
     "sidePanel",

@@ -76,7 +76,7 @@ export function operateTemuSellerData({
     return { table, headings, body: content.filter(row => !headings.includes(row)) };
   }
 
-  function flattened(rows) {
+  function flattened(rows, readCell = text) {
     const expanded = [];
     for (const [index, row] of rows.entries()) {
       const output = expanded[index] ||= [];
@@ -86,7 +86,7 @@ export function operateTemuSellerData({
         while (output[column] !== undefined) column++;
         const colSpan = Math.min(100, Math.max(1, Number(cell.getAttribute("colspan") || cell.getAttribute("aria-colspan")) || 1));
         const rowSpan = Math.min(rows.length - index, Math.max(1, Number(cell.getAttribute("rowspan") || cell.getAttribute("aria-rowspan")) || 1));
-        const value = text(cell).slice(0, 4000);
+        const value = readCell(cell, column).slice(0, 4000);
         for (let rowOffset = 0; rowOffset < rowSpan; rowOffset++) {
           const target = expanded[index + rowOffset] ||= [];
           for (let displacement = 0; displacement < colSpan; displacement++) {
@@ -130,6 +130,12 @@ export function operateTemuSellerData({
     };
   }
 
+  const busySelector = "[role='progressbar'],[aria-busy='true'],[class*='spinning']";
+  if (inventory && (main.matches(busySelector) ||
+      [...main.querySelectorAll(busySelector + ",[data-testid='beast-core-loading'],[data-testid='beast-core-spin']")].some(rendered))) {
+    return { ok: false, code: "loading", error: "Temu 正在加载商品列表。" };
+  }
+
   const warnings = [];
   const groups = [];
   let productBody, productTableRows = [];
@@ -161,13 +167,35 @@ export function operateTemuSellerData({
       productBody = body[0]?.closest("table,[role='grid'],[role='table']") ?? part.table;
       productTableRows = body.filter(row => row.children.length > 1);
     }
-    const expanded = flattened(body.slice(0, rowLimit));
+    const readRows = body.slice(0, rowLimit);
+    const expanded = flattened(readRows);
     const width = Math.max(headerWidth, 0, ...expanded.map(row => row.length));
     const columns = columnNames(headings, width);
-    const records = expanded.filter(row => row.some(Boolean) &&
-      !(new Set(row.filter(Boolean)).size === 1 && emptyHint.test(row.find(Boolean)))).map(row =>
-      Object.fromEntries(columns.flatMap((column, index) =>
-        column.visible && (row[index] || !/^列 \d+$/u.test(column.label)) ? [[column.label, row[index] || ""]] : [])));
+    const infoIndex = inventory ? columns.findIndex(column => column.label === "商品信息") : -1;
+    const images = infoIndex < 0 ? [] : flattened(readRows, (cell, index) => {
+      if (index !== infoIndex) return "";
+      const urls = [...cell.querySelectorAll("img,[class*='index-module__img__'][style*='background-image']")]
+        .map(image => image.currentSrc || image.getAttribute("src") ||
+          /^url\(["']?([^"')]+)["']?\)$/u.exec(image.style.backgroundImage)?.[1]);
+      for (const value of urls.filter(Boolean)) {
+        try {
+          const url = new URL(value, location.href);
+          if (url.protocol === "https:" && !url.username && !url.password &&
+            /(?:^|\.)kwcdn\.com$/iu.test(url.hostname) && url.pathname.startsWith("/product/") && url.href.length <= 650) {
+            if (url.search === "?imageMogr2/thumbnail/60x60") url.search = "imageMogr2/thumbnail/240x240";
+            return url.href;
+          }
+        } catch { /* Placeholder or malformed image. */ }
+      }
+      return "";
+    });
+    const records = expanded.flatMap((row, rowIndex) => {
+      if (!row.some(Boolean) || new Set(row.filter(Boolean)).size === 1 && emptyHint.test(row.find(Boolean))) return [];
+      const fields = Object.fromEntries(columns.flatMap((column, index) =>
+        column.visible && (row[index] || !/^列 \d+$/u.test(column.label)) ? [[column.label, row[index] || ""]] : []));
+      if (images[rowIndex]?.[infoIndex]) fields.商品主图 = images[rowIndex][infoIndex];
+      return [fields];
+    });
     const filtered = records.filter(row => Object.values(row).some(Boolean)).map(structuredFields);
     const caption = text(part.table.querySelector("caption")) || part.table.getAttribute("aria-label") ||
       "表格 " + (groups.length + 1);
@@ -181,9 +209,7 @@ export function operateTemuSellerData({
   const emptyMessage = lines.find(indicatesEmpty) || text([...main.querySelectorAll("p,span,td,[role='status']")].find(
     node => indicatesEmpty(text(node)) && rendered(node)
   )) || undefined;
-  const overlayLoading = [...main.querySelectorAll("[role='progressbar'],[aria-busy='true'],[class*='spinning']")]
-    .some(rendered);
-  if (overlayLoading && (inventory || !groups.some(group => group.records.length))) {
+  if (!inventory && !groups.some(group => group.records.length) && [...main.querySelectorAll(busySelector)].some(rendered)) {
     return { ok: false, code: "loading", error: "Temu 正在加载数据。" };
   }
 
@@ -441,7 +467,7 @@ export function operateTemuSellerData({
     const recordsKey = JSON.stringify([
       productRows.length, productRows.slice(0, 2).map(row => row.fields), productRows.at(-1)?.fields,
     ]);
-    const inventoryKey = JSON.stringify([page, rowTotal, size, recordsKey]);
+    const inventoryKey = JSON.stringify([page, rowTotal, size, recordsKey, liveCount]);
     let prior;
     try { prior = JSON.parse(expectedPageKey); } catch { /* Missing proof for state changes. */ }
     const samePage = verifiedScope && Array.isArray(prior) && prior[0] === page && prior[1] === rowTotal &&
@@ -470,8 +496,16 @@ export function operateTemuSellerData({
         scrollHeight: scrollOwner.scrollHeight, style: viewportProperty };
     }
     if (action === "inventory-live") {
-      if (inventoryScope !== "active" || !selectedAll || !allScope || liveCount === null || expectedPageKey !== inventoryKey)
+      if (inventoryScope !== "active")
         return { ok: false, code: "scope-unavailable", error: "未能核实 Temu 在售商品筛选。" };
+      if (liveScope) return { ok: true, alreadySelected: true };
+      // Virtual rows may change while the seller status and pagination remain
+      // the same. Switching the status does not depend on a row fingerprint.
+      if (!selectedAll || !allScope || !productBody || !Number.isSafeInteger(liveCount) ||
+          !Number.isSafeInteger(rowTotal) || !Number.isSafeInteger(size) || size <= 0 ||
+          (page !== null && page !== 1) || (allCount !== null && allCount !== rowTotal) ||
+          !Array.isArray(prior) || prior[0] !== page || prior[1] !== rowTotal || prior[2] !== size || prior[4] !== liveCount)
+        return { ok: false, code: "scope-changed", error: "未能核实 Temu 在售商品筛选。" };
       if (liveTabs.length !== 1 || !safePaginationTarget(liveTabs[0]))
         return { ok: false, code: "scope-unavailable", error: "未能唯一核对 Temu 在售商品页签。" };
       liveTabs[0].click();

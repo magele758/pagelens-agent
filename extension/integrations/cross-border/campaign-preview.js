@@ -10,6 +10,7 @@ import { prepareHostedTemuExcelBySite } from '../../flows/temu/hosted/campaigns/
 import { readHostedTemuTraffic } from '../../flows/temu/hosted/campaigns/traffic-runtime.js';
 import { countryName, loadPricingState, lookupProductQuote } from '../../flows/temu/hosted/pricing/store.js';
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
+import { openTemuTaskSession } from './temu-task-session.js';
 import { onlinePricingBook } from './pricing-sheet-read.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
 import { calculateSkuCampaigns, validSkuCampaignStrategy } from './campaign-sku-strategy.js';
@@ -60,7 +61,7 @@ function validEnrollmentPolicy(policy) {
     typeof requiredCategory === 'string' && requiredCategory.length <= 120 && requiredCategory.trim() === requiredCategory && !!requiredCategory);
 }
 
-export async function executeCampaignPreview(params, { signal, approved, reportProgress }, {
+export async function executeCampaignPreview(params, context, {
   api = globalThis.chrome,
   session = hostedSession,
   loadPricing = loadPricingState,
@@ -73,6 +74,7 @@ export async function executeCampaignPreview(params, { signal, approved, reportP
   traffic = (scope) => readHostedTemuTraffic(scope, { api }),
   now = Date.now,
 } = {}) {
+  const { approved, reportProgress } = context;
   const { platform, phase, shopName, campaignRef: requestedRef, minMargin: requestedMargin, pricingSource, pricingSheet,
     site, keyword, activityIds, spuIds, strategy, fullInventory, enrollmentPolicy, program, inventoryTabs = 5,
     inventoryPageSize = 'auto', inventoryWorkerMode = 'windows' } = params || {};
@@ -101,7 +103,7 @@ export async function executeCampaignPreview(params, { signal, approved, reportP
   }
   if (phase === 'prefill' && approved !== true) throw Error('请先确认预填活动报名表。');
   const timeout = AbortSignal.timeout(auto && !program ? 57 * 60_000 : fixed || fullInventory ? 18 * 60_000 : 225_000);
-  signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const signal = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
   const data = {
     platform, phase, ...(fixed && { shopName, site, strategy }),
     ...(fullInventory && { fullInventory, shopName, site, inventoryComplete: false }), issues: [], eligibleCampaigns: [],
@@ -159,7 +161,7 @@ export async function executeCampaignPreview(params, { signal, approved, reportP
   if (!await api.permissions.contains({ origins: [temuOrigin + '/*'] }))
     return review('浏览器助手尚未获得 Temu 店铺访问权限。');
   await progress('核对 Temu 店铺和站点', { detail: country });
-  const seller = await session('temu', { signal, keep: true });
+  const seller = await openTemuTaskSession(session, { signal, keep: true }, context);
   let tab, keep = false;
   const created = [];
   const retained = [];

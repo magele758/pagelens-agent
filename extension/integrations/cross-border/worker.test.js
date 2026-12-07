@@ -3,6 +3,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { createWorkerFetcher } from './worker-transport.js';
 import { createCrossBorderWorker, focusTemuTaskTab } from './worker.js';
+import { platformAccountSender } from './platform-account-bridge.js';
 
 const configKey = 'pl.crossBorderWorker.connection';
 const statusKey = 'pl.crossBorderWorker.status';
@@ -16,7 +17,7 @@ const workbenchUrl = workbenchOrigin + '/workspace/bot';
 const workbenchTab = workbenchUrl + '/?view=tools#/market';
 const directWorker = 'https://worker.example/api/worker';
 
-function fixture({ fetcher, execute, focusTab, now } = {}) {
+function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
   let timer;
   let alarmCleared = 0;
@@ -27,7 +28,7 @@ function fixture({ fetcher, execute, focusTab, now } = {}) {
       async set(values) { Object.assign(state, structuredClone(values)); },
       async remove(keys) { for (const key of [keys].flat()) delete state[key]; },
     },
-    fetcher, execute, focusTab, now,
+    fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope,
     schedule(run, delay) { return timer = { run, delay }; },
     unschedule(current) { if (timer === current) timer = undefined; },
     interval(run, delay) { intervals.set(delay, run); return delay; },
@@ -37,6 +38,51 @@ function fixture({ fetcher, execute, focusTab, now } = {}) {
   });
   return { state, worker, intervals, get timer() { return timer; }, get alarmCleared() { return alarmCleared; } };
 }
+
+const workbenchSender = {
+  origin: 'http://127.0.0.1:3012', url: 'http://127.0.0.1:3012/ai-shop-cross-country/#/ai-tools-kj-cross',
+  frameId: 0, tab: { id: 12 }, documentId: 'current-document', documentLifecycle: 'active',
+};
+
+test('account management admits only the workbench top-level document', () => {
+  assert.equal(platformAccountSender(workbenchSender)?.documentId, 'current-document');
+  assert.equal(platformAccountSender({ ...workbenchSender, frameId: 2 }), null);
+  assert.equal(platformAccountSender({ ...workbenchSender, documentLifecycle: 'cached' }), null);
+  assert.equal(platformAccountSender({ ...workbenchSender, origin: 'null' }), null);
+  assert.equal(platformAccountSender({ ...workbenchSender, id: 'different-extension' }), null);
+  assert.equal(platformAccountSender({ ...workbenchSender, url: 'http://127.0.0.1:3012/ai-shop-cross-country-fake' }), null);
+  assert.equal(platformAccountSender({
+    ...workbenchSender, origin: 'http://127.0.0.1:3013', url: 'http://127.0.0.1:3013/ai-shop-cross-country/',
+  }), null);
+});
+
+test('account management rejects an identity mismatch and keeps credentials off the worker HTTP requests', async () => {
+  const calls = [];
+  const scope = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
+  let browserScope = { ...scope, tenantId: '43' };
+  const { worker } = fixture({
+    fetcher: async (url, options) => {
+      assert.equal(options.headers.Authorization, 'Bearer ' + token);
+      if (url.endsWith('/next')) return json({ task: null });
+      assert.ok(url.endsWith('/device-scope'));
+      assert.equal(options.body, '{}');
+      return json({ scope });
+    },
+    readWorkbenchScope: async () => browserScope,
+    temuLogin: {
+      isSwitching: () => false,
+      managePlatformAccounts: async (...args) => { calls.push(args); return { accounts: [] }; },
+    },
+  });
+  const payload = { action: 'save', platformId: 'temu', label: '演示', password: 'local-only-fixture' };
+  const sender = platformAccountSender(workbenchSender);
+  await assert.rejects(worker.managePlatformAccounts(payload, sender), { code: 'platform-account-identity' });
+  assert.deepEqual(calls, []);
+  browserScope = scope;
+  assert.deepEqual(await worker.managePlatformAccounts(payload, sender), { accounts: [] });
+  assert.equal(calls[0][1].password, 'local-only-fixture');
+  assert.deepEqual(calls[0][3], scope);
+});
 
 test('an idle worker coalesces alarm and manual polls, then drains the queue after completing once', async () => {
   const requests = [];
@@ -263,6 +309,32 @@ test('only the gateway login failure asks the user to log into the workbench', a
     await instance.worker.tick();
     assert.equal(instance.state[statusKey].message, expected);
   }
+});
+
+test('business preflight receives only authorized Temu recovery and leaves other tasks alone', async () => {
+  const recoveries = [];
+  for (const platform of ['temu', 'shopee']) {
+    const task = { ...job, action: 'list', params: { platform } };
+    const { worker, state } = fixture({
+      fetcher: async url => url.endsWith('/next') ? json({ task }) : json({ task: { id: task.id } }),
+      execute: async (_, { recoverAuthorizedTemuLogin }) => {
+        if (platform === 'temu') {
+          assert.equal(await recoverAuthorizedTemuLogin({ sourceTabId: 21 }), null);
+        } else {
+          assert.equal(recoverAuthorizedTemuLogin, undefined);
+        }
+        return { status: 'completed' };
+      },
+      temuLogin: { isSwitching: () => false, async recoverForBot(config, input) {
+        assert.equal(config.deviceId, 'device');
+        recoveries.push(input);
+        return null;
+      } },
+    });
+    await worker.tick();
+    assert.equal(state[statusKey].status, 'completed');
+  }
+  assert.deepEqual(recoveries, [{ requireAuthorization: true, sourceTabId: 21 }]);
 });
 
 test('disconnect cancels an idle request and its retries but preserves the running-task guard', async () => {

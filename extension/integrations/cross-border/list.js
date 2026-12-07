@@ -1,4 +1,5 @@
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
+import { openTemuTaskSession } from './temu-task-session.js';
 import { createTemuListingToolCaller, isTemuDraftEditor } from '../../flows/temu/product-listing/tool-adapter.js';
 import { replayTemuListing } from '../../flows/temu/product-listing/listing.flow.mjs';
 import { createTemuVisibleAttributeSuggestions, normalizeTemuListingInput } from '../../flows/temu/product-listing/input.js';
@@ -28,10 +29,11 @@ function listingResult(params, extra) {
     sourceProductId: params.sourceProductId, title: params.product.title, sku: params.product.sku, ...extra.data } };
 }
 
-export async function listTemu(params, staged, { signal }, {
+export async function listTemu(params, staged, context, {
   api = globalThis.chrome, openSession = hostedSession, createCaller = createTemuListingToolCaller,
   replay = replayTemuListing, submit = submitTemuByReceipt,
 } = {}) {
+  const { signal } = context;
   const fillOnly = params.mode === 'fill';
   const { product, root, folder, approvedPaths, assetPaths } = staged;
   const materialNames = new Map();
@@ -70,7 +72,7 @@ export async function listTemu(params, staged, { signal }, {
   }
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
     return { status: 'needs_review', message: '插件还未获 Temu 站点权限。', data: { preflight: true } };
-  const session = await openSession('temu', { signal, keep: true });
+  const session = await openTemuTaskSession(openSession, { signal, keep: true }, context);
   const shopName = normalizeShopName(session.name);
   if (!isVerifiedTemuShop(shopName) || (params.shopName && shopName !== normalizeShopName(params.shopName))) {
     await session.release();

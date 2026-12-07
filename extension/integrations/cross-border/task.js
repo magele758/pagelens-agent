@@ -7,11 +7,15 @@ import { executePricingSheetRead } from './pricing-sheet-read.js';
 import { executePricingPreview } from './pricing-preview.js';
 import { executeTemuShopProbe } from './temu-shop-probe.js';
 import { executeTemuInventory } from './temu-inventory.js';
+import { executeTemuListingReview } from './temu-listing-review.js';
+import { executeTemuSellerSupport, executeTemuSellerSupportBatch } from './temu-seller-support.js';
 
 export async function executeCrossBorderTask(task, context, {
   collect = executeCollect, list = executeListing, campaign = executeCampaignPreview, market = executeMarketSearch,
   pricingSheet = executePricingSheetRead, pricing = executePricingPreview, dailyOperations = executeDailyOperations,
   temuShopProbe = executeTemuShopProbe, temuInventory = executeTemuInventory,
+  temuListingReview = executeTemuListingReview, temuSellerSupport = executeTemuSellerSupport,
+  temuSellerSupportBatch = executeTemuSellerSupportBatch,
 } = {}) {
   if (task.action === 'collect') return collect(task.params, context);
   if (task.action === 'daily_operations') return dailyOperations(task.params, { ...context, approved: task.approved });
@@ -22,5 +26,8 @@ export async function executeCrossBorderTask(task, context, {
   if (task.action === 'pricing_preview') return pricing(task.params, context);
   if (task.action === 'temu_shop_probe') return temuShopProbe(task.params, context);
   if (task.action === 'temu_inventory') return temuInventory(task.params, context);
+  if (task.action === 'temu_listing_review') return temuListingReview(task.params, context);
+  if (task.action === 'temu_seller_support') return temuSellerSupport(task.params, { ...context, approved: task.approved });
+  if (task.action === 'temu_seller_support_batch') return temuSellerSupportBatch(task.params, { ...context, approved: task.approved });
   throw Error('插件没有该派单动作。');
 }

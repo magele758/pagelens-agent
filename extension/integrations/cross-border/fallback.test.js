@@ -56,15 +56,18 @@ test('reads the active market in the authenticated seller tab, never the new-pro
     `<div class="index-module__drItem___2UzKL${label === active ? ' index-module__active___3Jovd' : ''}">${label}</div>`).join('')}</nav>`;
   const filter = value => `<div><label>站点</label><div data-testid="beast-core-select-header"><input value="${value}"></div></div>`;
   const marketing = 'https://agentseller.temu.com/activity/marketing-activity';
-  const inspect = (markup, url = marketing) => {
+  const inspect = (markup, url = marketing, options = {}) => {
     const dom = new JSDOM(markup, { url, runScripts: 'outside-only' });
     dom.window.HTMLElement.prototype.getClientRects = function () { return this.closest('[hidden]') ? [] : [{}]; };
-    try { return dom.window.eval(`(${inspectTemuSellerSite})()`); }
+    try { return dom.window.eval(`(${inspectTemuSellerSite})(${JSON.stringify(options)})`); }
     finally { dom.window.close(); }
   };
   assert.equal(inspect(navigation('全球') + filter('')), '');
   assert.equal(inspect(navigation('全球') + filter('英国站')), '英国站');
   assert.equal(inspect(navigation('欧区')), '');
+  assert.equal(inspect(navigation('欧区'), marketing, { includeRegion: true }), '欧区');
+  assert.equal(inspect(navigation('全球'), marketing, { includeRegion: true }), '全球');
+  assert.equal(inspect(navigation('全球') + filter('英国站'), marketing, { includeRegion: true }), '英国站');
   assert.equal(inspect(navigation('美国')), '美国站');
   assert.equal(inspect(navigation('美国') + filter('英国站')), '');
   assert.equal(inspect(navigation('全球') + filter('英国站') + filter('美国站')), '');

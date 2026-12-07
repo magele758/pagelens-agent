@@ -1,0 +1,344 @@
+import { hostedListUrl, inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
+import { waitForTemu } from '../../flows/temu/workflow-tab.js';
+
+const listUrl = hostedListUrl('temu');
+const sellerOrigin = new URL(listUrl).origin;
+const authPath = '/auth/authentication';
+const popupOrigin = 'https://seller.kuajingmaihuo.com';
+const popupPath = '/settle/seller-login';
+const sellerHomes = new Set(['/', '/main', '/home', '/portal', '/portal/']);
+const listPaths = new Set(['/goods/list', '/goods/list/']);
+const loginError = (code, message) => Object.assign(Error(message), { code: `temu-login-${code}` });
+export const TEMU_LOGIN_AGREEMENT_REVISION = 'temu-seller-authorization-v1';
+
+function routeOf(value, origin) {
+  try {
+    const url = new URL(value);
+    return url.origin === origin && !url.username && !url.password ? url.pathname : '';
+  } catch { return ''; }
+}
+
+const isPopupUrl = url => routeOf(url, popupOrigin) === popupPath;
+
+// Recheck the address in the top frame where each action executes.
+function openSellerCenter(origin, path) {
+  if (location.origin !== origin || location.pathname !== path) return false;
+  const buttons = [...document.querySelectorAll('div[class*="authentication_goto__"]')].filter(button =>
+    button.textContent.trim() === '商家中心' && button.getClientRects().length &&
+    !button.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"]'));
+  if (buttons.length !== 1) return false;
+  buttons[0].click();
+  return true;
+}
+
+export async function operateSellerLogin(origin, path, action, countryCode, fields, automaticApprovalDeadline) {
+  if (location.origin !== origin || location.pathname !== path) return { state: 'route' };
+  const norm = value => String(value || '').normalize('NFKC').replace(/[\u200b-\u200f\u2060\ufeff]/gu, '').trim();
+  const label = node => norm(node?.innerText || node?.textContent);
+  const visible = node => Boolean(node?.isConnected && node.getClientRects().length &&
+    !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility === 'visible');
+  const usable = node => visible(node) && !node.disabled && !node.closest('[aria-disabled="true"]');
+  const shown = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
+  const one = nodes => nodes.length === 1 ? nodes[0] : null;
+  const innermost = nodes => nodes.filter(node => !nodes.some(other => node !== other && node.contains(other)));
+  const renderedBody = document.body?.innerText;
+  const body = renderedBody ?? document.body?.textContent ?? '';
+  const refusal = '账号异常,无法登录';
+  if (body.includes('无法登录') && (
+    renderedBody?.slice(-16_000).split('\n').some(line => norm(line) === refusal) ||
+    [...document.querySelectorAll('div,p,span')].some(node => node.textContent.length <= 40 &&
+      norm(node.innerText ?? node.textContent) === refusal && visible(node))
+  )) return { state: 'rejected', reason: 'account-unavailable' };
+  const verification = shown(document, 'iframe[src*="captcha" i],iframe[src*="verify" i],input[autocomplete="one-time-code"],input[name*="captcha" i],input[placeholder*="验证码"], [role="dialog"], [aria-modal="true"]').some(node =>
+    node.matches('iframe,input') || /安全验证|完成验证|身份验证|拖动滑块|验证码|verify|captcha|verification/iu.test(label(node)));
+  if (verification || /请完成(?:安全|身份|人机)?验证|拖动滑块|请进行安全验证|请输入(?:短信)?验证码|verify (?:that )?you are human|complete the security verification/iu.test(body))
+    return { state: 'verification' };
+  if (/登录环境异常|登录存在风险|当前操作存在风险|账号存在风险|安全风险|登录风险|suspicious sign.in|unusual login activity/iu.test(body))
+    return { state: 'verification' };
+  const errors = shown(document, '[role="alert"],[aria-live],[class*="error" i]');
+  if (errors.some(node => /(?:密码|账号)(?:输入)?错误|账号或密码|登录失败|invalid credentials|incorrect password|incorrect account/iu.test(label(node).slice(0, 150))))
+    return { state: 'rejected' };
+
+  const inputs = [...document.querySelectorAll('input')].filter(node => usable(node) && !node.readOnly);
+  const phone = one(inputs.filter(node => node.type !== 'password' &&
+    (node.type === 'tel' || /手机|手机号|phone|mobile|\btel\b/iu.test([node.placeholder, node.autocomplete, node.getAttribute('aria-label')].join(' ')))));
+  const password = one(inputs.filter(node => node.type === 'password'));
+  if (!phone || !password) return { state: 'loading' };
+
+  const codeIn = value => norm(value).match(/(?:^|[^\d])\+\s*(86|852)(?!\d)/u)?.[1];
+  const code = node => codeIn(label(node)) || codeIn(node.getAttribute('aria-label'));
+  const expected = countryCode.slice(1);
+  const regionOptions = 'ul[class*="ST_dropdownPanel_"] li[role="option"]';
+  const prefix = one(shown(document, '[class*="mobile-number-input_prefix__"] [class*="ST_head_"]'));
+  const countryMatches = Boolean(prefix && code(prefix) === expected);
+  if (action === 'open-region') {
+    if (countryMatches) return { state: 'region-ready' };
+    if (!usable(prefix)) return { state: 'region-unavailable' };
+    prefix.click();
+    return { state: 'region-open' };
+  }
+  if (action === 'pick-region') {
+    if (countryMatches) return { state: 'region-ready' };
+    const option = one(innermost(shown(document, regionOptions).filter(node =>
+      usable(node) && label(node).length <= 45 && code(node) === expected)));
+    if (!option) return { state: 'region-waiting' };
+    option.click();
+    return { state: 'region-picked' };
+  }
+
+  if (action === 'fill') {
+    if (!countryMatches) return { state: 'region-unavailable' };
+    const write = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set;
+    for (const [input, value] of [[phone, fields.phone], [password, fields.password]]) {
+      input.focus();
+      write.call(input, value);
+      input.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+      input.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+    await new Promise(resolve => setTimeout(resolve, 0));
+    const filled = phone.isConnected && password.isConnected && phone.value === fields.phone && password.value === fields.password;
+    return { state: filled ? 'filled' : 'fill-unconfirmed' };
+  }
+
+  const form = password.form || document;
+  const agreementText = norm('您授权您的账号ID和店铺名称在卖家中心各板块共享，并已阅读并同意《账号使用须知》《隐私政策》');
+  const matchesAgreement = text => norm(text).replace(/\s+/gu, '') === agreementText;
+  const boxes = [...form.querySelectorAll('input[type="checkbox"][class*="CBX_input_"]')];
+  const statementOf = box => [...new Set([...(box.labels || []), box.parentElement, box.parentElement?.parentElement])]
+    .filter(node => visible(node) && matchesAgreement(label(node)));
+  const agreement = one(boxes.filter(box => {
+    return visible(box) && matchesAgreement(box.getAttribute('aria-label')) ||
+      statementOf(box).length > 0;
+  }));
+  const statement = agreement && one(innermost(statementOf(agreement)));
+  // These open dynamic policy destinations via click handlers, rather than exposing an href.
+  // Match the visible authorization and the official policy controls for this revision.
+  const policyControls = statement && shown(statement, 'a,button,[role="button"],[role="link"],[data-tracking-id]');
+  const expectedControls = [
+    ['《账号使用须知》', '74lCpNsoqxETeslA'],
+    ['《隐私政策》', 'yKWtdXqr4RaV5O_f'],
+  ];
+  const matchesApproval = Boolean(policyControls && policyControls.length === expectedControls.length &&
+    expectedControls.every(([text, trackingId], index) => {
+      const control = policyControls[index];
+      return usable(control) && label(control) === text &&
+        control.getAttribute('data-tracking-id') === trackingId && !control.hasAttribute('href');
+    }));
+  const agreed = Boolean(agreement?.checked && !agreement.indeterminate);
+  const loginLabels = automaticApprovalDeadline ? new Set(['授权登录']) : new Set(['授权登录', '登录']);
+  const submit = one(shown(form, 'button,[role="button"],input[type="submit"]').filter(node =>
+    loginLabels.has(node.matches('input') ? norm(node.value) : label(node) || norm(node.getAttribute('aria-label')))));
+  const matchesFields = () => Boolean(countryMatches && phone.form === password.form &&
+    phone.value === fields?.phone && password.value === fields?.password);
+  if (action === 'approve') {
+    if (!automaticApprovalDeadline || Date.now() >= automaticApprovalDeadline || !matchesApproval || !submit)
+      return { state: 'agreement-review' };
+    if (agreed) return { state: 'agreement-checked' };
+    const target = usable(agreement) ? agreement : one([...(agreement.labels || [])]
+      .filter(node => usable(node) && node.control === agreement));
+    if (!target || agreement.disabled || agreement.indeterminate || !matchesFields()) return { state: 'agreement-review' };
+    target.click();
+    return { state: agreement.checked && !agreement.indeterminate ? 'agreement-checked' : 'agreement-review' };
+  }
+  if (action === 'submit') {
+    if (!agreed) return { state: 'agreement' };
+    if (automaticApprovalDeadline && (Date.now() >= automaticApprovalDeadline || !matchesApproval))
+      return { state: 'agreement-review' };
+    if (!matchesFields() || !usable(submit))
+      return { state: 'manual-submit' };
+    submit.click();
+    return { state: 'submitted' };
+  }
+  return { state: 'form', countryMatches, agreed, matchesApproval, canSubmit: agreed && usable(submit) };
+}
+
+export async function recoverTemuSession(credential, { api = globalThis.chrome, signal, reportProgress, agreementRevision } = {}) {
+  signal?.throwIfAborted();
+  const source = await api.tabs.create({ url: listUrl, active: agreementRevision !== TEMU_LOGIN_AGREEMENT_REVISION });
+  return loginTemuFromSource(source, credential, { api, signal, reportProgress, agreementRevision });
+}
+
+export async function loginTemuFromSource(source, credential, { api = globalThis.chrome, signal, reportProgress, agreementRevision } = {}) {
+  const manual = credential == null;
+  const automaticApproval = agreementRevision === TEMU_LOGIN_AGREEMENT_REVISION;
+  const { countryCode = '+86', phone, password } = credential || {};
+  if (!manual && (!['+86', '+852'].includes(countryCode) || typeof phone !== 'string' || !/^\d{1,20}$/u.test(phone) ||
+      typeof password !== 'string' || !password.length)) throw loginError('form', 'Temu 登录信息不完整，请重新保存。');
+  if (!Number.isInteger(source?.id)) throw loginError('closed', '未能打开 Temu 登录原页。');
+  const fields = { phone, password };
+  const events = api.webNavigation.onCreatedNavigationTarget;
+  const popupIds = new Set();
+  let watching = false;
+  const observePopup = details => {
+    if (watching && details.sourceTabId === source.id && details.sourceFrameId === 0 &&
+        Number.isInteger(details.tabId) && isPopupUrl(details.url)) popupIds.add(details.tabId);
+  };
+  const get = id => api.tabs.get(id).catch(() => null);
+  const executeInDocument = async (id, func, args, documentId) => {
+    signal?.throwIfAborted();
+    const target = documentId ? { tabId: id, documentIds: [documentId] } : { tabId: id, frameIds: [0] };
+    const [reply] = await api.scripting.executeScript({ target, func, args }).catch(() => []);
+    signal?.throwIfAborted();
+    if (reply?.frameId === 0 && (!documentId || reply.documentId === documentId)) return reply;
+  };
+  const execute = async (...args) => (await executeInDocument(...args))?.result;
+  const focus = async tab => {
+    signal?.throwIfAborted();
+    if (automaticApproval) return;
+    await api.tabs.update(tab.id, { active: true });
+    await api.windows.update(tab.windowId, { focused: true });
+  };
+  let lastProgress;
+  const progress = async (step, tabId) => {
+    if (lastProgress === step) return;
+    lastProgress = step;
+    await reportProgress?.({ step, tabId });
+  };
+  const sellerDeadline = Date.now() + 30_000;
+  const deadline = Date.now() + 5 * 60_000;
+  let opened = false;
+  let popupReady = false;
+  let openDeadline = 0;
+  let returnedAt = 0;
+  let movedFromHome = false;
+  let countryAction = 'open-region';
+  let fillAttempted = false;
+  let filled = false;
+  let submitted = false;
+  let formDeadline = 0;
+  let human = false;
+  let automaticApprovalBlocked = false;
+  let automaticApprovalDocument;
+  events.addListener(observePopup);
+  try {
+    const opening = await get(source.id);
+    if (!opening) throw loginError('closed', 'Temu 登录原页已关闭。');
+    const unexpected = [opening.url, opening.pendingUrl].some(url => {
+      if (!url || url === 'about:blank') return false;
+      const path = routeOf(url, sellerOrigin);
+      return path !== authPath && !listPaths.has(path) && !sellerHomes.has(path);
+    });
+    if (unexpected) throw loginError('route', 'Temu 登录原页离开了官方卖家中心。');
+    await focus(opening);
+    await progress('打开 Temu 卖家中心登录页', source.id);
+    while (Date.now() < deadline) {
+      signal?.throwIfAborted();
+      const original = await get(source.id);
+      if (!original) throw loginError('closed', 'Temu 登录原页已关闭。');
+      if (!opened && popupIds.size) {
+        opened = true;
+        openDeadline = Date.now() + 20_000;
+      }
+      if (!original.pendingUrl && original.status !== 'loading') {
+        const route = routeOf(original.url, sellerOrigin);
+        if (listPaths.has(route)) {
+          const view = await execute(original.id, inspectHostedSellerPage, ['temu']);
+          const live = await get(original.id);
+          if (view?.status === 'ready' && !live?.pendingUrl && live?.url === original.url) {
+            await focus(live);
+            return live;
+          }
+        } else if (route === authPath && !opened) {
+          watching = true;
+          opened = await execute(original.id, openSellerCenter, [sellerOrigin, authPath]);
+          if (opened) openDeadline = Date.now() + 20_000;
+        } else if (sellerHomes.has(route) && !movedFromHome) {
+          signal?.throwIfAborted();
+          await api.tabs.update(original.id, { url: listUrl });
+          movedFromHome = true;
+        } else if (route !== authPath && !sellerHomes.has(route) && original.url && original.url !== 'about:blank') {
+          throw loginError('route', 'Temu 登录原页离开了官方卖家中心。');
+        }
+      }
+      if (!opened) {
+        if (Date.now() >= sellerDeadline) throw loginError('timeout', 'Temu 卖家中心登录入口尚未就绪。');
+        await waitForTemu(signal, 250);
+        continue;
+      }
+      if (popupIds.size > 1) throw loginError('popup', '无法唯一核对 Temu 官方登录窗口。');
+      const [popupId] = popupIds;
+      const popup = popupId && await get(popupId);
+      const safe = popup && popup.windowId !== original.windowId && !popup.pendingUrl && isPopupUrl(popup.url) &&
+        (popup.openerTabId === undefined || popup.openerTabId === source.id);
+      if (!safe) {
+        if (!popupReady && Date.now() >= openDeadline) throw loginError('popup', '未找到来自 Temu 卖家中心的官方登录窗口。');
+        if (popupReady && (!popup || !popup.pendingUrl)) {
+          returnedAt ||= Date.now();
+          if (Date.now() - returnedAt >= 20_000) throw loginError('closed', '登录窗口已关闭或离开，卖家中心尚未恢复。');
+        }
+        await waitForTemu(signal, 250);
+        continue;
+      }
+      returnedAt = 0;
+      if (!popupReady) {
+        await focus(popup);
+        popupReady = true;
+        formDeadline = Date.now() + 20_000;
+      }
+      const perform = async (action, values, documentId, authorized = false) => {
+        const live = await get(popup.id);
+        if (popupIds.size !== 1) throw loginError('popup', '无法唯一核对 Temu 官方登录窗口。');
+        if (!live || live.pendingUrl || !isPopupUrl(live.url) || live.windowId !== popup.windowId ||
+            (live.openerTabId !== undefined && live.openerTabId !== source.id)) return { state: 'route' };
+        const reply = await executeInDocument(live.id, operateSellerLogin,
+          [popupOrigin, popupPath, action, countryCode, values || null, authorized ? deadline : null], documentId);
+        const result = reply?.result;
+        if (result?.state === 'rejected') {
+          const reason = result.reason === 'account-unavailable' ? '账号异常，无法登录' : 'Temu 未接受登录，请在官方窗口核对账户及密码。';
+          throw loginError('rejected', reason);
+        }
+        return result && { ...result, documentId: reply.documentId };
+      };
+      const view = await perform('inspect');
+      if (view?.state === 'verification') {
+        human = true;
+        automaticApprovalBlocked = true;
+        await progress('请在 Temu 官方登录窗口完成验证', popup.id);
+      } else if (manual) {
+        await progress('请在 Temu 官方窗口完成登录', popup.id);
+      } else if (view?.state === 'form') {
+        if (human) formDeadline = Date.now() + 20_000;
+        human = false;
+        if (!fillAttempted && view.countryMatches) {
+          fillAttempted = true;
+          filled = (await perform('fill', fields, view.documentId))?.state === 'filled';
+        } else if (!fillAttempted && countryAction) {
+          const result = await perform(countryAction, null, view.documentId);
+          if (result?.state === 'region-open') countryAction = 'pick-region';
+          if (result?.state === 'region-picked') countryAction = null;
+        } else if (submitted) {
+          await progress('正在等待 Temu 卖家中心恢复', popup.id);
+        } else if (!filled) {
+          await progress('请在 Temu 官方窗口核对表单并完成登录', popup.id);
+        } else if ((agreementRevision && (!automaticApproval || !view.matchesApproval)) ||
+            (automaticApprovalDocument && automaticApprovalDocument !== view.documentId)) {
+          await progress('请在 Temu 官方窗口核对已更新的登录协议', popup.id);
+        } else if (!view.agreed) {
+          if (automaticApproval && !automaticApprovalBlocked && !automaticApprovalDocument && view.documentId) {
+            automaticApprovalDocument = view.documentId;
+            const result = await perform('approve', fields, view.documentId, true);
+            if (result?.state === 'verification' || result?.state === 'agreement-review') automaticApprovalBlocked = true;
+            if (result?.state === 'agreement-review')
+              await progress('请在 Temu 官方窗口核对登录协议', popup.id);
+          } else {
+            await progress('请在 Temu 官方窗口阅读并确认登录协议', popup.id);
+          }
+        } else if (view.canSubmit && !automaticApprovalBlocked) {
+          const result = await perform('submit', fields, view.documentId, Boolean(automaticApprovalDocument));
+          // An interrupted script may already have clicked before the popup navigated.
+          submitted = !result || result.state === 'submitted';
+          if (result?.state === 'manual-submit') filled = false;
+          if (result?.state === 'verification' || result?.state === 'agreement-review') automaticApprovalBlocked = true;
+        } else {
+          await progress('请在 Temu 官方窗口点击登录', popup.id);
+        }
+      }
+      if (!manual && !human && !fillAttempted && Date.now() >= formDeadline && view?.state !== 'verification')
+        throw loginError('form', '未能核对 Temu 手机号区号或登录表单，请在官方窗口完成登录。');
+      await waitForTemu(signal, 250);
+    }
+    throw loginError('timeout', '等待 Temu 登录超时，请在官方窗口完成登录后重试。');
+  } finally {
+    events.removeListener(observePopup);
+  }
+}
