@@ -272,3 +272,24 @@ test("stopping a collection aborts it and presents its partial report", async t 
   assert.equal(byId("stop").hidden, true);
   assert.equal(byId("collect").disabled, false);
 });
+
+test("single-lead dry run displays initial zero-second wait hint", async t => {
+  const { byId } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => report,
+    loadLedger: async () => createEmptyLedger(),
+    runOutreach: async () => ({
+      ok: true,
+      mode: "dry_run",
+      summary: { dryRunReady: 1, skipped: 0 },
+      plan: { items: [{ lead: report.leads[0] }] },
+      results: [{ index: 0, userId: "high1234", status: "dry_run_ready", delaySec: 0, message: "你好 小乐" }],
+    }),
+  });
+  await open();
+  await t.waitFor(() => assert.ok(byId("lead-select-0")));
+  byId("lead-select-0").click();
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预计等待 0 秒（首条）/u));
+});

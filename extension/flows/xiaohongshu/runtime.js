@@ -37,6 +37,7 @@ const HUMAN_DELAY_MIN_MS = 1200;
 const HUMAN_DELAY_MAX_MS = 2800;
 const READY_POLL_MS = 500;
 const READY_MAX_POLLS = 12;
+const COMMENT_SETTLE_POLLS = 4;
 const MAX_AUTO_KEYWORDS = 3;
 const MAX_SCROLL_ROUNDS = 10;
 const MAX_CONSECUTIVE_FAILURES = 3;
@@ -237,11 +238,19 @@ async function pollSearchReady(ctx, args) {
 
 async function pollDetailReady(ctx, args) {
   let last = null;
+  let bodyReadyAt = -1;
   for (let i = 0; i < READY_MAX_POLLS; i += 1) {
     last = await readDetail(ctx, { ...args, action: "read" });
     const note = last.note;
     if (last.urlMatches === false) return last;
-    if (note && (note.title || note.content)) return last;
+    if (note && (note.title || note.content)) {
+      if (bodyReadyAt < 0) bodyReadyAt = i;
+      const loadedComments = (last.comments || []).length;
+      const expectedComments = Number(note.comments) || 0;
+      const explicitlyEmpty = last.noCommentsHint === true || (note.commentsKnown === true && expectedComments === 0 && !last.commentsPending);
+      const settled = loadedComments > 0 || explicitlyEmpty || (i - bodyReadyAt) >= COMMENT_SETTLE_POLLS;
+      if (settled) return last;
+    }
     await ctx.sleep(READY_POLL_MS);
   }
   return last;
@@ -353,8 +362,11 @@ export async function runXhsLeadDiscovery({
       } catch { /* 进度回调异常不影响采集 */ }
     };
 
-    const finalize = async (extra = {}) => {
-      Object.assign(report, extra);
+    const finalize = async (extra = {}, { persist = true } = {}) => {
+      const extraSummary = extra.summary;
+      const rest = { ...extra };
+      delete rest.summary;
+      Object.assign(report, rest);
       report.hotTopics = mergeHotTopics(...topicLists);
       report.scannedNotes = notePool.size;
       report.qualifiedNotes = qualifiedCount;
@@ -363,11 +375,13 @@ export async function runXhsLeadDiscovery({
       const rankCriteria = report.summary.relaxed ? { ...rules, minLikes: 0, minComments: 0 } : rules;
       const ranked = extractAndRankLeads(details, rankCriteria);
       report.leads = ranked.leads;
-      report.summary = { ...report.summary, ...ranked.summary, detailedNotes: details.length };
-      try {
-        await saveLastXhsReport(report, storage);
-      } catch (error) {
-        warnings.push(`报告未能持久化：${errorMessage(error)}`);
+      report.summary = { ...report.summary, ...ranked.summary, detailedNotes: details.length, ...(extraSummary || {}) };
+      if (persist) {
+        try {
+          await saveLastXhsReport(report, storage);
+        } catch (error) {
+          warnings.push(`报告未能持久化：${errorMessage(error)}`);
+        }
       }
       return report;
     };
@@ -474,7 +488,7 @@ export async function runXhsLeadDiscovery({
           continue;
         }
         const total = Number(detail.note.comments) || 0;
-        if (total > (detail.comments || []).length) {
+        if (total > (detail.comments || []).length || (detail.commentsPending && !(detail.comments || []).length)) {
           await humanPause(ctx);
           const more = await readDetail(ctx, { ...args, action: "load-more-comments" });
           if (more.note && (more.comments || []).length >= (detail.comments || []).length) detail = more;
@@ -495,8 +509,11 @@ export async function runXhsLeadDiscovery({
     } catch (error) {
       if (error instanceof XhsHalt) {
         warnings.push(error.message);
-        await finalize({ ok: false, riskSignal: error.riskSignal, error: error.message });
-        report.summary.halted = true;
+        const hasProgress = notePool.size > 0 || details.length > 0;
+        await finalize(
+          { ok: false, riskSignal: error.riskSignal, error: error.message, summary: { halted: true } },
+          { persist: hasProgress },
+        );
         emit("halted", error.message);
         return report;
       }

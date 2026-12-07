@@ -156,7 +156,8 @@ function createWorld(world = {}) {
           result = searchView(arg);
         } else if (func.name === "readXhsNoteDetailAndComments") {
           const id = new URL(state.tab.url).pathname.split("/").pop();
-          const data = world.details?.[id];
+          const raw = world.details?.[id];
+          const data = typeof raw === "function" ? raw(arg, state) : raw;
           if (!data) result = { ok: false, urlMatches: true, riskSignal: null, note: null, comments: [], hotTopics: [], warnings: [] };
           else if (data.risk) result = { ok: false, urlMatches: true, riskSignal: data.risk, note: null, comments: [], hotTopics: [], warnings: [] };
           else result = { ok: true, urlMatches: true, riskSignal: null, url: state.tab.url, ...data };
@@ -610,6 +611,61 @@ await test("runXhsOutreach: live 中止与权限拒绝", async () => {
   assert.equal(receipt.ok, false);
   assert.equal(receipt.executed, false);
   noWrites(b.state);
+});
+
+await test("runXhsLeadDiscovery: 详情评论晚于正文到达时持续等待不漏采", async () => {
+  let detailReads = 0;
+  const { opts } = harness({
+    url: `${XHS_ORIGIN}/explore`,
+    search: {
+      "AI工具": { notes: [note("nDelay1", "关于AI工具", 200)] },
+    },
+    details: {
+      nDelay1: () => {
+        detailReads += 1;
+        if (detailReads === 1) {
+          return {
+            commentsPending: true,
+            noCommentsHint: false,
+            note: {
+              noteId: "nDelay1", url: `${XHS_ORIGIN}/explore/nDelay1`, title: "正文先到达", content: "内容",
+              likes: 200, comments: 5, commentsKnown: false, authorName: "作者甲", authorId: "auth11111",
+              authorProfileUrl: `${XHS_ORIGIN}/user/profile/auth11111`,
+            },
+            comments: [],
+            hotTopics: [],
+          };
+        }
+        return detailFor("nDelay1", [comment("lateuser1", "晚到用户", "求链接多少钱怎么买")], {
+          commentsPending: false,
+          noCommentsHint: false,
+        });
+      },
+    },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts, keywords: "AI工具", criteria: { minLikes: 50, minComments: 1, maxNotes: 2, maxScrollRounds: 0, includeAuthors: false },
+    storage: chromeStorage(), pacer: spyPacer(),
+  });
+  assert.equal(report.ok, true);
+  assert.ok(detailReads >= 2, "应等待评论加载而不是首轮空评论直接结束");
+  assert.ok(report.leads.some(lead => lead.userId === "lateuser1"), "应采集到晚到的评论区用户");
+});
+
+await test("runXhsLeadDiscovery: 熔断重试（0 扫描）不覆盖上次有效线索，且设置 summary.halted", async () => {
+  const storage = chromeStorage();
+  const previous = { platform: "xiaohongshu", leads: [{ userId: "prev1", nickname: "旧线索" }], scannedNotes: 3 };
+  await saveLastXhsReport(previous, storage);
+  const haltedPacer = {
+    async run() { throw Object.assign(new Error("halted"), { code: "ORIGIN_HALTED" }); },
+    async reportSignal() {},
+  };
+  const { opts } = harness({ url: `${XHS_ORIGIN}/explore` });
+  const report = await runXhsLeadDiscovery({ ...opts, keywords: "AI", storage, pacer: haltedPacer });
+  assert.equal(report.ok, false);
+  assert.equal(report.summary.halted, true);
+  const stored = await loadLastXhsReport(storage);
+  assert.deepEqual(stored.leads.map(l => l.userId), ["prev1"], "0 扫描熔断不应覆盖已有线索");
 });
 
 console.log(`\n${passed} tests passed`);

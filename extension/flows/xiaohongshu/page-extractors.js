@@ -24,8 +24,12 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
   };
   const detectRisk = () => {
     const gateNodes = [...document.querySelectorAll(".toast, .red-toast, [role='alert'], [role='dialog'], .login-container, .login-modal, .login-modal-container, .captcha-container, .captcha-modal, .verify, .mask, .risk-tip")].filter(isVisible);
-    const shortTexts = [...document.querySelectorAll("body *")].filter(isVisible).map(ownText).filter(text => text && text.length <= 48);
-    const blob = `${shortTexts.join("\n")}\n${gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n")}`;
+    const shortTexts = [...document.querySelectorAll("body *")]
+      .filter(el => isVisible(el) && !el.closest(".note-item, .comment-item, .parent-comment, #detail-title, #detail-desc, .note-content, .like-wrapper, .collect-wrapper, .chat-wrapper"))
+      .map(ownText)
+      .filter(text => text && text.length <= 48);
+    const gateBlob = gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n");
+    const blob = `${shortTexts.join("\n")}\n${gateBlob}`;
     const captchaNode = [...document.querySelectorAll("iframe, .captcha-container, .captcha-modal, #captcha, [class*='captcha']")].find(el => {
       if (el.tagName === "IFRAME") return /captcha/i.test(el.getAttribute("src") || "");
       return isVisible(el);
@@ -37,7 +41,7 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
     }
-    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|(^|\D)429(\D|$)/u.test(blob)) {
+    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|HTTP[\s:/-]*429|429\s+Too\s+Many|status[\s:=]*429|错误码[\s:：]*429|状态码[\s:：]*429/iu.test(blob)) {
       return { kind: "throttle", code: "XHS_THROTTLE", reason: "出现访问频繁、限流或发送失败提示" };
     }
     return null;
@@ -167,8 +171,12 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   const textOf = (el) => (el?.textContent || "").replace(/\s+/g, " ").trim();
   const detectRisk = () => {
     const gateNodes = [...document.querySelectorAll(".toast, .red-toast, [role='alert'], [role='dialog'], .login-container, .login-modal, .login-modal-container, .captcha-container, .captcha-modal, .verify, .mask, .risk-tip")].filter(isVisible);
-    const shortTexts = [...document.querySelectorAll("body *")].filter(isVisible).map(ownText).filter(text => text && text.length <= 48);
-    const blob = `${shortTexts.join("\n")}\n${gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n")}`;
+    const shortTexts = [...document.querySelectorAll("body *")]
+      .filter(el => isVisible(el) && !el.closest(".note-item, .comment-item, .parent-comment, #detail-title, #detail-desc, .note-content, .like-wrapper, .collect-wrapper, .chat-wrapper"))
+      .map(ownText)
+      .filter(text => text && text.length <= 48);
+    const gateBlob = gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n");
+    const blob = `${shortTexts.join("\n")}\n${gateBlob}`;
     const captchaNode = [...document.querySelectorAll("iframe, .captcha-container, .captcha-modal, #captcha, [class*='captcha']")].find(el => {
       if (el.tagName === "IFRAME") return /captcha/i.test(el.getAttribute("src") || "");
       return isVisible(el);
@@ -180,7 +188,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
     }
-    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|(^|\D)429(\D|$)/u.test(blob)) {
+    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|HTTP[\s:/-]*429|429\s+Too\s+Many|status[\s:=]*429|错误码[\s:：]*429|状态码[\s:：]*429/iu.test(blob)) {
       return { kind: "throttle", code: "XHS_THROTTLE", reason: "出现访问频繁、限流或发送失败提示" };
     }
     return null;
@@ -415,8 +423,12 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
   const textOf = (el) => (el?.textContent || "").replace(/\s+/g, " ").trim();
   const detectRisk = () => {
     const gateNodes = [...document.querySelectorAll(".toast, .red-toast, [role='alert'], [role='dialog'], .login-container, .login-modal, .login-modal-container, .captcha-container, .captcha-modal, .verify, .mask, .risk-tip")].filter(isVisible);
-    const shortTexts = [...document.querySelectorAll("body *")].filter(isVisible).map(ownText).filter(text => text && text.length <= 48);
-    const blob = `${shortTexts.join("\n")}\n${gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n")}`;
+    const shortTexts = [...document.querySelectorAll("body *")]
+      .filter(el => isVisible(el) && !el.closest(".note-item, .comment-item, .parent-comment, #detail-title, #detail-desc, .note-content, .like-wrapper, .collect-wrapper, .chat-wrapper"))
+      .map(ownText)
+      .filter(text => text && text.length <= 48);
+    const gateBlob = gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n");
+    const blob = `${shortTexts.join("\n")}\n${gateBlob}`;
     const captchaNode = [...document.querySelectorAll("iframe, .captcha-container, .captcha-modal, #captcha, [class*='captcha']")].find(el => {
       if (el.tagName === "IFRAME") return /captcha/i.test(el.getAttribute("src") || "");
       return isVisible(el);
@@ -428,7 +440,7 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
     }
-    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|(^|\D)429(\D|$)/u.test(blob)) {
+    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|HTTP[\s:/-]*429|429\s+Too\s+Many|status[\s:=]*429|错误码[\s:：]*429|状态码[\s:：]*429/iu.test(blob)) {
       return { kind: "throttle", code: "XHS_THROTTLE", reason: "出现访问频繁、限流或发送失败提示" };
     }
     return null;
@@ -577,9 +589,25 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
   }
   const limit = Number.isFinite(Number(maxComments)) ? Math.max(0, Math.floor(Number(maxComments))) : 40;
   const visibleComments = comments.slice(0, limit);
-  const hasCommentArea = Boolean(document.querySelector(".comments-container, .comments-el, .list-container, .comment-item, .parent-comment, .engage-bar, .interact-container"));
-  const commentsKnown = Boolean(commentsText || hasCommentArea || document.querySelector("#detail-desc, .note-content"));
+  const commentArea = document.querySelector(".comments-container, .comments-el, .list-container");
+  const commentAreaText = textOf(commentArea);
+  const noCommentsHint = /还没有评论|暂无评论|抢首评|成为第一个评论|快来发表你的评论/u.test(commentAreaText)
+    || Boolean(document.querySelector(".no-comments, .empty-comment, [class*='no-comment']"));
+  const commentsLoading = Boolean(commentArea?.querySelector(".loading, .skeleton, [class*='loading'], [class*='skeleton']"));
   const parsedCommentCount = commentsText ? parseCount(commentsText) : visibleComments.length;
+  const commentsPending = Boolean(
+    !visibleComments.length && !noCommentsHint && (
+      commentsLoading
+      || parsedCommentCount > 0
+      || !commentArea
+      || (commentArea && !commentsText)
+    )
+  );
+  const commentsKnown = Boolean(
+    visibleComments.length > 0
+    || noCommentsHint
+    || (commentsText && parsedCommentCount === 0 && !commentsLoading)
+  );
   const note = {
     noteId: noteIdFromHref(url),
     url,
@@ -613,6 +641,8 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
     loadedMore: expandedComments > 0,
     scrolledComments,
     expandedComments,
+    commentsPending,
+    noCommentsHint,
     note,
     comments: visibleComments,
     hotTopics,
@@ -649,8 +679,12 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
   const textOf = (el) => (el?.textContent || "").replace(/\s+/g, " ").trim();
   const detectRisk = () => {
     const gateNodes = [...document.querySelectorAll(".toast, .red-toast, [role='alert'], [role='dialog'], .login-container, .login-modal, .login-modal-container, .captcha-container, .captcha-modal, .verify, .mask, .risk-tip")].filter(isVisible);
-    const shortTexts = [...document.querySelectorAll("body *")].filter(isVisible).map(ownText).filter(text => text && text.length <= 48);
-    const blob = `${shortTexts.join("\n")}\n${gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n")}`;
+    const shortTexts = [...document.querySelectorAll("body *")]
+      .filter(el => isVisible(el) && !el.closest(".note-item, .comment-item, .parent-comment, #detail-title, #detail-desc, .note-content, .like-wrapper, .collect-wrapper, .chat-wrapper"))
+      .map(ownText)
+      .filter(text => text && text.length <= 48);
+    const gateBlob = gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n");
+    const blob = `${shortTexts.join("\n")}\n${gateBlob}`;
     const captchaNode = [...document.querySelectorAll("iframe, .captcha-container, .captcha-modal, #captcha, [class*='captcha']")].find(el => {
       if (el.tagName === "IFRAME") return /captcha/i.test(el.getAttribute("src") || "");
       return isVisible(el);
@@ -662,7 +696,7 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
     if (loginNode || /扫码登录|登录后查看搜索结果|登录后推荐更多|登录后查看更多/u.test(blob)) {
       return { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
     }
-    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|(^|\D)429(\D|$)/u.test(blob)) {
+    if (/操作频繁|暂不接收消息|发送失败|访问过于频繁|请求过于频繁|访问频次异常|Too Many Requests|HTTP[\s:/-]*429|429\s+Too\s+Many|status[\s:=]*429|错误码[\s:：]*429|状态码[\s:：]*429/iu.test(blob)) {
       return { kind: "throttle", code: "XHS_THROTTLE", reason: "出现访问频繁、限流或发送失败提示" };
     }
     return null;

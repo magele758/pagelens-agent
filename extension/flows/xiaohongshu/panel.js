@@ -213,7 +213,11 @@ function showReceipt(target, receipt) {
   for (const item of results) {
     const row = element("li");
     const nickname = plan?.items?.[item.index]?.lead?.nickname || item.userId;
-    const delay = item.delaySec > 0 ? `预计等待 ${item.delaySec} 秒` : "";
+    const delay = item.delaySec > 0
+      ? `预计等待 ${item.delaySec} 秒`
+      : (item.status === "dry_run_ready" || item.status === "scheduled")
+        ? "预计等待 0 秒（首条）"
+        : "";
     row.append(element("strong", [nickname, OUTREACH_LABELS[item.status] || item.status, delay].filter(Boolean).join(" · ")));
     if (item.message) row.append(element("p", item.message));
     for (const detail of [item.error, ...(item.reasons || []), ...(item.warnings || [])].filter(Boolean)) {

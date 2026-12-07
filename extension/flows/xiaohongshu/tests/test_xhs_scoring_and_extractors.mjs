@@ -718,6 +718,61 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
   } finally {
     limited.close();
   }
+
+  const like429 = mount(`${ORIGIN}/search_result?keyword=AI`, `
+    <div class="feeds-container">
+      <section class="note-item">
+        <a href="/explore/note429a?xsec_token=T429" class="cover"></a>
+        <div class="footer">
+          <a class="title" href="/explore/note429a?xsec_token=T429">防操作频繁与验证码避坑指南</a>
+          <a class="author" href="/user/profile/u429">作者429</a>
+          <span class="like-wrapper"><span class="count">429</span></span>
+        </div>
+      </section>
+    </div>
+  `);
+  try {
+    const searchRes = like429.run(readXhsSearchAndTopics, { expectedUrl: `${ORIGIN}/search_result?keyword=AI`, keyword: "AI" });
+    assert.equal(searchRes.ok, true);
+    assert.equal(searchRes.riskSignal, null);
+    assert.equal(searchRes.notes.length, 1);
+    assert.equal(searchRes.notes[0].likes, 429);
+  } finally {
+    like429.close();
+  }
+
+  const pendingDetail = mount(`${ORIGIN}/explore/noteWait1`, `
+    <div id="noteContainer" class="note-container">
+      <div id="detail-title">正文先到达</div>
+      <div id="detail-desc">评论异步加载中</div>
+      <div class="engage-bar"><span class="like-wrapper"><span class="count">88</span></span><span class="chat-wrapper"><span class="count">12</span></span></div>
+      <div class="comments-container"><div class="loading">加载中</div></div>
+    </div>
+  `);
+  try {
+    const det = pendingDetail.run(readXhsNoteDetailAndComments, { expectedUrl: `${ORIGIN}/explore/noteWait1` });
+    assert.equal(det.commentsPending, true);
+    assert.equal(det.noCommentsHint, false);
+    assert.equal(det.note.commentsKnown, false);
+  } finally {
+    pendingDetail.close();
+  }
+
+  const emptyDetail = mount(`${ORIGIN}/explore/noteEmpty1`, `
+    <div id="noteContainer" class="note-container">
+      <div id="detail-title">零评论笔记</div>
+      <div id="detail-desc">正文</div>
+      <div class="comments-container"><div class="no-comments">还没有评论，快来抢首评</div></div>
+    </div>
+  `);
+  try {
+    const det = emptyDetail.run(readXhsNoteDetailAndComments, { expectedUrl: `${ORIGIN}/explore/noteEmpty1` });
+    assert.equal(det.noCommentsHint, true);
+    assert.equal(det.commentsPending, false);
+    assert.equal(det.note.commentsKnown, true);
+  } finally {
+    emptyDetail.close();
+  }
 });
 
 test("executeXhsOutreachAction prefills without sending and only sends in send mode", () => {
