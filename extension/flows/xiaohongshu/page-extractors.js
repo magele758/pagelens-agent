@@ -118,7 +118,10 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
         const href = String(el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "");
         if (/beian\.miit|12377\.cn|shjbzx|\/notification|\/creator/iu.test(href)) continue;
         if (/homefeed_recommend/iu.test(href) && el.closest(".link-wrapper")) continue;
-        push(el.textContent, source);
+        const labelNode = el.querySelector?.(".channel-content, .channel-name");
+        const rawLabel = (labelNode ? labelNode.textContent : el.textContent) || "";
+        const cleanedLabel = rawLabel.replace(/为你推荐更多精彩/gu, "").trim();
+        push(cleanedLabel, source);
       }
     }
     for (const el of document.querySelectorAll(".title, a.title, #detail-title, .footer .title")) {
@@ -301,7 +304,10 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
         const href = String(el.getAttribute("href") || el.closest("a")?.getAttribute("href") || "");
         if (/beian\.miit|12377\.cn|shjbzx|\/notification|\/creator/iu.test(href)) continue;
         if (/homefeed_recommend/iu.test(href) && el.closest(".link-wrapper")) continue;
-        push(el.textContent, source);
+        const labelNode = el.querySelector?.(".channel-content, .channel-name");
+        const rawLabel = (labelNode ? labelNode.textContent : el.textContent) || "";
+        const cleanedLabel = rawLabel.replace(/为你推荐更多精彩/gu, "").trim();
+        push(cleanedLabel, source);
       }
     }
     for (const el of document.querySelectorAll(".title, a.title, #detail-title, .footer .title")) {

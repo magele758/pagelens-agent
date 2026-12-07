@@ -802,6 +802,7 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
         <div class="channel-container">
           <div class="scroll-container channel-scroll-container-ai" id="channel-container">
             <div class="content-container">
+              <div id="homefeed_recommend" class="channel"><div class="channel-content"> 推荐 </div><span class="tip">为你推荐更多精彩</span></div>
               <div id="homefeed.fashion_v3" class="channel"><div class="channel-content active"> 穿搭 </div></div>
               <div id="homefeed.food_v3" class="channel"><div class="channel-content"> 美食 </div></div>
               <div id="homefeed.career_v3" class="channel"><div class="channel-content"> 职场 </div></div>
@@ -815,7 +816,7 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
   try {
     const res = realExploreNoise.run(inspectXhsPageStatus, { expectedUrl: `${ORIGIN}/explore` });
     const names = res.hotTopics.map(t => t.topic);
-    assert.deepEqual(names, ["穿搭", "美食", "职场"]);
+    assert.deepEqual(names, ["穿搭", "美食", "推荐", "职场"]);
   } finally {
     realExploreNoise.close();
   }
