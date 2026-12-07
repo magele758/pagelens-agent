@@ -31,6 +31,16 @@ export const READ_ONLY_TOOLS = new Set([
   "recently_closed_tabs",
   "recall",
   "library_info",
+  "hub_list_agents",
+  "hub_get_status",
+  "hub_find_reference",
+]);
+
+/** 外部 Agent 出站派发/发消息工具（禁止嵌套委派与无人值守自动派发） */
+export const HUB_OUTBOUND_DISPATCH_TOOLS = new Set([
+  "hub_delegate",
+  "hub_send_message",
+  "hub_propose_delegate",
 ]);
 
 /** 作用于已有标签、能读写页面或代用户输入的工具：目标与用户所在 origin 不同则需确认 */
@@ -55,6 +65,7 @@ export const TAB_TARGET_TOOLS = new Set([
   "act_element",
   "hover",
   "drag_drop",
+  "solve_risk_control",
   "upload_file",
   "handle_dialog",
   "switch_tab",
@@ -83,10 +94,21 @@ export const ACTION_CATEGORIES = Object.freeze([
   "automation",
   "parallel",
   "purchase",
+  "delegate_external",
 ]);
 
 const TOOL_CATEGORY = {
   run_parallel_tasks: "parallel",
+  delegate_window_task: "parallel",
+  send_window_message: "parallel",
+  hub_list_agents: "read",
+  hub_get_status: "read",
+  hub_find_reference: "read",
+  hub_propose_delegate: "delegate_external",
+  hub_delegate: "delegate_external",
+  hub_send_message: "delegate_external",
+  hub_read_output: "delegate_external",
+  hub_cancel: "delegate_external",
   create_window: "navigate",
   open_tab: "navigate",
   navigate_tab: "navigate",
@@ -104,6 +126,7 @@ const TOOL_CATEGORY = {
   trusted_type: "input",
   hover: "input",
   drag_drop: "input",
+  solve_risk_control: "input",
   paste_into_page: "input",
   handle_dialog: "input",
   run_js: "input",
@@ -172,6 +195,7 @@ export function isToolPrivileged(toolName, args = {}, origin = {}) {
   if (ORIGIN_SCOPED_TAB_TOOLS.has(toolName) || ORIGIN_SCOPED_NAV_TOOLS.has(toolName)) {
     return crossOriginTarget(origin) !== null;
   }
+  if (String(toolName || "").startsWith("hub_")) return true;
   if (toolName === "run_parallel_tasks" || toolName === "delegate_window_task" || toolName === "send_window_message") return true;
   if (toolName === "run_shell") return true;
   if (toolName === "cose_publish") return true;

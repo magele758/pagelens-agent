@@ -246,6 +246,11 @@
   border-color: var(--accent);
 }
 
+#view-settings .field :is(input:not([type="checkbox"], [type="radio"], [type="color"]), select):disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 #view-settings :where(.field select, .field textarea, .field input:not([type="checkbox"], [type="radio"], [type="color"])) {
   max-width: 100%;
 }
@@ -997,12 +1002,14 @@
   word-break: break-all;
 }
 
+.mx-approval-list,
 .agent-token-list {
   list-style: none;
   margin: 6px 0 0;
   padding: 0;
 }
 
+.mx-approval-list li,
 .agent-token-list li {
   display: flex;
   gap: 8px;
@@ -1017,10 +1024,25 @@
   opacity: 0.6;
 }
 
+.mx-approval-list small,
 .agent-token-list small {
   display: block;
   color: var(--muted);
   font-size: 10px;
   line-height: 1.6;
   word-break: break-all;
+}
+
+
+.mx-approval-list {
+  max-height: 280px;
+  overflow: auto;
+}
+
+.mx-approval-list strong {
+  overflow-wrap: anywhere;
+}
+
+.mx-approval-list button {
+  flex-shrink: 0;
 }

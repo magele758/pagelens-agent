@@ -1,7 +1,7 @@
 import { dailyPlan, dailySelectionKey, dailySelectionVersion, dailySources, savedDailyPlan } from "../../flows/daily-operations/catalog.js";
 import { dailyScheduleKey, dailyStateKey, dayInChina } from "../../flows/daily-operations/history.js";
 import { briefText } from "../../flows/daily-operations/attention.js";
-import { renderDailyReport } from "./cards.js";
+import { renderDailyChat, renderDailyReport } from "./cards.js";
 
 export function bindDailyOperations({ getTargetTab, onBack } = {}) {
   const dialog = document.createElement("dialog");
@@ -43,6 +43,7 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
       </form>
     </div>
     <div class="daily-body" data-do="report-body" hidden>
+      <button type="button" class="secondary" data-do="open-chat" hidden>在对话中查看完整报告</button>
       <article class="daily-report" data-do="article" aria-label="每日运营数据报告"></article>
     </div>
     <footer class="daily-footer">
@@ -74,6 +75,10 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
   let requesting = false;
   let writeSelection = Promise.resolve();
   const article = find("article");
+  const chatReport = document.createElement("article");
+  chatReport.id = "daily-chat-run";
+  chatReport.className = "daily-chat";
+  chatReport.setAttribute("aria-label", "每日运营数据完整报告");
 
   const showStatus = value => { find("status").textContent = value; };
   const dates = () => ({ startDay: dateInputs[0].value, endDay: dateInputs[1].value });
@@ -123,9 +128,9 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
   }
 
   async function openSource(id, section, { number, recordId } = {}) {
-    const isReport = !find("report-body").hidden;
+    const isReport = !dialog.open || !find("report-body").hidden;
     const status = !isReport ? showStatus : text => {
-      const node = article.querySelector("[data-daily-action-status]");
+      const node = (dialog.open ? article : chatReport).querySelector("[data-daily-action-status]");
       if (node) node.textContent = text;
     };
     try {
@@ -154,6 +159,23 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
       onOpen: openSource,
     });
     else article.textContent = "暂无采集报告。";
+    find("open-chat").hidden = !state?.plan;
+    if (chatReport.isConnected && state?.plan) renderDailyChat(chatReport, state, {
+      onOpen: (id, section) => void openSource(id, section),
+      onRetry: plan => void run(plan, state.dates || dates()),
+      onSummarize: async event => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        try {
+          state = await send("pl.daily.report", { startedAt: state.startedAt });
+          renderReport();
+        } catch (error) {
+          const status = chatReport.querySelector("[data-daily-action-status]");
+          if (status) status.textContent = error.message;
+          if (button.isConnected) button.disabled = false;
+        }
+      },
+    });
     updateControls();
   }
 
@@ -248,6 +270,17 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
   find("run").onclick = () => void run(selection, dates(), { fromDialog: true });
   find("settings-view").onclick = () => showView("settings");
   find("report-view").onclick = () => { showView("report"); renderReport(); };
+  find("open-chat").onclick = () => {
+    const feed = document.getElementById("msgs");
+    if (!feed || !state?.plan) return;
+    if (!chatReport.isConnected) {
+      feed.querySelectorAll(":scope > .empty, :scope > .big-actions").forEach(node => node.remove());
+      feed.append(chatReport);
+    }
+    dialog.close();
+    renderReport();
+    chatReport.scrollIntoView?.({ block: "end" });
+  };
   find("search").addEventListener("submit", event => {
     event.preventDefault();
     const input = event.currentTarget.querySelector("input");
@@ -273,7 +306,7 @@ export function bindDailyOperations({ getTargetTab, onBack } = {}) {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes[dailyStateKey]) return;
     state = changes[dailyStateKey].newValue;
-    if (dialog.open) renderReport();
+    if (dialog.open || chatReport.isConnected) renderReport();
     else renderBrief();
   });
 

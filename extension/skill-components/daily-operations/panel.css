@@ -11,7 +11,7 @@
 }
 .daily-dialog[open] { display: flex; flex-direction: column; }
 .daily-dialog::backdrop { background: #1c19174d; }
-.daily-header, .daily-footer, .daily-section-heading, .daily-module-row, .daily-report-header, .daily-progress-status {
+.daily-header, .daily-footer, .daily-section-heading, .daily-module-row, :is(.daily-report-header, .daily-chat-header), .daily-progress-status {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -23,9 +23,9 @@
 .daily-views button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); }
 .daily-dialog [hidden] { display: none; }
 .daily-body { min-height: 0; overflow: auto; padding: 14px; overscroll-behavior: contain; }
-.daily-body h3, .daily-report h4 { margin: 0; font-size: 13px; }
+.daily-body h3, :is(.daily-report, .daily-chat) h4 { margin: 0; font-size: 13px; }
 .daily-section-heading { margin-bottom: 8px; }
-.daily-section-heading span, .daily-hint, .daily-total, .daily-report-state {
+.daily-section-heading span, .daily-hint, .daily-total, :is(.daily-report-state, .daily-chat-state) {
   color: var(--muted);
   font-size: 12px;
 }
@@ -98,7 +98,7 @@
 .daily-footer { display: block; padding: 9px 14px 12px; border-top: 1px solid var(--line); }
 .daily-footer > div { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 8px; }
 .daily-footer [role="status"]:not(:empty) { display: block; margin-bottom: 7px; color: var(--muted); font-size: 12px; }
-.daily-report {
+:is(.daily-report, .daily-chat) {
   box-sizing: border-box;
   margin: 4px 0 10px;
   border: 1px solid var(--line);
@@ -109,11 +109,11 @@
   overflow: hidden;
   min-width: 0;
 }
-.daily-report-header { padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
-.daily-report-header h3 { margin: 0; font-size: 14px; }
-.daily-report-state { white-space: nowrap; }
-.daily-report-body { padding: 11px 12px; font-size: 13px; }
-.daily-report-body progress {
+:is(.daily-report-header, .daily-chat-header) { padding: 10px 12px; border-bottom: 1px solid var(--line); background: var(--bg); }
+:is(.daily-report-header, .daily-chat-header) h3 { margin: 0; font-size: 14px; }
+:is(.daily-report-state, .daily-chat-state) { white-space: nowrap; }
+:is(.daily-report-body, .daily-chat-body) { padding: 11px 12px; font-size: 13px; }
+:is(.daily-report-body, .daily-chat-body) progress {
   display: block;
   width: 100%;
   height: 8px;
@@ -123,8 +123,8 @@
   background: var(--bg);
   accent-color: var(--accent);
 }
-.daily-report-body progress::-webkit-progress-bar { border-radius: inherit; background: var(--bg); }
-.daily-report-body progress::-webkit-progress-value { border-radius: inherit; background: var(--accent); transition: width .2s ease; }
+:is(.daily-report-body, .daily-chat-body) progress::-webkit-progress-bar { border-radius: inherit; background: var(--bg); }
+:is(.daily-report-body, .daily-chat-body) progress::-webkit-progress-value { border-radius: inherit; background: var(--accent); transition: width .2s ease; }
 .daily-progress-status { margin-top: 7px; font-size: 12px; }
 .daily-progress-status small { white-space: nowrap; color: var(--muted); }
 .daily-report-time { margin: 0 0 7px; }

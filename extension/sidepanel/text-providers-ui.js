@@ -526,12 +526,16 @@ async function handleTextProviderAction(action, id, modelId, enabled) {
     const cookieUrl = authMode === "cookie-proxy"
       ? (root.querySelector(`[data-tp-edit=cookieUrl][data-id="${CSS.escape(id)}"]`)?.value.trim() ?? provider.cookieUrl ?? "")
       : "";
+    const apiKey = apiKeyRaw.trim() ? apiKeyRaw : provider.apiKey;
+    const sameEndpoint = baseUrl === provider.baseUrl && apiKey === provider.apiKey
+      && authMode === provider.authMode && cookieUrl === (provider.cookieUrl || "");
     replaceProvider({
       ...provider,
       baseUrl,
       authMode,
       cookieUrl,
-      apiKey: apiKeyRaw.trim() ? apiKeyRaw : provider.apiKey,
+      apiKey,
+      models: sameEndpoint ? provider.models : provider.models.map(({ id, enabled }) => ({ id, enabled })),
       name: provider.name || suggestProviderName(baseUrl, provider.preset),
     });
     ui.editingId = "";

@@ -210,6 +210,48 @@ await streamTurn(model, { messages: [], responseFormat: { type: "json_object" } 
 assert.equal(Object.hasOwn(turnBodies[0], "response_format"), false);
 assert.deepEqual(turnBodies[1].response_format, { type: "json_object" });
 
+const retryBodies = [];
+const retrySignal = new AbortController().signal;
+globalThis.fetch = async (_url, init) => {
+  assert.equal(init.signal, retrySignal);
+  retryBodies.push(JSON.parse(init.body));
+  if (retryBodies.length === 1) {
+    return Response.json({ error: { message: "Use max_completion_tokens instead of max_tokens" } }, { status: 400 });
+  }
+  if (retryBodies.length === 2) {
+    return Response.json({ error: { message: "Unsupported field: stream_options" } }, { status: 400 });
+  }
+  return sseResponse(["data: [DONE]\n\n"]);
+};
+await streamTurn(model, { messages: [], maxTokens: 2048, signal: retrySignal });
+assert.deepEqual(retryBodies.map((body) => [body.max_tokens, body.max_completion_tokens, body.stream_options]), [
+  [2048, undefined, { include_usage: true }],
+  [undefined, 2048, { include_usage: true }],
+  [undefined, 2048, undefined],
+]);
+
+for (const reportedUsage of [undefined, { input_tokens: 3, output_tokens: 7, total_tokens: 10 }]) {
+  const toolOutput = [];
+  globalThis.fetch = async () => sseResponse([
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "read", arguments: "{" } }] } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '\"page\":123}' } }] } }] })}\n\n`,
+    `data: ${JSON.stringify({ choices: [], usage: reportedUsage })}\n\n`,
+    "data: [DONE]\n\n",
+  ]);
+  const turn = await streamTurn(model, { messages: [], onToolCallOutput: (tokens) => toolOutput.push(tokens) });
+  assert.deepEqual(toolOutput, [2, 5], "tool-output callbacks report cumulative token estimates");
+  assert.equal(turn.outputTokensEstimated, !reportedUsage);
+  assert.equal(turn.usage.completionTokens, reportedUsage?.output_tokens ?? 5);
+}
+
+const jsonToolOutput = [];
+globalThis.fetch = async () => Response.json({
+  choices: [{ message: { tool_calls: [{ function: { name: "read", arguments: { page: 123 } } }] } }],
+});
+const jsonToolTurn = await streamTurn(model, { messages: [], onToolCallOutput: (tokens) => jsonToolOutput.push(tokens) });
+assert.deepEqual(jsonToolOutput, [5], "JSON fallback reports tool-output estimates for object arguments");
+assert.equal(jsonToolTurn.outputTokensEstimated, true);
+
 const localModel = { baseUrl: "http://127.0.0.1:3425/v1", model: "auto/gpt-6.1-sol" };
 const requests = [
   () => listRemoteModels(localModel),
@@ -236,7 +278,7 @@ globalThis.fetch = async () => {
   return Response.json({ data: [{ id: localModel.model }], choices: [{ message: { content: "OK" } }] });
 };
 for (const id of ["doubao-seedream-5-0-flash-260915", "openai/gpt-image-1", "qwen-image-edit-2509"]) {
-  await assert.rejects(() => testConnection({ ...localModel, model: id }), /目录富图.*测试对话连接/u);
+  await assert.rejects(() => testConnection({ ...localModel, model: id }), /目录富图.*检查生图连接/u);
 }
 assert.equal(fetches, 0, "settings never ping image-only models");
 assert.equal(allowed, false, "image-only tests do not request a host permission");

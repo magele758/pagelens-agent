@@ -1,6 +1,7 @@
 import "./panel-log.js";
 import { bindWindowMail } from "./window-mail.js";
 import { allowCurrentSite, renderAllowCurrentSite } from "./allow-current-site.js";
+import { bindMxApprovalPanel } from "./mx-approval-panel.js";
 import { createAgentGatewayPanel } from "./agent-gateway-panel.js";
 import { bindCrossBorderWorkerPanel } from "../integrations/cross-border/panel.js";
 import { captureTab, lastUserAskedForSkill, resumeInterruptedRun, sendPrompt } from "./agent-loop.js";
@@ -19,9 +20,13 @@ import {
   importAllToLibrary,
   importCurrentToLibrary,
   openHistoryView,
+  readHistorySortMode,
   renderHistory,
+  setHistorySortMode,
+  syncHistSortControls,
 } from "./history.js";
 import { updateHitlBadge } from "./hitl-ui.js";
+import { hubPanel } from "./hub-panel.js";
 import { paintLibraryStatus, refreshLibraryStatus } from "./library-ui.js";
 import { onComposerChipAction, renderComposerChip } from "./media-chrome.js";
 import { createMessageScroll } from "./message-scroll.js";
@@ -37,7 +42,22 @@ import {
 import { copyText, nativeInstallCommand, paintNativeHostStatus, refreshNativeHost } from "./native-host-ui.js";
 import { bindMessageScroll, bindSettingsPage, messageScroll, settingsPage } from "./panel-refs.js";
 import { initReviewView } from "./review-view.js";
-import { abortAllSideChats, applySession, downloadText, persistSession, resolveWindowId, setView, startNewSession } from "./session.js";
+import { classifyAgentPrompt, continueAgentPrompt } from "./panel-bridge.js";
+import {
+  abortAllSessionsSideChats,
+  applySession,
+  downloadText,
+  openSessionRecord,
+  persistAllSessions,
+  persistSession,
+  resolveWindowId,
+  setView,
+  startNewSession,
+  switchToSlot,
+} from "./session.js";
+import { hasAnyBusySession, subscribeSessionStore } from "./session-store.js";
+import { initSessionTabs } from "./session-tabs.js";
+import { initOriginPacerBar } from "./origin-pacer-bar.js";
 import { renderMultimodalFields, renderSettingsForm, stageCustomMultimodal } from "./settings-form.js";
 import { createSettingsPage, settingsFormPatch } from "./settings-page.js";
 import { initSideChat } from "./sidechat-ui.js";
@@ -51,7 +71,7 @@ import {
   slash,
 } from "./slash-menu.js";
 import { state } from "./state.js";
-import { pickTargetTab, refreshTab } from "./tab-context.js";
+import { bindPinnedTab, clearPinnedTab, pickTargetTab, refreshTab } from "./tab-context.js";
 import { applyUiTheme, bindThemeEditor } from "./theme.js";
 import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
@@ -76,7 +96,22 @@ import { debugLog, exportDebugLogFresh } from "../lib/debug-log.js";
 import { testLangfuseConnection } from "../lib/langfuse.js";
 import { clearSavedHandle, pickLibraryFolder, setLibraryPath, syncPackToLibrary } from "../lib/library.js";
 import { initMarkdown } from "../lib/markdown.js";
-import { loadActiveSession } from "../lib/sessions.js";
+import { FOCUS_SESSION_MSG } from "../lib/panel-sender.js";
+import { loadActiveSession, loadSession, openSessionInWindow, stashWindowHint, takeWindowHint } from "../lib/sessions.js";
+import {
+  FULLTAB_HANDOFF_KEY,
+  applySurfaceAttributes,
+  createSurfaceCoordinator,
+  detectSurfaceMode,
+  readFocusRailPref,
+  writeFocusRailPref,
+} from "./surface-mode.js";
+import {
+  createFocusSidebar,
+  createPagePicker,
+  openInFullTab,
+  renderSurfaceConflictBar,
+} from "./focus-sidebar.js";
 import { clearSkillFolderHandle, pickSkillFolder, setSkillFolderPath, skillFolderStatus } from "../lib/skill-folder.js";
 import {
   applyOptionalLocalSettings,
@@ -93,14 +128,168 @@ import {
   pickSuggestedMultimodalRef,
 } from "../lib/text-providers.js";
 
+const NEW_WINDOW_HINT = "这是新任务窗口，这里的对话与原窗口分开保存。";
+
+let focusSidebar = null;
+let pagePicker = null;
+let unsubscribeSurface = null;
+let focusHandoffChain = Promise.resolve();
+
+function paintSurfaceConflict(conflict) {
+  renderSurfaceConflictBar($("surface-conflict-bar"), conflict, {
+    onStartNewSession: () => {
+      startNewSession({ forceNew: true }).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+  });
+}
+
+async function openHistoryFromRail(summary) {
+  if (!summary?.id) return;
+  const opened = await openSessionInWindow(summary.id, state.windowId ?? await resolveWindowId());
+  if (!opened) {
+    flashStatus("找不到这条对话", false);
+    return;
+  }
+  await openSessionRecord(opened);
+  setView("chat");
+}
+
+function queueFocusHandoff(message) {
+  if (state.surfaceMode !== "tab" || !Number.isInteger(state.surfaceTabId)) return Promise.resolve();
+  const target = message?.targetTabId ?? message?.tabId;
+  if (message && target !== state.surfaceTabId) return Promise.resolve();
+  focusHandoffChain = focusHandoffChain.then(async () => {
+    const handoff = await state.surfaceCoordinator?.consumeFullTabHandoff().catch(() => null) ?? message;
+    if (!handoff?.sessionId || handoff.sessionId === state.sessionId) return;
+    const session = await loadSession(handoff.sessionId);
+    if (!session) return;
+    await openSessionRecord(session);
+    setView("chat");
+  }).catch((err) => console.warn("[pagelens] focus handoff", err));
+  return focusHandoffChain;
+}
+
+function bindFocusHandoff() {
+  if (state.surfaceMode !== "tab") return;
+  chrome.storage?.onChanged?.addListener((changes, area) => {
+    if (area === "session" && changes[FULLTAB_HANDOFF_KEY]?.newValue?.targetTabId === state.surfaceTabId) {
+      queueFocusHandoff();
+    }
+  });
+  chrome.runtime?.onMessage?.addListener((msg, sender) => {
+    if (msg?.type === FOCUS_SESSION_MSG && sender?.id === chrome.runtime.id) queueFocusHandoff(msg);
+    return false;
+  });
+}
+
+async function openFullTabFromSidepanel() {
+  if (state.surfaceMode === "tab") return;
+  let result;
+  try {
+    result = await openInFullTab({
+      persistCurrent: () => persistAllSessions(),
+      getActiveSessionId: () => state.sessionId || "",
+      getWindowId: () => state.windowId,
+      getSourceTabId: () => (state.share && Number.isInteger(state.tab?.id) ? state.tab.id : null),
+      hasBusySessions: () => hasAnyBusySession(),
+    });
+  } catch (err) {
+    flashStatus(err?.message || "打开独立标签页失败", false);
+    return;
+  }
+  if (!result?.ok) {
+    flashStatus("暂时无法打开独立标签页", false);
+    return;
+  }
+  if (result.closedSidepanel === false) {
+    flashStatus("已在独立标签页打开；当前侧栏仍有后台任务运行", true);
+  }
+}
+
+function initFocusUi() {
+  const pickerWrap = document.querySelector(".page-picker-wrap");
+  if (state.surfaceMode !== "tab") {
+    if (pickerWrap) pickerWrap.hidden = true;
+    return;
+  }
+  if (pickerWrap) pickerWrap.hidden = false;
+  focusSidebar = createFocusSidebar({
+    sidebar: $("focus-sidebar"),
+    backdrop: $("focus-rail-backdrop"),
+    toggleBtn: $("btn-focus-rail-toggle"),
+    newBtn: $("btn-focus-new"),
+    searchInput: $("focus-rail-search"),
+    openSection: $("focus-rail-open-section"),
+    openList: $("focus-rail-open-list"),
+    historyList: $("focus-rail-history-list"),
+    countEl: $("focus-rail-count"),
+    historyBtn: $("btn-focus-history"),
+    onOpenSlot: (slotId) => {
+      switchToSlot(slotId).then(() => setView("chat")).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onOpenHistorySession: (summary) => {
+      openHistoryFromRail(summary).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onNewSession: () => {
+      startNewSession().catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onOpenAllHistory: () => {
+      openHistoryView().catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onToggle: (open) => {
+      state.focusRailOpen = open;
+      try { writeFocusRailPref(open); } catch { /* preference is best-effort */ }
+    },
+  });
+  focusSidebar.setOpen(state.focusRailOpen !== false);
+  focusSidebar.refresh().catch(() => {});
+  pagePicker = createPagePicker({
+    button: $("btn-pick-page"),
+    menu: $("page-picker-menu"),
+    getSelectedTabId: () => state.pinnedTabId,
+    getSelfTabId: () => state.surfaceTabId,
+    getCurrentWindowId: () => state.windowId,
+    onSelectTab: (tabId) => {
+      bindPinnedTab(tabId).catch((err) => flashStatus(err?.message || String(err), false));
+    },
+    onClearTab: () => {
+      clearPinnedTab().catch((err) => flashStatus(err?.message || String(err), false));
+    },
+  });
+}
+
+async function initSurfaceMode() {
+  const surface = await detectSurfaceMode().catch(() => ({ mode: "sidepanel" }));
+  state.surfaceMode = surface.mode;
+  state.surfaceTabId = surface.tabId ?? null;
+  state.surfaceParams = surface.params;
+  state.share = surface.mode !== "tab";
+  state.focusRailOpen = surface.mode === "tab" && readFocusRailPref();
+  applySurfaceAttributes({ mode: surface.mode, railOpen: state.focusRailOpen });
+  const coord = createSurfaceCoordinator({
+    mode: state.surfaceMode,
+    windowId: state.windowId,
+    tabId: state.surfaceTabId,
+    onConflictChange: paintSurfaceConflict,
+  });
+  state.surfaceCoordinator = coord;
+  await coord.register(state.sessionId || "").catch((err) => console.warn("[pagelens] surface coordinator", err));
+  let activeSessionId = state.sessionId || "";
+  return subscribeSessionStore(() => {
+    const nextId = state.sessionId || "";
+    if (nextId === activeSessionId) return;
+    activeSessionId = nextId;
+    coord.updateActiveSession(nextId).catch(() => {});
+  });
+}
+
 async function runExternalPrompt(id, prompt, signal) {
   const t0 = Date.now();
   let payload;
   try {
-    await refreshTab().catch(() => {});
     const before = state.messages.length;
     signal.throwIfAborted();
-    await sendPrompt(prompt, { signal });
+    await sendPrompt(prompt, { signal, fromInbox: true });
     const bot = state.messages.slice(before).reverse().find((m) => m.role === "bot");
     const aborted = bot?.metrics?.finishReason === "abort";
     const steps = (bot?.trace || [])
@@ -123,28 +312,45 @@ async function runExternalPrompt(id, prompt, signal) {
 
 function bindExternalPromptBridge() {
   let externalRun = null;
-  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-    if (sender?.id !== chrome.runtime.id || state.windowId == null || msg?.windowId !== state.windowId) return false;
+  const reply = (msg, windowId, sendResponse) => {
+    if ((msg?.type === "pl.agentPrompt.ping" || msg?.type === "pl.agentPrompt.run") &&
+        state.surfaceMode === "tab" && state.surfaceCoordinator?.hasPeerSidepanelSync(state.windowId)) return false;
     if (msg?.type === "pl.agentPrompt.ping") {
-      sendResponse({ ok: true, busy: state.busy || externalRun != null, windowId: state.windowId });
-      return false;
+      sendResponse({ ok: true, busy: hasAnyBusySession() || externalRun != null, windowId });
+      return true;
     }
     if (msg?.type === "pl.agentPrompt.run") {
-      if (state.busy || externalRun != null) {
+      if (hasAnyBusySession() || externalRun != null) {
         sendResponse({ ok: false, code: "AGENT_BUSY", error: "侧栏 Agent 正在执行其他任务" });
-        return false;
+        return true;
       }
       sendResponse({ ok: true });
       externalRun = { id: String(msg.id), controller: new AbortController() };
       runExternalPrompt(externalRun.id, String(msg.prompt || ""), externalRun.controller.signal).finally(() => { externalRun = null; });
-      return false;
+      return true;
     }
     if (msg?.type === "pl.agentPrompt.cancel" && externalRun && externalRun.id === msg.id) {
       externalRun.controller.abort();
       sendResponse({ ok: true });
-      return false;
+      return true;
     }
     return false;
+  };
+  chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    const route = classifyAgentPrompt(sender?.id, chrome.runtime.id, state.windowId, msg);
+    if (route === "ignore") return false;
+    if (route === "handle") {
+      reply(msg, state.windowId, sendResponse);
+      return false;
+    }
+    continueAgentPrompt(msg, {
+      resolveWindowId,
+      sendResponse,
+      onMatch(windowId) {
+        if (!reply(msg, windowId, sendResponse)) sendResponse(undefined);
+      },
+    });
+    return true;
   });
 }
 
@@ -216,12 +422,14 @@ function wire() {
   });
   bindComposer();
   bindGeekbiSettings($("settings-group-geekbi"));
+  initSessionTabs();
+  const pacerBar = initOriginPacerBar();
   let openCatalog;
   const onBack = () => openCatalog();
   const openMarketing = bindShopeeMarketingPanel({
     getTargetTab: pickTargetTab,
     getSettings: () => state.settings,
-    isAgentBusy: () => state.busy,
+    isAgentBusy: () => hasAnyBusySession(),
     downloadText,
     onBack,
   });
@@ -239,7 +447,7 @@ function wire() {
   };
   const openProductListing = bindPtcFlow({
     getTargetTab: pickTargetTab,
-    isAgentBusy: () => state.busy,
+    isAgentBusy: () => hasAnyBusySession(),
     onBack,
     onReview: ({ step, code, details }) => {
       const input = $("input");
@@ -253,12 +461,12 @@ function wire() {
     },
   });
   const captureActions = bindProductCapturePanel({ getTargetTab: pickTargetTab, downloadText });
-  const temuPanel = { getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => state.busy, downloadText, onBack };
+  const temuPanel = { getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack };
   const openTemuListing = bindTemuListingPanel(temuPanel);
   const openTemuOperations = bindTemuSellerOperationsPanel(temuPanel);
   const openSheinListing = bindSheinListingPanel({
     getTargetTab: pickTargetTab,
-    isAgentBusy: () => state.busy,
+    isAgentBusy: () => hasAnyBusySession(),
     onBack,
     replay: request => replaySheinListing({ ...request, settings: state.settings }),
   });
@@ -277,7 +485,13 @@ function wire() {
     renderSettingsForm();
     setView("settings");
   });
-  on("btn-clear-ref", "click", () => onComposerChipAction());
+  on("btn-clear-ref", "click", () => {
+    if (state.surfaceMode === "tab" && !state.chatRef) {
+      clearPinnedTab().catch((err) => flashStatus(err?.message || String(err), false));
+      return;
+    }
+    onComposerChipAction();
+  });
   on("btn-back", "click", async () => {
     try {
       const pathErrors = await applyFolderPathsFromInputs();
@@ -294,8 +508,11 @@ function wire() {
     state.settings.shortcuts.push({ id: crypto.randomUUID(), label: "", prompt: "" });
     renderShortcutList();
   });
+  on("btn-open-tab", "click", () => {
+    openFullTabFromSidepanel().catch((err) => flashStatus(err?.message || String(err), false));
+  });
   on("btn-new", "click", () => {
-    startNewSession();
+    startNewSession().catch((err) => flashStatus(err.message || String(err), false));
   });
   on("btn-history", "click", () => {
     if (state.view === "history") {
@@ -308,12 +525,14 @@ function wire() {
     const status = $("hist-status");
     try {
       const win = await chrome.windows.create({ type: "normal", focused: true });
+      const hint = stashWindowHint(win.id, NEW_WINDOW_HINT).catch((err) => console.warn("[pagelens] window hint", err));
       try {
         await chrome.sidePanel.open({ windowId: win.id });
         status.textContent = "已打开新任务窗口。";
       } catch {
         status.textContent = "新窗口已打开。点击新窗口的 PageLens 图标即可开始任务。";
       }
+      await hint;
     } catch (err) {
       status.textContent = `新建窗口失败：${err.message || err}`;
     }
@@ -336,6 +555,11 @@ function wire() {
   on("hist-q", "input", () => {
     state.histQuery = $("hist-q").value;
     renderHistory();
+  });
+  document.querySelectorAll("button[data-hist-sort]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setHistorySortMode(btn.dataset.histSort);
+    });
   });
   on("btn-library-pick", "click", async () => {
     const el = $("library-status");
@@ -522,6 +746,8 @@ function wire() {
         ...latest,
         ...form,
         langfuse: { ...latest.langfuse, ...form.langfuse },
+        researchWindowEnabled: state.settings.researchWindowEnabled,
+        researchWindowCleanup: state.settings.researchWindowCleanup,
       }));
       if (state.customMultimodalDraft === customMultimodalDraft) state.customMultimodalDraft = null;
       Object.assign(state.settings, state.customMultimodalDraft);
@@ -579,6 +805,14 @@ function wire() {
     const same = e.target.checked;
     if (same) state.customMultimodalDraft = null;
     state.settings.multimodalSameAsText = same;
+    if (!same && !state.settings.multimodalRef && !hasCustomMultimodal(state.settings.multimodal)) {
+      const suggested = pickSuggestedMultimodalRef(state.settings.textProviders, state.settings.textRef);
+      if (suggested) {
+        state.settings.multimodalRef = suggested;
+        const slot = multimodalSlotFromRef(state.settings.textProviders, suggested, state.settings.multimodal);
+        if (slot) state.settings.multimodal = slot;
+      }
+    }
     renderModelLine();
     try {
       const saved = await modifySettings((latest) => ({
@@ -652,6 +886,7 @@ function wire() {
   });
   trustPanel.render();
   delegatePanel.render();
+  hubPanel.bind();
   $("hitl-badge")?.addEventListener("click", () => {
     state.sessionHitlOverride = false;
     state.settings.hitlMode = "balanced";
@@ -692,10 +927,12 @@ function wire() {
   });
   paintInboxActivity();
   bindExternalPromptBridge();
+  bindMxApprovalPanel($("settings-group-mx-approval"));
   bindCrossBorderWorkerPanel($("block-cross-border-worker"));
   createAgentGatewayPanel({
     root: $("view-settings"),
     copyText,
+    hub: hubPanel,
     onGatewayChanged: (enabled) => {
       state.settings.agentGatewayEnabled = enabled;
     },
@@ -717,17 +954,31 @@ function wire() {
     state.image = null;
     renderAttach();
   });
+  initFocusUi();
   chrome.tabs?.onActivated?.addListener(({ windowId }) => {
+    if (state.surfaceMode === "tab") return;
     if (windowId === state.windowId) refreshTab();
   });
   chrome.tabs?.onUpdated?.addListener((tabId, info, tab) => {
-    if (tab.windowId === state.windowId && tab.active && (info.status === "complete" || info.title || info.url)) {
+    if (state.surfaceMode === "tab") {
+      if (tabId === state.pinnedTabId && (info?.status === "complete" || info?.title || info?.url)) refreshTab();
+      return;
+    }
+    if (tab?.windowId === state.windowId && tab.active && (info?.status === "complete" || info?.title || info?.url)) {
       refreshTab();
     }
   });
+  chrome.tabs?.onRemoved?.addListener((tabId) => {
+    if (tabId === state.pinnedTabId) clearPinnedTab().catch(() => {});
+  });
   window.addEventListener("pagehide", () => {
-    persistSession();
-    abortAllSideChats();
+    focusSidebar?.dispose?.();
+    pagePicker?.dispose?.();
+    state.surfaceCoordinator?.dispose?.();
+    unsubscribeSurface?.();
+    pacerBar?.dispose?.();
+    persistAllSessions({ ifDirty: true });
+    abortAllSessionsSideChats();
     state.recordAbort?.abort();
     state.workAbort?.abort();
   });
@@ -753,12 +1004,28 @@ setTimeout(() => {
 async function boot() {
   console.info("[pagelens] boot");
   try {
+    let windowId = null;
     try {
-      const windowId = await resolveWindowId();
+      windowId = await resolveWindowId();
+    } catch (err) {
+      console.warn("[pagelens] resolveWindowId", err);
+      windowId = await resolveWindowId().catch((retryErr) => {
+        console.warn("[pagelens] resolveWindowId retry", retryErr);
+        return null;
+      });
+    }
+    try {
       initMarkdown(windowId);
-      bindWindowMail(windowId);
     } catch (err) {
       console.warn("[pagelens] initMarkdown", err);
+    }
+    unsubscribeSurface = await initSurfaceMode();
+    if (windowId != null) {
+      try {
+        bindWindowMail(windowId);
+      } catch (err) {
+        console.warn("[pagelens] bindWindowMail", err);
+      }
     }
     try {
       state.settings = (await applyOptionalLocalSettings()) || (await loadSettings());
@@ -768,7 +1035,9 @@ async function boot() {
       state.settings = defaultSettings();
     }
     applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
+    state.histSort = readHistorySortMode();
     wire();
+    syncHistSortControls(state.histSort);
     markWired();
     renderComposerChip();
     syncComposerHints();
@@ -789,19 +1058,30 @@ async function boot() {
   }
   refreshLibraryStatus().catch((err) => console.warn("[pagelens] library", err));
   refreshNativeHost({ silent: true }).catch(() => {});
+  hubPanel.refreshStatus().catch(() => {});
   try {
-    const active = await loadActiveSession(await resolveWindowId());
+    let active = null;
+    const handedId = state.surfaceMode === "tab" ? String(state.surfaceParams?.sessionId || "") : "";
+    if (handedId) active = await loadSession(handedId);
+    if (!active) active = await loadActiveSession(await resolveWindowId());
     debugLog("session.boot", {
       windowId: state.windowId,
       sessionId: active?.id || null,
       restored: Boolean(active?.messages?.length),
     });
-    if (active?.messages?.length) {
+    if (active && (active.messages?.length || (state.surfaceMode === "tab" && active.id))) {
       applySession(active);
       renderMessages();
     }
   } catch (err) {
     console.warn("[pagelens] session", err);
+  }
+  bindFocusHandoff();
+  await queueFocusHandoff();
+  if (state.windowId != null) {
+    takeWindowHint(state.windowId)
+      .then((hint) => { if (hint) flashStatus(hint, true); })
+      .catch((err) => console.warn("[pagelens] window hint", err));
   }
   refreshTab().catch((err) => console.warn("[pagelens] tab", err));
   consumePending().catch(() => {});

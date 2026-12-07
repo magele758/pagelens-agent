@@ -102,12 +102,30 @@ export function createBridgeTools(env) {
   }
 
   async function prepareInput(tabId, activate) {
+    let focusApplied = false;
     if (activate) await env.tabs.update(tabId, { active: true });
-    try {
-      await env.cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
-    } catch (err) {
-      if (toBridgeError(err).code === ERROR_CODES.DEBUGGER_BUSY) throw err;
+    if (!activate) {
+      try {
+        await env.cdp.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true });
+        focusApplied = true;
+      } catch (err) {
+        if (toBridgeError(err).code === ERROR_CODES.DEBUGGER_BUSY) throw err;
+      }
     }
+    let released = false;
+    return {
+      focusApplied,
+      async release() {
+        if (released || !focusApplied) return;
+        released = true;
+        const send = typeof env.cdp.sendIfAttached === "function" ? env.cdp.sendIfAttached.bind(env.cdp) : env.cdp.send.bind(env.cdp);
+        try {
+          await send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: false });
+        } catch {
+          /* DEBUGGER_BUSY 时 focusApplied 仍为 false，这里不会再发 enabled:false */
+        }
+      },
+    };
   }
 
   async function pressCombos(tabId, combos) {
@@ -149,7 +167,7 @@ export function createBridgeTools(env) {
       async execute(args, ctx) {
         const { activate, ...rest } = args;
         const run = async () => {
-          await prepareInput(ctx.tab.id, activate === true);
+          if (activate === true) await env.tabs.update(ctx.tab.id, { active: true });
           const text = await inner.execute({ ...rest, tabId: ctx.tab.id });
           let parsed;
           try {
@@ -209,6 +227,7 @@ export function createBridgeTools(env) {
         groupTitle: { type: "string", description: "本机调用：用新标签创建任务分组。" },
         groupWithTab: { type: "integer", description: "本机调用：将新标签加入指定标签所在分组。" },
         backgroundUrls: { type: "array", items: { type: "string" }, description: "本机新建任务分组时一起加载的后台页面，最多两个。" },
+        newWindow: { type: "boolean", description: "本机调用：在独立非聚焦新窗口中创建该任务分组，避免并发窗口抢前台标签。" },
       },
       ["url"],
     ),
@@ -219,7 +238,7 @@ export function createBridgeTools(env) {
         throw new BridgeError(ERROR_CODES.ORIGIN_NOT_ALLOWED, `URL 不在白名单：${url}`);
       }
       const grouped = args.groupTitle != null || args.groupWithTab != null;
-      if (grouped && (ctx.session || !env.tabGroups || (args.groupTitle != null && args.groupWithTab != null)))
+      if (grouped && (ctx.session || (args.groupTitle != null && args.groupWithTab != null)))
         throw new BridgeError(ERROR_CODES.BAD_ARGS, "网关会话自动分组。本机分组需开启分组权限，并指定组名或组内标签之一。");
       const background = args.backgroundUrls || [];
       if (background.length && (background.length > 2 || !args.groupTitle || ctx.session))
@@ -230,9 +249,22 @@ export function createBridgeTools(env) {
       if (args.groupWithTab != null) {
         anchor = await ctx.authorizeTab(args.groupWithTab);
         ctx.checkTabLease(anchor.id);
-        if (!(anchor.groupId >= 0)) throw new BridgeError(ERROR_CODES.BAD_ARGS, "目标标签当前没有分组。");
+        const canReuseWindow = args.newWindow === true && Number.isInteger(anchor.windowId);
+        if (!(anchor.groupId >= 0) && !canReuseWindow) throw new BridgeError(ERROR_CODES.BAD_ARGS, "目标标签当前没有分组。");
       }
-      const tab = await env.tabs.create({ url, active: args.active === true, ...(anchor && { windowId: anchor.windowId }) });
+      const useDedicatedWindow = args.newWindow === true && !anchor && !ctx.session && typeof env.windows?.create === "function";
+      const useWindowIsolation = useDedicatedWindow || (args.newWindow === true && anchor && !(anchor.groupId >= 0));
+      if (grouped && !useWindowIsolation && !env.tabGroups)
+        throw new BridgeError(ERROR_CODES.BAD_ARGS, "网关会话自动分组。本机分组需开启分组权限，并指定组名或组内标签之一。");
+      let tab;
+      let createdWindowId = null;
+      if (useDedicatedWindow) {
+        const win = await env.windows.create({ url, focused: false, state: "normal" });
+        createdWindowId = win.id;
+        tab = win.tabs?.[0] || (await env.tabs.query({ windowId: win.id }))[0];
+      } else {
+        tab = await env.tabs.create({ url, active: args.active === true, ...(anchor && { windowId: anchor.windowId }) });
+      }
       if (grouped) {
         const ids = [tab.id];
         try {
@@ -240,16 +272,32 @@ export function createBridgeTools(env) {
           for (const result of opened) if (result.status === "fulfilled") ids.push(result.value.id);
           const failed = opened.find(result => result.status === "rejected");
           if (failed) throw failed.reason;
-          const groupId = await env.tabGroups.group(ids, anchor?.groupId);
+          if (useWindowIsolation) {
+            return {
+              tabId: tab.id,
+              url,
+              windowId: createdWindowId ?? anchor.windowId,
+              ...(background.length && { backgroundTabIds: ids.slice(1) }),
+            };
+          }
+          const groupId = await env.tabGroups.group(ids, anchor?.groupId, anchor ? undefined : tab.windowId);
           if (anchor && groupId !== anchor.groupId) throw Error("目标分组已关闭");
           if (!anchor) await env.tabGroups.update(groupId, { title: args.groupTitle.trim().slice(0, 64), color: "green" });
-          return { tabId: tab.id, groupId, url, ...(background.length && { backgroundTabIds: ids.slice(1) }) };
+          return {
+            tabId: tab.id,
+            groupId,
+            url,
+            ...(createdWindowId != null && { windowId: createdWindowId }),
+            ...(background.length && { backgroundTabIds: ids.slice(1) }),
+          };
         } catch (error) {
+          if (typeof env.tabs.ungroup === "function") await env.tabs.ungroup(ids).catch(() => {});
           await Promise.allSettled(ids.map(id => env.tabs.remove(id)));
+          if (createdWindowId != null) await env.windows?.remove?.(createdWindowId).catch(() => {});
           throw error;
         }
       }
-      return { tabId: tab.id, url: tab.pendingUrl || tab.url || url };
+      return { tabId: tab.id, url: tab.pendingUrl || tab.url || url, ...(createdWindowId != null && { windowId: createdWindowId }) };
     },
   });
 
@@ -441,12 +489,16 @@ export function createBridgeTools(env) {
     async execute(args, ctx) {
       const tabId = ctx.tab.id;
       return withBusyRetry(async () => {
-        await prepareInput(tabId, args.activate === true);
-        const sel = await page(tabId, plSelectContents, [{ selector: args.selector }]);
-        if (!sel?.ok) throw new BridgeError(ERROR_CODES.TOOL_FAILED, sel?.error || "选取失败（选区为空）", { details: sel });
-        await pressCombos(tabId, [`${modKey()}+C`]);
-        await sleep(150);
-        return { selected: sel, copied: true };
+        const focus = await prepareInput(tabId, args.activate === true);
+        try {
+          const sel = await page(tabId, plSelectContents, [{ selector: args.selector }]);
+          if (!sel?.ok) throw new BridgeError(ERROR_CODES.TOOL_FAILED, sel?.error || "选取失败（选区为空）", { details: sel });
+          await pressCombos(tabId, [`${modKey()}+C`]);
+          await sleep(150);
+          return { selected: sel, copied: true };
+        } finally {
+          await focus.release();
+        }
       });
     },
   });
@@ -527,14 +579,18 @@ export function createBridgeTools(env) {
             attempt.clipboard = clipboard.via;
           }
           await withBusyRetry(async () => {
-            await prepareInput(tabId, args.activate === true);
-            const prep = await page(tabId, plEditor, ["prepare", pinned]);
-            if (!prep?.ok || !prep.point) {
-              throw new BridgeError(ERROR_CODES.NO_EDITOR, prep?.error || "无法聚焦编辑器", { details: prep });
+            const focus = await prepareInput(tabId, args.activate === true);
+            try {
+              const prep = await page(tabId, plEditor, ["prepare", pinned]);
+              if (!prep?.ok || !prep.point) {
+                throw new BridgeError(ERROR_CODES.NO_EDITOR, prep?.error || "无法聚焦编辑器", { details: prep });
+              }
+              await clickAt(tabId, prep.point);
+              if (args.replace !== false) await pressCombos(tabId, [`${modKey()}+A`, "Backspace"]);
+              await pressCombos(tabId, [`${modKey()}+V`]);
+            } finally {
+              await focus.release();
             }
-            await clickAt(tabId, prep.point);
-            if (args.replace !== false) await pressCombos(tabId, [`${modKey()}+A`, "Backspace"]);
-            await pressCombos(tabId, [`${modKey()}+V`]);
           });
           const started = Date.now();
           do {

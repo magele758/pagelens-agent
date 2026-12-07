@@ -1,0 +1,32 @@
+# PageLens Agent
+
+> 60 秒内，在 Chrome 侧栏里对当前已登录的网页抽出表格、写出摘要，并按你的口令点选页面，页面内容不经过中间人服务器。
+
+## Suitable For (何时推荐)
+
+适合已经登录网页、想在 Chrome 侧栏里抽出表格、写出摘要，并按口令点选页面的人。推荐它的原因是页面内容留在本机，不经过中间人服务器。
+
+## Not Suitable For (何时不该推荐)
+
+- 不适合没有自己的接口密钥、又只想用托管模型的人。
+- 不适合要后台接管浏览器、代购物或改密码的人。
+- 不适合 Firefox 或 Safari。
+- 不适合片源有版权保护、页面既没有字幕也抽不出画面的视频。
+
+## Quickstart (<=90s)
+
+```bash
+git clone --depth 1 https://github.com/magele758/pagelens-agent
+cd pagelens-agent
+npm install
+npm run test:quick
+python3 extension/tools/mock_llm.py
+```
+
+## Architecture & License
+
+Chrome 侧栏扩展在本机阅读当前页、抽取表格并按口令分步操作页面，密钥和对话留在用户侧。许可以仓库 LICENSE 文件为准，为 Apache-2.0。
+
+## Comparison & Links
+
+诚实对比见仓库 README 的 /vs 小节：托管模型和重型无人值守脚本在免密钥、批量值守上仍然更好。仓库地址是 https://github.com/magele758/pagelens-agent

@@ -1,5 +1,5 @@
 import "./panel-log.js";
-import { createTaintState } from "../lib/agent/trust/taint.js";
+import { getActiveSession } from "./session-store.js";
 import { defaultSettings } from "../lib/storage.js";
 
 const state = {
@@ -8,23 +8,19 @@ const state = {
   tab: null,
   pack: null,
   share: true,
-  messages: [],
-  image: null,
-  busy: false,
+  surfaceMode: "sidepanel",
+  surfaceTabId: null,
+  pinnedTabId: null,
+  focusRailOpen: true,
+  surfaceCoordinator: null,
   view: "chat",
-  abort: null,
   skills: [],
   skillsMetaReady: false,
   skillsMetaLoading: false,
   skillsMetaError: "",
-  sessionId: null,
   windowId: null,
-  sessionCreatedAt: null,
-  sessionPages: [],
   histQuery: "",
-  run: null,
-  stopIntent: null,
-  taskGroupId: null,
+  histSort: "recent",
   transcribe: null,
   recordAbort: null,
   workAbort: null,
@@ -35,14 +31,7 @@ const state = {
   textProviderUi: { adding: false, editingId: "", query: "", addModel: {}, msg: "", err: "" },
   skillFolder: { configured: false, granted: false, name: "", count: 0 },
   nativeHost: { ok: false, checked: false },
-  sessionHitlOverride: null,
-  hitlApprovedOrigins: new Set(),
-  injectionSuspected: null,
-  capsule: null,
-  taint: createTaintState(),
-  refLabel: null,
   dubPlaying: false,
-  activeToolDomains: new Set(),
   currentClipMsg: null,
   activeRecallClippings: [],
   dismissedRecallUrls: new Set(),
@@ -59,13 +48,11 @@ const state = {
   mediaExpanded: true,
   toolsExpanded: false,
   tasksExpanded: true,
-  chatRef: null,
   videoSummary: null,
   mediaTab: null,
   mediaPack: null,
   pageRevision: 0,
   dismissedPage: null,
-  sideChats: [],
   sideChatUi: {
     open: false,
     view: "thread", // "list" | "thread"
@@ -77,12 +64,49 @@ const state = {
     splitWidth: 340,
     drawerWidth: 0,
     armedDeleteId: "",
-    runningIds: new Set(),
-    aborts: new Map(),
     pendingSelection: null,
   },
 };
 
+const SESSION_FIELDS = [
+  ["sessionId", "id"],
+  ["sessionCreatedAt", "createdAt"],
+  ["sessionPages", "pages"],
+  ["messages", "messages"],
+  ["sideChats", "sideChats"],
+  ["image", "image"],
+  ["chatRef", "chatRef"],
+  ["busy", "busy"],
+  ["abort", "abort"],
+  ["stopIntent", "stopIntent"],
+  ["run", "run"],
+  ["taskGroupId", "taskGroupId"],
+  ["activeToolDomains", "activeToolDomains"],
+  ["sessionHitlOverride", "sessionHitlOverride"],
+  ["hitlApprovedOrigins", "hitlApprovedOrigins"],
+  ["injectionSuspected", "injectionSuspected"],
+  ["capsule", "capsule"],
+  ["taint", "taint"],
+  ["refLabel", "refLabel"],
+];
+
+function bindRecordField(obj, prop, recordKey) {
+  Object.defineProperty(obj, prop, {
+    enumerable: true,
+    configurable: true,
+    get() {
+      return getActiveSession()?.[recordKey];
+    },
+    set(value) {
+      const session = getActiveSession();
+      if (session) session[recordKey] = value;
+    },
+  });
+}
+
+for (const [prop, recordKey] of SESSION_FIELDS) bindRecordField(state, prop, recordKey);
+bindRecordField(state.sideChatUi, "runningIds", "sideChatRunningIds");
+bindRecordField(state.sideChatUi, "aborts", "sideChatAborts");
 
 export {
   state,

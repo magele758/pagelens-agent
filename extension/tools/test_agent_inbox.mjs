@@ -1,3 +1,4 @@
+import "./fixtures/web-locks.mjs";
 import assert from "node:assert/strict";
 import { normalizeSettings } from "../lib/storage.js";
 import {
@@ -440,6 +441,364 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   assert.equal(legacy.failCriteria, "not_confirmed");
   assert.equal(asked, 1, "tokenless cose_publish keeps the per-job confirmation");
   assert.equal((await approvals.list()).length, pendingBefore, "tokenless jobs never use the approval queue");
+}
+
+{
+  const { installBridge } = await import("../lib/bridge/index.js");
+  const { ACTIVITY_KEY } = await import("../lib/agent/inbox-activity.js");
+  const target = "a".repeat(32);
+  const revision = "1".repeat(40);
+  const state = { ...store, [ACTIVITY_KEY]: [], agentInboxDevelopmentRevision: revision };
+  const live = new Set();
+  const ports = [];
+  let peak = 0;
+  let statusChecks = 0;
+  let failingWrite;
+  let attemptedFailingWrite = false;
+  const yieldToWorker = () => new Promise(resolve => setImmediate(resolve));
+  async function waitFor(check, message) {
+    for (let i = 0; i < 20 && !check(); i++) await yieldToWorker();
+    assert.ok(check(), message);
+  }
+  chrome.runtime.id = target;
+  chrome.runtime.onMessage = { addListener() {} };
+  chrome.runtime.getURL = relative => `chrome-extension://${target}/${relative}`;
+  chrome.runtime.reload = () => assert.fail("A reload in the same inbox scan must be refused");
+  chrome.management.getSelf = async () => {
+    statusChecks++;
+    return { installType: "development" };
+  };
+  globalThis.fetch = async () => ({
+    ok: true, json: async () => ({ enabled: true, extensionId: target, revision }),
+  });
+  chrome.storage.local = {
+    get: async key => ({ [key]: structuredClone(state[key]) }),
+    async set(values) {
+      await yieldToWorker();
+      Object.assign(state, values);
+    },
+  };
+  const sendNativeMessage = chrome.runtime.sendNativeMessage;
+  chrome.runtime.sendNativeMessage = async (host, msg) => {
+    if (msg.action === "writeText" && msg.root === inbox.OUTBOX_ROOT && msg.rel === failingWrite) {
+      attemptedFailingWrite = true;
+      return { ok: false, error: "fixture outbox unavailable" };
+    }
+    return sendNativeMessage(host, msg);
+  };
+  chrome.runtime.connectNative = () => {
+    let source, onMessage;
+    return {
+      onMessage: { addListener(listener) { onMessage = listener; } },
+      onDisconnect: { addListener() {} },
+      postMessage(msg) {
+        assert.equal(msg.type, "mx.create");
+        source = msg.sourceId;
+        assert.ok(!live.has(source), "one native port at a time for each source");
+        live.add(source);
+        peak = Math.max(peak, live.size);
+        ports.push({ source, finish: result => onMessage({ type: "mx.done", ...result }) });
+      },
+      disconnect() { live.delete(source); },
+    };
+  };
+  installBridge();
+
+  const ids = Array.from({ length: 5 }, (_, i) => "170000000000000000" + i);
+  const create = (id, sourceId) => ({ id, action: "ptc_create_mx_draft", sourceId, rate: 0.12 });
+  const jobs = [
+    { ...create("01-first"), sourceUrl: `https://shop.tiktok.com/jp/pdp/item/${ids[0]}` },
+    create("02-failure", ids[1]),
+    create("03-third", ids[2]),
+    create("04-fourth", ids[3]),
+    create("05-same-source", ids[0]),
+    { id: "06-clipboard", action: "clipboard_write", text: "sequential barrier" },
+    create("07-last", ids[4]),
+    { id: "08-reload", action: "dev_reload", expectedRevision: revision, createdAt: new Date().toISOString() },
+  ];
+  const setJobs = jobs => {
+    native.calls.length = 0;
+    native.directed[target] = Object.fromEntries(jobs.map(job => [job.id + ".json", JSON.stringify(job)]));
+  };
+  const success = (port, draftId) => ports[port].finish({ ok: true, result: { draftId } });
+  const received = id => native.calls.find(call => call.root === inbox.OUTBOX_ROOT &&
+    call.action === "writeText" && call.rel === id + ".json");
+  setJobs(jobs);
+
+  const batch = inbox.pollAgentInboxOnce();
+  await waitFor(() => ports.length >= 3, "three native creates must reach their private ports");
+  assert.deepEqual(ports.map(port => port.source), ids.slice(0, 3), "three native creates start without a prior receipt");
+  assert.deepEqual(await inbox.pollAgentInboxOnce(), { skipped: true, reason: "busy" });
+  assert.deepEqual(Object.keys(native.directed[target]).filter(name => name.startsWith("processing/")).sort(),
+    ["processing/01-first.json", "processing/02-failure.json", "processing/03-third.json"]);
+  assert.ok(Object.hasOwn(native.directed[target], "04-fourth.json"), "fourth job remains unclaimed at capacity");
+
+  ports[1].finish({ ok: false, error: "fixture create failed" });
+  await waitFor(() => ports.length >= 4, "the fourth create must use the open slot");
+  assert.equal(ports[3]?.source, ids[3], "a free slot starts the fourth while other jobs run");
+  assert.equal(live.size, 3);
+  success(2, "draft-C");
+  await waitFor(() => Object.hasOwn(native.directed[target], "processing/05-same-source.json"),
+    "the same-source request has reached the scanner");
+  assert.equal(ports.length, 4, "source URL and canonical ID share the same parallel slot");
+  success(0, "draft-A");
+  await waitFor(() => ports.length >= 5, "the same-source job starts after its predecessor");
+  assert.equal(ports[4]?.source, ids[0]);
+  assert.ok(!native.calls.some(call => call.op === "clipboard_write"), "serial action waits for earlier creates");
+
+  success(4, "draft-A-follow-up");
+  success(3, "draft-D");
+  await waitFor(() => ports.length >= 6, "the last job starts after the clipboard barrier");
+  assert.equal(ports[5]?.source, ids[4]);
+  assert.ok(native.calls.some(call => call.op === "clipboard_write"), "later create waits for serial action");
+  assert.equal(statusChecks, 0, "reload handler waits for the last create");
+  success(5, "draft-E");
+
+  const { processed, results } = await batch;
+  assert.equal(peak, 3);
+  assert.equal(processed, jobs.length);
+  assert.deepEqual(results.map(out => out.id), jobs.map(job => job.id));
+  assert.deepEqual(results.filter(out => out.result?.draftId).map(out => out.result.draftId),
+    ["draft-A", "draft-C", "draft-D", "draft-A-follow-up", "draft-E"]);
+  assert.equal(results[1].error, "fixture create failed");
+  assert.equal(results.at(-1).errorCode, "DEVELOPMENT_BUSY");
+  assert.equal(statusChecks, 1);
+  assert.deepEqual(native.directed[target], {});
+  assert.equal(live.size, 0);
+  assert.deepEqual(state[ACTIVITY_KEY].map(entry => entry.id).sort(), jobs.map(job => job.id));
+  for (const out of results) {
+    assert.ok(received(out.id), "each sibling has its own outbox receipt");
+    assert.equal(JSON.parse(received(out.id).text).consumerExtensionId, target);
+  }
+
+  setJobs([create("write-failure", ids[0]), create("write-sibling", ids[1])]);
+  failingWrite = "write-failure.json";
+  const writeBatch = inbox.pollAgentInboxOnce();
+  const writeRejected = assert.rejects(writeBatch, /fixture outbox unavailable/);
+  await waitFor(() => ports.length >= 8, "the write-failure jobs start at the same time");
+  success(6, "draft-F");
+  await waitFor(() => attemptedFailingWrite, "the failure arrives while the sibling is running");
+  assert.deepEqual(await inbox.pollAgentInboxOnce(), { skipped: true, reason: "busy" });
+  success(7, "draft-G");
+  await writeRejected;
+  assert.ok(received("write-sibling"), "one outbox write failure does not skip a sibling's receipt");
+  assert.deepEqual(Object.keys(native.directed[target]), ["processing/write-failure.json"]);
+}
+
+// --- inbox agent: focusing a tab and starting the run are one handoff per window ---
+// The gap between focusTarget() and manager.start / sendToPanel() used to be unlocked: a second
+// agent_prompt aimed at the same window could slip in and start while the first was still handing
+// over. The window lock must stay off that span (Web Locks are not reentrant).
+{
+  const { startAgentPrompt } = await import("../lib/agent/inbox-agent.js");
+  const { setDelegateManager } = await import("../lib/agent/delegate.js");
+  const ACTIVE_KEY = "agentPromptActive";
+  const session = {};
+  const windowTabs = [{ id: 11, windowId: 4, url: "https://handoff.example/", status: "complete" }];
+  const updated = [];
+  const starts = [];
+  const dispatched = [];
+  const held = new Set();
+  const handoffRequests = [];
+  let updateGate = null;
+  let startGate = null;
+  let runGate = null;
+  const yieldToWorker = () => new Promise((resolve) => setImmediate(resolve));
+  const waitFor = async (check, message) => {
+    for (let i = 0; i < 50 && !check(); i++) await yieldToWorker();
+    assert.ok(check(), message);
+  };
+
+  chrome.storage.session = {
+    get: async (key) => ({ [key]: session[key] }),
+    set: async (values) => Object.assign(session, values),
+    remove: async (key) => { delete session[key]; },
+  };
+  chrome.windows = { getLastFocused: async () => ({ id: 4 }) };
+  chrome.tabs.get = async (id) => windowTabs.find((tab) => tab.id === id) || null;
+  chrome.tabs.query = async ({ windowId } = {}) =>
+    windowTabs.filter((tab) => windowId == null || tab.windowId === windowId);
+  chrome.tabs.update = async (id, props) => {
+    updated.push([id, props]);
+    if (updateGate) await updateGate;
+  };
+  chrome.runtime.sendMessage = async (msg) => {
+    if (msg.type === "pl.agentPrompt.ping") return { ok: true, busy: false, windowId: 4 };
+    if (msg.type !== "pl.agentPrompt.run") return { ok: true };
+    dispatched.push({ id: msg.id, windowId: msg.windowId, held: [...held] });
+    if (runGate) await runGate;
+    return { ok: true };
+  };
+  setDelegateManager({
+    async start(args) {
+      starts.push({ ...args, held: [...held] });
+      // Only the first task is held open; a second one would resolve and fail the queue assertion
+      // instead of hanging if the handoff lock ever stops covering this span.
+      if (startGate && starts.length === 1) await startGate;
+      return { id: `task_${starts.length}`, status: "running" };
+    },
+    async status() { return null; },
+    async cancel() { return {}; },
+  });
+
+  // Watch the lock manager itself: which window locks are held while a start or dispatch runs, and
+  // whether a handoff lock was requested at all.
+  const requestLock = navigator.locks.request.bind(navigator.locks);
+  navigator.locks.request = (name, options, run) => {
+    if (typeof options === "function") return requestLock(name, options);
+    const handoff = name.startsWith("pagelens-agent-inbox-handoff-");
+    if (handoff) handoffRequests.push(name);
+    return requestLock(name, options, async (lock) => {
+      if (!lock) return run(lock);
+      const tracked = name.startsWith("pagelens-agent-window-");
+      if (tracked) held.add(name);
+      try {
+        return await run(lock);
+      } finally {
+        if (tracked) held.delete(name);
+      }
+    });
+  };
+
+  // two overlapping headless starts on the same window: the second one queues, one task starts
+  {
+    let release;
+    startGate = new Promise((resolve) => { release = resolve; });
+    const first = startAgentPrompt({ prompt: "one", runtime: "headless", tabUrlIncludes: "handoff.example" }, "h1");
+    await waitFor(() => starts.length === 1, "the first headless start reaches the delegate runner");
+    const second = await startAgentPrompt({ prompt: "two", runtime: "headless", tabUrlIncludes: "handoff.example" }, "h2");
+    assert.deepEqual(second, { queued: true }, "the same-window job queues instead of starting a second task");
+    assert.equal(starts.length, 1, "no second delegate task starts");
+    release();
+    assert.deepEqual(await first, { started: true, runtime: "headless" });
+    assert.equal(starts[0].windowId, 4);
+    assert.equal(starts[0].tabId, 11);
+    assert.deepEqual(starts[0].held, [], "manager.start is called without pagelens-agent-window-* held");
+    startGate = null;
+    delete session[ACTIVE_KEY];
+  }
+
+  // a headless run with no tab has no window to hand over: no handoff lock, no window lock
+  {
+    handoffRequests.length = 0;
+    starts.length = 0;
+    const res = await startAgentPrompt({ prompt: "three", runtime: "headless" }, "h3");
+    assert.deepEqual(res, { started: true, runtime: "headless" });
+    assert.deepEqual(handoffRequests, [], "a tab-less headless run takes no handoff lock");
+    assert.equal(starts[0].windowId, undefined);
+    assert.equal(starts[0].tabId, null);
+    delete session[ACTIVE_KEY];
+  }
+
+  // two overlapping panel dispatches on the same window: the second is refused while the first hands over
+  {
+    let releaseUpdate, releaseRun;
+    updateGate = new Promise((resolve) => { releaseUpdate = resolve; });
+    runGate = new Promise((resolve) => { releaseRun = resolve; });
+    const focused = updated.length;
+    const first = startAgentPrompt({ prompt: "four", runtime: "panel", tabUrlIncludes: "handoff.example" }, "p1");
+    await waitFor(() => updated.length > focused, "the first panel job focuses its tab");
+    assert.deepEqual([...held], ["pagelens-agent-window-4"], "focusing the tab holds the window lock");
+    const second = await startAgentPrompt({ prompt: "five", runtime: "panel", tabUrlIncludes: "handoff.example" }, "p2");
+    assert.equal(second.done?.errorCode, "AGENT_BUSY", "the same-window panel job is refused, not dispatched");
+    releaseUpdate();
+    await waitFor(() => dispatched.length === 1, "the first panel job reaches sendToPanel");
+    assert.deepEqual(dispatched[0].held, [], "sendToPanel runs without pagelens-agent-window-* held");
+    assert.equal(dispatched[0].windowId, 4);
+    releaseRun();
+    assert.deepEqual(await first, { started: true, runtime: "panel" });
+    assert.equal(dispatched.length, 1, "only one prompt reaches the panel");
+    updateGate = null;
+    runGate = null;
+    delete session[ACTIVE_KEY];
+  }
+
+  assert.equal(held.size, 0, "no window lock is left behind");
+  navigator.locks.request = requestLock;
+}
+
+// --- directed prompts use the owning extension's pending, processing, and processed paths ---
+{
+  const { createTokenRecord } = await import("../lib/bridge/auth.js");
+  const { token, record } = await createTokenRecord({ name: "directed prompt", scopes: ["page:read"] });
+  const target = "a".repeat(32);
+  const root = `${inbox.INBOX_ROOT}/${target}`;
+  const activeKey = "agentPromptActive";
+  const oldId = chrome.runtime.id;
+  const oldSettings = store.settings;
+  const getLocal = chrome.storage.local.get;
+  const files = native.directed[target] = {};
+  const enqueue = (job) => { files[`${job.id}.json`] = JSON.stringify(job); };
+  const poll = () => {
+    native.calls.length = 0;
+    return inbox.pollAgentInboxOnce();
+  };
+  const outboxWrites = () => native.calls.filter(call => call.action === "writeText" && call.root === inbox.OUTBOX_ROOT);
+  const assertArchived = (name) => {
+    const archives = native.calls.filter(call => call.action === "writeText" && call.rel === `processed/${name}`);
+    assert.deepEqual(archives.map(call => call.root), [root], "archive is written only under the directed root");
+    assert.ok(native.calls.some(call => call.action === "deleteFile" && call.root === root && call.rel === `processing/${name}`));
+    assert.deepEqual(files, {}, "the directed claim is removed");
+  };
+
+  store.settings = { ...store.settings, agentInboxEnabled: true };
+  chrome.storage.local.get = async (key) => key === "agentTokens" ? { agentTokens: [record] } : getLocal(key);
+  try {
+    enqueue({ id: "directed-empty", action: "agent_prompt", prompt: "" });
+    chrome.runtime.id = "b".repeat(32);
+    assert.equal((await poll()).processed, 0);
+    assert.deepEqual(native.calls.map(call => [call.action, call.inboxId]), [["readdir", chrome.runtime.id]]);
+    assert.deepEqual(outboxWrites(), []);
+
+    chrome.runtime.id = target;
+    assert.equal((await poll()).processed, 1);
+    assertArchived("directed-empty.json");
+    const [emptyReceipt] = outboxWrites();
+    assert.equal(emptyReceipt.rel, "directed-empty.json");
+    const emptyOutput = JSON.parse(emptyReceipt.text);
+    assert.equal(emptyOutput.errorCode, "BAD_JOB");
+    assert.equal(emptyOutput.consumerExtensionId, target);
+
+    enqueue({ id: "directed-start", action: "agent_prompt", prompt: "Start", runtime: "headless" });
+    assert.deepEqual(await poll(), { ok: true, processed: 0, results: [] });
+    assertArchived("directed-start.json");
+    assert.deepEqual(outboxWrites(), [], "a started run has no completion receipt yet");
+    const startedRun = (await chrome.storage.session.get(activeKey))[activeKey];
+    assert.equal(startedRun?.id, "directed-start");
+    assert.equal(startedRun.runtime, "headless");
+
+    // A panel run remains active through the poll's headless completion check.
+    const startedAt = Date.now();
+    await chrome.storage.session.set({
+      [activeKey]: { id: "active-panel", runtime: "panel", startedAt, deadline: startedAt + 60_000 },
+    });
+    const queued = { id: "directed-queued", action: "agent_prompt", prompt: "Wait", runtime: "headless", token };
+    enqueue(queued);
+    assert.deepEqual(await poll(), { ok: true, processed: 0, results: [] });
+    const changes = native.calls.filter(call => ["writeText", "deleteFile"].includes(call.action));
+    assert.deepEqual(changes.map(call => [call.action, call.root, call.rel]), [
+      ["writeText", root, "directed-queued.json"],
+      ["deleteFile", root, "processing/directed-queued.json"],
+    ]);
+    assert.deepEqual(JSON.parse(changes[0].text), queued, "the pending job retains its token for the next poll");
+    assert.deepEqual(files, {}, "the queued claim is removed from processing");
+    await chrome.storage.session.remove(activeKey);
+
+    enqueue({ id: "directed-cancel", action: "agent_cancel", targetId: "directed-start" });
+    assert.equal((await poll()).processed, 1);
+    assertArchived("directed-cancel.json");
+    const [cancelReceipt] = outboxWrites();
+    assert.equal(cancelReceipt.rel, "directed-cancel.json");
+    const cancelOutput = JSON.parse(cancelReceipt.text);
+    assert.equal(cancelOutput.ok, true);
+    assert.equal(cancelOutput.cancelled, false);
+    assert.equal(cancelOutput.consumerExtensionId, target);
+  } finally {
+    await chrome.storage.session.remove(activeKey);
+    chrome.storage.local.get = getLocal;
+    store.settings = oldSettings;
+    chrome.runtime.id = oldId;
+  }
 }
 
 console.log("test_agent_inbox: ok");

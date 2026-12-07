@@ -3,6 +3,7 @@
  * Side-panel and tool code share these; no extra process.
  */
 
+import { getTabGate } from "./agent/tab-gate.js";
 import { scopeChromeCall, tabInWindow } from "./window-scope.js";
 import { permissionForChromeMethod, requestTabHostAccess, requireHostUrl, requireOptionalFeature } from "./optional-permissions.js";
 
@@ -84,7 +85,6 @@ export const CHROME_CALL_ALLOW = [
 
 export function restrictedUrl(url) {
   if (!url) return true;
-  if (/chrome\.google\.com\/webstore|chromewebstore\.google\.com/i.test(url)) return true;
   try {
     const parsed = new URL(url);
     const protocol = parsed.protocol;
@@ -97,7 +97,8 @@ export function restrictedUrl(url) {
     ) {
       return true;
     }
-    if (parsed.hostname === "newtab") return true;
+    if (parsed.hostname === "chromewebstore.google.com") return true;
+    if (parsed.hostname === "chrome.google.com" && /^\/webstore(?:\/|$)/i.test(parsed.pathname)) return true;
   } catch {
     return true;
   }
@@ -239,20 +240,26 @@ export function toToolText(value) {
   }
 }
 
-async function assertInjectable(tabId, { interactive = true } = {}) {
+async function assertInjectable(tabId, { interactive = true, windowId, expectedUrl } = {}) {
   if (!tabId) throw new Error("没有可操作的标签");
-  const tab = await chrome.tabs.get(tabId);
-  if (!tab?.url) throw new Error(await requestTabHostAccess(tabId, { interactive }));
+  const tab = await tabInWindow(tabId, windowId);
+  if (!tab?.url) {
+    throw Object.assign(new Error(await requestTabHostAccess(tabId, { interactive })), { code: "PAGE_ACCESS_DENIED" });
+  }
+  if (expectedUrl && tab.url !== expectedUrl) {
+    throw Object.assign(new Error("标签页已导航。"), { code: "PAGE_CHANGED" });
+  }
   if (restrictedUrl(tab.url)) throw new Error(`受限页，无法注入：${tab.url}`);
   const hostDenied = await requireHostUrl(tab.url, { interactive, tabId });
-  if (hostDenied) throw new Error(hostDenied);
+  if (hostDenied) throw Object.assign(new Error(hostDenied), { code: "PAGE_ACCESS_DENIED" });
 }
 
-export async function inject(tabId, func, args = [], { world, frameId, interactive } = {}) {
-  await assertInjectable(tabId, { interactive });
+export async function inject(tabId, func, args = [], { world, frameId, interactive, windowId, expectedUrl, injectImmediately } = {}) {
+  await assertInjectable(tabId, { interactive, windowId, expectedUrl });
   const target = Number.isInteger(frameId) && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
   const opts = { target, func, args };
   if (world) opts.world = world;
+  if (injectImmediately) opts.injectImmediately = true;
   const [entry] = await chrome.scripting.executeScript(opts);
   return entry?.result;
 }
@@ -354,34 +361,40 @@ export async function injectMain(tabId, func, args = []) {
 }
 
 const GROUP_COLORS = ["orange", "blue", "cyan", "green", "purple", "pink", "yellow", "red"];
+const WINDOW_SCOPED_CHROME_PREFIX = /^(tabs|tabGroups|windows|webNavigation)\./;
 
-export async function ensureTaskGroup(tabId, { groupId, title, color, windowId } = {}) {
-  if (!tabId || typeof chrome.tabs?.group !== "function") return null;
-  const denied = await requireOptionalFeature("tabGroups");
+export function isBoundWindowId(windowId) {
+  return Number.isInteger(windowId) && windowId >= 0;
+}
+
+export function isWindowScopedChromeMethod(method) {
+  return WINDOW_SCOPED_CHROME_PREFIX.test(String(method || "").trim());
+}
+
+export async function ensureTaskGroup(tabIds, { groupId, title, windowId, signal } = {}) {
+  const list = Array.isArray(tabIds) ? tabIds : tabIds != null ? [tabIds] : [];
+  if (!list.length || typeof chrome.tabs?.group !== "function") return null;
+  const denied = await requireOptionalFeature("tabGroups", { interactive: false });
   if (denied) return null;
-  const tab = await tabInWindow(tabId, windowId);
   try {
-    let id = Number.isInteger(groupId) && groupId >= 0 ? groupId : null;
-    if (id != null) {
-      try {
-        const group = await chrome.tabGroups.get(id);
-        if (windowId != null && group.windowId !== windowId) throw new Error("标签组已移出任务窗口");
-        await chrome.tabs.group({ tabIds: [tabId], groupId: id });
-        return id;
-      } catch {
-        id = null;
-      }
+    const tabs = await Promise.all(list.map((id) => tabInWindow(id, windowId)));
+    const targetWindowId = isBoundWindowId(windowId) ? windowId : tabs[0]?.windowId;
+    if (signal?.aborted || tabs.some((tab) => tab.groupId >= 0)) return null;
+    if (groupId != null) {
+      const group = await chrome.tabGroups.get(groupId);
+      if (signal?.aborted || (targetWindowId != null && group.windowId !== targetWindowId)) return null;
+      return await chrome.tabs.group({ tabIds: list, groupId });
     }
     const created = await chrome.tabs.group({
-      tabIds: [tabId],
-      createProperties: tab.windowId != null ? { windowId: tab.windowId } : undefined,
+      tabIds: list,
+      createProperties: targetWindowId != null ? { windowId: targetWindowId } : undefined,
     });
     if (chrome.tabGroups?.update) {
       const label = String(title || "PageLens").replace(/\s+/g, " ").trim().slice(0, 40);
       await chrome.tabGroups.update(created, {
         title: label || "PageLens",
-        color: color || GROUP_COLORS[created % GROUP_COLORS.length] || "orange",
-      });
+        color: GROUP_COLORS[created % GROUP_COLORS.length] || "orange",
+      }).catch(() => {});
     }
     return created;
   } catch {
@@ -389,7 +402,34 @@ export async function ensureTaskGroup(tabId, { groupId, title, color, windowId }
   }
 }
 
-export async function captureTab(tabId, windowId, { userGesture } = {}) {
+const captureFocusOwners = new Map();
+
+function hasFocusSession(owner) {
+  return owner?.sessionId != null && owner.sessionId !== "";
+}
+
+/**
+ * 按窗口记下截图所属会话，供 captureTab 重入同一把 focus 锁。
+ * 旧签名 withCaptureFocusOwner(owner, fn) 仍可用，窗口号取 owner.windowId。
+ */
+export function withCaptureFocusOwner(windowId, owner, fn) {
+  if (windowId != null && typeof windowId === "object") {
+    fn = owner;
+    owner = windowId;
+    windowId = owner.windowId;
+  }
+  if (!(windowId != null && hasFocusSession(owner))) return Promise.resolve().then(fn);
+  const hadPrevious = captureFocusOwners.has(windowId);
+  const previous = captureFocusOwners.get(windowId);
+  captureFocusOwners.set(windowId, owner);
+  return Promise.resolve().then(fn).finally(() => {
+    if (hadPrevious) captureFocusOwners.set(windowId, previous);
+    else captureFocusOwners.delete(windowId);
+  });
+}
+
+export async function captureTab(tabId, windowId, focusOptions = {}) {
+  const { userGesture } = focusOptions;
   let targetTab;
   if (tabId) {
     targetTab = await tabInWindow(tabId, windowId);
@@ -408,29 +448,32 @@ export async function captureTab(tabId, windowId, { userGesture } = {}) {
   }
   const hostDenied = await requireHostUrl(targetTab.url, { userGesture, tabId: targetTab.id });
   if (hostDenied) throw new Error(hostDenied);
-  if (!targetTab.active && targetTab.id) {
-    await chrome.tabs.update(targetTab.id, { active: true });
-    await sleep(280);
-  }
-
   const win = targetTab.windowId ?? windowId;
   if (win == null) throw new Error("没有可截取的窗口");
-  if (chrome.tabs?.query) {
-    const [active] = await chrome.tabs.query({ active: true, windowId: win });
-    if (active?.id !== targetTab.id || active?.url !== targetTab.url) {
-      throw new Error("当前标签页已变化，请在要截图的页面重试。");
+  const owner = hasFocusSession(focusOptions) ? focusOptions : captureFocusOwners.get(win);
+  const gateOptions = hasFocusSession(owner) ? { sessionId: owner.sessionId, sessionTitle: owner.sessionTitle || "" } : {};
+  return getTabGate().runFocus(win, gateOptions, async () => {
+    if (!targetTab.active && targetTab.id) {
+      await chrome.tabs.update(targetTab.id, { active: true });
+      await sleep(280);
     }
-  }
+    if (chrome.tabs?.query) {
+      const [active] = await chrome.tabs.query({ active: true, windowId: win });
+      if (active?.id !== targetTab.id || active?.url !== targetTab.url) {
+        throw new Error("当前标签页已变化，请在要截图的页面重试。");
+      }
+    }
 
-  try {
-    return await chrome.tabs.captureVisibleTab(win, { format: "jpeg", quality: 80 });
-  } catch (err) {
-    const msg = err?.message || String(err);
-    if (/activeTab|permission|cannot access/i.test(msg)) {
-      throw new Error("当前页面受系统安全策略保护无法截图，请切换到常规网页后重试。若刚更新插件，请在扩展管理页重新加载插件。");
+    try {
+      return await chrome.tabs.captureVisibleTab(win, { format: "jpeg", quality: 80 });
+    } catch (err) {
+      const msg = err?.message || String(err);
+      if (/activeTab|permission|cannot access/i.test(msg)) {
+        throw new Error("当前页面受系统安全策略保护无法截图，请切换到常规网页后重试。若刚更新插件，请在扩展管理页重新加载插件。");
+      }
+      throw err;
     }
-    throw err;
-  }
+  });
 }
 
 function extractWriteUrls(method, args) {
@@ -480,6 +523,13 @@ export async function chromeCall(method, args, windowId, defaultTabId) {
       return { ok: false, error: `只能打开 http(s) URL，收到：${url}` };
     }
   }
+  const boundWindow = isBoundWindowId(windowId);
+  if (isWindowScopedChromeMethod(name) && !boundWindow) {
+    return {
+      ok: false,
+      error: `无法确定任务所属窗口，未绑定窗口时不能调用 ${name}。`,
+    };
+  }
   const permission = permissionForChromeMethod(name);
   if (permission) {
     const denied = await requireOptionalFeature(permission);
@@ -490,7 +540,7 @@ export async function chromeCall(method, args, windowId, defaultTabId) {
     const hostDenied = await requireHostUrl(url);
     if (hostDenied) return { ok: false, error: hostDenied };
   }
-  if (windowId != null) {
+  if (boundWindow) {
     try {
       [name, params] = await scopeChromeCall(name, params, windowId, defaultTabId);
     } catch (err) {

@@ -6,7 +6,7 @@ import { readDailyPage } from "../page.js";
 import { addSnapshot, compareSnapshot, dailyScheduleKey, dailyStateKey, dayInChina } from "../history.js";
 import { dailyReportData, parseDailyHighlights } from "../report.js";
 import { handleDailyMessage, onDailyAlarm, readRequestedDailySections } from "../runtime.js";
-import { renderDailyReport } from "../../../skill-components/daily-operations/cards.js";
+import { renderDailyChat, renderDailyReport } from "../../../skill-components/daily-operations/cards.js";
 import { bindDailyOperations } from "../../../skill-components/daily-operations/panel.js";
 
 test("the selected plan defaults to all and only keeps checked known sections", () => {
@@ -583,4 +583,38 @@ test("Fangguo reuses only the order page and resumes collection after login in a
       assert.deepEqual(visits, borrow ? [] : [[90, "https://fangguo.com/business/index"], [90, orderUrl]]);
     }
   } finally { globalThis.chrome = previousChrome; }
+});
+
+test("the report uses aggregate facts and its cards link to and retry the selected sections", () => {
+  const entry = { section: "待回复消息", complete: true, previousDelta: 1, added: ["secret"],
+    records: [{ id: "secret", fields: { 最新消息: "customer private message" } }] };
+  const state = {
+    startedAt: 1, finishedAt: 2,
+    plan: { chat: ["待回复消息"], funds: ["限制记录"] },
+    results: { chat: { sections: [entry], errors: [] },
+      funds: { sections: [], errors: [{ error: "请登录" }] } },
+    report: { highlights: ["请查看待回复消息。"] },
+  };
+  assert.deepEqual(parseDailyHighlights('<think>内部分析</think>{"要点":["核对待回复消息"]}'), ["核对待回复消息"]);
+  assert.deepEqual(parseDailyHighlights("不带结构的内部分析"), []);
+  const data = dailyReportData(state);
+  assert.equal(data[0].count, 1);
+  assert.equal(data[1].status, "未完成");
+  assert.doesNotMatch(JSON.stringify(data), /customer private message|secret|请登录/u);
+  const previousDocument = globalThis.document;
+  globalThis.document = new JSDOM("<article></article>").window.document;
+  const action = [];
+  try {
+    const article = document.querySelector("article");
+    renderDailyChat(article, { ...state, running: true, phase: "collect", progress: {
+      current: { id: "chat", section: "待回复消息" }, done: 0, total: 2,
+    } }, {});
+    assert.equal(article.querySelector("progress").max, 2);
+    assert.match(article.textContent, /正在查看 Temu › 客服 › 待回复消息/u);
+    renderDailyChat(article, state, { onOpen: (...args) => action.push(args), onRetry: plan => action.push(plan) });
+    assert.match(article.textContent, /AI 摘要/u);
+    article.querySelector(".daily-issues button").click();
+    [...article.querySelectorAll(".daily-issues button")].find(node => node.textContent === "重试").click();
+    assert.deepEqual(action, [["chat", "待回复消息"], { funds: ["限制记录"] }]);
+  } finally { globalThis.document = previousDocument; }
 });

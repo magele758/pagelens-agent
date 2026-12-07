@@ -2,9 +2,9 @@
 
 Zero-new-daemon bridge: drop a JSON job under `~/.pagelens/agent-inbox/`, PageLens service worker polls it (only when 设置 → “启用文件 inbox” is on, default **off**), executes, writes `~/.pagelens/agent-outbox/<id>.json`, and moves the job to `agent-inbox/processed/`.
 
-Synchronous jobs can target an installed unpacked extension with `--extension-id <id>` on both `enqueue` and `wait`. The CLI puts the job in `agent-inbox/<id>/` and verifies the extension ID in the receipt. Existing clients may keep using the shared inbox. Agent prompts and cancellations use the shared inbox.
+Synchronous jobs can target an installed unpacked extension with `--extension-id <id>` on both `enqueue` and `wait`. The CLI puts the job in `agent-inbox/<id>/` and verifies the extension ID in the receipt. Existing clients may keep using the shared inbox. `agent_prompt` and `agent_cancel` also accept that directory, from `--extension-id`, `PAGELENS_EXTENSION_ID`, or a trimmed `agent-inbox-extension-id` (32 lowercase a–p). With none of those, prompts stay in the shared inbox. `wait` and `status` do not read the id file; `wait --extension-id` requires `consumerExtensionId` on the receipt.
 
-Directed jobs and TikTok PTC jobs require the matching Native Host. The host claims a file in `processing/` before browser work. If the worker stops before writing a receipt, the claim stays on disk for reconciliation. Check the retained editor and draft list before submitting a replacement.
+Directed jobs and TikTok PTC jobs require the matching Native Host. The directed inbox can run up to three local TikTok MX draft creates for distinct source IDs in the same poll. Enqueue all source jobs before waiting. Each job owns its Chrome tab group and returns a separate receipt. Check the overlap of the native stage timestamps to confirm parallel execution. Other inbox actions wait for the running creates to finish. The host claims a file in `processing/` before browser work. If the worker stops before writing a receipt, the claim stays on disk for reconciliation. Check the retained editor and draft list before submitting a replacement.
 
 ```bash
 node tools/agent-inbox.mjs enqueue --extension-id "$PAGELENS_EXTENSION_ID" \
@@ -25,6 +25,46 @@ node native/install-native-host.mjs --extension-id anpjolmpgjncncpocenkchhpkefop
 ```
 
 Then reload PageLens on `chrome://extensions`.
+
+## Development updates
+
+`tools/pagelens-dev-update.mjs test` runs the extension and Native Host regression tests. It includes a directed PTC draft inspection with real Native Messaging and a fixture seller page. It can run without a browser or store session.
+
+### TikTok México seller actions
+
+Use `ptc_mx_seller_action` with the unpacked extension ID and a JSON request. The target store must be signed in and the Seller Center origin must already be authorized. Each request opens its own working tabs.
+
+```sh
+node tools/agent-inbox.mjs enqueue --extension-id "$EXTENSION_ID" \
+  --action ptc_mx_seller_action --request-json '{"mode":"read_orders","orderStatus":"to_ship"}'
+node tools/agent-inbox.mjs wait "$JOB_ID" --extension-id "$EXTENSION_ID"
+```
+
+| Mode | Request fields and readback |
+| --- | --- |
+| `reprice_draft` | `sourceId`, `draftId`, `multiplier` and `baselinePricesMXN` with one `{label, priceMXN}` entry per saved SKU. For listing tests use `multiplier: 100` and `maxTotalStock: 10`. Stock is reduced only when the sum across the product's SKUs exceeds 10. When supported by the visible seller price control, the test reads the exact SKU's maximum — from the rendered ceiling hint or the price control's own price limit configuration — after attempting the requested price. The receipt records the requested price, maximum and saved price. A multiplier of 10 remains accepted for existing jobs. Retry with the same multiplier and baseline. Verify prices, inventory and selected attributes after refreshing the registered draft. |
+| `publish_draft` | `sourceId`, `draftId` and `offer` with confirmed `brand`, `packagedWeightGrams`, `packageCm` with `length`, `width` and `height`, and `skus` with `label`, `priceMXN` and `stock`. Verify the exact saved offer, then select 提交审核 on the registered draft. A seller advisory that offers 返回编辑 / 提交 (for example the at-least-5-images suggestion) is confirmed once so the submission proceeds; every other dialog shape stays unresolved. An uncertain result stays recorded for reconciliation and prevents a duplicate submit, except an attempt that stopped at a seller dialog, which never dispatched and can be retried. |
+| `listing_status` | `productId`. Read the status and any edit link from the product column and status column for that exact ID. `under_review` records review and `active` records a confirmed live listing. |
+| `optimize_listing` | `productId`, the `editorUrl` opened by that exact product row, and the `beforeTitle` and `afterTitle` in Spanish. Use 更新 and verify the saved title, selected attributes, price and stock after refreshing. |
+| `delist_listing` | `productId`. Use the exact active row's 下架 control, including the More menu when present. Confirm only the seller's one-item dialog and check the same ID after refreshing 已下架. |
+| `read_orders` | Optional `orderStatus`. Review the selected status and the count within Seller Center's current time range and filters after refresh. |
+
+Use the PTC receipt's `verified` and `status` fields to decide which seller action can run next. Keep the exact saved editor open when the publish result is uncertain.
+
+Approval tracking is off by default. Enable it in Settings → Advanced → TikTok Shop 审核跟踪 before submitting a product or title change. With the file Inbox, seller bridge and seller origin enabled, PageLens reads one due product about once a minute from an already open Mexico **All products** list. Automatic tracking never opens, refreshes or closes tabs. A list loaded before submission is marked stale until the user refreshes it or opens a new list. A matching 在售 row confirms a listing, and a title update also requires the expected title. PageLens records the approval in Inbox activity and sends a desktop notification when available.
+
+The tracking panel shows the last observation, deadline and outcome for each product. You can stop one record or turn tracking off to end all pending records. Missing products and closed lists can wait up to 24 hours from submission. A fresh opt-in applies to future submissions. On upgrade, unfinished records from the earlier automatic tracker move to history. A directed `listing_status` job remains available for an on-demand, refreshed check.
+
+Run these commands in the checkout that Chrome loads as an unpacked extension:
+
+```bash
+node tools/pagelens-dev-update.mjs prepare --extension-id EXTENSION_ID
+node tools/pagelens-dev-update.mjs update --extension-id EXTENSION_ID --ref origin/main
+```
+
+`prepare` writes the ignored `extension/local-development.json`. The running extension needs to already contain the development update handler. If an older worker is still loaded, load a build with the handler once through Chrome. Once active, the update command confirms the target checkout and idle status, tests the selected locally available revision, refreshes the installed TikTok tools, and requests an update through the directed inbox. The extension records acceptance, calls its own `chrome.runtime.reload()`, and confirms the same request from the new worker. A pending job, chat, or delegate prevents the update.
+
+Add `--source-id SOURCE_ID --draft-id DRAFT_ID` to run a read-only inbox and PTC smoke test after the new worker confirms readiness. For a create test, pass `--source-url JAPAN_PRODUCT_URL --rate JPY_TO_MXN`. A source that already has a registered draft uses read-only verification. An unfinished source record stops the workflow and keeps the current editor and record available for recovery. A failed local test stops the workflow before asking Chrome to reload.
 
 ## Directories
 
@@ -76,8 +116,8 @@ Chrome 不允许扩展在没有用户手势时调用 `chrome.sidePanel.open()`�
 
 | `runtime` | 行为 |
 |---|---|
-| `auto`（默认） | 侧栏已打开 → 在侧栏会话里跑；没打开 → 改在 Service Worker 里后台跑 |
-| `panel` | 只用侧栏；没打开返回 `SIDEPANEL_NOT_OPEN`（旧行为） |
+| `auto`（默认） | 只 ping 优先窗口一次。有应答就使用该侧栏，否则在 Service Worker 里后台跑 |
+| `panel` | 指定 `tabId` 时只探测该标签所在窗口。否则先 ping 当前窗口，有应答就使用它，无应答则在约 6 秒的同一个预算内，按轮顺序 ping 候选窗口（含当前窗口）。`getContexts` 缺失、返回值不是数组、包含非整数或负数 `windowId`，或没有有效窗口 ID 时，合并 `chrome.windows.getAll()` 返回的有效窗口 ID。一轮恰好一个应答就使用该侧栏，多个应答立即返回 `AMBIGUOUS_PANEL`，即使提供了 `tabUrlIncludes` |
 | `headless` | 只在后台跑，即使侧栏开着也不占用它 |
 
 后台运行复用「委托任务」运行器（`lib/agent/delegate.js`），关掉侧栏、最小化窗口都不影响，只要 Chrome 进程在、扩展已启用、「启用文件 inbox」已开。它是**无人值守**的，和侧栏会话的差别：
@@ -94,19 +134,24 @@ node tools/agent-inbox.mjs enqueue --action agent_prompt \
 node tools/agent-inbox.mjs wait <id> --timeout 300000
 ```
 
+id 文件存在时，同一条命令会写到 `agent-inbox/<id>/`。
+
 Outbox：
 
 ```json
 { "id": "...", "ok": true, "action": "agent_prompt", "finishedAt": "...",
+  "consumerExtensionId": "可选",
   "result": { "summary": "Agent 最终回复原文", "steps": [{ "name": "click", "ok": true, "preview": "..." }] },
   "metadata": {}, "meta": { "action": "agent_prompt", "ms": 41234 } }
 ```
+
+不带 `--extension-id` 的 wait 不要求 `consumerExtensionId`。
 
 失败时 `ok:false` + `error` + `errorCode`：
 
 | errorCode | 含义 |
 |---|---|
-| `SIDEPANEL_NOT_OPEN` | 仅 `runtime:"panel"`：侧栏没打开。Chrome 不允许后台无手势拉起侧栏；去掉 `runtime`（默认 `auto`）即可后台运行 |
+| `SIDEPANEL_NOT_OPEN` | 仅 `runtime:"panel"` 在约 6 秒后仍未收到应答时返回。无 `tabId` 时，所有候选窗口共享这段发现时间。有 `tabId` 时，只等待该标签所在窗口。去掉 `runtime`（默认 `auto`）即可后台运行 |
 | `HEADLESS_UNAVAILABLE` | 后台运行环境未就绪（SW 刚重启 / 扩展需重载） |
 | `CONFIRMATION_REQUIRED` | 后台运行遇到不可逆动作，已进待批准队列（见 `result.pending`） |
 | `AGENT_BUSY` | 侧栏开着且 Agent 正在跑别的（如用户正在手动对话）。不会打断它；要避开这类冲突用 `runtime:"headless"` |
@@ -131,6 +176,8 @@ node tools/agent-inbox.mjs cancel <promptId>   # 停指定任务：排队中直�
 node tools/agent-inbox.mjs cancel              # 停当前正在运行的 agent_prompt（不管 id）
 node tools/agent-inbox.mjs cancel --all        # 同上，并撤销 inbox 里所有排队中的 agent_prompt
 ```
+
+同样的 id 来源（`--extension-id`、`PAGELENS_EXTENSION_ID`，或 trim 后的 `agent-inbox-extension-id`）会把 `agent_cancel` 写进定向目录；都没有时仍写共享根。
 
 - 等价于投递 `{ "action": "agent_cancel", "targetId": "<promptId，可省>" }`；`targetId` 与当前运行的 id 不符时返回 `ID_MISMATCH`，不会误杀别的任务。
 - 运行中的任务在下一轮轮询（解包约 6s，打包安装 30s）内中止，与侧栏「停止」按钮同一路径；被取消任务的 outbox 为 `ok:false, errorCode:"CANCELLED"`，`agent_cancel` 自己的 outbox 为 `{ ok:true, cancelled:true|false }`（没有在跑则 `cancelled:false`）。

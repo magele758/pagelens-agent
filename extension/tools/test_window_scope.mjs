@@ -1,6 +1,6 @@
 import "./fixtures/web-locks.mjs";
 import assert from "node:assert/strict";
-import { withWindowTask } from "../lib/window-scope.js";
+import { withSessionTask, withWindowTask } from "../lib/window-scope.js";
 import { createAgentTools } from "../lib/agent/tools.js";
 
 const tabs = [
@@ -32,6 +32,7 @@ globalThis.chrome = {
       return Object.assign(await this.get(id), props);
     },
     async remove(ids) { mutations.push(["remove", ids]); },
+    async ungroup(ids) { mutations.push(["ungroup", ids]); },
     async move(ids, props) { mutations.push(["move", ids, props]); },
     async group(props) { mutations.push(["group", props]); return 8; },
   },
@@ -55,7 +56,7 @@ assert.deepEqual(JSON.parse(await run("list_tabs", { currentWindow: false })).ta
 assert.deepEqual(queries.at(-1), { windowId: 10 });
 const { opened } = JSON.parse(await run("open_tab", { url: "https://a.example/new" }));
 assert.equal(opened.windowId, 10);
-assert.deepEqual(mutations.at(-1), ["group", { tabIds: [opened.id], createProperties: { windowId: 10 } }]);
+assert.deepEqual(mutations, [], "ordinary open does not create a group");
 await run("switch_tab", { tabId: opened.id });
 assert.deepEqual(mutations.at(-1), ["update", opened.id]);
 const search = JSON.parse(await run("web_search", { text: "new search" }));
@@ -137,4 +138,83 @@ assert.equal((await firstTask).windowId, 10);
 assert.equal(second.windowId, 30);
 await assert.rejects(withWindowTask(10, () => { throw new Error("cancelled run"); }), /cancelled run/);
 assert.equal(await withWindowTask(10, () => "available"), "available");
+
+// Closing a grouped tab in the task window ungroups it first so Chrome deletes the group instead of saving it.
+tabs.push({ id: 99, windowId: 10, active: false, url: "https://a.example/grouped", groupId: 7 });
+const beforeClose = mutations.length;
+await run("close_tab", { tabId: 99 });
+assert.deepEqual(mutations.slice(beforeClose), [["ungroup", 99], ["remove", 99]]);
+
 console.log("PASS independent window creation, exclusive tasks and scoped tab operations");
+
+{
+  const release = Promise.withResolvers();
+  const enteredA = Promise.withResolvers();
+  const enteredB = Promise.withResolvers();
+  let overlapped = false;
+  const taskA = withSessionTask(10, "sess-a", async () => {
+    enteredA.resolve();
+    await enteredB.promise;
+    overlapped = true;
+    await release.promise;
+    return "a";
+  });
+  const taskB = withSessionTask(10, "sess-b", async () => {
+    await enteredA.promise;
+    enteredB.resolve();
+    await release.promise;
+    return "b";
+  });
+  taskB.catch((err) => enteredB.reject(err));
+  let timer;
+  try {
+    await Promise.race([
+      enteredB.promise,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("sessions did not overlap")), 3000); }),
+    ]);
+    await Promise.resolve();
+    assert.equal(overlapped, true, "two sessions in one window overlap");
+  } finally {
+    clearTimeout(timer);
+    enteredB.resolve();
+    release.resolve();
+  }
+  assert.deepEqual(await Promise.all([taskA, taskB]), ["a", "b"]);
+}
+
+{
+  const hold = Promise.withResolvers();
+  const running = withSessionTask(10, "sess-a", () => hold.promise);
+  try {
+    await assert.rejects(withSessionTask(10, "sess-a", () => assert.fail("reentered one session")), { code: "SESSION_BUSY" });
+  } finally {
+    hold.resolve("held");
+  }
+  assert.equal(await running, "held");
+}
+
+{
+  const release = Promise.withResolvers();
+  const running = withSessionTask(10, "sess-a", () => release.promise);
+  try {
+    await assert.rejects(withWindowTask(10, () => assert.fail("exclusive task overlapped a session")), { code: "WINDOW_BUSY" });
+  } finally {
+    release.resolve("session");
+  }
+  assert.equal(await running, "session");
+}
+
+{
+  const release = Promise.withResolvers();
+  const running = withWindowTask(10, () => release.promise);
+  try {
+    await assert.rejects(withSessionTask(10, "sess-a", () => assert.fail("session overlapped an exclusive task")), { code: "WINDOW_BUSY" });
+  } finally {
+    release.resolve("window");
+  }
+  assert.equal(await running, "window");
+}
+
+assert.equal(await withWindowTask(10, () => "window-free"), "window-free");
+assert.equal(await withSessionTask(10, "sess-a", () => "session-free"), "session-free");
+console.log("PASS shared window sessions and exclusive window tasks");

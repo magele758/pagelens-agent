@@ -2,12 +2,18 @@
 /**
  * PageLens agent-inbox CLI — drop jobs for the extension SW to pick up.
  *
+ * `--extension-id`, `PAGELENS_EXTENSION_ID`, or a trimmed `agent-inbox-extension-id`
+ * matching 32 lowercase a–p places `agent_prompt` and `cancel` in `agent-inbox/<id>/`.
+ * `wait` / `status` do not read that file.
+ *
  *   node tools/agent-inbox.mjs enqueue --action clipboard_write --text 'hi'
  *   node tools/agent-inbox.mjs enqueue --action wechat_fill_draft --title '...' --html-file ./body.html
  *   node tools/agent-inbox.mjs enqueue --action agent_prompt --prompt-file ./task.txt [--tab-url-includes localhost:8080] [--timeout-ms 300000]
  *                 [--runtime auto|panel|headless] [--capsule-json '{"actions":["publish"],"platforms":["zhihu"]}'] [--max-steps 20]
  *   node tools/agent-inbox.mjs cancel [<promptId>] [--all]   # stop running agent_prompt / drop queued ones
  *   node tools/agent-inbox.mjs enqueue --action paste_html --html-file ./a.html --token-file ~/.pagelens/agents/cli.token
+ *   node tools/agent-inbox.mjs enqueue --extension-id <id> --action dev_status
+ *   node tools/agent-inbox.mjs enqueue --extension-id <id> --action dev_reload --revision <commit>
  *   node tools/agent-inbox.mjs wait <id>
  *   node tools/agent-inbox.mjs status
  */
@@ -16,7 +22,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
-import { japaneseSourceId } from "../extension/skills/tiktok-mx-draft/tiktok-mx-native.mjs";
+import { japaneseSourceId, repairDraftRequest } from "../extension/skills/tiktok-mx-draft/tiktok-mx-native.mjs";
+import { mxSellerRequest } from "../extension/skills/tiktok-mx-draft/tiktok-mx-seller-request.mjs";
 
 const home = process.env.PAGELENS_HOME || path.join(os.homedir(), ".pagelens");
 const sharedInbox = path.join(home, "agent-inbox");
@@ -57,13 +64,29 @@ function jobId(value) {
   return value;
 }
 
+function readIdFile() {
+  try {
+    const raw = fs.readFileSync(path.join(home, "agent-inbox-extension-id"), "utf8").trim();
+    return /^[a-p]{32}$/.test(raw) ? raw : "";
+  } catch {
+    return "";
+  }
+}
+
 function enqueue(opts) {
-  ensureDirs();
   const id = jobId(opts.id || crypto.randomUUID());
   const action = String(opts.action || "").trim();
   if (!action) throw new Error("--action required");
-  if (extensionId && ["agent_prompt", "agent_cancel"].includes(action))
-    throw new Error("Agent prompts and cancellations use the shared inbox");
+  const development = action === "dev_status" || action === "dev_reload";
+  const repairing = action === "ptc_repair_mx_draft";
+  const sellerAction = action === "ptc_mx_seller_action";
+  const localOnly = development || repairing || sellerAction;
+  if (localOnly && !extensionId) throw new Error(`${action} requires --extension-id`);
+  if (localOnly && opts["token-file"]) throw new Error(`${action} does not accept a token`);
+  if (!repairing && (opts.repair !== undefined || opts["queries-json"] !== undefined))
+    throw new Error("--repair and --queries-json are only used with ptc_repair_mx_draft");
+  if (opts.revision !== undefined && action !== "dev_reload")
+    throw new Error("--revision is only used with dev_reload");
 
   const job = {
     id,
@@ -71,6 +94,17 @@ function enqueue(opts) {
     action,
   };
 
+  if (sellerAction) {
+    if (typeof opts["request-json"] !== "string") throw new Error("ptc_mx_seller_action requires --request-json");
+    job.request = mxSellerRequest(JSON.parse(opts["request-json"]));
+  }
+
+  if (action === "dev_reload") {
+    if (typeof opts.revision !== "string" || !/^[0-9a-f]{40}$/.test(opts.revision))
+      throw new Error("dev_reload requires a full 40-hex --revision");
+    job.expectedRevision = opts.revision;
+  }
+  ensureDirs();
   if (action === "ptc_create_mx_draft") {
     if (typeof opts["source-url"] !== "string" || typeof opts.rate !== "string" ||
         !Number.isFinite(Number(opts.rate)) || Number(opts.rate) <= 0)
@@ -84,10 +118,14 @@ function enqueue(opts) {
       job[key] = String(opts[flag]);
     }
   }
+  if (repairing) {
+    const queries = opts["queries-json"] === undefined ? undefined : JSON.parse(String(opts["queries-json"]));
+    Object.assign(job, repairDraftRequest({ sourceId: opts["source-id"], draftId: opts["draft-id"], repair: opts.repair, queries }));
+  }
   if (opts["tab-url-includes"] || opts.tabUrlIncludes) {
     job.tabUrlIncludes = String(opts["tab-url-includes"] || opts.tabUrlIncludes);
   }
-  if (opts["request-json"]) job.request = JSON.parse(String(opts["request-json"]));
+  if (!sellerAction && opts["request-json"]) job.request = JSON.parse(String(opts["request-json"]));
   if (opts.prompt && opts.prompt !== true) job.prompt = String(opts.prompt);
   if (opts["prompt-file"]) job.prompt = readMaybeFile(opts["prompt-file"]);
   if (action === "agent_prompt" && !String(job.prompt || "").trim()) {
@@ -130,7 +168,9 @@ function enqueue(opts) {
     job.allowInsertHtmlFallback = true;
   }
   if (opts.replace === true || opts.replace === "true") job.replace = true;
-  const token = opts["token-file"] ? readMaybeFile(opts["token-file"]).trim() : process.env.PAGELENS_TOKEN?.trim();
+  if (opts["follow-up"] === true || opts["follow-up"] === "true") job.followUp = true;
+  const token = localOnly ? undefined : opts["token-file"]
+    ? readMaybeFile(opts["token-file"]).trim() : process.env.PAGELENS_TOKEN?.trim();
   if (token) job.token = token;
 
   let html = opts.html ? String(opts.html) : "";
@@ -167,7 +207,7 @@ function readOutbox(id) {
   return reply;
 }
 
-async function waitId(id, { timeoutMs = 60000, intervalMs = 1000 } = {}) {
+async function waitId(id, { timeoutMs = 60000, intervalMs = 150 } = {}) {
   const started = Date.now();
   while (Date.now() - started < timeoutMs) {
     const res = readOutbox(id);
@@ -259,10 +299,14 @@ async function main() {
   const args = parseArgs(process.argv.slice(2));
   const cmd = args._[0] || "status";
   extensionId = args["extension-id"] || process.env.PAGELENS_EXTENSION_ID;
-  if (extensionId) {
-    if (!/^[a-p]{32}$/.test(extensionId)) throw new Error("Expected a Chrome extension ID for --extension-id");
-    if (cmd === "cancel") throw new Error("Agent cancellations use the shared inbox");
-    INBOX = path.join(sharedInbox, extensionId);
+  if (extensionId && !/^[a-p]{32}$/.test(extensionId)) {
+    throw new Error("Expected a Chrome extension ID for --extension-id");
+  }
+  const routePrompt = cmd === "cancel" || (cmd === "enqueue" && ["agent_prompt", "agent_cancel"].includes(String(args.action || "").trim()));
+  const routeId = extensionId || (routePrompt ? readIdFile() : "");
+  const inboxId = routePrompt ? routeId : extensionId;
+  if (inboxId) {
+    INBOX = path.join(sharedInbox, inboxId);
     PROCESSED = path.join(INBOX, "processed");
   }
   if (cmd === "enqueue") {

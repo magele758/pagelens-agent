@@ -296,7 +296,7 @@ export async function readRequestedDailySections(source, sections, {
     if (source === "orders") await applyOrderFilters(collector, sections[0], filters);
     const results = [];
     for (const section of sections) {
-      signal.throwIfAborted();
+      signal?.throwIfAborted();
       try {
         let data;
         try {
@@ -316,7 +316,7 @@ export async function readRequestedDailySections(source, sections, {
           }),
         });
       } catch (error) {
-        signal.throwIfAborted();
+        signal?.throwIfAborted();
         results.push({ metric: source + ":" + section, complete: false,
           code: error.code || "read-failed", message: error.message });
       }

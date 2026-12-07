@@ -4,27 +4,45 @@ import {
   syncAgentInboxAlarm,
   wireAgentInboxAlarm,
   pollAgentInboxOnce,
+  manageMxApproval,
   completeAgentPrompt,
   completeHeadlessAgentPrompt,
 } from "./lib/agent/inbox.js";
 import { installInboxConfirm } from "./lib/agent/inbox-confirm.js";
+import { confirmDevelopmentUpdate } from "./lib/agent/inbox-development.js";
 import { AGENT_TASK_EVENTS, onAgentTaskEvent } from "./lib/agent/delegate.js";
 import { installWindowMail } from "./lib/window-mail.js";
 import { installDelegate } from "./lib/agent/delegate-sw.js";
+import { installResearchWindowService } from "./lib/agent/research-window-sw.js";
+import { getCdp } from "./lib/cdp.js";
 import { installAgentGateway } from "./lib/bridge/gateway.js";
+import { installHubService } from "./lib/hub/client.js";
 import { installCrossBorderWorker } from "./integrations/cross-border/worker.js";
 import { executeCrossBorderTask } from "./integrations/cross-border/task.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
+import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openOrFocusFullTab } from "./lib/panel-sender.js";
 import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
 import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flows/daily-operations/runtime.js";
 import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
 
 applyOptionalLocalSettings().catch(() => {});
-installWindowMail(installDelegate());
-onAgentTaskEvent((ev) => {
-  if (ev.type === AGENT_TASK_EVENTS.FINISHED) completeHeadlessAgentPrompt().catch(() => {});
+const delegateManager = installDelegate();
+const researchWindows = installResearchWindowService({
+  delegateManager,
+  cdp: getCdp(),
+  singleton: true,
 });
-installAgentGateway(installBridge());
+installDelegate({ researchWindows });
+installWindowMail(delegateManager, researchWindows);
+onAgentTaskEvent((ev) => {
+  if (ev.type === AGENT_TASK_EVENTS.FINISHED) {
+    completeHeadlessAgentPrompt().catch(() => {});
+    researchWindows.cleanupTaskWindow(ev.taskId, { reason: ev.status || "finished" }).catch(() => {});
+  }
+});
+const bridge = installBridge();
+installAgentGateway(bridge);
+const hubService = installHubService({ bridge, singleton: true });
 installCrossBorderWorker({ execute: executeCrossBorderTask });
 installInboxConfirm();
 wireAgentInboxAlarm();
@@ -39,9 +57,12 @@ setTimeout(() => {
   pollAgentInboxOnce().catch(() => {});
 }, 1500);
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
+  confirmDevelopmentUpdate(details).catch(() => {});
   applyOptionalLocalSettings().catch(() => {});
   syncAgentInboxAlarm().catch(() => {});
+  hubService.ensureAlarm().catch(() => {});
+  hubService.kick();
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -54,18 +75,42 @@ chrome.runtime.onInstalled.addListener(() => {
       title: "剪藏到 PageLens 智库",
       contexts: ["page", "selection"],
     });
+    chrome.contextMenus.create({
+      id: OPEN_FULL_TAB_MENU_ID,
+      title: "在独立标签页打开 PageLens",
+      contexts: ["action"],
+    });
   });
 });
 
 chrome.runtime.onStartup.addListener(() => {
   applyOptionalLocalSettings().catch(() => {});
   syncAgentInboxAlarm().catch(() => {});
+  hubService.ensureAlarm().catch(() => {});
+  hubService.kick();
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === OPEN_FULL_TAB_MSG) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    openOrFocusFullTab({
+      sessionId: msg.sessionId,
+      sourceWindowId: msg.sourceWindowId,
+      sourceTabId: msg.sourceTabId,
+      newTab: Boolean(msg.newTab),
+    })
+      .then(({ tab, reused }) => sendResponse({
+        ok: true,
+        tabId: tab?.id ?? null,
+        windowId: tab?.windowId ?? null,
+        reused,
+      }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
   if (typeof msg?.type === "string" && msg.type.startsWith("pl.hosted.")) {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     handleHostedMessage(msg).then(value => sendResponse({ ok: true, value }),
       error => sendResponse({ ok: false, error: error.message }));
     return true;
@@ -76,18 +121,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (typeof msg?.type === "string" && msg.type.startsWith("pl.daily.")) {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     handleDailyMessage(msg).then(value => sendResponse({ ok: true, value }),
       error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
+  if (typeof msg?.type === "string" && msg.type.startsWith("pl.mxApproval.")) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    manageMxApproval(msg)
+      .then(state => sendResponse({ ok: true, state }))
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
   if (msg?.type === "pl.ptc.chooseDirectory") {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     chooseNativeProductDirectory().then(sendResponse, error => sendResponse({ ok: false, error: error.message }));
     return true;
   }
   if (msg?.type === "pl.ptc.readDirectory" || msg?.type === "pl.ptc.readSizeChartChunk") {
-    if (_sender?.id !== chrome.runtime.id || _sender?.url !== chrome.runtime.getURL("sidepanel/index.html")) return false;
+    if (!isExtensionPanelSender(_sender)) return false;
     const { path, root, folder, expectedPath, offset, revision, asset } = msg;
     const request = msg.type === "pl.ptc.readDirectory"
       ? { op: "fs", action: "loadProductDirectory", path }
@@ -114,6 +166,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (info.menuItemId === OPEN_FULL_TAB_MENU_ID) {
+    await openOrFocusFullTab({
+      sourceWindowId: tab?.windowId ?? null,
+      sourceTabId: tab?.id ?? null,
+    });
+    return;
+  }
   if (!tab?.id) return;
   const text = (info.selectionText || "").trim();
   let pending;

@@ -22,8 +22,21 @@ jobs:
         run: |
           node tools/test-tiktok-mx-commerce.mjs
           node tools/test-tiktok-mx-ptc.mjs
+          node tools/test-pagelens-directed-ptc.mjs
+          node tools/test-pagelens-draft-repair-routing.mjs
+          node tools/test-pagelens-mx-seller-routing.mjs
+          node tools/test-tiktok-mx-reprice.mjs
+          node tools/test-tiktok-mx-orders.mjs
+          node tools/test-tiktok-mx-seller.mjs
+          node tools/test-tiktok-mx-seller-delist.mjs
+          node tools/test-pagelens-mx-listing-skill.mjs
       - name: Native host tests
         run: node native/test_host.mjs
       - name: Native gateway (socket broker + MCP shim) tests
         run: node native/test_gateway.mjs
+      - name: Native Hub adapter, core & E2E tests
+        run: |
+          node native/test_hub_adapters.mjs
+          node native/test_hub_core.mjs
+          node native/test_hub_e2e.mjs
       - run: npm audit --audit-level=high

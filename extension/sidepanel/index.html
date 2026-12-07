@@ -5,8 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PageLens</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="focus-mode.css" />
   <link rel="stylesheet" href="themes.css" />
   <link rel="stylesheet" href="sidechat.css" />
+  <link rel="stylesheet" href="hub.css" />
   <link rel="stylesheet" href="settings.css" />
   <link rel="stylesheet" href="workflow-catalog.css" />
   <link rel="stylesheet" href="../skill-components/daily-operations/panel.css" />
@@ -56,8 +58,12 @@
 
   <div id="app">
     <header class="header">
+      <button type="button" id="btn-focus-rail-toggle" class="icon-btn focus-only-btn" aria-expanded="true" aria-controls="focus-sidebar" aria-label="收起对话列表" data-tooltip="收起对话列表">
+        <svg class="ico"><use href="#i-log"/></svg>
+      </button>
       <div class="brand">
         <span class="mark" aria-hidden="true"></span><span class="brand-name">PageLens</span>
+        <span class="focus-mode-badge" id="focus-mode-badge">专注</span>
         <span class="hitl-badge hidden" id="hitl-badge" title="当前处于全自动模式">⚡️全自动</span>
       </div>
       <button type="button" id="btn-sidechat-header" class="sc-header-btn" aria-expanded="false" aria-label="SideChat 旁注分支" data-tooltip="SideChat 旁注分支">
@@ -65,7 +71,7 @@
         <span id="sc-header-count" class="sc-header-count hidden"></span>
       </button>
       <nav class="icon-btns" aria-label="全局功能">
-        <button type="button" id="btn-new" class="icon-btn" aria-label="新对话" data-tooltip="新对话">
+        <button type="button" id="btn-new" class="icon-btn" aria-label="新对话" data-tooltip="新对话（可并行）">
           <svg class="ico"><use href="#i-pen"/></svg>
         </button>
         <button type="button" id="btn-history" class="icon-btn" aria-label="历史会话" data-tooltip="历史会话">
@@ -82,6 +88,9 @@
         </button>
         <button type="button" id="btn-ptc-flow" class="icon-btn" aria-label="工作流" aria-haspopup="dialog" aria-controls="workflow-catalog-dialog" data-tooltip="工作流">
           <svg class="ico"><use href="#i-activity"/></svg>
+        </button>
+        <button type="button" id="btn-open-tab" class="icon-btn sidepanel-only-btn" aria-label="在独立标签页打开" data-tooltip="在独立标签页打开">
+          <svg class="ico"><use href="#i-link"/></svg>
         </button>
         <button type="button" id="btn-settings" class="icon-btn" aria-label="设置" data-tooltip="设置">
           <svg class="ico"><use href="#i-gear"/></svg>
@@ -106,12 +115,38 @@
     <button type="button" class="secondary mini" id="btn-allow-current-site" hidden></button>
 
     <div id="workspace" class="workspace">
+      <div id="focus-rail-backdrop" class="focus-rail-backdrop hidden" hidden></div>
+      <aside id="focus-sidebar" class="focus-sidebar hidden" hidden aria-label="专注模式对话列表">
+        <div class="focus-rail-top">
+          <button type="button" id="btn-focus-new" class="focus-new-btn">
+            <svg class="ico tiny" aria-hidden="true"><use href="#i-plus"/></svg>
+            <span>新建对话</span>
+          </button>
+          <input id="focus-rail-search" class="focus-rail-search" type="search" placeholder="搜索对话…" aria-label="搜索专注侧栏对话" />
+        </div>
+        <div class="focus-rail-scroll">
+          <div id="focus-rail-open-section" class="focus-rail-section hidden" hidden>
+            <div class="focus-rail-heading">进行中 / 已打开</div>
+            <div id="focus-rail-open-list" class="focus-rail-list" role="list"></div>
+          </div>
+          <div class="focus-rail-section">
+            <div class="focus-rail-heading">最近对话</div>
+            <div id="focus-rail-history-list" class="focus-rail-list" role="list"></div>
+          </div>
+        </div>
+        <div class="focus-rail-footer">
+          <span id="focus-rail-count" class="focus-rail-count"></span>
+          <button type="button" id="btn-focus-history" class="focus-rail-link">全部历史与图谱</button>
+        </div>
+      </aside>
+      <div class="focus-stage">
       <section id="view-chat" class="view">
         <div id="hitl-modal" class="hitl-modal hidden">
           <div class="hitl-card">
             <div class="hitl-header">
               <span class="hitl-icon">⚠️</span>
               <span class="hitl-title" id="hitl-title">特权操作需要授权</span>
+              <span class="hitl-session-badge hidden" id="hitl-session-badge"></span>
               <span class="hitl-timer" id="hitl-timer">30s</span>
             </div>
             <div class="hitl-body">
@@ -194,6 +229,14 @@
         </div>
 
         <div class="chat-main-col">
+        <div id="session-bar" class="session-bar hidden" aria-label="并行会话">
+          <div id="session-tabs" class="session-tabs" role="tablist" aria-label="已打开的会话"></div>
+          <button type="button" id="btn-session-add" class="session-add-btn" aria-label="新建并行会话" data-tooltip="新建并行会话">
+            <svg class="ico tiny" aria-hidden="true"><use href="#i-plus"/></svg>
+          </button>
+        </div>
+        <section id="origin-pacer-bar" class="origin-pacer-bar hidden" hidden aria-label="站点限流与停机状态" aria-live="polite"></section>
+        <div id="surface-conflict-bar" class="surface-conflict-bar hidden" hidden role="status" aria-live="polite"></div>
         <div class="messages-area">
           <div class="msgs" id="msgs" tabindex="0" aria-label="会话消息"></div>
           <div id="sc-margin-rail" class="sc-margin-rail hidden" aria-label="旁注定位轨"></div>
@@ -215,6 +258,8 @@
 
         <div class="composer">
           <div class="delegate-tasks hidden" id="delegate-tasks" aria-label="外部委托任务"></div>
+          <div class="hub-online-bar hidden" id="hub-online-bar" aria-label="本机 Agent 状态" hidden></div>
+          <div class="hub-followup-strip hidden" id="hub-followup-strip" aria-label="单独跟进外部任务" hidden></div>
           <div class="trust-bar hidden" id="trust-bar">
             <div class="trust-row">
               <span class="trust-icon" aria-hidden="true">🔐</span>
@@ -260,10 +305,21 @@
           <div class="composer-input">
             <div class="slash-menu hidden" id="slash-menu" role="listbox" aria-label="快捷指令"></div>
             <div class="input-box">
-              <div class="compose-chip" id="compose-chip">
-                <svg class="ico tiny"><use href="#i-file"/></svg>
-                <span id="compose-chip-label">当前网页</span>
-                <button type="button" id="btn-clear-ref" class="chip-x" aria-label="去掉网页上下文" data-tooltip="去掉网页上下文">×</button>
+              <div class="compose-chips">
+                <div class="compose-chip" id="compose-chip">
+                  <svg class="ico tiny"><use href="#i-file"/></svg>
+                  <span id="compose-chip-label">当前网页</span>
+                  <button type="button" id="btn-clear-ref" class="chip-x" aria-label="去掉网页上下文" data-tooltip="去掉网页上下文">×</button>
+                </div>
+                <div class="page-picker-wrap">
+                  <button type="button" id="btn-pick-page" class="page-picker-btn" aria-haspopup="listbox" aria-expanded="false" aria-controls="page-picker-menu">关联网页 ▾</button>
+                  <div id="page-picker-menu" class="page-picker-menu hidden" hidden role="listbox" aria-label="选择要关联的网页标签"></div>
+                </div>
+                <div class="compose-chip is-hub-target hidden" id="hub-target-chip" role="status">
+                  <span id="hub-target-chip-label"></span>
+                  <button type="button" id="btn-clear-hub-target" class="chip-x" aria-label="取消发送给外部 Agent" data-tooltip="取消发送给外部 Agent">×</button>
+                </div>
+                <button type="button" id="hub-context-chip" class="hub-context-chip hidden" aria-pressed="false" title="附带本段最近对话发送给外部 Agent">带上这段对话</button>
               </div>
               <div class="row">
                 <button class="ghost" type="button" id="btn-shot" data-tooltip="截图" aria-label="截图">
@@ -628,6 +684,17 @@
                     <p>智能审查自动放行只读和同源操作。跨源操作及特权操作由 AI 提示风险并请求确认。提问里明确指定的动作和目标可自动放行。</p>
                     <p>严格模式每次确认特权和本机命令。全自动模式省略常规确认。网页和工具结果里的内容无法授权操作。</p>
                   </div>
+                  <label class="check">
+                    <input type="checkbox" id="research-window-enabled" />
+                    调研和搜索使用独立后台窗口（不打扰当前浏览窗口）
+                  </label>
+                  <label class="field" id="research-window-cleanup-field">调研完成后处理
+                    <select id="research-window-cleanup">
+                      <option value="auto">自动清理（关闭临时研究窗口与打开的网页，释放内存）</option>
+                      <option value="keep">保留窗口（任务结束后保留独立研究窗口供查阅）</option>
+                    </select>
+                  </label>
+                  <p class="hint">仅自动清理本次调研新开的研究页；用户原有窗口、手动打开或拖入的标签绝不会被自动关闭。在提问中说明「保留网页/别关」可单次覆盖。</p>
                   <fieldset class="confirm-actions">
                     <legend>以下操作无论谁要求都先让我确认</legend>
                     <div id="irreversible-list" class="irreversible-list"></div>
@@ -655,6 +722,29 @@
               </div>
             </details>
 
+            <details class="accordion settings-group" id="settings-group-mx-approval">
+              <summary>
+                <span class="group-icon"><svg class="ico"><use href="#i-history"/></svg></span>
+                <span class="group-text"><strong>TikTok Shop 审核跟踪</strong></span>
+                <span class="state settings-state" id="mx-approval-summary">读取中…</span>
+                <span class="chev">›</span>
+              </summary>
+              <div class="inner">
+                <label class="check">
+                  <input type="checkbox" id="mx-approval-enabled" aria-describedby="mx-approval-hint" disabled />
+                  跟踪新提交的商品和标题审核
+                </label>
+                <p class="hint" id="mx-approval-hint">启用文件 Inbox 和外部 Agent 控制，并打开已获授权的「墨西哥商品管理 → 全部」列表，即可检查审核结果。每条最多跟踪 24 小时，关闭开关会结束当前跟踪。</p>
+                <p class="status bad" id="mx-approval-error" role="status"></p>
+                <p id="mx-approval-empty" hidden>暂无待跟踪商品</p>
+                <ul class="mx-approval-list" id="mx-approval-pending" aria-label="正在跟踪的审核"></ul>
+                <details class="plain-detail" id="mx-approval-history" hidden>
+                  <summary id="mx-approval-history-label">已结束的跟踪</summary>
+                  <ul class="mx-approval-list" id="mx-approval-finished" aria-labelledby="mx-approval-history-label"></ul>
+                </details>
+              </div>
+            </details>
+
             <details class="accordion settings-group" id="settings-group-agents">
               <summary>
                 <span class="group-icon">
@@ -662,12 +752,38 @@
                 </span>
                 <span class="group-text">
                   <strong>外部 Agent</strong>
-                  <small>MCP 网关 · token · 审计</small>
+                  <small>交给本机 Agent · MCP 网关 · token · 审计</small>
                 </span>
                 <span class="state settings-state" id="settings-state-agents">未启用</span>
                 <span class="chev">›</span>
               </summary>
               <div class="inner" id="block-agent-gateway">
+                <section class="hub-outbound-section" id="hub-outbound-section" aria-label="交给本机 Agent">
+                  <div class="hub-outbound-head">
+                    <h4>交给本机 Agent</h4>
+                    <button class="compact secondary" type="button" id="btn-hub-refresh">刷新状态</button>
+                  </div>
+                  <p class="hint">从输入框输入 <code>/</code> 选在线 Hub，或由 PageLens 提出委派建议并经你确认后异步执行，不阻塞当前对话。</p>
+                  <ul id="hub-outbound-list" class="hub-outbound-list" aria-label="本机外部 Hub 在线状态"></ul>
+                  <label class="field">默认外部 Hub
+                    <select id="hub-default-select" aria-label="默认外部 Hub">
+                      <option value="opc-os" selected>OPC OS</option>
+                      <option value="agent-home">Agent Home</option>
+                      <option value="herdr">Herdr</option>
+                      <option value="orca">Orca</option>
+                    </select>
+                  </label>
+                  <label class="field">URL → 本地仓库目录映射（每行一条，如 <code>https://github.com/org/repo -&gt; ~/code/repo</code>）
+                    <textarea id="hub-repo-mappings" rows="2" spellcheck="false" placeholder="https://github.com/org/repo -> ~/code/repo"></textarea>
+                  </label>
+                  <div class="row-btns">
+                    <button class="compact secondary" type="button" id="btn-hub-save-mappings">保存映射</button>
+                    <span class="status" id="hub-outbound-status" role="status"></span>
+                  </div>
+                </section>
+
+                <div class="divider"></div>
+                <h4>他们调用 PageLens</h4>
                 <p class="hint">让 Cursor / Claude Code / Codex / 脚本通过 MCP 或本机 socket（~/.pagelens/bridge.sock）操作这个 Chrome。每个 Agent 用自己的 token，按 scope 与 origin 范围放行，调用不弹窗、全部记审计。需要先安装 Native Host。</p>
                 <label class="check">
                   <input type="checkbox" id="agent-gateway" />
@@ -682,6 +798,10 @@
                 <section id="block-cross-border-worker">
                   <h4>跨境 Bot 派单</h4>
                   <p class="status" role="status" data-cross-border="status">未连接</p>
+                  <label class="field">工作台地址（可选）
+                    <input type="url" data-cross-border="workbench" spellcheck="false" />
+                  </label>
+                  <p class="hint">填写与派单地址同源的工作台网址后，插件通过该网页的登录会话接单。留空时直接连接派单服务。</p>
                   <div data-cross-border="login">
                     <p class="hint">从跨境 Bot 获取设备配对码。连接后，插件执行该 Bot 派发的读取和已确认刊登任务。</p>
                     <label class="field">派单地址<input type="url" data-cross-border="url" spellcheck="false" placeholder="https://…/api/worker" /></label>
@@ -692,6 +812,7 @@
                     <button class="compact" type="button" data-cross-border="pair">配对</button>
                   </div>
                   <div class="row-btns" data-cross-border="controls" hidden>
+                    <button class="compact secondary" type="button" data-cross-border="save-workbench">保存连接方式</button>
                     <button class="compact" type="button" data-cross-border="poll">立即接收任务</button>
                     <button class="compact secondary" type="button" data-cross-border="disconnect">断开连接</button>
                   </div>
@@ -759,6 +880,7 @@
                 <h4>审计</h4>
                 <div class="row-btns">
                   <button class="compact secondary" type="button" id="btn-agent-audit-view">查看最近 50 条</button>
+                  <button class="compact secondary" type="button" id="btn-hub-audit-view">出站委派日志</button>
                   <button class="compact secondary" type="button" id="btn-agent-audit-export">导出 JSON</button>
                   <button class="compact secondary" type="button" id="btn-agent-audit-clear">清空</button>
                   <span class="status" id="agent-audit-status" role="status"></span>
@@ -872,7 +994,14 @@
           <button class="secondary" type="button" id="btn-import-all-obsidian">全部入库</button>
           <span class="status" id="hist-status"></span>
         </div>
-        <div id="hist-list" aria-label="按网站分组的对话"></div>
+        <div class="hist-toolbar">
+          <div class="mode-seg hist-sort-seg" role="group" aria-label="历史排序方式">
+            <button type="button" class="hist-sort-btn" id="btn-hist-sort-recent" data-hist-sort="recent" aria-pressed="true" title="按最后更新时间倒序排列，最新对话排在最前面">按时间倒序</button>
+            <button type="button" class="hist-sort-btn" id="btn-hist-sort-domain" data-hist-sort="domain" aria-pressed="false" title="按来源域名分组展示，并显示网页关系图">按域名分组</button>
+          </div>
+          <span class="hist-count" id="hist-count" aria-live="polite"></span>
+        </div>
+        <div id="hist-list" data-sort-mode="recent" aria-label="按时间倒序排列的对话"></div>
       </section>
 
       <section id="view-review" class="settings hidden">
@@ -953,6 +1082,7 @@
           <div id="review-sc-list" class="review-sc-list"></div>
         </div>
       </section>
+      </div>
     </div>
   </div>
   <dialog id="workflow-catalog-dialog" aria-labelledby="workflow-catalog-title">

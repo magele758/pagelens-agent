@@ -1,9 +1,11 @@
 import { sendPrompt } from "./agent-loop.js";
 import { openClipModal } from "./clippings-ui.js";
 import { $, on } from "./dom.js";
+import { hubPanel } from "./hub-panel.js";
 import { pushError } from "./messages.js";
 import { fitInput, renderModelLine, setModelLineMeta } from "./model-line.js";
 import { setView } from "./session.js";
+import { getActiveSession, isSessionActive } from "./session-store.js";
 import { handleSlashKey, hideSlashMenu, updateSlashMenu } from "./slash-menu.js";
 import { state } from "./state.js";
 import { syncTextCatalog } from "./text-providers-ui.js";
@@ -11,6 +13,15 @@ import { hydrateTextCatalog } from "../lib/text-providers.js";
 import { modifySettings } from "../lib/storage.js";
 
 let composerBound = false;
+let activeHubController = null;
+
+function getComposerHub() {
+  return activeHubController || hubPanel;
+}
+
+function setComposerHubController(controller) {
+  activeHubController = controller || null;
+}
 
 function renderAttach() {
   const row = $("attach-row");
@@ -20,6 +31,7 @@ function renderAttach() {
 }
 
 async function consumePending() {
+  if (state.surfaceCoordinator && !(await state.surfaceCoordinator.shouldConsumeContextMenu(state.windowId))) return;
   const key = `pl.contextMenu.${state.windowId}`;
   const { [key]: pending } = await chrome.storage.session.get(key);
   if (!pending) return;
@@ -36,30 +48,55 @@ async function consumePending() {
   }
 }
 
-function bindComposer() {
-  if (composerBound) return;
+function bindComposer({ hub, force = false } = {}) {
+  if (hub) activeHubController = hub;
+  if (composerBound && !force) return;
   composerBound = true;
   on("btn-send", "click", () => {
     try {
+      const text = $("input")?.value?.trim();
+      const hubCtrl = getComposerHub();
+      if (hubCtrl?.hasActiveHubTarget?.() && text) {
+        if ($("input")) $("input").value = "";
+        const targetSession = getActiveSession();
+        if (targetSession) targetSession.draft = "";
+        hideSlashMenu();
+        fitInput();
+        const hadImage = Boolean(state.image);
+        hubCtrl.dispatchFromComposer(text).then(() => {
+          if (hadImage) {
+            state.image = null;
+            renderAttach();
+          }
+        }).catch((err) => {
+          console.error("[pagelens] hub dispatch", err);
+          pushError("外部派发失败：" + (err?.message || err));
+        });
+        return;
+      }
       if (state.busy) {
         console.info("[pagelens] sendPrompt busy-stop");
         state.stopIntent = "user";
         state.abort?.abort();
-        setModelLineMeta("已请求停止上一轮");
+        setModelLineMeta("已请求停止当前会话");
         return;
       }
-      const text = $("input")?.value?.trim();
       if (!text) {
         console.info("[pagelens] sendPrompt empty");
         return;
       }
       if ($("input")) $("input").value = "";
+      const targetSession = getActiveSession();
+      targetSession.draft = "";
       hideSlashMenu();
       fitInput();
       sendPrompt(text, { clearImage: true }).catch((err) => {
-        if (err?.code === "WINDOW_BUSY") {
-          if (!$("input").value) $("input").value = text;
-          fitInput();
+        if (err?.code === "WINDOW_BUSY" || err?.code === "SESSION_BUSY") {
+          if (!targetSession.draft) targetSession.draft = text;
+          if (isSessionActive(targetSession)) {
+            if ($("input") && !$("input").value) $("input").value = text;
+            fitInput();
+          }
           setModelLineMeta(err.message);
           return;
         }
@@ -73,6 +110,12 @@ function bindComposer() {
   });
   on("input", "keydown", (e) => {
     if (handleSlashKey(e)) return;
+    const hubCtrl = getComposerHub();
+    if (e.key === "Escape" && !e.isComposing && hubCtrl?.hasActiveHubTarget?.()) {
+      e.preventDefault();
+      hubCtrl.clearHubTargetChip();
+      return;
+    }
     if (e.key !== "Enter" || e.isComposing) return;
     if (e.shiftKey) return;
     e.preventDefault();
@@ -81,6 +124,7 @@ function bindComposer() {
   on("input", "input", () => {
     fitInput();
     updateSlashMenu();
+    getActiveSession().draft = $("input")?.value || "";
   });
   on("input", "click", updateSlashMenu);
   on("input", "keyup", (e) => {
@@ -120,6 +164,7 @@ function bindComposer() {
 
 export {
   composerBound,
+  setComposerHubController,
   renderAttach,
   consumePending,
   bindComposer,

@@ -1,13 +1,17 @@
 import {
+  DEFAULT_HISTORY_SORT,
   INDEX_KEY,
   MAX_SESSIONS,
   filterSessions,
   formatWhen,
+  groupSessionsByDomain,
   itemKey,
   mergePage,
   nextIndex,
+  normalizeHistorySortMode,
   normalizeMessage,
   normalizeSession,
+  primaryHost,
   saveSession,
   listSessions,
   loadSession,
@@ -16,13 +20,20 @@ import {
   getActiveId,
   clearActiveId,
   ACTIVE_KEY,
+  ACTIVE_EPOCH_PREFIX,
   ACTIVE_WINDOW_PREFIX,
+  PROCESS_EPOCH_KEY,
+  stashWindowHint,
+  takeWindowHint,
   normalizeRun,
   loadAllSessions,
   deleteSession,
   sessionFilename,
+  sessionHosts,
   sessionNoteRelPath,
+  sessionSortTime,
   sessionTitle,
+  sortSessionsByRecent,
   sessionToMarkdown,
   sessionToObsidianMarkdown,
   sessionsToJSON,
@@ -33,25 +44,34 @@ import { installMemoryIndexedDB } from "./idb_mem.mjs";
 
 const idb = installMemoryIndexedDB();
 const bag = {};
+const sessionBag = {};
+function memoryArea(store) {
+  return {
+    get: async (keys) => {
+      if (typeof keys === "string") return { [keys]: store[keys] };
+      if (Array.isArray(keys)) {
+        const out = {};
+        for (const k of keys) out[k] = store[k];
+        return out;
+      }
+      return { ...store };
+    },
+    set: async (obj) => Object.assign(store, obj),
+    remove: async (keys) => {
+      for (const k of [].concat(keys)) delete store[k];
+    },
+  };
+}
 globalThis.chrome = {
   storage: {
-    local: {
-      get: async (keys) => {
-        if (typeof keys === "string") return { [keys]: bag[keys] };
-        if (Array.isArray(keys)) {
-          const out = {};
-          for (const k of keys) out[k] = bag[k];
-          return out;
-        }
-        return { ...bag };
-      },
-      set: async (obj) => Object.assign(bag, obj),
-      remove: async (keys) => {
-        for (const k of [].concat(keys)) delete bag[k];
-      },
-    },
+    local: memoryArea(bag),
+    session: memoryArea(sessionBag),
   },
+  windows: { getAll: async () => [{ id: 11 }, { id: 22 }] },
 };
+function restartBrowser() {
+  for (const k of Object.keys(sessionBag)) delete sessionBag[k];
+}
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -146,6 +166,39 @@ assert(filterSessions(idx, "x.com")[0].id === "b", "filter host");
 assert(filterSessions(idx, "Alpha").length === 1, "filter title");
 assert(filterSessions(idx, "").length === 2, "empty query");
 
+assert(DEFAULT_HISTORY_SORT === "recent", "default history sort is recent");
+assert(normalizeHistorySortMode("domain") === "domain", "domain sort recognized");
+assert(normalizeHistorySortMode("recent") === "recent", "recent sort recognized");
+assert(normalizeHistorySortMode("invalid") === "recent", "invalid sort falls back to recent");
+assert(normalizeHistorySortMode(null) === "recent", "null sort falls back to recent");
+
+const unsorted = [
+  { id: "old-a", title: "Old A", createdAt: 100, updatedAt: 100, pages: [{ hostname: "a.com" }] },
+  { id: "newest-none", title: "Newest No Page", createdAt: 500, updatedAt: 500, pages: [] },
+  { id: "mid-b", title: "Mid B", createdAt: 300, updatedAt: 300, pages: [{ hostname: "b.com" }] },
+  { id: "newer-a", title: "Newer A", createdAt: 200, updatedAt: 400, pages: [{ hostname: "a.com" }, { hostname: "c.com" }] },
+  { id: "fallback-created", title: "Created Only", createdAt: 250, pages: [{ hostname: "d.com" }] },
+];
+const recentOrder = sortSessionsByRecent(unsorted);
+assert(
+  recentOrder.map((s) => s.id).join(",") === "newest-none,newer-a,mid-b,fallback-created,old-a",
+  "recent sort orders strictly newest first: " + recentOrder.map((s) => s.id).join(","),
+);
+assert(unsorted[0].id === "old-a", "sortSessionsByRecent does not mutate input");
+assert(sessionSortTime({ createdAt: 250 }) === 250, "sessionSortTime falls back to createdAt");
+assert(sessionHosts(unsorted[3]).join(",") === "a.com,c.com", "sessionHosts deduplicates");
+assert(primaryHost(unsorted[1]) === "未分享页面", "primaryHost fallback");
+
+const grouped = groupSessionsByDomain(unsorted);
+assert(
+  grouped.map(([name]) => name).join(",") === "a.com,b.com,d.com,未分享页面",
+  "domain groups order by count desc, then latest desc, with unshared last: " + grouped.map(([name]) => name).join(","),
+);
+assert(
+  grouped[0][1].map((s) => s.id).join(",") === "newer-a,old-a",
+  "items inside each domain group stay sorted newest first",
+);
+
 const grown = nextIndex(
   Array.from({ length: 3 }, (_, i) => ({ id: "old" + i, updatedAt: i })),
   { id: "new", updatedAt: 99 },
@@ -235,6 +288,22 @@ assert(!normalizeRun({
   nonce: "bad nonce",
   history: [{ role: "user", content: "x" }],
 })?.nonce, "unsafe nonce dropped");
+const summaryRun = normalizeRun({
+  status: "running",
+  startedAt: Date.now(),
+  tabId: 18,
+  windowId: 1,
+  summaryPageUrl: "https://example.com/article",
+  history: [{ role: "user", content: "总结全文" }],
+});
+assert(summaryRun?.summaryPageUrl === "https://example.com/article", "summary page url kept with its tab");
+const legacySummary = normalizeRun({
+  status: "running",
+  startedAt: Date.now(),
+  summaryPageUrl: "https://example.com/article",
+  history: [{ role: "user", content: "总结全文" }],
+});
+assert(legacySummary && !Object.hasOwn(legacySummary, "summaryPageUrl"), "summary page url requires a tab");
 
 bag[itemKey("legacy")] = {
   id: "legacy",
@@ -366,4 +435,84 @@ chrome.windows = { getAll: async () => [{ id: 11 }, { id: 22 }] };
 const liveFork = await openSessionInWindow("live-elsewhere", 22);
 assert(liveFork.id !== "live-elsewhere" && liveFork.run == null && liveFork.taskGroupId == null, "live active binding still forks");
 assert(await getActiveId(11) === "live-elsewhere", "source window keeps original");
+
+// A pointer written by an earlier browser process is dropped; the session body stays.
+chrome.windows = { getAll: async () => [{ id: 55 }] };
+await saveSession({
+  id: "old-process",
+  messages: [{ role: "user", text: "上个进程" }, { role: "bot", text: "旧窗口" }],
+}, { windowId: 55 });
+const firstEpoch = sessionBag[PROCESS_EPOCH_KEY];
+assert(typeof firstEpoch === "string" && firstEpoch && bag[ACTIVE_EPOCH_PREFIX + "55"] === firstEpoch, "pointer carries process epoch");
+assert((await loadActiveSession(55))?.id === "old-process", "same process restores pointer");
+restartBrowser();
+assert((await getActiveId(55)) === "", "stale pointer is not active");
+assert(sessionBag[PROCESS_EPOCH_KEY] === undefined, "getActiveId does not mint an epoch");
+assert((await loadActiveSession(55)) === null, "reused window id after restart starts empty");
+assert(sessionBag[PROCESS_EPOCH_KEY] && sessionBag[PROCESS_EPOCH_KEY] !== firstEpoch, "new process gets a new epoch");
+assert(bag[ACTIVE_WINDOW_PREFIX + "55"] === "", "stale pointer cleared");
+assert((await loadSession("old-process"))?.messages[1].text === "旧窗口", "stale pointer keeps session body");
+assert((await listSessions()).some((s) => s.id === "old-process"), "stale pointer keeps history entry");
+
+// Pre-upgrade pointers have no epoch and count as stale.
+await saveSession({
+  id: "pre-epoch",
+  messages: [{ role: "user", text: "升级前" }, { role: "bot", text: "ok" }],
+}, { keepActive: true });
+bag[ACTIVE_WINDOW_PREFIX + "66"] = "pre-epoch";
+delete bag[ACTIVE_EPOCH_PREFIX + "66"];
+chrome.windows = { getAll: async () => [{ id: 66 }] };
+assert((await loadActiveSession(66)) === null, "plain string pointer is dropped once");
+assert(bag[ACTIVE_WINDOW_PREFIX + "66"] === "", "plain string pointer cleared");
+assert((await loadSession("pre-epoch")) !== null, "plain string pointer keeps body");
+
+// Two live windows naming one session: the loader forks instead of sharing.
+await saveSession({
+  id: "shared",
+  messages: [{ role: "user", text: "共用" }, { role: "bot", text: "原文" }],
+  taskGroupId: 3,
+}, { windowId: 11 });
+bag[ACTIVE_WINDOW_PREFIX + "22"] = "shared";
+bag[ACTIVE_EPOCH_PREFIX + "22"] = bag[ACTIVE_EPOCH_PREFIX + "11"];
+chrome.windows = { getAll: async () => [{ id: 11 }, { id: 22 }] };
+const sharedFork = await loadActiveSession(22);
+assert(sharedFork.id !== "shared" && sharedFork.taskGroupId == null, "occupied pointer forks on load");
+assert(sharedFork.messages.at(-1).text === "原文", "occupied fork keeps text");
+assert((await getActiveId(22)) === sharedFork.id, "loader now points at its fork");
+assert((await loadActiveSession(11))?.id === "shared", "first window keeps the original");
+assert((await getActiveId(11)) === "shared", "first window pointer unchanged");
+
+// A stale pointer in a reused live window does not occupy the session.
+bag[ACTIVE_WINDOW_PREFIX + "11"] = "shared";
+bag[ACTIVE_EPOCH_PREFIX + "11"] = "previous-process";
+const reclaimed = await openSessionInWindow("shared", 22);
+assert(reclaimed.id === "shared" && reclaimed.taskGroupId === 3, "stale holder does not force a fork");
+assert((await loadActiveSession(11)) === null, "stale holder starts empty");
+assert((await getActiveId(22)) === "shared", "new holder keeps the session");
+
+// The new-window hint is shown once.
+await stashWindowHint(77, "新窗口提示");
+assert((await takeWindowHint(77)) === "新窗口提示", "hint read by the new window");
+assert((await takeWindowHint(77)) === "", "hint is one-shot");
+assert((await takeWindowHint(78)) === "", "other windows have no hint");
+await stashWindowHint(null, "x");
+assert(!Object.keys(sessionBag).some((k) => k.endsWith("null")), "invalid window id ignored");
+
+// Reopening a session in the same window (without forking) preserves its updatedAt timestamp.
+bag[INDEX_KEY] = bag[INDEX_KEY].slice(0, 10);
+const historicalTs = Date.parse("2026-01-15T08:00:00.000Z");
+await saveSession({
+  id: "reopen-keep-ts",
+  createdAt: historicalTs,
+  updatedAt: historicalTs,
+  messages: [{ role: "user", text: "历史对话" }, { role: "bot", text: "历史回复" }],
+}, { windowId: 11, preserveUpdatedAt: true });
+chrome.windows = { getAll: async () => [{ id: 11 }] };
+const reopened = await openSessionInWindow("reopen-keep-ts", 11);
+assert(reopened.id === "reopen-keep-ts", "reopen without fork keeps id");
+assert(reopened.updatedAt === historicalTs, "reopen without fork preserves updatedAt");
+assert(
+  (await listSessions()).find((s) => s.id === "reopen-keep-ts")?.updatedAt === historicalTs,
+  "index preserves updatedAt on read-only reopen",
+);
 console.log("PASS sessions");

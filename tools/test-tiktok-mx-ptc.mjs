@@ -11,7 +11,7 @@ process.env.PAGELENS_MX_FLOW_DIR = flowDir;
 process.on("exit", () => rmSync(flowDir, { recursive: true, force: true }));
 import { commercialPlan, sourceVariants } from "./tiktok-mx-commerce.mjs";
 import { DraftTabs } from "./tiktok-mx-tabs.mjs";
-import { generateListing, matchingPlan, rememberPlan, chooseCategory, validateTranslatedTitle, selectDetails } from "./tiktok-mx-ptc.mjs";
+import { generateListing, matchingPlan, rememberPlan, chooseCategory, categorySearchQuery, validateTranslatedTitle, selectDetails } from "./tiktok-mx-ptc.mjs";
 const row = { sourceSkuId: "111", option: "M", stock: 5, priceMXN: 100 };
 const origins = Object.fromEntries(
   [
@@ -287,6 +287,45 @@ await Promise.all(workers.map(worker => agent({task: JSON.stringify(worker), all
   process.env.PAGELENS_HOME = home;
   const draft = await import("./tiktok-mx-draft.mjs?draft-test");
   {
+    const source = String(1783000000000000000n + BigInt(process.pid));
+    const prefix = "pagelens-mx-" + source + "-";
+    const title = "Recorded draft";
+    const priorId = "1738598351871051340";
+    const url = "https://shop.tiktok.com/jp/pdp/example-product/" + source;
+    const link = "https://seller.tiktokshopglobalselling.com/product/edit-draft/" + priorId + "?shop_region=MX";
+    const receipt = { id: priorId, link, title, verified: true, readback: { url: link, title } };
+    const fixture = async (capture, savedReceipt) => {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+      await fs.writeFile(path.join(dir, "source.json"), JSON.stringify(capture));
+      await fs.writeFile(path.join(dir, "listing.json"), JSON.stringify({ title }));
+      await fs.writeFile(path.join(dir, "receipt.json"), savedReceipt);
+    };
+    let browserCalls = 0;
+    const create = () => draft.createHostedDraft(source, 0.1161, async () => {
+      browserCalls++;
+      throw Error("Reached the browser fixture");
+    });
+    try {
+      await fixture({ id: source + "0", url: url + "0" }, JSON.stringify(receipt));
+      await fixture({ id: source, url: url + "0" }, JSON.stringify(receipt));
+      await fixture({ id: source, url }, "{truncated");
+      await fixture({ id: source, url }, JSON.stringify(receipt) + " ".repeat(1024 * 1024));
+      await fixture({ id: source, url }, JSON.stringify({
+        ...receipt, link: link.replace("shop_region=MX", "shop_region=GB"),
+      }));
+      await assert.rejects(create, /Reached the browser fixture/);
+      await fixture({ id: source, url }, JSON.stringify(receipt));
+      await assert.rejects(create, /Verified local history includes draft IDs 1738598351871051340/);
+      assert.equal(browserCalls, 1, "historical evidence stops creation before the browser is called");
+      await assert.rejects(fs.stat(path.join(home, "mx-draft-sources", source + ".json")), { code: "ENOENT" });
+    } finally {
+      for (const entry of await fs.readdir(os.tmpdir(), { withFileTypes: true })) {
+        if (entry.isDirectory() && entry.name.startsWith(prefix))
+          await fs.rm(path.join(os.tmpdir(), entry.name), { recursive: true, force: true });
+      }
+    }
+  }
+  {
     const create = "https://seller.tiktokshopglobalselling.com/product/create?shop_region=MX";
     const saved = "https://seller.tiktokshopglobalselling.com/product/edit-draft/1738623714154153548?shop_region=MX";
     const tabs = new Map();
@@ -384,7 +423,7 @@ await Promise.all(workers.map(worker => agent({task: JSON.stringify(worker), all
   assert.equal(draft.writableDraftId(current), null);
   assert.throws(() => draft.writableDraftId(stale), /already exists/);
   assert.deepEqual(await draft.confirmCreateList(stale, async () => stale), stale);
-  assert.deepEqual(await draft.confirmCreateList(current, () => assert.fail("unexpected refresh")), current);
+  assert.deepEqual(await draft.confirmCreateList(current, async () => stale), { ...stale, ids: current.ids });
   const binding = { category: "A > B", values: { Material: ["Glass\nVidrio"] } };
   const catalog = [{ name: "Material", options: ["玻璃\nVidrio"] }];
   assert.equal(draft.compatibleAttributePlan(binding, "A - B", catalog), true);
@@ -438,6 +477,67 @@ await Promise.all(workers.map(worker => agent({task: JSON.stringify(worker), all
       origins: Object.fromEntries(["brand", "packagedWeightGrams", "packageCm.length", "packageCm.width", "packageCm.height", "M.option", "M.stock", "M.priceMXN"].map((key) => [key, { kind: "estimated", basis: "fixture" }])),
     },
   };
+  // Native hosts have independent browser sessions and share their title lock directory.
+  {
+    const fixture = await fs.mkdtemp(path.join(home, "title-contention-"));
+    async function runDirectory(suffix, title) {
+      const id = "17296000000000000" + suffix;
+      const dir = path.join(fixture, suffix);
+      await fs.mkdir(dir);
+      await fs.writeFile(path.join(dir, "image-01.jpg"), "jpg");
+      await fs.writeFile(path.join(dir, "source.json"), JSON.stringify({
+        ...sourceFile, id, url: "https://shop.tiktok.com/jp/pdp/" + id,
+      }));
+      await fs.writeFile(path.join(dir, "listing.json"), JSON.stringify({ ...listing, title }));
+      return dir;
+    }
+    const [owner, contender, independent, ownerDir, contenderDir, independentDir] = await Promise.all([
+      import("./tiktok-mx-draft.mjs?title-lock-owner"),
+      import("./tiktok-mx-draft.mjs?title-lock-contender"),
+      import("./tiktok-mx-draft.mjs?title-lock-independent"),
+      runDirectory("11", "Molde nuevo"),
+      runDirectory("12", "Ｍolde   nuevo"),
+      runDirectory("13", "Otro molde"),
+    ]);
+    const save = (runner, dir) => runner.save(dir, false, false, null, null, null, 4, false,
+      Promise.resolve({ matches: [], ids: [] }));
+    const refreshing = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const listBridge = read => async (tool, args) => {
+      if (tool === "open_tab" && args.url.includes("/product/manage")) return { tabId: 7, groupId: 1 };
+      if (tool === "reload_tab" && args.tabId === 7) return {};
+      if (tool === "run_js" && args.tabId === 7 && args.code.includes("readDraftList"))
+        return { ok: true, result: await read() };
+      assert.fail("Unexpected seller write while checking duplicate titles: " + tool);
+    };
+    owner.setDraftBridgeForTests(listBridge(async () => {
+      refreshing.resolve();
+      await finish.promise;
+      throw Error("owner fixture stopped during list refresh");
+    }));
+    contender.setDraftBridgeForTests(() => assert.fail("Lock refusal must precede browser calls"));
+    independent.setDraftBridgeForTests(listBridge(async () => {
+      throw Error("different title reached refreshing");
+    }));
+    const ownerRun = assert.rejects(save(owner, ownerDir), /owner fixture stopped/);
+    try {
+      await Promise.race([refreshing.promise, ownerRun]);
+      await assert.rejects(save(contender, contenderDir), /already owns this title/);
+      await assert.rejects(save(independent, independentDir), /different title reached refreshing/);
+      await assert.rejects(save(contender, contenderDir), /already owns this title/);
+    } finally {
+      finish.resolve();
+      await ownerRun;
+    }
+    contender.setDraftBridgeForTests(listBridge(() => ({
+      matches: [{ id: "556", text: "Molde nuevo" }], ids: ["556"],
+    })));
+    await assert.rejects(save(contender, contenderDir), /A matching draft already exists: 556/);
+    for (const dir of [ownerDir, contenderDir, independentDir])
+      await assert.rejects(fs.stat(path.join(dir, "receipt.json")), { code: "ENOENT" });
+    assert.ok(!(await fs.readdir(home)).some(name => name.endsWith(".lock")));
+    await fs.rm(fixture, { recursive: true });
+  }
   {
     const { inspectWithPtc } = await import("../native/mx-ptc-inspect.mjs");
     const { createDraftTransport, japaneseSourceId } = await import("../extension/skills/tiktok-mx-draft/tiktok-mx-native.mjs");
@@ -757,8 +857,98 @@ assert.notEqual(updated.ptc.revision, generated.ptc.revision);
 assert.equal(await fs.readFile(generated.ptc.snapshot, "utf8"), originalProgram);
 await fs.writeFile(file, "return [];");
 await assert.rejects(generateListing(source, previous, 0.1161, async () => "{}"), /omitted required/);
+const searched = await categorySearchQuery(source, async () => '{"query":"刷"}');
+assert.equal(searched.query, "刷");
+assert.deepEqual(searched.queries, ["刷"]);
+const multiSearched = await categorySearchQuery(source, async () => '{"queries":["蛋","厨具","刷"]}');
+assert.equal(multiSearched.query, "蛋");
+assert.deepEqual(multiSearched.queries, ["蛋", "厨具", "刷"]);
+await assert.rejects(categorySearchQuery(source, async () => '{"query":"egg brush"}'), /Simplified Chinese/);
+
+{
+  const draft = await import("./tiktok-mx-draft.mjs?resolve-cat-test");
+  const createUrl = "https://seller.tiktokshopglobalselling.com/product/create?shop_region=MX";
+  const typedCalls = [];
+  const menuByTerm = {
+    "蛋": ["厨具 - 厨房用具与小工具 - 蛋类料理工具"],
+    "厨具": ["厨具 - 厨房用具与小工具 - 蛋类料理工具", "厨具 - 厨房用具与小工具 - 清洁刷"],
+  };
+  let activeTerm = "";
+  const mockCopy = { category: { searches: ["蛋", "厨具"] } };
+  const catDir = await fs.mkdtemp(path.join(flowDir, "resolve-cat-"));
+  draft.setDraftBridgeForTests(async (tool, args) => {
+    if (tool === "trusted_type") {
+      typedCalls.push(args);
+      assert.equal(args.selector, undefined, "cascader search must not re-click wrapper selector");
+      assert.equal(args.clear, undefined, "cascader search clears in page without Control+A");
+      activeTerm = args.value;
+      return { ok: true };
+    }
+    if (tool === "run_js") {
+      if (args.code.includes("应用")) return { ok: true, result: [] };
+      if (args.code.includes("Draft category search did not open")) return { ok: true, result: { selector: "focused" } };
+      if (args.code.includes("Expected a full category path")) {
+        if (args.code.endsWith('("厨具 - 厨房用具与小工具 - 蛋类料理工具")')) {
+          assert.equal(activeTerm, "蛋");
+          return { ok: true, result: { choice: "厨具 - 厨房用具与小工具 - 蛋类料理工具" } };
+        }
+        return { ok: true, result: { choices: menuByTerm[activeTerm] || [] } };
+      }
+    }
+    throw Error("Unexpected bridge tool in resolveCategory test: " + tool);
+  });
+  try {
+    const resolved = await draft.resolveCategory(9, createUrl, source, mockCopy, catDir, false, {
+      chooseCategory: async (_s, candidates) => {
+        assert.deepEqual(candidates, [
+          "厨具 - 厨房用具与小工具 - 蛋类料理工具",
+          "厨具 - 厨房用具与小工具 - 清洁刷",
+        ]);
+        return { choice: { label: "厨具 - 厨房用具与小工具 - 蛋类料理工具" }, ptc: { ok: true } };
+      },
+    });
+    assert.equal(resolved.selected, true);
+    assert.equal(mockCopy.category.search, "蛋");
+    assert.deepEqual(typedCalls.map(c => c.value), ["蛋", "厨具", "蛋"]);
+
+    // Transient popup blur on initial CDP attach should retry once cleanly.
+    let blurReads = 0;
+    const retryCopy = { category: { searches: ["蛋"] } };
+    draft.setDraftBridgeForTests(async (tool, args) => {
+      if (tool === "trusted_type") {
+        activeTerm = args.value;
+        return { ok: true };
+      }
+      if (tool === "run_js") {
+        if (args.code.includes("应用")) return { ok: true, result: [] };
+        if (args.code.includes("Draft category search did not open")) return { ok: true, result: { selector: "focused" } };
+        if (args.code.includes("Expected a full category path")) {
+          if (args.code.endsWith('("厨具 - 厨房用具与小工具 - 蛋类料理工具")'))
+            return { ok: true, result: { choice: "厨具 - 厨房用具与小工具 - 蛋类料理工具" } };
+          if (blurReads++ === 0) throw Error("Search the current draft category before reading choices");
+          return { ok: true, result: { choices: menuByTerm[activeTerm] || [] } };
+        }
+      }
+      throw Error("Unexpected bridge tool in resolveCategory retry test: " + tool);
+    });
+    const retried = await draft.resolveCategory(9, createUrl, source, retryCopy, catDir, false, {
+      chooseCategory: async (_s, candidates) => ({ choice: { label: candidates[0] }, ptc: { ok: true } }),
+    });
+    assert.equal(retried.selected, true);
+    assert.equal(blurReads, 2);
+  } finally {
+    draft.setDraftBridgeForTests(null);
+  }
+}
 const category = await chooseCategory(source, ["Cookware / Racks", "Electronics / Ovens"], async () => '{"index":0}');
 assert.equal(category.choice.label, "Cookware / Racks");
+let sawFlexibleScopePrompt = false;
+const flexCategory = await chooseCategory(source, ["厨具 / 厨房用具与小工具 / 烹饪器具"], async prompt => {
+  sawFlexibleScopePrompt = /permitted to sell/.test(prompt);
+  return '{"index":0}';
+}, { flexibleScope: true });
+assert.equal(sawFlexibleScopePrompt, true);
+assert.equal(flexCategory.choice.label, "厨具 / 厨房用具与小工具 / 烹饪器具");
 await assert.rejects(chooseCategory(source, ["Ovens"], async () => '{"index":2}'), /No suitable/);
 await assert.rejects(validateTranslatedTitle(updated.copy, "Something else", async () => '{"valid":false}'), /translation differs/);
 const sample = { ...source, id: "1729600000000000005", gallery: [], detail: [], skus: [{...source.skus[0],stock:4}] };
@@ -773,6 +963,10 @@ const material = [{ name: "材质", options: ["Glass\nVidrio", "Metal"] }, { nam
 const select = fields => chooseAttributes({ title: "Glass jar" }, material, async () => JSON.stringify({ fields }));
 const picked = await select([{ index: 0, evidence: "Glass" }, { index: null, evidence: null }]);
 assert.deepEqual(picked.values, { 材质: ["Glass\nVidrio"], 风格: [] });
+const pickedArrayEvidence = await select([{ index: 0, evidence: ["Glass"] }, { index: null, evidence: null }]);
+assert.deepEqual(pickedArrayEvidence.values, { 材质: ["Glass\nVidrio"], 风格: [] });
+const singleClamp = await select([[{ index: 0, evidence: "Glass" }, { index: 1, evidence: "Glass" }], [{ index: null, evidence: null }]]);
+assert.deepEqual(singleClamp.values, { 材质: ["Glass\nVidrio"], 风格: [] });
 await assert.rejects(select([{ index: 1, evidence: "Steel" }, {index:null}]), /Unsupported attribute/);
 await assert.rejects(select([{ index: 5, evidence: "Glass" }, {index:null}]), /Unsupported attribute/);
 await assert.rejects(select([]), /Incomplete attribute/);
@@ -801,6 +995,81 @@ assert.equal(highest, 3);
 assert.equal(cold.copy.salesAndShipping.skus[0].stock, 4);
 assert.equal(cold.copy.salesAndShipping.origins["packageCm.width"].basis, evidence.basis);
 assert.equal(cold.copy.salesAndShipping.skus[0].priceMXN, 220);
+
+// Exercise the in-place host workflow without a store session.
+{
+  const { repairHostedDraft } = await import("../native/mx-ptc-repair.mjs");
+  const home = await fs.mkdtemp(path.join(flowDir, "repair-"));
+  const oldHome = process.env.PAGELENS_HOME;
+  process.env.PAGELENS_HOME = home;
+  const sourceId = sample.id;
+  const draftId = "1729600000000000006";
+  const link = "https://seller.tiktokshopglobalselling.com/product/edit-draft/" + draftId + "?shop_region=MX";
+  const title = "Known household grinder";
+  const label = "Cookware - Kitchen Utensils - Specialty Kitchen Utensils";
+  const values = { Function: ["Reusable"], Material: ["Plastic"] };
+  const before = { url: link, title, category: label, description: "Original", gallery: 2, detailImages: 1,
+    salesAndShipping: { brand: "", packageCm: {}, skus: [{ label: "Standard", stock: 4, priceMXN: 140 }] } };
+  let clicks = 0, reloads = 0, closing = 0, selected = false, failReload = false;
+  let useCategory = false, categorySelected = false;
+  const request = async ({ action, request: { tool, args } }) => {
+    assert.equal(action, "bridge_call");
+    if (tool === "open_tab") {
+      assert.equal(args.url, link);
+      return { tabId: 7, groupId: 9 };
+    }
+    if (tool === "list_tabs") return closing ? [] : [{ id: 7, groupId: 9, url: link }];
+    assert.equal(args.tabId, 7);
+    if (tool === "close_tab") { closing++; return {}; }
+    if (tool === "reload_tab") { reloads++; return {}; }
+    if (tool === "activate_tab") return {};
+    if (tool === "trusted_type") { assert.equal(args.value, "Frame"); return { ok: true }; }
+    assert.equal(tool, "run_js");
+    const code = args.code;
+    assert.ok(code.length <= 8000, "Repair script exceeds the bridge limit");
+    if (code.endsWith("return performance.timeOrigin")) return { ok: true, result: 1 };
+    if (code.includes("Expected a full category path")) {
+      const path = "Home - Home Decor - Frames";
+      if (code.endsWith('("' + path + '")')) { categorySelected = true; return { ok: true, result: { choice: path } }; }
+      return { ok: true, result: { choices: [path] } };
+    }
+    if (code.includes("Draft category search did not open")) return { ok: true, result: { selector: "fixture" } };
+    if (code.includes("另存为草稿")) {
+      clicks++;
+      return { ok: true, result: { message: "草稿保存成功", url: link } };
+    }
+    if (code.includes("sellerAttributes(")) {
+      if (code.endsWith("," + JSON.stringify(values) + ")")) selected = true;
+      const choices = Object.entries(values).map(([name, options]) =>
+        ({ name, options, selected: selected && !(failReload && reloads) ? options : [] }));
+      return { ok: true, result: choices };
+    }
+    return { ok: true, result: useCategory ? { ...before, category: categorySelected ? "Home - Home Decor - Frames" : "" } : before };
+  };
+  const planners = {
+    registeredListing: async (sid, did) => { assert.deepEqual([sid, did], [sourceId, draftId]); return { source, copy: { title }, dir: home }; },
+    chooseAttributes: async (_source, [field]) => ({ values: { [field.name]: values[field.name] } }),
+    chooseCategory: async (_source, choices) => ({ choice: { label: choices[0] } }),
+  };
+  try {
+    const repair = await repairHostedDraft({ sourceId, draftId, repair: "attributes" }, request, planners);
+    assert.deepEqual(repair.attributes, values);
+    assert.equal(repair.verified, true);
+    assert.equal(repair.draftId, draftId);
+    assert.deepEqual([clicks, reloads, closing], [1, 1, 1]);
+    assert.equal(JSON.parse(await fs.readFile(path.join(home, "repair-attributes-receipt.json"))).verified, true);
+    selected = false; closing = 0; reloads = 0; failReload = true;
+    await assert.rejects(repairHostedDraft({ sourceId, draftId, repair: "attributes" }, request, planners), /attribute selection differs/);
+    assert.equal(clicks, 2);
+    useCategory = true; closing = 0;
+    const category = await repairHostedDraft({ sourceId, draftId, repair: "category", queries: ["Frame"] }, request, planners);
+    assert.equal(category.category, "Home - Home Decor - Frames");
+    assert.equal(clicks, 3);
+  } finally {
+    if (oldHome == null) delete process.env.PAGELENS_HOME;
+    else process.env.PAGELENS_HOME = oldHome;
+  }
+}
 
 // Exercise the public create entry with an isolated inbox and a persisted native receipt.
 {

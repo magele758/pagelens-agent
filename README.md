@@ -1,12 +1,55 @@
-# PageLens
+# PageLens Agent — 60 秒内抽出当前页的表格并摘要
 
-Chrome 侧栏里的页面 Agent：打开就能问这一页在讲什么，也可以按你的要求操作网页、管标签、收藏这一批页。
+60 秒内，在 Chrome 侧栏里对当前已登录的网页抽出表格、写出摘要，并按你的口令点选页面，页面内容不经过中间人服务器。
 
-模型用你自己的密钥（BYOK），走 OpenAI 兼容接口。中文优先。不经过我们的服务器。
+## 90 秒快速体验
+
+```bash
+git clone --depth 1 https://github.com/magele758/pagelens-agent
+cd pagelens-agent
+npm install
+npm run test:quick
+```
+
+`npm run test:quick` 对应仓库 `package.json` 里的脚本：先打包 agent loop，再跑快速测试。没有自己的模型密钥时，另开一个终端跑本地假模型，再按下文「怎么试」把 `extension/` 加载进 Chrome：
+
+```bash
+python3 extension/tools/mock_llm.py
+```
+
+假模型地址是 `http://127.0.0.1:18787/v1`，模型名 `mock-text`（看图用 `mock-vision`），密钥填 `local`。
+
+## 诚实对比（/vs）
+
+| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+| --- | --- | --- |
+| 已登录页面 | 60 秒内在侧栏抽出表格并摘要，页面内容不经过中间人服务器 | 把乱糟糟的网页文字复制到另一个 ChatGPT 或 Claude 标签，交互上下文会丢 |
+| 不想自己配密钥 | 必须自备兼容接口的密钥，或先跑本地假模型 | 托管的 ChatGPT、Claude 或官方 Gemini 这一项仍然更合适 |
+| 无人值守批量 | 每一步都要你看见，不做后台接管 | 重型自动化脚本在无人值守批量上仍然更合适 |
+
+## 不适用边界（When Not to Use）
+
+- 不适合没有自己的接口密钥、又只想用托管模型的人。
+- 不适合要后台接管浏览器、代购物或改密码的人。Limitations：你按一次、你看见在干什么。
+- 不适合 Firefox 或 Safari。
+- When not to use：片源有版权保护、页面既没有字幕也抽不出画面时，不要指望侧栏读懂这段视频。
+
+## 实机演示与验证
+
+下面两张是仓库里的界面稿。网页标题和耗时是示意，不是真实浏览记录。
+
+![文章页抽出正文](docs/mockups/01-article.png)
+
+![对话里的摘要](docs/mockups/02-chat-summary.png)
+
+60 秒体验：`npm run test:quick` 跑通后，在 `chrome://extensions` 打开开发者模式，加载未打包的 `extension/`，打开一篇已登录的文章或带表格的网页，在侧栏里要一张表或一段摘要。
+
+唯一出口就在本仓。桥接尖刀：`pagelens-agent`
+
+---
 
 当前版本 **0.12.0**（Manifest V3，主界面是 Side Panel，不是弹窗）。
 
----
 
 ## 设计初衷
 

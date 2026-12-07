@@ -5,6 +5,7 @@
  *  1. 敏感文件上传 → 硬拒绝
  *  2. 出站守卫 / 敏感本机路径 / 不可逆清单 → 必须确认（全自动、本场免确认、胶囊都跳不过）；
  *     无人值守：出站 EGRESS_NOT_ALLOWED、敏感路径 SENSITIVE_PATH、不可逆 CONFIRMATION_REQUIRED（进待批准队列）
+ *     宿主已验明归属的单个研究标签 → close_tab 可直接放行
  *  3. 本场免确认 → 放行
  *  4. 胶囊内 → 放行（严格模式下特权操作仍确认）
  *  5. 只读 → 放行
@@ -17,6 +18,7 @@ import { capsuleCovers } from "./capsule.js";
 import { matchIrreversible } from "./irreversible.js";
 import { TAINT_CLEAN, TAINT_DATA, TAINT_HIGH, taintLevel } from "./taint.js";
 import {
+  HUB_OUTBOUND_DISPATCH_TOOLS,
   ORIGIN_SCOPED_NAV_TOOLS,
   ORIGIN_SCOPED_TAB_TOOLS,
   READ_ONLY_TOOLS,
@@ -29,6 +31,7 @@ import { isShellCommandWhitelisted } from "../shell-policy.js";
 import { CONFIRMATION_REQUIRED } from "./approval-queue.js";
 
 export const NEEDS_WIDER_AUTHORIZATION = "NEEDS_WIDER_AUTHORIZATION";
+export const DELEGATION_LOOP = "DELEGATION_LOOP";
 
 /** 设置工具自带强制确认弹窗，HITL 层不再重复弹 */
 const SELF_CONFIRMING_TOOLS = new Set(["update_settings"]);
@@ -69,6 +72,8 @@ function injectionReason(injection, toolName) {
  * @param {string[]} [p.tokenEgress] token 出站白名单（P1）
  * @param {boolean} [p.skipIrreversible] token 显式免清单确认（P1）
  * @param {string} [p.elementText] 按编号点击时控件文字
+ * @param {boolean} [p.ownedResearchTab] 仅由宿主根据本轮研究标签所有权集合设置，禁止从模型参数读取
+ * @param {number} [p.delegationDepth] 当前委派深度（>=1 时禁止再次出站委派外部 Agent）
  */
 export function decideToolCall({
   toolName,
@@ -86,6 +91,8 @@ export function decideToolCall({
   tokenEgress = [],
   skipIrreversible = false,
   elementText = "",
+  ownedResearchTab = false,
+  delegationDepth = 0,
 } = {}) {
   if (!targetUrl && (ORIGIN_SCOPED_NAV_TOOLS.has(toolName) || toolName === "download_file")) targetUrl = String(args?.url || "").trim();
   let level = taintLevel(taint);
@@ -93,6 +100,12 @@ export function decideToolCall({
   const injection = injectionSuspected || (typeof taint === "object" ? taint?.injection : null);
   const base = { taint: level, inCapsule: false, irreversible: null, egress: null };
   const auditable = hitlMode === "balanced";
+
+  // 0. 委派深度护栏：depth >= 1 时禁止任何出站外部 Agent 派发/发消息（硬拒绝，不可跳过）
+  const depth = Number.isInteger(Number(delegationDepth)) && Number(delegationDepth) > 0 ? Number(delegationDepth) : 0;
+  if (depth >= 1 && HUB_OUTBOUND_DISPATCH_TOOLS.has(toolName)) {
+    return deny(DELEGATION_LOOP, `禁止嵌套委派外部 Agent（depth=${depth}）：[${toolName}]`, { ...base, delegationDepth: depth });
+  }
 
   // 1. 敏感文件上传：硬拒绝
   const sensitive = checkSensitivePaths(toolName, args);
@@ -109,6 +122,9 @@ export function decideToolCall({
     if (!egress.ok) return deny(egress.code, egress.reason, base);
     if (!sensitive.ok) return deny(sensitive.code, sensitive.reason, { ...base, sensitive });
     if (irreversible) {
+      if (irreversible.id === "external_agent") {
+        return deny(NEEDS_WIDER_AUTHORIZATION, `无人值守禁止委派外部 Agent：${irreversible.reason}。[${toolName}]`, base);
+      }
       return { ...base, decision: "queue", needsConfirmation: false, code: CONFIRMATION_REQUIRED, reason: `不可逆操作需用户批准：${irreversible.reason}` };
     }
   } else {
@@ -124,6 +140,11 @@ export function decideToolCall({
         approveOrigin: !egress.ok && egress.origin ? egress.origin : undefined,
       });
     }
+  }
+
+  // 只允许释放本轮自有研究标签，普通标签、原始 Chrome 调用和批量关组各自走原有授权。
+  if (toolName === "close_tab" && ownedResearchTab === true) {
+    return allow({ ...base, why: "owned_research_tab" });
   }
 
   // 3. 本场免确认
@@ -196,6 +217,7 @@ export function formatTrustDenial(decision, { pendingId = "" } = {}) {
   const hint = {
     [CONFIRMATION_REQUIRED]: "已放入待批准队列。请告诉用户在 PageLens 侧栏批准后再重试同一调用（参数保持一致）。",
     [NEEDS_WIDER_AUTHORIZATION]: "这一步不在委托人的授权范围内。不要换别的工具绕过；请回报委托人，说明需要扩大授权的动作与目标。",
+    [DELEGATION_LOOP]: "禁止递归委派外部 Agent（最大委派深度为 1）。请在当前任务内直接完成或回报结果。",
     EGRESS_NOT_ALLOWED: "目的地不在声明范围内。不要换别的方式外发；请回报委托人确认目的地。",
     SENSITIVE_PATH: "涉及敏感本机文件，已拒绝。",
   }[code] || "";
