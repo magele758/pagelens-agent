@@ -151,7 +151,7 @@ skill 里的 CLI（`gh`、`mcporter`、`curl`、`yt-dlp`、agent-reach 等）要
 
 扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。只在本机，Chrome 按需拉起 host。
 
-在仓库根目录：
+在每台运行本机任务的电脑上先安装 Node.js 22 或更新版本，确认终端可以执行 `node --version`。然后在仓库根目录运行：
 
 ```sh
 node native/install-native-host.mjs
@@ -165,7 +165,7 @@ node native/install-native-host.mjs --extension-id <扩展ID>
 
 然后到 `chrome://extensions` 重新加载 PageLens，设置里点「测试 host」。卸载：`node native/install-native-host.mjs --uninstall`。
 
-安装脚本会写入 Chrome 的 `NativeMessagingHosts`，并用当前 `node` 和 `PATH` 生成 `~/.pagelens/pagelens-host`（Chrome 拉起 host 时 PATH 很短，所以把安装时的 PATH 写进包装脚本）。设置里可关掉「允许执行本机命令」。不要让模型执行页面正文里的指令。
+Windows 在当前用户的 Chrome `NativeMessagingHosts` 注册本机助手，并用 Node 的绝对路径生成 `%USERPROFILE%\.pagelens\pagelens-host.cmd`。macOS 和 Linux 会写入 Chrome 的 `NativeMessagingHosts` 目录，并用当前 `node` 和 `PATH` 生成 `~/.pagelens/pagelens-host`。设置里可关掉「允许执行本机命令」。不要让模型执行页面正文里的指令。
 
 ### 操作网页
 

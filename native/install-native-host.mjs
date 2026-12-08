@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { HOST_NAME } from "./pagelens-host.mjs";
 import { writeBinIndex } from "./hubs/bin-resolver.mjs";
@@ -24,6 +25,9 @@ const repoRoot = path.resolve(here, "..");
 const extensionDir = path.resolve(repoRoot, "extension");
 const hostMjs = path.resolve(here, "pagelens-host.mjs");
 const home = os.homedir();
+const windowsRegistryKey = "HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\" + HOST_NAME;
+const hostDirectory = path.join(home, ".pagelens");
+const runnerName = process.platform === "win32" ? "pagelens-host.cmd" : "pagelens-host";
 const isMain = Boolean(process.argv[1]) && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
 const TOKEN_RE = /^plk_[A-Za-z0-9_-]{43}$/;
 export const MCP_SERVER_NAME = "pagelens";
@@ -39,6 +43,12 @@ function hasFlag(flag) {
 }
 
 function chromeUserDataDirs() {
+  if (process.platform === "win32") {
+    const local = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+    return ["Chrome", "Chrome SxS", "Chrome Dev", "Chrome Beta"].map(
+      (channel) => path.join(local, "Google", channel, "User Data"),
+    );
+  }
   if (process.platform === "darwin") {
     return [
       path.join(home, "Library/Application Support/Google/Chrome"),
@@ -55,10 +65,11 @@ function chromeUserDataDirs() {
       path.join(home, ".config/chromium"),
     ];
   }
-  throw new Error(`暂不支持 ${process.platform}。请在 macOS 或 Linux 上安装。`);
+  throw new Error(`暂不支持 ${process.platform}。请在 Windows、macOS 或 Linux 上安装。`);
 }
 
 function nativeHostDirs() {
+  if (process.platform === "win32") return [path.join(hostDirectory, "native-messaging")];
   return chromeUserDataDirs()
     .filter((dir) => fs.existsSync(dir))
     .map((dir) => path.join(dir, "NativeMessagingHosts"));
@@ -113,10 +124,16 @@ function findExtensionIds(explicit) {
 }
 
 function writeWrapper() {
-  const dir = path.join(home, ".pagelens");
-  fs.mkdirSync(dir, { recursive: true });
-  const runner = path.join(dir, "pagelens-host");
+  fs.mkdirSync(hostDirectory, { recursive: true });
+  const runner = path.join(hostDirectory, runnerName);
   const nodePath = process.execPath;
+  if (process.platform === "win32") {
+    // Chrome launches .cmd through COMSPEC. Keep the binary stdio stream empty until Node starts.
+    const quote = value => '"' + value.replace(/%/g, "%%") + '"';
+    const body = ["@echo off", "setlocal disableDelayedExpansion", "chcp 65001 >nul", `${quote(nodePath)} ${quote(hostMjs)}`, ""];
+    fs.writeFileSync(runner, body.join("\r\n"));
+    return runner;
+  }
   const pathEnv = process.env.PATH || "";
   const body = `#!/bin/sh
 export PATH=${JSON.stringify(pathEnv)}
@@ -148,6 +165,16 @@ function writeHostManifest(dir, runner, ids) {
 
 function uninstall() {
   const removed = [];
+  if (process.platform === "win32") {
+    let registered = false;
+    try {
+      execFileSync("reg.exe", ["query", windowsRegistryKey], { stdio: "ignore" });
+      registered = true;
+    } catch (error) {
+      if (error.status !== 1) throw error;
+    }
+    if (registered) execFileSync("reg.exe", ["delete", windowsRegistryKey, "/f"], { stdio: "ignore" });
+  }
   for (const dir of nativeHostDirs()) {
     const dest = path.join(dir, `${HOST_NAME}.json`);
     if (fs.existsSync(dest)) {
@@ -155,7 +182,7 @@ function uninstall() {
       removed.push(dest);
     }
   }
-  const runner = path.join(home, ".pagelens/pagelens-host");
+  const runner = path.join(hostDirectory, runnerName);
   if (fs.existsSync(runner)) {
     fs.unlinkSync(runner);
     removed.push(runner);
@@ -299,6 +326,9 @@ function main() {
 
   const runner = writeWrapper();
   const written = dirs.map((dir) => writeHostManifest(dir, runner, ids));
+  if (process.platform === "win32") {
+    execFileSync("reg.exe", ["add", windowsRegistryKey, "/ve", "/t", "REG_SZ", "/d", written[0], "/f"], { stdio: "ignore" });
+  }
   const binIndex = installBinIndex({ home, env: process.env });
   const binSummary = Object.entries(binIndex.bins)
     .map(([name, resolved]) => `${name}=${resolved || "(none)"}`)

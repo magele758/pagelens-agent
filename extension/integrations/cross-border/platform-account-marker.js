@@ -6,6 +6,10 @@
     (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012');
   if (!allowed || ![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
 
+  const runtime = chrome.runtime;
+  const markerBinding = Symbol.for('pagelens.crossBorder.platformAccountMarker');
+  if (globalThis[markerBinding] === runtime) return;
+
   const currentDocument = document;
   const current = () => document === currentDocument && location.origin === origin && location.pathname === pathname;
   function identify() {
@@ -39,15 +43,17 @@
     }
   }
 
-  chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || message?.type !== 'pl.crossBorder.platform-account-scope' ||
+  runtime.onMessage.addListener((message, sender, respond) => {
+    if (sender.id !== runtime.id || message?.type !== 'pl.crossBorder.platform-account-scope' ||
         message.origin !== origin || message.pathname !== pathname) return false;
     void readScope().then(respond, () => respond(null));
     return true;
   });
 
-  const marker = document.createElement('meta');
+  globalThis[markerBinding] = runtime;
+
+  const marker = document.querySelector('meta[name="pagelens-cross-border-extension"]') ?? document.createElement('meta');
   marker.name = 'pagelens-cross-border-extension';
-  marker.content = chrome.runtime.id;
-  document.head.append(marker);
+  marker.content = runtime.id;
+  if (!marker.isConnected) document.head.append(marker);
 })();

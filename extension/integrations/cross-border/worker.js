@@ -326,6 +326,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       throw error;
     });
     const browserScope = await readWorkbenchScope(sender);
+    if (!browserScope) throw platformAccountError('platform-account-workbench');
     if (!matchesPlatformAccountScope(scope, browserScope))
       throw platformAccountError('platform-account-identity');
 
