@@ -6,6 +6,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { browserFixture } from "../../scripts/bombadil/browser-fixture.mjs";
 import { XHS_LAST_REPORT_KEY } from "../flows/xiaohongshu/runtime.js";
 import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
+import { createSidepanelFlowRelease, FLOW_RELEASE_DEVICE_ID_KEY } from "../lib/flow-release/index.js";
 import { hashPayload } from "../lib/flow-release/verify.js";
 
 const FLOW_ID = "xhs-lead-discovery";
@@ -20,7 +21,15 @@ async function until(check, label) {
   assert.fail(label);
 }
 
-function mount(t, { defaults, request }) {
+const MANAGED_FLOW_IDS = [
+  "product-listing", "campaign-data", "campaign-draft", "voucher-data", "voucher-draft",
+  "temu-pod", "temu-hosted", "temu-product-listing", "temu-product-data", "temu-campaign-data",
+  "temu-campaign-draft", "temu-marketing-data", "temu-order-data", "temu-finance-data",
+  "product-capture", "shein-product-listing", "tiktok-mx-draft", "xhs-lead-discovery",
+  "daily-operations",
+];
+
+function mount(t, { defaults, request, seedDevice = true }) {
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", error => errors.push(error));
   const dom = new JSDOM(html, {
@@ -28,6 +37,7 @@ function mount(t, { defaults, request }) {
     beforeParse(window) {
       Object.assign(window, { TextEncoder, TextDecoder, structuredClone });
       Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
+      if (typeof window.crypto.randomUUID !== "function") window.crypto.randomUUID = () => webcrypto.randomUUID();
       window.HTMLElement.prototype.scrollIntoView = () => {};
       window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
       window.HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -44,7 +54,9 @@ function mount(t, { defaults, request }) {
           set: value => {
             storage = value;
             if (defaults) void storage.local.set({
-              [FLOW_RELEASE_STORAGE_KEYS.config]: { deviceId: "fixture-device", accountSlot: "fixture-slot" },
+              ...(seedDevice ? {
+                [FLOW_RELEASE_STORAGE_KEYS.config]: { deviceId: "fixture-device", accountSlot: "fixture-slot" },
+              } : {}),
               [XHS_LAST_REPORT_KEY]: { leads: [{ userId: "fixture-lead", nickname: "样例用户", tier: "high" }] },
             });
           },
@@ -76,9 +88,9 @@ function mount(t, { defaults, request }) {
   };
 }
 
-async function signedPack(key, version, serial, maxNotes) {
+async function signedPack(key, version, serial, maxNotes, flowId = FLOW_ID) {
   const payload = {
-    flowId: FLOW_ID,
+    flowId,
     implVersion: "1.0.0",
     selectors: { noteCard: ".fixture-note" },
     copy: { templates: ["你好，想进一步交流你的经验。"] },
@@ -111,8 +123,9 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   let pack = await signedPack(privateKey, "1.4.2", 1, 2);
   const flows = [
-    { flow_id: FLOW_ID, decision: "allow", title: "小红书只读试点" },
-    { flow_id: "campaign-data", decision: "deny_shell_too_old" },
+    { flow_id: FLOW_ID, decision: "allow", version: "1.4.2", title: "小红书只读试点" },
+    { flow_id: "campaign-data", decision: "deny_shell_too_old", version: "3.1.0" },
+    { flow_id: "tiktok-mx-draft", decision: "allow", version: "2.0.0", title: "墨西哥商品草稿" },
     { flow_id: "product-listing", decision: "deny_entitlement" },
     { flow_id: "unknown-remote-flow", decision: "allow" },
   ];
@@ -122,12 +135,13 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   let catalogOffline = false;
   let denial = "";
   let tampered = false;
+  let activePack = pack;
   const { byId, catalog, selectPlatform, activateTab, ready } = mount(t, {
     defaults: {
       baseUrl: GATEWAY, enabled: true, channel: "prod",
       trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
     },
-    request(route, body) {
+    async request(route, body) {
       calls.push({ route, body });
       if (route === "catalog") {
         if (catalogOffline) throw new Error("gateway disconnected");
@@ -135,17 +149,21 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
       }
       if (route === "resolve") {
         const [flow] = body.flows;
+        activePack = flow.flow_id === FLOW_ID ? pack : await signedPack(privateKey, "2.0.0", 9, 2, flow.flow_id);
         return Response.json({ flows: [{
           flow_id: flow.flow_id,
           decision: denial || "allow",
-          release: pack.envelope,
-          unchanged: flow.have_sha256 === pack.envelope.contentSha256,
+          release: activePack.envelope,
+          unchanged: flow.have_sha256 === activePack.envelope.contentSha256,
           offline_policy: "fail_closed",
           params_cap: { allowPrefill: true, allowLiveSend: true },
         }] });
       }
       if (route === "payload") {
-        return Response.json({ payload: tampered ? { ...pack.payload, limits: { maxNotes: 9 } } : pack.payload });
+        const payload = tampered && activePack === pack
+          ? { ...pack.payload, limits: { maxNotes: 9 } }
+          : activePack.payload;
+        return Response.json({ payload });
       }
       assert.equal(route, "report");
       return Response.json({ ok: true });
@@ -159,10 +177,13 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
     shell_version: "0.12.1", device_id: "fixture-device", account_slot: "fixture-slot", schema_version_max: 1,
   });
   assert.equal(byId("workflow-catalog-daily").hidden, true);
+  assert.equal(byId("workflow-catalog-status").textContent, "已同步 ai-agent-node · 3 个工作流");
   assert.equal(catalog.querySelector('[data-workflow="product-listing"]'), null);
   assert.equal(catalog.querySelector('[data-workflow="unknown-remote-flow"]'), null);
   const oldShell = catalog.querySelector('[data-workflow="campaign-data"]');
   assert.equal(oldShell.getAttribute("aria-disabled"), "true");
+  assert.equal(oldShell.querySelector(".workflow-feature-version").textContent, "v3.1.0");
+  assert.equal(oldShell.querySelector(".workflow-feature-upgrade").textContent, "需升级壳");
   oldShell.click();
   await until(() => byId("workflow-catalog-status").textContent.includes("升级 ZIP 壳"), "per-flow upgrade message");
   activateTab(19);
@@ -176,8 +197,15 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   selectPlatform("xiaohongshu");
   const pilot = catalog.querySelector(`[data-workflow="${FLOW_ID}"]`);
   assert.equal(pilot.querySelector("strong").textContent, "小红书只读试点");
+  assert.equal(pilot.querySelector(".workflow-feature-version").textContent, "v1.4.2");
+  assert.equal(pilot.querySelector(".workflow-feature-upgrade"), null);
   pilot.click();
   await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-collect").disabled, "signed XHS launch");
+  await until(() => called("report").some(call => call.body.event === "run_ok"), "run_ok receipt");
+  const runOk = called("report").find(call => call.body.event === "run_ok");
+  assert.equal(runOk.body.flow_id, FLOW_ID);
+  assert.equal(runOk.body.detail.version, "1.4.2");
+  assert.equal(runOk.body.detail.contentSha256, pack.envelope.contentSha256);
   assert.equal(called("resolve").length, 1);
   assert.equal(called("payload").length, 1);
   byId("xhs-max-notes").value = "8";
@@ -209,15 +237,28 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   pack = await signedPack(privateKey, "1.5.0", 2, 1);
   tampered = true;
   byId("xhs-collect").click();
-  await until(() => byId("xhs-status").hasAttribute("data-error") && called("report").length === 1
+  await until(() => byId("xhs-status").hasAttribute("data-error")
+    && called("report").some(call => call.body.event === "verify_fail")
     && !byId("xhs-collect").disabled, "tampered update stops collection and reports verification failure");
-  assert.equal(called("report")[0].body.event, "verify_fail");
+  assert.equal(called("report").find(call => call.body.event === "verify_fail").body.event, "verify_fail");
   assert.equal(byId("xhs-max-notes").value, "2");
 
   byId("xhs-close").click();
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open, "catalog before a failed open");
+  selectPlatform("tiktok-shop");
+  catalog.querySelector('[data-workflow="tiktok-mx-draft"]').click();
+  await until(() => called("report").some(call => call.body.event === "run_fail"
+    && call.body.flow_id === "tiktok-mx-draft"), "run_fail receipt");
+  const runFail = called("report").find(call => call.body.event === "run_fail");
+  assert.equal(runFail.body.detail.version, "2.0.0");
+  assert.match(runFail.body.detail.error, /启用 Skill/);
+  assert.match(byId("workflow-catalog-status").textContent, /启用 Skill/);
+  byId("workflow-catalog-close").click();
   shellUpdate = { required: true, latest: "0.13.0" };
   byId("btn-ptc-flow").click();
   await until(() => catalog.open, "reopen catalog after a ZIP upgrade becomes required");
+  selectPlatform("xiaohongshu");
   assert.match(byId("workflow-catalog-status").textContent, /升级 ZIP 壳.*0\.13\.0/u);
   assert.equal(catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).getAttribute("aria-disabled"), "true");
 
@@ -228,4 +269,162 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.match(byId("workflow-catalog-status").textContent, /无法读取远程工作流目录/u);
   assert.equal(catalog.querySelector("[data-workflow]"), null);
   assert.equal(shortcuts.querySelector('[data-workflow="campaign-data"]'), null);
+});
+
+test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workflows", async t => {
+  const denied = new Set();
+  const upgrades = new Set();
+  const calls = [];
+  const { byId, catalog, selectPlatform, ready } = mount(t, {
+    defaults: {
+      baseUrl: GATEWAY, enabled: true, channel: "prod",
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    seedDevice: false,
+    request(route, body) {
+      calls.push({ route, body });
+      assert.notEqual(route, "resolve", "opening the directory must not resolve a payload");
+      if (route === "catalog") {
+        return Response.json({
+          flows: [
+            ...MANAGED_FLOW_IDS.map(id => ({
+              flow_id: id,
+              decision: denied.has(id) ? "deny_entitlement" : upgrades.has(id) ? "deny_shell_too_old" : "allow",
+              version: "1.0.0",
+            })),
+            { flow_id: "unknown-remote-flow", decision: "allow", version: "9.9.9" },
+          ],
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  await until(() => ready() && calls.some(call => call.route === "catalog"), "startup catalog");
+  const deviceId = calls.find(call => call.route === "catalog").body.device_id;
+  assert.match(deviceId, /^pl-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
+  assert.equal(calls.find(call => call.route === "catalog").body.account_slot, "");
+  byId("btn-settings").click();
+  byId("settings-tab-advanced").click();
+  const block = byId("block-flow-release");
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "remote center mode");
+  assert.match(block.querySelector("[data-flow-release=base]").textContent, new RegExp(GATEWAY.replaceAll(".", "\\.")));
+  assert.match(block.querySelector("[data-flow-release=device]").textContent, new RegExp(deviceId));
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 19 个工作流",
+    "all managed workflows synced");
+  assert.equal(byId("workflow-catalog-daily").hidden, false);
+  const seen = new Set();
+  for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu"]) {
+    selectPlatform(platform);
+    const buttons = [...catalog.querySelectorAll("[data-workflow]")];
+    assert.ok(buttons.length, platform);
+    for (const button of buttons) {
+      seen.add(button.dataset.workflow);
+      assert.equal(button.querySelector(".workflow-feature-version").textContent, "v1.0.0");
+      assert.equal(button.querySelector(".workflow-feature-upgrade"), null);
+    }
+  }
+  assert.equal(seen.size, 18);
+  const before = calls.filter(call => call.route === "catalog").length;
+  byId("btn-flow-release-sync").click();
+  await until(() => calls.filter(call => call.route === "catalog").length > before, "manual catalog sync");
+  assert.equal(calls.at(-1).body.device_id, deviceId);
+  await until(() => block.querySelector("[data-flow-release=status]").textContent.includes("19"), "panel sync count");
+  denied.add("product-listing");
+  denied.add("temu-pod");
+  denied.add("daily-operations");
+  upgrades.add("shein-product-listing");
+  byId("workflow-catalog-close").click();
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 16 个工作流",
+    "trimmed remote catalog");
+  assert.equal(byId("workflow-catalog-daily").hidden, true);
+  selectPlatform("shopee");
+  assert.equal(catalog.querySelector('[data-workflow="product-listing"]'), null);
+  selectPlatform("temu");
+  assert.equal(catalog.querySelector('[data-workflow="temu-pod"]'), null);
+  selectPlatform("shein");
+  assert.equal(catalog.querySelector('[data-workflow="shein-product-listing"] .workflow-feature-upgrade').textContent, "需升级壳");
+  assert.equal(catalog.querySelector("[data-workflow=unknown-remote-flow]"), null);
+});
+
+test("packaged defaults stay locked while an empty device id is generated once", { concurrency: false }, async () => {
+  const memory = new Map();
+  const previousChrome = globalThis.chrome;
+  const previousFetch = globalThis.fetch;
+  let catalogPosts = 0;
+  let failReports = false;
+  globalThis.chrome = {
+    runtime: {
+      getURL: path => `https://extension.invalid/${path}`,
+      getManifest: () => ({ version: "0.12.1" }),
+    },
+    storage: {
+      local: {
+        async get(key) {
+          return memory.has(key) ? { [key]: memory.get(key) } : {};
+        },
+        async set(values) {
+          for (const [key, value] of Object.entries(values)) memory.set(key, value);
+        },
+        async remove(key) { memory.delete(key); },
+      },
+    },
+  };
+  globalThis.fetch = async (url, init) => {
+    const href = String(url);
+    if (href.endsWith("/flow-release-defaults.json")) {
+      return Response.json({
+        enabled: true,
+        baseUrl: GATEWAY,
+        trustedPublicKeys: { "zeta-key": "pub", "alpha-key": "pub" },
+      });
+    }
+    if (href.endsWith("/catalog")) {
+      catalogPosts += 1;
+      assert.match(JSON.parse(init.body).device_id, /^pl-/);
+      return Response.json({ ok: true, flows: [] });
+    }
+    if (href.endsWith("/report")) {
+      if (failReports) throw new Error("gateway down");
+      return Response.json({ ok: true });
+    }
+    return new Response(null, { status: 404 });
+  };
+  try {
+    const release = await createSidepanelFlowRelease();
+    const status = await release.getStatus();
+    assert.equal(status.enabled, true);
+    assert.equal(status.lockedByPackagedDefaults, true);
+    assert.equal(status.baseUrl, GATEWAY);
+    assert.match(status.deviceId, /^pl-[0-9a-f-]{36}$/i);
+    assert.deepEqual(status.trustedKeyIds, ["alpha-key", "zeta-key"]);
+    assert.equal(memory.get(FLOW_RELEASE_DEVICE_ID_KEY), status.deviceId);
+    await release.fetchCatalog();
+    const saved = await release.saveConfig({
+      baseUrl: "https://evil.example",
+      enabled: false,
+      trustedPublicKeys: { injected: "nope" },
+      accountSlot: "slot-a",
+      deviceId: "pl-custom-device",
+    });
+    assert.equal(saved.baseUrl, GATEWAY);
+    assert.equal(saved.enabled, true);
+    assert.equal(saved.accountSlot, "slot-a");
+    assert.equal(saved.deviceId, "pl-custom-device");
+    assert.deepEqual(Object.keys(saved.trustedPublicKeys).sort(), ["alpha-key", "zeta-key"]);
+    const again = await (await createSidepanelFlowRelease()).getStatus();
+    assert.equal(again.deviceId, "pl-custom-device");
+    assert.equal(catalogPosts, 1);
+    failReports = true;
+    const reported = await release.reportFlowEvent("run_ok", {
+      flowId: "product-listing",
+      releaseId: "rel-1",
+      detail: { version: "1.0.0", contentSha256: "abc" },
+    });
+    assert.equal(reported.ok, false);
+  } finally {
+    globalThis.chrome = previousChrome;
+    globalThis.fetch = previousFetch;
+  }
 });

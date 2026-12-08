@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { bindShopeeMarketingPanel } from "../flows/shopee/marketing-panel.js";
 import { bindXiaohongshuLeadPanel } from "../flows/xiaohongshu/panel.js";
 import { shortcutsForPage } from "../flows/workflow-context.js";
+import { resetRemoteCatalogSnapshot, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { bindWorkflowCatalog } from "../sidepanel/workflow-catalog.js";
 import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "../sidepanel/workflow-shortcuts.js";
 
@@ -95,6 +96,9 @@ test("selects a platform and opens the requested workflow without running it", a
   };
   byId("btn-ptc-flow").click();
   assert.equal(byId("workflow-catalog-dialog").open, true);
+  assert.equal(document.querySelector(".workflow-feature-version"), null);
+  assert.equal(document.querySelector(".workflow-feature-upgrade"), null);
+  assert.equal(byId("workflow-catalog-status").textContent, "");
   assert.deepEqual([...picker.querySelectorAll("button")].map(button => button.dataset.platform), [
     "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu",
   ]);
@@ -222,6 +226,34 @@ test("opens the Xiaohongshu panel from the catalog and the community shortcut", 
   document.querySelector('#workflow-shortcuts [data-workflow="xhs-lead-discovery"]').click();
   await t.waitFor(() => assert.equal(byId("xhs-lead-dialog").open, true));
   assert.equal(byId("workflow-catalog-dialog").open, false);
+});
+
+test("remote decisions show version badges and a sync line without changing local titles", { concurrency: false }, t => {
+  const { document, byId } = mountCatalog(t);
+  setActiveRemoteCatalogSnapshot({
+    mode: "remote",
+    flows: [
+      { flowId: "product-listing", decision: "allow", version: "1.2.3" },
+      { flowId: "campaign-data", decision: "deny_shell_too_old", version: "1.0.0" },
+      { flowId: "campaign-draft", decision: "deny_entitlement", version: "9.9.9" },
+    ],
+  });
+  t.after(() => resetRemoteCatalogSnapshot());
+  bindWorkflowCatalog({
+    openProductListing: () => true,
+    openMarketing: () => true,
+  });
+  byId("btn-ptc-flow").click();
+  const listing = document.querySelector('[data-workflow="product-listing"]');
+  assert.equal(listing.querySelector("strong").textContent, "商品上架");
+  assert.equal(listing.querySelector(".workflow-feature-version").textContent, "v1.2.3");
+  assert.equal(listing.querySelector(".workflow-feature-upgrade"), null);
+  const campaign = document.querySelector('[data-workflow="campaign-data"]');
+  assert.equal(campaign.querySelector(".workflow-feature-version").textContent, "v1.0.0");
+  assert.equal(campaign.querySelector(".workflow-feature-upgrade").textContent, "需升级壳");
+  assert.equal(document.querySelector('[data-workflow="campaign-draft"]'), null);
+  assert.equal(byId("workflow-catalog-status").textContent, "已同步 ai-agent-node · 2 个工作流");
+  assert.equal(document.querySelectorAll(".workflow-feature-version").length, 2);
 });
 
 test("restores a saved platform when the sidebar starts", t => {

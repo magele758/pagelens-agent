@@ -111,6 +111,7 @@
 }
 
 .workflow-feature {
+  position: relative;
   width: 100%;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
@@ -124,6 +125,35 @@
   background: var(--surface);
   color: var(--ink);
   cursor: pointer;
+}
+
+.workflow-feature-badges {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-end: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.workflow-feature .workflow-feature-version,
+.workflow-feature .workflow-feature-upgrade {
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  line-height: 16px;
+  font-weight: 650;
+}
+
+.workflow-feature .workflow-feature-version {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.workflow-feature .workflow-feature-upgrade {
+  color: var(--danger);
+  background: transparent;
+  border: 1px solid var(--danger);
 }
 
 .workflow-feature::after {
@@ -149,6 +179,9 @@
 }
 
 #workflow-catalog-status:empty { display: none; }
+
+#block-flow-release .hint,
+#block-flow-release .status { overflow-wrap: anywhere; }
 
 .workflow-dialog-actions {
   display: flex;

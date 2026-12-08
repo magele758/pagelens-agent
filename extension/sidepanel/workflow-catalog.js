@@ -41,6 +41,52 @@ function visiblePlatforms() {
   return resolveCatalogPlatforms(workflowPlatforms, getActiveRemoteCatalogSnapshot());
 }
 
+function remoteFlowId(flow) {
+  return String(flow?.flowId ?? flow?.flow_id ?? flow?.id ?? "").trim();
+}
+
+export function countVisibleRemoteFlows(snapshot = getActiveRemoteCatalogSnapshot()) {
+  if (!snapshot || snapshot.mode !== "remote") return 0;
+  const ids = new Set();
+  for (const platform of resolveCatalogPlatforms(workflowPlatforms, snapshot)) {
+    for (const feature of platform.features || []) ids.add(feature.id);
+  }
+  for (const flow of Array.isArray(snapshot.flows) ? snapshot.flows : []) {
+    if (remoteFlowId(flow) !== "daily-operations") continue;
+    const decision = String(flow.decision || "");
+    if (decision === "allow" || decision === "deny_shell_too_old") ids.add("daily-operations");
+  }
+  return ids.size;
+}
+
+function catalogStatusText() {
+  const snapshot = getActiveRemoteCatalogSnapshot();
+  if (!snapshot || snapshot.mode !== "remote") return "";
+  if (snapshot.message) return snapshot.message;
+  return `已同步 ai-agent-node · ${countVisibleRemoteFlows(snapshot)} 个工作流`;
+}
+
+function appendRemoteBadges(button, feature) {
+  const version = String(feature?._remoteDecision?.version || "").trim();
+  const upgrade = Boolean(feature?.upgradeRequired || feature?._remoteDecision?.upgradeRequired);
+  if (!version && !upgrade) return;
+  const badges = document.createElement("span");
+  badges.className = "workflow-feature-badges";
+  if (version) {
+    const badge = document.createElement("span");
+    badge.className = "workflow-feature-version";
+    badge.textContent = /^v/i.test(version) ? version : `v${version}`;
+    badges.append(badge);
+  }
+  if (upgrade) {
+    const tag = document.createElement("span");
+    tag.className = "workflow-feature-upgrade";
+    tag.textContent = "需升级壳";
+    badges.append(tag);
+  }
+  button.append(badges);
+}
+
 export async function launchWorkflowFeature(feature, platform, handlers) {
   if (feature?.upgradeRequired || feature?._remoteDecision?.upgradeRequired) {
     throw new Error(CATALOG_GATE_MESSAGES.upgradeShell);
@@ -106,13 +152,14 @@ export function bindWorkflowCatalog(handlers) {
       button.setAttribute("aria-labelledby", name.id);
       button.setAttribute("aria-describedby", description.id);
       button.append(name, description);
+      appendRemoteBadges(button, feature);
       button.addEventListener("click", () => void choose(feature));
       row.append(button);
       return row;
     }));
     empty.hidden = Boolean(features.length);
     empty.textContent = features.length ? "" : `${current?.name || "当前平台"} 暂无可执行的工作流。`;
-    status.textContent = "";
+    status.textContent = catalogStatusText();
   }
 
   function selectPlatform(item) {
@@ -166,7 +213,7 @@ export function bindWorkflowCatalog(handlers) {
       list.replaceChildren();
       empty.hidden = false;
       empty.textContent = "暂无可执行的工作流。";
-      status.textContent = "";
+      status.textContent = catalogStatusText();
       return;
     }
     selectPlatform(next);

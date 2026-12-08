@@ -142,7 +142,46 @@ function ensureEnterpriseCsp(manifest) {
   assertExtensionPagesCsp(csp.extension_pages);
 }
 
-export function buildEnterpriseManifest(source, { version, manifestKey }) {
+function gatewayHostPermission(baseUrl) {
+  // Chrome 的 host_permissions 不能带端口。origin 会写成 :21006，扩展会直接拒绝加载。
+  // protocol//hostname/* 匹配该主机上的所有端口。
+  const raw = String(baseUrl ?? "").trim();
+  if (!raw) return "";
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  const hostname = String(url.hostname || "");
+  if (!hostname || hostname === "*") return "";
+  const host = hostname.includes(":") ? `[${hostname}]` : hostname;
+  return `${url.protocol}//${host}/*`;
+}
+
+function mergeGatewayHostPermission(manifest, baseUrl) {
+  const pattern = gatewayHostPermission(baseUrl);
+  if (!pattern || pattern === "<all_urls>") return;
+  const current = manifest.host_permissions;
+  if (current == null) {
+    manifest.host_permissions = [pattern];
+    return;
+  }
+  if (!Array.isArray(current)) fail("host_permissions 必须是字符串数组");
+  const merged = [];
+  const seen = new Set();
+  for (const item of current) {
+    const value = String(item);
+    if (seen.has(value)) continue;
+    seen.add(value);
+    merged.push(value);
+  }
+  if (!seen.has(pattern)) merged.push(pattern);
+  manifest.host_permissions = merged;
+}
+
+export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl }) {
   if (!source || typeof source !== "object" || Array.isArray(source)) fail("manifest.json 必须是对象");
   if (source.manifest_version !== 3) fail("企业 ZIP 只打包 Manifest V3");
   const manifest = structuredClone(source);
@@ -151,6 +190,7 @@ export function buildEnterpriseManifest(source, { version, manifestKey }) {
   manifest.key = key.base64;
   manifest.incognito = "not_allowed";
   ensureEnterpriseCsp(manifest);
+  mergeGatewayHostPermission(manifest, baseUrl);
   return {
     manifest,
     extensionId: chromeExtensionIdFromSha256(createHash("sha256").update(key.der).digest()),
@@ -317,16 +357,42 @@ function zipStore(files) {
   return Buffer.concat([...parts, cd, eocd]);
 }
 
-function defaultsDocument({ channel, baseUrl, signingKeys }) {
+function defaultsDocument({ channel, baseUrl, signingKeys, deviceId = "", accountSlot = "" }) {
   return {
-    accountSlot: "",
+    accountSlot,
     allowUnverifiedDev: false,
     baseUrl,
     channel,
-    deviceId: "",
+    deviceId,
     enabled: Boolean(baseUrl),
     trustedPublicKeys: signingKeys,
   };
+}
+
+function resolveUnpackedDir(unpackedDir, { root, extensionDir, output }) {
+  const raw = unpackedDir == null ? "" : String(unpackedDir).trim();
+  if (!raw) return "";
+  const dir = resolve(raw);
+  if (dir === extensionDir || dir.startsWith(`${extensionDir}${sep}`)) {
+    fail("unpackedDir 不能放在 extension/ 里面");
+  }
+  if (dir === root || root.startsWith(`${dir}${sep}`) || extensionDir.startsWith(`${dir}${sep}`)) {
+    fail("unpackedDir 不能包含源码目录");
+  }
+  if (dir === output || dir.startsWith(`${output}${sep}`) || output.startsWith(`${dir}${sep}`)) {
+    fail("unpackedDir 不能与 outDir 重叠");
+  }
+  return dir;
+}
+
+function writeUnpacked(files, destRoot) {
+  rmSync(destRoot, { recursive: true, force: true });
+  mkdirSync(destRoot, { recursive: true });
+  for (const file of files) {
+    const dest = join(destRoot, ...file.name.split("/"));
+    mkdirSync(dirname(dest), { recursive: true });
+    writeFileSync(dest, file.data);
+  }
 }
 
 function releaseMetaDocument({ channel, extensionId, fileName, version, zipSha256, sizeBytes }) {
@@ -355,6 +421,9 @@ export async function buildEnterpriseZip({
   signingKeys,
   versionOverride,
   flowReleaseBaseUrl,
+  unpackedDir,
+  deviceId,
+  accountSlot,
 } = {}) {
   if (!rootDir) fail("rootDir 必填");
   if (!outDir) fail("outDir 必填");
@@ -370,8 +439,14 @@ export async function buildEnterpriseZip({
   const packChannel = assertChannel(channel);
   const keys = normalizeSigningKeys(signingKeys);
   const baseUrl = normalizeBaseUrl(flowReleaseBaseUrl);
-  const writeDefaults = Object.keys(keys).length > 0 || (flowReleaseBaseUrl != null && String(flowReleaseBaseUrl).trim() !== "");
-  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, { version, manifestKey });
+  const packedDeviceId = String(deviceId ?? "").trim();
+  const packedAccountSlot = String(accountSlot ?? "").trim();
+  const unpackedPath = resolveUnpackedDir(unpackedDir, { root, extensionDir, output });
+  const writeDefaults = Object.keys(keys).length > 0
+    || (flowReleaseBaseUrl != null && String(flowReleaseBaseUrl).trim() !== "")
+    || packedDeviceId !== ""
+    || packedAccountSlot !== "";
+  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, { version, manifestKey, baseUrl });
   const fileName = `pagelens-enterprise-${packChannel}-${version}.zip`;
   const staging = join(output, `.staging-${process.pid}-${Date.now()}`);
   mkdirSync(output, { recursive: true });
@@ -383,9 +458,12 @@ export async function buildEnterpriseZip({
         channel: packChannel,
         baseUrl,
         signingKeys: keys,
+        deviceId: packedDeviceId,
+        accountSlot: packedAccountSlot,
       })));
     }
-    const zipBytes = zipStore(collectFiles(staging));
+    const packedFiles = collectFiles(staging);
+    const zipBytes = zipStore(packedFiles);
     const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
     const sizeBytes = zipBytes.length;
     const releaseMeta = releaseMetaDocument({
@@ -400,6 +478,7 @@ export async function buildEnterpriseZip({
     const metaPath = join(output, "release-meta.json");
     writeFileSync(zipPath, zipBytes);
     writeFileSync(metaPath, stableStringify(releaseMeta));
+    if (unpackedPath) writeUnpacked(packedFiles, unpackedPath);
     return {
       zipPath,
       metaPath,
@@ -411,6 +490,7 @@ export async function buildEnterpriseZip({
       channel: packChannel,
       registerPath: SHELL_REGISTER_PATH,
       releaseMeta,
+      unpackedDir: unpackedPath,
     };
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -435,6 +515,9 @@ function parseCli(argv) {
     else if (arg === "--manifest-key") options.manifestKey = takeArg(argv, i, arg), i += 1;
     else if (arg === "--manifest-key-file") options.manifestKey = readFileSync(takeArg(argv, i, arg), "utf8"), i += 1;
     else if (arg === "--base-url") options.flowReleaseBaseUrl = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--device-id") options.deviceId = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--account-slot") options.accountSlot = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--unpacked-dir") options.unpackedDir = takeArg(argv, i, arg), i += 1;
     else if (arg === "--signing-keys") {
       Object.assign(options.signingKeys, normalizeSigningKeys(readJson(takeArg(argv, i, arg))));
       i += 1;
@@ -457,7 +540,10 @@ function printHelp() {
   --out <dir>               输出目录，默认 dist/enterprise
   --version <semver>        覆盖 manifest.version
   --channel <name>          渠道，默认 enterprise
-  --base-url <url>          写入 flow-release-defaults.json
+  --base-url <url>          写入 flow-release-defaults.json，并注入无端口的网关 host_permissions
+  --device-id <id>          写入 flow-release-defaults.json 的 deviceId
+  --account-slot <slot>     写入 flow-release-defaults.json 的 accountSlot
+  --unpacked-dir <dir>      输出与 ZIP 内容一致的解包目录
   --signing-key <kid=b64>   内置验签公钥，可重复
   --signing-keys <file>     公钥表 JSON
   --manifest-key-file <f>   从文件读取 manifest.key
@@ -480,8 +566,12 @@ async function main() {
     signingKeys: options.signingKeys,
     versionOverride: options.versionOverride,
     flowReleaseBaseUrl: options.flowReleaseBaseUrl,
+    unpackedDir: options.unpackedDir,
+    deviceId: options.deviceId,
+    accountSlot: options.accountSlot,
   });
   console.log(`${result.zipPath}`);
+  if (result.unpackedDir) console.log(`unpackedDir=${result.unpackedDir}`);
   console.log(`extensionId=${result.extensionId}`);
   console.log(`zipSha256=${result.zipSha256}`);
   console.log(`sizeBytes=${result.sizeBytes}`);
