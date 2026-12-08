@@ -133,3 +133,20 @@
 #xhs-live-warning { display: grid; gap: 6px; padding: 8px 9px; border-radius: 8px; }
 .xhs-preview ol { margin: 6px 0 0; padding-inline-start: 18px; }
 .xhs-preview li + li { margin-top: 6px; }
+
+#xhs-ai-summary {
+  display: grid;
+  gap: 6px;
+  padding: 8px 9px;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  background: var(--accent-soft);
+  overflow-wrap: anywhere;
+}
+
+#xhs-ai-summary .xhs-badge { background: var(--surface); }
+.xhs-body .xhs-topic.xhs-suggested { border-style: dashed; }
+.xhs-ai-badge { border-color: var(--accent); background: var(--accent-soft); color: var(--ink); }
+.xhs-stage-badge { background: var(--bg); color: var(--muted); }
+.xhs-badge[data-intent="irrelevant"] { border-style: dashed; color: var(--muted); background: var(--bg); text-decoration: line-through; }
+.xhs-lead-insight { padding-inline-start: 8px; border-inline-start: 2px solid var(--accent); color: var(--ink); }

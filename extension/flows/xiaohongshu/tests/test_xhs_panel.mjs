@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { DEFAULT_MESSAGE_TEMPLATES, recordOutreachAttempt, createEmptyLedger, XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
-import { XHS_LAST_REPORT_KEY } from "../runtime.js";
+import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -150,6 +150,7 @@ test("restores the last report and the default dry run calls the real planner wi
         requestedReport = true;
         return { [key]: report };
       }
+      if (key === XHS_MARKETING_GOAL_KEY) return {};
       assert.equal(key, XHS_OUTREACH_LEDGER_KEY);
       return { [key]: createEmptyLedger() };
     },
@@ -292,4 +293,230 @@ test("single-lead dry run displays initial zero-second wait hint", async t => {
   byId("lead-select-0").click();
   byId("run-outreach").click();
   await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预计等待 0 秒（首条）/u));
+});
+
+const aiLeads = [
+  {
+    userId: "ai-high1", nickname: "小米", role: "commenter", tier: "high", intentScore: 90, aiAnalyzed: true,
+    buyerStage: "比价阶段", painPoint: "投放成本高", matchReason: "正在比较获客工具", suggestedAngle: "可以分享我们的试用经验",
+    commentExcerpt: "有没有靠谱的获客工具", intentKeywords: ["获客"],
+  },
+  { userId: "ai-watch", nickname: "路人乙", role: "commenter", tier: "watch", intentScore: 5, aiAnalyzed: true, intentKeywords: [] },
+  {
+    userId: "peer0001", nickname: "同行号", role: "author", tier: "irrelevant", intentScore: 0, aiAnalyzed: true,
+    matchReason: "同行推广", intentKeywords: [],
+  },
+];
+const aiReport = {
+  ok: true, scannedNotes: 6, qualifiedNotes: 3, leads: aiLeads, hotTopics: [], warnings: [], marketingGoal: "卖获客 SaaS",
+  marketSummary: { overview: "用户关注获客成本", topPainPoints: ["投放成本高"], recommendedKeywords: ["获客工具", "私域运营"] },
+};
+
+function memoryStorage(initial = {}) {
+  const data = { ...initial };
+  return {
+    data,
+    async get(key) { return key in data ? { [key]: data[key] } : {}; },
+    async set(key, value) { data[key] = value; },
+  };
+}
+
+test("restores and persists the marketing goal, wires pacing / model toggle / settings into discovery", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage({ [XHS_MARKETING_GOAL_KEY]: "卖获客 SaaS，目标是小微商家" });
+  const settings = { id: "settings" };
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab, storage, getSettings: () => settings,
+    loadReport: async () => null, loadLedger: async () => createEmptyLedger(),
+    discoverLeads: async request => { requests.push(request); return report; },
+  });
+  await open();
+  assert.equal(byId("marketing-goal").value, "卖获客 SaaS，目标是小微商家");
+  assert.equal(byId("use-model").checked, true);
+  assert.equal(byId("pacing").value, "standard");
+  assert.deepEqual([...byId("pacing").options].map(option => option.value), ["relaxed", "standard", "fast"]);
+  assert.match(byId("pacing-hint").textContent, /模拟点击/u);
+
+  change("marketing-goal", "卖 AI 工具；排除同行");
+  byId("marketing-goal").dispatchEvent(new (byId("marketing-goal").ownerDocument.defaultView.Event)("blur"));
+  await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "卖 AI 工具；排除同行"));
+
+  change("pacing", "relaxed");
+  change("use-model", false);
+  change("marketing-goal", "最终目标");
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  const [request] = requests;
+  assert.equal(request.marketingGoal, "最终目标");
+  assert.equal(request.pacing, "relaxed");
+  assert.equal(request.useModel, false);
+  assert.equal(request.getSettings(), settings);
+  assert.equal(request.storage, storage);
+  assert.deepEqual(Object.keys(request.criteria).sort(), ["includeAuthors", "intentKeywords", "maxNotes", "minComments", "minLikes"]);
+  await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "最终目标"));
+});
+
+test("falls back to the saved report goal and tolerates goal storage write failures", async t => {
+  const { byId } = mount(t);
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab, loadReport: async () => aiReport, loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "", saveGoal: async () => { throw new Error("quota"); },
+    discoverLeads: async request => { requests.push(request); return report; },
+  });
+  await open();
+  assert.equal(byId("marketing-goal").value, "卖获客 SaaS");
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  assert.equal(requests[0].marketingGoal, "卖获客 SaaS");
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成/u));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+});
+
+test("AI keyword suggestions work offline while the agent is busy and become hinted topic chips", async t => {
+  const { byId, change } = mount(t);
+  const calls = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: () => assert.fail("suggestions must not touch the page"),
+    isAgentBusy: () => true, getSettings: () => ({ s: 1 }),
+    loadReport: async () => null, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    suggestKeywords: async request => {
+      calls.push(request);
+      return { ok: true, keywords: [{ keyword: "获客工具", intent: "比价", rationale: "买家会搜索工具名" }, { keyword: "私域运营" }] };
+    },
+  });
+  await open();
+  change("marketing-goal", "卖获客 SaaS");
+  change("keywords", "已有词", "input");
+  byId("suggest-keywords").click();
+  await t.waitFor(() => assert.ok(byId("topic-0")));
+  const [call] = calls;
+  assert.equal(call.marketingGoal, "卖获客 SaaS");
+  assert.deepEqual(call.existingKeywords, ["已有词"]);
+  assert.deepEqual(call.hotTopics, []);
+  assert.equal(typeof call.getSettings, "function");
+  assert.ok(call.signal instanceof AbortSignal);
+  const chips = byId("hot-topics").children;
+  assert.equal(chips.length, 2);
+  const hinted = [...chips].find(chip => chip.textContent === "获客工具");
+  assert.match(hinted.title, /比价.*买家会搜索工具名/u);
+  hinted.click();
+  assert.equal(byId("keywords").value, "已有词\n获客工具");
+  assert.match(byId("status").textContent, /2 个建议搜索词/u);
+});
+
+test("AI keyword suggestion failures are shown as errors", async t => {
+  const { byId } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => null, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    suggestKeywords: async () => ({ ok: false, keywords: [], error: "未配置文本模型" }),
+  });
+  await open();
+  byId("suggest-keywords").click();
+  await t.waitFor(() => assert.equal(byId("status").textContent, "未配置文本模型"));
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+});
+
+test("shows the AI market summary, AI lead insight, and switches qualified / irrelevant filters", async t => {
+  const { byId, change } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => aiReport, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+  });
+  await open();
+  assert.equal(byId("ai-summary").hidden, false);
+  assert.match(byId("ai-summary").textContent, /用户关注获客成本.*投放成本高.*获客工具.*私域运营/u);
+  byId("ai-keyword-0").click();
+  byId("ai-keyword-0").click();
+  byId("ai-keyword-1").click();
+  assert.equal(byId("keywords").value, "获客工具\n私域运营");
+
+  assert.equal(byId("intent-filter").value, "qualified");
+  assert.equal(byId("lead-list").children.length, 2);
+  assert.doesNotMatch(byId("lead-list").textContent, /同行号/u);
+  const first = byId("lead-list").children[0];
+  assert.match(first.textContent, /小米.*高意向 · 90 分.*AI 精准.*比价阶段/u);
+  assert.match(first.textContent, /痛点　投放成本高/u);
+  assert.match(first.textContent, /匹配理由　正在比较获客工具/u);
+  assert.match(first.textContent, /建议切入　可以分享我们的试用经验/u);
+  assert.equal(first.querySelector(".xhs-ai-badge")?.textContent, "AI 精准");
+  assert.match(byId("summary").textContent, /潜在用户 2 位.*已排除无关 1 位/su);
+
+  change("intent-filter", "irrelevant");
+  assert.equal(byId("lead-list").children.length, 1);
+  assert.match(byId("lead-list").textContent, /同行号.*无关\/排除/u);
+  assert.equal(byId("lead-list").querySelector('[data-intent="irrelevant"]')?.textContent, "无关/排除 · 0 分");
+  change("intent-filter", "all");
+  assert.equal(byId("lead-list").children.length, 3);
+});
+
+test("heuristic reports without irrelevant leads default to the all filter and hide the AI summary", async t => {
+  const { byId } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => report, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+  });
+  await open();
+  assert.equal(byId("intent-filter").value, "all");
+  assert.equal(byId("ai-summary").hidden, true);
+  assert.doesNotMatch(byId("summary").textContent, /已排除/u);
+  assert.equal(byId("lead-list").querySelector(".xhs-ai-badge"), null);
+  assert.equal(byId("reanalyze").disabled, false);
+});
+
+test("reanalyze runs offline even when the agent is busy and refreshes the report", async t => {
+  const { byId } = mount(t);
+  const calls = [];
+  const settings = { id: "s" };
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: () => assert.fail("reanalyze must never touch Chrome tabs"),
+    isAgentBusy: () => assert.fail("reanalyze must not check agent busy"),
+    getSettings: () => settings,
+    loadReport: async () => report, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "旧目标", saveGoal: async () => "",
+    reanalyzeReport: async request => {
+      calls.push(request);
+      request.onProgress({ batch: 1, batches: 2 });
+      assert.match(byId("status").textContent, /第 1\/2 批/u);
+      return aiReport;
+    },
+  });
+  await open();
+  assert.equal(byId("marketing-goal").value, "旧目标");
+  byId("reanalyze").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /重新分析完成，识别 2 位匹配用户/u));
+  const [call] = calls;
+  assert.equal(call.report, report);
+  assert.equal(call.marketingGoal, "旧目标");
+  assert.equal(call.getSettings(), settings);
+  assert.ok(call.signal instanceof AbortSignal);
+  assert.equal(byId("intent-filter").value, "qualified");
+  assert.match(byId("lead-list").textContent, /AI 精准/u);
+  assert.equal(byId("ai-summary").hidden, false);
+});
+
+test("reanalyze is disabled without a report and stays stoppable", async t => {
+  const { byId } = mount(t);
+  let signal;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => { await gate; return report; },
+    loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    reanalyzeReport: request => new Promise((_, reject) => {
+      ({ signal } = request);
+      signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+    }),
+  });
+  const restoring = open();
+  await t.waitFor(() => assert.ok(byId("reanalyze")));
+  assert.equal(byId("reanalyze").disabled, true);
+  release();
+  await restoring;
+  byId("reanalyze").click();
+  await t.waitFor(() => assert.ok(signal));
+  assert.equal(byId("reanalyze").disabled, true);
+  assert.equal(byId("suggest-keywords").disabled, true);
+  assert.equal(byId("marketing-goal").disabled, true);
+  byId("stop").click();
+  await t.waitFor(() => assert.equal(byId("status").textContent, "已停止。"));
+  assert.equal(byId("reanalyze").disabled, false);
 });

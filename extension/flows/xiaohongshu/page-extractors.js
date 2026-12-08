@@ -171,9 +171,14 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
   };
 }
 
-export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword = "", sort = "general" } = {}) {
+export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword = "", sort = "general", noteId = "", scrollRatio = 0.8 } = {}) {
+  const appliedScrollRatio = (() => {
+    const value = Number(scrollRatio);
+    const ratio = Number.isFinite(value) ? value : 0.8;
+    return Math.min(1.2, Math.max(0.25, ratio));
+  })();
   if (typeof document === "undefined" || !document.querySelector) {
-    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortLabel: "", notes: [], hotTopics: [], warnings: [] };
+    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
   }
   const view = document.defaultView;
   const isVisible = (el) => {
@@ -336,8 +341,12 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   let scrolled = false;
   let sortSelected = false;
   let sortLabel = "";
+  let searchSubmitted = false;
+  let searchInputFound = false;
+  let clicked = false;
+  let clickedNoteId = "";
   if (!riskSignal && action === "scroll") {
-    const delta = view?.innerHeight || 800;
+    const delta = Math.round(appliedScrollRatio * (view?.innerHeight || 800));
     try {
       if (typeof view?.scrollBy === "function") view.scrollBy({ top: delta, left: 0, behavior: "smooth" });
       else throw new Error("no-scrollBy");
@@ -347,7 +356,8 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     }
     const feeds = document.querySelector(".feeds-container, .note-list, main");
     if (feeds && feeds !== document.body && feeds !== document.documentElement) {
-      feeds.scrollTop = Number(feeds.scrollTop || 0) + Number(feeds.clientHeight || delta);
+      const base = Number(feeds.clientHeight) || (view?.innerHeight || 800);
+      feeds.scrollTop = Number(feeds.scrollTop || 0) + Math.round(base * appliedScrollRatio);
     }
     scrolled = true;
   }
@@ -378,6 +388,111 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       warnings.push(`未找到排序控件「${aliases[aliases.length - 1] || sort}」`);
     }
   }
+  if (!riskSignal && action === "submit-search") {
+    const inputSelectors = ["#search-input", "input.search-input", ".search-input input", "header input[type='search']", "header input[type='text']", "input[placeholder*='搜索']"];
+    let input = null;
+    for (const selector of inputSelectors) {
+      input = [...document.querySelectorAll(selector)].find(el => isVisible(el)) || null;
+      if (input) break;
+    }
+    if (input) {
+      searchInputFound = true;
+      try { input.focus?.(); } catch { /* ignore */ }
+      const value = String(keyword || "");
+      const proto = view?.HTMLInputElement?.prototype;
+      const setter = proto ? Object.getOwnPropertyDescriptor(proto, "value")?.set : null;
+      if (setter) setter.call(input, value);
+      else input.value = value;
+      try {
+        const InputEventCtor = view?.InputEvent;
+        if (InputEventCtor) input.dispatchEvent(new InputEventCtor("input", { bubbles: true, data: value, inputType: "insertText" }));
+        else input.dispatchEvent(new view.Event("input", { bubbles: true }));
+      } catch {
+        try { input.dispatchEvent(new view.Event("input", { bubbles: true })); } catch { /* ignore */ }
+      }
+      try { input.dispatchEvent(new view.Event("change", { bubbles: true })); } catch { /* ignore */ }
+      const buttonSelectors = [".search-icon", ".input-button", "button[type='submit']", "[aria-label*='搜索']"];
+      let button = null;
+      for (const selector of buttonSelectors) {
+        button = [...document.querySelectorAll(selector)].find(el => isVisible(el)) || null;
+        if (button) break;
+      }
+      if (button) {
+        try { button.click(); } catch { /* ignore */ }
+        searchSubmitted = true;
+      } else {
+        try {
+          const init = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+          input.dispatchEvent(new view.KeyboardEvent("keydown", init));
+          input.dispatchEvent(new view.KeyboardEvent("keyup", init));
+          searchSubmitted = true;
+        } catch {
+          searchSubmitted = false;
+        }
+      }
+    }
+  }
+  if (!riskSignal && action === "click-note") {
+    const wantedNoteId = String(noteId || "").trim();
+    const cardMatches = (el) => {
+      if (!wantedNoteId || !el) return false;
+      const dataId = el.getAttribute?.("data-note-id") || el.dataset?.noteId || "";
+      if (dataId === wantedNoteId) return true;
+      if (noteIdFromHref(el.getAttribute?.("href") || "") === wantedNoteId) return true;
+      const nestedId = el.querySelector?.("[data-note-id]")?.getAttribute?.("data-note-id") || "";
+      if (nestedId === wantedNoteId) return true;
+      for (const anchor of el.querySelectorAll?.("a[href]") || []) {
+        if (noteIdFromHref(anchor.getAttribute("href") || "") === wantedNoteId) return true;
+      }
+      return false;
+    };
+    const pool = [...document.querySelectorAll("section.note-item, .note-item, [data-note-id]")];
+    let card = pool.find(el => isVisible(el) && cardMatches(el) && !el.parentElement?.closest?.("section.note-item, .note-item, [data-note-id]"));
+    if (!card) card = pool.find(el => isVisible(el) && cardMatches(el));
+    if (!card) {
+      card = [...document.querySelectorAll("a[href]")].find(el => {
+        if (!isVisible(el)) return false;
+        if (el.closest("header, .header, .side-bar, .comment-item, .comments-container")) return false;
+        return noteIdFromHref(el.getAttribute("href") || "") === wantedNoteId;
+      }) || null;
+    }
+    if (card) {
+      const pickers = ["a.cover", ".cover", "a.title", ".title", "img"];
+      let target = null;
+      for (const selector of pickers) {
+        if (typeof card.matches === "function" && card.matches(selector) && isVisible(card)) {
+          target = card;
+          break;
+        }
+        const found = [...(card.querySelectorAll?.(selector) || [])].find(node => isVisible(node));
+        if (found) {
+          target = found;
+          break;
+        }
+      }
+      if (!target) target = card;
+      try { target.scrollIntoView?.({ behavior: "smooth", block: "center" }); } catch { /* ignore */ }
+      const hostLink = target.closest?.("a") || (typeof target.matches === "function" && target.matches("a") ? target : null);
+      if (target.getAttribute?.("target") === "_blank") target.removeAttribute("target");
+      if (hostLink && hostLink.getAttribute?.("target") === "_blank") hostLink.removeAttribute("target");
+      const fire = (type, pointer) => {
+        try {
+          const Ctor = pointer ? (view?.PointerEvent || view?.MouseEvent || view?.Event) : (view?.MouseEvent || view?.Event);
+          target.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view }));
+        } catch { /* ignore */ }
+      };
+      fire("pointerover", true);
+      fire("pointerenter", true);
+      fire("mousemove", false);
+      fire("mousedown", false);
+      fire("mouseup", false);
+      try { target.click(); } catch { /* ignore */ }
+      const hostHref = hostLink?.getAttribute?.("href") || target.getAttribute?.("href") || card.getAttribute?.("href") || "";
+      const hostData = card.getAttribute?.("data-note-id") || card.dataset?.noteId || target.getAttribute?.("data-note-id") || "";
+      clickedNoteId = noteIdFromHref(hostHref) || hostData || wantedNoteId;
+      clicked = true;
+    }
+  }
   const elements = new Set();
   for (const selector of ["section.note-item", ".feeds-container .note-item", ".note-item", "[data-note-id]"]) {
     document.querySelectorAll(selector).forEach(el => elements.add(el));
@@ -389,6 +504,20 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     cards.push(anchor);
   }
   const richness = (note) => (note.title ? 2 : 0) + (String(note.url).includes("xsec_token=") ? 2 : 0) + (note.authorName ? 1 : 0) + (note.likesText ? 1 : 0);
+  const topLevelCards = cards.filter(card => !cards.some(other => other !== card && typeof other.contains === "function" && other.contains(card)));
+  const indexByElement = new Map();
+  let nextCardIndex = 0;
+  for (const card of topLevelCards) {
+    if (!isVisible(card)) continue;
+    indexByElement.set(card, nextCardIndex);
+    nextCardIndex += 1;
+  }
+  const cardIndexOf = (card) => {
+    if (indexByElement.has(card)) return indexByElement.get(card);
+    const ancestor = topLevelCards.find(other => other !== card && typeof other.contains === "function" && other.contains(card));
+    if (ancestor && indexByElement.has(ancestor)) return indexByElement.get(ancestor);
+    return -1;
+  };
   const byId = new Map();
   for (const card of cards) {
     const anchors = card.matches?.("a[href]") ? [card, ...card.querySelectorAll("a[href]")] : [...card.querySelectorAll("a[href]")];
@@ -418,9 +547,14 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       commentsKnown: false,
       coverAlt,
       hashtags,
+      cardIndex: cardIndexOf(card),
+      inDom: true,
     };
     const prev = byId.get(noteId);
-    if (!prev || richness(note) > richness(prev)) byId.set(noteId, note);
+    if (!prev || richness(note) > richness(prev)) {
+      if (prev && prev.cardIndex >= 0 && (note.cardIndex < 0 || prev.cardIndex < note.cardIndex)) note.cardIndex = prev.cardIndex;
+      byId.set(noteId, note);
+    }
   }
   const url = pageUrl();
   const urlMatches = samePage(expectedUrl, url);
@@ -439,17 +573,30 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     loggedIn: Boolean(profile) && !loginButton,
     riskSignal,
     scrolled,
+    scrollRatio: appliedScrollRatio,
+    scrollY: Number(view?.scrollY || document.scrollingElement?.scrollTop || document.documentElement?.scrollTop || 0),
     sortSelected,
     sortLabel,
+    searchSubmitted,
+    searchInputFound,
+    clicked,
+    clickedNoteId,
+    noteId: String(noteId || ""),
+    modalOpen: Boolean(document.querySelector("#noteContainer, .note-detail-mask, .note-container, #detail-title")),
     notes: [...byId.values()],
     hotTopics: collectTopics(),
     warnings,
   };
 }
 
-export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", maxComments = 40 } = {}) {
+export function readXhsNoteDetailAndComments({ expectedUrl, expectedNoteId = "", action = "read", maxComments = 40, scrollRatio = 0.65, target = "auto" } = {}) {
+  const appliedScrollRatio = (() => {
+    const value = Number(scrollRatio);
+    const ratio = Number.isFinite(value) ? value : 0.65;
+    return Math.min(1.2, Math.max(0.25, ratio));
+  })();
   if (typeof document === "undefined" || !document.querySelector) {
-    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, pageType: "other", riskSignal: null, loadedMore: false, scrolledComments: false, expandedComments: 0, note: null, comments: [], hotTopics: [], warnings: [] };
+    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), expectedNoteId: String(expectedNoteId || ""), action, pageType: "other", riskSignal: null, modalOpen: false, imageCount: 0, loadedMore: false, scrolledComments: false, scrolledBody: false, scrollTop: 0, scrollHeight: 0, atBottom: false, swipedImage: false, expandedComments: 0, closed: false, closeMethod: "none", scrollRatio: appliedScrollRatio, note: null, comments: [], hotTopics: [], warnings: [] };
   }
   const view = document.defaultView;
   const isVisible = (el) => {
@@ -534,7 +681,46 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
   const warnings = [];
   const riskSignal = detectRisk();
   let scrolledComments = false;
+  let scrolledBody = false;
   let expandedComments = 0;
+  let swipedImage = false;
+  let closed = false;
+  let closeMethod = "none";
+  let scrollTop = 0;
+  let scrollHeight = 0;
+  let atBottom = false;
+  const noteShells = [...document.querySelectorAll("#noteContainer, .note-container, .note-detail-mask")];
+  const noteShell = noteShells.find(el => !noteShells.some(other => other !== el && other.contains(el))) || noteShells[0] || null;
+  const containerNoteId = String(noteShell?.getAttribute?.("data-note-id") || noteShell?.querySelector?.("[data-note-id]")?.getAttribute?.("data-note-id") || "");
+  const modalBefore = Boolean(document.querySelector("#noteContainer, .note-detail-mask, .note-container, #detail-title"));
+  const imageCount = (() => {
+    const root = noteShell;
+    if (!root) return 0;
+    const slides = [...root.querySelectorAll(".swiper-slide:not(.swiper-slide-duplicate)")];
+    const extras = [...root.querySelectorAll(".note-slider-img, .media-container img, .slider-container img")];
+    const seen = new Set();
+    let count = 0;
+    for (const slide of slides) {
+      if (seen.has(slide)) continue;
+      seen.add(slide);
+      count += 1;
+    }
+    for (const el of extras) {
+      if (!el || seen.has(el) || el.closest?.(".swiper-slide-duplicate")) continue;
+      let covered = false;
+      for (const node of seen) {
+        if (node === el || node.contains?.(el) || el.contains?.(node)) {
+          covered = true;
+          break;
+        }
+      }
+      if (covered) continue;
+      seen.add(el);
+      count += 1;
+    }
+    return count;
+  })();
+  const expandPattern = /展开更多评论|查看更多回复|更多评论|查看更多评论|展开更多回复|条回复/u;
   if (!riskSignal && action === "load-more-comments") {
     const box = document.querySelector(".comments-container, .comments-el, .note-scroller, .list-container");
     if (box) {
@@ -542,12 +728,107 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
       try { box.dispatchEvent(new view.Event("scroll", { bubbles: true })); } catch { /* ignore */ }
       scrolledComments = true;
     }
-    const pattern = /展开更多评论|查看更多回复|更多评论|查看更多评论|展开更多回复|条回复/u;
     for (const button of document.querySelectorAll("button, [role='button'], .show-more, [class*='show-more'], [class*='more']")) {
       const label = textOf(button).replace(/\s+/g, "");
-      if (!pattern.test(label) || !isVisible(button)) continue;
+      if (!expandPattern.test(label) || !isVisible(button)) continue;
       button.click();
       expandedComments += 1;
+    }
+  }
+  if (!riskSignal && action === "read-scroll") {
+    const commentMode = String(target || "auto") === "comments";
+    const selectors = commentMode
+      ? [".comments-container", ".comments-el", ".list-container", ".note-scroller"]
+      : [".note-scroller", ".interaction-container", ".note-content", ".comments-container"];
+    let box = null;
+    for (const selector of selectors) {
+      box = [...document.querySelectorAll(selector)].find(el => isVisible(el)) || null;
+      if (box) break;
+    }
+    if (!box) {
+      for (const selector of selectors) {
+        box = document.querySelector(selector);
+        if (box) break;
+      }
+    }
+    if (box) {
+      const delta = Math.round((Number(box.clientHeight) || 420) * appliedScrollRatio);
+      box.scrollTop = Number(box.scrollTop || 0) + delta;
+      try { box.dispatchEvent(new view.Event("scroll", { bubbles: true })); } catch { /* ignore */ }
+      scrollTop = Number(box.scrollTop || 0);
+      scrollHeight = Number(box.scrollHeight || 0);
+      const client = Number(box.clientHeight || 0);
+      atBottom = scrollHeight > 0 && scrollTop + client >= scrollHeight - 2;
+      if (commentMode) scrolledComments = true;
+      else scrolledBody = true;
+    }
+  }
+  if (!riskSignal && action === "next-image") {
+    const root = noteShell || document.querySelector("#noteContainer, .note-container, .note-detail-mask");
+    const selectors = [".arrow-controller.right", ".swiper-button-next", "[class*='arrow'][class*='right']", "button[aria-label*='下一']"];
+    let arrow = null;
+    if (root) {
+      for (const selector of selectors) {
+        arrow = [...root.querySelectorAll(selector)].find(el => isVisible(el)) || null;
+        if (arrow) break;
+      }
+    }
+    if (arrow) {
+      try { arrow.click(); } catch { /* ignore */ }
+      swipedImage = true;
+    }
+  }
+  if (!riskSignal && action === "expand-one-comment") {
+    for (const button of document.querySelectorAll("button, [role='button'], .show-more, [class*='show-more'], [class*='more']")) {
+      if (expandedComments >= 2) break;
+      const label = textOf(button).replace(/\s+/g, "");
+      if (!expandPattern.test(label) || !isVisible(button)) continue;
+      button.click();
+      expandedComments += 1;
+    }
+  }
+  if (!riskSignal && action === "close-note") {
+    const closeSelectors = [".close-circle", ".close-box", ".note-detail-mask .close", "[class*='close-circle']", "button[aria-label*='关闭']"];
+    let closeButton = null;
+    for (const selector of closeSelectors) {
+      closeButton = [...document.querySelectorAll(selector)].find(el => isVisible(el)) || null;
+      if (closeButton) break;
+    }
+    if (closeButton) {
+      try { closeButton.click(); } catch { /* ignore */ }
+      closed = true;
+      closeMethod = "button";
+    } else {
+      const modalNow = Boolean(document.querySelector("#noteContainer, .note-detail-mask, .note-container, #detail-title"));
+      let escaped = false;
+      if (modalNow && typeof view?.KeyboardEvent === "function") {
+        try {
+          document.dispatchEvent(new view.KeyboardEvent("keydown", {
+            key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true,
+          }));
+          escaped = true;
+        } catch {
+          escaped = false;
+        }
+      }
+      if (escaped) {
+        closed = true;
+        closeMethod = "escape";
+      } else {
+        let path = "/";
+        try { path = new URL(pageUrl(), "https://www.xiaohongshu.com").pathname || "/"; } catch { path = "/"; }
+        const onNotePath = /^\/(?:explore|discovery\/item|search_result)\/[A-Za-z0-9]{4,}/u.test(path);
+        if (onNotePath && typeof view?.history?.back === "function") {
+          try {
+            view.history.back();
+            closed = true;
+            closeMethod = "history-back";
+          } catch {
+            closed = false;
+            closeMethod = "none";
+          }
+        }
+      }
     }
   }
   const url = pageUrl();
@@ -673,8 +954,16 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
     || noCommentsHint
     || (commentsText && parsedCommentCount === 0 && !commentsLoading)
   );
+  const modalOpen = Boolean(document.querySelector("#noteContainer, .note-detail-mask, .note-container, #detail-title"));
+  const expectedId = String(expectedNoteId || "");
+  const urlNoteId = noteIdFromHref(url);
+  const resolvedNoteId = urlNoteId || containerNoteId || (expectedId && (modalBefore || modalOpen || url.includes(expectedId)) ? expectedId : "");
+  let urlMatches = samePage(expectedUrl, url);
+  if (!String(expectedUrl || "") && expectedId) {
+    urlMatches = Boolean(modalBefore || modalOpen || url.includes(expectedId));
+  }
   const note = {
-    noteId: noteIdFromHref(url),
+    noteId: resolvedNoteId,
     url,
     title,
     content,
@@ -689,8 +978,8 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
     commentsText,
     comments: commentsText ? parsedCommentCount : visibleComments.length,
     commentsKnown,
+    imageCount,
   };
-  const urlMatches = samePage(expectedUrl, url);
   if (!urlMatches) warnings.push("当前页面与预期地址不一致");
   if (riskSignal) warnings.push(riskSignal.reason);
   const hotTopics = tagSet.map(topic => ({ topic, count: 1, source: "hashtag" }));
@@ -703,9 +992,19 @@ export function readXhsNoteDetailAndComments({ expectedUrl, action = "read", max
     action,
     pageType: "note",
     riskSignal,
+    modalOpen,
+    imageCount,
     loadedMore: expandedComments > 0,
     scrolledComments,
+    scrolledBody,
+    scrollTop,
+    scrollHeight,
+    atBottom,
+    scrollRatio: appliedScrollRatio,
+    swipedImage,
     expandedComments,
+    closed,
+    closeMethod,
     commentsPending,
     noCommentsHint,
     note,
