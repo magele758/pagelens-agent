@@ -475,7 +475,7 @@ function wire() {
   const openTemuPod = bindTemuPod({ getSettings: loadSettings, onBack });
   const openTemuHosted = bindTemuHosted({ getTargetTab: pickTargetTab, onBack });
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
-    getTargetTab: pickTargetTab, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
+    getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
   });
   const workflowHandlers = {
     openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations,

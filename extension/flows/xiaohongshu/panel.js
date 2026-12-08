@@ -1,6 +1,11 @@
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
 
-const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察" };
+const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
+const PACING_LABELS = {
+  standard: "标准拟人（推荐）",
+  relaxed: "深度慢读（更稳）",
+  fast: "快速浏览",
+};
 const OUTREACH_LABELS = {
   dry_run_ready: "演练可触达",
   scheduled: "已计划",
@@ -23,7 +28,7 @@ function element(tag, text, className) {
   return node;
 }
 
-function panelMarkup(policy, scoring) {
+function panelMarkup(policy, scoring, pacingProfiles) {
   const css = element("link");
   css.rel = "stylesheet";
   css.href = new URL("./panel.css", import.meta.url).href;
@@ -45,11 +50,18 @@ function panelMarkup(policy, scoring) {
     <div class="xhs-body">
       <section aria-labelledby="xhs-collection-title">
         <h3 id="xhs-collection-title">热点话题与高质量笔记采集</h3>
+        <label class="xhs-field">市场获客目标与目标客户画像
+          <textarea id="xhs-marketing-goal" rows="3" maxlength="1000" placeholder="例如：我们卖什么产品或服务；目标买家是谁、有哪些痛点；需要排除的人群（同行、代运营、广告号）" aria-label="市场获客目标与目标客户画像"></textarea>
+        </label>
         <label class="xhs-field">关键词或话题
           <textarea id="xhs-keywords" rows="2" placeholder="AI工具, 独立开发, 效率神器" aria-label="关键词或话题" aria-describedby="xhs-keywords-hint"></textarea>
         </label>
         <p id="xhs-keywords-hint" class="xhs-muted">以逗号或换行分隔。留空时从发现页选取热点。</p>
         <div id="xhs-hot-topics" class="xhs-row" role="group" aria-label="发现页热点话题" hidden></div>
+        <div class="xhs-row">
+          <button id="xhs-fetch-topics" type="button" aria-label="读取当前页热点">读取当前页热点</button>
+          <button id="xhs-suggest-keywords" type="button" aria-label="AI 建议搜索词">AI 建议搜索词</button>
+        </div>
         <div class="xhs-grid">
           <label class="xhs-field">排序
             <select id="xhs-sort" aria-label="排序">
@@ -74,8 +86,14 @@ function panelMarkup(policy, scoring) {
         <label class="xhs-field">意向关键词
           <textarea id="xhs-intent-keywords" rows="2" aria-label="意向关键词"></textarea>
         </label>
+        <label class="xhs-field">阅读节奏
+          <select id="xhs-pacing" aria-label="阅读节奏" aria-describedby="xhs-pacing-hint"></select>
+        </label>
+        <p id="xhs-pacing-hint" class="xhs-muted">当前页模拟点击打开笔记，并按拟人阅读节奏停留、滚动（避免批量直跳链接触发风控）。</p>
+        <label class="xhs-check">
+          <input id="xhs-use-model" type="checkbox" aria-label="启用模型精准分析（按获客目标筛选笔记与潜在客户）">启用模型精准分析（按获客目标筛选笔记与潜在客户）
+        </label>
         <div class="xhs-row">
-          <button id="xhs-fetch-topics" type="button" aria-label="读取当前页热点">读取当前页热点</button>
           <button id="xhs-collect" class="xhs-primary" type="button" aria-label="开始搜索并收集潜在用户">开始搜索并收集潜在用户</button>
           <button id="xhs-stop" type="button" aria-label="停止当前操作" hidden>停止</button>
         </div>
@@ -84,15 +102,19 @@ function panelMarkup(policy, scoring) {
         <h3 id="xhs-results-title">潜在用户列表与导出</h3>
         <p id="xhs-summary" class="xhs-caption"></p>
         <p id="xhs-status" role="status" aria-label="工作流状态"></p>
+        <div id="xhs-ai-summary" role="region" aria-label="AI 市场洞察" hidden></div>
         <div class="xhs-row">
           <label class="xhs-field">意向筛选
             <select id="xhs-intent-filter" aria-label="意向筛选">
+              <option value="qualified">AI 匹配客户（过滤无关）</option>
               <option value="all">全部</option>
               <option value="signaled">有信号（&gt;0分）</option>
               <option value="high">高意向</option>
               <option value="medium">中意向</option>
+              <option value="irrelevant">已排除无关/同行</option>
             </select>
           </label>
+          <button id="xhs-reanalyze" type="button" aria-label="用模型重新分析">用模型重新分析</button>
           <button id="xhs-select-all" type="button" aria-label="全选当前筛选结果">全选</button>
           <button id="xhs-invert-selection" type="button" aria-label="反选当前筛选结果">反选</button>
         </div>
@@ -154,6 +176,13 @@ function panelMarkup(policy, scoring) {
   panel["min-comments"].value = defaults.minComments;
   panel["max-notes"].value = defaults.maxNotes;
   panel["include-authors"].checked = defaults.includeAuthors;
+  panel["use-model"].checked = true;
+  for (const [id, profile] of Object.entries(pacingProfiles)) {
+    const option = element("option", PACING_LABELS[id] || profile?.label || id);
+    option.value = id;
+    panel.pacing.append(option);
+  }
+  panel.pacing.value = "standard";
   panel["intent-keywords"].value = defaults.intentKeywords.join("，");
   panel.templates.value = policy.DEFAULT_MESSAGE_TEMPLATES.join("\n");
   for (const { id, label } of Object.values(policy.XHS_OUTREACH_TIERS)) {
@@ -187,6 +216,10 @@ function leadRow(index, lead, checked, cooldown, onSelect) {
   intent.dataset.intent = lead.tier || "watch";
   identity.append(element("strong", name), element("span", lead.role === "author" ? "作者" : "评论用户", "xhs-badge"), intent);
   if (cooldown) identity.append(element("span", "冷却中", "xhs-badge xhs-warning"));
+  if (lead.aiAnalyzed) {
+    identity.append(element("span", "AI 精准", "xhs-badge xhs-ai-badge"));
+    if (lead.buyerStage) identity.append(element("span", lead.buyerStage, "xhs-badge xhs-stage-badge"));
+  }
   label.append(check, identity);
   row.append(label);
   if (isXiaohongshuNoteUrl(lead.sourceNoteUrl)) {
@@ -202,6 +235,11 @@ function leadRow(index, lead, checked, cooldown, onSelect) {
   }
   if (lead.commentExcerpt) row.append(element("p", lead.commentExcerpt));
   if (lead.intentKeywords?.length) row.append(element("p", `命中意向词　${lead.intentKeywords.join("、")}`, "xhs-muted"));
+  if (lead.aiAnalyzed) {
+    for (const [prefix, value] of [["痛点", lead.painPoint], ["匹配理由", lead.matchReason], ["建议切入", lead.suggestedAngle]]) {
+      if (value) row.append(element("p", `${prefix}　${value}`, "xhs-lead-insight"));
+    }
+  }
   return row;
 }
 
@@ -235,9 +273,10 @@ function showReceipt(target, receipt) {
 }
 
 function connectPanel(deps, policy, scoring) {
-  const { getTargetTab, isAgentBusy, downloadText, onBack, storage,
-    collectTopics, discoverLeads, runOutreach, loadReport, loadLedger } = deps;
-  const { panel: p, dialog } = panelMarkup(policy, scoring);
+  const { getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings,
+    collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
+    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles } = deps;
+  const { panel: p, dialog } = panelMarkup(policy, scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
   const filter = p["intent-filter"];
   const selected = new Set();
@@ -251,12 +290,14 @@ function connectPanel(deps, policy, scoring) {
   const visibleIndices = () => leads().map((_, index) => index)
     .filter(index => {
       if (filter.value === "all") return true;
+      if (filter.value === "qualified") return leads()[index].tier !== "irrelevant";
       if (filter.value === "signaled") return Number(leads()[index].intentScore || 0) > 0;
       return leads()[index].tier === filter.value;
     });
   let report, ledger, working;
   let topics = [];
   let templateErrors = [];
+  const suggestions = new Map();
   let generation = 0;
   let restoring = false;
 
@@ -283,16 +324,19 @@ function connectPanel(deps, policy, scoring) {
   function renderControls() {
     const busy = Boolean(working);
     const unavailable = busy || restoring;
-    p["fetch-topics"].disabled = p.collect.disabled = unavailable;
+    p["fetch-topics"].disabled = p.collect.disabled = p["suggest-keywords"].disabled = unavailable;
+    p.reanalyze.disabled = unavailable || !report;
     p.stop.hidden = !busy;
     p.stop.disabled = busy && working.controller.signal.aborted;
     p["stop-outreach"].hidden = working?.kind !== "outreach";
     p["stop-outreach"].disabled = p.stop.disabled;
-    for (const input of [p.keywords, p.sort, ...numberFields, p["include-authors"], p["intent-keywords"],
-      p["policy-tier"], p.channel, toggle, p.templates, ...p["hot-topics"].children, ...p["lead-list"].querySelectorAll("input")]) {
+    for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
+      p["include-authors"], p["intent-keywords"], p["policy-tier"], p.channel, toggle, p.templates,
+      ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
       input.disabled = busy;
     }
     filter.disabled = busy;
+    p["marketing-goal"].disabled = unavailable;
     const hasVisible = visibleIndices().length > 0;
     p["select-all"].disabled = p["invert-selection"].disabled = busy || !hasVisible;
     p["export-json"].disabled = p["export-csv"].disabled = !report || !downloadText;
@@ -310,8 +354,10 @@ function connectPanel(deps, policy, scoring) {
       return;
     }
     const count = intent => leads().filter(lead => lead.tier === intent).length;
-    p.summary.textContent = `扫描 ${report.scannedNotes ?? 0} 篇 · 入选 ${report.qualifiedNotes ?? 0} 篇 · 潜在用户 ${leads().length} 位\n` +
-      `高意向 ${count("high")} · 中意向 ${count("medium")} · 已选 ${selected.size} 位`;
+    const excluded = count("irrelevant");
+    p.summary.textContent = `扫描 ${report.scannedNotes ?? 0} 篇 · 入选 ${report.qualifiedNotes ?? 0} 篇 · 潜在用户 ${leads().length - excluded} 位\n` +
+      `高意向 ${count("high")} · 中意向 ${count("medium")} · 已选 ${selected.size} 位` +
+      (excluded > 0 ? ` · 已排除无关 ${excluded} 位` : "");
   }
 
   function renderLeads() {
@@ -340,20 +386,61 @@ function connectPanel(deps, policy, scoring) {
       chip.id = `xhs-topic-${index}`;
       chip.type = "button";
       chip.setAttribute("aria-label", `添加热点话题 ${topic}`);
-      chip.addEventListener("click", () => {
-        p.keywords.value = scoring.parseKeywordList([...scoring.parseKeywordList(p.keywords.value), topic]).join("\n");
-        p.keywords.focus();
-      });
+      const hint = suggestions.get(topic.toLowerCase());
+      if (hint) {
+        chip.title = [hint.intent, hint.rationale].filter(Boolean).join("：");
+        chip.classList.add("xhs-suggested");
+      }
+      chip.addEventListener("click", () => addKeyword(topic));
       return chip;
     }));
     container.hidden = !topics.length;
+  }
+
+  function addKeyword(keyword) {
+    p.keywords.value = scoring.parseKeywordList([...scoring.parseKeywordList(p.keywords.value), keyword]).join("\n");
+    p.keywords.focus();
+  }
+
+  function renderAiSummary() {
+    const market = report?.marketSummary;
+    const overview = typeof market?.overview === "string" ? market.overview.trim() : "";
+    const pains = Array.isArray(market?.topPainPoints) ? market.topPainPoints.filter(Boolean) : [];
+    const recommended = Array.isArray(market?.recommendedKeywords) ? market.recommendedKeywords.filter(Boolean) : [];
+    const box = p["ai-summary"];
+    box.hidden = !(overview || pains.length || recommended.length);
+    if (box.hidden) {
+      box.replaceChildren();
+      return;
+    }
+    const nodes = [element("strong", "AI 市场洞察")];
+    if (overview) nodes.push(element("p", overview));
+    if (pains.length) {
+      const row = element("div", "", "xhs-row");
+      row.append(element("span", "高频痛点", "xhs-muted"), ...pains.map(text => element("span", text, "xhs-badge")));
+      nodes.push(row);
+    }
+    if (recommended.length) {
+      const row = element("div", "", "xhs-row");
+      row.append(element("span", "推荐搜索词", "xhs-muted"), ...recommended.map((keyword, index) => {
+        const chip = element("button", String(keyword), "xhs-topic");
+        chip.id = `xhs-ai-keyword-${index}`;
+        chip.type = "button";
+        chip.setAttribute("aria-label", `添加推荐搜索词 ${keyword}`);
+        chip.addEventListener("click", () => addKeyword(String(keyword)));
+        return chip;
+      }));
+      nodes.push(row);
+    }
+    box.replaceChildren(...nodes);
   }
 
   function showReport(value) {
     report = value;
     selected.clear();
     confirm.checked = false;
-    filter.value = "all";
+    filter.value = leads().some(lead => lead.tier === "irrelevant") ? "qualified" : "all";
+    renderAiSummary();
     if (report?.hotTopics?.length) {
       topics = scoring.mergeHotTopics(topics, report.hotTopics);
       renderTopics();
@@ -466,22 +553,95 @@ function connectPanel(deps, policy, scoring) {
         result.ok === false);
     },
   }));
+  async function persistGoal(goal) {
+    try {
+      await saveGoal?.(goal, storage);
+    } catch {
+      // 目标保存失败不影响本次运行
+    }
+  }
+
+  p["marketing-goal"].addEventListener("blur", () => void persistGoal(p["marketing-goal"].value.trim()));
+  p["suggest-keywords"].addEventListener("click", () => {
+    const marketingGoal = p["marketing-goal"].value.trim();
+    const existingKeywords = scoring.parseKeywordList(p.keywords.value);
+    void run({
+      kind: "suggest", needsPage: false,
+      message: "正在让模型建议搜索词…",
+      action: async ({ signal }) => {
+        await persistGoal(marketingGoal);
+        return suggestKeywords({ marketingGoal, hotTopics: topics, existingKeywords, getSettings, signal });
+      },
+      onResult(result) {
+        const added = Array.isArray(result?.keywords) ? result.keywords : [];
+        if (result?.ok === false || !added.length) {
+          status(result?.error || "模型没有给出新的搜索词。", result?.ok === false);
+          return;
+        }
+        for (const item of added) {
+          const keyword = typeof item === "string" ? item : item?.keyword;
+          if (!keyword) continue;
+          suggestions.set(String(keyword).toLowerCase(), {
+            intent: typeof item === "object" ? item.intent : "", rationale: typeof item === "object" ? item.rationale : "",
+          });
+        }
+        topics = scoring.mergeHotTopics(topics, added.map(item => ({
+          topic: typeof item === "string" ? item : item?.keyword, count: 1, source: "AI 建议",
+        })));
+        renderTopics();
+        renderControls();
+        status(`已生成 ${added.length} 个建议搜索词，点击即可加入关键词。`);
+      },
+    });
+  });
+  p.reanalyze.addEventListener("click", () => {
+    if (!report) return;
+    const marketingGoal = p["marketing-goal"].value.trim();
+    const keywords = scoring.parseKeywordList(p.keywords.value);
+    const target = report;
+    void run({
+      kind: "reanalyze", needsPage: false,
+      message: "正在用模型重新分析已采集的笔记与潜在用户…",
+      action: async ({ signal, onProgress }) => {
+        await persistGoal(marketingGoal);
+        return reanalyzeReport({
+          report: target, marketingGoal, keywords, storage, getSettings, signal,
+          onProgress: info => onProgress({
+            message: info?.message || (info?.batch ? `正在分析第 ${info.batch}/${info.batches} 批笔记与线索…` : ""),
+          }),
+        });
+      },
+      onResult(result) {
+        showReport(result);
+        const analysis = result?.aiAnalysis;
+        const message = analysis?.warning || (result?.warnings || []).at(-1) || "";
+        status(`重新分析完成，识别 ${leads().filter(lead => lead.tier !== "irrelevant").length} 位匹配用户。${message}`.trim());
+      },
+    });
+  });
   p.collect.addEventListener("click", () => {
     if (numberFields.some(input => !input.reportValidity())) return;
+    const marketingGoal = p["marketing-goal"].value.trim();
+    const request = {
+      storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
+      marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
+      criteria: {
+        minLikes: p["min-likes"].valueAsNumber, minComments: p["min-comments"].valueAsNumber,
+        maxNotes: p["max-notes"].valueAsNumber, includeAuthors: p["include-authors"].checked,
+        intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
+      },
+    };
     void run({
       kind: "collection",
       message: "正在搜索话题与笔记…",
-      action: request => discoverLeads({
-        ...request, storage, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
-        criteria: {
-          minLikes: p["min-likes"].valueAsNumber, minComments: p["min-comments"].valueAsNumber,
-          maxNotes: p["max-notes"].valueAsNumber, includeAuthors: p["include-authors"].checked,
-          intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
-        },
-      }),
+      action: async runRequest => {
+        await persistGoal(marketingGoal);
+        return discoverLeads({ ...runRequest, ...request });
+      },
       onResult(result) {
         if (result.ok !== false || result.riskSignal || result.leads?.length) showReport(result);
-        const message = result.error || [`采集完成，识别 ${leads().length} 位潜在用户。`, ...(result.warnings || [])].join(" ");
+        const matched = leads().filter(lead => lead.tier !== "irrelevant").length;
+        const message = result.error || [`采集完成，识别 ${matched} 位潜在用户。`, ...(result.warnings || [])].join(" ");
         status(message, result.ok === false);
       },
       onPartial: error => { if (error?.partialReport) showReport(error.partialReport); },
@@ -564,14 +724,22 @@ function connectPanel(deps, policy, scoring) {
     status("");
     preview.hidden = true;
     topics = [];
+    suggestions.clear();
+    p["marketing-goal"].value = "";
     renderTopics();
     showReport(null);
     renderPolicy();
     dialog.showModal();
-    const [saved] = await Promise.allSettled([Promise.resolve().then(() => loadReport(storage)), refreshLedger(current)]);
+    const [saved, , savedGoal] = await Promise.allSettled([
+      Promise.resolve().then(() => loadReport(storage)), refreshLedger(current),
+      Promise.resolve().then(() => loadGoal?.(storage)),
+    ]);
     if (stillOpen(current)) {
       restoring = false;
-      showReport(saved.status === "fulfilled" ? saved.value : null);
+      const savedReport = saved.status === "fulfilled" ? saved.value : null;
+      const goal = savedGoal.status === "fulfilled" && typeof savedGoal.value === "string" ? savedGoal.value.trim() : "";
+      p["marketing-goal"].value = goal || (typeof savedReport?.marketingGoal === "string" ? savedReport.marketingGoal : "");
+      showReport(savedReport);
       if (saved.status === "rejected") status("暂时无法读取上次采集结果。", true);
       renderPolicy();
     }
@@ -586,14 +754,22 @@ export function bindXiaohongshuLeadPanel({
   runOutreach = request => import("./runtime.js").then(module => module.runXhsOutreach(request)),
   loadReport = storage => import("./runtime.js").then(module => module.loadLastXhsReport(storage)),
   loadLedger,
+  getSettings,
+  suggestKeywords = request => import("./runtime.js").then(module => module.suggestXhsKeywords(request)),
+  reanalyzeReport = request => import("./runtime.js").then(module => module.reanalyzeXhsReport(request)),
+  loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
+  saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
     if (!open) {
-      const [policy, scoring] = await Promise.all([import("./outreach-policy.js"), import("./scoring.js")]);
+      const [policy, scoring, pacing] = await Promise.all([
+        import("./outreach-policy.js"), import("./scoring.js"), import("./human-pacing.js"),
+      ]);
       open ??= connectPanel({
-        getTargetTab, isAgentBusy, downloadText, onBack, storage, collectTopics, discoverLeads, runOutreach,
+        getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads, runOutreach,
         loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
+        suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
       }, policy, scoring);
     }
     return open();

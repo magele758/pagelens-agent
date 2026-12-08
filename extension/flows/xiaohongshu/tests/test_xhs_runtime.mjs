@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import {
   XHS_LAST_REPORT_KEY,
+  XHS_MARKETING_GOAL_KEY,
+  XHS_PACING_PROFILES,
   loadLastXhsReport,
+  loadMarketingGoal,
   saveLastXhsReport,
+  saveMarketingGoal,
   collectXhsHotTopics,
+  reanalyzeXhsReport,
   runXhsLeadDiscovery,
   runXhsOutreach,
+  suggestXhsKeywords,
 } from "../runtime.js";
 import { XHS_ORIGIN, XHS_EXPLORE_URL, buildSearchUrl } from "../routes.js";
 import { XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
@@ -115,6 +121,8 @@ function createWorld(world = {}) {
     maxInFlight: 0,
     scrollIndex: {},
     navigations: [],
+    modal: null,
+    closeAttempts: 0,
   };
   const go = (url) => {
     state.tab = { ...state.tab, url, status: "complete" };
@@ -138,7 +146,65 @@ function createWorld(world = {}) {
     if (args.action === "scroll") state.scrollIndex[kw] = (state.scrollIndex[kw] || 0) + 1;
     const rounds = Math.min(state.scrollIndex[kw] || 0, (data.scrolls || []).length);
     const notes = [...(data.notes || []), ...(data.scrolls || []).slice(0, rounds).flat()];
-    return { ok: !data.risk, url, urlMatches: true, loggedIn: true, riskSignal: data.risk || null, notes, hotTopics: data.hotTopics || [], warnings: [], scrolled: args.action === "scroll" };
+    return {
+      ok: !data.risk,
+      url,
+      urlMatches: true,
+      loggedIn: true,
+      riskSignal: data.risk || null,
+      notes,
+      hotTopics: data.hotTopics || [],
+      warnings: [],
+      scrolled: args.action === "scroll",
+      scrollRatio: args.scrollRatio,
+      searchSubmitted: false,
+      clicked: false,
+      modalOpen: Boolean(state.modal),
+      keyword: kw,
+      sort: args.sort || "general",
+    };
+  };
+  const detailPayload = (arg) => {
+    const id = state.modal?.noteId || String(arg.expectedNoteId || "");
+    const delay = Number(world.modalMountReads) || 0;
+    if (!state.modal) state.modal = { noteId: id, polls: delay };
+    if (arg.action !== "close-note" && state.modal.polls < delay) {
+      state.modal.polls += 1;
+      return {
+        ok: false, urlMatches: false, modalOpen: false, riskSignal: null, note: null, comments: [],
+        hotTopics: [], warnings: [], action: arg.action, expandedComments: 0, swipedImage: false, closed: false,
+      };
+    }
+    const raw = world.details?.[id];
+    const data = typeof raw === "function" ? raw(arg, state) : raw;
+    if (data?.risk) {
+      return {
+        ok: false, urlMatches: true, modalOpen: true, riskSignal: data.risk, note: null, comments: [],
+        hotTopics: [], warnings: [], action: arg.action,
+      };
+    }
+    const body = data
+      ? { ok: true, urlMatches: true, riskSignal: null, url: state.tab.url, modalOpen: true, imageCount: data.imageCount || data.note?.imageCount || 0, ...data }
+      : { ok: false, urlMatches: true, modalOpen: true, riskSignal: null, note: null, comments: [], hotTopics: [], warnings: [] };
+    if (arg.action === "close-note") {
+      state.closeAttempts += 1;
+      const sticky = world.stickyClose === true && state.closeAttempts === 1;
+      if (!sticky) state.modal = null;
+      return { ...body, modalOpen: sticky, closed: !sticky, closeMethod: sticky ? "none" : "button", action: "close-note" };
+    }
+    if (arg.action === "next-image") return { ...body, swipedImage: true, modalOpen: true, action: "next-image" };
+    if (arg.action === "expand-one-comment") return { ...body, expandedComments: 1, modalOpen: true, action: "expand-one-comment" };
+    if (arg.action === "read-scroll") {
+      return {
+        ...body,
+        modalOpen: true,
+        scrolledBody: arg.target !== "comments",
+        scrolledComments: arg.target === "comments",
+        scrollRatio: arg.scrollRatio,
+        action: "read-scroll",
+      };
+    }
+    return { ...body, modalOpen: true, action: arg.action || "read" };
   };
   const scripting = {
     async executeScript({ target, func, args }) {
@@ -153,14 +219,27 @@ function createWorld(world = {}) {
         if (func.name === "inspectXhsPageStatus") {
           result = { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: world.inspectRisk || null, hotTopics: world.explore?.hotTopics || [], warnings: [], pageType: "explore" };
         } else if (func.name === "readXhsSearchAndTopics") {
-          result = searchView(arg);
+          if (arg.action === "submit-search") {
+            const href = buildSearchUrl(arg.keyword || "", { sort: arg.sort || "general" });
+            state.tab = { ...state.tab, url: href, status: "complete" };
+            state.modal = null;
+            result = { ...searchView({ ...arg, action: "read" }), action: "submit-search", searchSubmitted: true, searchInputFound: true, clicked: false, modalOpen: false };
+          } else if (arg.action === "select-sort") {
+            result = { ...searchView(arg), action: "select-sort", sortSelected: true, sortLabel: String(arg.sort || "") };
+          } else if (arg.action === "click-note") {
+            const id = String(arg.noteId || "");
+            const miss = !id || (Array.isArray(world.failClicks) && world.failClicks.includes(id));
+            const view = searchView(arg);
+            if (miss) result = { ...view, action: "click-note", clicked: false, clickedNoteId: "", modalOpen: Boolean(state.modal) };
+            else {
+              state.modal = { noteId: id, polls: 0 };
+              result = { ...view, action: "click-note", clicked: true, clickedNoteId: id, modalOpen: false };
+            }
+          } else {
+            result = searchView(arg);
+          }
         } else if (func.name === "readXhsNoteDetailAndComments") {
-          const id = new URL(state.tab.url).pathname.split("/").pop();
-          const raw = world.details?.[id];
-          const data = typeof raw === "function" ? raw(arg, state) : raw;
-          if (!data) result = { ok: false, urlMatches: true, riskSignal: null, note: null, comments: [], hotTopics: [], warnings: [] };
-          else if (data.risk) result = { ok: false, urlMatches: true, riskSignal: data.risk, note: null, comments: [], hotTopics: [], warnings: [] };
-          else result = { ok: true, urlMatches: true, riskSignal: null, url: state.tab.url, ...data };
+          result = detailPayload(arg);
         } else if (func.name === "executeXhsOutreachAction") {
           result = world.outreach ? world.outreach(arg, state) : { ok: true, sent: arg.mode === "send", prefilled: true, riskSignal: null, warnings: [] };
         } else {
@@ -324,26 +403,31 @@ await test("runXhsLeadDiscovery: 多关键词搜索+滚动+筛选+评论线索�
   assert.ok(ids.includes("userAAAA1") && ids.includes("userCCCC3") && ids.includes("userDDDD4"));
   assert.equal(report.leads[0].intentScore >= report.leads.at(-1).intentScore, true);
   assert.equal(report.leads.find(l => l.userId === "userAAAA1").sourceNoteId, "n1");
+  assert.equal(report.browsingMode, "in_page_click");
+  assert.equal(report.pacing, "standard");
+  assert.ok(report.details.every(item => item.url.includes("xsec_token=TOK")));
 
-  // 导航：先搜索页，再依次打开带 xsec_token 的笔记，且复用同一标签页
+  // 搜索可以导航进入，笔记只能页内点击，禁止跳进 /explore/<id>
   assert.ok(state.navigations.includes(buildSearchUrl("护肤", { sort: "hot" })));
-  assert.ok(state.navigations.includes(buildSearchUrl("穿搭", { sort: "hot" })));
-  const noteNavs = state.navigations.filter(u => u.includes("/explore/"));
-  assert.equal(noteNavs.length, 3);
-  assert.ok(noteNavs.every(u => u.includes("xsec_token=TOK")));
+  assert.equal(state.navigations.filter(u => /\/explore\/[A-Za-z0-9]+/u.test(u)).length, 0);
+  assert.ok(state.scripts.some(s => s.arg.action === "submit-search" && s.arg.keyword === "穿搭"));
+  assert.ok(state.scripts.some(s => s.arg.action === "select-sort" && s.arg.sort === "hot"));
+  const clicks = state.scripts.filter(s => s.arg.action === "click-note").map(s => s.arg.noteId);
+  assert.deepEqual(clicks, ["n1", "n3", "n4"]);
+  assert.ok(state.scripts.some(s => s.arg.action === "read-scroll"));
+  assert.ok(state.scripts.some(s => s.arg.action === "close-note"));
   assert.equal(state.created.length + state.updated.length, state.navigations.length);
   assert.equal(state.created.length, 1, "仅首次新开标签，其余复用同一标签页");
   assert.equal(state.maxInFlight, 1, "同源脚本注入严格串行");
-  assert.ok(state.scripts.some(s => s.arg.action === "scroll"));
+  assert.ok(state.scripts.some(s => s.arg.action === "scroll" && s.arg.scrollRatio > 0));
 
-  // 拟人等待：每次翻页/打开笔记之间 1200–2800ms
   const human = sleeps.filter(ms => ms >= 1200);
   assert.ok(human.length >= 5);
-  assert.ok(human.every(ms => ms >= 1200 && ms <= 2800));
+  assert.ok(human.some(ms => ms >= XHS_PACING_PROFILES.standard.noteOpenSettleMs[0]));
 
   // 进度与持久化
   const stages = new Set(progress.map(p => p.stage));
-  for (const stage of ["search", "filter", "detail", "leads", "done"]) assert.ok(stages.has(stage), stage);
+  for (const stage of ["search", "filter", "detail", "reading", "leads", "analyze", "done"]) assert.ok(stages.has(stage), stage);
   assert.equal(progress.at(-1).leadsCount, report.leads.length);
   assert.ok(progress.every(p => ["scannedNotes", "qualifiedNotes", "leadsCount", "current", "total", "message"].every(k => k in p)));
   assert.equal((await loadLastXhsReport(storage)).leads.length, report.leads.length);
@@ -391,7 +475,8 @@ await test("runXhsLeadDiscovery: 搜索阶段登录墙立即熔断，不再继�
   assert.deepEqual(pacer.calls.signals.map(s => s[0]), [XHS_ORIGIN]);
   assert.equal(pacer.calls.signals[0][1].kind, "login");
   assert.ok(!state.navigations.includes(buildSearchUrl("旅行")), "熔断后不再访问后续关键词");
-  assert.equal(state.navigations.filter(u => u.includes("/explore/")).length, 0);
+  assert.equal(state.navigations.filter(u => /\/explore\/[A-Za-z0-9]+/u.test(u)).length, 0);
+  assert.ok(!state.scripts.some(s => s.arg.action === "click-note" && s.arg.keyword === "旅行"));
   assert.equal((await loadLastXhsReport(storage)).riskSignal.kind, "login");
 });
 
@@ -408,8 +493,9 @@ await test("runXhsLeadDiscovery: 详情阶段验证码熔断，保留已完成�
   assert.ok(!report.leads.some(l => l.userId === "userCCCC3"));
   assert.equal(report.summary.halted, true);
   assert.equal(pacer.calls.signals.length, 1);
-  const noteNavs = state.navigations.filter(u => u.includes("/explore/"));
-  assert.equal(noteNavs.length, 2, "n3 熔断后不再打开其它笔记");
+  assert.equal(state.navigations.filter(u => /\/explore\/[A-Za-z0-9]+/u.test(u)).length, 0);
+  assert.deepEqual(state.scripts.filter(s => s.arg.action === "click-note").map(s => s.arg.noteId), ["n1", "n3"]);
+  assert.equal(report.aiAnalysis, undefined, "熔断后不再调用模型");
 });
 
 await test("runXhsLeadDiscovery: 真实 pacer 熔断后再次运行不发起任何请求", async () => {
@@ -666,6 +752,225 @@ await test("runXhsLeadDiscovery: 熔断重试（0 扫描）不覆盖上次有效
   assert.equal(report.summary.halted, true);
   const stored = await loadLastXhsReport(storage);
   assert.deepEqual(stored.leads.map(l => l.userId), ["prev1"], "0 扫描熔断不应覆盖已有线索");
+});
+
+await test("runXhsLeadDiscovery: 页内阅读计划、翻图、展开评论、微休息和可变滚动", async () => {
+  const world = GOOD_WORLD();
+  const rich = detailFor("n1", [comment("userAAAA1", "小王", "求链接".repeat(120)), COMMENTS_A[1]], { imageCount: 3 });
+  rich.note = { ...rich.note, comments: 8, imageCount: 3, content: "文".repeat(1500) };
+  world.details.n1 = rich;
+  world.stickyClose = true;
+  let rolls = 0;
+  const { opts, state, sleeps } = harness(world);
+  const progress = [];
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    random: () => {
+      rolls += 1;
+      return (rolls % 5) * 0.2;
+    },
+    pacing: { id: "standard", microBreakEveryNotes: [1, 1] },
+    useModel: false,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤", "穿搭"],
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 5, maxScrollRounds: 2 },
+    onProgress: (event) => progress.push(event),
+  });
+  assert.equal(report.ok, true);
+  assert.equal(state.navigations.filter(url => /\/explore\/[A-Za-z0-9]+/u.test(url)).length, 0);
+  assert.ok(state.scripts.some(script => script.arg.action === "next-image"));
+  assert.ok(state.scripts.some(script => script.arg.action === "expand-one-comment"));
+  assert.ok(state.scripts.some(script => script.arg.action === "read-scroll" && script.arg.target === "body"));
+  assert.ok(state.scripts.some(script => script.arg.action === "read-scroll" && script.arg.target === "comments"));
+  const closes = state.scripts.filter(script => script.arg.action === "close-note");
+  const clicks = state.scripts.filter(script => script.arg.action === "click-note");
+  assert.ok(closes.length > clicks.length, "弹层未关上时会再关一次");
+  const ratios = state.scripts.filter(script => script.arg.action === "scroll").map(script => script.arg.scrollRatio);
+  assert.ok(ratios.length >= 2);
+  assert.ok(new Set(ratios).size >= 2, `scroll ratios ${ratios.join(",")}`);
+  assert.ok(progress.some(event => event.stage === "rest" && event.message.includes("模拟真人阅读间隙")));
+  assert.ok(sleeps.some(ms => ms >= 1000));
+  assert.equal(report.details[0].content.length, 1200);
+  assert.equal(report.details[0].comments[0].text.length, 300);
+});
+
+await test("runXhsLeadDiscovery: 弹层晚挂载时继续轮询，点击失败不跳转笔记地址", async () => {
+  const delayed = GOOD_WORLD();
+  delayed.modalMountReads = 2;
+  delayed.search = { 护肤: { notes: [note("n1", "护肤好物", 900)], hotTopics: [] } };
+  delayed.details = { n1: detailFor("n1", COMMENTS_A) };
+  const late = harness(delayed);
+  const report = await runXhsLeadDiscovery({
+    ...late.opts, useModel: false, pacer: spyPacer(), keywords: ["护肤"], storage: chromeStorage(),
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(report.ok, true);
+  assert.ok(report.leads.some(lead => lead.userId === "userAAAA1"));
+  const reads = late.state.scripts.filter(script => script.name === "readXhsNoteDetailAndComments" && script.arg.action === "read");
+  assert.ok(reads.length >= 3, "前两次弹层未出现时不能结束轮询");
+
+  const missed = GOOD_WORLD();
+  missed.failClicks = ["n1"];
+  missed.search = { 护肤: { notes: [note("n1", "护肤好物", 900)], hotTopics: [] } };
+  missed.details = { n1: detailFor("n1", COMMENTS_A) };
+  const fail = harness(missed);
+  const skipped = await runXhsLeadDiscovery({
+    ...fail.opts, useModel: false, pacer: spyPacer(), keywords: ["护肤"], storage: chromeStorage(),
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(skipped.details.length, 0);
+  assert.ok(skipped.warnings.some(warning => warning.includes("未能在页面内打开")));
+  assert.equal(fail.state.navigations.filter(url => /\/explore\/[A-Za-z0-9]+/u.test(url)).length, 0);
+});
+
+await test("runXhsLeadDiscovery: 模型初筛跳过无关笔记，深析写入市场摘要；失败时保留规则分", async () => {
+  const complete = async ({ messages }) => {
+    const text = JSON.stringify(messages);
+    if (text.includes("信息流初筛")) {
+      return JSON.stringify({
+        decisions: [
+          { noteId: "n1", shouldOpen: true, relevanceScore: 91, category: "需求", reason: "有购买问句" },
+          { noteId: "n3", shouldOpen: false, relevanceScore: 3, category: "无关", reason: "和获客目标无关" },
+          { noteId: "n4", shouldOpen: true, relevanceScore: 72, category: "需求", reason: "求链接" },
+        ],
+      });
+    }
+    return JSON.stringify({
+      noteInsights: [{ noteId: "n1", relevanceScore: 86, category: "需求", summary: "评论在问价格和链接", worthReading: true }],
+      leads: [
+        { leadKey: "userAAAA1", qualified: true, fitScore: 93, tier: "high", buyerStage: "比较", painPoint: "不会选", matchReason: "直接询价", recommendedChannel: "comment_reply", suggestedAngle: "可以先看成分再决定" },
+        { leadKey: "userDDDD4", qualified: false, fitScore: 9, tier: "irrelevant", buyerStage: "", painPoint: "", matchReason: "和目标无关", recommendedChannel: "skip", suggestedAngle: "加微信私聊" },
+      ],
+      marketInsight: { overview: "购买问句集中在价格和链接", topPainPoints: ["不会选"], recommendedKeywords: ["温和护肤"] },
+    });
+  };
+  const { opts, state } = harness(GOOD_WORLD());
+  const storage = chromeStorage();
+  const report = await runXhsLeadDiscovery({
+    ...opts, pacer: spyPacer(), storage, complete, marketingGoal: "找护肤购买意向",
+    keywords: ["护肤", "穿搭"], sort: "general",
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 5, maxScrollRounds: 2 },
+  });
+  assert.deepEqual(state.scripts.filter(script => script.arg.action === "click-note").map(script => script.arg.noteId), ["n1", "n4"]);
+  assert.equal(state.navigations.filter(url => /\/explore\/[A-Za-z0-9]+/u.test(url)).length, 0);
+  assert.equal(report.marketSummary.overview, "购买问句集中在价格和链接");
+  assert.equal(report.marketingGoal, "找护肤购买意向");
+  assert.equal(report.aiAnalysis.status, "complete");
+  const buyer = report.leads.find(lead => lead.userId === "userAAAA1");
+  assert.equal(buyer.tier, "high");
+  assert.equal(buyer.intentScore, 93);
+  assert.equal(buyer.scoreSource, "ai");
+  assert.equal(buyer.suggestedAngle, "可以先看成分再决定");
+  const noise = report.leads.find(lead => lead.userId === "userDDDD4");
+  assert.equal(noise.tier, "irrelevant");
+  assert.equal(noise.suggestedAngle, "");
+  assert.equal(report.summary.qualifiedLeads >= 1, true);
+  assert.equal(report.summary.irrelevantLeads >= 1, true);
+  assert.equal(report.notes.find(item => item.noteId === "n1").aiScreening.shouldOpen, true);
+  const stored = await loadLastXhsReport(storage);
+  assert.ok(stored.details.some(item => item.noteId === "n1" && item.url.includes("xsec_token=")));
+  assert.ok(stored.details.every(item => String(item.content || "").length <= 1200));
+  assert.ok(stored.details.every(item => (item.comments || []).every(entry => String(entry.text || "").length <= 300)));
+
+  const failing = harness({
+    search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+    details: { n1: detailFor("n1", COMMENTS_A) },
+  });
+  let calls = 0;
+  const fallback = await runXhsLeadDiscovery({
+    ...failing.opts, pacer: spyPacer(), storage: chromeStorage(), keywords: ["护肤"],
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    complete: async () => { calls += 1; throw new Error("模型超时"); },
+  });
+  assert.ok(calls >= 1);
+  assert.equal(fallback.ok, true);
+  assert.equal(fallback.aiAnalysis.status, "failed");
+  assert.ok(fallback.leads.some(lead => lead.userId === "userAAAA1" && lead.scoreSource !== "ai"));
+  assert.ok(fallback.warnings.some(warning => warning.includes("失败")));
+
+  const quiet = harness(GOOD_WORLD());
+  let skippedCalls = 0;
+  const withoutModel = await runXhsLeadDiscovery({
+    ...quiet.opts, pacer: spyPacer(), useModel: false, keywords: ["穿搭"],
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    complete: async () => { skippedCalls += 1; return "{}"; },
+  });
+  assert.equal(skippedCalls, 0);
+  assert.equal(withoutModel.aiAnalysis, undefined);
+  assert.equal(withoutModel.ok, true);
+});
+
+await test("reanalyzeXhsReport 与关键词建议不访问标签页", async () => {
+  const calls = [];
+  const previous = globalThis.chrome;
+  globalThis.chrome = {
+    tabs: {
+      create() { calls.push("tabs"); },
+      update() { calls.push("tabs"); },
+      get() { calls.push("tabs"); },
+    },
+    scripting: { executeScript() { calls.push("script"); } },
+    storage: { local: { get() { calls.push("storage"); }, set() { calls.push("storage"); } } },
+  };
+  try {
+    const source = {
+      platform: "xiaohongshu",
+      keywords: ["护肤"],
+      leads: [{ userId: "userAAAA1", nickname: "小王", role: "commenter", intentScore: 40, tier: "medium", sourceNoteId: "n1", commentExcerpt: "多少钱" }],
+      details: [{ noteId: "n1", title: "防晒", content: "正文", url: `${XHS_ORIGIN}/explore/n1?xsec_token=TOK`, comments: [{ text: "多少钱", userId: "userAAAA1", nickname: "小王" }] }],
+      summary: { totalLeads: 1 },
+      warnings: [],
+    };
+    const storage = chromeStorage();
+    const next = await reanalyzeXhsReport({
+      report: source,
+      marketingGoal: "找防晒购买意向",
+      storage,
+      complete: async () => JSON.stringify({
+        noteInsights: [{ noteId: "n1", relevanceScore: 77, category: "需求", summary: "有询价", worthReading: true }],
+        leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", recommendedChannel: "comment_reply", suggestedAngle: "可以先对比两款" }],
+        marketInsight: { overview: "价格敏感", topPainPoints: ["价格"], recommendedKeywords: ["平价防晒"] },
+      }),
+    });
+    assert.equal(source.leads[0].tier, "medium");
+    assert.equal(next.leads[0].tier, "high");
+    assert.equal(next.leads[0].intentScore, 88);
+    assert.equal(next.marketSummary.overview, "价格敏感");
+    assert.equal(next.marketingGoal, "找防晒购买意向");
+    assert.ok(Date.parse(next.analyzedAt) > 0);
+    assert.equal(next.summary.highIntent, 1);
+    assert.equal((await loadLastXhsReport(storage)).aiAnalysis.status, "complete");
+    const suggested = await suggestXhsKeywords({
+      marketingGoal: "找防晒",
+      hotTopics: ["防晒"],
+      complete: async () => JSON.stringify({ keywords: [{ keyword: "敏感肌防晒", intent: "购买", rationale: "痛点明确" }] }),
+    });
+    assert.equal(suggested.ok, true);
+    assert.equal(suggested.keywords[0].keyword, "敏感肌防晒");
+    assert.deepEqual(calls, []);
+    await assert.rejects(() => reanalyzeXhsReport({ report: { leads: [] } }), /无法重新分析/);
+    const goalStore = chromeStorage();
+    assert.equal(await saveMarketingGoal("  找温和防晒  ", goalStore), "找温和防晒");
+    assert.equal(goalStore.bag[XHS_MARKETING_GOAL_KEY], "找温和防晒");
+    assert.equal(await loadMarketingGoal(goalStore), "找温和防晒");
+  } finally {
+    globalThis.chrome = previous;
+  }
+});
+
+await test("runXhsLeadDiscovery: 搜索阶段熔断不再请求模型", async () => {
+  const world = GOOD_WORLD();
+  world.search.护肤.risk = CAPTCHA;
+  const { opts } = harness(world);
+  let calls = 0;
+  const report = await runXhsLeadDiscovery({
+    ...opts, pacer: spyPacer(), keywords: ["护肤"], storage: chromeStorage(),
+    complete: async () => { calls += 1; return "{}"; },
+  });
+  assert.equal(report.riskSignal.kind, "captcha");
+  assert.equal(report.summary.halted, true);
+  assert.equal(calls, 0);
 });
 
 console.log(`\n${passed} tests passed`);
