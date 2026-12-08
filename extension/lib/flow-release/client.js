@@ -1,0 +1,694 @@
+/**
+ * 两段式远程工作流客户端：catalog / resolve / payload / report / keys。
+ *
+ * 未启用时保持本地模式，不发请求。启用后每次执行先 resolve，摘要未变且缓存
+ * 仍验得过就不再下载载荷。验签失败、明确拒绝和撤回都拒绝运行；只有
+ * offlinePolicy=cache_ttl 的只读流程能在断网时短时复用已验签缓存。
+ */
+
+import {
+  FLOW_RELEASE_STORAGE_KEYS,
+  FLOW_SCHEMA_VERSION_MAX,
+  normalizeFlowReleaseConfig,
+} from "./contract.js";
+import { chromeLocalStorageAdapter, createFlowReleaseCache, createMemoryStorage } from "./cache.js";
+import { blocksCacheFallback, mergeTrustedKeys, verifyKeySet } from "./verify.js";
+
+const ROUTES = Object.freeze({
+  catalog: "catalog",
+  resolve: "resolve",
+  payload: "payload",
+  report: "report",
+  keys: "keys",
+});
+
+const REPORT_EVENTS = new Set(["run_ok", "run_fail", "verify_fail"]);
+const CHANNELS = Object.freeze(["prod", "dev"]);
+
+const DECISION_MESSAGES = Object.freeze({
+  deny_entitlement: "未开通此工作流。",
+  deny_shell_too_old: "请升级 ZIP 壳后再打开此工作流。",
+  deny_shell_too_new: "当前 ZIP 壳版本过新，没有匹配的工作流。",
+  deny_flow_disabled: "此工作流已停用。",
+  none: "没有可用的工作流版本。",
+  revoked: "该版本已被撤回。",
+  offline: "网络不可用，本次操作已停止。",
+  missing_scope: "缺少设备或账号槽位。",
+});
+
+let fallbackStorage = null;
+let defaultClient = null;
+
+function sharedStorage(storage) {
+  if (storage) return storage;
+  if (!fallbackStorage) {
+    try {
+      fallbackStorage = chromeLocalStorageAdapter();
+    } catch {
+      fallbackStorage = createMemoryStorage();
+    }
+  }
+  return fallbackStorage;
+}
+
+function field(source, ...names) {
+  if (!source || typeof source !== "object") return undefined;
+  for (const name of names) {
+    if (source[name] !== undefined) return source[name];
+  }
+  return undefined;
+}
+
+function flowIdOf(flow) {
+  return String(field(flow, "flowId", "flow_id", "id") || "").trim();
+}
+
+function textOf(value) {
+  return value == null ? "" : String(value).trim();
+}
+
+function endpoint(baseUrl, route) {
+  return `${String(baseUrl || "").replace(/\/+$/, "")}/api/pagelens/flows/${route}`;
+}
+
+function unwrapBody(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return {};
+  const data = json.data;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return json;
+  const carried = ["flows", "payload", "release", "decision", "keys", "signature", "keySet", "key_set"];
+  if (carried.some((key) => json[key] !== undefined)) return json;
+  return { ...json, ...data };
+}
+
+function revokedList(json, flow) {
+  const lists = [field(json, "revokedSha256", "revoked_sha256"), field(flow, "revokedSha256", "revoked_sha256")];
+  const present = lists.filter(Array.isArray);
+  if (!present.length) return { present: false, revokedSha256: [] };
+  const seen = new Set();
+  const revokedSha256 = [];
+  for (const item of present.flat()) {
+    const sha = textOf(item).toLowerCase();
+    if (!sha || seen.has(sha)) continue;
+    seen.add(sha);
+    revokedSha256.push(sha);
+  }
+  return { present: true, revokedSha256 };
+}
+
+function releaseOf(flow) {
+  const nested = field(flow, "release");
+  const source = nested && typeof nested === "object" ? { ...nested } : {};
+  if (!source.flowId && !source.flow_id) {
+    const flowId = flowIdOf(flow);
+    if (flowId) source.flowId = flowId;
+  }
+  if (!source.channel && flow?.channel) source.channel = flow.channel;
+  return source;
+}
+
+function contentShaOf(release) {
+  return textOf(field(release, "contentSha256", "content_sha256")).toLowerCase();
+}
+
+function readTtl(flow) {
+  const ttl = Number(field(flow, "ttlSec", "ttl_sec", "cacheTtlSec", "cache_ttl_sec"));
+  return Number.isFinite(ttl) ? ttl : 0;
+}
+
+function readOfflinePolicy(flow) {
+  const policy = textOf(field(flow, "offlinePolicy", "offline_policy"));
+  if (policy === "cache_ttl" || policy === "fail_closed") return policy;
+  return readTtl(flow) > 0 ? "cache_ttl" : "fail_closed";
+}
+
+function readParamsCap(flow) {
+  if (!flow || typeof flow !== "object") return null;
+  if (Object.hasOwn(flow, "paramsCap")) return flow.paramsCap ?? null;
+  if (Object.hasOwn(flow, "params_cap")) return flow.params_cap ?? null;
+  return null;
+}
+
+function decisionMessage(decision, reason) {
+  const explicit = textOf(reason);
+  if (explicit) return explicit;
+  return DECISION_MESSAGES[decision] || "远程规则未允许本次操作。";
+}
+
+function upgradeRequiredFor(decision, shellUpdate) {
+  if (decision === "deny_shell_too_old" || decision === "deny_shell_too_new") return true;
+  return Boolean(shellUpdate && typeof shellUpdate === "object" && shellUpdate.required === true);
+}
+
+function denial(decision, reason, extra = {}) {
+  const message = decisionMessage(decision, extra.message || reason);
+  return {
+    mode: "remote",
+    allowed: false,
+    decision,
+    reason: message,
+    message,
+    upgradeRequired: extra.upgradeRequired === true,
+    shellUpdate: extra.shellUpdate ?? null,
+    degradedOffline: false,
+    payload: null,
+    paramsCap: null,
+    contentSha256: extra.contentSha256 || "",
+  };
+}
+
+function transportError(message, extra = {}) {
+  const error = new Error(message || "网络不可用");
+  error.code = extra.code || "network";
+  if (extra.status != null) error.status = extra.status;
+  return error;
+}
+
+function isTransportFailure(error) {
+  if (!error) return false;
+  if (error.code === "network" || error.code === "bad_response") return true;
+  return Number(error.status) >= 500;
+}
+
+function payloadMaterial(json) {
+  if (typeof json.payload_canonical_json === "string") return json.payload_canonical_json;
+  if (typeof json.payloadCanonicalJson === "string") return json.payloadCanonicalJson;
+  if (typeof json.payload === "string" || (json.payload && typeof json.payload === "object")) return json.payload;
+  if (json.content && typeof json.content === "object") return json.content;
+  return null;
+}
+
+function selectFlow(json, flowId) {
+  if (Array.isArray(json.flows)) {
+    return json.flows.find((item) => flowIdOf(item) === flowId) || null;
+  }
+  if (json.decision || json.release || flowIdOf(json)) return json;
+  return null;
+}
+
+function normalizeCatalogFlow(flow) {
+  const flowId = flowIdOf(flow);
+  const decision = textOf(field(flow, "decision")) || "none";
+  const release = releaseOf(flow);
+  return {
+    id: flowId,
+    flowId,
+    decision,
+    title: typeof flow.title === "string" ? flow.title.trim() : "",
+    description: typeof flow.description === "string" ? flow.description.trim() : "",
+    version: textOf(field(flow, "version") ?? field(release, "version")),
+    channel: textOf(field(flow, "channel") ?? field(release, "channel")),
+    paramsCap: readParamsCap(flow),
+    reason: textOf(field(flow, "reason", "message")),
+    upgradeRequired: upgradeRequiredFor(decision, field(flow, "shellUpdate", "shell_update")),
+  };
+}
+
+function scopeKey(scope) {
+  return `${scope.accountSlot}\u001f${scope.deviceId}`;
+}
+
+export async function loadFlowReleaseConfig(storage = sharedStorage()) {
+  const raw = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+  return normalizeFlowReleaseConfig(raw || {});
+}
+
+export async function saveFlowReleaseConfig(config, storage = sharedStorage()) {
+  const normalized = normalizeFlowReleaseConfig(config || {});
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, normalized);
+  return normalized;
+}
+
+export function createFlowReleaseClient(options = {}) {
+  const fetchImpl = options.fetchImpl || globalThis.fetch;
+  const storage = options.storage || createMemoryStorage();
+  const clock = () => {
+    if (typeof options.now === "function") return options.now();
+    if (typeof options.now === "number") return options.now;
+    return Date.now();
+  };
+  const cache = createFlowReleaseCache({ storage, now: clock });
+  const extraHeaders = options.headers && typeof options.headers === "object" ? options.headers : {};
+  let keyOverlay = null;
+  let chain = Promise.resolve();
+  const exclusive = (fn) => {
+    const run = chain.then(fn, fn);
+    chain = run.then(() => undefined, () => undefined);
+    return run;
+  };
+
+  async function readConfig() {
+    const raw = typeof options.getConfig === "function" ? await options.getConfig() : options.getConfig;
+    const normalized = normalizeFlowReleaseConfig(raw || {});
+    if (raw?.headers && typeof raw.headers === "object") normalized.headers = { ...raw.headers };
+    if (raw?.channel) normalized.channel = textOf(raw.channel);
+    return normalized;
+  }
+
+  async function shellVersion() {
+    const value = typeof options.getShellVersion === "function" ? await options.getShellVersion() : options.getShellVersion;
+    return textOf(value);
+  }
+
+  function trustedKeys(config) {
+    if (!keyOverlay) return config.trustedPublicKeys;
+    const merged = mergeTrustedKeys(config.trustedPublicKeys, keyOverlay);
+    return merged.ok ? merged.keys : config.trustedPublicKeys;
+  }
+
+  function scopeOf(config, accountSlot) {
+    return {
+      accountSlot: textOf(accountSlot === undefined ? config.accountSlot : accountSlot),
+      deviceId: textOf(config.deviceId),
+    };
+  }
+
+  async function post(config, route, body) {
+    if (typeof fetchImpl !== "function") throw transportError("fetch 不可用");
+    const headers = {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      ...(config.headers || {}),
+      ...extraHeaders,
+    };
+    let response;
+    try {
+      response = await fetchImpl(endpoint(config.baseUrl, route), {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+        redirect: "error",
+        headers,
+        body: JSON.stringify(body),
+      });
+    } catch (error) {
+      throw transportError(error?.message || "网络不可用", { code: "network" });
+    }
+    const text = await response.text();
+    let json = null;
+    if (text) {
+      try {
+        json = JSON.parse(text);
+      } catch {
+        throw transportError("响应不是 JSON", { code: "bad_response", status: response.status });
+      }
+    }
+    const payload = unwrapBody(json);
+    const shaped = payload.decision || Array.isArray(payload.flows);
+    if (!response.ok && !shaped) {
+      const status = response.status;
+      throw transportError(payload.error || payload.reason || `HTTP ${status}`, {
+        code: status >= 500 ? "network" : "http",
+        status,
+      });
+    }
+    return payload;
+  }
+
+  async function rememberRevocations(json, flow) {
+    const revoked = revokedList(json, flow);
+    if (!revoked.present) return revoked.revokedSha256;
+    await cache.applyRevocations({ revokedSha256: revoked.revokedSha256, replace: true });
+    return revoked.revokedSha256;
+  }
+
+  function channelsFor(config) {
+    const ordered = [];
+    for (const channel of [config.channel, ...CHANNELS]) {
+      const name = textOf(channel);
+      if (name && !ordered.includes(name)) ordered.push(name);
+    }
+    return ordered;
+  }
+
+  async function currentHave(config, scope, flowId) {
+    let haveSha256 = "";
+    let channel = channelsFor(config)[0] || "prod";
+    for (const candidate of channelsFor(config)) {
+      const decision = await cache.getDecision({ scope, flowId, channel: candidate });
+      if (!decision?.contentSha256) continue;
+      haveSha256 = decision.contentSha256;
+      channel = candidate;
+      if (candidate === (config.channel || "prod")) break;
+    }
+    return { haveSha256, channel };
+  }
+
+  async function rememberCap(scope, channel, flowId, sha, paramsCap) {
+    if (!sha) return;
+    try {
+      await storage.set(capStorageKey(scope, channel, flowId), { contentSha256: sha, paramsCap: paramsCap ?? null });
+    } catch {
+      // 参数上限只是执行时的附加约束，写失败不能把已经验过的载荷变成拒绝。
+    }
+  }
+
+  async function recallCap(scope, channel, flowId, sha) {
+    try {
+      const saved = await storage.get(capStorageKey(scope, channel, flowId));
+      if (!saved || saved.contentSha256 !== sha) return null;
+      return saved.paramsCap ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  async function blockDecision(scope, flowId, channel, code) {
+    if (!blocksCacheFallback(code)) return;
+    await cache.noteNegativeDecision({ scope, flowId, channel: channel || "prod", code });
+  }
+
+  async function reportFlowEvent(event, info = {}) {
+    if (!REPORT_EVENTS.has(event)) return { ok: false, code: "bad_event", reason: "未知回执" };
+    let config;
+    try {
+      config = await readConfig();
+    } catch (error) {
+      return { ok: false, code: "config", reason: error?.message || "无法读取远程配置" };
+    }
+    if (!config.enabled) return { ok: false, skipped: true, reason: "远程治理未启用" };
+    try {
+      const shell = await shellVersion();
+      const json = await post(config, ROUTES.report, {
+        event,
+        flow_id: textOf(info.flowId),
+        release_id: textOf(info.releaseId || info.release_id),
+        detail: info.detail ?? null,
+        device_id: config.deviceId,
+        account_slot: textOf(info.accountSlot || config.accountSlot),
+        shell_version: shell,
+        content_sha256: textOf(info.contentSha256 || info.detail?.contentSha256),
+      });
+      if (json && json.ok === false) {
+        return { ok: false, code: textOf(json.code || json.error) || "rejected", reason: textOf(json.reason || json.error) || "上报被拒绝" };
+      }
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, code: error.code || "network", reason: error.message || "上报失败" };
+    }
+  }
+
+  async function verifyDownloaded(config, scope, { envelope, payload, flow, serverTime, observedAt, revokedSha256 }) {
+    const offlinePolicy = readOfflinePolicy(flow);
+    return cache.commitVerified({
+      envelope,
+      payload,
+      trustedPublicKeys: trustedKeys(config),
+      shellVersion: await shellVersion(),
+      scope,
+      now: clock(),
+      serverTime,
+      observedAt,
+      revokedSha256,
+      offlinePolicy,
+      ttlSec: readTtl(flow),
+      allowUnverifiedDev: config.allowUnverifiedDev === true,
+    });
+  }
+
+  function admission({ payload, paramsCap, release, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
+    return {
+      mode: "remote",
+      allowed: true,
+      payload,
+      paramsCap: paramsCap ?? null,
+      release,
+      contentSha256,
+      version: release?.version || "",
+      offlinePolicy: offlinePolicy || "fail_closed",
+      degradedOffline: degradedOffline === true,
+      fromCache: fromCache === true,
+      expiresAt: expiresAt ?? null,
+      message: degradedOffline ? "网络不可用，正在使用仍在有效期内的只读缓存。" : "",
+    };
+  }
+
+  async function refuseVerified(flowId, verdict) {
+    const contentSha256 = verdict.contentSha256 || "";
+    await reportFlowEvent("verify_fail", {
+      flowId,
+      releaseId: contentSha256,
+      contentSha256,
+      detail: { code: verdict.code, reason: verdict.reason, contentSha256 },
+    });
+    return denial(verdict.code || "bad_signature", verdict.reason, { contentSha256 });
+  }
+
+  async function degradeOffline(config, scope, flowId, requireWrite) {
+    if (requireWrite) return denial("offline", DECISION_MESSAGES.offline);
+    let last = null;
+    for (const channel of channelsFor(config)) {
+      const cached = await cache.readOffline({
+        scope,
+        channel,
+        flowId,
+        allowUnverifiedDev: config.allowUnverifiedDev === true,
+        now: clock(),
+      });
+      if (cached.ok) {
+        const paramsCap = await recallCap(scope, channel, flowId, cached.contentSha256);
+        return admission({
+          payload: cached.payload,
+          paramsCap,
+          release: {
+            flowId: cached.flowId,
+            version: cached.version,
+            channel: cached.channel,
+            contentSha256: cached.contentSha256,
+          },
+          contentSha256: cached.contentSha256,
+          offlinePolicy: "cache_ttl",
+          degradedOffline: true,
+          fromCache: true,
+          expiresAt: cached.expiresAt,
+        });
+      }
+      last = cached;
+      if (cached.code === "blocked" || cached.code === "revoked") break;
+    }
+    return denial(last?.code || "offline", last?.reason || DECISION_MESSAGES.offline);
+  }
+
+  async function fetchCatalog() {
+    let config;
+    try {
+      config = await readConfig();
+    } catch (error) {
+      return { mode: "remote", ok: false, flows: [], shellUpdate: null, revokedSha256: [], serverTime: null, code: "config", reason: error?.message || "无法读取远程配置", message: error?.message || "无法读取远程配置" };
+    }
+    if (!config.enabled) return { mode: "local" };
+    try {
+      const shell = await shellVersion();
+      const json = await post(config, ROUTES.catalog, {
+        shell_version: shell,
+        device_id: config.deviceId,
+        account_slot: config.accountSlot,
+        schema_version_max: FLOW_SCHEMA_VERSION_MAX,
+      });
+      const revokedSha256 = await rememberRevocations(json);
+      const serverTime = field(json, "serverTime", "server_time") ?? null;
+      const shellUpdate = field(json, "shellUpdate", "shell_update") ?? null;
+      const flows = (Array.isArray(json.flows) ? json.flows : []).map(normalizeCatalogFlow);
+      return { mode: "remote", ok: json.ok !== false, flows, shellUpdate, revokedSha256, serverTime };
+    } catch (error) {
+      return {
+        mode: "remote",
+        ok: false,
+        flows: [],
+        shellUpdate: null,
+        revokedSha256: [],
+        serverTime: null,
+        code: error.code || "network",
+        reason: error.message,
+        message: error.message,
+      };
+    }
+  }
+
+  async function prepareFlowExecution(flowId, optionsIn = {}) {
+    const requireWrite = optionsIn.requireWrite === true;
+    const requestedFlow = textOf(flowId);
+    let config;
+    try {
+      config = await readConfig();
+    } catch (error) {
+      return denial("config", error?.message || "无法读取远程配置");
+    }
+    if (!config.enabled) return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    if (!requestedFlow) return denial("bad_envelope", "flowId 无效");
+    const scope = scopeOf(config, optionsIn.accountSlot);
+    if (!scope.accountSlot && !scope.deviceId) return denial("missing_scope", DECISION_MESSAGES.missing_scope);
+
+    const observedAt = clock();
+    try {
+      const known = await currentHave(config, scope, requestedFlow);
+      const shell = await shellVersion();
+      const json = await post(config, ROUTES.resolve, {
+        shell_version: shell,
+        device_id: scope.deviceId,
+        account_slot: scope.accountSlot,
+        schema_version_max: FLOW_SCHEMA_VERSION_MAX,
+        flows: [{
+          flow_id: requestedFlow,
+          ...(known.haveSha256 ? { have_sha256: known.haveSha256 } : {}),
+        }],
+      });
+      const serverTime = field(json, "serverTime", "server_time") ?? null;
+      const shellUpdate = field(json, "shellUpdate", "shell_update") ?? null;
+      const flow = selectFlow(json, requestedFlow);
+      const revokedSha256 = await rememberRevocations(json, flow);
+      if (!flow) return denial("none", DECISION_MESSAGES.none, { shellUpdate, upgradeRequired: upgradeRequiredFor("none", shellUpdate) });
+
+      const decision = textOf(field(flow, "decision")) || "none";
+      const release = releaseOf(flow);
+      const channel = textOf(field(release, "channel") || known.channel || config.channel) || "prod";
+      if (decision !== "allow") {
+        await blockDecision(scope, requestedFlow, channel, decision);
+        return denial(decision, field(flow, "reason", "message"), {
+          shellUpdate,
+          upgradeRequired: upgradeRequiredFor(decision, shellUpdate),
+          contentSha256: contentShaOf(release),
+        });
+      }
+
+      const sha = contentShaOf(release);
+      if (!/^[0-9a-f]{64}$/.test(sha)) return denial("bad_envelope", "允许决定缺少内容摘要", { shellUpdate });
+      const paramsCap = readParamsCap(flow);
+      const unchanged = field(flow, "unchanged") === true;
+      if (unchanged) {
+        const cached = await cache.lookup({
+          scope,
+          flowId: requestedFlow,
+          channel,
+          contentSha256: sha,
+          purpose: "read",
+          allowUnverifiedDev: config.allowUnverifiedDev === true,
+          now: clock(),
+        });
+        if (cached.ok) {
+          const verdict = await verifyDownloaded(config, scope, {
+            envelope: release,
+            payload: cached.payloadText,
+            flow,
+            serverTime,
+            observedAt,
+            revokedSha256,
+          });
+          if (!verdict.ok) return refuseVerified(requestedFlow, verdict);
+          const parsed = JSON.parse(verdict.payloadText);
+          await rememberCap(scope, channel, requestedFlow, verdict.contentSha256, paramsCap);
+          return admission({
+            payload: parsed,
+            paramsCap,
+            release: verdict.envelope,
+            contentSha256: verdict.contentSha256,
+            offlinePolicy: readOfflinePolicy(flow),
+            degradedOffline: false,
+            fromCache: true,
+            expiresAt: verdict.expiresAt,
+          });
+        }
+      }
+
+      const downloaded = await post(config, ROUTES.payload, {
+        flow_id: requestedFlow,
+        content_sha256: sha,
+        device_id: scope.deviceId,
+        account_slot: scope.accountSlot,
+        shell_version: shell,
+      });
+      const material = payloadMaterial(downloaded);
+      if (material == null) return denial("missing_payload", "服务端没有返回载荷", { contentSha256: sha, shellUpdate });
+      const downloadedRelease = releaseOf(downloaded);
+      const envelope = contentShaOf(downloadedRelease) ? { ...release, ...downloadedRelease } : release;
+      const verdict = await verifyDownloaded(config, scope, {
+        envelope,
+        payload: material,
+        flow,
+        serverTime: field(downloaded, "serverTime", "server_time") ?? serverTime,
+        observedAt,
+        revokedSha256,
+      });
+      if (!verdict.ok) return refuseVerified(requestedFlow, verdict);
+      const parsed = JSON.parse(verdict.payloadText);
+      await rememberCap(scope, verdict.envelope.channel || channel, requestedFlow, verdict.contentSha256, paramsCap);
+      return admission({
+        payload: parsed,
+        paramsCap,
+        release: verdict.envelope,
+        contentSha256: verdict.contentSha256,
+        offlinePolicy: readOfflinePolicy(flow),
+        degradedOffline: false,
+        fromCache: false,
+        expiresAt: verdict.expiresAt,
+      });
+    } catch (error) {
+      if (isTransportFailure(error)) return degradeOffline(config, scope, requestedFlow, requireWrite);
+      return denial(error.code || "transport", error.message || "远程规则暂时无法确认");
+    }
+  }
+
+  async function refreshSigningKeys() {
+    let config;
+    try {
+      config = await readConfig();
+    } catch (error) {
+      return { ok: false, code: "config", reason: error?.message || "无法读取远程配置" };
+    }
+    if (!config.enabled) return { ok: false, code: "disabled", reason: "远程治理未启用" };
+    const observedAt = clock();
+    try {
+      const json = await post(config, ROUTES.keys, {
+        device_id: config.deviceId,
+        account_slot: config.accountSlot,
+        shell_version: await shellVersion(),
+      });
+      const bundle = json.keySet || json.key_set || json;
+      const verified = await verifyKeySet({
+        bundle,
+        trustedPublicKeys: config.trustedPublicKeys,
+        now: clock(),
+        serverTime: field(json, "serverTime", "server_time") ?? field(bundle, "serverTime", "server_time"),
+        observedAt,
+      });
+      if (!verified.ok) return verified;
+      const merged = mergeTrustedKeys(config.trustedPublicKeys, verified.keys);
+      if (!merged.ok) return merged;
+      keyOverlay = merged.keys;
+      const existing = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+      if (existing && typeof existing === "object") {
+        await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...existing, trustedPublicKeys: merged.keys });
+      }
+      return { ok: true, code: "ok", reason: "", keys: merged.keys, signingKeyId: verified.signingKeyId };
+    } catch (error) {
+      return { ok: false, code: error.code || "network", reason: error.message || "公钥刷新失败" };
+    }
+  }
+
+  return {
+    fetchCatalog: () => exclusive(fetchCatalog),
+    prepareFlowExecution: (flowId, callOptions) => exclusive(() => prepareFlowExecution(flowId, callOptions)),
+    reportFlowEvent: (event, info) => exclusive(() => reportFlowEvent(event, info)),
+    refreshSigningKeys: () => exclusive(refreshSigningKeys),
+  };
+}
+
+function capStorageKey(scope, channel, flowId) {
+  return `${FLOW_RELEASE_STORAGE_KEYS.cache}:cap:${scopeKey(scope)}\u0000${channel}\u0000${flowId}`;
+}
+
+export function getDefaultFlowReleaseClient() {
+  if (!defaultClient) {
+    const storage = sharedStorage();
+    defaultClient = createFlowReleaseClient({
+      storage,
+      getConfig: () => loadFlowReleaseConfig(storage),
+      getShellVersion: () => textOf(globalThis.chrome?.runtime?.getManifest?.()?.version),
+    });
+  }
+  return defaultClient;
+}
+
+export function setDefaultFlowReleaseClientForTest(client) {
+  defaultClient = client || null;
+  return defaultClient;
+}

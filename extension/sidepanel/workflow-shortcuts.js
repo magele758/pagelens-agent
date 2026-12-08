@@ -1,3 +1,8 @@
+import {
+  CATALOG_GATE_MESSAGES,
+  filterShortcutFeatures,
+  getActiveRemoteCatalogSnapshot,
+} from "../flows/catalog-gate.js";
 import { shortcutsForPage } from "../flows/workflow-context.js";
 import { requireOptionalFeature } from "../lib/optional-permissions.js";
 import { $ } from "./dom.js";
@@ -35,14 +40,15 @@ function hubMatchKey(match) {
 function paintWorkflowShortcuts(tab, hubMatch) {
   const root = $("workflow-shortcuts");
   if (!root) return;
-  const { platform, page, features } = shortcutsForPage(tab?.url);
+  const { platform, page, features: pageFeatures } = shortcutsForPage(tab?.url);
+  const features = filterShortcutFeatures(pageFeatures, getActiveRemoteCatalogSnapshot());
   const canIdentify = Number.isInteger(tab?.id) && !tab.url &&
     chrome.runtime.getManifest?.().optional_permissions?.includes("tabs");
   const visible = features.length > 0 || canIdentify || Boolean(hubMatch);
   const baseKey = canIdentify
     ? `${tab.id}:${IDENTIFY_TAB}`
     : features.length > 0
-      ? `${tab.id}:${page.platform}:${page.productId || page.surface}:${features.map((item) => item.id).join(",")}`
+      ? `${tab.id}:${page.platform}:${page.productId || page.surface}:${features.map((item) => item.upgradeRequired ? `${item.id}*` : item.id).join(",")}`
       : hubMatch
         ? `${tab?.id ?? "tab"}:${tab?.url || ""}`
         : "";
@@ -174,10 +180,15 @@ export function bindWorkflowShortcuts({ getTargetTab, handlers, onTabAccess, fin
       }
       const tab = await getTargetTab();
       renderWorkflowShortcuts(tab);
-      const { platform, features } = shortcutsForPage(tab?.url);
+      const { platform, features: pageFeatures } = shortcutsForPage(tab?.url);
+      const features = filterShortcutFeatures(pageFeatures, getActiveRemoteCatalogSnapshot());
       const feature = features.find((item) => item.id === button.dataset.workflow);
       if (root.dataset.target !== target || !feature) throw new Error("当前页面已切换，请从新的快捷入口打开。");
-      await launchWorkflowFeature(feature, platform.id, handlers);
+      if (typeof handlers.beforeLaunchWorkflow === "function") {
+        const verdict = await handlers.beforeLaunchWorkflow(feature, platform?.id);
+        if (verdict?.allowed === false) throw new Error(verdict.message || CATALOG_GATE_MESSAGES.unopenable);
+      }
+      await launchWorkflowFeature(feature, platform?.id, handlers);
     } catch (error) {
       if (status && root.dataset.target === target) status.textContent = error?.message || "暂时无法打开此工作流。";
     } finally {

@@ -1,26 +1,68 @@
 import { workflowPlatforms } from "../flows/catalog.js";
+import {
+  CATALOG_GATE_MESSAGES,
+  getActiveRemoteCatalogSnapshot,
+  remoteLaunchDenial,
+  resolveCatalogPlatforms,
+} from "../flows/catalog-gate.js";
 import { dailySourceForUrl } from "../flows/daily-operations/catalog.js";
 import { $ } from "./dom.js";
 
 const PLATFORM_PREFERENCE = "pagelens.workflowPlatformId";
 
+const DIRECT_HANDLERS = Object.freeze({
+  "product-listing": "openProductListing",
+  "shein-product-listing": "openSheinListing",
+  "temu-product-listing": "openTemuListing",
+  "temu-pod": "openTemuPod",
+  "temu-hosted": "openTemuHosted",
+  "product-capture": "openProductCapture",
+  "tiktok-mx-draft": "openTiktokDraft",
+  "xhs-lead-discovery": "openXiaohongshuLeadDiscovery",
+});
+
+const SHOPEE_MARKETING_IDS = new Set([
+  "campaign-data",
+  "campaign-draft",
+  "voucher-data",
+  "voucher-draft",
+]);
+
+const TEMU_OPERATION_IDS = new Set([
+  "temu-product-data",
+  "temu-campaign-data",
+  "temu-campaign-draft",
+  "temu-marketing-data",
+  "temu-order-data",
+  "temu-finance-data",
+]);
+
+function visiblePlatforms() {
+  return resolveCatalogPlatforms(workflowPlatforms, getActiveRemoteCatalogSnapshot());
+}
+
 export async function launchWorkflowFeature(feature, platform, handlers) {
-  if (feature.id === "daily-operations") return handlers.openDailyOperations(dailySourceForUrl(feature.pageUrl));
-  const launch = {
-    "product-listing": handlers.openProductListing,
-    "shein-product-listing": handlers.openSheinListing,
-    "temu-product-listing": handlers.openTemuListing,
-    "temu-pod": handlers.openTemuPod,
-    "temu-hosted": handlers.openTemuHosted,
-    "product-capture": handlers.openProductCapture,
-    "tiktok-mx-draft": handlers.openTiktokDraft,
-    "xhs-lead-discovery": handlers.openXiaohongshuLeadDiscovery,
-  };
-  const opened = Object.hasOwn(launch, feature.id)
-    ? await launch[feature.id]?.(feature, platform)
-    : platform === "temu" ? await handlers.openTemuOperations({ mode: feature.id })
-    : await handlers.openMarketing({ mode: feature.id, force: true });
-  if (!opened) throw new Error("暂时无法打开此工作流。");
+  if (feature?.upgradeRequired || feature?._remoteDecision?.upgradeRequired) {
+    throw new Error(CATALOG_GATE_MESSAGES.upgradeShell);
+  }
+  const id = feature?.id;
+  const denial = remoteLaunchDenial(id);
+  if (denial) throw new Error(denial);
+  if (id === "daily-operations") return handlers.openDailyOperations(dailySourceForUrl(feature.pageUrl));
+  let opened;
+  if (Object.hasOwn(DIRECT_HANDLERS, id)) {
+    const handler = handlers?.[DIRECT_HANDLERS[id]];
+    opened = typeof handler === "function" ? await handler(feature, platform) : undefined;
+  } else if (SHOPEE_MARKETING_IDS.has(id)) {
+    const handler = handlers?.openMarketing;
+    opened = typeof handler === "function" ? await handler({ mode: id, force: true }) : undefined;
+  } else if (TEMU_OPERATION_IDS.has(id)) {
+    const handler = handlers?.openTemuOperations;
+    opened = typeof handler === "function" ? await handler({ mode: id }) : undefined;
+  } else {
+    throw new Error(CATALOG_GATE_MESSAGES.unopenable);
+  }
+  if (!opened) throw new Error(CATALOG_GATE_MESSAGES.unopenable);
 }
 
 export function bindWorkflowCatalog(handlers) {
@@ -34,42 +76,27 @@ export function bindWorkflowCatalog(handlers) {
   const daily = $("workflow-catalog-daily");
   const status = $("workflow-catalog-status");
   const buttons = new Map();
-  let current = workflowPlatforms[0];
+  let current = null;
+  let chipSignature = null;
   let opening = false;
   daily?.addEventListener("click", () => {
     dialog.close();
     void handlers.openDailyOperations();
   });
 
-  function open() {
-    if (dialog.open) return;
-    restorePlatform();
-    dialog.showModal();
-    buttons.get(current.id).focus({ preventScroll: true });
-  }
-
-  async function choose(feature) {
-    if (opening) return;
-    opening = true;
-    dialog.close();
-    try {
-      await launchWorkflowFeature(feature, current.id, handlers);
-    } catch (error) {
-      open();
-      status.textContent = error?.message || "暂时无法打开此工作流。";
-    } finally {
-      opening = false;
-    }
-  }
-
   function renderFeatures() {
-    const { features } = current;
+    const features = current?.features || [];
     list.replaceChildren(...features.map(feature => {
       const row = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
       button.className = "workflow-feature";
       button.dataset.workflow = feature.id;
+      if (feature.upgradeRequired) {
+        button.setAttribute("aria-disabled", "true");
+        button.dataset.upgradeRequired = "true";
+        button.title = CATALOG_GATE_MESSAGES.upgradeShell;
+      }
       const name = document.createElement("strong");
       name.id = `workflow-name-${current.id}-${feature.id}`;
       name.textContent = feature.name;
@@ -84,45 +111,95 @@ export function bindWorkflowCatalog(handlers) {
       return row;
     }));
     empty.hidden = Boolean(features.length);
-    empty.textContent = features.length ? "" : `${current.name} 暂无可执行的工作流。`;
+    empty.textContent = features.length ? "" : `${current?.name || "当前平台"} 暂无可执行的工作流。`;
     status.textContent = "";
   }
 
   function selectPlatform(item) {
     current = item;
     for (const [id, button] of buttons) {
-      button.setAttribute("aria-pressed", String(id === current.id));
+      button.setAttribute("aria-pressed", String(id === current?.id));
     }
     renderFeatures();
   }
 
-  function restorePlatform() {
-    try {
-      const saved = document.defaultView.localStorage.getItem(PLATFORM_PREFERENCE);
-      current = workflowPlatforms.find(item => item.id === saved) ?? workflowPlatforms[0];
-    } catch { /* 页面存储不可用时沿用当前侧栏的选择。 */ }
-    selectPlatform(current);
+  function syncPlatformChips() {
+    const platforms = visiblePlatforms();
+    const signature = platforms.map(item => item.id).join("\0");
+    if (signature === chipSignature) return platforms;
+    chipSignature = signature;
+    buttons.clear();
+    platform.replaceChildren();
+    for (const item of platforms) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "workflow-platform-chip";
+      button.dataset.platform = item.id;
+      const icon = document.createElement("img");
+      icon.src = `../flows/icons/${item.icon}`;
+      icon.alt = "";
+      icon.width = icon.height = 16;
+      button.append(icon, item.name);
+      button.addEventListener("click", () => {
+        const next = visiblePlatforms().find(candidate => candidate.id === item.id);
+        if (!next) return;
+        selectPlatform(next);
+        try {
+          document.defaultView.localStorage.setItem(PLATFORM_PREFERENCE, item.id);
+        } catch { /* 页面存储不可用时仍可切换平台。 */ }
+      });
+      buttons.set(item.id, button);
+      platform.append(button);
+    }
+    return platforms;
   }
 
-  for (const item of workflowPlatforms) {
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "workflow-platform-chip";
-    button.dataset.platform = item.id;
-    const icon = document.createElement("img");
-    icon.src = `../flows/icons/${item.icon}`;
-    icon.alt = "";
-    icon.width = icon.height = 16;
-    button.append(icon, item.name);
-    button.addEventListener("click", () => {
-      selectPlatform(item);
-      try {
-        document.defaultView.localStorage.setItem(PLATFORM_PREFERENCE, item.id);
-      } catch { /* 页面存储不可用时仍可切换平台。 */ }
-    });
-    buttons.set(item.id, button);
-    platform.append(button);
+  function restorePlatform() {
+    const platforms = syncPlatformChips();
+    let saved = null;
+    try {
+      saved = document.defaultView.localStorage.getItem(PLATFORM_PREFERENCE);
+    } catch { /* 页面存储不可用时沿用当前侧栏的选择。 */ }
+    const next = platforms.find(item => item.id === saved) ?? platforms[0] ?? null;
+    if (!next) {
+      current = null;
+      list.replaceChildren();
+      empty.hidden = false;
+      empty.textContent = "暂无可执行的工作流。";
+      status.textContent = "";
+      return;
+    }
+    selectPlatform(next);
   }
+
+  function open() {
+    if (dialog.open) return;
+    restorePlatform();
+    dialog.showModal();
+    buttons.get(current?.id)?.focus({ preventScroll: true });
+  }
+
+  async function choose(feature) {
+    if (opening) return;
+    opening = true;
+    dialog.close();
+    try {
+      const platformNow = visiblePlatforms().find(item => item.id === current?.id);
+      const featureNow = platformNow?.features.find(item => item.id === feature.id);
+      if (!featureNow) throw new Error(CATALOG_GATE_MESSAGES.unopenable);
+      if (typeof handlers.beforeLaunchWorkflow === "function") {
+        const verdict = await handlers.beforeLaunchWorkflow(featureNow, platformNow.id);
+        if (verdict?.allowed === false) throw new Error(verdict.message || CATALOG_GATE_MESSAGES.unopenable);
+      }
+      await launchWorkflowFeature(featureNow, platformNow.id, handlers);
+    } catch (error) {
+      open();
+      status.textContent = error?.message || CATALOG_GATE_MESSAGES.unopenable;
+    } finally {
+      opening = false;
+    }
+  }
+
   restorePlatform();
   entry.addEventListener("click", open);
   close.addEventListener("click", () => dialog.close());
