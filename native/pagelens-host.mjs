@@ -358,6 +358,10 @@ export function handleFs(req) {
   const action = String(req?.action || "").trim();
   const agentScope = req?.scope === "agent";
   try {
+    if (action === "defaultCatalogOutputDirectory") {
+      if (agentScope) throw Error("只能由扩展派单执行器读取默认选品目录。");
+      return { ok: true, path: path.join(os.homedir(), "Downloads", "PageLens", "Temu 选品") };
+    }
     if (action === "loadProductDirectory") {
       if (agentScope) return { ok: false, op: "fs", action, error: "请在 PageLens 中手动选择商品目录。" };
       return productDirectoryResponse(loadProductDirectory(resolveAbs(req.path)));
@@ -645,7 +649,7 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
   };
 }
 
-export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry } = {}) {
+export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry, directorySignal } = {}) {
   const op = String(req?.op || "").trim();
   if (op === "hub") {
     const registry = hubRegistry || getDefaultHubRegistry();
@@ -686,13 +690,18 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory,
   if (op === "fs") {
     return handleFs(req);
   }
-  if (op === "chooseProductDirectory") {
+  if (op === "chooseProductDirectory" || op === "chooseCatalogOutputDirectory") {
     if (req.scope === "agent") return { ok: false, error: "请在 PageLens 中手动选择商品目录。" };
     try {
-      const selected = await pickDirectory();
+      const catalog = op === "chooseCatalogOutputDirectory";
+      const selected = await pickDirectory({ catalog, signal: directorySignal });
       if (selected === null) return { ok: true, cancelled: true };
-      if (typeof selected !== "string" || !path.isAbsolute(selected) || /[\0\r\n]/u.test(selected)) {
-        return { ok: false, error: "系统返回了无效的商品目录。" };
+      if (typeof selected !== "string" || !path.isAbsolute(selected) || /[\u0000-\u001f\u007f]/u.test(selected)) {
+        return { ok: false, error: "系统返回了无效的文件夹。" };
+      }
+      if (catalog) {
+        if (!fs.statSync(selected).isDirectory()) return { ok: false, error: "请选择文件夹。" };
+        return { ok: true, path: selected };
       }
       return productDirectoryResponse({ ...loadProductDirectory(selected), directoryName: path.basename(selected) });
     } catch (error) {
@@ -1158,6 +1167,7 @@ export function createHostMessageHandler({
   payloadStore,
   binResolver,
   tasksDir,
+  directorySignal,
 }) {
   let broker = null;
   let starting = null;
@@ -1376,7 +1386,7 @@ export function createHostMessageHandler({
         return;
       }
       try {
-        const opts = msg?.op === "hub" ? { hubRegistry: getHubRegistry() } : {};
+        const opts = msg?.op === "hub" ? { hubRegistry: getHubRegistry() } : { directorySignal };
         safeWrite(await handleRequest(msg, opts));
       } catch (err) {
         safeWrite({ ok: false, error: err.message || String(err) });
@@ -1419,13 +1429,17 @@ export function attachStdio(
     exit = (code) => process.exit(code),
   } = {},
 ) {
-  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
+  const directoryController = new AbortController();
+  const host = createHostMessageHandler({
+    write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir, directorySignal: directoryController.signal,
+  });
   let buf = Buffer.alloc(0);
   const inFlight = new Set();
   let finishing = false;
   const finish = (code) => {
     if (finishing) return;
     finishing = true;
+    directoryController.abort();
     const drain =
       code === 0 && inFlight.size > 0
         ? Promise.race([

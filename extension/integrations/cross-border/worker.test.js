@@ -3,7 +3,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { createWorkerFetcher } from './worker-transport.js';
 import { createCrossBorderWorker, focusTemuTaskTab } from './worker.js';
-import { platformAccountSender } from './platform-account-bridge.js';
+import { platformAccountSender, readPlatformAccountScope } from './platform-account-bridge.js';
 
 const configKey = 'pl.crossBorderWorker.connection';
 const statusKey = 'pl.crossBorderWorker.status';
@@ -56,10 +56,34 @@ test('account management admits only the workbench top-level document', () => {
   }), null);
 });
 
+test('an open workbench reconnects its document-scoped bridge after an extension reload', async () => {
+  const sender = platformAccountSender(workbenchSender);
+  const scope = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
+  const injections = [];
+  const api = {
+    tabs: { async sendMessage(tabId, message, target) {
+      assert.equal(tabId, sender.tabId);
+      assert.equal(message.origin, sender.page.origin);
+      assert.deepEqual(target, { documentId: sender.documentId });
+      if (!injections.length) throw Error('Receiving end does not exist.');
+      return scope;
+    } },
+    scripting: { async executeScript(options) { injections.push(options); } },
+  };
+  assert.deepEqual(await readPlatformAccountScope(api, sender), scope);
+  assert.deepEqual(injections, [{
+    target: { tabId: sender.tabId, documentIds: [sender.documentId] },
+    files: ['integrations/cross-border/platform-account-marker.js'],
+  }]);
+  api.tabs.sendMessage = async () => null;
+  assert.equal(await readPlatformAccountScope(api, sender), null);
+  assert.equal(injections.length, 1);
+});
+
 test('account management rejects an identity mismatch and keeps credentials off the worker HTTP requests', async () => {
   const calls = [];
   const scope = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
-  let browserScope = { ...scope, tenantId: '43' };
+  let browserScope = null;
   const { worker } = fixture({
     fetcher: async (url, options) => {
       assert.equal(options.headers.Authorization, 'Bearer ' + token);
@@ -76,6 +100,9 @@ test('account management rejects an identity mismatch and keeps credentials off 
   });
   const payload = { action: 'save', platformId: 'temu', label: '演示', password: 'local-only-fixture' };
   const sender = platformAccountSender(workbenchSender);
+  await assert.rejects(worker.managePlatformAccounts(payload, sender), { code: 'platform-account-workbench' });
+  assert.deepEqual(calls, []);
+  browserScope = { ...scope, tenantId: '43' };
   await assert.rejects(worker.managePlatformAccounts(payload, sender), { code: 'platform-account-identity' });
   assert.deepEqual(calls, []);
   browserScope = scope;

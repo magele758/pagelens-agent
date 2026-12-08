@@ -55,22 +55,38 @@ export async function pingNativeHost(options) {
 let directorySelection;
 
 export function chooseNativeProductDirectory() {
-  directorySelection ??= requestDirectorySelection().finally(() => { directorySelection = undefined; });
-  return directorySelection;
+  return selectNativeDirectory("chooseProductDirectory");
 }
 
-async function requestDirectorySelection() {
+export function chooseNativeCatalogDirectory(signal) {
+  return selectNativeDirectory("chooseCatalogOutputDirectory", signal);
+}
+
+function selectNativeDirectory(op, signal) {
+  if (directorySelection) {
+    if (directorySelection.op === op) return directorySelection.promise;
+    return Promise.resolve({ ok: false, error: "请先完成已打开的文件夹选择。" });
+  }
+  const promise = requestDirectorySelection(op, signal).finally(() => { directorySelection = undefined; });
+  directorySelection = { op, promise };
+  return promise;
+}
+
+async function requestDirectorySelection(op, signal) {
   const denied = await requireOptionalFeature("nativeMessaging", { interactive: false });
   if (denied) return { ok: false, error: denied };
+  if (signal?.aborted) return { ok: true, cancelled: true };
   try {
     const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
     return await new Promise(resolve => {
       const timer = setTimeout(() => finish({ ok: false, error: "目录选择已超时，请重新选择。" }), 125_000);
       let completed = false;
+      const abort = () => finish({ ok: true, cancelled: true });
       function finish(result) {
         if (completed) return;
         completed = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
         resolve(result);
         port.disconnect();
       }
@@ -79,8 +95,9 @@ async function requestDirectorySelection() {
         ok: false,
         error: describeNativeError(chrome.runtime.lastError, chrome.runtime.id),
       }));
+      signal?.addEventListener("abort", abort, { once: true });
       try {
-        port.postMessage({ op: "chooseProductDirectory" });
+        port.postMessage({ op });
       } catch (error) {
         finish({ ok: false, error: describeNativeError(error, chrome.runtime.id) });
       }

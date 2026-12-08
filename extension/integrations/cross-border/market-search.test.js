@@ -112,10 +112,11 @@ test('ignores the store badges and captures alternate URLs only from the same pr
   assert.deepEqual(row.imageAlternates, { [image]: [image, alternate] });
 });
 
-test('worker exports verified rows with local images and a UTF-8 catalog', async () => {
+test('worker exports verified rows with local images and a UTF-8 catalog into the native default folder', async () => {
   let page = 1;
   const clicks = [];
   const files = new Map();
+  const outputRoot = '/Users/work/Downloads/PageLens/Temu 选品';
   const product = index => ({
     id: '60109958930058' + index,
     title: index === 1 ? '连帽卫衣' : 'Winter hoodie',
@@ -145,7 +146,7 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     } },
   };
   const fs = async (action, req) => {
-    if (action === 'stat') return { kind: 'directory' };
+    if (action === 'defaultCatalogOutputDirectory') return { path: outputRoot };
     if (action === 'writeHostedFile') {
       const bytes = Buffer.from(req.data, 'base64');
       files.set(req.rel, bytes);
@@ -154,7 +155,7 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     assert.equal(action, 'ensureDir');
     return { ok: true };
   };
-  const result = await executeMarketSearch({ keyword, outputRoot: '/Users/work/output', maxPages: 2 }, { approved: true }, {
+  const result = await executeMarketSearch({ keyword, maxPages: 2 }, { approved: true }, {
     api, fs, pause: async () => {}, makeId: () => 'fixture-id', date: new Date('2026-11-30T08:00:00Z'),
     fetcher: async (url, options) => {
       assert.match(url, /^https:\/\/img\.kwcdn\.com\//u);
@@ -164,6 +165,8 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     },
   });
   assert.equal(result.status, 'completed');
+  assert.equal(result.data.outputRoot, outputRoot);
+  assert.equal(result.data.path, outputRoot + '/Temu-选品-20261130080000-fixture-id');
   assert.equal(result.data.count, 2);
   assert.equal(result.data.imageCount, 2);
   assert.equal(result.data.pages, 2);
@@ -174,6 +177,96 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     for (const photo of row.images) assert.deepEqual(files.get(photo.path), Buffer.from(png));
   }
   assert.deepEqual(clicks, ['search', 'search-state', 'sort', 'sort-state', 'snapshot', 'next', 'snapshot', ['closed', 73]]);
+});
+
+test('worker exports under the Windows folder returned by the native picker', async () => {
+  const outputRoot = 'D:\\运营资料\\选品';
+  const path = outputRoot + '\\Temu-选品-20261130080000-fixture-id';
+  const calls = [];
+  const result = await executeMarketSearch({ keyword, outputDirectory: 'choose' }, { approved: true }, {
+    api: {
+      permissions: { contains: async () => true },
+      tabs: {
+        create: async () => ({ id: 73 }),
+        get: async () => ({ status: 'complete', url: resultPage }),
+        remove: async () => {},
+      },
+      scripting: { executeScript: async ({ args: [operation] }) => [{ result: {
+        search: { clicked: true },
+        'search-state': { ready: true },
+        sort: { sorted: true },
+        snapshot: { sorted: true, products: [{
+          id: '601099589300581', title: 'Winter hoodie', images: [image],
+        }] },
+      }[operation] }] },
+    },
+    pickDirectory: async () => ({ ok: true, path: outputRoot }),
+    fs: async (action, request) => {
+      calls.push([action, request.path || request.root]);
+      if (action === 'writeHostedFile') return { offset: request.offset + Buffer.from(request.data, 'base64').length };
+      return { ok: true };
+    },
+    pause: async () => {},
+    date: new Date('2026-11-30T08:00:00Z'),
+    makeId: () => 'fixture-id',
+    fetcher: async () => new Response(png),
+  });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.data.outputRoot, outputRoot);
+  assert.equal(result.data.path, path);
+  assert.deepEqual(calls, [
+    ['ensureDir', path], ['ensureDir', path + '\\images\\601099589300581'],
+    ['writeHostedFile', path], ['writeHostedFile', path],
+  ]);
+  assert.equal(result.data.products[0].images[0].path, 'images/601099589300581/1.png');
+});
+
+test('cancelling the system folder picker leaves the task untouched', async () => {
+  const unexpected = () => { throw Error('unexpected directory write or shopping tab'); };
+  const result = await executeMarketSearch({ keyword, outputDirectory: 'choose' }, { approved: true }, {
+    fs: unexpected, pickDirectory: async () => ({ ok: true, cancelled: true }),
+    api: { tabs: { create: unexpected } },
+  });
+  assert.deepEqual(result, {
+    status: 'needs_review', message: '已取消选择文件夹。', data: { code: 'directory-cancelled', preflight: true },
+  });
+});
+
+test('worker fills the 60 top-selling mug quota across three pages without counting accessories', async () => {
+  let page = 1;
+  let catalog;
+  const api = {
+    permissions: { contains: async () => true },
+    tabs: { create: async () => ({ id: 73 }), get: async () => ({ status: 'complete', url: resultPage }), remove: async () => {} },
+    scripting: { async executeScript({ args: [operation] }) {
+      const id = value => String(6_000_000 + value);
+      const controls = { search: { clicked: true }, 'search-state': { ready: true }, sort: { sorted: true } };
+      if (operation === 'next') { page++; return [{ result: { clicked: true } }]; }
+      if (operation === 'snapshot') return [{ result: { sorted: true, hasMore: true,
+        products: Array.from({ length: 22 }, (_, index) => {
+          const productId = id((page - 1) * 22 + index);
+          return { id: productId, title: index ? `Ceramic coffee mug ${productId}` : `Mug rack ${productId}`,
+            url: 'https://www.temu.com/mug-g-' + productId + '.html', images: [image] };
+        }) } }];
+      return [{ result: controls[operation] }];
+    } },
+  };
+  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp', maxPages: 3, maxProducts: 60, program: 'mug-pod' }, { approved: true }, {
+    api, makeId: () => 'candidates-fixture', pause: async () => {}, fetcher: async () => new Response(png),
+    fs: async (action, request) => {
+      if (action === 'stat') return { kind: 'directory' };
+      if (action === 'ensureDir') return { ok: true };
+      const bytes = Buffer.from(request.data, 'base64');
+      if (request.rel === 'catalog.json') catalog = JSON.parse(bytes.toString('utf8'));
+      return { offset: request.offset + bytes.length };
+    },
+  });
+  assert.equal(result.status, 'completed');
+  assert.equal(result.data.pages, 3);
+  assert.equal(result.data.count, 60);
+  assert.equal(catalog.products.length, 60);
+  assert.equal(catalog.products.at(-1).id, '6000062');
+  assert.ok(catalog.products.every(item => !item.title.includes('rack')));
 });
 
 test('blocked storefront permissions or an unapproved task never open a shopping tab', async () => {

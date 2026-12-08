@@ -1,5 +1,6 @@
 import {
   NATIVE_HOST_NAME,
+  chooseNativeCatalogDirectory,
   chooseNativeProductDirectory,
   describeNativeError,
   execNativeShell,
@@ -78,13 +79,14 @@ let connectionCount = 0;
 let disconnectCount = 0;
 let respond;
 let disconnected;
+let expectedPicker = "chooseProductDirectory";
 chrome.runtime.connectNative = name => {
   assert(name === NATIVE_HOST_NAME, "connect to PageLens host");
   connectionCount++;
   return {
     onMessage: { addListener: fn => { respond = fn; } },
     onDisconnect: { addListener: fn => { disconnected = fn; } },
-    postMessage: message => assert(message.op === "chooseProductDirectory" && Object.keys(message).length === 1, "fixed picker request"),
+    postMessage: message => assert(message.op === expectedPicker && Object.keys(message).length === 1, "fixed picker request"),
     disconnect: () => { disconnectCount++; },
   };
 };
@@ -101,5 +103,13 @@ disconnected();
 const pickerFailure = await missingPicker;
 delete chrome.runtime.lastError;
 assert(pickerFailure.ok === false && /未安装/.test(pickerFailure.error) && connectionCount === 2, "picker can retry and explains installation errors");
+
+expectedPicker = "chooseCatalogOutputDirectory";
+const pickerAbort = new AbortController();
+const catalogPicker = chooseNativeCatalogDirectory(pickerAbort.signal);
+assert((await chooseNativeProductDirectory()).ok === false, "different picker operations do not share a result");
+await new Promise(setImmediate);
+pickerAbort.abort();
+assert((await catalogPicker).cancelled && connectionCount === 3 && disconnectCount === 3, "aborting a catalog task closes its picker port");
 
 console.log("PASS native-host client");

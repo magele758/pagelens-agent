@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { pickProductDirectory } from "./product-directory-picker.mjs";
 import {
   DEFAULT_TIMEOUT_MS,
   HOST_NAME,
@@ -83,8 +84,34 @@ const reply = await new Promise((resolve, reject) => {
 });
 assert(reply.ok && reply.op === "ping", "stdio ping");
 
+const outputDefault = handleFs({ action: "defaultCatalogOutputDirectory" });
+assert(outputDefault.path === path.join(os.homedir(), "Downloads", "PageLens", "Temu 选品"), "native default folder");
+assert(!handleFs({ action: "defaultCatalogOutputDirectory", scope: "agent" }).ok, "only the extension reads the default folder");
+const windowsPath = "D:\\运营资料\\选品";
+const selectedOnWindows = await pickProductDirectory({
+  platform: "win32",
+  catalog: true,
+  execute: async (command, args, options) => {
+    assert(command === "powershell.exe" && options.windowsHide && args.includes("-STA"), "Windows folder picker process");
+    const script = Buffer.from(args.at(-1), "base64").toString("utf16le");
+    assert(script.includes("选择选品保存文件夹") && script.includes("ShowNewFolderButton = $true"), "Windows catalog picker title and new-folder support");
+    return { stdout: JSON.stringify(windowsPath) };
+  },
+});
+assert(selectedOnWindows === windowsPath, "Windows picker preserves the Unicode absolute folder");
+
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-fs-"));
 try {
+  const picked = await handleRequest({ op: "chooseCatalogOutputDirectory" }, {
+    pickDirectory: async ({ catalog }) => { assert(catalog, "catalog picker requested"); return tmp; },
+  });
+  assert(picked.ok && picked.path === tmp, "catalog picker does not require a product manifest");
+  assert(fs.readdirSync(tmp).length === 0, "choosing a folder does not write files");
+  const cancelled = await handleRequest({ op: "chooseCatalogOutputDirectory" }, { pickDirectory: async () => null });
+  assert(cancelled.ok && cancelled.cancelled, "catalog picker cancellation");
+  const forbidden = await handleRequest({ op: "chooseCatalogOutputDirectory", scope: "agent" });
+  assert(!forbidden.ok, "agents cannot open a folder picker");
+
   const rel = await handleRequest({ op: "fs", action: "stat", path: "relative" });
   assert(rel.ok === false && /绝对路径/.test(rel.error), "fs relative");
 

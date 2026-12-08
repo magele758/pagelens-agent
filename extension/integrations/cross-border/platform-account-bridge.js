@@ -8,6 +8,7 @@ const EDITION = '0-6';
 const failures = {
   'platform-account-pairing': '请先连接本页面对应的 PageLens 派单服务。',
   'platform-account-identity': '当前工作台账号与 PageLens 配对账号不一致，请核对后重新配对。',
+  'platform-account-workbench': '暂时无法核验当前工作台登录状态。请刷新工作台页面后重试。',
   'platform-account-unavailable': '暂时无法读取平台与账号，请检查 PageLens 连接后重试。',
   'platform-account-agreement': 'Temu 登录协议已更新，请刷新状态后重新授权。',
   'platform-account-invalid': '请核对平台与账号信息后重试。',
@@ -66,9 +67,21 @@ export function checkPlatformAccountPairing(config, page) {
 }
 
 export async function readPlatformAccountScope(api, sender) {
-  return api.tabs.sendMessage(sender.tabId, {
+  const read = () => api.tabs.sendMessage(sender.tabId, {
     type: PLATFORM_SCOPE_MESSAGE, origin: sender.page.origin, pathname: sender.page.pathname,
-  }, { documentId: sender.documentId }).catch(() => null);
+  }, { documentId: sender.documentId });
+  const scope = await read().catch(() => undefined);
+  if (scope !== undefined) return scope;
+  // A reloaded extension may have lost the content script in an already open tab.
+  try {
+    await api.scripting.executeScript({
+      target: { tabId: sender.tabId, documentIds: [sender.documentId] },
+      files: ['integrations/cross-border/platform-account-marker.js'],
+    });
+    return await read() ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export function matchesPlatformAccountScope(pairingScope, browserScope) {
