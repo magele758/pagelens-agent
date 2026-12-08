@@ -1,6 +1,14 @@
+import { isWorkbenchPage } from './platform-account-bridge.js';
+
 export const CGW_NODE_PATH = '/aipaas-cgw/ai-agent-node';
 export const CGW_WORKER_CONTENT_TYPE = 'application/x-kj-worker+json';
+export const WORKER_MEDIA_MAX_BYTES = 8 * 1024 * 1024;
+export const WORKER_MEDIA_TIMEOUT = 20000;
 const WORKER_ROUTES = new Set(['pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'device-scope']);
+const contentRegistryKey = 'pl.crossBorderWorker.workbenchDocuments';
+const contentMessage = 'pl.crossBorder.workbench-worker-request';
+const mediaMaximumBase64Length = Math.ceil(WORKER_MEDIA_MAX_BYTES / 3) * 4;
+const mediaBody = /^[A-Za-z0-9_-]{43}\n\{"index":(?:[0-9]|1[0-9]|2[0-3])\}$/u;
 
 function parseUrl(value) {
   try { return new URL(value); } catch { return null; }
@@ -88,6 +96,80 @@ export function createWorkerFetcher(api, directFetch = fetch) {
       signal.removeEventListener('abort', abort);
     }
   };
+}
+
+// Registered static content scripts relay only the fixed same-origin worker API.
+// No browser host grant or workbench-page script receives the worker token.
+export function createContentWorkbenchTransport(api) {
+  const storage = api.storage.session;
+  let registering = Promise.resolve();
+  const documents = async () => (await storage.get(contentRegistryKey))[contentRegistryKey] || [];
+  const recordOf = ({ page, tabId, documentId }) => ({
+    origin: page.origin, pathname: page.pathname, tabId, documentId,
+  });
+  const exactPage = (document, page) => document.origin === page.origin &&
+    document.pathname.replace(/\/$/u, '') === page.pathname.replace(/\/$/u, '');
+
+  function register(sender) {
+    const document = recordOf(sender);
+    registering = registering.catch(() => {}).then(async () => {
+      const previous = (await documents()).filter(row => row.tabId !== document.tabId);
+      await storage.set({ [contentRegistryKey]: [document, ...previous].slice(0, 6) });
+    });
+    return registering;
+  }
+
+  async function request(url, options, { workbenchUrl, source, timeout }) {
+    const page = parseUrl(workbenchUrl);
+    const endpoint = new URL(url);
+    const route = endpoint.pathname.split('/').at(-1);
+    const { method, signal, body, headers } = options;
+    const contentType = headers?.['Content-Type'];
+    const media = route === 'media' && method === 'POST' && contentType === CGW_WORKER_CONTENT_TYPE &&
+      typeof body === 'string' && mediaBody.test(body) && timeout <= WORKER_MEDIA_TIMEOUT;
+    const taskCenter = route === 'task-center' && source && method === 'POST' && contentType === CGW_WORKER_CONTENT_TYPE;
+    if (!isWorkbenchPage(page) || endpoint.origin !== page.origin || endpoint.username || endpoint.password ||
+        endpoint.search || endpoint.hash || endpoint.pathname !== CGW_NODE_PATH + '/api/worker/' + route ||
+        (!WORKER_ROUTES.has(route) && !(route === 'workbench-pair' && source) && !taskCenter && !media)) {
+      throw new Error('未知的工作台派单操作。');
+    }
+    await registering;
+    signal.throwIfAborted();
+    const targets = (source ? [recordOf(source)] : await documents()).filter(row => exactPage(row, page));
+    for (const document of targets) {
+      signal.throwIfAborted();
+      const requestId = crypto.randomUUID();
+      const { tabId, documentId, origin, pathname } = document;
+      const send = message => api.tabs.sendMessage(tabId, {
+        type: contentMessage, origin, pathname, requestId, ...message,
+      }, { documentId });
+      const abort = () => { void send({ abort: true }).catch(() => {}); };
+      signal.addEventListener('abort', abort, { once: true });
+      try {
+        const reply = await send({ route, body, contentType, timeout });
+        signal.throwIfAborted();
+        if (reply && Number.isInteger(reply.status)) {
+          if (!media) return new Response(reply.body || null, { status: reply.status });
+          const data = reply.media;
+          if (typeof data !== 'string' || !data || data.length > mediaMaximumBase64Length)
+            return new Response(null, { status: reply.status });
+          const bytes = atob(data);
+          const output = bytes.length <= WORKER_MEDIA_MAX_BYTES ? Uint8Array.from(bytes, value => value.charCodeAt(0)) : null;
+          return new Response(output, { status: reply.status });
+        }
+        break;
+      } catch (error) {
+        signal.throwIfAborted();
+        // No receiver is the only failure that proves this request was never handled.
+        if (!/Receiving end does not exist|No tab with id|No document with id/u.test(error?.message || '')) break;
+      } finally {
+        signal.removeEventListener('abort', abort);
+      }
+    }
+    throw new Error('工作台连接中断，请确认该标签页仍打开且已登录。');
+  }
+
+  return { register, request };
 }
 
 export function usesGatewaySession(base) {

@@ -29,6 +29,7 @@ export async function executeTemuInventory(params, context = {}, {
   async function cachedReceipt() {
     if (!canUseCache()) return;
     const snapshot = await loadInventory(account, api.storage?.local, { scope: inventoryScope, signal }).catch(() => null);
+    signal.throwIfAborted();
     if (snapshot?.complete !== true || snapshot.account !== account || !Number.isFinite(snapshot.scannedAt)) return;
     const { products, scannedAt: observedAt } = snapshot;
     const productCount = new Set(products.map(row => row.id).filter(Boolean)).size;
@@ -40,13 +41,16 @@ export async function executeTemuInventory(params, context = {}, {
   }
   try {
     await reportProgress?.({ step: '核对 Temu 店铺' });
+    signal.throwIfAborted();
     seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api }, context);
+    signal.throwIfAborted();
     account = normalizeShopName(seller?.name);
     if (!isVerifiedTemuShop(account) || shopName && normalizeShopName(shopName) !== account)
       return { status: 'needs_review', message: '当前 Temu 店铺与任务指定店铺不同。', data: base };
     workerTab = await openTemuInventoryWorker(api, { url: 'about:blank', windowId: seller.tab.windowId,
       mode: inventoryWorkerMode, count: inventoryTabs, visible: inventoryWorkerMode === 'tabs' && inventoryTabs === 1 && inventoryPageSize === 500 });
     await reportProgress?.({ step: '打开 Temu 商品列表', tabId: workerTab.id });
+    signal.throwIfAborted();
     const attempt = (preferPageSize, strictPageSize) => scan({ tabId: workerTab.id, expectedAccount: account,
       signal, activeOnly: inventoryScope === 'active', preferPageSize, strictPageSize, concurrency: inventoryTabs,
       maxPages: inventoryMaxPages, cacheMode, accelerateViewport: true,
@@ -60,11 +64,13 @@ export async function executeTemuInventory(params, context = {}, {
     }, { api });
     const firstSize = inventoryPageSize === 'auto' ? 500 : inventoryPageSize;
     let result = await attempt(firstSize, firstSize === 500 || firstSize === 100);
+    signal.throwIfAborted();
     const sameStore = value => !value.issues?.some(issue => /登录|店铺(?:不同|变化)|店铺与任务/u.test(issue));
     if (!result.complete && firstSize === 500 && !inventoryMaxPages && sameStore(result)) {
       signal.throwIfAborted();
       await reportProgress?.({ step: '继续读取 Temu 商品', tabId: workerTab.id });
       const smaller = await attempt(100, true);
+      signal.throwIfAborted();
       if (smaller.complete || (smaller.products?.length ?? 0) >= (result.products?.length ?? 0)) result = smaller;
     }
     const { complete, sampled, productCount, skuCount, skcCount, total, pages, pageSize, elapsedMs, concurrency, cached,
@@ -77,7 +83,10 @@ export async function executeTemuInventory(params, context = {}, {
         const snapshot = complete ? result : enrichTemuInventoryThumbnails(
           await loadTemuCampaignInventory(account, { signal }), result);
         catalog = await syncTemuShopInventory(snapshot, { upload: uploadInventory, signal, reportProgress });
-      } catch { resultIssues.push('本轮读取的商品未同步到服务端清单。'); }
+      } catch {
+        signal.throwIfAborted();
+        resultIssues.push('本轮读取的商品未同步到服务端清单。');
+      }
     }
     if (!complete && !successfulSample && !inventoryMaxPages) {
       signal.throwIfAborted();

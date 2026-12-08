@@ -6,6 +6,7 @@ import { JSDOM } from "jsdom";
 import { captureTab, chromeCall, inject, runJsInTab } from "../lib/chrome.js";
 import { runJs } from "../lib/agent/page-fns.js";
 import { acquireCookiesApi } from "../lib/agent/cookie-tools.js";
+import { TEMU_LOGIN_ACCESS } from "../integrations/cross-border/temu-login-permission.js";
 import {
   ensureOptionalAccess,
   ensureToolPermissions,
@@ -57,7 +58,9 @@ const INSTALL_API = [
   "sidePanel",
   "storage",
   "unlimitedStorage",
+  "webNavigation",
 ];
+const INSTALL_HOSTS = ["https://agentseller.temu.com/*", "https://seller.kuajingmaihuo.com/*"];
 const OPTIONAL_API = [
   "bookmarks",
   "clipboardRead",
@@ -75,7 +78,6 @@ const OPTIONAL_API = [
   "tabGroups",
   "tabs",
   "userScripts",
-  "webNavigation",
 ];
 
 const declaredApi = new Set([...(manifest.permissions || []), ...(manifest.optional_permissions || [])]);
@@ -90,7 +92,9 @@ for (const pattern of PREVIOUS_HOSTS) {
 assert.equal(manifest.name, "chrome-auto-agent");
 assert.deepEqual([...manifest.permissions].sort(), [...INSTALL_API].sort());
 assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...OPTIONAL_API].sort());
-assert.deepEqual(manifest.host_permissions || [], []);
+assert.deepEqual([...(manifest.host_permissions || [])].sort(), [...INSTALL_HOSTS].sort());
+assert.ok(TEMU_LOGIN_ACCESS.origins.every(origin => manifest.host_permissions.includes(origin)));
+assert.ok(TEMU_LOGIN_ACCESS.permissions.every(permission => manifest.permissions.includes(permission)));
 assert.deepEqual([...(manifest.optional_host_permissions || [])].sort(), [...PREVIOUS_HOSTS].sort());
 assert.equal(manifest.permissions.includes("debugger"), true, "Chrome cannot make debugger optional");
 assert.equal((manifest.optional_permissions || []).includes("debugger"), false);
@@ -117,6 +121,15 @@ function fakeApi(contains) {
       return true;
     },
   };
+}
+
+{
+  const api = fakeApi(() => false);
+  const access = await ensureOptionalAccess({ permission: "webNavigation", permissionsApi: api });
+  assert.equal(access.granted, true);
+  assert.equal(access.required, true);
+  assert.equal(isAllowedPermissionQuery({ permissions: ["webNavigation"] }), false);
+  assert.deepEqual(api.requests, []);
 }
 
 {

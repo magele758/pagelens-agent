@@ -3,6 +3,7 @@ import { waitForTemu } from '../../flows/temu/workflow-tab.js';
 import { loginTemuFromSource, recoverTemuSession, TEMU_LOGIN_AGREEMENT_REVISION } from './temu-login-popup.js';
 import { listTemuPlatformAccounts, readTemuPlatformLogin } from './temu-platform-login.js';
 import { readCurrentSellerSite } from './temu-current-site.js';
+import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
 
 const stateKey = 'pl.temuLogin.accounts';
 const usableLogin = new Set(['hosted-login', 'login-required']);
@@ -16,6 +17,16 @@ const invalid = () => accountError('invalid', '请核对平台或账号资料。
 const boundedLabel = value => typeof value === 'string' && value.length <= 120 && !/\p{Cc}/u.test(value) ? value.trim() : '';
 const maskPhone = value => /^\d{6,15}$/u.test(value || '') ? '•••• ' + value.slice(-4) : '';
 const signedOut = () => ({ status: 'signed-out' });
+const officialLoginFailures = Object.freeze({
+  'temu-login-account': '暂时无法确认登录的 Temu 店铺与所选账号一致。',
+  'temu-login-closed': 'Temu 登录窗口已关闭，请重新点击登录。',
+  'temu-login-form': '无法核对 Temu 登录表单，请在官方窗口确认后重试。',
+  'temu-login-popup': '未能核实 Temu 官方登录窗口，请检查 Chrome 的弹窗设置。',
+  'temu-login-rejected': 'Temu 未接受登录，请在官方窗口核对账户状态及密码。',
+  'temu-login-route': 'Temu 登录页已离开卖家中心，请重新点击登录。',
+  'temu-login-timeout': '等待 Temu 登录超时，请在官方窗口确认后重试。',
+  'temu-manual-signout': '请在当前 Chrome 的 Temu 卖家中心退出原账号，然后重新点选目标账号。',
+});
 
 function safeAccountLabel(label, credential) {
   const text = boundedLabel(label);
@@ -157,10 +168,12 @@ export function createTemuLoginAccounts(api, {
       platforms: platformsFor(current),
       accounts,
       temuLoginAgreementRevision: TEMU_LOGIN_AGREEMENT_REVISION,
+      supportsAutoLoginOnCreate: true,
       current: {
         platformId: 'temu', status: active.status, accountId: account?.id || '',
         identifierMasked: account?.identifierMasked || '', shopName: safeAccountLabel(active.shopName),
         site: safeAccountLabel(active.site), message: boundedLabel(active.message),
+        canOpenLoginWindow: active.status === 'requires-action' && Number.isInteger(active.tabId),
       },
       running: Boolean(switching),
     };
@@ -186,10 +199,9 @@ export function createTemuLoginAccounts(api, {
     if (platformId !== 'temu') throw accountError('unsupported', '该平台暂未接入浏览器登录。');
   };
   const readSellerRights = async (login = false) => {
-    const origins = ['https://agentseller.temu.com/*'];
-    if (login) origins.push('https://seller.kuajingmaihuo.com/*');
-    if (!await api.permissions.contains({ origins, ...(login && { permissions: ['webNavigation'] }) }))
-      throw accountError('unavailable', '请允许 PageLens 访问 Temu 卖家中心。');
+    const access = login ? TEMU_LOGIN_ACCESS : { origins: TEMU_LOGIN_ACCESS.origins.slice(0, 1) };
+    if (!await api.permissions.contains(access))
+      throw accountError(login ? 'seller-permission' : 'unavailable', '请在登录时允许 PageLens 访问 Temu 卖家中心。');
   };
   async function managePlatformAccounts(action, payload, config) {
     if (!config?.deviceId) throw accountError('unavailable', '请先连接当前浏览器。');
@@ -262,36 +274,37 @@ export function createTemuLoginAccounts(api, {
       throw accountError('missing', '找不到该账号，请刷新后重试。');
     if (action === 'save') {
       if (!boundedLabel(input.label) || input.label.length > 64 || !entry && current.accounts.length >= 25) throw invalid();
-      let updated;
-      let changedIdentity = false;
-      if (input.platformId === 'temu' && entry?.kind !== 'platform') {
-        const previous = entry?.credential;
-        const phone = input.identifier || previous?.phone;
-        const password = input.password === '' || input.password == null ? previous?.password : input.password;
-        const countryCode = input.countryCode || previous?.countryCode || entry?.countryCode;
-        let credential;
-        if (input.identifier || input.password || previous || !entry) {
-          try { credential = localCredential({ countryCode, phone, password }); }
-          catch { throw accountError('credentials', '请填写有效的区号、手机号和密码。'); }
-        }
-        changedIdentity = Boolean(entry && credential &&
-          (credential.phone !== previous?.phone || credential.countryCode !== previous?.countryCode));
-        updated = { ...entry, kind: 'local', credential, countryCode,
-          identifierMasked: maskPhone(credential?.phone) || entry?.identifierMasked || '',
-          label: safeAccountLabel(input.label, credential) };
-        if (changedIdentity) delete updated.agreementRevision;
-      } else {
-        if (input.identifier || input.password || input.countryCode) throw invalid();
-        updated = { ...entry, kind: entry?.kind || 'local', label: safeAccountLabel(input.label) };
+      const enableAutoLogin = input.agreementRevision !== undefined;
+      const hasCredentialFields = [input.identifier, input.countryCode, input.password]
+        .some(value => value !== undefined);
+      if (entry) {
+        if (hasCredentialFields || enableAutoLogin) throw invalid();
+        const updated = { ...entry, label: safeAccountLabel(input.label, entry.credential) };
+        await save({ ...current, accounts: current.accounts.map(row => row === entry ? updated : row) }, true);
+        return result();
       }
-      updated = { ...updated, id: entry?.id || crypto.randomUUID(), platformId: input.platformId };
-      const accounts = entry ? current.accounts.map(row => row.id === entry.id ? updated : row)
-        : [...current.accounts, updated];
-      await save({ ...current, accounts,
-        ...(changedIdentity && entry.id === current.selectedId && { selectedId: '' }),
-        ...(changedIdentity && entry.id === current.verifiedId && { verifiedId: '', verifiedShop: '' }),
-        ...(changedIdentity && entry.id === current.currentView?.accountId &&
-          { currentView: { ...current.currentView, accountId: '' } }),
+
+      if (enableAutoLogin) {
+        if (input.platformId !== 'temu') throw invalid();
+        if (input.agreementRevision !== TEMU_LOGIN_AGREEMENT_REVISION)
+          throw accountError('agreement', 'Temu 登录协议已更新，请刷新状态后重新授权。');
+      }
+      let credential;
+      if (input.platformId === 'temu') {
+        try {
+          credential = localCredential({
+            countryCode: input.countryCode, phone: input.identifier, password: input.password,
+          });
+        } catch { throw accountError('credentials', '请填写有效的区号、手机号和密码。'); }
+      } else if (hasCredentialFields) {
+        throw invalid();
+      }
+      const created = { id: crypto.randomUUID(), kind: 'local', platformId: input.platformId,
+        label: safeAccountLabel(input.label, credential),
+        ...(credential && { credential, countryCode: credential.countryCode, identifierMasked: maskPhone(credential.phone) }),
+        ...(enableAutoLogin && { agreementRevision: TEMU_LOGIN_AGREEMENT_REVISION }) };
+      await save({ ...current, accounts: [...current.accounts, created],
+        ...(enableAutoLogin && !current.selectedId && { selectedId: created.id }),
       }, true);
       return result();
     }
@@ -309,7 +322,7 @@ export function createTemuLoginAccounts(api, {
       if (input.enabled && input.agreementRevision !== TEMU_LOGIN_AGREEMENT_REVISION)
         throw accountError('agreement', 'Temu 登录协议已更新，请刷新状态后重新授权。');
       if (input.enabled && !safeEntry(entry, config.workbenchUrl).hasPassword)
-        throw accountError('credentials', '请先在账号卡片补齐登录资料。');
+        throw accountError('credentials', '此账号缺少登录凭据，请重新添加账号。');
       const updated = { ...entry };
       if (input.enabled) updated.agreementRevision = TEMU_LOGIN_AGREEMENT_REVISION;
       else delete updated.agreementRevision;
@@ -320,9 +333,9 @@ export function createTemuLoginAccounts(api, {
     }
     if (action !== 'login') throw invalid();
     requireTemu(input.platformId);
-    await readSellerRights(true);
     if (!safeEntry(entry, config.workbenchUrl).hasPassword)
-      throw accountError('credentials', '请编辑账号并保存登录资料。');
+      throw accountError('credentials', '此账号缺少登录凭据，请重新添加账号。');
+    await readSellerRights(true);
     try {
       await manager.manage({ type: 'pl.crossBorder.temu-login-switch', id: entry.id, useAccountCard: true }, config);
     } catch {
@@ -411,9 +424,8 @@ export function createTemuLoginAccounts(api, {
           }),
         });
       })().catch(async error => {
-        const message = error.code === 'temu-manual-signout'
-          ? '请在当前 Chrome 的 Temu 卖家中心退出原账号，然后重新点选目标账号。'
-          : 'Temu 登录尚未完成，请检查官方窗口后重试。';
+        const message = Object.hasOwn(officialLoginFailures, error?.code)
+          ? officialLoginFailures[error.code] : 'Temu 登录尚未完成，请检查官方窗口后重试。';
         await save({ ...current, verifiedId: '', verifiedShop: '', pendingId: '',
           currentView: { status: 'unknown', message }, message });
       }).finally(() => { switching = undefined; switchAbort = undefined; });

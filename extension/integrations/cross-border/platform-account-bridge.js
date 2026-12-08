@@ -8,6 +8,7 @@ const EDITION = '0-6';
 const failures = {
   'platform-account-pairing': '请先连接本页面对应的 PageLens 派单服务。',
   'platform-account-identity': '当前工作台账号与 PageLens 配对账号不一致，请核对后重新配对。',
+  'platform-account-workbench': '无法核对当前工作台登录，请刷新工作台后重试。',
   'platform-account-unavailable': '暂时无法读取平台与账号，请检查 PageLens 连接后重试。',
   'platform-account-agreement': 'Temu 登录协议已更新，请刷新状态后重新授权。',
   'platform-account-invalid': '请核对平台与账号信息后重试。',
@@ -17,6 +18,7 @@ const failures = {
   'platform-account-credentials': '请检查账号和密码后重试。',
   'platform-account-window': '暂时无法打开官方登录窗口，请检查 Chrome 的弹窗设置。',
   'platform-account-signout': '暂时无法核实 Temu 已退出，请查看当前浏览器里的 Temu 页面。',
+  'platform-account-seller-permission': '请允许 PageLens 访问 Temu 卖家中心。',
 };
 
 export function platformAccountError(code) {
@@ -36,18 +38,26 @@ function isLocalPage(page) {
   return page.protocol === 'http:' && LOOPBACK_HOSTS.has(page.hostname) && page.port === '3012';
 }
 
-function isWorkbenchPage(page) {
+export function isWorkbenchPage(page) {
   return page && !page.username && !page.password &&
     [WORKBENCH_PATH, WORKBENCH_PATH + '/'].includes(page.pathname) &&
     (page.origin === WORKBENCH_ORIGIN || isLocalPage(page));
 }
 
-export function platformAccountSender(sender) {
+function readWorkbenchSender(sender) {
   const page = parseUrl(sender?.url);
-  if (!isWorkbenchPage(page) || sender.id || page.origin !== sender.origin || sender.frameId !== 0 ||
+  if (!isWorkbenchPage(page) || page.origin !== sender.origin || sender.frameId !== 0 ||
       sender.documentLifecycle !== 'active' || !Number.isInteger(sender.tab?.id) || sender.tab.incognito ||
       typeof sender.documentId !== 'string' || !sender.documentId) return null;
   return { page, tabId: sender.tab.id, documentId: sender.documentId };
+}
+
+export function platformAccountSender(sender) {
+  return sender?.id ? null : readWorkbenchSender(sender);
+}
+
+export function platformAccountContentSender(sender, extensionId) {
+  return extensionId && sender?.id === extensionId ? readWorkbenchSender(sender) : null;
 }
 
 export function checkPlatformAccountPairing(config, page) {
@@ -71,12 +81,14 @@ export async function readPlatformAccountScope(api, sender) {
   }, { documentId: sender.documentId }).catch(() => null);
 }
 
+export function validPlatformAccountScope(scope) {
+  return Boolean(scope?.edition === EDITION && ['0', '1'].includes(scope.identify) &&
+    typeof scope.userId === 'string' && scope.userId && typeof scope.tenantId === 'string' && scope.tenantId &&
+    ((scope.identify === '0') === (scope.tenantId === '0')));
+}
+
 export function matchesPlatformAccountScope(pairingScope, browserScope) {
-  return Boolean(pairingScope && browserScope && pairingScope.edition === EDITION &&
-    browserScope.edition === EDITION && ['0', '1'].includes(browserScope.identify) &&
-    typeof browserScope.userId === 'string' && browserScope.userId &&
-    typeof browserScope.tenantId === 'string' && browserScope.tenantId &&
-    ((browserScope.identify === '0') === (browserScope.tenantId === '0')) &&
+  return Boolean(validPlatformAccountScope(pairingScope) && validPlatformAccountScope(browserScope) &&
     ['userId', 'tenantId', 'identify'].every(key => pairingScope[key] === browserScope[key]));
 }
 
@@ -94,6 +106,16 @@ export function platformAccountRequest(input) {
     throw platformAccountError('platform-account-invalid');
   const { action } = input;
   switch (action) {
+    case 'task-center': {
+      const command = input.command;
+      if (command === 'list' && Object.keys(input).length === 2) return { action, payload: { action: command } };
+      if (command === 'cancel' && Object.keys(input).length === 3)
+        return { action, payload: { action: command, id: field(input, 'id', 128, true) } };
+      throw platformAccountError('platform-account-invalid');
+    }
+    case 'connect':
+      if (Object.keys(input).length !== 1) throw platformAccountError('platform-account-invalid');
+      return { action, payload: {} };
     case 'list':
       return { action, payload: {} };
     case 'save':
@@ -101,6 +123,7 @@ export function platformAccountRequest(input) {
         id: field(input, 'id', 128), platformId: field(input, 'platformId', 128, true),
         label: field(input, 'label', 64, true), countryCode: field(input, 'countryCode', 8),
         identifier: field(input, 'identifier', 32), password: field(input, 'password', 160),
+        agreementRevision: field(input, 'agreementRevision', 64),
       } };
     case 'set-auto-login':
       if (typeof input.enabled !== 'boolean') throw platformAccountError('platform-account-invalid');

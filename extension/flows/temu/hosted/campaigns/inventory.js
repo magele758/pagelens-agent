@@ -908,6 +908,7 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
           const reverse = group[0] - 1 > totalPages - group.at(-1);
           return runTab(id, false, () => reverse ? group.pop() : group.shift(), reverse ? totalPages : undefined);
         }));
+        signal?.throwIfAborted();
         for (const outcome of retries) if (outcome.status === "fulfilled") readFailures.push(...outcome.value.issues);
       }
     }

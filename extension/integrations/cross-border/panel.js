@@ -1,11 +1,12 @@
 import { originPatternFromUrl } from '../../lib/optional-permissions.js';
 import { workerEndpoint } from './worker.js';
 import { normalizeMediaOrigins } from './media.js';
+import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
 import { usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
 
 const sellerOrigins = {
   fangguo: ['https://fangguo.com/*'],
-  temu: ['https://agentseller.temu.com/*', 'https://agentseller-eu.temu.com/*'],
+  temu: ['https://agentseller-eu.temu.com/*'],
   shopee: ['https://seller.shopee.cn/*'],
   tencent: ['https://docs.qq.com/*'],
 };
@@ -14,6 +15,7 @@ const stateLabel = {
   paired: '已连接，等待任务',
   running: '执行中',
   completed: '已完成，回执已送回 Bot',
+  cancelled: '已停止，回执已送回 Bot',
   needs_review: '待核对，回执已送回 Bot',
   submission_unknown: '提交结果待核对，回执已送回 Bot',
   failed: '任务失败，回执已送回 Bot',
@@ -166,9 +168,8 @@ function bindTemuLogin(get, send, api) {
   switchButton.addEventListener('click', async () => {
     switchButton.disabled = true;
     try {
-      if (api.permissions?.request && !await api.permissions.request({ origins: [
-        'https://agentseller.temu.com/*', 'https://seller.kuajingmaihuo.com/*',
-      ], permissions: ['webNavigation'] })) throw Error('请允许访问 Temu 官方卖家中心和登录窗口。');
+      if (api.permissions?.request && !await api.permissions.request(TEMU_LOGIN_ACCESS))
+        throw Error('请允许访问 Temu 官方卖家中心和登录窗口。');
       paintLogin(await request('switch', { id: select.value }));
     } catch (error) { status.textContent = error.message; switchButton.disabled = false; }
   });
