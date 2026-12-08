@@ -1,0 +1,502 @@
+#!/usr/bin/env node
+/**
+ * 企业 ZIP 壳确定性构建。
+ *
+ * 把 extension/ 裁成可分发目录，用 manifest.key（Base64 SPKI）锁死扩展 ID，
+ * 写入 incognito 与未放宽的扩展页 CSP，并产出可 POST 到
+ * /api/ops/pagelens-flows/shells 的 release-meta.json。
+ *
+ * 打包不用系统 zip：它会写入本地时间和宿主扩展字段，SHA-256 无法复现。
+ * 这里使用固定 DOS 时间戳的 STORE 归档。
+ */
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { crc32 } from "node:zlib";
+import { FLOW_SCHEMA_VERSION_MAX } from "../extension/lib/flow-release/contract.js";
+
+const SAFE_EXTENSION_PAGES_CSP = "script-src 'self'; object-src 'self'";
+const SCRIPT_DIRECTIVES = new Set(["script-src", "script-src-elem", "script-src-attr", "default-src"]);
+const ALLOWED_SCRIPT_SOURCES = new Set(["'self'", "'none'", "'wasm-unsafe-eval'"]);
+const EXCLUDED_DIRS = new Set(["tools", "tests"]);
+const EXCLUDED_FILES = new Set(["local-development.json", "README.md", ".DS_Store"]);
+const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const DOS_TIME = 0;
+const DOS_DATE = (1 << 5) | 1;
+const SHELL_REGISTER_PATH = "/api/ops/pagelens-flows/shells";
+
+function fail(message) {
+  throw new Error(message);
+}
+
+export function chromeExtensionIdFromSha256(digest) {
+  const hash = Buffer.isBuffer(digest) ? digest : Buffer.from(digest);
+  if (hash.length < 16) fail("SHA-256 摘要不足 16 字节，无法计算扩展 ID");
+  const hex = hash.subarray(0, 16).toString("hex");
+  let id = "";
+  for (const nibble of hex) {
+    id += String.fromCharCode(97 + Number.parseInt(nibble, 16));
+  }
+  return id;
+}
+
+export function normalizeManifestKey(manifestKey) {
+  const compact = String(manifestKey ?? "").replace(/\s+/g, "");
+  if (!compact) fail("manifestKey 必填，且必须是 Base64 SPKI 公钥");
+  let b64 = compact.replace(/-/g, "+").replace(/_/g, "/").replace(/=+$/g, "");
+  if (!/^[A-Za-z0-9+/]+$/.test(b64)) fail("manifestKey 必须是 Base64 SPKI 公钥");
+  while (b64.length % 4) b64 += "=";
+  const der = Buffer.from(b64, "base64");
+  if (!der.length || der[0] !== 0x30) fail("manifestKey 必须是 Base64 SPKI 公钥");
+  return { der, base64: der.toString("base64") };
+}
+
+export function extensionIdFromManifestKey(manifestKey) {
+  const { der } = normalizeManifestKey(manifestKey);
+  return chromeExtensionIdFromSha256(createHash("sha256").update(der).digest());
+}
+
+export function assertPackVersion(raw) {
+  const version = String(raw ?? "").trim();
+  if (!version) fail("版本号必填，且必须是合法 SemVer");
+  const match = SEMVER_RE.exec(version);
+  if (!match) fail(`版本号不是合法 SemVer（需要 MAJOR.MINOR.PATCH）: ${version}`);
+  const parts = [match[1], match[2], match[3]].map(Number);
+  if (parts.some((part) => part > 65536)) fail(`版本号超出 Chrome 清单上限 65536: ${version}`);
+  return version;
+}
+
+function assertChannel(raw) {
+  const channel = String(raw ?? "").trim() || "enterprise";
+  if (!CHANNEL_RE.test(channel)) fail(`channel 只能包含小写字母、数字、_ 和 -: ${channel}`);
+  return channel;
+}
+
+export function isExcludedExtensionPath(relPosix) {
+  const parts = String(relPosix || "").split("/").filter(Boolean);
+  if (parts.some((part) => EXCLUDED_DIRS.has(part))) return true;
+  const base = parts[parts.length - 1] || "";
+  if (EXCLUDED_FILES.has(base)) return true;
+  if (base.endsWith(".test.js") || base.endsWith(".test.mjs") || base.endsWith(".map")) return true;
+  return false;
+}
+
+function cspTokens(policy) {
+  return String(policy || "").split(/[\s;]+/).filter(Boolean);
+}
+
+function assertExtensionPagesCsp(policy) {
+  if (typeof policy !== "string" || !policy.trim()) {
+    fail("content_security_policy.extension_pages 必须是非空字符串");
+  }
+  for (const token of cspTokens(policy)) {
+    if (token === "'unsafe-eval'" || token === "unsafe-eval") {
+      fail("企业清单不能放宽 extension_pages 到 unsafe-eval");
+    }
+  }
+  let sawScriptSrc = false;
+  let sawObjectSrc = false;
+  for (const part of policy.split(";")) {
+    const bits = part.trim().split(/\s+/).filter(Boolean);
+    if (!bits.length) continue;
+    const [directive, ...sources] = bits;
+    if (directive === "script-src") sawScriptSrc = true;
+    if (directive === "object-src") sawObjectSrc = true;
+    if (!SCRIPT_DIRECTIVES.has(directive)) continue;
+    for (const source of sources) {
+      if (!ALLOWED_SCRIPT_SOURCES.has(source)) {
+        fail(`企业清单不能放宽 extension_pages 到远程脚本源: ${source}`);
+      }
+    }
+    if (directive === "script-src" && !sources.includes("'self'")) {
+      fail("企业清单的 script-src 必须包含 'self'");
+    }
+  }
+  if (!sawScriptSrc) fail("企业清单的 extension_pages 必须声明 script-src 'self'");
+  if (!sawObjectSrc) fail("企业清单的 extension_pages 必须声明 object-src 'self'");
+  const objectSources = policy
+    .split(";")
+    .map((part) => part.trim().split(/\s+/).filter(Boolean))
+    .find((bits) => bits[0] === "object-src")
+    ?.slice(1) || [];
+  for (const source of objectSources) {
+    if (source !== "'self'" && source !== "'none'") {
+      fail(`企业清单的 object-src 不能放宽: ${source}`);
+    }
+  }
+}
+
+function ensureEnterpriseCsp(manifest) {
+  if (manifest.sandbox) fail("企业清单不能声明 sandbox");
+  if (manifest.content_security_policy == null) {
+    manifest.content_security_policy = { extension_pages: SAFE_EXTENSION_PAGES_CSP };
+  }
+  const csp = manifest.content_security_policy;
+  if (!csp || typeof csp !== "object" || Array.isArray(csp)) {
+    fail("content_security_policy 必须是对象");
+  }
+  if (csp.sandbox) fail("企业清单不能声明 sandbox");
+  if (!csp.extension_pages) csp.extension_pages = SAFE_EXTENSION_PAGES_CSP;
+  assertExtensionPagesCsp(csp.extension_pages);
+}
+
+export function buildEnterpriseManifest(source, { version, manifestKey }) {
+  if (!source || typeof source !== "object" || Array.isArray(source)) fail("manifest.json 必须是对象");
+  if (source.manifest_version !== 3) fail("企业 ZIP 只打包 Manifest V3");
+  const manifest = structuredClone(source);
+  manifest.version = assertPackVersion(version);
+  const key = normalizeManifestKey(manifestKey);
+  manifest.key = key.base64;
+  manifest.incognito = "not_allowed";
+  ensureEnterpriseCsp(manifest);
+  return {
+    manifest,
+    extensionId: chromeExtensionIdFromSha256(createHash("sha256").update(key.der).digest()),
+  };
+}
+
+export function normalizeSigningKeys(raw) {
+  if (raw == null || raw === "") return {};
+  const entries = Array.isArray(raw)
+    ? raw.map((item) => {
+        const kid = String(item?.keyId || item?.kid || item?.id || "").trim();
+        const pub = String(item?.publicKey || item?.public_key || item?.spki || "");
+        return [kid, pub];
+      })
+    : Object.entries(raw);
+  if (!Array.isArray(raw) && (typeof raw !== "object" || raw == null)) {
+    fail("signingKeys 必须是公钥表或 { keyId, publicKey } 数组");
+  }
+  const keys = {};
+  for (const [kid, pub] of entries) {
+    const id = String(kid || "").trim();
+    const value = String(pub || "").replace(/\s+/g, "");
+    if (!id || !value) fail("signingKeys 的 keyId 和公钥都不能为空");
+    if (id === "__proto__" || id === "prototype" || id === "constructor") {
+      fail(`signingKeys 不允许使用 keyId ${id}`);
+    }
+    keys[id] = value;
+  }
+  return keys;
+}
+
+function normalizeBaseUrl(raw) {
+  if (raw == null) return "";
+  const baseUrl = String(raw).trim().replace(/\/+$/g, "");
+  if (!baseUrl) return "";
+  if (/\s/.test(baseUrl)) fail("flowReleaseBaseUrl 不能包含空白");
+  return baseUrl;
+}
+
+function stableStringify(value) {
+  const sortValue = (input) => {
+    if (Array.isArray(input)) return input.map(sortValue);
+    if (input && typeof input === "object") {
+      const sorted = {};
+      for (const key of Object.keys(input).sort()) sorted[key] = sortValue(input[key]);
+      return sorted;
+    }
+    return input;
+  };
+  return `${JSON.stringify(sortValue(value), null, 2)}\n`;
+}
+
+function readJson(path) {
+  try {
+    return JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    fail(`无法解析 ${path}: ${error.message}`);
+  }
+}
+
+function copyExtensionTree(src, dest) {
+  mkdirSync(dest, { recursive: true });
+  const stack = [""];
+  while (stack.length) {
+    const rel = stack.pop();
+    const abs = rel ? join(src, rel) : src;
+    const entries = readdirSync(abs, { withFileTypes: true });
+    for (const entry of entries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (isExcludedExtensionPath(childRel)) continue;
+      const from = join(abs, entry.name);
+      const to = join(dest, childRel);
+      if (entry.isDirectory()) {
+        mkdirSync(to, { recursive: true });
+        stack.push(childRel);
+      } else if (entry.isFile()) {
+        copyFileSync(from, to);
+      } else if (entry.isSymbolicLink()) {
+        fail(`企业包拒绝符号链接: ${childRel}`);
+      }
+    }
+  }
+}
+
+function collectFiles(root) {
+  const files = [];
+  const stack = [""];
+  while (stack.length) {
+    const rel = stack.pop();
+    const abs = rel ? join(root, rel) : root;
+    const entries = readdirSync(abs, { withFileTypes: true }).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    for (const entry of entries) {
+      const childRel = rel ? `${rel}/${entry.name}` : entry.name;
+      if (isExcludedExtensionPath(childRel)) continue;
+      if (childRel.includes("\\") || childRel.split("/").includes("..")) fail(`非法打包路径: ${childRel}`);
+      const from = join(abs, entry.name);
+      if (entry.isDirectory()) stack.push(childRel);
+      else if (entry.isFile()) files.push({ name: childRel, data: readFileSync(from) });
+      else if (entry.isSymbolicLink()) fail(`企业包拒绝符号链接: ${childRel}`);
+    }
+  }
+  files.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  return files;
+}
+
+function zipStore(files) {
+  if (files.length > 0xffff) fail("企业 ZIP 文件数超过 ZIP16 上限");
+  const parts = [];
+  const centrals = [];
+  let offset = 0;
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, "utf8");
+    if (nameBuf.length > 0xffff) fail(`路径过长: ${file.name}`);
+    const data = file.data;
+    if (data.length > 0xffffffff) fail(`文件过大: ${file.name}`);
+    const crc = crc32(data) >>> 0;
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(DOS_TIME, 10);
+    local.writeUInt16LE(DOS_DATE, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(0x0314, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(DOS_TIME, 12);
+    central.writeUInt16LE(DOS_DATE, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0o100644 * 0x10000, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    parts.push(local, data);
+    centrals.push(central);
+    offset += local.length + data.length;
+  }
+  const cd = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(cd.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...parts, cd, eocd]);
+}
+
+function defaultsDocument({ channel, baseUrl, signingKeys }) {
+  return {
+    accountSlot: "",
+    allowUnverifiedDev: false,
+    baseUrl,
+    channel,
+    deviceId: "",
+    enabled: Boolean(baseUrl),
+    trustedPublicKeys: signingKeys,
+  };
+}
+
+function releaseMetaDocument({ channel, extensionId, fileName, version, zipSha256, sizeBytes }) {
+  return {
+    channel,
+    extensionId,
+    extension_id: extensionId,
+    fileName,
+    incognito: "not_allowed",
+    schemaMax: FLOW_SCHEMA_VERSION_MAX,
+    schema_max: FLOW_SCHEMA_VERSION_MAX,
+    shellVersion: version,
+    shell_version: version,
+    sizeBytes,
+    size_bytes: sizeBytes,
+    zipSha256,
+    zip_sha256: zipSha256,
+  };
+}
+
+export async function buildEnterpriseZip({
+  rootDir,
+  outDir,
+  channel,
+  manifestKey,
+  signingKeys,
+  versionOverride,
+  flowReleaseBaseUrl,
+} = {}) {
+  if (!rootDir) fail("rootDir 必填");
+  if (!outDir) fail("outDir 必填");
+  const root = resolve(rootDir);
+  const output = resolve(outDir);
+  const extensionDir = join(root, "extension");
+  const manifestPath = join(extensionDir, "manifest.json");
+  if (output === extensionDir || output.startsWith(`${extensionDir}${sep}`)) {
+    fail("outDir 不能放在 extension/ 里面");
+  }
+  const sourceManifest = readJson(manifestPath);
+  const version = assertPackVersion(versionOverride == null ? sourceManifest.version : versionOverride);
+  const packChannel = assertChannel(channel);
+  const keys = normalizeSigningKeys(signingKeys);
+  const baseUrl = normalizeBaseUrl(flowReleaseBaseUrl);
+  const writeDefaults = Object.keys(keys).length > 0 || (flowReleaseBaseUrl != null && String(flowReleaseBaseUrl).trim() !== "");
+  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, { version, manifestKey });
+  const fileName = `pagelens-enterprise-${packChannel}-${version}.zip`;
+  const staging = join(output, `.staging-${process.pid}-${Date.now()}`);
+  mkdirSync(output, { recursive: true });
+  try {
+    copyExtensionTree(extensionDir, staging);
+    writeFileSync(join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
+    if (writeDefaults) {
+      writeFileSync(join(staging, "flow-release-defaults.json"), stableStringify(defaultsDocument({
+        channel: packChannel,
+        baseUrl,
+        signingKeys: keys,
+      })));
+    }
+    const zipBytes = zipStore(collectFiles(staging));
+    const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
+    const sizeBytes = zipBytes.length;
+    const releaseMeta = releaseMetaDocument({
+      channel: packChannel,
+      extensionId,
+      fileName,
+      version,
+      zipSha256,
+      sizeBytes,
+    });
+    const zipPath = join(output, fileName);
+    const metaPath = join(output, "release-meta.json");
+    writeFileSync(zipPath, zipBytes);
+    writeFileSync(metaPath, stableStringify(releaseMeta));
+    return {
+      zipPath,
+      metaPath,
+      fileName,
+      extensionId,
+      zipSha256,
+      sizeBytes,
+      version,
+      channel: packChannel,
+      registerPath: SHELL_REGISTER_PATH,
+      releaseMeta,
+    };
+  } finally {
+    rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function takeArg(argv, index, flag) {
+  const value = argv[index + 1];
+  if (value == null || value.startsWith("--")) fail(`${flag} 缺少参数`);
+  return value;
+}
+
+function parseCli(argv) {
+  const options = { signingKeys: {} };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") options.help = true;
+    else if (arg === "--root") options.rootDir = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--out") options.outDir = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--channel") options.channel = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--version") options.versionOverride = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--manifest-key") options.manifestKey = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--manifest-key-file") options.manifestKey = readFileSync(takeArg(argv, i, arg), "utf8"), i += 1;
+    else if (arg === "--base-url") options.flowReleaseBaseUrl = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--signing-keys") {
+      Object.assign(options.signingKeys, normalizeSigningKeys(readJson(takeArg(argv, i, arg))));
+      i += 1;
+    } else if (arg === "--signing-key") {
+      const pair = takeArg(argv, i, arg);
+      const eq = pair.indexOf("=");
+      if (eq <= 0) fail("--signing-key 需要 kid=base64");
+      options.signingKeys[pair.slice(0, eq)] = pair.slice(eq + 1);
+      i += 1;
+    } else fail(`未知参数: ${arg}`);
+  }
+  return options;
+}
+
+function printHelp() {
+  console.log(`用法: node scripts/build-enterprise-zip.mjs --manifest-key <base64-spki> [选项]
+
+选项:
+  --root <dir>              仓库根目录，默认是脚本上级目录
+  --out <dir>               输出目录，默认 dist/enterprise
+  --version <semver>        覆盖 manifest.version
+  --channel <name>          渠道，默认 enterprise
+  --base-url <url>          写入 flow-release-defaults.json
+  --signing-key <kid=b64>   内置验签公钥，可重复
+  --signing-keys <file>     公钥表 JSON
+  --manifest-key-file <f>   从文件读取 manifest.key
+
+登记: POST ${SHELL_REGISTER_PATH}，正文为输出目录里的 release-meta.json`);
+}
+
+async function main() {
+  const options = parseCli(process.argv.slice(2));
+  if (options.help) {
+    printHelp();
+    return;
+  }
+  const here = dirname(fileURLToPath(import.meta.url));
+  const result = await buildEnterpriseZip({
+    rootDir: options.rootDir || resolve(here, ".."),
+    outDir: options.outDir || resolve(here, "../dist/enterprise"),
+    channel: options.channel,
+    manifestKey: options.manifestKey,
+    signingKeys: options.signingKeys,
+    versionOverride: options.versionOverride,
+    flowReleaseBaseUrl: options.flowReleaseBaseUrl,
+  });
+  console.log(`${result.zipPath}`);
+  console.log(`extensionId=${result.extensionId}`);
+  console.log(`zipSha256=${result.zipSha256}`);
+  console.log(`sizeBytes=${result.sizeBytes}`);
+  console.log(`POST ${result.registerPath} <= ${result.metaPath}`);
+}
+
+function isDirectRun() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  return import.meta.url === pathToFileURL(resolve(entry)).href;
+}
+
+if (isDirectRun()) {
+  main().catch((error) => {
+    console.error(error.message || error);
+    process.exitCode = 1;
+  });
+}

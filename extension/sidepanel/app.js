@@ -75,11 +75,12 @@ import { bindPinnedTab, clearPinnedTab, pickTargetTab, refreshTab } from "./tab-
 import { applyUiTheme, bindThemeEditor } from "./theme.js";
 import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
+import { CATALOG_GATE_MESSAGES, remoteLaunchDenial, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { bindGeekbiSettings } from "../integrations/geekbi/settings.js";
 import { bindTemuPod } from "../flows/temu/pod/panel.js";
 import { bindTemuHosted } from "../flows/temu/hosted/panel.js";
 import { bindDailyOperations } from "../skill-components/daily-operations/panel.js";
-import { bindWorkflowShortcuts } from "./workflow-shortcuts.js";
+import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "./workflow-shortcuts.js";
 import { bindTemuListingPanel } from "./temu-listing-panel.js";
 import { bindTemuSellerOperationsPanel } from "../flows/temu/seller-operations/panel.js";
 import { bindXiaohongshuLeadPanel } from "../flows/xiaohongshu/panel.js";
@@ -94,6 +95,7 @@ import { isResumableRun } from "../lib/agent/context.js";
 import { DELEGATE_STORAGE_KEY } from "../lib/agent/delegate.js";
 import { APPROVAL_STORAGE_KEY } from "../lib/agent/trust/approval-queue.js";
 import { debugLog, exportDebugLogFresh } from "../lib/debug-log.js";
+import { createSidepanelFlowRelease, XHS_PILOT_FLOW_ID } from "../lib/flow-release/index.js";
 import { testLangfuseConnection } from "../lib/langfuse.js";
 import { clearSavedHandle, pickLibraryFolder, setLibraryPath, syncPackToLibrary } from "../lib/library.js";
 import { initMarkdown } from "../lib/markdown.js";
@@ -373,7 +375,69 @@ async function paintInboxActivity() {
   }
 }
 
-function wire() {
+function bindSidepanelWorkflows(handlers, flowRelease) {
+  const shortcutOptions = { getTargetTab: pickTargetTab, handlers, onTabAccess: refreshTab };
+  if (!flowRelease.enabled) {
+    bindWorkflowShortcuts(shortcutOptions);
+    return bindWorkflowCatalog(handlers);
+  }
+
+  const daily = $("workflow-catalog-daily");
+  const dialog = $("workflow-catalog-dialog");
+  const status = $("workflow-catalog-status");
+  let snapshot = setActiveRemoteCatalogSnapshot({ mode: "remote", flows: [] });
+  let pendingCatalog;
+  daily.hidden = true;
+
+  function refreshCatalog() {
+    pendingCatalog ??= flowRelease.fetchCatalog().then(result => {
+      snapshot = setActiveRemoteCatalogSnapshot(result);
+      const dailyDenial = remoteLaunchDenial("daily-operations", snapshot);
+      daily.hidden = Boolean(dailyDenial && dailyDenial !== CATALOG_GATE_MESSAGES.upgradeShell);
+      daily.setAttribute("aria-disabled", String(Boolean(dailyDenial)));
+      // A newly released title can change without changing the shortcut IDs.
+      delete $("workflow-shortcuts").dataset.target;
+      renderWorkflowShortcuts(state.tab, { skipHubLookup: true });
+    }).finally(() => { pendingCatalog = null; });
+    return pendingCatalog;
+  }
+
+  async function beforeLaunchWorkflow(feature) {
+    if (pendingCatalog) await pendingCatalog;
+    const denial = remoteLaunchDenial(feature.id, snapshot);
+    if (denial) return { allowed: false, message: snapshot.message || denial };
+    return flowRelease.prepareWorkflow(feature.id, { requireWrite: feature.id !== XHS_PILOT_FLOW_ID });
+  }
+
+  const gatedHandlers = { ...handlers, beforeLaunchWorkflow };
+  const open = bindWorkflowCatalog({
+    ...gatedHandlers,
+    // The catalog header invokes this action directly, outside the platform list.
+    async openDailyOperations() {
+      const verdict = await beforeLaunchWorkflow({ id: "daily-operations" });
+      if (verdict.allowed) return handlers.openDailyOperations();
+      openCatalog(verdict.message);
+    },
+  });
+  bindWorkflowShortcuts({ ...shortcutOptions, handlers: gatedHandlers });
+
+  function openCatalog(message = snapshot.message) {
+    open();
+    if (message) status.textContent = message;
+  }
+
+  const entry = $("btn-ptc-flow");
+  entry.addEventListener("click", event => {
+    event.stopImmediatePropagation();
+    if (dialog.open || entry.hasAttribute("aria-busy")) return;
+    entry.setAttribute("aria-busy", "true");
+    void refreshCatalog().then(() => openCatalog()).finally(() => entry.removeAttribute("aria-busy"));
+  }, { capture: true });
+  void refreshCatalog();
+  return openCatalog;
+}
+
+function wire(flowRelease) {
   if (!settingsPage) bindSettingsPage(createSettingsPage({
     root: $("view-settings"),
     getSettings: () => state.settings,
@@ -474,15 +538,23 @@ function wire() {
   const openDailyOperations = bindDailyOperations({ getTargetTab: pickTargetTab, onBack });
   const openTemuPod = bindTemuPod({ getSettings: loadSettings, onBack });
   const openTemuHosted = bindTemuHosted({ getTargetTab: pickTargetTab, onBack });
+  const prepareXhs = flowRelease.enabled ? options => flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options) : null;
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
     getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
+    prepareRemoteFlow: prepareXhs,
+    collectTopics: prepareXhs ? async request => {
+      const decision = await prepareXhs({ requireWrite: false });
+      if (!decision.allowed) throw new Error(decision.message);
+      request.signal.throwIfAborted();
+      const { collectXhsHotTopics } = await import("../flows/xiaohongshu/runtime.js");
+      return collectXhsHotTopics(request);
+    } : undefined,
   });
   const workflowHandlers = {
     openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations,
     openDailyOperations, openTemuPod, openTemuHosted, openXiaohongshuLeadDiscovery, ...captureActions,
   };
-  openCatalog = bindWorkflowCatalog(workflowHandlers);
-  bindWorkflowShortcuts({ getTargetTab: pickTargetTab, handlers: workflowHandlers, onTabAccess: refreshTab });
+  openCatalog = bindSidepanelWorkflows(workflowHandlers, flowRelease);
   try {
   on("btn-settings", "click", () => {
     if (state.view === "settings") {
@@ -1043,7 +1115,7 @@ async function boot() {
     }
     applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
     state.histSort = readHistorySortMode();
-    wire();
+    wire(await createSidepanelFlowRelease());
     syncHistSortControls(state.histSort);
     markWired();
     renderComposerChip();

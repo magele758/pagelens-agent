@@ -1,3 +1,4 @@
+import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
@@ -275,7 +276,7 @@ function showReceipt(target, receipt) {
 function connectPanel(deps, policy, scoring) {
   const { getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings,
     collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
-    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles } = deps;
+    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow } = deps;
   const { panel: p, dialog } = panelMarkup(policy, scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
   const filter = p["intent-filter"];
@@ -300,9 +301,14 @@ function connectPanel(deps, policy, scoring) {
   const suggestions = new Map();
   let generation = 0;
   let restoring = false;
+  let remoteGate = false;
+  let remoteRuleLabel = "";
 
   function status(message, failed = false) {
-    p.status.textContent = message || "";
+    const text = remoteRuleLabel
+      ? [remoteRuleLabel, message].filter(Boolean).join(" · ")
+      : (message || "");
+    p.status.textContent = text;
     p.status.toggleAttribute("data-error", failed);
   }
 
@@ -323,7 +329,7 @@ function connectPanel(deps, policy, scoring) {
 
   function renderControls() {
     const busy = Boolean(working);
-    const unavailable = busy || restoring;
+    const unavailable = busy || remoteGate || restoring;
     p["fetch-topics"].disabled = p.collect.disabled = p["suggest-keywords"].disabled = unavailable;
     p.reanalyze.disabled = unavailable || !report;
     p.stop.hidden = !busy;
@@ -534,7 +540,68 @@ function connectPanel(deps, policy, scoring) {
   function dismiss() {
     stop();
     resetLive();
+    remoteRuleLabel = "";
     generation += 1;
+  }
+
+  function readLocalConfig() {
+    const realSendEnabled = toggle.checked === true;
+    return {
+      realSendEnabled,
+      tier: tier().id,
+      channel: p.channel.value,
+      executionMode: realSendEnabled ? executionMode.value : "dry_run",
+      templates: templates(),
+      respectActiveHours: true,
+      maxNotes: p["max-notes"].valueAsNumber,
+    };
+  }
+
+  function paintRemoteApplied(applied) {
+    const { config, restrictions } = applied;
+    if (config.tier && p["policy-tier"].value !== config.tier) p["policy-tier"].value = config.tier;
+    if (Number.isFinite(config.maxNotes) && config.maxNotes < p["max-notes"].valueAsNumber) {
+      p["max-notes"].value = String(config.maxNotes);
+    }
+    if (restrictions.includes("templates_applied")) {
+      p.templates.value = config.templates.join("\n");
+      checkTemplates();
+    }
+    if (!config.realSendEnabled) {
+      toggle.checked = false;
+      confirm.checked = false;
+    } else if (config.executionMode === "prefill_only" || config.executionMode === "live_send") {
+      executionMode.value = config.executionMode;
+    }
+    renderPolicy();
+    renderControls();
+  }
+
+  async function consultRemote({ requireWrite }) {
+    if (remoteGate || working || restoring || !dialog.open) return { proceed: false };
+    if (typeof prepareRemoteFlow !== "function") return { proceed: true, applied: null };
+    remoteGate = true;
+    renderControls();
+    try {
+      const decision = await prepareRemoteFlow({ requireWrite: requireWrite === true });
+      if (!dialog.open) return { proceed: false };
+      if (!decision || decision.allowed !== true) {
+        remoteRuleLabel = "";
+        status(decision?.message || "远程规则未允许本次操作。", true);
+        return { proceed: false };
+      }
+      const applied = applyXhsRemotePayload(readLocalConfig(), decision.payload ?? null, decision.paramsCap ?? null);
+      paintRemoteApplied(applied);
+      remoteRuleLabel = formatXhsRemoteRuleLabel(decision.release?.version || applied.appliedVersion);
+      return { proceed: true, applied };
+    } catch (error) {
+      remoteRuleLabel = "";
+      status(error?.message || "远程规则暂时无法确认，已停止本次操作。", true);
+      return { proceed: false };
+    } finally {
+      remoteGate = false;
+      if (dialog.open && !working) renderControls();
+    }
   }
 
   p.close.addEventListener("click", () => { dismiss(); dialog.close(); });
@@ -622,30 +689,35 @@ function connectPanel(deps, policy, scoring) {
   p.collect.addEventListener("click", () => {
     if (numberFields.some(input => !input.reportValidity())) return;
     const marketingGoal = p["marketing-goal"].value.trim();
-    const request = {
-      storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
-      marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
-      criteria: {
-        minLikes: p["min-likes"].valueAsNumber, minComments: p["min-comments"].valueAsNumber,
-        maxNotes: p["max-notes"].valueAsNumber, includeAuthors: p["include-authors"].checked,
-        intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
-      },
-    };
-    void run({
-      kind: "collection",
-      message: "正在搜索话题与笔记…",
-      action: async runRequest => {
-        await persistGoal(marketingGoal);
-        return discoverLeads({ ...runRequest, ...request });
-      },
-      onResult(result) {
-        if (result.ok !== false || result.riskSignal || result.leads?.length) showReport(result);
-        const matched = leads().filter(lead => lead.tier !== "irrelevant").length;
-        const message = result.error || [`采集完成，识别 ${matched} 位潜在用户。`, ...(result.warnings || [])].join(" ");
-        status(message, result.ok === false);
-      },
-      onPartial: error => { if (error?.partialReport) showReport(error.partialReport); },
-    });
+    void (async () => {
+      const gate = await consultRemote({ requireWrite: false });
+      if (!gate.proceed) return;
+      const request = {
+        storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
+        marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
+        criteria: {
+          minLikes: p["min-likes"].valueAsNumber, minComments: p["min-comments"].valueAsNumber,
+          maxNotes: p["max-notes"].valueAsNumber, includeAuthors: p["include-authors"].checked,
+          intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
+        },
+      };
+      if (gate.applied?.selectorsOverride) request.selectors = gate.applied.selectorsOverride;
+      void run({
+        kind: "collection",
+        message: "正在搜索话题与笔记…",
+        action: async runRequest => {
+          await persistGoal(marketingGoal);
+          return discoverLeads({ ...runRequest, ...request });
+        },
+        onResult(result) {
+          if (result.ok !== false || result.riskSignal || result.leads?.length) showReport(result);
+          const matched = leads().filter(lead => lead.tier !== "irrelevant").length;
+          const message = result.error || [`采集完成，识别 ${matched} 位潜在用户。`, ...(result.warnings || [])].join(" ");
+          status(message, result.ok === false);
+        },
+        onPartial: error => { if (error?.partialReport) showReport(error.partialReport); },
+      });
+    })();
   });
   filter.addEventListener("change", renderLeads);
   for (const [button, invert] of [[p["select-all"], false], [p["invert-selection"], true]]) {
@@ -686,10 +758,6 @@ function connectPanel(deps, policy, scoring) {
       renderControls();
       return;
     }
-    const config = {
-      realSendEnabled, tier: tier().id, channel: p.channel.value,
-      executionMode: realSendEnabled ? executionMode.value : "dry_run", templates: templates(),
-    };
     const chosen = leads().filter((_, index) => selected.has(index)).map(lead => ({
       ...lead,
       noteTitle: lead.sourceNoteTitle,
@@ -697,27 +765,53 @@ function connectPanel(deps, policy, scoring) {
       commentSnippet: lead.commentExcerpt,
       intent: lead.intentKeywords?.join("、"),
     }));
-    void run({
-      kind: "outreach", needsPage: realSendEnabled,
-      message: realSendEnabled ? "正在按频控执行触达…" : "正在生成演练计划…",
-      action: request => runOutreach({
-        ...request, leads: chosen, config, storage, confirmLiveSend,
-      }),
-      onResult(receipt) {
-        showReceipt(preview, receipt);
-        status(receipt.error || receipt.blockedAllReason || (realSendEnabled ? "触达结束，请查看回执。" : "演练完成。"),
-          receipt.ok === false);
-      },
-      onPartial: error => { if (error?.partialReceipt) showReceipt(preview, error.partialReceipt); },
-    });
-    confirm.checked = false;
-    renderControls();
+    void (async () => {
+      const gate = await consultRemote({ requireWrite: realSendEnabled });
+      if (!gate.proceed) return;
+      if (templateErrors.length) {
+        status("远程话术未通过敏感词检查，已停止本次触达。", true);
+        renderControls();
+        return;
+      }
+      const appliedConfig = gate.applied?.config;
+      const config = appliedConfig ? {
+        realSendEnabled: appliedConfig.realSendEnabled,
+        tier: appliedConfig.tier,
+        channel: appliedConfig.channel,
+        executionMode: appliedConfig.executionMode,
+        templates: appliedConfig.templates,
+        respectActiveHours: appliedConfig.respectActiveHours,
+        maxPerRun: appliedConfig.maxPerRun,
+      } : {
+        realSendEnabled, tier: tier().id, channel: p.channel.value,
+        executionMode: realSendEnabled ? executionMode.value : "dry_run", templates: templates(),
+      };
+      const effectiveReal = config.realSendEnabled === true && config.executionMode !== "dry_run";
+      void run({
+        kind: "outreach", needsPage: effectiveReal,
+        message: effectiveReal ? "正在按频控执行触达…" : "正在生成演练计划…",
+        action: request => runOutreach({
+          ...request, leads: chosen, config, storage,
+          confirmLiveSend: effectiveReal && confirmLiveSend,
+          ...(gate.applied?.selectorsOverride ? { selectors: gate.applied.selectorsOverride } : {}),
+        }),
+        onResult(receipt) {
+          showReceipt(preview, receipt);
+          status(receipt.error || receipt.blockedAllReason || (effectiveReal ? "触达结束，请查看回执。" : "演练完成。"),
+            receipt.ok === false);
+        },
+        onPartial: error => { if (error?.partialReceipt) showReceipt(preview, error.partialReceipt); },
+      });
+      confirm.checked = false;
+      renderControls();
+    })();
   });
 
   return async function open() {
     if (dialog.open) return true;
     const current = ++generation;
     resetLive();
+    remoteRuleLabel = "";
     checkTemplates();
     restoring = true;
     ledger = undefined;
@@ -759,6 +853,7 @@ export function bindXiaohongshuLeadPanel({
   reanalyzeReport = request => import("./runtime.js").then(module => module.reanalyzeXhsReport(request)),
   loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
   saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
+  prepareRemoteFlow = null,
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
@@ -770,6 +865,7 @@ export function bindXiaohongshuLeadPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads, runOutreach,
         loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
         suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
+        prepareRemoteFlow,
       }, policy, scoring);
     }
     return open();
