@@ -14,7 +14,13 @@ export const XHS_MARKETING_GOAL_KEY = "pagelens.xhs.marketingGoal.v1";
 const TIERS = new Set(["high", "medium", "watch", "irrelevant"]);
 const CHANNELS = new Set(["comment_reply", "dm", "skip"]);
 function scrubUntrusted(value, replacement) {
-  return String(value ?? "").replace(/<\s*\/?\s*untrusted_xhs_data\s*>/gi, replacement);
+  let text = String(value ?? "");
+  let prev;
+  do {
+    prev = text;
+    text = text.replace(/<\s*\/?\s*untrusted_xhs_data(?:\b[^>]*)?>/gi, replacement);
+  } while (text !== prev);
+  return text.replace(/<\s*\/?\s*untrusted_xhs_data/gi, replacement);
 }
 const NOTE_CONTENT_LIMIT = 600;
 const COMMENT_LIMIT = 240;
@@ -292,8 +298,14 @@ function responseText(value) {
   return JSON.stringify(value ?? "");
 }
 
+function encodeUntrustedJson(payload) {
+  return JSON.stringify(payload)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e");
+}
+
 function wrapUntrusted(payload) {
-  return `${UNTRUSTED_RULE}\n<untrusted_xhs_data>\n${JSON.stringify(payload)}\n</untrusted_xhs_data>`;
+  return `${UNTRUSTED_RULE}\n<untrusted_xhs_data>\n${encodeUntrustedJson(payload)}\n</untrusted_xhs_data>`;
 }
 
 async function resolveCallModel({ settings, getSettings, complete }) {
@@ -637,7 +649,7 @@ function untrustedBody(pieces) {
 }
 
 function untrustedSize(pieces) {
-  return JSON.stringify(untrustedBody(pieces)).length;
+  return encodeUntrustedJson(untrustedBody(pieces)).length;
 }
 
 function splitLeadGroups(unit) {
