@@ -411,13 +411,14 @@ export function createFlowReleaseClient(options = {}) {
     });
   }
 
-  function admission({ payload, paramsCap, release, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
+  function admission({ payload, paramsCap, release, releaseId, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
     return {
       mode: "remote",
       allowed: true,
       payload,
       paramsCap: paramsCap ?? null,
       release,
+      releaseId: releaseId ?? null,
       contentSha256,
       version: release?.version || "",
       offlinePolicy: offlinePolicy || "fail_closed",
@@ -587,6 +588,7 @@ export function createFlowReleaseClient(options = {}) {
             payload: parsed,
             paramsCap,
             release: verdict.envelope,
+            releaseId: release.id,
             contentSha256: verdict.contentSha256,
             offlinePolicy: readOfflinePolicy(flow),
             degradedOffline: false,
@@ -631,6 +633,7 @@ export function createFlowReleaseClient(options = {}) {
         payload: parsed,
         paramsCap,
         release: verdict.envelope,
+        releaseId: envelope.id,
         contentSha256: verdict.contentSha256,
         offlinePolicy: readOfflinePolicy(flow),
         degradedOffline: false,

@@ -3,8 +3,16 @@ import { createFlowReleaseClient } from "./client.js";
 import { FLOW_RELEASE_STORAGE_KEYS, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
 
 export const XHS_PILOT_FLOW_ID = "xhs-lead-discovery";
+export const FLOW_RELEASE_DEVICE_ID_KEY = "pagelens.flowRelease.deviceId.v1";
 const CATALOG_UNAVAILABLE = "暂时无法读取远程工作流目录，请检查网关连接后重试。";
 const CONFIG_CHANGED = "远程工作流配置已变更，请重新打开 PageLens 侧栏。";
+const CONFIG_FIELDS = Object.freeze(["enabled", "baseUrl", "deviceId", "accountSlot", "trustedPublicKeys", "allowUnverifiedDev"]);
+const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot"]);
+
+function createDeviceId() {
+  const uuid = globalThis.crypto?.randomUUID?.();
+  return uuid ? `pl-${uuid}` : `pl-${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+}
 
 function shellUpgradeMessage(update) {
   const latest = typeof update?.latest === "string" ? update.latest.trim() : "";
@@ -30,18 +38,45 @@ async function readPackagedDefaults(runtime, fetchImpl) {
 }
 
 export async function createSidepanelFlowRelease() {
-  const { runtime, storage: chromeStorage } = chrome;
+  const { runtime, storage: chromeStorage } = globalThis.chrome;
   const fetchImpl = globalThis.fetch.bind(globalThis);
   const defaults = readPackagedDefaults(runtime, fetchImpl);
   const storage = chromeLocalStorageAdapter(chromeStorage.local);
 
   async function readConfig() {
-    const [packaged, saved] = await Promise.all([defaults, storage.get(FLOW_RELEASE_STORAGE_KEYS.config)]);
-    return {
+    const [packaged, saved, storedDeviceId] = await Promise.all([
+      defaults,
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+      storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
+    ]);
+    const merged = {
       ...packaged,
       ...saved,
       trustedPublicKeys: { ...saved?.trustedPublicKeys, ...packaged.trustedPublicKeys },
       allowUnverifiedDev: false,
+    };
+    const normalized = normalizeFlowReleaseConfig(merged);
+    if (normalized.enabled && !normalized.deviceId) {
+      let deviceId = typeof storedDeviceId === "string" ? storedDeviceId.trim() : "";
+      if (!deviceId) {
+        deviceId = createDeviceId();
+        await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+      }
+      merged.deviceId = deviceId;
+    }
+    return merged;
+  }
+
+  async function statusOf() {
+    const packaged = normalizeFlowReleaseConfig(await defaults);
+    const config = normalizeFlowReleaseConfig(await readConfig());
+    return {
+      enabled: config.enabled,
+      lockedByPackagedDefaults: packaged.enabled,
+      baseUrl: config.baseUrl,
+      deviceId: config.deviceId,
+      accountSlot: config.accountSlot,
+      trustedKeyIds: Object.keys(config.trustedPublicKeys).sort(),
     };
   }
 
@@ -56,6 +91,34 @@ export async function createSidepanelFlowRelease() {
 
   return {
     enabled,
+    getStatus: statusOf,
+    async saveConfig(patch) {
+      const packaged = normalizeFlowReleaseConfig(await defaults);
+      const source = patch && typeof patch === "object" && !Array.isArray(patch) ? patch : {};
+      const next = {};
+      for (const key of CONFIG_FIELDS) {
+        if (!Object.hasOwn(source, key)) continue;
+        if (packaged.enabled && !UNLOCKED_WHEN_PACKAGED.has(key)) continue;
+        next[key] = source[key];
+      }
+      if (Object.keys(next).length) {
+        const current = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+        const base = current && typeof current === "object" && !Array.isArray(current) ? current : {};
+        await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...base, ...next });
+        if (Object.hasOwn(next, "deviceId")) {
+          const deviceId = String(next.deviceId || "").trim();
+          if (deviceId) await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+        }
+      }
+      return normalizeFlowReleaseConfig(await readConfig());
+    },
+    async reportFlowEvent(event, info) {
+      try {
+        return await client.reportFlowEvent(event, info);
+      } catch {
+        return { ok: false, code: "report_failed" };
+      }
+    },
     async fetchCatalog() {
       const result = await client.fetchCatalog();
       if (result.mode === "local") {

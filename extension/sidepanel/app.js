@@ -75,6 +75,7 @@ import { bindPinnedTab, clearPinnedTab, pickTargetTab, refreshTab } from "./tab-
 import { applyUiTheme, bindThemeEditor } from "./theme.js";
 import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
+import { bindFlowReleasePanel } from "./flow-release-panel.js";
 import { CATALOG_GATE_MESSAGES, remoteLaunchDenial, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { bindGeekbiSettings } from "../integrations/geekbi/settings.js";
 import { bindTemuPod } from "../flows/temu/pod/panel.js";
@@ -398,27 +399,91 @@ function bindSidepanelWorkflows(handlers, flowRelease) {
       // A newly released title can change without changing the shortcut IDs.
       delete $("workflow-shortcuts").dataset.target;
       renderWorkflowShortcuts(state.tab, { skipHubLookup: true });
+      document.dispatchEvent(new CustomEvent("pagelens-flow-catalog", { detail: result }));
+      return result;
     }).finally(() => { pendingCatalog = null; });
     return pendingCatalog;
   }
 
+  let prepared = null;
+
+  function rememberPrepared(feature, verdict) {
+    if (verdict?.allowed !== true) {
+      prepared = null;
+      return verdict;
+    }
+    const release = verdict.release && typeof verdict.release === "object" ? verdict.release : {};
+    prepared = {
+      flowId: feature.id,
+      releaseId: release.id ?? verdict.releaseId ?? "",
+      contentSha256: verdict.contentSha256 || release.contentSha256 || "",
+      version: verdict.version || release.version || "",
+    };
+    return verdict;
+  }
+
+  function reportPrepared(event, error) {
+    const ticket = prepared;
+    prepared = null;
+    if (!ticket || typeof flowRelease.reportFlowEvent !== "function") return;
+    const detail = { version: ticket.version, contentSha256: ticket.contentSha256 };
+    if (error) detail.error = error?.message || String(error);
+    void flowRelease.reportFlowEvent(event, {
+      flowId: ticket.flowId,
+      releaseId: ticket.releaseId,
+      contentSha256: ticket.contentSha256,
+      detail,
+    });
+  }
+
+  function instrument(handler) {
+    return async (...args) => {
+      try {
+        const opened = await handler(...args);
+        if (prepared) reportPrepared(opened ? "run_ok" : "run_fail", opened ? null : new Error(CATALOG_GATE_MESSAGES.unopenable));
+        return opened;
+      } catch (error) {
+        if (prepared) reportPrepared("run_fail", error);
+        throw error;
+      }
+    };
+  }
+
+  const instrumented = Object.fromEntries(Object.entries(handlers).map(([key, value]) => (
+    [key, typeof value === "function" ? instrument(value) : value]
+  )));
+
   async function beforeLaunchWorkflow(feature) {
     if (pendingCatalog) await pendingCatalog;
     const denial = remoteLaunchDenial(feature.id, snapshot);
-    if (denial) return { allowed: false, message: snapshot.message || denial };
-    return flowRelease.prepareWorkflow(feature.id, { requireWrite: feature.id !== XHS_PILOT_FLOW_ID });
+    if (denial) {
+      prepared = null;
+      return { allowed: false, message: snapshot.message || denial };
+    }
+    try {
+      return rememberPrepared(feature, await flowRelease.prepareWorkflow(feature.id, {
+        requireWrite: feature.id !== XHS_PILOT_FLOW_ID,
+      }));
+    } catch (error) {
+      prepared = null;
+      throw error;
+    }
   }
 
-  const gatedHandlers = { ...handlers, beforeLaunchWorkflow };
-  const open = bindWorkflowCatalog({
-    ...gatedHandlers,
+  const gatedHandlers = {
+    ...instrumented,
+    beforeLaunchWorkflow,
     // The catalog header invokes this action directly, outside the platform list.
-    async openDailyOperations() {
+    async openDailyOperations(...args) {
       const verdict = await beforeLaunchWorkflow({ id: "daily-operations" });
-      if (verdict.allowed) return handlers.openDailyOperations();
-      openCatalog(verdict.message);
+      if (verdict?.allowed === false) {
+        openCatalog(verdict.message);
+        return false;
+      }
+      return instrumented.openDailyOperations(...args);
     },
-  });
+  };
+  const open = bindWorkflowCatalog(gatedHandlers);
   bindWorkflowShortcuts({ ...shortcutOptions, handlers: gatedHandlers });
 
   function openCatalog(message = snapshot.message) {
@@ -434,6 +499,7 @@ function bindSidepanelWorkflows(handlers, flowRelease) {
     void refreshCatalog().then(() => openCatalog()).finally(() => entry.removeAttribute("aria-busy"));
   }, { capture: true });
   void refreshCatalog();
+  openCatalog.refresh = refreshCatalog;
   return openCatalog;
 }
 
@@ -1008,6 +1074,10 @@ function wire(flowRelease) {
   bindExternalPromptBridge();
   bindMxApprovalPanel($("settings-group-mx-approval"));
   bindCrossBorderWorkerPanel($("block-cross-border-worker"));
+  bindFlowReleasePanel($("block-flow-release"), {
+    flowRelease,
+    onCatalogRefresh: () => (typeof openCatalog?.refresh === "function" ? openCatalog.refresh() : flowRelease.fetchCatalog()),
+  });
   createAgentGatewayPanel({
     root: $("view-settings"),
     copyText,
