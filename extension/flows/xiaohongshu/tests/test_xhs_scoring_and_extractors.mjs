@@ -953,3 +953,515 @@ test("executeXhsOutreachAction prefills without sending and only sends in send m
     noSend.close();
   }
 });
+
+test("readXhsSearchAndTopics scrolls by a clamped ratio and marks visible cards", () => {
+  const url = `${ORIGIN}/search_result?keyword=${encodeURIComponent("防晒")}&type=51`;
+  const page = mount(url, `
+    ${searchHtml}
+    <section class="note-item" hidden>
+      <a class="cover" href="/explore/hiddennote1"><span class="title">隐藏笔记</span></a>
+    </section>
+  `);
+  try {
+    const calls = [];
+    page.window.scrollBy = (opts) => { calls.push(opts); };
+    const height = page.window.innerHeight || 800;
+    const read = page.run(readXhsSearchAndTopics, { expectedUrl: url, keyword: "防晒" });
+    const visibleA = read.notes.find(note => note.noteId === "note111aaa");
+    const visibleB = read.notes.find(note => note.noteId === "note222bbb");
+    const hidden = read.notes.find(note => note.noteId === "hiddennote1");
+    assert.equal(visibleA.cardIndex, 0);
+    assert.equal(visibleB.cardIndex, 1);
+    assert.equal(visibleA.inDom, true);
+    assert.equal(visibleB.inDom, true);
+    assert.equal(hidden.inDom, true);
+    assert.equal(hidden.cardIndex, -1);
+    assert.equal(read.clicked, false);
+    assert.equal(read.searchSubmitted, false);
+    assert.equal(read.modalOpen, false);
+
+    const initial = page.run(readXhsSearchAndTopics, { action: "scroll" });
+    assert.equal(initial.scrolled, true);
+    assert.equal(initial.scrollRatio, 0.8);
+    assert.equal(calls[0].top, Math.round(0.8 * height));
+    assert.equal(Number.isFinite(initial.scrollY), true);
+    const low = page.run(readXhsSearchAndTopics, { action: "scroll", scrollRatio: 0.05 });
+    assert.equal(low.scrollRatio, 0.25);
+    assert.equal(calls[1].top, Math.round(0.25 * height));
+    const high = page.run(readXhsSearchAndTopics, { action: "scroll", scrollRatio: 4 });
+    assert.equal(high.scrollRatio, 1.2);
+    assert.equal(calls[2].top, Math.round(1.2 * height));
+    const mid = page.run(readXhsSearchAndTopics, { action: "scroll", scrollRatio: 0.4 });
+    assert.equal(mid.scrollRatio, 0.4);
+    assert.equal(calls[3].top, Math.round(0.4 * height));
+    assert.equal(calls[3].behavior, "smooth");
+  } finally {
+    page.close();
+  }
+});
+
+test("readXhsSearchAndTopics submits the visible search box or presses Enter", () => {
+  const url = `${ORIGIN}/explore`;
+  const page = mount(url, `
+    <header>
+      <input id="search-input" type="text" placeholder="搜索你感兴趣的内容">
+      <div class="search-icon" role="button"></div>
+    </header>
+  `);
+  const proto = page.window.HTMLInputElement.prototype;
+  const desc = Object.getOwnPropertyDescriptor(proto, "value");
+  let usedSetter = false;
+  Object.defineProperty(proto, "value", {
+    configurable: true,
+    enumerable: desc?.enumerable,
+    get() { return desc.get.call(this); },
+    set(value) { usedSetter = true; desc.set.call(this, value); },
+  });
+  try {
+    const input = page.document.querySelector("#search-input");
+    const icon = page.document.querySelector(".search-icon");
+    let inputs = 0;
+    let changes = 0;
+    let keys = 0;
+    let clicks = 0;
+    input.addEventListener("input", () => { inputs += 1; });
+    input.addEventListener("change", () => { changes += 1; });
+    input.addEventListener("keydown", () => { keys += 1; });
+    icon.addEventListener("click", () => { clicks += 1; });
+    const submitted = page.run(readXhsSearchAndTopics, { action: "submit-search", keyword: "防晒" });
+    assert.equal(submitted.searchInputFound, true);
+    assert.equal(submitted.searchSubmitted, true);
+    assert.equal(usedSetter, true);
+    assert.equal(input.value, "防晒");
+    assert.equal(inputs >= 1, true);
+    assert.equal(changes >= 1, true);
+    assert.equal(clicks, 1);
+    assert.equal(keys, 0);
+  } finally {
+    if (desc) Object.defineProperty(proto, "value", desc);
+    page.close();
+  }
+
+  const enterPage = mount(url, `<input class="search-input" placeholder="搜索" />`);
+  try {
+    const input = enterPage.document.querySelector("input");
+    const keys = [];
+    input.addEventListener("keydown", (event) => keys.push(event.key));
+    input.addEventListener("keyup", (event) => keys.push(event.key));
+    const submitted = enterPage.run(readXhsSearchAndTopics, { action: "submit-search", keyword: "通勤包" });
+    assert.equal(submitted.searchInputFound, true);
+    assert.equal(submitted.searchSubmitted, true);
+    assert.equal(input.value, "通勤包");
+    assert.deepEqual(keys, ["Enter", "Enter"]);
+  } finally {
+    enterPage.close();
+  }
+
+  const missing = mount(url, `<main><p>没有搜索框</p></main>`);
+  try {
+    const submitted = missing.run(readXhsSearchAndTopics, { action: "submit-search", keyword: "防晒" });
+    assert.equal(submitted.searchInputFound, false);
+    assert.equal(submitted.searchSubmitted, false);
+  } finally {
+    missing.close();
+  }
+});
+
+test("readXhsSearchAndTopics clicks a note card in page and clears _blank", () => {
+  const url = `${ORIGIN}/search_result?keyword=防晒&type=51`;
+  const page = mount(url, `
+    <section class="note-item" data-note-id="noteOther1">
+      <a class="cover" target="_blank" href="/explore/noteOther1?xsec_token=KEEP">其他</a>
+    </section>
+    <section class="note-item">
+      <a class="cover" target="_blank" href="/explore/noteBlank1?xsec_token=TOK"><img alt="封面"></a>
+      <a class="title" href="/explore/noteBlank1?xsec_token=TOK"><span>页内打开</span></a>
+    </section>
+    <section class="note-item" data-note-id="noteImg22">
+      <a target="_blank" href="/explore/noteImg22"><img alt="图片卡"></a>
+    </section>
+  `);
+  try {
+    const cover = [...page.document.querySelectorAll("a.cover")].find(el => (el.getAttribute("href") || "").includes("noteBlank1"));
+    const other = page.document.querySelector("a.cover[href*='noteOther1']");
+    const seen = [];
+    let viewed = null;
+    let targetDuringClick = "missing";
+    cover.scrollIntoView = (opts) => { viewed = opts; };
+    cover.addEventListener("pointerover", () => seen.push("pointerover"));
+    cover.addEventListener("pointerenter", () => seen.push("pointerenter"));
+    cover.addEventListener("mousemove", () => seen.push("mousemove"));
+    cover.addEventListener("mousedown", () => seen.push("mousedown"));
+    cover.addEventListener("mouseup", () => seen.push("mouseup"));
+    cover.addEventListener("click", (event) => {
+      event.preventDefault();
+      seen.push("click");
+      targetDuringClick = cover.getAttribute("target");
+      const mask = page.document.createElement("div");
+      mask.className = "note-detail-mask";
+      mask.innerHTML = `<div id="noteContainer" data-note-id="noteBlank1"></div>`;
+      page.document.body.appendChild(mask);
+    });
+    const clicked = page.run(readXhsSearchAndTopics, { action: "click-note", noteId: "noteBlank1" });
+    assert.equal(clicked.clicked, true);
+    assert.equal(clicked.clickedNoteId, "noteBlank1");
+    assert.equal(clicked.modalOpen, true);
+    assert.equal(targetDuringClick, null);
+    assert.equal(cover.getAttribute("target"), null);
+    assert.equal(other.getAttribute("target"), "_blank");
+    assert.deepEqual(seen, ["pointerover", "pointerenter", "mousemove", "mousedown", "mouseup", "click"]);
+    assert.deepEqual(viewed, { behavior: "smooth", block: "center" });
+
+    const image = page.document.querySelector("a[href*='noteImg22'] img");
+    const host = image.closest("a");
+    let hostTarget = "missing";
+    image.addEventListener("click", (event) => {
+      event.preventDefault();
+      hostTarget = host.getAttribute("target");
+    });
+    const second = page.run(readXhsSearchAndTopics, { action: "click-note", noteId: "noteImg22" });
+    assert.equal(second.clicked, true);
+    assert.equal(second.clickedNoteId, "noteImg22");
+    assert.equal(hostTarget, null);
+    assert.equal(host.getAttribute("target"), null);
+  } finally {
+    page.close();
+  }
+});
+
+test("readXhsNoteDetailAndComments reads a modal note, images, and in-note gestures", () => {
+  const searchUrl = `${ORIGIN}/search_result?keyword=${encodeURIComponent("防晒")}&type=51`;
+  const modal = mount(searchUrl, `
+    <div class="note-detail-mask">
+      <div id="noteContainer" class="note-container" data-note-id="modalNote99">
+        <div id="detail-title">弹层标题 #通勤</div>
+        <div id="detail-desc"><span class="note-text">正文求链接</span></div>
+        <div class="swiper">
+          <div class="swiper-slide swiper-slide-duplicate"><img class="note-slider-img" src="dup.jpg"></div>
+          <div class="swiper-slide"><img class="note-slider-img" src="1.jpg"></div>
+          <div class="swiper-slide"><img src="2.jpg"></div>
+          <div class="swiper-slide swiper-slide-duplicate"><img src="dup2.jpg"></div>
+        </div>
+        <div class="media-container"><img src="extra.jpg"></div>
+      </div>
+    </div>
+  `);
+  try {
+    const read = modal.run(readXhsNoteDetailAndComments, { expectedNoteId: "fromArg99" });
+    assert.equal(read.ok, true);
+    assert.equal(read.urlMatches, true);
+    assert.equal(read.modalOpen, true);
+    assert.equal(read.note.noteId, "modalNote99");
+    assert.equal(read.imageCount, 3);
+    assert.equal(read.note.imageCount, 3);
+    assert.equal(read.swipedImage, false);
+    assert.equal(read.closed, false);
+  } finally {
+    modal.close();
+  }
+
+  const fromExpected = mount(searchUrl, `
+    <div id="noteContainer">
+      <div id="detail-title">只有预期 ID</div>
+      <div class="slider-container"><img src="a.jpg"><img src="b.jpg"></div>
+    </div>
+  `);
+  try {
+    const read = fromExpected.run(readXhsNoteDetailAndComments, { expectedNoteId: "fromArg99" });
+    assert.equal(read.urlMatches, true);
+    assert.equal(read.note.noteId, "fromArg99");
+    assert.equal(read.imageCount, 2);
+    assert.equal(read.note.imageCount, 2);
+  } finally {
+    fromExpected.close();
+  }
+
+  const fromUrl = mount(`${ORIGIN}/explore/fromUrl123`, `
+    <div id="noteContainer" data-note-id="otherNote1"><div id="detail-title">地址优先</div></div>
+  `);
+  try {
+    const read = fromUrl.run(readXhsNoteDetailAndComments, { expectedNoteId: "fromArg99" });
+    assert.equal(read.urlMatches, true);
+    assert.equal(read.modalOpen, true);
+    assert.equal(read.note.noteId, "fromUrl123");
+  } finally {
+    fromUrl.close();
+  }
+
+  const urlOnly = mount(`${ORIGIN}/explore/noteUrlOnly1`, `<main><p>直达笔记</p></main>`);
+  try {
+    const read = urlOnly.run(readXhsNoteDetailAndComments, { expectedNoteId: "noteUrlOnly1" });
+    assert.equal(read.urlMatches, true);
+    assert.equal(read.modalOpen, false);
+    assert.equal(read.note.noteId, "noteUrlOnly1");
+    assert.equal(read.imageCount, 0);
+  } finally {
+    urlOnly.close();
+  }
+
+  const mismatch = mount(`${ORIGIN}/explore`, `<div class="channel">推荐</div>`);
+  try {
+    const read = mismatch.run(readXhsNoteDetailAndComments, { expectedNoteId: "missing999" });
+    assert.equal(read.urlMatches, false);
+    assert.equal(read.ok, false);
+    assert.equal(read.modalOpen, false);
+  } finally {
+    mismatch.close();
+  }
+
+  const kept = mount(`${ORIGIN}/search_result?keyword=防晒`, `
+    <div id="noteContainer" data-note-id="modalNote99"><div id="detail-title">仍校验预期地址</div></div>
+  `);
+  try {
+    const read = kept.run(readXhsNoteDetailAndComments, {
+      expectedUrl: `${ORIGIN}/search_result?keyword=${encodeURIComponent("别的词")}`,
+      expectedNoteId: "modalNote99",
+    });
+    assert.equal(read.urlMatches, false);
+  } finally {
+    kept.close();
+  }
+
+  const scroller = mount(`${ORIGIN}/explore/scrollNote1`, `
+    <div id="noteContainer">
+      <div class="note-scroller" id="body-box"></div>
+      <div class="interaction-container" id="interaction"></div>
+      <div class="comments-container" id="comment-box"></div>
+    </div>
+  `);
+  try {
+    const body = scroller.document.querySelector("#body-box");
+    const comments = scroller.document.querySelector("#comment-box");
+    Object.defineProperty(body, "clientHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(body, "scrollHeight", { configurable: true, get: () => 200 });
+    Object.defineProperty(comments, "clientHeight", { configurable: true, get: () => 180 });
+    Object.defineProperty(comments, "scrollHeight", { configurable: true, get: () => 900 });
+    let bodyScrolls = 0;
+    let commentScrolls = 0;
+    body.addEventListener("scroll", () => { bodyScrolls += 1; });
+    comments.addEventListener("scroll", () => { commentScrolls += 1; });
+    const bodyRead = scroller.run(readXhsNoteDetailAndComments, { action: "read-scroll", target: "body", scrollRatio: 0.65 });
+    assert.equal(bodyRead.scrolledBody, true);
+    assert.equal(bodyRead.scrolledComments, false);
+    assert.equal(body.scrollTop, Math.round((body.clientHeight || 420) * 0.65));
+    assert.equal(comments.scrollTop, 0);
+    assert.equal(bodyScrolls >= 1, true);
+    assert.equal(bodyRead.scrollTop, body.scrollTop);
+    assert.equal(bodyRead.scrollHeight, body.scrollHeight);
+    assert.equal(bodyRead.atBottom, body.scrollHeight > 0 && body.scrollTop + body.clientHeight >= body.scrollHeight - 2);
+    const commentRead = scroller.run(readXhsNoteDetailAndComments, { action: "read-scroll", target: "comments", scrollRatio: 0.5 });
+    assert.equal(commentRead.scrolledComments, true);
+    assert.equal(commentRead.scrolledBody, false);
+    assert.equal(comments.scrollTop, Math.round((comments.clientHeight || 420) * 0.5));
+    assert.equal(commentScrolls >= 1, true);
+    assert.equal(body.scrollTop, Math.round((body.clientHeight || 420) * 0.65));
+    const low = scroller.run(readXhsNoteDetailAndComments, { action: "read-scroll", target: "auto", scrollRatio: 0.01 });
+    assert.equal(low.scrollRatio, 0.25);
+    assert.equal(low.scrolledBody, true);
+  } finally {
+    scroller.close();
+  }
+
+  const images = mount(`${ORIGIN}/explore/swipeNote1`, `
+    <div id="noteContainer">
+      <button class="arrow-controller right" id="next">下一张</button>
+      <button class="swiper-button-next" id="other">next</button>
+    </div>
+  `);
+  try {
+    let nextClicks = 0;
+    let otherClicks = 0;
+    images.document.querySelector("#next").addEventListener("click", () => { nextClicks += 1; });
+    images.document.querySelector("#other").addEventListener("click", () => { otherClicks += 1; });
+    const swiped = images.run(readXhsNoteDetailAndComments, { action: "next-image" });
+    assert.equal(swiped.swipedImage, true);
+    assert.equal(nextClicks, 1);
+    assert.equal(otherClicks, 0);
+  } finally {
+    images.close();
+  }
+
+  const ariaNext = mount(`${ORIGIN}/explore/swipeNote2`, `
+    <div id="noteContainer"><button aria-label="下一张图片" id="aria">></button></div>
+  `);
+  try {
+    let clicks = 0;
+    ariaNext.document.querySelector("#aria").addEventListener("click", () => { clicks += 1; });
+    const swiped = ariaNext.run(readXhsNoteDetailAndComments, { action: "next-image" });
+    assert.equal(swiped.swipedImage, true);
+    assert.equal(clicks, 1);
+    const none = ariaNext.run(readXhsNoteDetailAndComments, { action: "read" });
+    assert.equal(none.swipedImage, false);
+  } finally {
+    ariaNext.close();
+  }
+
+  const more = mount(`${ORIGIN}/explore/moreNote1`, `
+    <div id="noteContainer">
+      <button class="show-more">展开更多评论</button>
+      <button class="show-more">查看更多回复</button>
+      <button class="show-more">更多评论</button>
+      <button class="show-more">8条回复</button>
+      <button class="show-more" hidden>展开更多回复</button>
+    </div>
+  `);
+  try {
+    let clicks = 0;
+    more.document.querySelectorAll(".show-more").forEach(button => button.addEventListener("click", () => { clicks += 1; }));
+    const bounded = more.run(readXhsNoteDetailAndComments, { action: "expand-one-comment" });
+    assert.equal(bounded.expandedComments, 2);
+    assert.equal(bounded.loadedMore, true);
+    assert.equal(clicks, 2);
+  } finally {
+    more.close();
+  }
+
+  const all = mount(`${ORIGIN}/explore/moreNote2`, `
+    <div id="noteContainer">
+      <button class="show-more">展开更多评论</button>
+      <button class="show-more">查看更多回复</button>
+      <button class="show-more">更多评论</button>
+      <button class="show-more">8条回复</button>
+      <button class="show-more" hidden>展开更多回复</button>
+    </div>
+  `);
+  try {
+    let clicks = 0;
+    all.document.querySelectorAll(".show-more").forEach(button => button.addEventListener("click", () => { clicks += 1; }));
+    const loaded = all.run(readXhsNoteDetailAndComments, { action: "load-more-comments" });
+    assert.equal(loaded.expandedComments, 4);
+    assert.equal(clicks, 4);
+    assert.equal(loaded.loadedMore, true);
+  } finally {
+    all.close();
+  }
+});
+
+test("readXhsNoteDetailAndComments closes a note by button, Escape, or history", () => {
+  const buttonPage = mount(`${ORIGIN}/search_result?keyword=防晒`, `
+    <div class="note-detail-mask" id="mask">
+      <div id="noteContainer"><div id="detail-title">弹层</div></div>
+      <div class="close-circle" id="close"></div>
+    </div>
+  `);
+  try {
+    let clicks = 0;
+    let keys = 0;
+    let backs = 0;
+    buttonPage.window.history.back = () => { backs += 1; };
+    buttonPage.document.addEventListener("keydown", () => { keys += 1; });
+    buttonPage.document.querySelector("#close").addEventListener("click", () => {
+      clicks += 1;
+      buttonPage.document.querySelector("#mask").remove();
+    });
+    const closed = buttonPage.run(readXhsNoteDetailAndComments, { action: "close-note", expectedNoteId: "noteClose1" });
+    assert.equal(closed.closed, true);
+    assert.equal(closed.closeMethod, "button");
+    assert.equal(closed.modalOpen, false);
+    assert.equal(clicks, 1);
+    assert.equal(keys, 0);
+    assert.equal(backs, 0);
+  } finally {
+    buttonPage.close();
+  }
+
+  const escapePage = mount(`${ORIGIN}/search_result?keyword=防晒`, `
+    <div id="noteContainer"><div id="detail-title">无关闭按钮</div></div>
+  `);
+  try {
+    let keys = [];
+    let backs = 0;
+    escapePage.window.history.back = () => { backs += 1; };
+    escapePage.document.addEventListener("keydown", (event) => keys.push(event.key));
+    const closed = escapePage.run(readXhsNoteDetailAndComments, { action: "close-note" });
+    assert.equal(closed.closed, true);
+    assert.equal(closed.closeMethod, "escape");
+    assert.equal(closed.modalOpen, true);
+    assert.deepEqual(keys, ["Escape"]);
+    assert.equal(backs, 0);
+  } finally {
+    escapePage.close();
+  }
+
+  const historyPage = mount(`${ORIGIN}/explore/noteHist01`, `<main><p>笔记路由但没有弹层</p></main>`);
+  try {
+    let backs = 0;
+    let keys = 0;
+    historyPage.window.history.back = () => { backs += 1; };
+    historyPage.document.addEventListener("keydown", () => { keys += 1; });
+    const closed = historyPage.run(readXhsNoteDetailAndComments, { action: "close-note" });
+    assert.equal(closed.closed, true);
+    assert.equal(closed.closeMethod, "history-back");
+    assert.equal(closed.modalOpen, false);
+    assert.equal(backs, 1);
+    assert.equal(keys, 0);
+  } finally {
+    historyPage.close();
+  }
+
+  const ariaPage = mount(`${ORIGIN}/explore`, `
+    <div class="note-detail-mask" id="mask">
+      <div id="detail-title">标题</div>
+      <button type="button" aria-label="关闭笔记">×</button>
+    </div>
+  `);
+  try {
+    let clicks = 0;
+    ariaPage.document.querySelector("button").addEventListener("click", () => { clicks += 1; });
+    const closed = ariaPage.run(readXhsNoteDetailAndComments, { action: "close-note" });
+    assert.equal(closed.closeMethod, "button");
+    assert.equal(clicks, 1);
+  } finally {
+    ariaPage.close();
+  }
+});
+
+test("xhsLeadsToCsv appends AI columns and keeps formula neutralization", () => {
+  const csv = xhsLeadsToCsv({
+    leads: [
+      {
+        userId: "user1001",
+        nickname: "路人乙",
+        role: "commenter",
+        tier: "irrelevant",
+        intentScore: 12,
+        matchedTopic: "防晒",
+        intentKeywords: ["求链接"],
+        commentExcerpt: "算了",
+        recommendedChannel: "skip",
+        scoreSource: "ai",
+        buyerStage: "-比较",
+        painPoint: "+不知道怎么选",
+        matchReason: "@明确求购",
+        suggestedAngle: '=HYPERLINK("http://evil")',
+      },
+      {
+        userId: "author01",
+        nickname: "作者甲",
+        role: "author",
+        tier: "watch",
+        intentScore: 0,
+        recommendedChannel: "dm",
+        buyerStage: "了解",
+        painPoint: "预算不清",
+        matchReason: "作者分享经验",
+        suggestedAngle: "先问使用场景",
+      },
+    ],
+  });
+  const header = csv.replace(/^\ufeff/, "").split("\r\n")[0];
+  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","建议触达渠道","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点"$/);
+  assert.match(csv, /"无关\/排除"/);
+  assert.match(csv, /"暂不触达"/);
+  assert.match(csv, /"AI分析"/);
+  assert.match(csv, /"规则初筛"/);
+  assert.match(csv, /"'-比较"/);
+  assert.match(csv, /"'\+不知道怎么选"/);
+  assert.match(csv, /"'@明确求购"/);
+  assert.match(csv, /"'=HYPERLINK\(""http:\/\/evil""\)"/);
+  assert.match(csv, /"了解"/);
+  assert.match(csv, /"预算不清"/);
+  assert.match(csv, /"先问使用场景"/);
+  assert.match(csv, /"私信"/);
+  assert.equal(csv.split("\r\n").length, 3);
+});
