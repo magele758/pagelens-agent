@@ -514,3 +514,44 @@ test("config roundtrip keeps the normalized remote settings and the test seam", 
   assert.equal(quiet.ok, false);
   assert.equal(quiet.code, "bad_event");
 });
+
+test("carries flow-level serial and rollbackEpoch from ai-agent-node resolve shape across payload fetch", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const { serial, rollbackEpoch, ...releaseWithoutCounters } = pack.envelope;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (route === "resolve") {
+        return {
+          ok: true,
+          serverTime: SERVER_TIME,
+          flows: [{
+            flowId: FLOW_ID,
+            decision: "allow",
+            unchanged: false,
+            serial,
+            rollbackEpoch,
+            release: { ...releaseWithoutCounters, id: 7 },
+            paramsCap: { maxPerRun: 2 },
+          }],
+        };
+      }
+      if (route === "payload") {
+        return {
+          ok: true,
+          flowId: FLOW_ID,
+          release: { ...releaseWithoutCounters, id: 7 },
+          payloadCanonicalJson: new TextDecoder().decode(pack.hashed.bytes),
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  const admitted = await client.prepareFlowExecution(FLOW_ID, { mode: "read" });
+  assert.equal(admitted.allowed, true, admitted.reason);
+  assert.equal(admitted.version, pack.envelope.version);
+  assert.equal(admitted.release.serial, serial);
+  assert.equal(admitted.release.rollbackEpoch, rollbackEpoch);
+});

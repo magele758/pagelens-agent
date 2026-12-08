@@ -103,6 +103,12 @@ function releaseOf(flow) {
     if (flowId) source.flowId = flowId;
   }
   if (!source.channel && flow?.channel) source.channel = flow.channel;
+  const serial = field(flow, "serial", "decisionSerial", "decision_serial");
+  if (source.serial === undefined && serial !== undefined) source.serial = serial;
+  const rollbackEpoch = field(flow, "rollbackEpoch", "rollback_epoch");
+  if (source.rollbackEpoch === undefined && source.rollback_epoch === undefined && rollbackEpoch !== undefined) {
+    source.rollbackEpoch = rollbackEpoch;
+  }
   return source;
 }
 
@@ -422,11 +428,12 @@ export function createFlowReleaseClient(options = {}) {
     };
   }
 
-  async function refuseVerified(flowId, verdict) {
+  async function refuseVerified(flowId, verdict, releaseId) {
     const contentSha256 = verdict.contentSha256 || "";
+    const numericId = Number.isInteger(Number(releaseId)) && Number(releaseId) > 0 ? Number(releaseId) : undefined;
     await reportFlowEvent("verify_fail", {
       flowId,
-      releaseId: contentSha256,
+      ...(numericId !== undefined ? { releaseId: numericId } : {}),
       contentSha256,
       detail: { code: verdict.code, reason: verdict.reason, contentSha256 },
     });
@@ -573,7 +580,7 @@ export function createFlowReleaseClient(options = {}) {
             observedAt,
             revokedSha256,
           });
-          if (!verdict.ok) return refuseVerified(requestedFlow, verdict);
+          if (!verdict.ok) return refuseVerified(requestedFlow, verdict, release.id);
           const parsed = JSON.parse(verdict.payloadText);
           await rememberCap(scope, channel, requestedFlow, verdict.contentSha256, paramsCap);
           return admission({
@@ -599,7 +606,16 @@ export function createFlowReleaseClient(options = {}) {
       const material = payloadMaterial(downloaded);
       if (material == null) return denial("missing_payload", "服务端没有返回载荷", { contentSha256: sha, shellUpdate });
       const downloadedRelease = releaseOf(downloaded);
-      const envelope = contentShaOf(downloadedRelease) ? { ...release, ...downloadedRelease } : release;
+      const envelope = contentShaOf(downloadedRelease)
+        ? {
+            ...release,
+            ...downloadedRelease,
+            ...(downloadedRelease.serial === undefined && release.serial !== undefined ? { serial: release.serial } : {}),
+            ...(downloadedRelease.rollbackEpoch === undefined && release.rollbackEpoch !== undefined
+              ? { rollbackEpoch: release.rollbackEpoch }
+              : {}),
+          }
+        : release;
       const verdict = await verifyDownloaded(config, scope, {
         envelope,
         payload: material,
@@ -608,7 +624,7 @@ export function createFlowReleaseClient(options = {}) {
         observedAt,
         revokedSha256,
       });
-      if (!verdict.ok) return refuseVerified(requestedFlow, verdict);
+      if (!verdict.ok) return refuseVerified(requestedFlow, verdict, envelope.id);
       const parsed = JSON.parse(verdict.payloadText);
       await rememberCap(scope, verdict.envelope.channel || channel, requestedFlow, verdict.contentSha256, paramsCap);
       return admission({
