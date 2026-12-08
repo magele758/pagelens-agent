@@ -1,7 +1,7 @@
 import { originPatternFromUrl } from '../../lib/optional-permissions.js';
 import { workerEndpoint } from './worker.js';
 import { normalizeMediaOrigins } from './media.js';
-import { workbenchEndpoint } from './worker-transport.js';
+import { usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
 
 const sellerOrigins = {
   fangguo: ['https://fangguo.com/*'],
@@ -44,6 +44,7 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     }
   };
   const sync = () => send('status').then(paint, error => { get('status').textContent = error.message; });
+  bindTemuLogin(get, send, api);
   const connect = get('pair');
   const disconnect = get('disconnect');
   connect.addEventListener('click', async () => {
@@ -54,6 +55,7 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
       const media = normalizeMediaOrigins(get('media').value);
       const origins = media.map(originPatternFromUrl);
       if (workbenchUrl) origins.push(originPatternFromUrl(workbenchUrl));
+      else if (usesGatewaySession(url)) origins.push(originPatternFromUrl(url));
       if (origins.length && api.permissions?.request && !await api.permissions.request({ origins }))
         throw Error('尚未允许访问工作台或素材站点。');
       await send('pair', { url, code: get('code').value,
@@ -101,4 +103,80 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
       void sync();
   });
   void sync();
+}
+
+function bindTemuLogin(get, send, api) {
+  const form = get('temu-login-form');
+  if (!form) return;
+  const select = get('temu-login-account');
+  const platform = get('temu-login-platform');
+  const status = get('temu-login-message');
+  const switchButton = get('temu-login-switch');
+  const remove = get('temu-login-remove');
+  const cancel = get('temu-login-cancel');
+  const link = get('temu-login-link');
+  let activeId = '';
+  function options(node, rows, fallback) {
+    const doc = node.ownerDocument;
+    node.replaceChildren(...(rows.length ? rows : [{ id: '', label: fallback }]).map(({ id, label }) => {
+      const option = doc.createElement('option');
+      option.value = id;
+      option.textContent = label;
+      return option;
+    }));
+  }
+  function paintLogin(data) {
+    const selected = select.value;
+    options(select, data.accounts, '请先添加账号');
+    const changed = activeId !== data.selectedId;
+    activeId = data.selectedId;
+    select.value = !changed && data.accounts.some(row => row.id === selected) ? selected : activeId || data.accounts[0]?.id || '';
+    switchButton.disabled = !select.value || data.running;
+    remove.disabled = !select.value || Boolean(data.pendingId) || data.running;
+    cancel.disabled = !data.pendingId;
+    status.textContent = data.message || 'Bot 会优先复用当前浏览器的 Temu 登录。';
+  }
+  const request = (action, fields) => send('temu-login-' + action, fields);
+  const syncLogin = () => request('status').then(paintLogin).catch(error => { status.textContent = error.message; });
+  const action = async (button, run) => {
+    button.disabled = true;
+    try { await run(); }
+    catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
+
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const password = get('temu-login-password');
+    const credential = { phone: get('temu-login-phone').value, countryCode: get('temu-login-country').value, password: password.value };
+    password.value = '';
+    void action(form.querySelector('button'), async () => {
+      paintLogin(await request('add', { label: get('temu-login-label').value, credential }));
+      form.reset();
+    });
+  });
+  get('temu-login-load').addEventListener('click', event => void action(event.currentTarget, async () => {
+    const rows = await request('platform');
+    options(platform, rows, '暂无可用账号');
+    platform.hidden = false;
+    link.hidden = rows.length === 0;
+    status.textContent = rows.length ? '请选择要使用的工作台店铺。' : '未找到已启用自动登录的工作台账号。';
+  }));
+  link.addEventListener('click', () => void action(link, async () => paintLogin(await request('add', { platformId: platform.value }))));
+  switchButton.addEventListener('click', async () => {
+    switchButton.disabled = true;
+    try {
+      if (api.permissions?.request && !await api.permissions.request({ origins: [
+        'https://agentseller.temu.com/*', 'https://seller.kuajingmaihuo.com/*',
+      ], permissions: ['webNavigation'] })) throw Error('请允许访问 Temu 官方卖家中心和登录窗口。');
+      paintLogin(await request('switch', { id: select.value }));
+    } catch (error) { status.textContent = error.message; switchButton.disabled = false; }
+  });
+  remove.addEventListener('click', () => void action(remove, async () => paintLogin(await request('remove', { id: select.value }))));
+  cancel.addEventListener('click', () => void action(cancel, async () => paintLogin(await request('cancel'))));
+  api.storage.onChanged.addListener((changes, area) => {
+    if (area === 'session' && Object.hasOwn(changes, 'pl.temuLogin.accounts')) void syncLogin();
+    if (area === 'local' && Object.hasOwn(changes, 'pl.crossBorderWorker.connection')) void syncLogin();
+  });
+  void syncLogin();
 }

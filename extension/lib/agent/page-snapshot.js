@@ -10,6 +10,8 @@ export function snapshotControls(opts) {
   const maxItems = Math.min(Math.max(Number(o.limit) || 120, 10), 250);
   const textLimit = Math.min(Math.max(Number(o.textLimit) || 3000, 0), 6000);
   const viewportOnly = o.viewportOnly !== false;
+  const officialSellerLogin = location.origin === "https://seller.kuajingmaihuo.com" &&
+    location.pathname === "/settle/seller-login";
 
   const cache = (window.__pagelensSnap ||= { ids: new WeakMap(), nodes: new Map(), meta: new Map(), next: 1, generation: 0 });
   cache.meta ||= new Map();
@@ -124,7 +126,8 @@ export function snapshotControls(opts) {
     const r0 = role(el);
     if (r0 === "gridcell" && el.querySelector("button,[role='button']")) continue;
     const tag = el.tagName;
-    const isSecret = el.type === "password";
+    const isSecret = el.type === "password" || el.hasAttribute("data-pl-private-field") ||
+      (officialSellerLogin && (tag === "INPUT" || tag === "TEXTAREA"));
     const label = name(el).slice(0, 80) || r0;
     const nodeId = identity(el);
     cache.meta.set(nodeId, {

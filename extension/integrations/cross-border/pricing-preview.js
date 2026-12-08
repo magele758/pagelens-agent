@@ -1,4 +1,5 @@
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
+import { openTemuTaskSession } from './temu-task-session.js';
 import { prepareTemuDeclarations } from '../../flows/temu/hosted/pricing/declaration.js';
 import { countryName, loadPricingState, lookupProductQuote } from '../../flows/temu/hosted/pricing/store.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
@@ -9,7 +10,7 @@ const scopeText = (value, limit) => typeof value === 'string' && value.length <=
   Boolean(value.trim()) && !/[\u0000-\u001f\u007f]/u.test(value);
 const positiveCny = value => Number.isFinite(value) && value > 0 && /^\d+(?:\.\d{1,2})?$/u.test(String(value));
 
-export async function executePricingPreview(params, { signal } = {}, {
+export async function executePricingPreview(params, context = {}, {
   api = globalThis.chrome,
   session = hostedSession,
   loadPricing = loadPricingState,
@@ -24,7 +25,7 @@ export async function executePricingPreview(params, { signal } = {}, {
       (executionMode !== undefined && !['demo', 'configured'].includes(executionMode))) throw Error('Temu 核价参数不正确。');
 
   const timeout = AbortSignal.timeout(225_000);
-  signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
+  const signal = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
   const data = { platform, ...(site && { site }), total: 0, filled: 0, abandoned: 0, skipped: 0, submitted: false };
   const review = message => ({ status: 'needs_review', message, data });
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
@@ -42,7 +43,7 @@ export async function executePricingPreview(params, { signal } = {}, {
   signal.throwIfAborted();
   let seller;
   try {
-    seller = await session('temu', { signal, keep: true, chromeApi: api });
+    seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api }, context);
     const account = normalizeShopName(seller?.name);
     if (!isVerifiedTemuShop(account) || (shopName && normalizeShopName(shopName) !== account))
       return review('未能核实任务指定的 Temu 店铺。');

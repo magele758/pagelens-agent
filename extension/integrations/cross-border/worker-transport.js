@@ -1,5 +1,6 @@
+export const CGW_NODE_PATH = '/aipaas-cgw/ai-agent-node';
 export const CGW_WORKER_CONTENT_TYPE = 'application/x-kj-worker+json';
-const WORKER_ROUTES = new Set(['pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot']);
+const WORKER_ROUTES = new Set(['pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'device-scope']);
 
 function parseUrl(value) {
   try { return new URL(value); } catch { return null; }
@@ -87,4 +88,9 @@ export function createWorkerFetcher(api, directFetch = fetch) {
       signal.removeEventListener('abort', abort);
     }
   };
+}
+
+export function usesGatewaySession(base) {
+  const url = new URL(base);
+  return url.protocol === 'https:' && url.href === url.origin + CGW_NODE_PATH + '/api/worker';
 }

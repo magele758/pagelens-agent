@@ -20,12 +20,12 @@ function availableSites(options) {
   return sites.filter(site => sites.filter(other => site.code === other.code).length === 1);
 }
 
-export async function executeTemuShopProbe(params, { signal: externalSignal, reportProgress } = {}, {
+export async function executeTemuShopProbe(params, { signal: externalSignal, reportProgress, recoverTemuLogin, validateTemuSession } = {}, {
   api = globalThis.chrome, session = hostedSession, createCaller = createTemuListingToolCaller,
   readCurrentSite = readCurrentSellerSite,
 } = {}) {
   if (params?.platform !== 'temu' || Object.keys(params).some(key => key !== 'platform')) throw Error('Temu 店铺读取参数不正确。');
-  const timeout = AbortSignal.timeout(75_000);
+  const timeout = AbortSignal.timeout(recoverTemuLogin ? 350_000 : 75_000);
   const signal = externalSignal ? AbortSignal.any([externalSignal, timeout]) : timeout;
   const data = { platform: 'temu', sites: [] };
   const review = message => ({ status: 'needs_review', message, data });
@@ -34,9 +34,16 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
   let seller, tab;
   try {
     await reportProgress?.({ step: '核对 Temu 店铺登录状态' });
-    seller = await session('temu', { signal, keep: true, chromeApi: api });
+    try {
+      seller = await session('temu', { signal, keep: true, chromeApi: api });
+    } catch (error) {
+      if (!recoverTemuLogin || !['hosted-login', 'login-required'].includes(error.code)) throw error;
+      const ready = await recoverTemuLogin({ signal, reportProgress, sourceTabId: error.login?.tabId });
+      seller = await session('temu', { signal, keep: true, chromeApi: api, preferredTabId: ready.id, windowId: ready.windowId });
+    }
     const shopName = normalizeShopName(seller.name);
     if (!isVerifiedTemuShop(shopName)) return review('未能核实浏览器正在使用的 Temu 店铺。');
+    await validateTemuSession?.({ shopName });
     const activeMarket = countryName(await readCurrentSite(api, seller, signal));
     tab = await api.tabs.create({ url: temuCategoryUrl, active: false, windowId: seller.tab.windowId });
     await reportProgress?.({ step: '打开 Temu 经营站点表单' });
@@ -58,6 +65,7 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
       : review('已核实当前店铺，暂未读到可选经营站点。');
   } catch (error) {
     externalSignal?.throwIfAborted();
+    if (error.code?.startsWith('temu-login-')) return review(error.message);
     if (['hosted-login', 'login-required'].includes(error.code)) return review('请先登录 Temu 卖家中心，再读取当前店铺。');
     return review('Temu 卖家中心暂未就绪，请重新读取店铺。');
   } finally {

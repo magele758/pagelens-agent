@@ -83,6 +83,7 @@ export function inventoryRows(records) {
     const title = (fields.商品名称 || info.split(/\s*类目\s*[:：]|\s*(?:SPU|SKC)\s*ID\s*[:：]/iu)[0] || "")
       .trim().slice(0, 220);
     const createdAt = value(/^创建时间$/u);
+    const thumbnailUrl = value(/^商品主图$/u);
     return {
       id: digits.test(id || "") ? id : null,
       skcId: digits.test(skcId || "") ? skcId : null,
@@ -90,6 +91,7 @@ export function inventoryRows(records) {
       sourceSku, title, listed: listingState(explicitState || info), stock,
       price: price.price ?? null, currency: price.currency ?? null,
       ...(country && { country }), ...(category && { category }), ...(createdAt && { createdAt }),
+      ...(thumbnailUrl && { thumbnailUrl }),
     };
   });
 }
@@ -163,6 +165,7 @@ function appendViewport({ byKey, bySku, skcs, spus, view, viewRows }, records, p
       title: row.title || known?.title || "", listed: activeOnly ? true : row.listed ?? known?.listed ?? null };
     const key = sellerRowsKey(verified);
     const prior = verifiedRows.get(key) || byKey.get(key);
+    verified.thumbnailUrl ||= known?.thumbnailUrl || prior?.thumbnailUrl;
     const category = row.category || known?.category || prior?.category;
     if (category) verified.category = category;
     if (prior && (prior.listed !== verified.listed || prior.stock !== verified.stock || prior.price !== verified.price ||
@@ -187,13 +190,14 @@ function appendViewport({ byKey, bySku, skcs, spus, view, viewRows }, records, p
 }
 
 async function readTemuInventoryTab({
-  tabId, expectedAccount, signal, onProgress, preferPageSize = 500, activeOnly = false, maxPages,
+  tabId, expectedAccount, signal, onProgress, preferPageSize: requestedPageSize, activeOnly = false, maxPages,
   nextTarget, initialEndpoint, baseline, reuseCurrent = false, onPage, onPageProgress, expandVariants = false, saveLegacy = true,
-  accelerateViewport = false, paceNavigation,
+  accelerateViewport = false, paceNavigation, strictPageSize = false,
 } = {}, {
   api = globalThis.chrome, storage = api?.storage?.local, now = Date.now, pause = waitForTemu,
 } = {}) {
   const account = normalizeShopName(expectedAccount);
+  let preferPageSize = requestedPageSize ?? 500;
   if (!isVerifiedTemuShop(account) || !Number.isInteger(tabId)) throw Error("全店盘点必须核实 Temu 店铺和商品列表。");
   if (preferPageSize !== "auto" && !supportedPageSizes.includes(preferPageSize)) throw Error("Temu 商品列表每页数量无效。");
   const startedAt = now();
@@ -210,7 +214,7 @@ async function readTemuInventoryTab({
   let waitedForLargePage = false, triedLargeRefresh = false, triedPageRefresh = false;
   let previousPageSize = 20;
   let pageSizeReason, rejectedSize;
-  const heavyPages = preferPageSize === 500 && Boolean(paceNavigation);
+  const heavyPages = preferPageSize === 500 || preferPageSize === "auto";
   const inventoryScope = activeOnly ? "active" : "all";
   const inScope = value => activeOnly ? value.liveScope === true : value.allScope === true;
   async function waitForNavigation() {
@@ -253,13 +257,15 @@ async function readTemuInventoryTab({
     return value;
   }
 
-  async function waitFor(readable, timeout = heavyPages ? 45_000 : 9000, scopeMatches = inScope) {
+  async function waitFor(readable, timeout = heavyPages ? 60_000 : 9000, scopeMatches = inScope, onUnusable) {
     const expires = now() + timeout;
     let next;
     do {
       next = await inspect("read");
       lastRead = next;
-      if (next.ok && scopeMatches(next) && !next.warnings.length && readable(next)) return next;
+      if (next.ok && scopeMatches(next) && !next.warnings.length) {
+        if (readable(next)) return next;
+      } else onUnusable?.(next);
       await pause(signal, heavyPages ? 150 : 75);
     } while (now() < expires);
     throw Error(next?.error || (!scopeMatches(next || {})
@@ -279,7 +285,7 @@ async function readTemuInventoryTab({
     liveCount ??= snapshot.liveCount;
   }
 
-  async function stableFirst(matches) {
+  async function stableFirst(matches, previous) {
     let fingerprint, stableSince;
     return waitFor(page => {
       if (!matches(page)) {
@@ -287,13 +293,18 @@ async function readTemuInventoryTab({
         return false;
       }
       const readback = JSON.stringify([page.total, page.allCount, page.liveCount, page.size,
-        page.page, page.recordsKey, page.scroll?.end, page.more]);
+        page.page, page.recordsKey, page.scroll?.end, page.scroll?.height, page.more]);
       if (readback !== fingerprint) {
         fingerprint = readback;
         stableSince = now();
       }
-      return now() - stableSince >= 1250;
-    }, heavyPages ? 28_000 : 12_500);
+      // The footer can show 500 while the previous smaller page is still
+      // mounted. Give its unchanged rows and scroll geometry time to refresh.
+      const oldPageStillVisible = page.size === 500 && previous?.size < Math.min(page.size, page.total) &&
+        page.recordsKey === previous.recordsKey && page.scroll?.end === previous.scroll?.end &&
+        page.scroll?.height === previous.scroll?.height && page.records.length <= previous.size;
+      return now() - stableSince >= (oldPageStillVisible ? 8000 : 1250);
+    }, heavyPages ? 60_000 : 12_500, inScope, () => { fingerprint = undefined; });
   }
 
   const firstPage = page => (page.page === 1 || page.page === null) && page.tableFound && Number.isSafeInteger(page.total) &&
@@ -301,12 +312,25 @@ async function readTemuInventoryTab({
 
   async function readFirstPage() {
     if (activeOnly) {
-      const initial = await waitFor(page => firstPage(page) && page.liveCount != null, heavyPages ? 28_000 : 12_500,
-        page => inScope(page) || page.allScope === true && page.selectedAll === true);
+      const allowedScope = page => inScope(page) || page.allScope === true && page.selectedAll === true;
+      const ready = page => firstPage(page) && Number.isSafeInteger(page.liveCount) &&
+        (inScope(page) || Number.isSafeInteger(page.size) && page.size > 0 &&
+          (page.allCount == null || page.allCount === page.total));
+      const deadline = now() + (heavyPages ? 60_000 : 12_500);
+      let initial = await waitFor(ready, deadline - now(), allowedScope);
       if (!inScope(initial)) {
         await paceNavigation?.();
-        const opened = await inspect("inventory-live", initial.pageKey);
-        if (!opened.ok) throw Error(opened.error || "未能切换到 Temu 在售商品页签。");
+        for (;;) {
+          const opened = await inspect("inventory-live", initial.pageKey);
+          if (opened.ok) break;
+          // These outcomes are emitted before clicking. An ambiguous browser
+          // error must not retry a status change that might have been applied.
+          if (!["loading", "scope-changed"].includes(opened.code) || now() >= deadline)
+            throw Error(opened.error || "未能切换到 Temu 在售商品页签。");
+          await pause(signal, 150);
+          initial = await waitFor(ready, deadline - now(), allowedScope);
+          if (inScope(initial)) break;
+        }
       }
     }
     return stableFirst(firstPage);
@@ -315,19 +339,24 @@ async function readTemuInventoryTab({
   async function choosePageSize(size) {
     if (current.size === size) return true;
     await paceNavigation?.();
-    const previousSize = current.size;
+    const previous = current;
+    const previousSize = previous.size;
     stage = "size";
-    const opening = await inspect("inventory-size", current.pageKey, null, size);
+    let opening = await inspect("inventory-size", current.pageKey, null, size);
+    if (size === 500 && opening.code === "loading") {
+      current = await stableFirst(page => firstPage(page) && page.size === previousSize);
+      opening = await inspect("inventory-size", current.pageKey, null, size);
+    }
     if (!opening.ok) return false;
     const start = now();
     let choice;
     do {
       await pause(signal, 100);
       choice = await inspect("inventory-size-option", current.pageKey, null, size);
-    } while (!choice.ok && now() - start < 900);
+    } while (!choice.ok && now() - start < (size === 500 && choice.code === "loading" ? 60_000 : 900));
     if (!choice.ok) return false;
     try {
-      current = await stableFirst(page => firstPage(page) && page.size === size);
+      current = await stableFirst(page => firstPage(page) && page.size === size, previous);
     } catch (error) {
       // Some stores show the native option without changing the effective page
       // size. Only downgrade after the same scope and previous size read back.
@@ -392,7 +421,7 @@ async function readTemuInventoryTab({
       // The page number may update before its data is replaced. Fresh logical
       // rows prove navigation, even if one product is split across pages.
       return now() - stableSince >= (heavyPages ? 850 : groupOverlap ? 650 : 300);
-    });
+    }, undefined, inScope, () => { fingerprint = undefined; });
   }
 
   async function seekPage(pageNumber) {
@@ -415,7 +444,7 @@ async function readTemuInventoryTab({
       page.size === unchanged.size && page.tableFound && (page.records.length || page.confirmedEmpty);
     let result = await inspect("inventory-scroll", unchanged.pageKey, value);
     if (!result.ok && ["loading", "pager-changed"].includes(result.code)) {
-      const fresh = await waitFor(matchesPage, heavyPages ? 15_000 : 1800);
+      const fresh = await waitFor(matchesPage, heavyPages ? 60_000 : 1800);
       const target = Math.min(value, fresh.scroll?.end ?? 0);
       if (Math.abs((fresh.scroll?.top ?? 0) - target) <= 2) return fresh;
       result = await inspect("inventory-scroll", fresh.pageKey, target);
@@ -424,10 +453,15 @@ async function readTemuInventoryTab({
     const target = Number.isFinite(result.top) ? result.top : value;
     const movedAt = now();
     await pause(signal, 80);
-    return waitFor(page => matchesPage(page) &&
-      Math.abs((page.scroll?.top ?? 0) - Math.min(target, page.scroll?.end ?? 0)) <= 2 &&
+    let reloaded = false;
+    return waitFor(page => {
+      if (!matchesPage(page)) return false;
+      const top = page.scroll?.top ?? 0;
+      if (pageSize === 500 && reloaded && target > 2 && top <= 2) return true;
       // Allow static bodies to return the same rows, but give virtualizers time to render first.
-      (page.pageKey !== unchanged.pageKey || now() - movedAt >= 220));
+      return Math.abs(top - Math.min(target, page.scroll?.end ?? 0)) <= 2 &&
+        (page.pageKey !== unchanged.pageKey || now() - movedAt >= 220);
+    }, undefined, inScope, page => { reloaded ||= page.code === "loading"; });
   }
 
   try {
@@ -438,9 +472,16 @@ async function readTemuInventoryTab({
     }
     await waitForNavigation();
     current = await readFirstPage();
-    if (preferPageSize === "auto") preferPageSize = current.total > 20 && current.total <= 500 ? 50 : 20;
+    if (preferPageSize === "auto") preferPageSize = current.total > 20 ? 500 : 20;
     if (current.total > 0 && current.size !== preferPageSize) {
-      const selected = await choosePageSize(preferPageSize);
+      let selected = await choosePageSize(preferPageSize);
+      if (!selected && requestedPageSize === 500 && rejectedSize !== 500) {
+        current = await stableFirst(firstPage);
+        selected = await choosePageSize(500);
+      }
+      if (!selected && preferPageSize === 500 && (requestedPageSize === 500 || rejectedSize === 500))
+        throw Error("未能核实 Temu 每页 500 条已生效，请重试读取商品列表。");
+      if (!selected && strictPageSize) throw Error(`未能核实 Temu 每页 ${preferPageSize} 条已生效。`);
       if (!selected && preferPageSize === 20 && !await reopenAtSmallSize())
         throw Error("没有核实到可用的每页 20 条选项。");
       if (!selected && preferPageSize > 20) {
@@ -465,8 +506,10 @@ async function readTemuInventoryTab({
       context.view.clear();
       context.viewRows.clear();
       const previouslyVerified = context.byKey.size;
+      const onExpectedPage = page => page.page === number || page.page === null && number === 1 &&
+        !page.more && page.total <= page.size;
       if (current.page !== number && (current.more || number > 1)) throw Error("无法通过页码核实本页覆盖。");
-      if (accelerateViewport && current.scroll && !current.fullyRendered && current.expectedSkcs >= 20) {
+      if (accelerateViewport && pageSize !== 500 && current.scroll && !current.fullyRendered && current.expectedSkcs >= 20) {
         const before = current;
         const resized = await inspect("inventory-viewport", before.pageKey);
         if (resized.ok && resized.applied) {
@@ -494,33 +537,49 @@ async function readTemuInventoryTab({
         current = await scrollTo(0);
         verifySnapshot(current);
       }
-      let pageHidden = current.hiddenVariantRows || 0;
-      if (expandVariants && pageHidden) {
-        const expansion = await inspect("inventory-expand", current.pageKey);
-        if (expansion.ok && expansion.expandedGroups) current = await waitFor(page => page.page === number && page.records.length > 0);
-        pageHidden = current.hiddenVariantRows || 0;
+      async function expandCurrent() {
+        if (!expandVariants || !current.hiddenVariantRows) return;
+        const before = current;
+        let expansion = await inspect("inventory-expand", before.pageKey);
+        if (!expansion.ok && ["loading", "pager-changed"].includes(expansion.code)) {
+          current = await waitFor(page => onExpectedPage(page) && page.records.length > 0);
+          if (!current.hiddenVariantRows) return;
+          expansion = await inspect("inventory-expand", current.pageKey);
+        }
+        if (!expansion.ok || !expansion.expandedGroups) throw Error(expansion.error || "未能展开全部商品规格。");
+        const prior = current;
+        current = await waitFor(page => onExpectedPage(page) && page.records.length > 0 &&
+          (page.hiddenVariantRows < prior.hiddenVariantRows || page.recordsKey !== prior.recordsKey));
+        verifySnapshot(current);
       }
+      await expandCurrent();
+      let pageHidden = current.hiddenVariantRows || 0;
       let previous = appendViewport(context, current.records, undefined, activeOnly);
       const remaining = pageSize ? Math.min(pageSize, total - (number - 1) * pageSize) : 0;
-      const foundPageGroups = () => remaining > 0 && context.view.size >= remaining;
       const exactNativePage = current.expectedSkcs != null && supportedPageSizes.includes(pageSize);
+      const largePage = pageSize === 500;
+      const foundPageGroups = () => remaining > 0 && (largePage && current.expectedSkcs == null
+        ? Math.max(context.view.size, context.viewRows.size) : context.view.size) >= remaining;
       async function readRemainder(stride) {
         if (current.fullyRendered || !expandVariants && foundPageGroups()) return;
         let lastGrowth = now();
-        while (current.scroll) {
-          const { top, end, height } = current.scroll;
-          if (top >= end - 2) {
-            if (!exactNativePage || foundPageGroups()) break;
+        while (current.scroll || largePage && !foundPageGroups()) {
+          const { top = 0, end = 0, height } = current.scroll || {};
+          if (largePage && now() - lastGrowth >= 60_000) break;
+          if (!current.scroll || top >= end - 2) {
+            if (!(exactNativePage || largePage) || foundPageGroups()) break;
             // Temu extends a virtual table after reaching its provisional bottom.
             // Wait on this particular page for fresh groups or a taller scroll owner.
-            const deadline = Math.min(now() + 1800, lastGrowth + 8000);
+            let quietUntil = now() + (largePage ? 8000 : 1800);
+            const deadline = lastGrowth + (largePage ? 60_000 : 8000);
             let grew = false;
-            while (now() < deadline && !grew) {
+            while (now() < Math.min(deadline, quietUntil) && !grew) {
               await pause(signal, 180);
               const view = await inspect("read");
+              if (largePage && view.code === "loading") quietUntil = now() + 8000;
               if (!view.ok || !inScope(view) || view.warnings.length) continue;
               verifySnapshot(view);
-              if (view.page !== number) throw Error("采集期间商品列表页码发生变化。");
+              if (!onExpectedPage(view)) throw Error("采集期间商品列表页码发生变化。");
               if (!view.tableFound || !view.records.length) continue;
               grew = (view.scroll?.end ?? 0) > end + 2 ||
                 inventoryRows(view.records).some(row => row.skcId && !context.view.has(row.skcId));
@@ -531,12 +590,13 @@ async function readTemuInventoryTab({
             const nextTop = Math.min(end, top + Math.max(2, Math.floor(height * stride)));
             current = await scrollTo(nextTop);
           }
-          const priorGroupCount = context.view.size;
+          const priorRowCount = context.viewRows.size;
           verifySnapshot(current);
+          await expandCurrent();
           // A large SKC can span an entire viewport. The native page must
           // still contain exactly its verified SKC count at the end.
           previous = appendViewport(context, current.records, previous, activeOnly, exactNativePage);
-          if (context.view.size > priorGroupCount) lastGrowth = now();
+          if (context.viewRows.size > priorRowCount) lastGrowth = now();
           pageHidden = Math.max(pageHidden, current.hiddenVariantRows || 0);
           if (!expandVariants && foundPageGroups()) break;
         }
@@ -545,11 +605,12 @@ async function readTemuInventoryTab({
       if (exactNativePage && !foundPageGroups() && current.scroll?.top > 2) {
         current = await scrollTo(0);
         verifySnapshot(current);
+        await expandCurrent();
         previous = appendViewport(context, current.records, undefined, activeOnly, true);
         await readRemainder(0.45);
       }
       const firstPageCount = current.expectedSkcs != null ? context.view.size : Math.max(context.view.size, context.viewRows.size);
-      if (number === 1 && pages === 1 && !baseline && pageSize > previousPageSize && firstPageCount < Math.min(pageSize, total)) {
+      if (!strictPageSize && number === 1 && pages === 1 && !baseline && pageSize !== 500 && pageSize > previousPageSize && firstPageCount < Math.min(pageSize, total)) {
         if (!waitedForLargePage) {
           waitedForLargePage = true;
           const earlier = current;
@@ -601,6 +662,8 @@ async function readTemuInventoryTab({
       if (expected != null && context.view.size !== expected) {
         throw Error(`第 ${number} 页应有 ${expected} 个 SKC，仅核实 ${context.view.size} 个${describeViewport(current.viewportDiagnostic)}。`);
       }
+      if (pageSize === 500 && !foundPageGroups() && expected == null)
+        throw Error(`Temu 每页 500 条尚未加载完整（第 ${number} 页）。`);
       lastScannedNumber = number;
       const variantRows = context.viewRows.size;
       hiddenVariantRows += pageHidden;
@@ -730,7 +793,7 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
   if (!["tabs", "windows"].includes(workerMode) || !Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 10 ||
       maxPages !== undefined && (!Number.isSafeInteger(maxPages) || maxPages < 1)) throw Error("Temu 商品读取配置无效。");
   const { api = globalThis.chrome, now = Date.now, storage = api?.storage?.local, idb } = dependencies;
-  const paceLargePages = options.preferPageSize === 500;
+  const paceLargePages = options.preferPageSize === 500 || options.preferPageSize === "auto";
   const pause = dependencies.pause || waitForTemu;
   let nextNavigationAt = 0;
   const paceNavigation = paceLargePages ? async () => {

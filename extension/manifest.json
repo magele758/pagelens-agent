@@ -24,6 +24,24 @@
     "service_worker": "sw.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://allinone.uban360.com/ai-shop-cross-country*",
+        "http://127.0.0.1/ai-shop-cross-country*",
+        "http://localhost/ai-shop-cross-country*"
+      ],
+      "js": ["integrations/cross-border/platform-account-marker.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "externally_connectable": {
+    "matches": [
+      "https://allinone.uban360.com/ai-shop-cross-country*",
+      "http://127.0.0.1/ai-shop-cross-country*",
+      "http://localhost/ai-shop-cross-country*"
+    ]
+  },
   "permissions": [
     "activeTab",
     "sidePanel",
@@ -33,7 +51,25 @@
     "contextMenus",
     "unlimitedStorage",
     "offscreen",
-    "alarms",
+    "alarms"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": ["skills/tiktok-mx-draft/seller-product-list.mjs"],
+      "matches": ["https://seller.tiktokshopglobalselling.com/*"],
+      "use_dynamic_url": true
+    }
+  ],
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+L",
+        "mac": "Alt+L"
+      },
+      "description": "打开 chrome-auto-agent 侧栏"
+    }
+  },
+  "optional_permissions": [
     "userScripts",
     "downloads",
     "cookies",
@@ -52,26 +88,10 @@
     "favicon",
     "declarativeNetRequestWithHostAccess"
   ],
-  "host_permissions": [
+  "optional_host_permissions": [
     "<all_urls>",
     "http://*/*",
     "https://*/*",
     "file://*/*"
-  ],
-  "web_accessible_resources": [
-    {
-      "resources": ["skills/tiktok-mx-draft/seller-product-list.mjs"],
-      "matches": ["https://seller.tiktokshopglobalselling.com/*"],
-      "use_dynamic_url": true
-    }
-  ],
-  "commands": {
-    "_execute_action": {
-      "suggested_key": {
-        "default": "Alt+L",
-        "mac": "Alt+L"
-      },
-      "description": "打开 chrome-auto-agent 侧栏"
-    }
-  }
+  ]
 }

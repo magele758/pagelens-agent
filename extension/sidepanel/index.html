@@ -803,7 +803,7 @@
                   </label>
                   <p class="hint">填写与派单地址同源的工作台网址后，插件通过该网页的登录会话接单。留空时直接连接派单服务。</p>
                   <div data-cross-border="login">
-                    <p class="hint">从跨境 Bot 获取设备配对码。连接后，插件执行该 Bot 派发的读取和已确认刊登任务。</p>
+                    <p class="hint">从跨境 Bot 复制派单地址和配对码。通过工作台网关接单时，请保持当前 Chrome 的工作台登录。已有设备切换派单地址时，请断开后重新配对。</p>
                     <label class="field">派单地址<input type="url" data-cross-border="url" spellcheck="false" placeholder="https://…/api/worker" /></label>
                     <label class="field">设备名称<input type="text" data-cross-border="name" value="本机 Chrome" maxlength="60" /></label>
                     <label class="field">一次性配对码<input type="text" data-cross-border="code" autocomplete="off" maxlength="160" /></label>
@@ -824,6 +824,28 @@
                     <button class="compact secondary" type="button" data-cross-border-access="native">本机素材处理</button>
                   </div>
                   <p class="status" role="status" data-cross-border="access-status"></p>
+                  <details>
+                    <summary>Temu 登录与账号切换</summary>
+                    <p class="status" role="status" data-cross-border="temu-login-message"></p>
+                    <label class="field">Temu 账号<select data-cross-border="temu-login-account"></select></label>
+                    <div class="row-btns">
+                      <button class="compact" type="button" data-cross-border="temu-login-switch">登录或切换</button>
+                      <button class="compact secondary" type="button" data-cross-border="temu-login-remove">移除账号</button>
+                      <button class="compact secondary" type="button" data-cross-border="temu-login-cancel">取消切换</button>
+                    </div>
+                    <div class="row-btns">
+                      <button class="compact secondary" type="button" data-cross-border="temu-login-load">读取工作台账号</button>
+                      <select aria-label="工作台账号" data-cross-border="temu-login-platform" hidden></select>
+                      <button class="compact secondary" type="button" data-cross-border="temu-login-link" hidden>关联所选账号</button>
+                    </div>
+                    <form autocomplete="off" data-cross-border="temu-login-form">
+                      <label class="field">名称<input type="text" maxlength="64" data-cross-border="temu-login-label" required /></label>
+                      <label class="field">区号<select data-cross-border="temu-login-country"><option value="+86">中国大陆 +86</option><option value="+852">中国香港 +852</option></select></label>
+                      <label class="field">手机号<input type="tel" inputmode="numeric" maxlength="11" data-cross-border="temu-login-phone" autocomplete="off" required /></label>
+                      <label class="field">密码<input type="password" maxlength="160" data-cross-border="temu-login-password" autocomplete="new-password" required /></label>
+                      <button class="compact secondary" type="submit">添加到本次 Chrome 会话</button>
+                    </form>
+                  </details>
                 </section>
                 <div class="divider"></div>
 

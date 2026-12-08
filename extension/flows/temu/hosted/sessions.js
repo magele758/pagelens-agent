@@ -23,7 +23,7 @@ export function isHostedLoginUrl(value, platform) {
   if (!url) return false;
   const allowed = platform === "temu" ? ["agentseller.temu.com", "agentseller-eu.temu.com", "seller.kuajingmaihuo.com", "passport.temu.com"] :
     ["seller.shopee.cn", "account.seller.shopee.cn", "accounts.shopee.cn", "passport.shopee.cn"];
-  return allowed.includes(url.hostname) && /(?:^|\/)(?:login|sign[-_]?in|auth\/login|account\/signin)(?:[/.]|$)/iu.test(url.pathname);
+  return allowed.includes(url.hostname) && /(?:^|\/)(?:login|seller-login|sign[-_]?in|auth\/(?:login|authentication)|account\/signin)(?:[/.]|$)/iu.test(url.pathname);
 }
 
 // Serialized by chrome.scripting. Route, seller UI and sign-in evidence are checked separately.
@@ -60,13 +60,14 @@ export function inspectHostedSellerPage(platform, { identityOnly = false } = {})
 }
 
 export async function hostedSession(platform, { shopId = defaultHostedShopId, windowId, signal,
-  create = true, timeout = 25000, chromeApi = chrome, previousTabId, previousOwned = false, keep = false } = {}) {
+  create = true, timeout = 25000, chromeApi = chrome, previousTabId, previousOwned = false, keep = false, preferredTabId } = {}) {
   const target = new URL(hostedListUrl(platform, shopId));
   const tabs = chromeApi.tabs;
   const previous = Number.isInteger(previousTabId) && await tabs.get(previousTabId).catch(() => null);
   const all = await tabs.query({ url: target.origin + "/*" });
   const matching = all.filter(tab => sameList(tab.pendingUrl || tab.url, target));
-  matching.sort((a, b) => Number(b.windowId === windowId) - Number(a.windowId === windowId) ||
+  matching.sort((a, b) => Number(b.id === preferredTabId) - Number(a.id === preferredTabId) ||
+    Number(b.windowId === windowId) - Number(a.windowId === windowId) ||
     Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
   let tab = matching[0] || (previous && isHostedLoginUrl(previous.pendingUrl || previous.url, platform) ? previous : null);
   let owned = Boolean(tab && tab.id === previousTabId && previousOwned);

@@ -414,6 +414,7 @@ test('fills supplied attributes, uploads, and SKUs before reporting a new unreso
   assert.equal(receipt.coverUploaded, true);
   assert.deepEqual(receipt.skuRows, input.variant.options);
   assert.equal(page.calls.some(({ tool }) => tool === 'flow_attribute_advice'), false);
+  assert.ok(page.calls.every(({ args }) => args.selector !== '#submit'));
 });
 
 test('recovers a new red-required dropdown in the current category after model consent', async () => {
@@ -438,7 +439,7 @@ test('leaves a required dropdown pending when the model invents an option', asyn
   assert.deepEqual(receipt.details.validation, ['请选择装订方式']);
   assert.equal(receipt.coverUploaded, true);
   assert.deepEqual(receipt.skuRows, input.variant.options);
-  assert.ok(!page.calls.some(({ args }) => args.selector === '#spiral'));
+  assert.ok(page.calls.every(({ args }) => args.selector !== '#spiral' && args.selector !== '#submit'));
 });
 
 test('defers a supplied obsolete attribute option without inventing its replacement', async t => {

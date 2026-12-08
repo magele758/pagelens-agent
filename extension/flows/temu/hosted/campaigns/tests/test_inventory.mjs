@@ -15,7 +15,7 @@ const rows = [
   { info: info("未发布", "3", "31", "未发布"), sku: "311", code: "UK-mug-5", price: "—" },
 ];
 
-function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, customSize = false, numberedPager = false, count = 4, bootPlaceholder = false, lateCounts = false, price = "35.25", activateLive = false, plainStatusTabs = false, duplicateLiveTab = false, navigationDelay = 0, initialScroll = 0, scrollRace } = {}) {
+function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, customSize = false, numberedPager = false, count = 4, bootPlaceholder = false, lateCounts = false, price = "35.25", activateLive = false, plainStatusTabs = false, duplicateLiveTab = false, navigationDelay = 0, initialScroll = 0, scrollRace, statusRace } = {}) {
   const statusTabs = plainStatusTabs ? `<div class="goods-status">
     <div id="all-products"><div class="tab--active___known"><span>全部</span> <span>${count}</span></div></div>
     <div id="live-products"><div><span>在售中</span> <span>2</span></div></div>
@@ -42,13 +42,15 @@ function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, custom
   let page = 1;
   let maximum = 60;
   let live = false;
+  let statusClicks = 0, statusAttempts = 0;
   Object.defineProperties(track, {
     clientHeight: { get: () => 60 },
     scrollHeight: { get: () => 60 + maximum },
     scrollTop: { get: () => top },
   });
   const table = document.querySelector("tbody");
-  const item = (row, index = -1) => `<tr>${index === 1 ? "" : `<td rowspan="${index === 0 ? 2 : 1}">${row.info}</td>`}
+  const item = (row, index = -1) => `<tr>${index === 1 ? "" : `<td rowspan="${index === 0 ? 2 : 1}">
+    <div class="index-module__img___sample" style="background-image:url('https://img.kwcdn.com/product/open/mug-${row.sku}.jpeg?imageMogr2/thumbnail/60x60')"></div>${row.info}</td>`}
     <td>英国站</td><td>${row.sku}</td><td>${row.code}</td><td>12</td><td>${row.price}</td><td>2026-09-17 10:59:10</td></tr>`;
   function render() {
     const first = { ...rows[0], price };
@@ -67,6 +69,7 @@ function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, custom
     const active = document.querySelector("#live-products");
     document.querySelector("#unrelated-live")?.addEventListener("click", () => assert.fail("Clicked outside the seller status strip"));
     active.addEventListener("click", () => {
+      statusClicks++;
       if (plainStatusTabs) {
         all.firstElementChild.className = "";
         active.firstElementChild.className = "tab--active___known";
@@ -136,6 +139,20 @@ function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, custom
     scripting: {
       executeScript: async ({ args }) => {
         assert.ok(polls > navigationDelay, 'inventory DOM must wait for its tab to navigate');
+        if (args[0].action === "inventory-live" && ++statusAttempts === 1) {
+          if (statusRace === "rows") table.rows[0].cells[0].append(" 正在更新展示行");
+          if (statusRace === "loading") return [{ frameId: 0, result: { ok: false, code: "loading" } }];
+          if (statusRace === "already-selected") document.querySelector("#live-products").click();
+          if (statusRace === "count") {
+            const filter = document.querySelector("#live-products");
+            filter.textContent = "在售中(3)";
+            const result = operate(args[0]);
+            assert.equal(result.code, "scope-changed");
+            assert.equal(statusClicks, 0);
+            filter.textContent = "在售中(2)";
+            return [{ frameId: 0, result }];
+          }
+        }
         if (scrollRace && args[0].action === "inventory-scroll" && !simulatedScrollRace) {
           simulatedScrollRace = true;
           if (scrollRace === "rerender") table.rows[0].cells[0].append(" 更新后的行内容");
@@ -163,7 +180,7 @@ function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, custom
       },
     },
   };
-  return { api, dom, sizeClicks };
+  return { api, dom, sizeClicks, statusActivity: () => ({ statusClicks, statusAttempts }) };
 }
 
 const state = {};
@@ -173,11 +190,11 @@ const storage = {
 };
 let time = 1760000000000;
 async function run(options, shop = "Sample Shop A") {
-  const { api, dom, sizeClicks } = fixture(options);
+  const { api, dom, sizeClicks, statusActivity } = fixture(options);
   try {
     const result = await readTemuInventory({ tabId: 1, expectedAccount: shop, activeOnly: options.activateLive },
       { api, storage, now: () => time, pause: async (_, ms) => { time += ms; } });
-    return { result, sizeClicks };
+    return { result, sizeClicks, ...statusActivity() };
   } finally {
     dom.window.close();
   }
@@ -226,6 +243,15 @@ assert.equal(plainTabs.complete, true, plainTabs.issues.join("\n"));
 assert.equal(plainTabs.total, 2);
 assert.deepEqual(plainTabs.products.map(row => row.skuId), ["111", "112", "211"]);
 
+for (const statusRace of ["rows", "loading", "count", "already-selected"]) {
+  const { result, statusClicks, statusAttempts } = await run({ count: 831, activateLive: true, statusRace });
+  assert.equal(result.complete, true, result.issues.join("\n"));
+  assert.deepEqual(result.products.map(row => row.skuId), ["111", "112", "211"]);
+  assert.equal(result.products[1].thumbnailUrl, "https://img.kwcdn.com/product/open/mug-111.jpeg?imageMogr2/thumbnail/240x240");
+  assert.equal(statusClicks, 1);
+  assert.equal(statusAttempts, ["loading", "count"].includes(statusRace) ? 2 : 1);
+}
+
 const { result: duplicateTabs } = await run({ count: 831, activateLive: true, plainStatusTabs: true, duplicateLiveTab: true });
 assert.equal(duplicateTabs.complete, false);
 assert.match(duplicateTabs.issues.join(" "), /未能唯一核对 Temu 在售商品页签/u);
@@ -270,13 +296,17 @@ assert.deepEqual(ownedMenuClicks, ["500"]);
 
 async function delayedSizeFetch(onlySmall, grouped = false, repeatedSku = false, freshOnly = false, {
   preferPageSize, wrongFreshShop, alternativeSize, lateLargePage = false, itemCount = 22, rejectLarge = false,
+  staleOnSizeChange = false, delayedNextPage = false, sizeSelectorFailures = 0,
 } = {}) {
   const sizeChoices = [];
+  const sizeRequests = [];
   const closed = [];
-  let selected = rejectLarge ? 20 : 500;
+  const pageSettling = [];
+  let selected = rejectLarge || staleOnSizeChange || sizeSelectorFailures > 0 ? 20 : 500;
   let loaded = 20;
   let page = 1;
-  let reads = 0;
+  const started = time;
+  let sizeChangedAt, nextClickedAt;
   const api = {
     tabs: {
       update: async () => {},
@@ -296,6 +326,9 @@ async function delayedSizeFetch(onlySmall, grouped = false, repeatedSku = false,
           ok: false, code: "shop-changed", error: "Temu 商品列表与任务店铺不同。",
         } }];
         if (action === "inventory-size") {
+          sizeRequests.push(pageSizeChoice);
+          if (pageSizeChoice === 500 && sizeSelectorFailures-- > 0)
+            return [{ frameId: 0, result: { ok: false, code: "size-unavailable" } }];
           if (![20, 500, alternativeSize].includes(pageSizeChoice))
             return [{ frameId: 0, result: { ok: false, code: "size-unavailable" } }];
           sizeChoices.push(pageSizeChoice);
@@ -304,14 +337,26 @@ async function delayedSizeFetch(onlySmall, grouped = false, repeatedSku = false,
           }
           if (rejectLarge && pageSizeChoice === 500) return [{ frameId: 0, result: { ok: true } }];
           selected = pageSizeChoice;
-          loaded = onlySmall && selected === 500 ? 20 : selected;
+          loaded = (onlySmall || staleOnSizeChange) && selected === 500 ? 20 : selected;
+          if (staleOnSizeChange && selected === 500) sizeChangedAt = time;
           page = 1;
         } else if (action === "inventory-next") {
           page++;
+          nextClickedAt = time;
         } else if (action === "inventory-first") {
           page = 1;
         } else if (action === "read") {
-          if (lateLargePage && ++reads === 45 && selected === 500) loaded = 500;
+          if (!onlySmall && selected === 500) {
+            const elapsed = time - (sizeChangedAt ?? started);
+            const timing = staleOnSizeChange ? [3000, 24_000] : lateLargePage ? [600, 24_000] : [0, 2000];
+            const [showAt, readyAt] = timing;
+            if (showAt && elapsed >= showAt && elapsed < readyAt)
+              return [{ frameId: 0, result: { ok: false, code: "loading" } }];
+            if (elapsed >= readyAt) loaded = 500;
+          }
+          const nextElapsed = time - nextClickedAt;
+          if (delayedNextPage && nextElapsed >= 600 && nextElapsed < 15_000)
+            return [{ frameId: 0, result: { ok: false, code: "loading" } }];
           const from = (page - 1) * loaded;
           result = {
             ok: true, tableFound: true, allScope: true, allCount: itemCount, total: itemCount, liveCount: itemCount,
@@ -323,51 +368,61 @@ async function delayedSizeFetch(onlySmall, grouped = false, repeatedSku = false,
               return { fields: { 商品信息: info("标题", groupId, groupId, "在售"), "SKU ID": repeatedSku ? "901" : id, SKU货号: "UK-mug" } };
             }),
           };
+          if (staleOnSizeChange && loaded === 20) result.scroll = { top: 0, height: 150, end: 500 };
+        } else if (action === "inventory-scroll") {
+          assert.fail("Do not scroll the stale 20 rows while waiting for 500 to load");
         }
         return [{ frameId: 0, result }];
       },
     },
   };
-  const result = await readTemuInventory({ tabId: 1, expectedAccount: "Sample Shop A", preferPageSize },
+  const result = await readTemuInventory({ tabId: 1, expectedAccount: "Sample Shop A", preferPageSize,
+    onPage: () => { if (delayedNextPage && page > 1) pageSettling.push(time - nextClickedAt); },
+  },
     { api, now: () => time, pause: async (_, ms) => { time += ms; } });
-  return { result, sizeChoices, closed };
+  return { result, sizeChoices, sizeRequests, closed, pageSettling };
 }
 const { result: refreshed, sizeChoices: refreshChoices } = await delayedSizeFetch(false);
 assert.equal(refreshed.complete, true, refreshed.issues.join("\n"));
 assert.equal(refreshed.pageSize, 500);
 assert.equal(refreshed.products.length, 22);
-assert.deepEqual(refreshChoices, [20, 500]);
+assert.deepEqual(refreshChoices, []);
 const { result: loadedLarge, sizeChoices: waitedChoices } = await delayedSizeFetch(false, false, false, false, { lateLargePage: true });
 assert.equal(loadedLarge.complete, true, loadedLarge.issues.join("\n"));
 assert.equal(loadedLarge.pageSize, 500);
 assert.deepEqual(waitedChoices, []);
+const staleSize = await delayedSizeFetch(false, false, false, false, { preferPageSize: 500, staleOnSizeChange: true });
+assert.equal(staleSize.result.complete, true, staleSize.result.issues.join("\n"));
+assert.equal(staleSize.result.skcCount, 22);
+assert.deepEqual(staleSize.sizeChoices, [500]);
+const delayedNext = await delayedSizeFetch(false, false, false, false, { itemCount: 501, delayedNextPage: true });
+assert.equal(delayedNext.result.complete, true, delayedNext.result.issues.join("\n"));
+assert.equal(delayedNext.result.skcCount, 501);
+assert.equal(delayedNext.pageSettling.length, 1);
+assert.ok(delayedNext.pageSettling[0] >= 15_850);
 const { result: many, sizeChoices: manyChoices } = await delayedSizeFetch(false, false, false, false, { itemCount: 1501 });
 assert.equal(many.complete, true, many.issues.join("\n"));
 assert.equal(many.pageSize, 500);
 assert.equal(many.pages, 4);
 assert.equal(many.products.length, 1501);
-assert.deepEqual(manyChoices, [20, 500]);
+assert.deepEqual(manyChoices, []);
 const { result: small, sizeChoices: fallbackChoices } = await delayedSizeFetch(true, true);
-assert.equal(small.complete, true, small.issues.join("\n"));
-assert.equal(small.pageSize, 20);
-assert.equal(small.pages, 2);
-assert.equal(small.products.length, 22);
-assert.equal(small.skcCount, 11);
-assert.equal(small.unit, "sku");
-assert.equal(small.requestedPageSize, 500);
-assert.equal(small.pageSizeReason, "size-data-unavailable");
-assert.deepEqual(fallbackChoices, [20, 500, 20]);
-
-const { result: alternative, sizeChoices: alternatives } = await delayedSizeFetch(true, true, false, false, { alternativeSize: 100 });
-assert.equal(alternative.complete, true, alternative.issues.join("\n"));
-assert.equal(alternative.pageSize, 100);
-assert.equal(alternative.pages, 1);
-assert.deepEqual(alternatives, [20, 500, 20, 100]);
+assert.equal(small.complete, false);
+assert.equal(small.pageSize, 500);
+assert.match(small.issues.join(" "), /500 条尚未加载完整/u);
+assert.deepEqual(fallbackChoices, []);
 const rejected = await delayedSizeFetch(false, false, false, false, { rejectLarge: true, alternativeSize: 200 });
-assert.equal(rejected.result.complete, true, rejected.result.issues.join("\n"));
-assert.equal(rejected.result.pageSize, 200);
-assert.equal(rejected.result.pageSizeReason, "size-not-applied");
-assert.deepEqual(rejected.sizeChoices, [500, 200]);
+assert.equal(rejected.result.complete, false);
+assert.match(rejected.result.issues.join(" "), /每页 500 条已生效/u);
+assert.deepEqual(rejected.sizeChoices, [500]);
+const unavailable = await delayedSizeFetch(false, false, false, false, { preferPageSize: 500, sizeSelectorFailures: 1 });
+assert.equal(unavailable.result.complete, true, unavailable.result.issues.join("\n"));
+assert.equal(unavailable.result.pageSize, 500);
+assert.deepEqual(unavailable.sizeRequests, [500, 500]);
+const failed = await delayedSizeFetch(false, false, false, false, { preferPageSize: 500, sizeSelectorFailures: Infinity });
+assert.equal(failed.result.complete, false);
+assert.match(failed.result.issues.join(" "), /每页 500 条已生效/u);
+assert.deepEqual(failed.sizeRequests, [500, 500]);
 
 const { result: repeated } = await delayedSizeFetch(false, false, true);
 assert.equal(repeated.complete, true, repeated.issues.join("\n"));
@@ -381,27 +436,31 @@ const { result: fresh, closed } = await delayedSizeFetch(false, false, false, tr
 assert.equal(fresh.complete, true, fresh.issues.join("\n"));
 assert.equal(fresh.pageSize, 500);
 assert.equal(fresh.pages, 1);
-assert.deepEqual(closed, [2]);
+assert.deepEqual(closed, []);
 
 const { result: canary, sizeChoices: canaryChoices } = await delayedSizeFetch(false, false, false, true, {
   preferPageSize: 20,
 });
 assert.equal(canary.complete, true, canary.issues.join("\n"));
 assert.deepEqual(canaryChoices, [20]);
-const { result: switched, closed: wrongClosed } = await delayedSizeFetch(false, false, false, true, { wrongFreshShop: true });
+const { result: switched, closed: wrongClosed } = await delayedSizeFetch(false, false, false, true, {
+  wrongFreshShop: true, preferPageSize: 20,
+});
 assert.equal(switched.complete, false);
 assert.match(switched.issues.join(" "), /店铺不同/u);
 assert.deepEqual(wrongClosed, [2]);
 
 console.log("Temu inventory: virtual rows, 500-page choice, current-price refresh, count/overlap guards and exact-shop cache passed.");
 
-{
+for (const pageSize of [20, 500]) {
   let tick = 0, top = 0, end = 70, bottomSince = null, growths = 0;
   const moves = [];
   const total = 16;
+  const loadingMs = pageSize === 500 ? 19_000 : 700;
   const api = { tabs: { get: async () => ({ status: 'complete', url: target }), update: async () => {} },
     scripting: { executeScript: async ({ args: [{ action, scrollTop }] }) => {
       if (action === 'inventory-scroll') {
+        assert.equal(bottomSince, null, 'Do not scroll during a provisional loading interval');
         assert.ok(Math.abs(scrollTop - top) <= 60);
         moves.push(scrollTop);
         top = Math.min(scrollTop, end);
@@ -409,20 +468,23 @@ console.log("Temu inventory: virtual rows, 500-page choice, current-price refres
         return [{ frameId: 0, result: { ok: true, top } }];
       }
       assert.equal(action, 'read');
-      if (bottomSince !== null && tick - bottomSince >= 700 && end < 285) {
+      if (bottomSince !== null && tick - bottomSince >= loadingMs && end < 285) {
         end = Math.min(285, end + 110);
         growths++;
         bottomSince = null;
       }
+      if (pageSize === 500 && bottomSince !== null && end < 285)
+        return [{ frameId: 0, result: { ok: false, code: 'loading' } }];
       const first = Math.floor(top / 20);
       const ids = Array.from({ length: Math.min(4, total - first) }, (_, idx) => String(first + idx + 1));
       return [{ frameId: 0, result: { ok: true, allScope: true, tableFound: true, allCount: total, total, liveCount: total,
-        more: false, warnings: [], page: 1, size: 20, expectedSkcs: total, pageKey: '1-' + first, recordsKey: ids.join(','),
+        more: false, warnings: [], page: 1, size: pageSize, expectedSkcs: total, pageKey: '1-' + first, recordsKey: ids.join(','),
         scroll: { top, end, height: 60 }, records: ids.map(id => ({ fields: { 商品信息: info('商品', id, id, '在售'), 'SKU ID': id } })) } }];
     } } };
-  const result = await readTemuInventory({ tabId: 8, expectedAccount: 'Sample Shop A', preferPageSize: 20 },
+  const result = await readTemuInventory({ tabId: 8, expectedAccount: 'Sample Shop A', preferPageSize: pageSize },
     { api, now: () => tick, pause: async (_, ms) => { tick += ms; } });
   assert.equal(result.complete, true, result.issues.join('\n'));
+  assert.equal(result.pageSize, pageSize);
   assert.equal(growths, 2);
   assert.equal(result.skuCount, total);
   assert.ok(moves.length >= 6);

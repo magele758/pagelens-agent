@@ -6,7 +6,7 @@ const sellerPages = /^\/(?:goods\/list|activity\/marketing-activity)\/?$/u;
 
 // Runs in the seller page. A seller site's list filter or its selected region
 // can identify the active market. The new-product form has no such authority.
-export function inspectTemuSellerSite() {
+export function inspectTemuSellerSite({ includeRegion = false } = {}) {
   if (window.top !== window || !/^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(location.origin) ||
       !/^\/(?:goods\/list|activity\/marketing-activity)\/?$/u.test(location.pathname)) return '';
   const visible = node => node.getClientRects().length > 0 &&
@@ -47,10 +47,12 @@ export function inspectTemuSellerSite() {
   if (filters.size > 1) return '';
   const [market] = filters;
   if (usaRegion && market && !/^(?:美国(?:站)?|US|USA|United States)$/iu.test(market)) return '';
-  return market || (usaRegion ? '美国站' : '');
+  if (market) return market;
+  if (usaRegion) return '美国站';
+  return includeRegion && (region === '全球' || region === '欧区') ? region : '';
 }
 
-export async function readCurrentSellerSite(api, seller, signal) {
+export async function readCurrentSellerSite(api, seller, signal, { includeRegion = false } = {}) {
   const allowed = await Promise.all(sellerOrigins.map(async origin =>
     await api.permissions.contains({ origins: [origin + '/*'] }).catch(() => false) ? origin + '/*' : null));
   const urls = allowed.filter(Boolean);
@@ -69,7 +71,7 @@ export async function readCurrentSellerSite(api, seller, signal) {
   signal?.throwIfAborted();
   const [before] = await execute(inspectHostedSellerPage, ['temu', { identityOnly: true }]).catch(() => []);
   if (before?.result?.status !== 'ready' || normalizeShopName(before.result.name) !== normalizeShopName(seller.name)) return '';
-  const [market] = await execute(inspectTemuSellerSite).catch(() => []);
+  const [market] = await execute(inspectTemuSellerSite, [{ includeRegion }]).catch(() => []);
   if (!market?.result) return '';
   const [after] = await execute(inspectHostedSellerPage, ['temu', { identityOnly: true }]).catch(() => []);
   const live = await api.tabs.get(tab.id).catch(() => null);
