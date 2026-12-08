@@ -98,7 +98,7 @@ async function signedPack(key, version, serial, maxNotes, flowId = FLOW_ID) {
   };
   const { sha256, sizeBytes } = await hashPayload(payload);
   const envelope = {
-    flowId: FLOW_ID, version, channel: "prod", schemaVersion: 1, contentSha256: sha256, sizeBytes,
+    id: serial + 100, flowId, version, channel: "prod", schemaVersion: 1, contentSha256: sha256, sizeBytes,
     shellMinVersion: "0.12.0", notAfter: new Date(Date.now() + 60 * 60_000).toISOString(),
     signingKeyId: "fixture-key", serial,
   };
@@ -204,6 +204,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   await until(() => called("report").some(call => call.body.event === "run_ok"), "run_ok receipt");
   const runOk = called("report").find(call => call.body.event === "run_ok");
   assert.equal(runOk.body.flow_id, FLOW_ID);
+  assert.equal(runOk.body.release_id, String(pack.envelope.id));
   assert.equal(runOk.body.detail.version, "1.4.2");
   assert.equal(runOk.body.detail.contentSha256, pack.envelope.contentSha256);
   assert.equal(called("resolve").length, 1);
@@ -227,11 +228,20 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(called("resolve").length, 3);
   assert.equal(called("payload").length, 1);
 
+  byId("xhs-close").click();
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open, "reopen catalog for the cached release");
+  selectPlatform("xiaohongshu");
+  catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).click();
+  await until(() => called("report").filter(call => call.body.event === "run_ok").length === 2, "cached launch receipt");
+  assert.equal(called("report").at(-1).body.release_id, String(pack.envelope.id));
+  assert.equal(called("payload").length, 1);
+
   denial = "deny_entitlement";
   byId("xhs-fetch-topics").click();
   await until(() => byId("xhs-status").textContent.includes("未开通此工作流") && !byId("xhs-collect").disabled,
     "revoked access blocks the open panel before reading topics");
-  assert.equal(called("resolve").length, 4);
+  assert.equal(called("resolve").length, 5);
 
   denial = "";
   pack = await signedPack(privateKey, "1.5.0", 2, 1);
@@ -251,6 +261,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   await until(() => called("report").some(call => call.body.event === "run_fail"
     && call.body.flow_id === "tiktok-mx-draft"), "run_fail receipt");
   const runFail = called("report").find(call => call.body.event === "run_fail");
+  assert.equal(runFail.body.release_id, String(activePack.envelope.id));
   assert.equal(runFail.body.detail.version, "2.0.0");
   assert.match(runFail.body.detail.error, /启用 Skill/);
   assert.match(byId("workflow-catalog-status").textContent, /启用 Skill/);
