@@ -168,13 +168,13 @@ function readSigningKeysFile(path) {
 
 async function fetchActiveSigningKeys(baseUrl, { cookie, fetchImpl }) {
   const endpoint = `${baseUrl}${KEYS_PATH}`;
-  const headers = { accept: "application/json" };
+  const headers = { accept: "application/json", "content-type": "application/json" };
   if (cookie) headers.cookie = cookie;
   const fetchFn = fetchImpl || globalThis.fetch;
   if (typeof fetchFn !== "function") fail("当前 Node 进程没有 fetch，无法 --fetch-keys");
   let response;
   try {
-    response = await fetchFn(endpoint, { method: "GET", headers, redirect: "manual" });
+    response = await fetchFn(endpoint, { method: "POST", headers, body: "{}", redirect: "manual" });
   } catch (error) {
     fail(`无法连接公司网关拉取签名公钥：${error.message}`);
   }
