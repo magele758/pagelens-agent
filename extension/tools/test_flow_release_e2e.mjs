@@ -300,7 +300,15 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(byId("workflow-shell-update").dataset.required, "true");
   assert.equal(byId("workflow-shell-update-link").getAttribute("href"), "https://downloads.example.test/pagelens-0.13.0.zip");
   assert.equal(byId("btn-ptc-flow").dataset.updateRequired, "true");
-  assert.equal(catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).getAttribute("aria-disabled"), "true");
+  const blockedFlow = catalog.querySelector(`[data-workflow="${FLOW_ID}"]`);
+  assert.equal(blockedFlow.getAttribute("aria-disabled"), "true");
+  const closeCatalog = t.mock.method(catalog, "close");
+  const previousResolveCount = called("resolve").length;
+  blockedFlow.click();
+  assert.equal(closeCatalog.mock.callCount(), 0);
+  assert.equal(catalog.open, true);
+  assert.match(byId("workflow-catalog-status").textContent, /升级 ZIP 壳.*0\.13\.0/u);
+  assert.equal(called("resolve").length, previousResolveCount);
 
   byId("workflow-catalog-close").click();
   catalogOffline = true;

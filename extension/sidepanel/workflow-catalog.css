@@ -168,7 +168,9 @@
   transform: rotate(45deg);
 }
 
-.workflow-feature:hover { background: var(--surface-hover, var(--bg)); }
+.workflow-feature:not([aria-disabled="true"]):hover { background: var(--surface-hover, var(--bg)); }
+.workflow-feature[aria-disabled="true"] { cursor: not-allowed; }
+.workflow-feature[aria-disabled="true"]::after { visibility: hidden; }
 .workflow-feature:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .workflow-feature span,
@@ -279,6 +281,14 @@
 .workflow-shell-update[data-required="true"] a {
   color: var(--danger);
   border-color: var(--danger);
+}
+
+@media (max-width: 460px) {
+  #block-flow-release .flow-release-update,
+  .workflow-shell-update {
+    flex-direction: column;
+    align-items: flex-start;
+  }
 }
 
 #block-flow-release > .status:empty {

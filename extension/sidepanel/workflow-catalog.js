@@ -314,11 +314,15 @@ export function bindWorkflowCatalog(handlers) {
   async function choose(feature) {
     if (opening) return;
     opening = true;
-    dialog.close();
     try {
       const platformNow = visiblePlatforms().find(item => item.id === current?.id);
       const featureNow = platformNow?.features.find(item => item.id === feature.id);
       if (!featureNow) throw new Error(CATALOG_GATE_MESSAGES.unopenable);
+      if (featureNow.upgradeRequired || featureNow._remoteDecision?.upgradeRequired) {
+        status.textContent = getActiveRemoteCatalogSnapshot()?.message || CATALOG_GATE_MESSAGES.upgradeShell;
+        return;
+      }
+      dialog.close();
       if (typeof handlers.beforeLaunchWorkflow === "function") {
         const verdict = await handlers.beforeLaunchWorkflow(featureNow, platformNow.id);
         if (verdict?.allowed === false) throw new Error(verdict.message || CATALOG_GATE_MESSAGES.unopenable);
