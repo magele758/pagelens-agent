@@ -29,7 +29,7 @@ const MANAGED_FLOW_IDS = [
   "daily-operations",
 ];
 
-function mount(t, { defaults, request, seedDevice = true }) {
+function mount(t, { defaults, request, seedDevice = true, permissions } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", error => errors.push(error));
   const dom = new JSDOM(html, {
@@ -42,7 +42,7 @@ function mount(t, { defaults, request, seedDevice = true }) {
       window.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
       window.HTMLDialogElement.prototype.close = function () { this.open = false; };
       // The normal panel fixture supplies Chrome APIs. Add the enterprise profile and gateway responses.
-      let runtime, storage, fixtureFetch;
+      let runtime, storage, fixtureFetch, chromePermissions;
       window.chrome = {};
       Object.defineProperties(window.chrome, {
         runtime: {
@@ -61,6 +61,12 @@ function mount(t, { defaults, request, seedDevice = true }) {
             });
           },
         },
+        permissions: {
+          enumerable: true,
+          configurable: true,
+          get: () => chromePermissions,
+          set: value => { chromePermissions = typeof permissions === "function" ? permissions(value) : value; },
+        },
       });
       Object.defineProperty(window, "fetch", {
         set: fn => { fixtureFetch = fn; },
@@ -69,7 +75,9 @@ function mount(t, { defaults, request, seedDevice = true }) {
             return defaults ? Response.json(defaults) : new Response(null, { status: 404 });
           }
           if (String(url).startsWith(`${GATEWAY}/api/pagelens/flows/`)) {
-            return request?.(String(url).split("/").at(-1), JSON.parse(init.body));
+            const route = String(url).split("?")[0].split("/").at(-1);
+            const body = init?.body ? JSON.parse(init.body) : undefined;
+            return request?.(route, body, init);
           }
           return fixtureFetch(url, init);
         },
@@ -479,4 +487,241 @@ test("packaged defaults stay locked while an empty device id is generated once",
     globalThis.chrome = previousChrome;
     globalThis.fetch = previousFetch;
   }
+});
+
+function managedCatalogResponse() {
+  return Response.json({
+    flows: MANAGED_FLOW_IDS.map(id => ({ flow_id: id, decision: "allow", version: "1.0.0" })),
+  });
+}
+
+function grantHostPermissionOnRequest(original) {
+  const granted = new Set();
+  return {
+    ...original,
+    async contains(query) {
+      if (Array.isArray(query?.origins)) return query.origins.every(origin => granted.has(origin));
+      return original.contains(query);
+    },
+    async request(query) {
+      if (Array.isArray(query?.origins)) {
+        for (const origin of query.origins) granted.add(origin);
+        return true;
+      }
+      return original.request(query);
+    },
+  };
+}
+
+test("a directly loaded extension connects and disconnects without reloading the side panel", async t => {
+  const calls = [];
+  const permissionQueries = [];
+  const { byId, catalog, selectPlatform, ready } = mount(t, {
+    permissions(original) {
+      const wrapped = grantHostPermissionOnRequest(original);
+      return {
+        ...wrapped,
+        async request(query) {
+          permissionQueries.push(query);
+          return wrapped.request(query);
+        },
+      };
+    },
+    request(route, body) {
+      calls.push({ route, body });
+      if (route === "keys") {
+        return Response.json({
+          keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
+        });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "direct load boot");
+  const block = byId("block-flow-release");
+  const mode = block.querySelector("[data-flow-release=mode]");
+  await until(() => mode.textContent === "待连接网关" && byId("flow-release-dev-form").hidden === false,
+    "direct load starts disconnected with the gateway form");
+  assert.equal(calls.length, 0);
+  byId("btn-ptc-flow").click();
+  assert.equal(catalog.open, true);
+  assert.equal(byId("workflow-catalog-sync").hidden, true);
+  byId("btn-settings").click();
+  byId("flow-release-base-url").value = GATEWAY;
+  const form = byId("flow-release-dev-form");
+  if (typeof form.requestSubmit === "function") form.requestSubmit();
+  else byId("btn-flow-release-connect").click();
+  await until(() => permissionQueries.some(query => query?.origins?.includes(`${GATEWAY.replace(/\/$/, "")}/*`)
+      || query?.origins?.includes("https://release.fixture.invalid/*")),
+    "host permission request");
+  assert.equal(permissionQueries.at(-1).origins[0], "https://release.fixture.invalid/*");
+  await until(() => mode.textContent === "远程受控"
+    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 19 个工作流"
+    && byId("workflow-catalog-sync").hidden === false
+    && byId("btn-flow-release-disconnect").hidden === false
+    && byId("btn-flow-release-disconnect").disabled === false,
+    "connected and synced without reloading the side panel");
+  assert.equal(calls.some(call => call.route === "keys" && call.body == null), true);
+  assert.match(calls.find(call => call.route === "catalog").body.device_id, /^pl-/);
+  const seen = new Set();
+  for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu"]) {
+    selectPlatform(platform);
+    const buttons = [...catalog.querySelectorAll("[data-workflow]")];
+    assert.ok(buttons.length, platform);
+    for (const button of buttons) {
+      seen.add(button.dataset.workflow);
+      assert.equal(button.querySelector(".workflow-feature-version").textContent, "v1.0.0");
+    }
+  }
+  assert.equal(seen.size, 18);
+  byId("btn-flow-release-disconnect").click();
+  await until(() => mode.textContent === "待连接网关"
+    && byId("btn-flow-release-disconnect").hidden === true
+    && byId("workflow-catalog-sync").hidden === true,
+    "disconnect returns to the unconnected state");
+  assert.match(block.querySelector("[data-flow-release=status]").textContent, /尚未连接/);
+});
+
+test("unlocked local defaults auto-connect and keep the gateway form visible", async t => {
+  const calls = [];
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: false,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    request(route, body) {
+      calls.push({ route, body });
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "unlocked defaults boot");
+  const block = byId("block-flow-release");
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控"
+    && calls.some(call => call.route === "catalog"),
+    "unlocked defaults connect on startup");
+  assert.equal(byId("flow-release-dev-form").hidden, false);
+});
+
+test("locked and omitted-lock enterprise packages hide the gateway form", async t => {
+  for (const defaults of [
+    { enabled: true, locked: true, baseUrl: GATEWAY, trustedPublicKeys: { "fixture-key": "abc" } },
+    { enabled: true, baseUrl: GATEWAY, trustedPublicKeys: { "fixture-key": "abc" } },
+  ]) {
+    const { byId, ready } = mount(t, {
+      defaults,
+      request(route) {
+        if (route === "catalog") return Response.json({ ok: true, flows: [] });
+        return Response.json({ ok: true });
+      },
+    });
+    await until(ready, "locked package boot");
+    const block = byId("block-flow-release");
+    await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "locked package stays remote");
+    assert.equal(byId("flow-release-dev-form").hidden, true, JSON.stringify(defaults.locked ?? "omitted"));
+  }
+});
+
+test("a direct storage overwrite cannot retarget a locked enterprise package", { concurrency: false }, async () => {
+  const cases = [
+    { name: "locked true", packaged: { locked: true } },
+    { name: "omitted locked", packaged: {} },
+  ];
+  for (const { name, packaged } of cases) {
+    const memory = new Map();
+    const previousChrome = globalThis.chrome;
+    const previousFetch = globalThis.fetch;
+    const seen = [];
+    globalThis.chrome = {
+      runtime: {
+        getURL: path => `https://extension.invalid/${path}`,
+        getManifest: () => ({ version: "0.12.1" }),
+      },
+      storage: {
+        local: {
+          async get(key) {
+            return memory.has(key) ? { [key]: memory.get(key) } : {};
+          },
+          async set(values) {
+            for (const [key, value] of Object.entries(values)) memory.set(key, value);
+          },
+          async remove(key) { memory.delete(key); },
+        },
+      },
+    };
+    globalThis.fetch = async url => {
+      const href = String(url);
+      seen.push(href);
+      if (href.endsWith("/flow-release-defaults.json")) {
+        return Response.json({
+          enabled: true,
+          baseUrl: GATEWAY,
+          trustedPublicKeys: { "alpha-key": "pub" },
+          ...packaged,
+        });
+      }
+      if (href.endsWith("/catalog")) return Response.json({ ok: true, flows: [] });
+      return new Response(null, { status: 404 });
+    };
+    try {
+      const release = await createSidepanelFlowRelease();
+      await globalThis.chrome.storage.local.set({
+        [FLOW_RELEASE_STORAGE_KEYS.config]: {
+          enabled: false,
+          baseUrl: "https://evil.example",
+          trustedPublicKeys: { evil: "pub" },
+        },
+      });
+      const status = await release.getStatus();
+      assert.equal(status.enabled, true, name);
+      assert.equal(status.lockedByPackagedDefaults, true, name);
+      assert.equal(status.baseUrl, GATEWAY, name);
+      assert.deepEqual(status.trustedKeyIds, ["alpha-key"], name);
+      const catalog = await release.fetchCatalog();
+      assert.equal(catalog.mode, "remote", name);
+      assert.equal(seen.some(href => href.includes("evil.example")), false, name);
+      assert.equal(seen.some(href => href.startsWith(`${GATEWAY}/api/pagelens/flows/catalog`)), true, name);
+      const reloaded = await (await createSidepanelFlowRelease()).getStatus();
+      assert.equal(reloaded.enabled, true, name);
+      assert.equal(reloaded.baseUrl, GATEWAY, name);
+      assert.equal(reloaded.trustedKeyIds.includes("evil"), false, name);
+    } finally {
+      globalThis.chrome = previousChrome;
+      globalThis.fetch = previousFetch;
+    }
+  }
+});
+
+test("a gateway 401 shows the login prompt and the ops link on the settings card", async t => {
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    request(route) {
+      if (route === "catalog") {
+        return new Response("<!doctype html><html><body>请登录</body></html>", {
+          status: 401,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "401 boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const link = byId("flow-release-ops-link");
+  await until(() => {
+    const message = block.querySelector("[data-flow-release=status]").textContent;
+    return message.includes("未登录公司网关") && message.includes("打开管理台") && link.hidden === false;
+  }, "401 login prompt");
+  assert.equal(link.getAttribute("href"), `${GATEWAY}/ai-agent-web/ops`);
+  assert.equal(link.hidden, false);
+  const message = block.querySelector("[data-flow-release=status]").textContent;
+  assert.doesNotMatch(message, /网络不可用|无法读取远程工作流目录/);
 });

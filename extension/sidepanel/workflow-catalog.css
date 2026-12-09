@@ -127,6 +127,10 @@
   cursor: pointer;
 }
 
+.workflow-feature:has(.workflow-feature-badges) strong {
+  padding-inline-end: 116px;
+}
+
 .workflow-feature-badges {
   position: absolute;
   inset-block-start: 8px;
@@ -187,9 +191,72 @@
 
 #block-flow-release .flow-release-top {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 10px;
+}
+
+#block-flow-release .flow-release-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+  max-width: 100%;
+  margin-left: auto;
+}
+
+#block-flow-release .flow-release-actions > .compact,
+#block-flow-release .flow-release-actions > a.compact {
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+#flow-release-ops-link[hidden] { display: none; }
+
+#flow-release-ops-link:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#flow-release-dev-form {
+  display: grid;
+  gap: 8px;
+  margin-top: 10px;
+  min-width: 0;
+}
+
+#flow-release-dev-form[hidden] { display: none; }
+
+#flow-release-dev-form .field {
+  margin: 0;
+  min-width: 0;
+}
+
+#flow-release-base-url {
+  width: 100%;
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+#block-flow-release .flow-release-dev-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#block-flow-release [data-flow-release="keys"] {
+  margin: 0;
+}
+
+#block-flow-release > .status[data-tone="alert"] {
+  color: var(--danger);
+}
+
+#workflow-catalog-status[data-tone="alert"] {
+  color: var(--danger);
 }
 
 #block-flow-release .flow-release-summary {
@@ -311,10 +378,10 @@
 .icon-btn[data-update-available="true"]::after {
   content: "";
   position: absolute;
-  top: 4px;
-  right: 4px;
-  width: 7px;
-  height: 7px;
+  top: 3px;
+  right: 3px;
+  width: 9px;
+  height: 9px;
   border-radius: 999px;
   background: var(--accent);
   box-shadow: 0 0 0 1.5px var(--surface);
@@ -324,8 +391,17 @@
   background: var(--danger);
 }
 
+#workflow-catalog-daily[aria-disabled="true"] {
+  opacity: 0.58;
+  cursor: not-allowed;
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--line));
+}
+
 .workflow-dialog-actions {
   display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
   align-items: center;
   gap: 6px;
   flex: none;

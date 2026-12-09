@@ -5,7 +5,9 @@ dist/
 node_modules/
 extension/local-settings.json
 extension/local-development.json
+extension/flow-release-defaults.json
 extension/apply-local.html
+.env.company.local
 .cursor/
 __pycache__/
 *.pyc

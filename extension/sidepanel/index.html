@@ -529,11 +529,14 @@
                 <div class="flow-release-summary">
                   <div class="flow-release-title-row">
                     <strong data-flow-release="version">当前插件版本：—</strong>
-                    <span class="badge" data-flow-release="mode">本地模式</span>
+                    <span class="badge" data-flow-release="mode">待连接网关</span>
                   </div>
                   <small data-flow-release="count">已同步工作流：0</small>
                 </div>
-                <button class="compact secondary" type="button" id="btn-flow-release-sync">检查更新并同步</button>
+                <div class="flow-release-actions">
+                  <a id="flow-release-ops-link" class="compact secondary" target="_blank" rel="noopener noreferrer" hidden>打开管理台 / 登录</a>
+                  <button class="compact secondary" type="button" id="btn-flow-release-sync">检查更新并同步</button>
+                </div>
               </div>
               <div class="flow-release-update" data-flow-release="update" role="status" hidden>
                 <div class="flow-release-update-copy">
@@ -547,6 +550,16 @@
               <p class="hint" data-flow-release="base">网关地址：—</p>
               <p class="hint" data-flow-release="device">设备 ID：—</p>
               <p class="hint" data-flow-release="local-guide" hidden>当前加载的是本地开发版；加载企业版 ZIP 包后会自动连接 ai-agent-node 同步工作流并检查新版本。</p>
+              <form id="flow-release-dev-form" class="flow-release-dev-form" hidden>
+                <label class="field" for="flow-release-base-url">公司网关地址
+                  <input id="flow-release-base-url" type="url" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://your-gateway.company.com/ai-agent-node" />
+                </label>
+                <p class="hint" data-flow-release="keys">连接后自动拉取签名公钥</p>
+                <div class="flow-release-dev-actions">
+                  <button type="submit" class="compact" id="btn-flow-release-connect">授权并连接</button>
+                  <button type="button" class="compact secondary" id="btn-flow-release-disconnect" hidden>断开连接</button>
+                </div>
+              </form>
             </section>
 
             <details class="card shortcut-card accordion" id="settings-group-shortcuts">

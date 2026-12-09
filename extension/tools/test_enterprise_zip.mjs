@@ -455,7 +455,41 @@ test("CLI --base-url 与 --unpacked-dir 产出相同的无端口权限", () => {
     assert.equal(defaults.baseUrl, GATEWAY_BASE_URL);
     assert.equal(defaults.deviceId, "device-cli");
     assert.equal(defaults.accountSlot, "slot-cli");
+    assert.equal(defaults.locked, true);
     assertUnpackedMatchesZip(unpacked, entries);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+    rmSync(unpackedParent, { recursive: true, force: true });
+  }
+});
+
+test("企业打包剔除本机开发文件（local-settings.json、apply-local.html 与未显式配置的 flow-release-defaults.json）", async () => {
+  const root = writeFixture();
+  const extDir = join(root, "extension");
+  writeFileSync(join(extDir, "local-settings.json"), '{"apiKey":"secret"}\n');
+  writeFileSync(join(extDir, "apply-local.html"), "<script type='module'>console.log(1)</script>\n");
+  writeFileSync(join(extDir, "flow-release-defaults.json"), '{"enabled":true,"locked":false,"baseUrl":"https://dev.local"}\n');
+  const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-noleak-"));
+  const unpackedParent = mkdtempSync(join(tmpdir(), "pagelens-enterprise-noleak-unpacked-"));
+  const unpacked = join(unpackedParent, "ext");
+  try {
+    const packed = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: out,
+      manifestKey: MANIFEST_KEY,
+      versionOverride: "0.13.4",
+      unpackedDir: unpacked,
+    });
+    const entries = readZip(readFileSync(packed.zipPath));
+    const names = new Set(entries.map((item) => item.name));
+    assert.equal(names.has("local-settings.json"), false);
+    assert.equal(names.has("apply-local.html"), false);
+    assert.equal(names.has("flow-release-defaults.json"), false);
+    const unpackedFiles = walkFiles(unpacked);
+    assert.equal(unpackedFiles.has("local-settings.json"), false);
+    assert.equal(unpackedFiles.has("apply-local.html"), false);
+    assert.equal(unpackedFiles.has("flow-release-defaults.json"), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
