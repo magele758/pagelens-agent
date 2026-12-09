@@ -123,6 +123,21 @@ function panelMarkup(policy, scoring, pacingProfiles) {
         <div class="xhs-row">
           <button id="xhs-export-json" type="button" aria-label="导出 JSON">导出 JSON</button>
           <button id="xhs-export-csv" type="button" aria-label="导出 CSV">导出 CSV</button>
+          <button id="xhs-upload-crm" class="xhs-primary" type="button" aria-label="上传有价值用户到 CRM (0)">上传有价值用户到 CRM (0)</button>
+          <a id="xhs-open-crm" target="_blank" rel="noopener" hidden>打开 CRM</a>
+        </div>
+        <div class="xhs-row">
+          <button id="xhs-crm-config-toggle" type="button" aria-expanded="false" aria-controls="xhs-crm-config">CRM 地址</button>
+          <p id="xhs-crm-lock-hint" class="xhs-muted" hidden></p>
+        </div>
+        <div id="xhs-crm-config" hidden>
+          <label class="xhs-field">ai-agent-node 地址
+            <input id="xhs-crm-base-url" type="url" placeholder="http://127.0.0.1:8811" aria-label="CRM 地址" autocomplete="off">
+          </label>
+          <div class="xhs-row">
+            <button id="xhs-crm-save-url" type="button">保存</button>
+          </div>
+          <p class="xhs-muted">例如 http://127.0.0.1:8811 或公司网关地址。</p>
         </div>
       </section>
       <section aria-labelledby="xhs-outreach-title">
@@ -221,6 +236,7 @@ function leadRow(index, lead, checked, cooldown, onSelect) {
     identity.append(element("span", "AI 精准", "xhs-badge xhs-ai-badge"));
     if (lead.buyerStage) identity.append(element("span", lead.buyerStage, "xhs-badge xhs-stage-badge"));
   }
+  if (lead.crmSyncedAt) identity.append(element("span", "已入 CRM", "xhs-badge xhs-crm-badge"));
   label.append(check, identity);
   row.append(label);
   if (isXiaohongshuNoteUrl(lead.sourceNoteUrl)) {
@@ -276,7 +292,9 @@ function showReceipt(target, receipt) {
 function connectPanel(deps, policy, scoring) {
   const { getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings,
     collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
-    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow } = deps;
+    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
+    getCrmGatewayStatus, uploadToCrm, saveReport, loadCrmBaseUrl, saveCrmBaseUrl, crm } = deps;
+  const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl } = crm;
   const { panel: p, dialog } = panelMarkup(policy, scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
   const filter = p["intent-filter"];
@@ -303,6 +321,9 @@ function connectPanel(deps, policy, scoring) {
   let restoring = false;
   let remoteGate = false;
   let remoteRuleLabel = "";
+  let gatewayStatus = null;
+  let crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
+  const missingCrmUrlMessage = "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811 或公司网关地址。";
 
   function status(message, failed = false) {
     const text = remoteRuleLabel
@@ -327,6 +348,229 @@ function connectPanel(deps, policy, scoring) {
     p["quota-status"].textContent = `剩余配额　小时 ${hourly.remaining}/${hourly.cap} · 今日 ${daily.remaining}/${daily.cap}`;
   }
 
+  function currentSettings() {
+    if (typeof getSettings !== "function") return undefined;
+    try { return getSettings() ?? undefined; } catch { return undefined; }
+  }
+
+  function setCrmLink(url) {
+    const link = p["open-crm"];
+    const href = normalizeCrmBaseUrl(url);
+    if (!href) {
+      link.hidden = true;
+      link.removeAttribute("href");
+      return;
+    }
+    link.href = href;
+    link.hidden = false;
+  }
+
+  function paintCrmChrome() {
+    const locked = crmResolved.locked === true;
+    setCrmLink(crmResolved.crmUrl);
+    if (locked) {
+      p["crm-config-toggle"].hidden = true;
+      p["crm-config"].hidden = true;
+      p["crm-lock-hint"].hidden = false;
+      p["crm-lock-hint"].textContent = crmResolved.baseUrl
+        ? `已绑定企业网关 ${crmResolved.baseUrl}`
+        : "暂时无法读取网关配置，已暂停编辑 CRM 地址。";
+      return;
+    }
+    p["crm-lock-hint"].hidden = true;
+    p["crm-lock-hint"].textContent = "";
+    p["crm-config-toggle"].hidden = false;
+    if (crmResolved.baseUrl && document.activeElement !== p["crm-base-url"]) {
+      p["crm-base-url"].value = crmResolved.baseUrl;
+    }
+  }
+
+  function revealCrmConfig() {
+    if (crmResolved.locked === true) return;
+    p["crm-config-toggle"].hidden = false;
+    p["crm-config"].hidden = false;
+    p["crm-config-toggle"].setAttribute("aria-expanded", "true");
+  }
+
+  function crmPick() {
+    if (!report) return { leads: [] };
+    return selectValuableLeads(report, selected.size ? [...selected] : undefined);
+  }
+
+  function nonNegative(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number) || number <= 0) return 0;
+    return Math.floor(number);
+  }
+
+  function crmSummary(result) {
+    const created = nonNegative(result?.created);
+    const updated = nonNegative(result?.updated);
+    const synced = Array.isArray(result?.syncedIndices) ? result.syncedIndices.length : 0;
+    const uploaded = created + updated || synced;
+    const bits = [`已上传 ${uploaded} 位用户到 CRM（新增 ${created} · 更新 ${updated}）`];
+    const irrelevant = nonNegative(result?.skippedIrrelevant);
+    if (irrelevant > 0) bits.push(`已排除无关 ${irrelevant} 位`);
+    const skipped = nonNegative(result?.skipped);
+    if (skipped > 0) bits.push(`跳过 ${skipped} 位`);
+    return bits.join("，");
+  }
+
+  function leadIndex(value) {
+    if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+    if (typeof value === "string" && /^(0|[1-9]\d*)$/.test(value)) return Number(value);
+    return null;
+  }
+
+  function stampCrmLeads(target, result) {
+    const leads = target?.leads;
+    if (!Array.isArray(leads)) return;
+    const stampedAt = new Date().toISOString();
+    const items = Array.isArray(result?.items) ? result.items : [];
+    const itemByIndex = new Map();
+    for (const item of items) {
+      const index = leadIndex(item?.index);
+      if (index == null) continue;
+      itemByIndex.set(index, item);
+    }
+    const indices = Array.isArray(result?.syncedIndices)
+      ? result.syncedIndices
+      : items.filter(item => item && item.skipped !== true).map(item => leadIndex(item.index)).filter(index => index != null);
+    for (const raw of indices) {
+      const index = leadIndex(raw);
+      const lead = index == null ? null : leads[index];
+      const item = index == null ? null : itemByIndex.get(index);
+      if (!lead || item?.skipped) continue;
+      const crmLeadId = String(item?.crmLeadId || item?.crm_lead_id || item?.leadId || item?.id || "").trim();
+      const next = { ...lead, crmSyncedAt: item?.crmSyncedAt || stampedAt };
+      if (crmLeadId) next.crmLeadId = crmLeadId;
+      leads[index] = next;
+    }
+  }
+
+  async function refreshCrmTarget(current) {
+    try {
+      const [savedBaseUrl, gatewayOutcome] = await Promise.all([
+        Promise.resolve().then(() => loadCrmBaseUrl?.(storage)).catch(() => ""),
+        typeof getCrmGatewayStatus === "function"
+          ? Promise.resolve().then(() => getCrmGatewayStatus()).then(
+              value => ({ ok: true, value }),
+              error => ({ ok: false, error }),
+            )
+          : Promise.resolve({ ok: true, value: null }),
+      ]);
+      if (!stillOpen(current)) return;
+      if (!gatewayOutcome.ok) {
+        gatewayStatus = null;
+        crmResolved = { baseUrl: "", source: "gateway-error", locked: true, crmUrl: "" };
+        paintCrmChrome();
+        return;
+      }
+      const flowReleaseStatus = gatewayOutcome.value;
+      gatewayStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
+      const resolved = await resolveCrmBaseUrl({
+        flowReleaseStatus: gatewayStatus,
+        savedBaseUrl,
+        settings: currentSettings(),
+      });
+      if (!stillOpen(current)) return;
+      crmResolved = { ...resolved, crmUrl: buildCrmPageUrl(resolved.baseUrl) };
+      paintCrmChrome();
+    } catch {
+      if (!stillOpen(current)) return;
+      const failClosed = typeof getCrmGatewayStatus === "function";
+      crmResolved = { baseUrl: "", source: failClosed ? "gateway-error" : "none", locked: failClosed, crmUrl: "" };
+      paintCrmChrome();
+    }
+  }
+
+  function rememberCrmResult(result) {
+    if (!result?.crmUrl && !result?.baseUrl) return;
+    const baseUrl = normalizeCrmBaseUrl(result.baseUrl) || crmResolved.baseUrl;
+    const crmUrl = normalizeCrmBaseUrl(result.crmUrl) || buildCrmPageUrl(baseUrl);
+    crmResolved = {
+      ...crmResolved,
+      baseUrl,
+      crmUrl,
+    };
+    if (crmResolved.crmUrl) setCrmLink(crmResolved.crmUrl);
+  }
+
+  async function finishCrmUpload(result, target, current) {
+    rememberCrmResult(result);
+    const hasSynced = Array.isArray(result?.syncedIndices) && result.syncedIndices.length > 0;
+    if (result?.ok === true) {
+      stampCrmLeads(target, result);
+      if (report === target && stillOpen(current)) renderLeads();
+      const summary = crmSummary(result);
+      try {
+        if (typeof saveReport === "function") await saveReport(target, storage);
+      } catch (error) {
+        if (stillOpen(current)) status(`${summary} ${error?.message || "本地报告未能保存。"}`, true);
+        return;
+      }
+      if (stillOpen(current)) status(summary);
+      return;
+    }
+    if (hasSynced) {
+      stampCrmLeads(target, result);
+      if (report === target && stillOpen(current)) renderLeads();
+      try {
+        if (typeof saveReport === "function") await saveReport(target, storage);
+      } catch {
+        // 后续状态栏已提示部分上传失败，不吞主错误。
+      }
+    }
+    if (!stillOpen(current)) return;
+    if (result?.code === "aborted") {
+      status(hasSynced ? `已停止，已同步前 ${result.syncedIndices.length} 位。` : "已停止。", false);
+      return;
+    }
+    const partialPrefix = hasSynced ? `已同步前 ${result.syncedIndices.length} 位，` : "";
+    if (result?.code === "missing_base_url") {
+      revealCrmConfig();
+      status(result.message || missingCrmUrlMessage, true);
+      p["crm-base-url"].focus();
+      return;
+    }
+    if (result?.code === "auth_required") {
+      status(`${partialPrefix}${result?.message || "请先登录 ai-agent-node，再上传到 CRM。"}`, true);
+      return;
+    }
+    status(`${partialPrefix}${result?.message || "上传到 CRM 失败。"}`, true);
+  }
+
+  function startCrmUpload() {
+    if (!crmResolved.baseUrl || working || restoring || !report || !dialog.open) return;
+    const target = report;
+    const current = generation;
+    const selectedIndices = selected.size ? [...selected] : undefined;
+    const flowReleaseStatus = gatewayStatus;
+    const settings = currentSettings();
+    void run({
+      kind: "crm_upload",
+      needsPage: false,
+      message: selectedIndices ? "正在上传已选用户到 CRM…" : "正在上传有价值用户到 CRM…",
+      action: ({ signal }) => uploadToCrm({
+        report: target,
+        selectedIndices,
+        ledger,
+        baseUrl: crmResolved.baseUrl,
+        flowReleaseStatus,
+        settings,
+        storage,
+        signal,
+      }),
+      async onResult(result) {
+        try {
+          await finishCrmUpload(result, target, current);
+        } catch (error) {
+          if (stillOpen(current)) status(error?.message || "上传到 CRM 失败。", true);
+        }
+      },
+    });
+  }
+
   function renderControls() {
     const busy = Boolean(working);
     const unavailable = busy || remoteGate || restoring;
@@ -341,6 +585,7 @@ function connectPanel(deps, policy, scoring) {
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
       input.disabled = busy;
     }
+    p["crm-base-url"].disabled = p["crm-save-url"].disabled = p["crm-config-toggle"].disabled = unavailable;
     filter.disabled = busy;
     p["marketing-goal"].disabled = unavailable;
     const hasVisible = visibleIndices().length > 0;
@@ -352,6 +597,11 @@ function connectPanel(deps, policy, scoring) {
     outreach.disabled = unavailable || !selected.size || Boolean(templateErrors.length) || (toggle.checked && !confirm.checked);
     outreach.textContent = toggle.checked ? "按频控执行触达" : "演练生成安全发送计划";
     outreach.setAttribute("aria-label", outreach.textContent);
+    const crmCount = crmPick().leads.length;
+    const crmLabel = selected.size ? `上传已选到 CRM (${crmCount})` : `上传有价值用户到 CRM (${crmCount})`;
+    p["upload-crm"].textContent = crmLabel;
+    p["upload-crm"].setAttribute("aria-label", crmLabel);
+    p["upload-crm"].disabled = unavailable || crmCount === 0;
   }
 
   function renderSummary() {
@@ -509,8 +759,10 @@ function connectPanel(deps, policy, scoring) {
       signal.throwIfAborted();
       const result = await action({ tab, signal, onProgress });
       if (!stillOpen(current)) return;
-      onResult(result);
-      if (signal.aborted) status("已停止。");
+      await onResult(result);
+      if (signal.aborted && stillOpen(current) && !(kind === "crm_upload" && result?.syncedIndices?.length)) {
+        status("已停止。");
+      }
     } catch (error) {
       if (!stillOpen(current)) return;
       if (signal.aborted) onPartial?.(error);
@@ -736,6 +988,57 @@ function connectPanel(deps, policy, scoring) {
   p["export-csv"].addEventListener("click", () => {
     if (report) downloadText?.("xiaohongshu-leads.csv", scoring.xhsLeadsToCsv(report), "text/csv");
   });
+  p["crm-config-toggle"].addEventListener("click", () => {
+    if (crmResolved.locked === true) return;
+    const open = p["crm-config"].hidden;
+    p["crm-config"].hidden = !open;
+    p["crm-config-toggle"].setAttribute("aria-expanded", String(open));
+  });
+  p["crm-save-url"].addEventListener("click", () => {
+    if (crmResolved.locked === true || working || restoring) return;
+    const current = generation;
+    const raw = p["crm-base-url"].value;
+    void (async () => {
+      let saved = "";
+      try {
+        saved = await saveCrmBaseUrl(raw, storage);
+      } catch (error) {
+        if (!stillOpen(current)) return;
+        revealCrmConfig();
+        status(error?.message || "CRM 地址保存失败。", true);
+        return;
+      }
+      if (!stillOpen(current)) return;
+      if (!saved) {
+        revealCrmConfig();
+        status("请填写有效的 CRM 地址，例如 http://127.0.0.1:8811 或公司网关地址。", true);
+        return;
+      }
+      await refreshCrmTarget(current);
+      if (!stillOpen(current)) return;
+      if (crmResolved.locked === true) {
+        status(crmResolved.baseUrl
+          ? `当前为企业绑定网关 ${crmResolved.baseUrl}，无法修改 CRM 地址。`
+          : "暂时无法读取网关配置，未能确认 CRM 地址。", true);
+        return;
+      }
+      status(`已保存 CRM 地址 ${crmResolved.baseUrl || saved}`);
+    })();
+  });
+  p["upload-crm"].addEventListener("click", () => {
+    if (p["upload-crm"].disabled || working || restoring) return;
+    if (!crmResolved.baseUrl) {
+      if (crmResolved.locked === true) {
+        status("暂时无法读取网关配置，请刷新侧栏后重试。", true);
+        return;
+      }
+      revealCrmConfig();
+      status(missingCrmUrlMessage, true);
+      p["crm-base-url"].focus();
+      return;
+    }
+    startCrmUpload();
+  });
   for (const control of [p["policy-tier"], p.channel, executionMode, toggle]) {
     control.addEventListener("change", () => {
       confirm.checked = false;
@@ -827,6 +1130,7 @@ function connectPanel(deps, policy, scoring) {
     const [saved, , savedGoal] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)), refreshLedger(current),
       Promise.resolve().then(() => loadGoal?.(storage)),
+      refreshCrmTarget(current),
     ]);
     if (stillOpen(current)) {
       restoring = false;
@@ -854,18 +1158,23 @@ export function bindXiaohongshuLeadPanel({
   loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
   saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
   prepareRemoteFlow = null,
+  getCrmGatewayStatus = async () => null,
+  uploadToCrm = request => import("./crm-upload.js").then(module => module.uploadXhsLeadsToCrm(request)),
+  saveReport = (report, storage) => import("./runtime.js").then(module => module.saveLastXhsReport(report, storage)),
+  loadCrmBaseUrl = storage => import("./crm-upload.js").then(module => module.loadSavedCrmBaseUrl(storage)),
+  saveCrmBaseUrl = (baseUrl, storage) => import("./crm-upload.js").then(module => module.saveCrmBaseUrl(baseUrl, storage)),
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
     if (!open) {
-      const [policy, scoring, pacing] = await Promise.all([
-        import("./outreach-policy.js"), import("./scoring.js"), import("./human-pacing.js"),
+      const [policy, scoring, pacing, crm] = await Promise.all([
+        import("./outreach-policy.js"), import("./scoring.js"), import("./human-pacing.js"), import("./crm-upload.js"),
       ]);
       open ??= connectPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads, runOutreach,
         loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
         suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
-        prepareRemoteFlow,
+        prepareRemoteFlow, getCrmGatewayStatus, uploadToCrm, saveReport, loadCrmBaseUrl, saveCrmBaseUrl, crm,
       }, policy, scoring);
     }
     return open();

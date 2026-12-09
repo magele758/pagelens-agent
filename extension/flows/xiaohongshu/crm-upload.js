@@ -1,0 +1,716 @@
+/**
+ * 把小红书有价值用户上传到 ai-agent-node `POST /api/crm/leads/import`。
+ * 企业锁定包沿用 flow-release 网关；其余按已保存地址、再按文本服务商里的 ai-agent-node 代理推导。
+ */
+
+import { gatewayOriginPattern } from "../../lib/flow-release/contract.js";
+
+export const XHS_CRM_BASE_URL_KEY = "pagelens.xhs.crmBaseUrl.v1";
+export const CRM_IMPORT_PATH = "/api/crm/leads/import";
+export const CRM_WEB_PATH = "/ai-agent-web/crm";
+export const MAX_CRM_IMPORT_BATCH = 200;
+
+const MODEL_PROXY_SUFFIX = /\/api\/model-proxy(?:\/v1)?$/i;
+
+export function normalizeCrmBaseUrl(raw) {
+  const value = String(raw ?? "").trim().replace(/\/+$/, "");
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    if (!parsed.hostname) return "";
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
+export function buildCrmPageUrl(baseUrl) {
+  const clean = normalizeCrmBaseUrl(baseUrl);
+  return clean ? `${clean}${CRM_WEB_PATH}` : "";
+}
+
+function stripModelProxySuffix(raw) {
+  const clean = normalizeCrmBaseUrl(raw);
+  if (!clean) return "";
+  return normalizeCrmBaseUrl(clean.replace(MODEL_PROXY_SUFFIX, ""));
+}
+
+function isAgentNodePreset(provider) {
+  return String(provider?.preset || "").trim() === "ai-agent-node";
+}
+
+function isCookieProxyModel(provider) {
+  return String(provider?.authMode || "").trim() === "cookie-proxy"
+    && String(provider?.baseUrl || "").includes("/api/model-proxy");
+}
+
+export function deriveBaseUrlFromSettings(settings) {
+  const providers = Array.isArray(settings?.textProviders) ? settings.textProviders : [];
+  const ranked = [
+    ...providers.filter(isAgentNodePreset),
+    ...providers.filter(provider => !isAgentNodePreset(provider) && isCookieProxyModel(provider)),
+  ];
+  for (const provider of ranked) {
+    const root = stripModelProxySuffix(provider?.baseUrl);
+    if (root) return root;
+  }
+  return "";
+}
+
+function storageStore(storage) {
+  if (storage instanceof Map) return storage;
+  if (storage?.local && typeof storage.local.get === "function") return storage.local;
+  if (storage && typeof storage.get === "function") return storage;
+  const chromeStore = globalThis.chrome?.storage?.local;
+  if (chromeStore && typeof chromeStore.get === "function") return chromeStore;
+  return null;
+}
+
+function isChromeStorageArea(store) {
+  return typeof store?.remove === "function" && typeof store?.clear === "function";
+}
+
+function callStorage(fn, args) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      if (error) reject(error);
+      else resolve(value);
+    };
+    try {
+      const returned = fn(...args, value => {
+        const reason = globalThis.chrome?.runtime?.lastError;
+        finish(reason ? new Error(reason.message || String(reason)) : null, value);
+      });
+      if (returned && typeof returned.then === "function") returned.then(value => finish(null, value), finish);
+      else if (fn.length <= args.length) finish(null, returned);
+    } catch (error) {
+      finish(error);
+    }
+  });
+}
+
+function unwrapStored(result, key) {
+  if (result == null) return undefined;
+  if (typeof result === "object" && Object.prototype.hasOwnProperty.call(result, key)) return result[key];
+  return result;
+}
+
+async function writeStored(store, key, value) {
+  if (store instanceof Map) return callStorage(store.set.bind(store), [key, value]);
+  const chromeArea = isChromeStorageArea(store) || store.set.length < 2;
+  if (chromeArea) return callStorage(store.set.bind(store), [{ [key]: value }]);
+  return callStorage(store.set.bind(store), [key, value]);
+}
+
+export async function loadSavedCrmBaseUrl(storage) {
+  const store = storageStore(storage);
+  if (!store) return "";
+  try {
+    const result = await callStorage(store.get.bind(store), [XHS_CRM_BASE_URL_KEY]);
+    return normalizeCrmBaseUrl(unwrapStored(result, XHS_CRM_BASE_URL_KEY));
+  } catch {
+    return "";
+  }
+}
+
+export async function saveCrmBaseUrl(baseUrl, storage) {
+  const clean = normalizeCrmBaseUrl(baseUrl);
+  const store = storageStore(storage);
+  if (!store || typeof store.set !== "function") return "";
+  try {
+    await writeStored(store, XHS_CRM_BASE_URL_KEY, clean);
+    return clean;
+  } catch {
+    return "";
+  }
+}
+
+function packagedLock(flowReleaseStatus) {
+  return flowReleaseStatus?.lockedByPackagedDefaults === true || flowReleaseStatus?.locked === true;
+}
+
+export async function resolveCrmBaseUrl({ flowReleaseStatus, savedBaseUrl, settings } = {}) {
+  const lockedBase = normalizeCrmBaseUrl(flowReleaseStatus?.baseUrl);
+  if (packagedLock(flowReleaseStatus)) {
+    return { baseUrl: lockedBase, source: "flow-release-locked", locked: true };
+  }
+  const saved = normalizeCrmBaseUrl(savedBaseUrl);
+  if (saved) return { baseUrl: saved, source: "saved", locked: false };
+  if (flowReleaseStatus?.enabled !== false && lockedBase) {
+    return { baseUrl: lockedBase, source: "flow-release", locked: false };
+  }
+  const derived = normalizeCrmBaseUrl(deriveBaseUrlFromSettings(settings));
+  if (derived) return { baseUrl: derived, source: "provider", locked: false };
+  return { baseUrl: "", source: "none", locked: false };
+}
+
+function leadListOf(report) {
+  if (Array.isArray(report?.leads)) return report.leads;
+  if (Array.isArray(report)) return report;
+  return [];
+}
+
+function tierOf(lead) {
+  return String(lead?.tier || "").trim().toLowerCase();
+}
+
+function isIrrelevant(lead) {
+  return tierOf(lead) === "irrelevant";
+}
+
+function isPriorityLead(lead) {
+  const tier = tierOf(lead);
+  return tier === "high" || tier === "medium" || lead?.aiQualified === true;
+}
+
+function coerceIndex(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === "string" && /^(0|[1-9]\d*)$/.test(value)) return Number(value);
+  return null;
+}
+
+function requestedIndices(selectedIndices) {
+  const values = selectedIndices instanceof Set
+    ? [...selectedIndices]
+    : Array.isArray(selectedIndices) ? selectedIndices : null;
+  if (!values) return { requested: false, indices: [] };
+  const indices = [];
+  const seen = new Set();
+  for (const value of values) {
+    const index = coerceIndex(value);
+    if (index == null || seen.has(index)) continue;
+    seen.add(index);
+    indices.push(index);
+  }
+  return { requested: values.length > 0, indices };
+}
+
+export function selectValuableLeads(report, selectedIndices) {
+  const leads = leadListOf(report);
+  const totalCandidates = leads.length;
+  const selection = requestedIndices(selectedIndices);
+  if (selection.requested) {
+    const picked = [];
+    const indices = [];
+    let skippedIrrelevant = 0;
+    for (const index of selection.indices) {
+      const lead = leads[index];
+      if (!lead || typeof lead !== "object") continue;
+      if (isIrrelevant(lead)) {
+        skippedIrrelevant += 1;
+        continue;
+      }
+      picked.push(lead);
+      indices.push(index);
+    }
+    return { leads: picked, indices, mode: "selected", skippedIrrelevant, totalCandidates };
+  }
+
+  const priority = [];
+  const priorityIndices = [];
+  const fallback = [];
+  const fallbackIndices = [];
+  let skippedIrrelevant = 0;
+  for (let index = 0; index < leads.length; index += 1) {
+    const lead = leads[index];
+    if (!lead || typeof lead !== "object") continue;
+    if (isIrrelevant(lead)) {
+      skippedIrrelevant += 1;
+      continue;
+    }
+    if (isPriorityLead(lead)) {
+      priority.push(lead);
+      priorityIndices.push(index);
+    } else if (Number(lead.intentScore) > 0) {
+      fallback.push(lead);
+      fallbackIndices.push(index);
+    }
+  }
+  if (priority.length) {
+    return {
+      leads: priority,
+      indices: priorityIndices,
+      mode: "valuable",
+      skippedIrrelevant,
+      totalCandidates,
+    };
+  }
+  return {
+    leads: fallback,
+    indices: fallbackIndices,
+    mode: "valuable",
+    skippedIrrelevant,
+    totalCandidates,
+  };
+}
+
+function cloneData(value, fallback) {
+  if (value == null) return fallback;
+  try {
+    return JSON.parse(JSON.stringify(value));
+  } catch {
+    return fallback;
+  }
+}
+
+function keywordList(raw) {
+  if (!Array.isArray(raw)) return [];
+  const out = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const text = item.trim();
+      if (text) out.push(text);
+    } else if (typeof item === "number" && Number.isFinite(item)) {
+      out.push(String(item));
+    }
+  }
+  return out;
+}
+
+function normalizeOutreachLastAt(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  }
+  return null;
+}
+
+function cleanShortString(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
+function outreachFor(lead, ledger) {
+  const userId = String(lead?.userId ?? "").trim();
+  const reached = ledger?.reachedUsers;
+  if (!userId || !reached || typeof reached !== "object" || Array.isArray(reached)) return null;
+  if (!Object.prototype.hasOwnProperty.call(reached, userId)) return null;
+  const record = reached[userId];
+  if (record == null) return null;
+  if (typeof record === "number") {
+    const lastAt = normalizeOutreachLastAt(record);
+    return lastAt == null ? null : { status: "sent", channel: null, mode: "live_send", lastAt };
+  }
+  if (typeof record !== "object" || Array.isArray(record)) return null;
+  const status = cleanShortString(record.status ?? record.lastStatus);
+  const channel = cleanShortString(record.channel ?? record.lastChannel);
+  const mode = cleanShortString(record.mode ?? record.lastMode);
+  const lastAt = normalizeOutreachLastAt(record.lastAt ?? record.at);
+  if (!status && !channel && !mode && lastAt == null) return null;
+  return { status, channel, mode, lastAt };
+}
+
+function leadRecord(lead, ledger) {
+  const base = cloneData(lead, {});
+  const record = base && typeof base === "object" && !Array.isArray(base) ? base : {};
+  delete record.outreach;
+  const userId = String(lead?.userId ?? record.userId ?? "").trim();
+  if (typeof record.commentTime === "string") {
+    const trimmed = record.commentTime.trim();
+    if (trimmed) record.commentTime = trimmed;
+    else delete record.commentTime;
+  }
+  return {
+    ...record,
+    userId,
+    outreach: outreachFor(lead, ledger),
+  };
+}
+
+export function buildCrmImportPayload({ report, leads = [], ledger = null, deviceId = "" } = {}) {
+  const id = String(deviceId || "").trim();
+  const marketSummary = report?.marketSummary && typeof report.marketSummary === "object" && !Array.isArray(report.marketSummary)
+    ? cloneData(report.marketSummary, {})
+    : {};
+  return {
+    source: "pagelens_xhs",
+    ...(id ? { deviceId: id } : {}),
+    marketingGoal: typeof report?.marketingGoal === "string" ? report.marketingGoal.trim() : "",
+    keywords: keywordList(report?.keywords),
+    marketSummary,
+    leads: (Array.isArray(leads) ? leads : [])
+      .filter(lead => lead && typeof lead === "object")
+      .map(lead => leadRecord(lead, ledger)),
+  };
+}
+
+function fail(code, message, extra = {}) {
+  return { ok: false, code, message, ...extra };
+}
+
+function aborted(extra = {}) {
+  return fail("aborted", "上传已取消。", extra);
+}
+
+function permissionGranted(result) {
+  if (result === true) return true;
+  if (!result || typeof result !== "object") return false;
+  if (result.ok === true || result.granted === true) return true;
+  return false;
+}
+
+async function defaultChromePermission(pattern) {
+  const permissions = globalThis.chrome?.permissions;
+  if (!pattern) return false;
+  if (typeof permissions?.request !== "function") return true;
+  if (typeof permissions.contains === "function") {
+    try {
+      if (await permissions.contains({ origins: [pattern] })) return true;
+    } catch {
+      // 查询失败时继续申请，避免把已授权主机当成拒绝。
+    }
+  }
+  try {
+    return await permissions.request({ origins: [pattern] }) === true;
+  } catch {
+    return false;
+  }
+}
+
+async function ensureHostPermission(baseUrl, requestPermission) {
+  const pattern = gatewayOriginPattern(baseUrl);
+  if (!pattern) return { ok: false, pattern };
+  try {
+    if (typeof requestPermission === "function") {
+      return { ok: permissionGranted(await requestPermission(pattern, baseUrl)), pattern };
+    }
+    return { ok: await defaultChromePermission(pattern), pattern };
+  } catch {
+    return { ok: false, pattern };
+  }
+}
+
+async function readBody(response) {
+  try {
+    if (typeof response?.text === "function") {
+      const text = await response.text();
+      if (!text) return { text: "", json: null };
+      try {
+        return { text, json: JSON.parse(text) };
+      } catch {
+        return { text, json: null };
+      }
+    }
+    if (typeof response?.json === "function") {
+      return { text: "", json: await response.json() };
+    }
+  } catch {
+    return { text: "", json: null };
+  }
+  return { text: "", json: null };
+}
+
+function responsePayload(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return {};
+  const data = json.data;
+  if (data && typeof data === "object" && !Array.isArray(data)) return { ...json, ...data };
+  return json;
+}
+
+function textMessage(json, text, fallback) {
+  const candidates = [json?.message, json?.error, json?.reason];
+  for (const candidate of candidates) {
+    if (typeof candidate !== "string") continue;
+    const message = candidate.trim();
+    if (!message || /^CLOUD_ONLY$/i.test(message)) continue;
+    return message;
+  }
+  if (json) return fallback;
+  const body = String(text || "").replace(/\s+/g, " ").trim();
+  if (body && body.length <= 300 && !body.startsWith("<")) return body;
+  return fallback;
+}
+
+function isCloudOnly(status, json, text) {
+  if (status !== 503) return false;
+  const fields = [json?.code, json?.error, json?.reason, json?.message, text];
+  return fields.some(value => String(value || "").toUpperCase().includes("CLOUD_ONLY"));
+}
+
+function countOf(body, key, fallback) {
+  const alias = body?.[key] ?? body?.[`${key}Count`];
+  if (alias == null) return fallback;
+  const number = Number(alias);
+  if (!Number.isFinite(number) || number < 0) return fallback;
+  return Math.floor(number);
+}
+
+function validChunkIndex(raw, length) {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw < length) return raw;
+  if (typeof raw === "string" && /^(0|[1-9]\d*)$/.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    if (parsed >= 0 && parsed < length) return parsed;
+  }
+  return -1;
+}
+
+function itemUserId(item) {
+  const direct = String(item?.userId ?? item?.user_id ?? "").trim();
+  if (direct) return direct;
+  const dedupe = String(item?.dedupeKey ?? item?.dedupe_key ?? "").trim();
+  if (dedupe.startsWith("uid:")) return dedupe.slice(4).trim();
+  return "";
+}
+
+function hasExplicitIndex(item) {
+  return item?.index !== undefined && item?.index !== null && item?.index !== "";
+}
+
+function alignItems(serverItems, leads, indices) {
+  const items = Array.isArray(serverItems) ? serverItems : [];
+  const used = new Set();
+  const byChunkIndex = new Map();
+  for (let slot = 0; slot < items.length; slot += 1) {
+    const item = items[slot];
+    if (!item || typeof item !== "object" || !hasExplicitIndex(item)) continue;
+    const chunkIdx = validChunkIndex(item.index, leads.length);
+    if (chunkIdx >= 0 && !byChunkIndex.has(chunkIdx)) {
+      byChunkIndex.set(chunkIdx, slot);
+    }
+  }
+  return leads.map((lead, offset) => {
+    const userId = String(lead?.userId ?? "").trim();
+    let slot = -1;
+    if (byChunkIndex.has(offset)) {
+      const candidate = byChunkIndex.get(offset);
+      if (!used.has(candidate)) slot = candidate;
+    }
+    if (slot < 0 && userId) {
+      slot = items.findIndex((item, index) => {
+        if (used.has(index) || !item || typeof item !== "object") return false;
+        if (hasExplicitIndex(item)) return false;
+        return itemUserId(item) === userId;
+      });
+    }
+    if (slot < 0) {
+      return {
+        index: indices[offset],
+        userId,
+        crmLeadId: "",
+        action: "unconfirmed",
+        skipped: true,
+        unconfirmed: true,
+      };
+    }
+    used.add(slot);
+    const server = items[slot];
+    const actionRaw = String(server.action || server.status || "").trim().toLowerCase();
+    const confirmed = actionRaw === "created" || actionRaw === "updated" || actionRaw === "upserted";
+    const skipped = server.skipped === true || actionRaw === "skipped" || actionRaw === "skip" || !confirmed;
+    const action = confirmed ? actionRaw : (actionRaw || "unconfirmed");
+    const crmLeadId = String(server.crmLeadId || server.crm_lead_id || server.leadId || server.id || "").trim();
+    return {
+      ...server,
+      index: indices[offset],
+      userId,
+      crmLeadId,
+      action,
+      skipped,
+      ...(confirmed ? {} : { unconfirmed: action === "unconfirmed" }),
+    };
+  });
+}
+
+function slicePairs(pairs, size) {
+  const batches = [];
+  const step = Math.max(1, size);
+  for (let offset = 0; offset < pairs.length; offset += step) batches.push(pairs.slice(offset, offset + step));
+  return batches;
+}
+
+export async function uploadXhsLeadsToCrm({
+  report,
+  selectedIndices,
+  ledger = null,
+  baseUrl,
+  flowReleaseStatus,
+  settings,
+  storage,
+  fetchImpl,
+  requestPermission,
+  signal,
+  deviceId,
+} = {}) {
+  if (signal?.aborted) return aborted();
+  const explicit = normalizeCrmBaseUrl(baseUrl);
+  const savedBaseUrl = explicit || await loadSavedCrmBaseUrl(storage);
+  const resolved = await resolveCrmBaseUrl({ flowReleaseStatus, savedBaseUrl, settings });
+  const cleanBase = resolved.baseUrl;
+  if (!cleanBase) {
+    return fail("missing_base_url", "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811。");
+  }
+  const crmUrl = buildCrmPageUrl(cleanBase);
+  const permission = await ensureHostPermission(cleanBase, requestPermission);
+  if (!permission.ok) {
+    return fail("permission_denied", "未授予该 CRM 网关的站点访问权限。", {
+      baseUrl: cleanBase,
+      crmUrl,
+      pattern: permission.pattern,
+    });
+  }
+  const selection = selectValuableLeads(report, selectedIndices);
+  if (!selection.leads.length) {
+    return fail("no_valuable_leads", "没有可上传的有价值用户。", {
+      baseUrl: cleanBase,
+      crmUrl,
+      mode: selection.mode,
+      skippedIrrelevant: selection.skippedIrrelevant,
+      totalCandidates: selection.totalCandidates,
+    });
+  }
+
+  const fetchFn = fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== "function") {
+    return fail("network", "网络异常，无法连接 CRM。", { baseUrl: cleanBase, crmUrl });
+  }
+  const resolvedDeviceId = String(deviceId || flowReleaseStatus?.deviceId || "").trim();
+  const pairs = selection.leads.map((lead, index) => ({ lead, index: selection.indices[index] }));
+  const batches = slicePairs(pairs, MAX_CRM_IMPORT_BATCH);
+  const parts = [];
+
+  for (const batch of batches) {
+    if (signal?.aborted) return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
+    const payload = buildCrmImportPayload({
+      report,
+      leads: batch.map(item => item.lead),
+      ledger,
+      deviceId: resolvedDeviceId,
+    });
+    let response;
+    try {
+      const init = {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+        redirect: "error",
+        headers: {
+          Accept: "application/json",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      };
+      if (signal) init.signal = signal;
+      response = await fetchFn(`${cleanBase}${CRM_IMPORT_PATH}`, init);
+    } catch (error) {
+      if (error?.name === "AbortError" || signal?.aborted) {
+        return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
+      }
+      return fail("network", error?.message || "网络异常，无法连接 CRM。", {
+        baseUrl: cleanBase,
+        crmUrl,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    const status = Number(response?.status);
+    const { text, json } = await readBody(response);
+    if (signal?.aborted) return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
+    if (status === 401 || status === 403) {
+      return fail("auth_required", textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。"), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    if (isCloudOnly(status, json, text)) {
+      return fail("cloud_only", textMessage(json, text, "CRM 仅在云端节点可用（CLOUD_ONLY）。"), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    if (!response?.ok) {
+      return fail("http_error", textMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return fail("http_error", textMessage(null, text, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。"), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    if (json.ok === false) {
+      return fail("http_error", textMessage(json, text, "CRM 上传失败。"), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    const body = responsePayload(json);
+    const serverItems = Array.isArray(body.items) ? body.items : Array.isArray(body.leads) ? body.leads : [];
+    const items = alignItems(serverItems, batch.map(item => item.lead), batch.map(item => item.index));
+    parts.push({
+      batchId: String(body.batchId || body.batch_id || "").trim(),
+      created: countOf(body, "created", items.filter(item => item.action === "created").length),
+      updated: countOf(body, "updated", items.filter(item => item.action === "updated").length),
+      skipped: countOf(body, "skipped", items.filter(item => item.skipped).length),
+      submitted: batch.length,
+      items,
+    });
+  }
+
+  return mergeReceipt(parts, {
+    crmUrl,
+    baseUrl: cleanBase,
+    mode: selection.mode,
+    skippedIrrelevant: selection.skippedIrrelevant,
+  });
+}
+
+function partialReceipt(parts, meta) {
+  if (!parts.length) return {};
+  const merged = mergeReceipt(parts, meta);
+  delete merged.ok;
+  return merged;
+}
+
+function mergeReceipt(parts, meta) {
+  const items = parts.flatMap(part => part.items);
+  const batchIds = [];
+  for (const part of parts) {
+    if (part.batchId && !batchIds.includes(part.batchId)) batchIds.push(part.batchId);
+  }
+  const synced = [];
+  const seen = new Set();
+  for (const item of items) {
+    if (item.skipped || !Number.isInteger(item.index) || seen.has(item.index)) continue;
+    seen.add(item.index);
+    synced.push(item.index);
+  }
+  return {
+    ok: true,
+    batchId: batchIds.join(","),
+    created: parts.reduce((sum, part) => sum + part.created, 0),
+    updated: parts.reduce((sum, part) => sum + part.updated, 0),
+    skipped: parts.reduce((sum, part) => sum + part.skipped, 0),
+    totalSubmitted: parts.reduce((sum, part) => sum + part.submitted, 0),
+    items,
+    syncedIndices: synced,
+    crmUrl: meta.crmUrl,
+    baseUrl: meta.baseUrl,
+    mode: meta.mode,
+    skippedIrrelevant: meta.skippedIrrelevant,
+  };
+}
