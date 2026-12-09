@@ -314,7 +314,15 @@ export function bindWorkflowCatalog(handlers) {
       current = null;
       list.replaceChildren();
       empty.hidden = false;
-      empty.textContent = "暂无可执行的工作流。";
+      const snapshot = getActiveRemoteCatalogSnapshot();
+      if (snapshot?.mode === "remote" && snapshot.ok === true && !snapshot.code) {
+        const scope = String(snapshot.identity?.scope || "").trim();
+        empty.textContent = scope
+          ? `当前账号（${scope}）尚未开通工作流，请到管理台「账号授权与白名单」授权后再点「同步最新」。`
+          : "当前账号尚未开通工作流，请到管理台「账号授权与白名单」授权后再点「同步最新」。";
+      } else {
+        empty.textContent = "暂无可执行的工作流。";
+      }
       paintCatalogStatus();
       return;
     }

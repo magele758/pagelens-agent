@@ -47,22 +47,37 @@ test("setupCompanyDev writes unlocked local defaults from --base-url and --signi
   }
 });
 
-test("setupCompanyDev --fetch-keys fetches active signing keys and skips revoked keys", async () => {
+test("setupCompanyDev --fetch-keys posts to /keys, fetches active signing keys, and skips revoked keys", async () => {
   const dir = mkdtempSync(join(tmpdir(), "pagelens-dev-fetch-"));
   const outFile = join(dir, "flow-release-defaults.json");
   let seenCookie = "";
+  let seenMethod = "";
+  let seenContentType = "";
+  let seenBody = "";
   const server = createServer((req, res) => {
     if (req.url === "/api/pagelens/flows/keys") {
+      seenMethod = String(req.method || "");
       seenCookie = String(req.headers.cookie || "");
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({
-        ok: true,
-        keys: [
-          { keyId: "k-active", publicKey: "PUB_ACTIVE_1", status: "active" },
-          { keyId: "k-revoked", publicKey: "PUB_REVOKED_2", status: "revoked" },
-          { keyId: "k-enabled", publicKey: "PUB_ENABLED_3", status: "enabled" },
-        ],
-      }));
+      seenContentType = String(req.headers["content-type"] || "");
+      const chunks = [];
+      req.on("data", chunk => chunks.push(chunk));
+      req.on("end", () => {
+        seenBody = Buffer.concat(chunks).toString("utf8");
+        if (req.method !== "POST") {
+          res.writeHead(404);
+          res.end();
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          ok: true,
+          keys: [
+            { keyId: "k-active", publicKey: "PUB_ACTIVE_1", status: "active" },
+            { keyId: "k-revoked", publicKey: "PUB_REVOKED_2", status: "revoked" },
+            { keyId: "k-enabled", publicKey: "PUB_ENABLED_3", status: "enabled" },
+          ],
+        }));
+      });
       return;
     }
     res.writeHead(404);
@@ -78,6 +93,9 @@ test("setupCompanyDev --fetch-keys fetches active signing keys and skips revoked
       cookie: "session=demo",
       out: outFile,
     });
+    assert.equal(seenMethod, "POST");
+    assert.match(seenContentType, /application\/json/i);
+    assert.deepEqual(JSON.parse(seenBody), {});
     assert.equal(seenCookie, "session=demo");
     assert.deepEqual(result.config.trustedPublicKeys, {
       "k-active": "PUB_ACTIVE_1",
