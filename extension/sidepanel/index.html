@@ -523,6 +523,45 @@
               </details>
             </div>
 
+            <h3 class="section-label">版本与远程工作流</h3>
+            <section class="card settings-basic-card" id="block-flow-release" aria-label="远程工作流中心（ai-agent-node）">
+              <div class="row flow-release-top">
+                <div class="flow-release-summary">
+                  <div class="flow-release-title-row">
+                    <strong data-flow-release="version">当前插件版本：—</strong>
+                    <span class="badge" data-flow-release="mode">待连接网关</span>
+                  </div>
+                  <small data-flow-release="count">已同步工作流：0</small>
+                </div>
+                <div class="flow-release-actions">
+                  <a id="flow-release-ops-link" class="compact secondary" target="_blank" rel="noopener noreferrer" hidden>打开管理台 / 登录</a>
+                  <button class="compact secondary" type="button" id="btn-flow-release-sync">检查更新并同步</button>
+                </div>
+              </div>
+              <div class="flow-release-update" data-flow-release="update" role="status" hidden>
+                <div class="flow-release-update-copy">
+                  <strong data-flow-release="update-title"></strong>
+                  <p class="hint" data-flow-release="update-notes" hidden></p>
+                  <p class="hint" data-flow-release="update-guide">下载新版 ZIP 解压覆盖目录后，在 chrome://extensions 点击刷新图标即可完成升级。</p>
+                </div>
+                <a class="compact flow-release-download" data-flow-release="update-link" target="_blank" rel="noopener noreferrer" hidden>下载新版 ZIP</a>
+              </div>
+              <p class="status" role="status" data-flow-release="status"></p>
+              <p class="hint" data-flow-release="base">网关地址：—</p>
+              <p class="hint" data-flow-release="device">设备 ID：—</p>
+              <p class="hint" data-flow-release="local-guide" hidden>当前加载的是本地开发版；加载企业版 ZIP 包后会自动连接 ai-agent-node 同步工作流并检查新版本。</p>
+              <form id="flow-release-dev-form" class="flow-release-dev-form" hidden>
+                <label class="field" for="flow-release-base-url">公司网关地址
+                  <input id="flow-release-base-url" type="url" inputmode="url" spellcheck="false" autocomplete="off" placeholder="https://your-gateway.company.com/ai-agent-node" />
+                </label>
+                <p class="hint" data-flow-release="keys">连接后自动拉取签名公钥</p>
+                <div class="flow-release-dev-actions">
+                  <button type="submit" class="compact" id="btn-flow-release-connect">授权并连接</button>
+                  <button type="button" class="compact secondary" id="btn-flow-release-disconnect" hidden>断开连接</button>
+                </div>
+              </form>
+            </section>
+
             <details class="card shortcut-card accordion" id="settings-group-shortcuts">
               <summary>
                 <span class="chev" aria-hidden="true"></span>
@@ -848,19 +887,6 @@
                   </details>
                 </section>
                 <div class="divider"></div>
-                <section id="block-flow-release" aria-label="远程工作流中心（ai-agent-node）">
-                  <h4>远程工作流中心（ai-agent-node）</h4>
-                  <p class="hint">企业安装包连接网关后，只显示已放行的工作流，并在打开后回传运行结果。</p>
-                  <p class="status" role="status" data-flow-release="mode">本地模式</p>
-                  <p class="hint" data-flow-release="base">网关地址：—</p>
-                  <p class="hint" data-flow-release="device">设备 ID：—</p>
-                  <p class="hint" data-flow-release="count">已同步工作流：0</p>
-                  <div class="row-btns">
-                    <button class="compact secondary" type="button" id="btn-flow-release-sync">立即同步目录</button>
-                    <span class="status" role="status" data-flow-release="status"></span>
-                  </div>
-                </section>
-                <div class="divider"></div>
 
                 <h4>新建 token</h4>
                 <label class="field">名称（如 cursor、claude-code）
@@ -1124,11 +1150,19 @@
     <header class="ptc-heading">
       <h2 id="workflow-catalog-title">工作流</h2>
       <div class="workflow-dialog-actions">
+        <button type="button" id="workflow-catalog-sync" class="secondary mini" hidden>同步最新</button>
         <button type="button" id="workflow-catalog-daily" class="secondary mini">每日运营数据</button>
         <button type="button" id="workflow-catalog-library" class="secondary mini">商品库</button>
         <button type="button" id="workflow-catalog-close" class="icon-btn" aria-label="关闭工作流列表">×</button>
       </div>
     </header>
+    <div id="workflow-shell-update" class="workflow-shell-update" role="status" hidden>
+      <div class="workflow-shell-update-copy">
+        <strong id="workflow-shell-update-title"></strong>
+        <p id="workflow-shell-update-notes" hidden></p>
+      </div>
+      <a id="workflow-shell-update-link" class="secondary mini" target="_blank" rel="noopener noreferrer" hidden>下载新版 ZIP</a>
+    </div>
     <fieldset class="workflow-platform-picker">
       <legend>平台</legend>
       <div id="workflow-platform" class="workflow-platform-chips"></div>

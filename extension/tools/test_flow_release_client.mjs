@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
-import { buildReleaseSignatureMessage } from "../lib/flow-release/contract.js";
+import { buildReleaseSignatureMessage, gatewayOriginPattern } from "../lib/flow-release/contract.js";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
 import {
   createFlowReleaseClient,
@@ -23,6 +23,18 @@ function jsonResponse(body, status = 200) {
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
 }
+
+function authWall(status, kind) {
+  if (kind === "html") {
+    return new Response("<!doctype html><html><body>请登录公司网关</body></html>", {
+      status,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
+  return jsonResponse({ ok: false, error: "unauthorized", loginUrl: "/login" }, status);
+}
+
+const AUTH_LOGIN_MESSAGE = "未登录公司网关，请先打开网关页面登录后重试。";
 
 function routeOf(url) {
   return String(url).split("?")[0].split("/").pop();
@@ -340,6 +352,54 @@ test("deny_shell_too_old asks the operator to upgrade the ZIP shell", async () =
   assert.equal(calls.some((call) => routeOf(call.url) === "payload"), false);
 });
 
+test("fetchCatalog normalizes ai-agent-node shellUpdate fields and drops non-http download URLs", async () => {
+  const root = await makeSigner("k1");
+  let payload = {
+    latestVersion: "0.12.2",
+    minRequiredVersion: "0.12.1",
+    forceUpgrade: false,
+    downloadUrl: "https://downloads.example.test/pagelens-0.12.2.zip",
+    changelog: "新增目录同步按钮与版本检查卡片",
+  };
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    shellVersion: "0.12.1",
+    routes: ({ route }) => {
+      assert.equal(route, "catalog");
+      return {
+        ok: true,
+        serverTime: SERVER_TIME,
+        shellUpdate: payload,
+        flows: [{ flowId: FLOW_ID, decision: "allow", version: "1.0.0" }],
+      };
+    },
+  });
+
+  const optional = await client.fetchCatalog();
+  assert.equal(optional.ok, true);
+  assert.equal(optional.shellVersion, "0.12.1");
+  assert.equal(optional.shellUpdate.latestVersion, "0.12.2");
+  assert.equal(optional.shellUpdate.latest, "0.12.2");
+  assert.equal(optional.shellUpdate.hasUpdate, true);
+  assert.equal(optional.shellUpdate.required, false);
+  assert.equal(optional.shellUpdate.forceUpgrade, false);
+  assert.equal(optional.shellUpdate.downloadUrl, "https://downloads.example.test/pagelens-0.12.2.zip");
+  assert.equal(optional.shellUpdate.changelog, "新增目录同步按钮与版本检查卡片");
+
+  payload = {
+    latestVersion: "0.13.0",
+    minRequiredVersion: "0.13.0",
+    forceUpgrade: true,
+    downloadUrl: "javascript:alert(1)",
+    changelog: "必须升级",
+  };
+  const forced = await client.fetchCatalog();
+  assert.equal(forced.shellUpdate.hasUpdate, true);
+  assert.equal(forced.shellUpdate.required, true);
+  assert.equal(forced.shellUpdate.forceUpgrade, true);
+  assert.equal(forced.shellUpdate.downloadUrl, "");
+});
+
 test("writes fail closed while a cache_ttl read survives a short outage", async () => {
   const root = await makeSigner("k1");
   const pack = await signedRelease(root, flowBody());
@@ -554,4 +614,108 @@ test("carries flow-level serial and rollbackEpoch from ai-agent-node resolve sha
   assert.equal(admitted.version, pack.envelope.version);
   assert.equal(admitted.release.serial, serial);
   assert.equal(admitted.release.rollbackEpoch, rollbackEpoch);
+});
+
+test("gatewayOriginPattern strips the port and rejects non-http origins", () => {
+  assert.equal(
+    gatewayOriginPattern("https://10.2.31.12:21006/aipaas-cgw/ai-agent-node"),
+    "https://10.2.31.12/*",
+  );
+  assert.equal(gatewayOriginPattern("http://localhost:3000"), "http://localhost/*");
+  assert.equal(gatewayOriginPattern("file:///tmp/pagelens.zip"), "");
+  assert.equal(gatewayOriginPattern("javascript:alert(1)"), "");
+  assert.equal(gatewayOriginPattern(""), "");
+  assert.equal(gatewayOriginPattern("   "), "");
+});
+
+test("401 and 403 login pages stay auth_required for catalog and key refresh", async () => {
+  const root = await makeSigner("k1");
+  for (const status of [401, 403]) {
+    for (const kind of ["html", "json"]) {
+      const { client, calls } = createHarness({
+        config: enabledConfig(root),
+        routes: () => authWall(status, kind),
+      });
+      const catalog = await client.fetchCatalog();
+      assert.equal(catalog.mode, "remote");
+      assert.equal(catalog.ok, false);
+      assert.equal(catalog.code, "auth_required");
+      assert.equal(catalog.message, AUTH_LOGIN_MESSAGE);
+      assert.equal(catalog.reason, AUTH_LOGIN_MESSAGE);
+      assert.notEqual(catalog.code, "network");
+      assert.deepEqual(catalog.flows, []);
+
+      const keys = await client.refreshSigningKeys();
+      assert.equal(keys.ok, false);
+      assert.equal(keys.code, "auth_required");
+      assert.equal(keys.reason, AUTH_LOGIN_MESSAGE);
+      assert.notEqual(keys.code, "network");
+      assert.equal(calls.length, 2);
+    }
+  }
+});
+
+test("a payload envelope for another flow or digest is rejected before it can replace the request", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const wrongSha = "ab".repeat(32);
+  let swap = "flow";
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (route === "resolve") return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack)] };
+      if (route === "payload") {
+        const release = swap === "flow"
+          ? { ...pack.envelope, flowId: "product-listing" }
+          : { ...pack.envelope, contentSha256: wrongSha };
+        return { ok: true, payload: pack.payload, release, server_time: SERVER_TIME };
+      }
+      return { ok: true };
+    },
+  });
+
+  const wrongFlow = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(wrongFlow.allowed, false);
+  assert.equal(wrongFlow.decision, "bad_envelope");
+  assert.equal(wrongFlow.payload, null);
+  assert.match(wrongFlow.message, /载荷信封与请求的工作流或摘要不一致/);
+
+  swap = "sha";
+  const wrongHash = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(wrongHash.allowed, false);
+  assert.equal(wrongHash.decision, "bad_envelope");
+  assert.equal(wrongHash.payload, null);
+  assert.match(wrongHash.message, /载荷信封与请求的工作流或摘要不一致/);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "report").length, 0);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, 2);
+});
+
+test("allow plus a top-level forceUpgrade still refuses the shell as too old", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      assert.equal(route, "resolve");
+      return {
+        ok: true,
+        server_time: SERVER_TIME,
+        shellUpdate: {
+          latestVersion: "0.13.0",
+          forceUpgrade: true,
+          downloadUrl: "https://downloads.example.test/pagelens-0.13.0.zip",
+        },
+        flows: [allowFlow(pack)],
+      };
+    },
+  });
+  const result = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(result.allowed, false);
+  assert.equal(result.decision, "deny_shell_too_old");
+  assert.equal(result.upgradeRequired, true);
+  assert.equal(result.payload, null);
+  assert.match(result.message, /升级/);
+  assert.equal(result.shellUpdate.forceUpgrade, true);
+  assert.equal(result.shellUpdate.required, true);
+  assert.equal(calls.some((call) => routeOf(call.url) === "payload"), false);
 });

@@ -76,7 +76,7 @@ import { applyUiTheme, bindThemeEditor } from "./theme.js";
 import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
 import { bindFlowReleasePanel } from "./flow-release-panel.js";
-import { CATALOG_GATE_MESSAGES, remoteLaunchDenial, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
+import { CATALOG_GATE_MESSAGES, remoteLaunchDenial, resetRemoteCatalogSnapshot, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { bindGeekbiSettings } from "../integrations/geekbi/settings.js";
 import { bindTemuPod } from "../flows/temu/pod/panel.js";
 import { bindTemuHosted } from "../flows/temu/hosted/panel.js";
@@ -378,26 +378,58 @@ async function paintInboxActivity() {
 
 function bindSidepanelWorkflows(handlers, flowRelease) {
   const shortcutOptions = { getTargetTab: pickTargetTab, handlers, onTabAccess: refreshTab };
-  if (!flowRelease.enabled) {
-    bindWorkflowShortcuts(shortcutOptions);
-    return bindWorkflowCatalog(handlers);
-  }
-
   const daily = $("workflow-catalog-daily");
   const dialog = $("workflow-catalog-dialog");
   const status = $("workflow-catalog-status");
-  let snapshot = setActiveRemoteCatalogSnapshot({ mode: "remote", flows: [] });
-  let pendingCatalog;
-  daily.hidden = true;
+  let snapshot = null;
+  let pendingCatalog = null;
+  let catalogEpoch = 0;
+
+  function publishLocal() {
+    snapshot = null;
+    resetRemoteCatalogSnapshot();
+    if (daily) {
+      daily.hidden = false;
+      daily.removeAttribute("aria-disabled");
+    }
+    const shortcuts = $("workflow-shortcuts");
+    if (shortcuts) delete shortcuts.dataset.target;
+    renderWorkflowShortcuts(state.tab, { skipHubLookup: true });
+    const result = { mode: "local" };
+    document.dispatchEvent(new CustomEvent("pagelens-flow-catalog", { detail: result }));
+    return result;
+  }
 
   function refreshCatalog() {
-    pendingCatalog ??= flowRelease.fetchCatalog().then(result => {
-      snapshot = setActiveRemoteCatalogSnapshot(result);
-      const dailyDenial = remoteLaunchDenial("daily-operations", snapshot);
-      daily.hidden = Boolean(dailyDenial && dailyDenial !== CATALOG_GATE_MESSAGES.upgradeShell);
-      daily.setAttribute("aria-disabled", String(Boolean(dailyDenial)));
+    if (!flowRelease?.enabled) {
+      catalogEpoch += 1;
+      pendingCatalog = null;
+      return Promise.resolve(publishLocal());
+    }
+    if (pendingCatalog) return pendingCatalog;
+    const epoch = catalogEpoch;
+    if (!snapshot || snapshot.mode !== "remote") {
+      snapshot = setActiveRemoteCatalogSnapshot({ mode: "remote", flows: [] });
+      if (daily) daily.hidden = true;
+    }
+    pendingCatalog = flowRelease.fetchCatalog().then(result => {
+      if (epoch !== catalogEpoch || !flowRelease.enabled) return { mode: "local" };
+      snapshot = setActiveRemoteCatalogSnapshot(result?.mode === "local" ? null : result);
+      if (result?.mode === "local") {
+        resetRemoteCatalogSnapshot();
+        snapshot = null;
+        if (daily) {
+          daily.hidden = false;
+          daily.removeAttribute("aria-disabled");
+        }
+      } else if (daily) {
+        const dailyDenial = remoteLaunchDenial("daily-operations", snapshot);
+        daily.hidden = Boolean(dailyDenial && dailyDenial !== CATALOG_GATE_MESSAGES.upgradeShell);
+        daily.setAttribute("aria-disabled", String(Boolean(dailyDenial)));
+      }
       // A newly released title can change without changing the shortcut IDs.
-      delete $("workflow-shortcuts").dataset.target;
+      const shortcuts = $("workflow-shortcuts");
+      if (shortcuts) delete shortcuts.dataset.target;
       renderWorkflowShortcuts(state.tab, { skipHubLookup: true });
       document.dispatchEvent(new CustomEvent("pagelens-flow-catalog", { detail: result }));
       return result;
@@ -454,11 +486,19 @@ function bindSidepanelWorkflows(handlers, flowRelease) {
   )));
 
   async function beforeLaunchWorkflow(feature) {
+    if (!flowRelease?.enabled || typeof flowRelease.prepareWorkflow !== "function") {
+      prepared = null;
+      return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    }
     if (pendingCatalog) await pendingCatalog;
+    if (!flowRelease.enabled) {
+      prepared = null;
+      return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    }
     const denial = remoteLaunchDenial(feature.id, snapshot);
     if (denial) {
       prepared = null;
-      return { allowed: false, message: snapshot.message || denial };
+      return { allowed: false, message: snapshot?.message || denial };
     }
     try {
       return rememberPrepared(feature, await flowRelease.prepareWorkflow(feature.id, {
@@ -473,6 +513,7 @@ function bindSidepanelWorkflows(handlers, flowRelease) {
   const gatedHandlers = {
     ...instrumented,
     beforeLaunchWorkflow,
+    onSyncCatalog: refreshCatalog,
     // The catalog header invokes this action directly, outside the platform list.
     async openDailyOperations(...args) {
       const verdict = await beforeLaunchWorkflow({ id: "daily-operations" });
@@ -486,19 +527,23 @@ function bindSidepanelWorkflows(handlers, flowRelease) {
   const open = bindWorkflowCatalog(gatedHandlers);
   bindWorkflowShortcuts({ ...shortcutOptions, handlers: gatedHandlers });
 
-  function openCatalog(message = snapshot.message) {
+  function openCatalog(message = snapshot?.message) {
     open();
-    if (message) status.textContent = message;
+    if (message && status) status.textContent = message;
   }
 
   const entry = $("btn-ptc-flow");
-  entry.addEventListener("click", event => {
+  entry?.addEventListener("click", event => {
+    if (!flowRelease?.enabled) {
+      if (snapshot?.mode === "remote") publishLocal();
+      return;
+    }
     event.stopImmediatePropagation();
-    if (dialog.open || entry.hasAttribute("aria-busy")) return;
+    if (!dialog || dialog.open || entry.hasAttribute("aria-busy")) return;
     entry.setAttribute("aria-busy", "true");
     void refreshCatalog().then(() => openCatalog()).finally(() => entry.removeAttribute("aria-busy"));
   }, { capture: true });
-  void refreshCatalog();
+  if (flowRelease?.enabled) void refreshCatalog();
   openCatalog.refresh = refreshCatalog;
   return openCatalog;
 }
@@ -604,7 +649,12 @@ function wire(flowRelease) {
   const openDailyOperations = bindDailyOperations({ getTargetTab: pickTargetTab, onBack });
   const openTemuPod = bindTemuPod({ getSettings: loadSettings, onBack });
   const openTemuHosted = bindTemuHosted({ getTargetTab: pickTargetTab, onBack });
-  const prepareXhs = flowRelease.enabled ? options => flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options) : null;
+  const prepareXhs = flowRelease.enabled ? (options) => {
+    if (!flowRelease.enabled || typeof flowRelease.prepareWorkflow !== "function") {
+      return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    }
+    return flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options);
+  } : null;
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
     getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
     prepareRemoteFlow: prepareXhs,

@@ -22,7 +22,13 @@ const SAFE_EXTENSION_PAGES_CSP = "script-src 'self'; object-src 'self'";
 const SCRIPT_DIRECTIVES = new Set(["script-src", "script-src-elem", "script-src-attr", "default-src"]);
 const ALLOWED_SCRIPT_SOURCES = new Set(["'self'", "'none'", "'wasm-unsafe-eval'"]);
 const EXCLUDED_DIRS = new Set(["tools", "tests"]);
-const EXCLUDED_FILES = new Set(["local-development.json", "README.md", ".DS_Store"]);
+const EXCLUDED_FILES = new Set([
+  "local-development.json",
+  "local-settings.json",
+  "apply-local.html",
+  "README.md",
+  ".DS_Store",
+]);
 const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DOS_TIME = 0;
@@ -271,7 +277,8 @@ function copyExtensionTree(src, dest, merchant) {
     const entries = readdirSync(abs, { withFileTypes: true });
     for (const entry of entries) {
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (isExcludedExtensionPath(childRel) || (merchant && childRel === "sidepanel/index.html")) continue;
+      if (childRel === "flow-release-defaults.json" || isExcludedExtensionPath(childRel) ||
+          (merchant && childRel === "sidepanel/index.html")) continue;
       const from = join(abs, entry.name);
       const to = join(dest, childRel);
       if (entry.isDirectory()) {
@@ -376,6 +383,7 @@ function defaultsDocument({ channel, baseUrl, signingKeys, deviceId = "", accoun
     channel,
     deviceId,
     enabled: Boolean(baseUrl),
+    locked: true,
     trustedPublicKeys: signingKeys,
   };
 }
@@ -551,7 +559,7 @@ function printHelp() {
 
 选项:
   --root <dir>              仓库根目录，默认是脚本上级目录
-  --out <dir>               输出目录，默认 dist/enterprise
+  --out <dir>               输出目录，默认 dist/company
   --version <semver>        覆盖 manifest.version
   --channel <name>          渠道，默认 enterprise
   --merchant               商家侧栏仅提供新建对话，并预置跨境站点访问
@@ -575,7 +583,7 @@ async function main() {
   const here = dirname(fileURLToPath(import.meta.url));
   const result = await buildEnterpriseZip({
     rootDir: options.rootDir || resolve(here, ".."),
-    outDir: options.outDir || resolve(here, "../dist/enterprise"),
+    outDir: options.outDir || resolve(here, "../dist/company"),
     channel: options.channel,
     manifestKey: options.manifestKey,
     signingKeys: options.signingKeys,

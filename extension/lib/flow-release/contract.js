@@ -15,6 +15,7 @@ export const MAX_CACHE_TTL_SEC = 15 * 60;
 
 export const DEFAULT_FLOW_RELEASE_CONFIG = Object.freeze({
   enabled: false,
+  locked: false,
   baseUrl: "",
   deviceId: "",
   accountSlot: "",
@@ -111,6 +112,27 @@ export function isShellVersionCompatible(shellVersion, minVersion, maxVersion = 
   return true;
 }
 
+/**
+ * Chrome 的 host permission 不能带端口。`protocol//hostname/*` 匹配该主机上的全部端口。
+ * 无效 URL，或协议不是 http/https，返回空字符串。
+ */
+export function gatewayOriginPattern(baseUrl) {
+  const raw = String(baseUrl ?? "").trim();
+  if (!raw) return "";
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  let hostname = String(url.hostname || "");
+  if (hostname.startsWith("[") && hostname.endsWith("]")) hostname = hostname.slice(1, -1);
+  if (!hostname || hostname === "*") return "";
+  const host = hostname.includes(":") ? `[${hostname}]` : hostname;
+  return `${url.protocol}//${host}/*`;
+}
+
 export function normalizeFlowReleaseConfig(raw = {}) {
   const obj = raw && typeof raw === "object" ? raw : {};
   const baseUrl = String(obj.baseUrl || "").trim().replace(/\/+$/, "");
@@ -124,6 +146,8 @@ export function normalizeFlowReleaseConfig(raw = {}) {
   }
   return {
     enabled: Boolean(obj.enabled && baseUrl),
+    // 显式 false 才是可编辑。缺省字段在这里仍是 false；发行包是否锁定要看原始 JSON 的 locked !== false。
+    locked: obj.locked === false ? false : Boolean(obj.locked),
     baseUrl,
     deviceId: String(obj.deviceId || "").trim(),
     accountSlot: String(obj.accountSlot || "").trim(),

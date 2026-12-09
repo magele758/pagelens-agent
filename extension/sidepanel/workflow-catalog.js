@@ -45,6 +45,50 @@ function remoteFlowId(flow) {
   return String(flow?.flowId ?? flow?.flow_id ?? flow?.id ?? "").trim();
 }
 
+function versionLabel(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  return /^v/i.test(value) ? value : `v${value}`;
+}
+
+function safeDownloadHref(raw) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
+  } catch {
+    return "";
+  }
+}
+
+export function formatShellUpdateNotice(shellUpdate, currentVersion = "") {
+  if (!shellUpdate || typeof shellUpdate !== "object") return null;
+  const required = shellUpdate.required === true || shellUpdate.forceUpgrade === true;
+  const hasUpdate = shellUpdate.hasUpdate === true || required;
+  if (!hasUpdate) return null;
+  const latest = versionLabel(shellUpdate.latestVersion || shellUpdate.latest);
+  const current = versionLabel(currentVersion);
+  const title = required
+    ? (latest
+        ? `需升级插件壳到 ${latest}${current ? `（当前 ${current}）` : ""}`
+        : `插件壳版本过旧${current ? `（当前 ${current}）` : ""}，请升级新版 ZIP`)
+    : (latest
+        ? `发现插件新版本 ${latest}${current ? `（当前 ${current}）` : ""}`
+        : "发现插件新版本");
+  const changelog = String(shellUpdate.changelog || "").trim();
+  const notes = changelog || (required
+    ? "当前插件版本低于服务端最低要求，升级新版 ZIP 包后即可恢复使用工作流。"
+    : "建议下载最新企业版 ZIP 包升级插件壳，工作流目录与规则已支持在线同步。");
+  return {
+    required,
+    latest,
+    title,
+    notes,
+    downloadUrl: safeDownloadHref(shellUpdate.downloadUrl || shellUpdate.download_url),
+  };
+}
+
 export function countVisibleRemoteFlows(snapshot = getActiveRemoteCatalogSnapshot()) {
   if (!snapshot || snapshot.mode !== "remote") return 0;
   const ids = new Set();
@@ -62,8 +106,25 @@ export function countVisibleRemoteFlows(snapshot = getActiveRemoteCatalogSnapsho
 function catalogStatusText() {
   const snapshot = getActiveRemoteCatalogSnapshot();
   if (!snapshot || snapshot.mode !== "remote") return "";
+  if (snapshot.code === "auth_required") {
+    const message = String(snapshot.message || "").trim();
+    if (message.includes("打开管理台")) return message;
+    return "未登录公司网关。请先在设置中点「打开管理台 / 登录」，登录后再点「同步最新」。";
+  }
+  if (snapshot.code === "permission_required") {
+    return snapshot.message || "尚未授权访问公司网关，请在设置里点击「授权并连接」。";
+  }
   if (snapshot.message) return snapshot.message;
   return `已同步 ai-agent-node · ${countVisibleRemoteFlows(snapshot)} 个工作流`;
+}
+
+function paintCatalogStatus(status = $("workflow-catalog-status")) {
+  if (!status) return;
+  const snapshot = getActiveRemoteCatalogSnapshot();
+  const alert = snapshot?.code === "auth_required" || snapshot?.code === "permission_required";
+  status.textContent = catalogStatusText();
+  if (alert) status.dataset.tone = "alert";
+  else delete status.dataset.tone;
 }
 
 function appendRemoteBadges(button, feature) {
@@ -118,17 +179,57 @@ export function bindWorkflowCatalog(handlers) {
   const list = $("workflow-feature-list");
   const empty = $("workflow-feature-empty");
   const close = $("workflow-catalog-close");
+  const syncButton = $("workflow-catalog-sync");
   const library = $("workflow-catalog-library");
   const daily = $("workflow-catalog-daily");
   const status = $("workflow-catalog-status");
+  const updateBanner = $("workflow-shell-update");
+  const updateTitle = $("workflow-shell-update-title");
+  const updateNotes = $("workflow-shell-update-notes");
+  const updateLink = $("workflow-shell-update-link");
   const buttons = new Map();
   let current = null;
   let chipSignature = null;
   let opening = false;
+  let syncing = false;
   daily?.addEventListener("click", () => {
     dialog.close();
     void handlers.openDailyOperations();
   });
+
+  function renderRemoteHeader() {
+    const snapshot = getActiveRemoteCatalogSnapshot();
+    const isRemote = snapshot?.mode === "remote";
+    if (syncButton) syncButton.hidden = !isRemote || typeof handlers?.onSyncCatalog !== "function";
+    if (!updateBanner) return;
+    const notice = isRemote ? formatShellUpdateNotice(snapshot?.shellUpdate, snapshot?.shellVersion) : null;
+    if (!notice) {
+      updateBanner.hidden = true;
+      delete updateBanner.dataset.required;
+      if (updateLink) {
+        updateLink.hidden = true;
+        updateLink.removeAttribute("href");
+      }
+      return;
+    }
+    updateBanner.hidden = false;
+    if (notice.required) updateBanner.dataset.required = "true";
+    else delete updateBanner.dataset.required;
+    if (updateTitle) updateTitle.textContent = notice.title;
+    if (updateNotes) {
+      updateNotes.hidden = !notice.notes;
+      updateNotes.textContent = notice.notes;
+    }
+    if (updateLink) {
+      if (notice.downloadUrl) {
+        updateLink.href = notice.downloadUrl;
+        updateLink.hidden = false;
+      } else {
+        updateLink.hidden = true;
+        updateLink.removeAttribute("href");
+      }
+    }
+  }
 
   function renderFeatures() {
     const features = current?.features || [];
@@ -159,7 +260,7 @@ export function bindWorkflowCatalog(handlers) {
     }));
     empty.hidden = Boolean(features.length);
     empty.textContent = features.length ? "" : `${current?.name || "当前平台"} 暂无可执行的工作流。`;
-    status.textContent = catalogStatusText();
+    paintCatalogStatus();
   }
 
   function selectPlatform(item) {
@@ -202,6 +303,7 @@ export function bindWorkflowCatalog(handlers) {
   }
 
   function restorePlatform() {
+    renderRemoteHeader();
     const platforms = syncPlatformChips();
     let saved = null;
     try {
@@ -213,7 +315,7 @@ export function bindWorkflowCatalog(handlers) {
       list.replaceChildren();
       empty.hidden = false;
       empty.textContent = "暂无可执行的工作流。";
-      status.textContent = catalogStatusText();
+      paintCatalogStatus();
       return;
     }
     selectPlatform(next);
@@ -229,11 +331,15 @@ export function bindWorkflowCatalog(handlers) {
   async function choose(feature) {
     if (opening) return;
     opening = true;
-    dialog.close();
     try {
       const platformNow = visiblePlatforms().find(item => item.id === current?.id);
       const featureNow = platformNow?.features.find(item => item.id === feature.id);
       if (!featureNow) throw new Error(CATALOG_GATE_MESSAGES.unopenable);
+      if (featureNow.upgradeRequired || featureNow._remoteDecision?.upgradeRequired) {
+        status.textContent = getActiveRemoteCatalogSnapshot()?.message || CATALOG_GATE_MESSAGES.upgradeShell;
+        return;
+      }
+      dialog.close();
       if (typeof handlers.beforeLaunchWorkflow === "function") {
         const verdict = await handlers.beforeLaunchWorkflow(featureNow, platformNow.id);
         if (verdict?.allowed === false) throw new Error(verdict.message || CATALOG_GATE_MESSAGES.unopenable);
@@ -248,6 +354,27 @@ export function bindWorkflowCatalog(handlers) {
   }
 
   restorePlatform();
+  document.addEventListener("pagelens-flow-catalog", () => {
+    if (dialog?.open) restorePlatform();
+    else renderRemoteHeader();
+  });
+  syncButton?.addEventListener("click", async () => {
+    if (syncing || typeof handlers?.onSyncCatalog !== "function") return;
+    syncing = true;
+    syncButton.disabled = true;
+    syncButton.textContent = "同步中…";
+    status.textContent = "正在同步最新工作流与版本…";
+    try {
+      await handlers.onSyncCatalog();
+      restorePlatform();
+    } catch (error) {
+      status.textContent = error?.message || "同步失败，请稍后重试。";
+    } finally {
+      syncing = false;
+      syncButton.disabled = false;
+      syncButton.textContent = "同步最新";
+    }
+  });
   entry.addEventListener("click", open);
   close.addEventListener("click", () => dialog.close());
   library?.addEventListener("click", () => {
