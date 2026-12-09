@@ -15,7 +15,9 @@ function createDeviceId() {
 }
 
 function shellUpgradeMessage(update) {
-  const latest = typeof update?.latest === "string" ? update.latest.trim() : "";
+  const latest = typeof (update?.latestVersion || update?.latest) === "string"
+    ? String(update.latestVersion || update.latest).trim()
+    : "";
   return parseSemver(latest)
     ? `请升级 ZIP 壳后再打开此工作流。可用版本 ${latest}。`
     : "请升级 ZIP 壳后再打开此工作流。";
@@ -70,9 +72,11 @@ export async function createSidepanelFlowRelease() {
   async function statusOf() {
     const packaged = normalizeFlowReleaseConfig(await defaults);
     const config = normalizeFlowReleaseConfig(await readConfig());
+    const manifestVersion = typeof runtime.getManifest === "function" ? String(runtime.getManifest()?.version || "").trim() : "";
     return {
       enabled: config.enabled,
       lockedByPackagedDefaults: packaged.enabled,
+      shellVersion: manifestVersion,
       baseUrl: config.baseUrl,
       deviceId: config.deviceId,
       accountSlot: config.accountSlot,

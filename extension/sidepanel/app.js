@@ -473,6 +473,7 @@ function bindSidepanelWorkflows(handlers, flowRelease) {
   const gatedHandlers = {
     ...instrumented,
     beforeLaunchWorkflow,
+    onSyncCatalog: refreshCatalog,
     // The catalog header invokes this action directly, outside the platform list.
     async openDailyOperations(...args) {
       const verdict = await beforeLaunchWorkflow({ id: "daily-operations" });

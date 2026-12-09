@@ -266,11 +266,40 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.match(runFail.body.detail.error, /启用 Skill/);
   assert.match(byId("workflow-catalog-status").textContent, /启用 Skill/);
   byId("workflow-catalog-close").click();
-  shellUpdate = { required: true, latest: "0.13.0" };
+  shellUpdate = {
+    latestVersion: "0.12.2",
+    minRequiredVersion: "0.12.1",
+    forceUpgrade: false,
+    downloadUrl: "https://downloads.example.test/pagelens-0.12.2.zip",
+    changelog: "新增工作流同步按钮与插件新版本提示",
+  };
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open && !byId("workflow-shell-update").hidden, "optional shell update banner in catalog");
+  assert.equal(byId("workflow-shell-update").dataset.required, undefined);
+  assert.match(byId("workflow-shell-update-title").textContent, /发现插件新版本 v0\.12\.2（当前 v0\.12\.1）/);
+  assert.equal(byId("workflow-shell-update-notes").textContent, "新增工作流同步按钮与插件新版本提示");
+  assert.equal(byId("workflow-shell-update-link").hidden, false);
+  assert.equal(byId("workflow-shell-update-link").getAttribute("href"), "https://downloads.example.test/pagelens-0.12.2.zip");
+  assert.equal(byId("btn-ptc-flow").dataset.updateAvailable, "true");
+  assert.equal(byId("btn-settings").dataset.updateAvailable, "true");
+  selectPlatform("xiaohongshu");
+  assert.equal(catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).getAttribute("aria-disabled"), null);
+
+  byId("workflow-catalog-close").click();
+  shellUpdate = {
+    latestVersion: "0.13.0",
+    minRequiredVersion: "0.13.0",
+    forceUpgrade: true,
+    downloadUrl: "https://downloads.example.test/pagelens-0.13.0.zip",
+    changelog: "安全协议升级，请更换新版 ZIP",
+  };
   byId("btn-ptc-flow").click();
   await until(() => catalog.open, "reopen catalog after a ZIP upgrade becomes required");
   selectPlatform("xiaohongshu");
   assert.match(byId("workflow-catalog-status").textContent, /升级 ZIP 壳.*0\.13\.0/u);
+  assert.equal(byId("workflow-shell-update").dataset.required, "true");
+  assert.equal(byId("workflow-shell-update-link").getAttribute("href"), "https://downloads.example.test/pagelens-0.13.0.zip");
+  assert.equal(byId("btn-ptc-flow").dataset.updateRequired, "true");
   assert.equal(catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).getAttribute("aria-disabled"), "true");
 
   byId("workflow-catalog-close").click();
@@ -315,14 +344,16 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workf
   assert.match(deviceId, /^pl-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i);
   assert.equal(calls.find(call => call.route === "catalog").body.account_slot, "");
   byId("btn-settings").click();
-  byId("settings-tab-advanced").click();
   const block = byId("block-flow-release");
+  assert.ok(byId("settings-basic").contains(block), "flow release card is directly visible in Basic settings");
   await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "remote center mode");
+  assert.equal(block.querySelector("[data-flow-release=version]").textContent, "当前插件 v0.12.1");
   assert.match(block.querySelector("[data-flow-release=base]").textContent, new RegExp(GATEWAY.replaceAll(".", "\\.")));
   assert.match(block.querySelector("[data-flow-release=device]").textContent, new RegExp(deviceId));
   byId("btn-ptc-flow").click();
   await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 19 个工作流",
     "all managed workflows synced");
+  assert.equal(byId("workflow-catalog-sync").hidden, false);
   assert.equal(byId("workflow-catalog-daily").hidden, false);
   const seen = new Set();
   for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu"]) {
@@ -345,10 +376,12 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workf
   denied.add("temu-pod");
   denied.add("daily-operations");
   upgrades.add("shein-product-listing");
-  byId("workflow-catalog-close").click();
-  byId("btn-ptc-flow").click();
-  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 16 个工作流",
-    "trimmed remote catalog");
+  const beforeInDialog = calls.filter(call => call.route === "catalog").length;
+  byId("workflow-catalog-sync").click();
+  await until(() => calls.filter(call => call.route === "catalog").length > beforeInDialog
+    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 16 个工作流",
+    "in-dialog sync refreshes workflows without closing the dialog");
+  assert.equal(catalog.open, true);
   assert.equal(byId("workflow-catalog-daily").hidden, true);
   selectPlatform("shopee");
   assert.equal(catalog.querySelector('[data-workflow="product-listing"]'), null);
