@@ -13,8 +13,9 @@ function sellerFixture({ itemCount, failTab, delayedSeekReads = 0, truncated = f
   const created = [], closed = [], seeks = [], completedPages = [], failures = [];
   const createdWindows = [], closedWindows = [];
   let nextTab = 1, nextWindow = 3, peak = 1, peakWindows = 1, staleRenders = 0, clock = 1796200000000;
+  let savedSnapshots = 0;
   const lastPage = Math.max(1, Math.ceil(itemCount / pageSize));
-  const entries = { get: async () => undefined, values: async () => [], putAll: async () => true };
+  const entries = { get: async () => undefined, values: async () => [], async putAll() { savedSnapshots++; return true; } };
   function createTab(patch) {
     const id = ++nextTab;
     const tab = { id, status: "complete", ...patch, page: 1 };
@@ -122,7 +123,7 @@ function sellerFixture({ itemCount, failTab, delayedSeekReads = 0, truncated = f
   { api, idb: entries, now: () => clock, pause: async (_, ms) => { clock += ms; await new Promise(setImmediate); } });
   return { run, created, closed, seeks, completedPages, failures, peak: () => peak, staleRenders: () => staleRenders,
     createdWindows, closedWindows, peakWindows: () => peakWindows, remainingTabs: () => [...tabs.keys()],
-    remainingWindows: () => [...windows.keys()] };
+    remainingWindows: () => [...windows.keys()], savedSnapshots: () => savedSnapshots };
 }
 
 test("reads a 36-page store in five-page spans with five reusable tabs and verified far jumps", async () => {
@@ -215,6 +216,26 @@ test("refuses a sample when the page number is correct but its virtual table is 
   assert.equal(result.pages, 0);
   assert.equal(fixture.completedPages.length, 0);
   assert.match(result.issues.join("\n"), /应有 20 个 SKC，仅核实 7 个/u);
+});
+
+test("stopping a 3101-item inventory closes all owned windows and leaves the existing snapshot untouched", async () => {
+  const fixture = sellerFixture({ itemCount: 3101, separateWindows: true });
+  const controller = new AbortController();
+  const stopped = new Error("operator stopped inventory");
+  await assert.rejects(fixture.run({
+    signal: controller.signal,
+    workerMode: "windows",
+    onProgress({ tabId, total }) {
+      assert.equal(total, 3101);
+      if (tabId !== 1) controller.abort(stopped);
+    },
+  }), stopped);
+  assert.equal(fixture.peakWindows(), 5);
+  assert.equal(fixture.created.length, 4);
+  assert.deepEqual(fixture.closed, fixture.created);
+  assert.deepEqual(fixture.remainingTabs(), [1]);
+  assert.deepEqual(fixture.remainingWindows(), [3]);
+  assert.equal(fixture.savedSnapshots(), 0);
 });
 
 test("supports an explicitly configured ten-tab maximum on larger inventories", async () => {

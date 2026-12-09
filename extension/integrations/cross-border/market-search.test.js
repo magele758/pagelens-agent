@@ -186,6 +186,20 @@ test('blocked storefront permissions or an unapproved task never open a shopping
   assert.equal(result.data.code, 'permission-required');
 });
 
+test('scheduled Windows exports pass a drive-qualified local directory to the native host', async () => {
+  const api = { permissions: { contains: async () => false } };
+  const fs = async (action, request) => {
+    assert.equal(action, 'stat');
+    assert.equal(request.path, 'D:/Products/Temu');
+    return { kind: 'directory' };
+  };
+  const result = await executeMarketSearch({ keyword, outputRoot: 'D:\\Products\\Temu\\' }, { approved: true }, { api, fs });
+  assert.equal(result.data.code, 'permission-required');
+  for (const path of ['D:Products', 'D:\\Products\\..\\Elsewhere', '\\\\host\\share\\Products']) {
+    await assert.rejects(executeMarketSearch({ keyword, outputRoot: path }, { approved: true }, { api, fs }), /绝对输出目录/u);
+  }
+});
+
 test('the observed public results route is a fallback and a missing sort never exports rows', async () => {
   let navigated;
   const diagnostics = { route: 'home', keywordMatches: false, searchBoxFound: true,

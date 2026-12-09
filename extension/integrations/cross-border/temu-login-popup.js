@@ -209,7 +209,9 @@ export async function loginTemuFromSource(source, credential, { api = globalThis
   let human = false;
   let automaticApprovalBlocked = false;
   let automaticApprovalDocument;
-  events.addListener(observePopup);
+  events.addListener(observePopup, {
+    url: [{ schemes: ['https'], hostEquals: new URL(popupOrigin).hostname, pathEquals: popupPath }],
+  });
   try {
     const opening = await get(source.id);
     if (!opening) throw loginError('closed', 'Temu 登录原页已关闭。');

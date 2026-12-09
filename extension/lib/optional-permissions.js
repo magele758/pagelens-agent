@@ -1,5 +1,5 @@
 /**
- * 清单里的 API 和全部网页主机权限在加载扩展时授予。已授予的直接通过，不再弹窗。
+ * 清单中的必需权限在安装时授予。已授予的 API 和站点访问直接通过。
  * 显式点击时若 Chrome 仍未授予，直接申请；后台网站访问仍可走工具栏站点授权。
  * 文件网址和用户脚本开关不能靠清单打开。
  * debugger 不能放进 optional_permissions，Chrome 会拒绝加载扩展。
@@ -16,6 +16,7 @@ const INSTALL_PERMISSIONS = new Set([
   "sidePanel",
   "storage",
   "unlimitedStorage",
+  "webNavigation",
 ]);
 
 const OPTIONAL_API = new Set([
@@ -34,7 +35,6 @@ const OPTIONAL_API = new Set([
   "tabGroups",
   "tabs",
   "userScripts",
-  "webNavigation",
 ]);
 
 const REASONS = {
@@ -53,7 +53,6 @@ const REASONS = {
   tabGroups: "需要查看和管理标签组，才能把相关标签收在一起。",
   tabs: "需要读取标签的网址和标题，才能知道要操作哪个页面。",
   userScripts: "需要允许用户脚本，才能在拦截普通注入的页面上执行你要求的 JavaScript。授权后，还要在扩展详情页打开「允许用户脚本」。",
-  webNavigation: "需要读取页面内嵌框架的网址，才能在框架里定位元素。",
 };
 
 const CHROME_NAMESPACE = {

@@ -11,10 +11,13 @@ const imageFailure = code => Object.assign(Error('商品图片读取失败。'),
 
 function validateRequest(params) {
   const keyword = typeof params?.keyword === 'string' ? params.keyword.normalize('NFKC').trim() : '';
-  const root = typeof params?.outputRoot === 'string' ? params.outputRoot.trim().replace(/\/+$/u, '') : '';
+  const destination = typeof params?.outputRoot === 'string' ? params.outputRoot.trim() : '';
+  const windows = /^[A-Za-z]:[/\\]/u.test(destination);
+  const normalized = windows ? destination.replace(/\\/gu, '/') : destination;
+  const root = /^[A-Za-z]:\/+$/u.test(normalized) ? normalized.slice(0, 3) : normalized.replace(/\/+$/u, '');
   const maxPages = params?.maxPages ?? 1;
   if (!keyword || keyword.length > 100 || /[\u0000-\u001f\u007f]/u.test(keyword)) throw Error('请输入有效的商品关键词。');
-  if (!root.startsWith('/') || root.length > 600 || /[\u0000-\u001f\u007f\\]/u.test(root) ||
+  if (!/^(?:\/[^/]|[A-Za-z]:\/)/u.test(root) || root.length > 600 || /[\u0000-\u001f\u007f\\]/u.test(root) ||
       root.split('/').some(part => part === '.' || part === '..')) throw Error('请填写一个已存在的绝对输出目录。');
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 3) throw Error('一次可读取 1–3 页 Temu 搜索结果。');
   return { keyword, root, maxPages };
@@ -150,7 +153,7 @@ async function writeFile(fs, root, rel, bytes, signal) {
 async function exportProducts(products, { keyword, root, pages, hasMore, limitReached, interrupted },
     { fs, signal, fetcher, date, makeId, decodeImage, makeCanvas }) {
   const folder = 'Temu-选品-' + date.toISOString().replace(/\D/gu, '').slice(0, 14) + '-' + makeId();
-  const path = root + '/' + folder;
+  const path = root + (root.endsWith('/') ? '' : '/') + folder;
   await fs('ensureDir', { path });
   let imageCount = 0;
   let imageFailures = 0;
