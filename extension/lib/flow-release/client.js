@@ -25,6 +25,8 @@ const ROUTES = Object.freeze({
 
 const REPORT_EVENTS = new Set(["run_ok", "run_fail", "verify_fail"]);
 const CHANNELS = Object.freeze(["prod", "dev"]);
+const AUTH_GATE_ROUTES = new Set(["catalog", "resolve", "payload", "keys"]);
+const AUTH_REQUIRED_MESSAGE = "未登录公司网关，请先打开网关页面登录后重试。";
 
 const DECISION_MESSAGES = Object.freeze({
   deny_entitlement: "未开通此工作流。",
@@ -212,6 +214,25 @@ function transportError(message, extra = {}) {
   return error;
 }
 
+function authRequiredError(status) {
+  const error = new Error(AUTH_REQUIRED_MESSAGE);
+  error.code = "auth_required";
+  error.status = status;
+  return error;
+}
+
+function isDenialDecision(value) {
+  const decision = textOf(value);
+  return decision !== "" && decision !== "allow";
+}
+
+function isBusinessDecisionDenial(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  if (isDenialDecision(payload.decision)) return true;
+  if (!Array.isArray(payload.flows)) return false;
+  return payload.flows.some((flow) => flow && typeof flow === "object" && isDenialDecision(flow.decision));
+}
+
 function isTransportFailure(error) {
   if (!error) return false;
   if (error.code === "network" || error.code === "bad_response") return true;
@@ -334,15 +355,23 @@ export function createFlowReleaseClient(options = {}) {
     }
     const text = await response.text();
     let json = null;
+    let parsed = !text;
     if (text) {
       try {
         json = JSON.parse(text);
+        parsed = true;
       } catch {
-        throw transportError("响应不是 JSON", { code: "bad_response", status: response.status });
+        parsed = false;
       }
     }
-    const payload = unwrapBody(json);
-    const shaped = payload.decision || Array.isArray(payload.flows);
+    const payload = parsed ? unwrapBody(json) : null;
+    if (AUTH_GATE_ROUTES.has(route) && (response.status === 401 || response.status === 403)) {
+      if (!parsed || !isBusinessDecisionDenial(payload)) throw authRequiredError(response.status);
+    }
+    if (!parsed) {
+      throw transportError("响应不是 JSON", { code: "bad_response", status: response.status });
+    }
+    const shaped = Boolean(payload.decision || Array.isArray(payload.flows));
     if (!response.ok && !shaped) {
       const status = response.status;
       throw transportError(payload.error || payload.reason || `HTTP ${status}`, {
@@ -541,6 +570,19 @@ export function createFlowReleaseClient(options = {}) {
       const flows = (Array.isArray(json.flows) ? json.flows : []).map(normalizeCatalogFlow);
       return { mode: "remote", ok: json.ok !== false, flows, shellVersion: shell, shellUpdate, revokedSha256, serverTime };
     } catch (error) {
+      if (error?.code === "auth_required") {
+        return {
+          mode: "remote",
+          ok: false,
+          flows: [],
+          shellUpdate: null,
+          revokedSha256: [],
+          serverTime: null,
+          code: "auth_required",
+          reason: error.message,
+          message: error.message,
+        };
+      }
       return {
         mode: "remote",
         ok: false,
@@ -592,6 +634,14 @@ export function createFlowReleaseClient(options = {}) {
       const decision = textOf(field(flow, "decision")) || "none";
       const release = releaseOf(flow);
       const channel = textOf(field(release, "channel") || known.channel || config.channel) || "prod";
+      if (shellUpdate?.required === true && decision === "allow") {
+        await blockDecision(scope, requestedFlow, channel, "deny_shell_too_old");
+        return denial("deny_shell_too_old", DECISION_MESSAGES.deny_shell_too_old, {
+          shellUpdate,
+          upgradeRequired: true,
+          contentSha256: contentShaOf(release),
+        });
+      }
       if (decision !== "allow") {
         await blockDecision(scope, requestedFlow, channel, decision);
         return denial(decision, field(flow, "reason", "message"), {
@@ -661,6 +711,9 @@ export function createFlowReleaseClient(options = {}) {
               : {}),
           }
         : release;
+      if (flowIdOf(envelope) !== requestedFlow || contentShaOf(envelope) !== sha) {
+        return denial("bad_envelope", "载荷信封与请求的工作流或摘要不一致", { contentSha256: sha, shellUpdate });
+      }
       const verdict = await verifyDownloaded(config, scope, {
         envelope,
         payload: material,
@@ -722,8 +775,19 @@ export function createFlowReleaseClient(options = {}) {
       }
       return { ok: true, code: "ok", reason: "", keys: merged.keys, signingKeyId: verified.signingKeyId };
     } catch (error) {
+      if (error?.code === "auth_required") {
+        return { ok: false, code: "auth_required", reason: error.message };
+      }
       return { ok: false, code: error.code || "network", reason: error.message || "公钥刷新失败" };
     }
+  }
+
+  async function clearCache() {
+    keyOverlay = null;
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.cache);
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.decisions);
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.keys);
+    return { ok: true };
   }
 
   return {
@@ -731,6 +795,8 @@ export function createFlowReleaseClient(options = {}) {
     prepareFlowExecution: (flowId, callOptions) => exclusive(() => prepareFlowExecution(flowId, callOptions)),
     reportFlowEvent: (event, info) => exclusive(() => reportFlowEvent(event, info)),
     refreshSigningKeys: () => exclusive(refreshSigningKeys),
+    clearCache: () => exclusive(clearCache),
+    getConfig: () => exclusive(readConfig),
   };
 }
 

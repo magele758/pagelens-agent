@@ -106,8 +106,25 @@ export function countVisibleRemoteFlows(snapshot = getActiveRemoteCatalogSnapsho
 function catalogStatusText() {
   const snapshot = getActiveRemoteCatalogSnapshot();
   if (!snapshot || snapshot.mode !== "remote") return "";
+  if (snapshot.code === "auth_required") {
+    const message = String(snapshot.message || "").trim();
+    if (message.includes("打开管理台")) return message;
+    return "未登录公司网关。请先在设置中点「打开管理台 / 登录」，登录后再点「同步最新」。";
+  }
+  if (snapshot.code === "permission_required") {
+    return snapshot.message || "尚未授权访问公司网关，请在设置里点击「授权并连接」。";
+  }
   if (snapshot.message) return snapshot.message;
   return `已同步 ai-agent-node · ${countVisibleRemoteFlows(snapshot)} 个工作流`;
+}
+
+function paintCatalogStatus(status = $("workflow-catalog-status")) {
+  if (!status) return;
+  const snapshot = getActiveRemoteCatalogSnapshot();
+  const alert = snapshot?.code === "auth_required" || snapshot?.code === "permission_required";
+  status.textContent = catalogStatusText();
+  if (alert) status.dataset.tone = "alert";
+  else delete status.dataset.tone;
 }
 
 function appendRemoteBadges(button, feature) {
@@ -243,7 +260,7 @@ export function bindWorkflowCatalog(handlers) {
     }));
     empty.hidden = Boolean(features.length);
     empty.textContent = features.length ? "" : `${current?.name || "当前平台"} 暂无可执行的工作流。`;
-    status.textContent = catalogStatusText();
+    paintCatalogStatus();
   }
 
   function selectPlatform(item) {
@@ -298,7 +315,7 @@ export function bindWorkflowCatalog(handlers) {
       list.replaceChildren();
       empty.hidden = false;
       empty.textContent = "暂无可执行的工作流。";
-      status.textContent = catalogStatusText();
+      paintCatalogStatus();
       return;
     }
     selectPlatform(next);

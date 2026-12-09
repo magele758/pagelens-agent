@@ -35,13 +35,45 @@ function renderTopbarUpdateIndicators(notice) {
   }
 }
 
-function catalogMessage(result, currentVersion) {
-  if (!result || result.mode === "local") return "当前为本地模式";
-  if (result.message) return result.message;
+function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
+  if (result?.code === "auth_required") {
+    const message = String(result.message || "").trim();
+    if (message.includes("打开管理台")) return message;
+    return "未登录公司网关。请先点「打开管理台 / 登录」完成登录，再点「检查更新并同步」。";
+  }
+  if (result?.code === "permission_required") {
+    return result.message || "尚未授权访问公司网关，请点击「授权并连接」完成 Chrome 域权限授权。";
+  }
+  if (!result || result.mode === "local") {
+    return unlocked
+      ? "尚未连接公司网关。填写地址后点「授权并连接」。"
+      : "当前为本地模式";
+  }
+  if (result.ok === false && result.message) return result.message;
+  if (result.message && result.ok !== true) return result.message;
   const count = countVisibleRemoteFlows(result);
   const notice = formatShellUpdateNotice(result.shellUpdate, result.shellVersion || currentVersion);
   if (notice) return `已同步 ai-agent-node · ${count} 个工作流 · ${notice.title}`;
   return `已同步 ai-agent-node · ${count} 个工作流（插件已是最新）`;
+}
+
+function draftOpsUrl(raw) {
+  const value = String(raw || "").trim().replace(/\/+$/, "");
+  if (!value) return "";
+  try {
+    const parsed = new URL(value);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return `${value}/ai-agent-web/ops`;
+  } catch {
+    return "";
+  }
+}
+
+function keyLabel(current) {
+  const ids = Array.isArray(current?.trustedKeyIds)
+    ? current.trustedKeyIds.map(id => String(id || "").trim()).filter(Boolean)
+    : [];
+  return ids.length ? `已信任公钥：${ids.join("、")}` : "连接后自动拉取签名公钥";
 }
 
 export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {}) {
@@ -58,8 +90,16 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
   const updateNotes = root.querySelector("[data-flow-release=update-notes]");
   const updateLink = root.querySelector("[data-flow-release=update-link]");
   const button = root.querySelector("#btn-flow-release-sync");
+  const opsLink = root.querySelector("#flow-release-ops-link");
+  const devForm = root.querySelector("#flow-release-dev-form");
+  const baseInput = root.querySelector("#flow-release-base-url");
+  const connectButton = root.querySelector("#btn-flow-release-connect");
+  const disconnectButton = root.querySelector("#btn-flow-release-disconnect");
+  const keys = root.querySelector("[data-flow-release=keys]");
   let busy = false;
   let knownVersion = "";
+  let unlocked = false;
+  let savedBase = "";
 
   function renderUpdateBox(shellUpdate, shellVersion) {
     const notice = formatShellUpdateNotice(shellUpdate, shellVersion || knownVersion);
@@ -93,40 +133,90 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     }
   }
 
+  function setStatus(message, tone = "") {
+    text(status, message);
+    if (!status) return;
+    if (tone) status.dataset.tone = tone;
+    else delete status.dataset.tone;
+  }
+
   function showCatalog(result) {
     if (result?.shellVersion) {
       knownVersion = result.shellVersion;
       text(version, `当前插件 ${versionLabel(knownVersion)}`);
     }
     text(count, `已同步工作流：${countVisibleRemoteFlows(result)}`);
-    text(status, catalogMessage(result, knownVersion));
+    const alert = result?.code === "auth_required" || result?.code === "permission_required" || result?.ok === false;
+    setStatus(catalogMessage(result, knownVersion, { unlocked }), alert ? "alert" : "");
+    if (opsLink && result?.code === "auth_required") opsLink.hidden = !opsLink.getAttribute("href");
     renderUpdateBox(result?.shellUpdate, result?.shellVersion || knownVersion);
   }
 
-  async function showStatus() {
+  function renderConnection(current) {
+    const enabled = Boolean(current?.enabled);
+    unlocked = current?.lockedByPackagedDefaults !== true;
+    knownVersion = current?.shellVersion || knownVersion;
+    text(version, knownVersion ? `当前插件 ${versionLabel(knownVersion)}` : "当前插件版本：—");
+    text(mode, enabled ? "远程受控" : (unlocked ? "待连接网关" : "本地模式"));
+    text(base, `网关地址：${current?.baseUrl || "—"}`);
+    text(device, `设备 ID：${current?.deviceId || "—"}`);
+    text(keys, keyLabel(current));
+    if (localGuide) localGuide.hidden = enabled || unlocked;
+    if (devForm) devForm.hidden = !unlocked;
+    if (disconnectButton) disconnectButton.hidden = !unlocked || !enabled;
+    if (baseInput && document.activeElement !== baseInput) {
+      const next = current?.baseUrl || "";
+      if (baseInput.value === savedBase || baseInput.value === "") baseInput.value = next;
+      savedBase = next;
+    } else {
+      savedBase = current?.baseUrl || "";
+    }
+    const opsUrl = String(current?.opsUrl || "").trim() || draftOpsUrl(baseInput?.value);
+    if (opsLink) {
+      if (opsUrl) {
+        opsLink.href = opsUrl;
+        opsLink.hidden = false;
+      } else {
+        opsLink.hidden = true;
+        opsLink.removeAttribute("href");
+      }
+    }
+  }
+
+  async function showStatus({ keepStatus = false } = {}) {
     const manifestVersion = typeof globalThis.chrome?.runtime?.getManifest === "function"
       ? String(globalThis.chrome.runtime.getManifest()?.version || "").trim()
       : "";
     if (typeof flowRelease.getStatus !== "function") {
       knownVersion = manifestVersion;
       text(version, knownVersion ? `当前插件 ${versionLabel(knownVersion)}` : "当前插件版本：—");
-      text(mode, "本地模式");
-      if (localGuide) localGuide.hidden = false;
+      text(mode, "待连接网关");
+      if (localGuide) localGuide.hidden = typeof flowRelease.connectGateway === "function";
+      if (devForm) devForm.hidden = typeof flowRelease.connectGateway !== "function";
       return;
     }
     const current = await flowRelease.getStatus();
-    knownVersion = current.shellVersion || manifestVersion;
-    text(version, knownVersion ? `当前插件 ${versionLabel(knownVersion)}` : "当前插件版本：—");
-    text(mode, current.enabled ? "远程受控" : "本地模式");
-    text(base, `网关地址：${current.baseUrl || "—"}`);
-    text(device, `设备 ID：${current.deviceId || "—"}`);
-    if (localGuide) localGuide.hidden = Boolean(current.enabled);
+    renderConnection({ ...current, shellVersion: current?.shellVersion || manifestVersion });
     const snapshot = getActiveRemoteCatalogSnapshot();
-    if (snapshot?.mode === "remote") showCatalog(snapshot);
-    else {
+    if (snapshot?.mode === "remote") {
+      if (keepStatus) {
+        text(count, `已同步工作流：${countVisibleRemoteFlows(snapshot)}`);
+        renderUpdateBox(snapshot.shellUpdate, snapshot.shellVersion || knownVersion);
+      } else showCatalog(snapshot);
+    } else {
       text(count, "已同步工作流：0");
       renderUpdateBox(null, knownVersion);
+      if (!keepStatus && !current?.enabled && status && !status.textContent) {
+        setStatus(catalogMessage({ mode: "local" }, knownVersion, { unlocked }));
+      }
     }
+  }
+
+  async function refreshAfterChange(fallback) {
+    await showStatus({ keepStatus: true });
+    const catalog = await onCatalogRefresh?.();
+    if (catalog) showCatalog(catalog);
+    else if (fallback) setStatus(fallback);
   }
 
   document.addEventListener("pagelens-flow-catalog", event => {
@@ -136,17 +226,74 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     if (busy) return;
     busy = true;
     if (button) button.disabled = true;
-    text(status, "正在检查新版本并同步工作流…");
+    setStatus("正在检查新版本并同步工作流…");
     try {
       const result = await onCatalogRefresh?.();
       if (result) showCatalog(result);
       await showStatus();
     } catch (error) {
-      text(status, error?.message || "同步失败");
+      const auth = error?.code === "auth_required";
+      setStatus(auth
+        ? "未登录公司网关。请先点「打开管理台 / 登录」完成登录，再点「检查更新并同步」。"
+        : (error?.message || "同步失败"), "alert");
     } finally {
       busy = false;
       if (button) button.disabled = false;
     }
   });
-  void showStatus().catch(() => text(status, "暂时无法读取远程工作流状态。"));
+  devForm?.addEventListener("submit", async event => {
+    event.preventDefault();
+    if (busy) return;
+    if (typeof flowRelease.connectGateway !== "function") {
+      setStatus("公司网关连接尚未就绪，请稍后重试。", "alert");
+      return;
+    }
+    busy = true;
+    if (connectButton) connectButton.disabled = true;
+    setStatus("正在授权并连接公司网关…");
+    try {
+      const result = await flowRelease.connectGateway({ baseUrl: baseInput?.value || "" });
+      if (!result?.ok) {
+        const auth = result?.code === "auth_required";
+        setStatus(auth && result.message && !String(result.message).includes("打开管理台")
+          ? `${result.message}请先点「打开管理台 / 登录」完成登录，再点「授权并连接」。`
+          : (result?.message || "连接失败"), "alert");
+        await showStatus({ keepStatus: true });
+        return;
+      }
+      if (result.status) renderConnection(result.status);
+      await refreshAfterChange("已连接公司网关，正在同步工作流…");
+    } catch (error) {
+      setStatus(error?.message || "连接失败", "alert");
+    } finally {
+      busy = false;
+      if (connectButton) connectButton.disabled = false;
+    }
+  });
+  disconnectButton?.addEventListener("click", async () => {
+    if (busy) return;
+    if (typeof flowRelease.disconnectGateway !== "function") {
+      setStatus("公司网关连接尚未就绪，请稍后重试。", "alert");
+      return;
+    }
+    busy = true;
+    disconnectButton.disabled = true;
+    setStatus("正在断开公司网关…");
+    try {
+      const result = await flowRelease.disconnectGateway();
+      if (!result?.ok) {
+        setStatus(result?.message || "断开失败", "alert");
+        await showStatus({ keepStatus: true });
+        return;
+      }
+      if (result.status) renderConnection(result.status);
+      await refreshAfterChange();
+    } catch (error) {
+      setStatus(error?.message || "断开失败", "alert");
+    } finally {
+      busy = false;
+      disconnectButton.disabled = false;
+    }
+  });
+  void showStatus().catch(() => setStatus("暂时无法读取远程工作流状态。", "alert"));
 }
