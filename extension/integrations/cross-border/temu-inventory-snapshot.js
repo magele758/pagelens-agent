@@ -53,6 +53,7 @@ export function temuShopInventoryProducts(inventory, candidates = []) {
 }
 
 export async function syncTemuShopInventory(inventory, { upload, candidates, reportProgress, signal } = {}) {
+  signal?.throwIfAborted();
   if (!upload || inventory?.complete !== true || !Number.isFinite(inventory.scannedAt)) return null;
   if (inventory.hiddenVariantRows > 0) throw Error('仍有未展开的 SKU，服务端保留上一次完整快照。');
   const products = temuShopInventoryProducts(inventory, candidates);
@@ -64,8 +65,10 @@ export async function syncTemuShopInventory(inventory, { upload, candidates, rep
   for (let offset = 0, page = 1; offset < count; offset += chunkSize, page++) {
     signal?.throwIfAborted();
     await reportProgress?.({ step: '同步完整在售商品', detail: `第 ${page} 页`, current: page, total: pages });
+    signal?.throwIfAborted();
     await upload({ phase: 'page', snapshotId, page, products: products.slice(offset, offset + chunkSize) });
   }
+  signal?.throwIfAborted();
   const result = await upload({ phase: 'commit', snapshotId });
   return { snapshotId, count, ...result };
 }

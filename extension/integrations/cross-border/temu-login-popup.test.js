@@ -98,7 +98,10 @@ test('background recovery pins authorization and submission to the same official
   let agreed = false;
   const api = {
     webNavigation: { onCreatedNavigationTarget: {
-      addListener: listener => { observed = listener; },
+      addListener: (listener, filter) => {
+        assert.deepEqual(filter, { url: [{ schemes: ['https'], hostEquals: new URL(origin).hostname, pathEquals: path }] });
+        observed = listener;
+      },
       removeListener: listener => { assert.equal(listener, observed); },
     } },
     tabs: {
@@ -111,6 +114,8 @@ test('background recovery pins authorization and submission to the same official
       async executeScript({ target, func, args }) {
         const reply = result => [{ frameId: 0, documentId, result }];
         if (func.name === 'openSellerCenter') {
+          observed({ sourceTabId: source.id, sourceFrameId: 1, tabId: 3, url: popup.url });
+          observed({ sourceTabId: source.id, sourceFrameId: 0, tabId: 4, url: 'https://unrelated.test' + path });
           observed({ sourceTabId: source.id, sourceFrameId: 0, tabId: popup.id, url: popup.url });
           return reply(true);
         }

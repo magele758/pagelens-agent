@@ -1,12 +1,23 @@
 import { hostedFs } from '../../flows/temu/hosted/output.js';
-import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, gatewayWorkerBody, usesGatewaySession } from './worker-transport.js';
+import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_MAX_BYTES, WORKER_MEDIA_TIMEOUT,
+  gatewayWorkerBody, usesGatewaySession } from './worker-transport.js';
 
-const MAX_ASSET = 8 * 1024 * 1024;
 const MAX_TOTAL = 48 * 1024 * 1024;
 const MAX_COUNT = 24;
 const WORKER_MEDIA_PATH = /^\/api\/worker\/media\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_-]{1,100}\.jpg$/u;
 const GATEWAY_MEDIA_PREFIX = CGW_NODE_PATH + '/api/worker/media/';
 const GATEWAY_MEDIA_REFERENCE = /^([A-Za-z0-9_-]{43})\/(\d{1,2})\.jpg$/u;
+const LOCAL_MEDIA_REFERENCE = /^([A-Za-z0-9_-]{43})\/([0-9]|1[0-9]|2[0-3])\.jpg$/u;
+
+export function loopbackMediaWorkerBase(value, workbenchOrigin) {
+  if (typeof value !== 'string') return undefined;
+  try {
+    const workbench = new URL(workbenchOrigin);
+    const candidate = new URL(value);
+    const local = url => url.protocol === 'http:' && ['localhost', '127.0.0.1'].includes(url.hostname);
+    if (local(workbench) && local(candidate) && value === candidate.origin + '/api/worker') return value;
+  } catch { /* An advertised material reference is optional. */ }
+}
 
 function isLoopbackWorkerMedia(url, workerOrigin) {
   return url.protocol === 'http:' && url.origin === workerOrigin &&
@@ -40,7 +51,7 @@ function extension(bytes) {
 async function readImage(url, request, limit, signal, fetcher) {
   const response = await fetcher(url, {
     ...request,
-    signal: AbortSignal.any([signal, AbortSignal.timeout(20000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(WORKER_MEDIA_TIMEOUT)]),
     redirect: 'error', cache: 'no-store',
   });
   if (!response.ok || !response.body || Number(response.headers.get('Content-Length')) > limit) {
@@ -68,9 +79,11 @@ async function readImage(url, request, limit, signal, fetcher) {
 }
 
 export async function materializeProduct(raw, { signal, mediaOrigins, workerOrigin, workerBase, fs = hostedFs,
-    fetcher = fetch } = {}) {
+    fetcher = fetch, fetchWorkerMedia, loopbackMediaBase } = {}) {
   const allowed = new Set([...(mediaOrigins || []), workerOrigin]);
   const gatewayOrigin = workerBase && usesGatewaySession(workerBase) ? new URL(workerBase).origin : undefined;
+  const loopbackPrefix = fetchWorkerMedia && loopbackMediaWorkerBase(loopbackMediaBase, workerOrigin) &&
+    loopbackMediaBase + '/media/';
   let work;
   const batchId = crypto.randomUUID();
   const files = new Map();
@@ -79,27 +92,32 @@ export async function materializeProduct(raw, { signal, mediaOrigins, workerOrig
     if (typeof reference !== 'string' || !reference.trim()) return undefined;
     let url;
     try { url = new URL(reference); } catch { throw Error('插件只接受已授权的素材链接。'); }
+    const loopbackRef = loopbackPrefix && reference === url.href && reference.startsWith(loopbackPrefix) &&
+      LOCAL_MEDIA_REFERENCE.exec(reference.slice(loopbackPrefix.length));
     const allowedHttps = url.protocol === 'https:' && !url.username && !url.password &&
       !url.hash && allowed.has(url.origin);
-    if (!allowedHttps && !isLoopbackWorkerMedia(url, workerOrigin)) {
+    if (!allowedHttps && !loopbackRef && (fetchWorkerMedia || !isLoopbackWorkerMedia(url, workerOrigin))) {
       throw Error('素材来源未授权，请在插件配对设置中登记对应 HTTPS 站点。');
     }
     if (files.has(url.href)) return files.get(url.href);
     if (files.size >= MAX_COUNT || total >= MAX_TOTAL) throw Error('商品素材超出数量或总大小限制。');
     let downloadUrl = url.href;
     let request = { credentials: 'omit' };
-    if (url.pathname.startsWith(GATEWAY_MEDIA_PREFIX)) {
-      const reference = GATEWAY_MEDIA_REFERENCE.exec(url.pathname.slice(GATEWAY_MEDIA_PREFIX.length));
-      if (!reference || url.origin !== gatewayOrigin || url.href !== url.origin + url.pathname)
+    let downloader = fetcher;
+    if (loopbackRef || url.pathname.startsWith(GATEWAY_MEDIA_PREFIX)) {
+      const asset = loopbackRef || (url.origin === gatewayOrigin && url.href === url.origin + url.pathname &&
+        GATEWAY_MEDIA_REFERENCE.exec(url.pathname.slice(GATEWAY_MEDIA_PREFIX.length)));
+      if (!asset)
         throw Error('派单素材链接无效或与当前工作台不匹配。');
       downloadUrl = workerBase + '/media';
       request = {
         method: 'POST', credentials: 'include',
         headers: { 'Content-Type': CGW_WORKER_CONTENT_TYPE },
-        body: gatewayWorkerBody(reference[1], { index: Number(reference[2]) }),
+        body: gatewayWorkerBody(asset[1], { index: Number(asset[2]) }),
       };
+      downloader = fetchWorkerMedia || fetcher;
     }
-    const bytes = await readImage(downloadUrl, request, Math.min(MAX_ASSET, MAX_TOTAL - total), signal, fetcher);
+    const bytes = await readImage(downloadUrl, request, Math.min(WORKER_MEDIA_MAX_BYTES, MAX_TOTAL - total), signal, downloader);
     const index = files.size + 1;
     // Temu's material library shows basenames across products and browser tabs.
     const name = `${batchId}-${index}.${extension(bytes)}`;

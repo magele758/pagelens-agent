@@ -1,8 +1,11 @@
-import { normalizeMediaOrigins } from './media.js';
-import { CGW_WORKER_CONTENT_TYPE, createWorkerFetcher, gatewayWorkerBody, usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
+import { loopbackMediaWorkerBase, normalizeMediaOrigins } from './media.js';
+import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_TIMEOUT, createContentWorkbenchTransport, createWorkerFetcher,
+  gatewayWorkerBody, usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
 import { createTemuLoginAccounts } from './temu-login-accounts.js';
+import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
 import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
-  platformAccountFailure, platformAccountRequest, platformAccountSender, readPlatformAccountScope } from './platform-account-bridge.js';
+  platformAccountFailure, platformAccountRequest, platformAccountSender, platformAccountContentSender,
+  readPlatformAccountScope, validPlatformAccountScope } from './platform-account-bridge.js';
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
@@ -16,11 +19,20 @@ const retryMaxMs = 60000;
 const legacyRetryMs = 5000;
 const focusPollMs = 2000;
 const progressTimeoutMs = 2400;
+const taskStop = new DOMException('已收到停止请求。', 'AbortError');
 const mutatingActions = new Set(['list', 'temu_seller_support', 'temu_seller_support_batch']);
 const temuSessionActions = new Set(['list', 'campaign_preview', 'pricing_preview', 'temu_shop_probe',
   'temu_inventory', 'temu_listing_review', 'temu_seller_support', 'temu_seller_support_batch']);
 const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory', 'temu_listing_review',
   'temu_seller_support', 'temu_seller_support_batch']);
+
+function contentConnection(page) {
+  return {
+    base: page.origin + CGW_NODE_PATH + '/api/worker',
+    workbenchUrl: page.origin + page.pathname.replace(/\/$/u, ''),
+    workbenchTransport: 'content-script',
+  };
+}
 
 export function workerEndpoint(input) {
   const url = new URL(input);
@@ -35,12 +47,13 @@ export function workerEndpoint(input) {
 
 export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm, temuLogin,
     focusTab = async () => false,
-    readWorkbenchScope,
+    readWorkbenchScope, contentWorkbench, loginPermissionFlow,
     interval = setInterval, clearInterval: clear = clearInterval,
     schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
   let receiving;
   let pairing;
+  let executing;
   let retryTimer;
   let failures = 0;
   let legacyUntil = 0;
@@ -51,11 +64,12 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     retryTimer = undefined;
   }
 
-  async function post({ base, token, workbenchUrl }, route, body, { timeout = 12000, signal } = {}) {
+  async function post({ base, token, workbenchUrl, workbenchTransport }, route, body, { timeout = 12000, signal, source } = {}) {
     const deadline = AbortSignal.timeout(timeout);
     const gatewaySession = workbenchUrl || usesGatewaySession(base);
     const gatewayToken = gatewaySession && token;
-    const response = await fetcher(base + '/' + route, {
+    const request = workbenchTransport === 'content-script' ? contentWorkbench.request : fetcher;
+    const response = await request(base + '/' + route, {
       method: 'POST', credentials: gatewaySession ? 'include' : 'omit', redirect: 'error', cache: 'no-store',
       headers: {
         'Content-Type': gatewayToken ? CGW_WORKER_CONTENT_TYPE : 'application/json',
@@ -63,7 +77,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       },
       body: gatewayToken ? gatewayWorkerBody(token, body) : JSON.stringify(body),
       signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
-    }, { workbenchUrl, timeout });
+    }, { workbenchUrl, timeout, ...(source && { source }) });
     if (!response.ok) {
       let message = '任务服务请求失败（HTTP ' + response.status + '）。';
       if (gatewaySession && response.status === 401) {
@@ -112,7 +126,8 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       receiving = undefined;
       // A worker process may be stopped during a browser operation. Recover only
       // the receipt when a final click may already have happened.
-      const result = previous.result || (mutatingActions.has(previous.action)
+      const mayWrite = previous.mayWrite ?? (mutatingActions.has(previous.action) || previous.action === 'pricing_preview');
+      const result = previous.result || (mayWrite
         ? { status: 'submission_unknown', message: '插件在操作期间重启，请核对 Temu 操作回执。' }
         : { status: 'failed', message: '插件在读取期间重启，请重新派发读取任务。' });
       await complete(config, { ...previous, result });
@@ -127,13 +142,24 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     if (typeof task.id !== 'string' || !task.id || typeof task.lease !== 'string' || !task.lease) {
       throw new Error('收到无效的任务或租约。');
     }
-    const entry = { deviceId: config.deviceId, id: task.id, lease: task.lease, action: task.action };
+    const fillsTemuForm = task.action === 'list' && task.params?.platform === 'temu' && task.params.mode === 'fill';
+    const mayWrite = mutatingActions.has(task.action) && !fillsTemuForm ||
+      task.action === 'pricing_preview' && task.params?.executionMode === 'configured';
+    const entry = { deviceId: config.deviceId, id: task.id, lease: task.lease, action: task.action, mayWrite };
     await storage.set({ [JOURNAL]: entry });
     await record(config, { status: 'running', taskId: task.id });
     const controller = new AbortController();
+    const stop = () => controller.abort(taskStop);
+    executing = { id: task.id, config, stop };
+    const handleCancellation = response => {
+      if (response?.cancelRequested !== true) return false;
+      stop();
+      return true;
+    };
     let renewing = Promise.resolve();
     const renew = interval(() => {
       renewing = renewing.then(() => post(config, 'renew', { id: task.id, lease: task.lease }))
+        .then(handleCancellation)
         .catch(() => controller.abort(new Error('任务租约无法续期。')));
     }, 30000);
     const supportsProgress = progressActions.has(task.action);
@@ -151,8 +177,10 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       if (!progressAvailable || !progressActive) return Promise.resolve();
       pending++;
       reporting = reporting.then(async () => {
-        if (!progressAvailable || !progressActive) return;
-        const { focus } = await sendProgress(progress ? { progress } : {});
+        if (!progressAvailable || !progressActive || controller.signal.aborted) return;
+        const response = await sendProgress(progress ? { progress } : {});
+        if (handleCancellation(response)) return;
+        const focus = response?.focus;
         if (!progressActive || typeof focus?.id !== 'string' || !Number.isSafeInteger(focus.tabId)) return;
         if (lastFocus?.id !== focus.id) {
           let focused = false;
@@ -161,7 +189,8 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
           }
           lastFocus = { id: focus.id, status: focused ? 'focused' : 'unavailable' };
         }
-        if (progressActive) await sendProgress({ focusResult: lastFocus });
+        if (progressActive && !controller.signal.aborted)
+          handleCancellation(await sendProgress({ focusResult: lastFocus }));
       }).catch(error => {
         if (error?.status === 404) progressAvailable = false;
       }).finally(() => { pending--; });
@@ -176,8 +205,14 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     }, focusPollMs) : undefined;
     let result;
     try {
+      controller.signal.throwIfAborted();
       result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins,
         workerOrigin: new URL(config.base).origin, workerBase: config.base,
+        ...(config.workbenchTransport === 'content-script' && {
+          loopbackMediaBase: config.loopbackMediaBase,
+          fetchWorkerMedia: (url, options) => contentWorkbench.request(url, options,
+            { workbenchUrl: config.workbenchUrl, timeout: WORKER_MEDIA_TIMEOUT }),
+        }),
         ...(task.action === 'temu_shop_probe' && temuLogin && {
           recoverTemuLogin: input => temuLogin.recoverForBot(config, input),
         }),
@@ -191,16 +226,22 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         }),
         ...(supportsProgress && { reportProgress }) });
     } catch (error) {
-      result = { status: mutatingActions.has(task.action) && controller.signal.aborted
-        ? 'submission_unknown' : 'failed',
-      message: controller.signal.aborted ? '插件失去任务租约，请核对结果。'
-        : String(error?.message || '插件动作未完成。').slice(0, 400) };
+      if (controller.signal.reason !== taskStop)
+        result = { status: mayWrite && controller.signal.aborted ? 'submission_unknown' : 'failed',
+          message: controller.signal.aborted ? '插件失去任务租约，请核对结果。'
+            : String(error?.message || '插件动作未完成。').slice(0, 400) };
     } finally {
       progressActive = false;
       if (focusPoll !== undefined) clear(focusPoll);
       clear(renew);
       await renewing;
       await reporting;
+      executing = undefined;
+    }
+    if (controller.signal.reason === taskStop && !['completed', 'submission_unknown'].includes(result?.status)) {
+      result = mayWrite
+        ? { status: 'submission_unknown', message: '已停止浏览器后续操作，请在卖家中心核对是否已提交。' }
+        : { status: 'cancelled', message: '已停止浏览器任务。' };
     }
     await storage.set({ [JOURNAL]: { ...entry, result } });
     await complete(config, { ...entry, result });
@@ -289,7 +330,10 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       if (configureWorkbench) {
         const config = (await current())[CONFIG];
         if (!config) throw new Error('请先连接派单服务。');
-        await storage.set({ [CONFIG]: { ...config, workbenchUrl: workbenchEndpoint(workbenchUrl, config.base) } });
+        const { workbenchTransport, loopbackMediaBase, ...legacy } = config;
+        if (workbenchTransport === 'content-script' && workbenchUrl === config.workbenchUrl)
+          return { paired: true };
+        await storage.set({ [CONFIG]: { ...legacy, workbenchUrl: workbenchEndpoint(workbenchUrl, config.base) } });
         await record(config, { status: 'paired' });
         return { paired: true };
       }
@@ -315,29 +359,143 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     }
   }
 
-  async function managePlatformAccounts(input, sender) {
-    const { action, payload } = platformAccountRequest(input);
-    if (!temuLogin?.managePlatformAccounts || !readWorkbenchScope)
-      throw platformAccountError('platform-account-unavailable');
-    const config = (await current())[CONFIG];
-    checkPlatformAccountPairing(config, sender.page);
-    const { scope } = await post(config, 'device-scope', {}).catch(error => {
+  async function pairedScope(config, source) {
+    const { scope } = await post(config, 'device-scope', {}, { source }).catch(error => {
       if ([401, 403].includes(error?.status)) throw platformAccountError('platform-account-pairing');
       throw error;
     });
-    const browserScope = await readWorkbenchScope(sender);
-    if (!matchesPlatformAccountScope(scope, browserScope))
+    if (!validPlatformAccountScope(scope)) throw platformAccountError('platform-account-pairing');
+    return scope;
+  }
+
+  async function requireWorkbenchScope(sender, expected) {
+    const scope = await readWorkbenchScope(sender);
+    if (!validPlatformAccountScope(scope)) throw platformAccountError('platform-account-workbench');
+    if (expected && !matchesPlatformAccountScope(expected, scope)) throw platformAccountError('platform-account-identity');
+    return scope;
+  }
+
+  const sameConnection = (left, right) => [
+    'deviceId', 'token', 'base', 'workbenchUrl', 'workbenchTransport', 'loopbackMediaBase',
+  ].every(key => left?.[key] === right?.[key]);
+
+  async function requireConnection(config) {
+    const latest = (await current())[CONFIG];
+    if (!sameConnection(config, latest)) throw platformAccountError('platform-account-pairing');
+    return latest;
+  }
+
+  async function accountOverview(config, sender, scope) {
+    const overview = await temuLogin.managePlatformAccounts('list', {}, config, scope);
+    return await loginPermissionFlow?.pendingFor(sender, config)
+      ? { ...overview, loginPermissionPending: true } : overview;
+  }
+
+  async function connectWorkbench(sender) {
+    if (!contentWorkbench) throw platformAccountError('platform-account-unavailable');
+    const browserScope = await requireWorkbenchScope(sender);
+    const previous = (await current())[CONFIG];
+    if (previous) {
+      let previousScope;
+      try {
+        checkPlatformAccountPairing(previous, sender.page);
+        previousScope = await pairedScope(previous, sender);
+      } catch (error) {
+        if (error?.code !== 'platform-account-pairing') throw error;
+      }
+      if (matchesPlatformAccountScope(previousScope, browserScope)) {
+        if (previous.workbenchTransport === 'content-script') await contentWorkbench.register(sender);
+        await requireWorkbenchScope(sender, browserScope);
+        return accountOverview(await requireConnection(previous), sender, browserScope);
+      }
+    }
+    if (pairing || running && !receiving || temuLogin.isSwitching())
+      throw platformAccountError('platform-account-busy');
+    pairing = true;
+    cancelRetry();
+    receiving?.abort();
+    try {
+      await running;
+      await requireConnection(previous);
+      await requireWorkbenchScope(sender, browserScope);
+      await contentWorkbench.register(sender);
+      const { origin } = sender.page;
+      const connection = contentConnection(sender.page);
+      const { userId, tenantId, identify } = browserScope;
+      const { code, workerUrl } = await post(connection, 'workbench-pair', { userId, tenantId, identify },
+        { timeout: 18000, source: sender });
+      if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,160}$/u.test(code)) throw platformAccountError('platform-account-pairing');
+      await requireWorkbenchScope(sender, browserScope);
+      const name = '本机 Chrome';
+      const { token, deviceId } = await post(connection, 'pair', { code, deviceName: name }, { source: sender });
+      if (!tokenFormat.test(token || '') || typeof deviceId !== 'string' || !deviceId)
+        throw platformAccountError('platform-account-pairing');
+      const loopbackMediaBase = loopbackMediaWorkerBase(workerUrl, origin);
+      const config = { ...connection, name, deviceId, token, mediaOrigins: [], ...(loopbackMediaBase && { loopbackMediaBase }) };
+      if (!matchesPlatformAccountScope(await pairedScope(config, sender), browserScope))
+        throw platformAccountError('platform-account-identity');
+      const overview = await accountOverview(config, sender, browserScope);
+      await setAlarm();
+      await requireConnection(previous);
+      await requireWorkbenchScope(sender, browserScope);
+      await storage.set({ [CONFIG]: config, [JOURNAL]: null, [STATUS]: { deviceName: name, status: 'paired' } });
+      return overview;
+    } finally {
+      pairing = false;
+      failures = legacyUntil = 0;
+      void tick();
+    }
+  }
+
+  async function requirePairedWorkbench(sender, expectedConfig) {
+    const browserScope = await requireWorkbenchScope(sender);
+    const config = (await current())[CONFIG];
+    checkPlatformAccountPairing(config, sender.page);
+    if (expectedConfig && (
+      config.deviceId !== expectedConfig.deviceId || config.base !== expectedConfig.base ||
+      (config.workbenchUrl || '') !== expectedConfig.workbenchUrl))
+      throw platformAccountError('platform-account-pairing');
+    if (!matchesPlatformAccountScope(await pairedScope(config, sender), browserScope))
       throw platformAccountError('platform-account-identity');
+    return { config, browserScope };
+  }
+
+  async function manageTaskCenter(payload, sender) {
+    if (!contentWorkbench) throw platformAccountError('platform-account-unavailable');
+    const { config, browserScope } = await requirePairedWorkbench(sender);
+    await requireWorkbenchScope(sender, browserScope);
+    await requireConnection(config);
+    const connection = { ...contentConnection(sender.page), token: config.token };
+    const result = await post(connection, 'task-center', payload, { source: sender });
+    const active = executing;
+    if (payload.action === 'cancel' && result?.task?.id === payload.id && result.task.status === 'stopping' &&
+        active?.id === payload.id && sameConnection(active.config, config))
+      active.stop();
+    await requireWorkbenchScope(sender, browserScope);
+    await requireConnection(config);
+    return result;
+  }
+
+  async function managePlatformAccounts(input, sender, expectedConfig) {
+    const { action, payload } = platformAccountRequest(input);
+    if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
+    if (action === 'task-center') return manageTaskCenter(payload, sender);
+    if (!temuLogin?.managePlatformAccounts) throw platformAccountError('platform-account-unavailable');
+    if (action === 'connect') return connectWorkbench(sender);
+    const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
 
     const invoke = async (operation = action) => {
-      const latest = (await current())[CONFIG];
-      if (!latest || latest.token !== config.token || latest.deviceId !== config.deviceId ||
-          latest.base !== config.base || latest.workbenchUrl !== config.workbenchUrl)
-        throw platformAccountError('platform-account-pairing');
+      const latest = await requireConnection(config);
+      if (operation === 'list') return accountOverview(latest, sender, browserScope);
+      if (operation === 'open' && await loginPermissionFlow?.focusFor(sender, config))
+        return accountOverview(latest, sender, browserScope);
       return temuLogin.managePlatformAccounts(operation, payload, latest, browserScope);
     };
-    if (action === 'list' || action === 'open') return invoke();
-    if (action === 'refresh' && temuLogin.isSwitching()) return invoke('list');
+    if (action === 'list' || action === 'open' ||
+        action === 'refresh' && (temuLogin.isSwitching() || running && !receiving)) {
+      await requireWorkbenchScope(sender, browserScope);
+      return invoke(action === 'refresh' ? 'list' : action);
+    }
     if (pairing || (running && !receiving) || temuLogin.isSwitching())
       throw platformAccountError('platform-account-busy');
     pairing = true;
@@ -345,14 +503,25 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     receiving?.abort();
     try {
       await running;
-      return await invoke();
+      try {
+        await requireWorkbenchScope(sender, browserScope);
+        return await invoke();
+      } catch (error) {
+        if (action !== 'login' || expectedConfig || error?.code !== 'platform-account-seller-permission' || !loginPermissionFlow)
+          throw error;
+        await requireWorkbenchScope(sender, browserScope);
+        const overview = await invoke('list');
+        if (!await loginPermissionFlow.open({ payload, sender, config })) throw error;
+        return { ...overview, loginPermissionPending: true };
+      }
     } finally {
       pairing = false;
       void tick();
     }
   }
 
-  return { manage, managePlatformAccounts, tick, async start() {
+  const resumeTemuLogin = (payload, sender, expectedConfig) => managePlatformAccounts({ ...payload, action: 'login' }, sender, expectedConfig);
+  return { manage, managePlatformAccounts, resumeTemuLogin, tick, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();
@@ -361,9 +530,12 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
 }
 
 export function installCrossBorderWorker({ api = chrome, execute }) {
+  const contentWorkbench = createContentWorkbenchTransport(api);
+  const loginPermissionFlow = installTemuLoginPermissionFlow(api, (...args) => worker.resumeTemuLogin(...args));
   const worker = createCrossBorderWorker({
     storage: api.storage.local, fetcher: createWorkerFetcher(api), execute,
     temuLogin: api.storage.session && createTemuLoginAccounts(api),
+    contentWorkbench, loginPermissionFlow,
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
     readWorkbenchScope: sender => readPlatformAccountScope(api, sender),
     setAlarm: async () => {
@@ -374,6 +546,12 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
   api.alarms.onAlarm.addListener(alarm => { if (alarm.name === WORKER_ALARM) void worker.tick(); });
   api.runtime.onStartup?.addListener(() => { worker.start().catch(() => {}); });
   api.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type === 'pl.crossBorder.workbench-ready') {
+      const source = platformAccountContentSender(sender, api.runtime.id);
+      if (!source) return false;
+      void contentWorkbench.register(source).then(() => respond(true), () => respond(false));
+      return true;
+    }
     if (!message?.type?.startsWith?.('pl.crossBorder.') || sender?.id !== api.runtime.id ||
         sender.url !== api.runtime.getURL('sidepanel/index.html')) return false;
     worker.manage(message).then(value => respond({ ok: true, value }), error => respond({ ok: false, error: error.message }));

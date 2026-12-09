@@ -8,6 +8,10 @@
 
   const currentDocument = document;
   const current = () => document === currentDocument && location.origin === origin && location.pathname === pathname;
+  const workerRoutes = ['workbench-pair', 'pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'device-scope'];
+  const workerRequests = new Map();
+  const mediaMaxBytes = 8 * 1024 * 1024;
+  const mediaFrame = /^[A-Za-z0-9_-]{43}\n\{"index":(?:[0-9]|1[0-9]|2[0-3])\}$/u;
   function identify() {
     const values = document.cookie.split(';').map(item => item.trim()).filter(item => item.startsWith('identify='));
     if (!values.length) return '0';
@@ -39,15 +43,77 @@
     }
   }
 
+  async function readMedia(response) {
+    if (!response.ok || !response.body || Number(response.headers.get('Content-Length')) > mediaMaxBytes) {
+      await response.body?.cancel().catch(() => {});
+      return null;
+    }
+    const reader = response.body.getReader();
+    let size = 0;
+    let binary = '';
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) return btoa(binary);
+        size += value.byteLength;
+        if (size > mediaMaxBytes) return null;
+        for (let offset = 0; offset < value.byteLength; offset += 16384)
+          binary += String.fromCharCode(...value.subarray(offset, offset + 16384));
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  }
+
+  async function workerRequest({ requestId, route, body, contentType, timeout }) {
+    const controller = new AbortController();
+    workerRequests.set(requestId, controller);
+    try {
+      const response = await fetch('/aipaas-cgw/ai-agent-node/api/worker/' + route, {
+        method: 'POST', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+        headers: { 'Content-Type': contentType }, body,
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(timeout)]),
+      });
+      const data = route === 'media' ? { media: await readMedia(response) } : { body: await response.text() };
+      return current() ? { status: response.status, ...data } : null;
+    } catch {
+      return null;
+    } finally {
+      workerRequests.delete(requestId);
+    }
+  }
+
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
-    if (sender.id !== chrome.runtime.id || message?.type !== 'pl.crossBorder.platform-account-scope' ||
-        message.origin !== origin || message.pathname !== pathname) return false;
-    void readScope().then(respond, () => respond(null));
+    if (sender.id !== chrome.runtime.id || !current() ||
+        message?.origin !== origin || message.pathname !== pathname) return false;
+    if (message.type === 'pl.crossBorder.platform-account-scope') {
+      void readScope().then(respond, () => respond(null));
+      return true;
+    }
+    if (message.type !== 'pl.crossBorder.workbench-worker-request' ||
+        !/^[a-f0-9-]{36}$/u.test(message.requestId || '')) return false;
+    if (message.abort === true) {
+      workerRequests.get(message.requestId)?.abort();
+      respond(null);
+      return false;
+    }
+    const media = message.route === 'media' && message.contentType === 'application/x-kj-worker+json' &&
+      typeof message.body === 'string' && mediaFrame.test(message.body) && message.timeout <= 20000;
+    const taskCenter = message.route === 'task-center' && message.contentType === 'application/x-kj-worker+json' &&
+      typeof message.body === 'string' && message.body.length <= 4096;
+    if (workerRequests.has(message.requestId) || (!workerRoutes.includes(message.route) && !taskCenter && !media) ||
+        !['application/json', 'application/x-kj-worker+json'].includes(message.contentType) ||
+        (message.route === 'workbench-pair' && message.contentType !== 'application/json') ||
+        typeof message.body !== 'string' || message.body.length > 512 * 1024 ||
+        !Number.isSafeInteger(message.timeout) || message.timeout < 1 || message.timeout > 120000) return false;
+    void workerRequest(message).then(respond);
     return true;
   });
 
   const marker = document.createElement('meta');
   marker.name = 'pagelens-cross-border-extension';
   marker.content = chrome.runtime.id;
+  marker.dataset.workbenchConnect = '1';
   document.head.append(marker);
+  void chrome.runtime.sendMessage({ type: 'pl.crossBorder.workbench-ready' }).catch(() => {});
 })();

@@ -46,3 +46,26 @@ test('an explicitly selected 100-row read goes directly to neutral empty when a 
   assert.equal(receipt.message, '暂无可用商品数据。');
   assert.equal(receipt.data.issues, undefined);
 });
+
+test('stop after the first inventory page closes owned browser work and skips cache and upload', async () => {
+  const { deps } = fixture([], snapshot);
+  const controller = new AbortController();
+  const stopped = Error('stopped');
+  const released = [];
+  deps.session = async () => ({ name: account, tab: { windowId: 20 }, release: async () => released.push('seller') });
+  deps.api.tabs.remove = async id => { released.push(id); };
+  deps.loadInventory = () => assert.fail('A stopped read returned a cached receipt');
+  deps.scan = async ({ signal, onProgress }) => {
+    assert.equal(signal.aborted, false);
+    await onProgress({ page: 1, pages: 1, total: 3101, pageSize: 500, skcCount: 500 });
+    return incomplete;
+  };
+  await assert.rejects(executeTemuInventory(params, {
+    signal: controller.signal,
+    reportProgress: async ({ step }) => {
+      if (step === '读取 Temu 商品分页') controller.abort(stopped);
+    },
+    uploadInventory: () => assert.fail('A stopped read tried to stage an inventory snapshot'),
+  }, deps), stopped);
+  assert.deepEqual(released, [21, 'seller']);
+});
