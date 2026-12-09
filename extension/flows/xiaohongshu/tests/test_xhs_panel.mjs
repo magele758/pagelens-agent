@@ -764,3 +764,49 @@ test("enterprise lock hides CRM address editing and shows the bound gateway", as
   assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm");
   assert.equal(byId("crm-base-url").value, "");
 });
+
+test("fails closed when gateway status cannot be read and hides CRM URL editor", async t => {
+  const { byId } = mount(t);
+  let uploads = 0;
+  const { open } = bindCrmPanel({
+    getCrmGatewayStatus: async () => { throw new Error("storage unavailable"); },
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async () => { uploads += 1; return { ok: true }; },
+  });
+  await open();
+  assert.equal(byId("crm-config-toggle").hidden, true);
+  assert.equal(byId("crm-config").hidden, true);
+  assert.equal(byId("crm-lock-hint").hidden, false);
+  assert.match(byId("crm-lock-hint").textContent, /暂时无法读取网关配置/u);
+  byId("upload-crm").click();
+  assert.equal(uploads, 0);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+});
+
+test("stamps and saves already-synced leads when a multi-batch CRM upload partially fails", async t => {
+  const { byId } = mount(t);
+  const saved = [];
+  const { source, open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    saveReport: async value => { saved.push(structuredClone(value)); return value; },
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "http_error",
+      message: "第二批超时",
+      baseUrl: "http://127.0.0.1:8811",
+      crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+      syncedIndices: [0],
+      items: [{ index: 0, crmLeadId: "crm-partial-0", action: "created", skipped: false }],
+    }),
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
+  assert.match(byId("status").textContent, /已同步前 1 位/u);
+  assert.match(byId("status").textContent, /第二批超时/u);
+  assert.equal(source.leads[0].crmLeadId, "crm-partial-0");
+  assert.ok(source.leads[0].crmSyncedAt);
+  assert.equal(source.leads[1].crmSyncedAt, undefined);
+  assert.equal(saved.length, 1);
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1);
+});

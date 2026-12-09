@@ -443,13 +443,20 @@ describe("uploadXhsLeadsToCrm", () => {
       requestPermission: () => ({ ok: true }),
       fetchImpl: async (url) => {
         requested = url;
-        return jsonResponse({ batchId: "saved", created: 1, updated: 0, skipped: 0, items: [] });
+        return jsonResponse({
+          batchId: "saved",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ index: 0, dedupeKey: "uid:u1", leadId: "crm-saved-1", action: "created" }],
+        });
       },
     });
     assert.equal(requested, "http://127.0.0.1:8811/api/crm/leads/import");
     assert.equal(result.ok, true);
     assert.equal(result.batchId, "saved");
     assert.deepEqual(result.syncedIndices, [0]);
+    assert.equal(result.items[0].crmLeadId, "crm-saved-1");
   });
 
   test("splits more than 200 leads and merges the batch receipts", async () => {
@@ -562,6 +569,79 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(rejected.code, "http_error");
     assert.equal(rejected.status, 400);
     assert.equal(rejected.message, "线索字段不完整");
+  });
+
+  test("aligns reordered server items by chunk index and dedupeKey without misassigning crmLeadId", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u0", { tier: "high" }),
+        lead("u1", { tier: "medium" }),
+        lead("u2", { tier: "high" }),
+      ]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "reordered",
+        created: 2,
+        updated: 0,
+        skipped: 1,
+        items: [
+          { index: 2, dedupeKey: "uid:u2", leadId: "crm-2", action: "created" },
+          { index: 0, dedupeKey: "uid:u0", leadId: "crm-0", action: "updated" },
+          { index: 1, dedupeKey: "uid:u1", leadId: null, action: "skipped" },
+          { index: 99, dedupeKey: "uid:bogus", leadId: "crm-99", action: "created" },
+        ],
+      }),
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.syncedIndices, [0, 2]);
+    assert.equal(result.items[0].crmLeadId, "crm-0");
+    assert.equal(result.items[1].skipped, true);
+    assert.equal(result.items[2].crmLeadId, "crm-2");
+  });
+
+  test("does not mark leads as synced when server items are empty or omit a lead", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u0", { tier: "high" }),
+        lead("u1", { tier: "medium" }),
+      ]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ batchId: "empty-items", created: 0, updated: 0, skipped: 0, items: [] }),
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.syncedIndices, []);
+    assert.equal(result.items.every(item => item.skipped === true && item.action === "unconfirmed"), true);
+  });
+
+  test("preserves confirmed syncedIndices from earlier batches when a later batch fails", async () => {
+    const count = MAX_CRM_IMPORT_BATCH + 1;
+    const leads = Array.from({ length: count }, (_, index) => lead(`u${index}`, { tier: "high", intentScore: 80 }));
+    let calls = 0;
+    const result = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        calls += 1;
+        const body = JSON.parse(init.body);
+        if (calls === 1) {
+          return jsonResponse({
+            batchId: "batch-ok",
+            created: body.leads.length,
+            updated: 0,
+            skipped: 0,
+            items: body.leads.map((item, idx) => ({ index: idx, dedupeKey: `uid:${item.userId}`, leadId: `crm-${idx}`, action: "created" })),
+          });
+        }
+        return jsonResponse({ message: "网关超时" }, 502);
+      },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "http_error");
+    assert.equal(result.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
+    assert.equal(result.items[0].crmLeadId, "crm-0");
   });
 
   test("stops before the request when the signal is already aborted", async () => {

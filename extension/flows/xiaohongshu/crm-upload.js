@@ -411,24 +411,69 @@ function countOf(body, key, fallback) {
   return Math.floor(number);
 }
 
+function validChunkIndex(raw, length) {
+  if (typeof raw === "number" && Number.isInteger(raw) && raw >= 0 && raw < length) return raw;
+  if (typeof raw === "string" && /^(0|[1-9]\d*)$/.test(raw.trim())) {
+    const parsed = Number(raw.trim());
+    if (parsed >= 0 && parsed < length) return parsed;
+  }
+  return -1;
+}
+
+function itemUserId(item) {
+  const direct = String(item?.userId ?? item?.user_id ?? "").trim();
+  if (direct) return direct;
+  const dedupe = String(item?.dedupeKey ?? item?.dedupe_key ?? "").trim();
+  if (dedupe.startsWith("uid:")) return dedupe.slice(4).trim();
+  return "";
+}
+
+function hasExplicitIndex(item) {
+  return item?.index !== undefined && item?.index !== null && item?.index !== "";
+}
+
 function alignItems(serverItems, leads, indices) {
   const items = Array.isArray(serverItems) ? serverItems : [];
   const used = new Set();
+  const byChunkIndex = new Map();
+  for (let slot = 0; slot < items.length; slot += 1) {
+    const item = items[slot];
+    if (!item || typeof item !== "object" || !hasExplicitIndex(item)) continue;
+    const chunkIdx = validChunkIndex(item.index, leads.length);
+    if (chunkIdx >= 0 && !byChunkIndex.has(chunkIdx)) {
+      byChunkIndex.set(chunkIdx, slot);
+    }
+  }
   return leads.map((lead, offset) => {
     const userId = String(lead?.userId ?? "").trim();
     let slot = -1;
-    if (userId) {
+    if (byChunkIndex.has(offset)) {
+      const candidate = byChunkIndex.get(offset);
+      if (!used.has(candidate)) slot = candidate;
+    }
+    if (slot < 0 && userId) {
       slot = items.findIndex((item, index) => {
         if (used.has(index) || !item || typeof item !== "object") return false;
-        return String(item.userId ?? item.user_id ?? "").trim() === userId;
+        if (hasExplicitIndex(item)) return false;
+        return itemUserId(item) === userId;
       });
     }
-    if (slot < 0 && items[offset] && typeof items[offset] === "object" && !used.has(offset)) slot = offset;
-    if (slot >= 0) used.add(slot);
-    const server = slot >= 0 ? items[slot] : {};
+    if (slot < 0) {
+      return {
+        index: indices[offset],
+        userId,
+        crmLeadId: "",
+        action: "unconfirmed",
+        skipped: true,
+        unconfirmed: true,
+      };
+    }
+    used.add(slot);
+    const server = items[slot];
     const actionRaw = String(server.action || server.status || "").trim().toLowerCase();
-    const skipped = server.skipped === true || actionRaw === "skipped" || actionRaw === "skip";
-    const action = actionRaw || (skipped ? "skipped" : "upserted");
+    const confirmed = actionRaw === "created" || actionRaw === "updated" || actionRaw === "upserted";
+    const skipped = server.skipped === true || actionRaw === "skipped" || actionRaw === "skip" || !confirmed;
+    const action = confirmed ? actionRaw : (actionRaw || "unconfirmed");
     const crmLeadId = String(server.crmLeadId || server.crm_lead_id || server.leadId || server.id || "").trim();
     return {
       ...server,
@@ -437,6 +482,7 @@ function alignItems(serverItems, leads, indices) {
       crmLeadId,
       action,
       skipped,
+      ...(confirmed ? {} : { unconfirmed: action === "unconfirmed" }),
     };
   });
 }

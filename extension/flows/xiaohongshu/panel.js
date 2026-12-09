@@ -366,13 +366,15 @@ function connectPanel(deps, policy, scoring) {
   }
 
   function paintCrmChrome() {
-    const locked = crmResolved.locked === true && Boolean(crmResolved.baseUrl);
+    const locked = crmResolved.locked === true;
     setCrmLink(crmResolved.crmUrl);
     if (locked) {
       p["crm-config-toggle"].hidden = true;
       p["crm-config"].hidden = true;
       p["crm-lock-hint"].hidden = false;
-      p["crm-lock-hint"].textContent = `已绑定企业网关 ${crmResolved.baseUrl}`;
+      p["crm-lock-hint"].textContent = crmResolved.baseUrl
+        ? `已绑定企业网关 ${crmResolved.baseUrl}`
+        : "暂时无法读取网关配置，已暂停编辑 CRM 地址。";
       return;
     }
     p["crm-lock-hint"].hidden = true;
@@ -384,7 +386,7 @@ function connectPanel(deps, policy, scoring) {
   }
 
   function revealCrmConfig() {
-    if (crmResolved.locked === true && crmResolved.baseUrl) return;
+    if (crmResolved.locked === true) return;
     p["crm-config-toggle"].hidden = false;
     p["crm-config"].hidden = false;
     p["crm-config-toggle"].setAttribute("aria-expanded", "true");
@@ -448,11 +450,23 @@ function connectPanel(deps, policy, scoring) {
 
   async function refreshCrmTarget(current) {
     try {
-      const [savedBaseUrl, flowReleaseStatus] = await Promise.all([
+      const [savedBaseUrl, gatewayOutcome] = await Promise.all([
         Promise.resolve().then(() => loadCrmBaseUrl?.(storage)).catch(() => ""),
-        Promise.resolve().then(() => (typeof getCrmGatewayStatus === "function" ? getCrmGatewayStatus() : null)).catch(() => null),
+        typeof getCrmGatewayStatus === "function"
+          ? Promise.resolve().then(() => getCrmGatewayStatus()).then(
+              value => ({ ok: true, value }),
+              error => ({ ok: false, error }),
+            )
+          : Promise.resolve({ ok: true, value: null }),
       ]);
       if (!stillOpen(current)) return;
+      if (!gatewayOutcome.ok) {
+        gatewayStatus = null;
+        crmResolved = { baseUrl: "", source: "gateway-error", locked: true, crmUrl: "" };
+        paintCrmChrome();
+        return;
+      }
+      const flowReleaseStatus = gatewayOutcome.value;
       gatewayStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
       const resolved = await resolveCrmBaseUrl({
         flowReleaseStatus: gatewayStatus,
@@ -464,7 +478,8 @@ function connectPanel(deps, policy, scoring) {
       paintCrmChrome();
     } catch {
       if (!stillOpen(current)) return;
-      crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
+      const failClosed = typeof getCrmGatewayStatus === "function";
+      crmResolved = { baseUrl: "", source: failClosed ? "gateway-error" : "none", locked: failClosed, crmUrl: "" };
       paintCrmChrome();
     }
   }
@@ -482,6 +497,7 @@ function connectPanel(deps, policy, scoring) {
 
   async function finishCrmUpload(result, target, current) {
     rememberCrmResult(result);
+    const hasSynced = Array.isArray(result?.syncedIndices) && result.syncedIndices.length > 0;
     if (result?.ok === true) {
       stampCrmLeads(target, result);
       if (report === target && stillOpen(current)) renderLeads();
@@ -495,7 +511,17 @@ function connectPanel(deps, policy, scoring) {
       if (stillOpen(current)) status(summary);
       return;
     }
+    if (hasSynced) {
+      stampCrmLeads(target, result);
+      if (report === target && stillOpen(current)) renderLeads();
+      try {
+        if (typeof saveReport === "function") await saveReport(target, storage);
+      } catch {
+        // 后续状态栏已提示部分上传失败，不吞主错误。
+      }
+    }
     if (!stillOpen(current)) return;
+    const partialPrefix = hasSynced ? `已同步前 ${result.syncedIndices.length} 位，` : "";
     if (result?.code === "missing_base_url") {
       revealCrmConfig();
       status(result.message || missingCrmUrlMessage, true);
@@ -503,10 +529,10 @@ function connectPanel(deps, policy, scoring) {
       return;
     }
     if (result?.code === "auth_required") {
-      status(result?.message || "请先登录 ai-agent-node，再上传到 CRM。", true);
+      status(`${partialPrefix}${result?.message || "请先登录 ai-agent-node，再上传到 CRM。"}`, true);
       return;
     }
-    status(result?.message || "上传到 CRM 失败。", true);
+    status(`${partialPrefix}${result?.message || "上传到 CRM 失败。"}`, true);
   }
 
   function startCrmUpload() {
@@ -954,12 +980,13 @@ function connectPanel(deps, policy, scoring) {
     if (report) downloadText?.("xiaohongshu-leads.csv", scoring.xhsLeadsToCsv(report), "text/csv");
   });
   p["crm-config-toggle"].addEventListener("click", () => {
-    if (crmResolved.locked === true && crmResolved.baseUrl) return;
+    if (crmResolved.locked === true) return;
     const open = p["crm-config"].hidden;
     p["crm-config"].hidden = !open;
     p["crm-config-toggle"].setAttribute("aria-expanded", String(open));
   });
   p["crm-save-url"].addEventListener("click", () => {
+    if (crmResolved.locked === true) return;
     const current = generation;
     const raw = p["crm-base-url"].value;
     void (async () => {
@@ -986,6 +1013,10 @@ function connectPanel(deps, policy, scoring) {
   p["upload-crm"].addEventListener("click", () => {
     if (p["upload-crm"].disabled || working || restoring) return;
     if (!crmResolved.baseUrl) {
+      if (crmResolved.locked === true) {
+        status("暂时无法读取网关配置，请刷新侧栏后重试。", true);
+        return;
+      }
       revealCrmConfig();
       status(missingCrmUrlMessage, true);
       p["crm-base-url"].focus();
