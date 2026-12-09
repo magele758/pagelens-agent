@@ -1,9 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { KNOWN_WORKFLOW_IDS } from "../flows/catalog-gate.js";
 import { XHS_REMOTE_SELECTOR_KEYS } from "../flows/xiaohongshu/remote-config.js";
 import {
+  HELP,
   buildDeclarativePayload,
   collectAllPagelensFlows,
   parseSyncCli,
@@ -37,6 +42,7 @@ function startOpsMock() {
     releases: [],
     entitlements: [],
     shells: [],
+    uploads: [],
     nextReleaseId: 1,
     nextEntitlementId: 1,
     nextShellId: 1,
@@ -49,6 +55,7 @@ function startOpsMock() {
       entitlement: 0,
       shell: 0,
       signingKeys: 0,
+      upload: 0,
     },
     auths: [],
     releasePayloads: [],
@@ -65,22 +72,11 @@ function startOpsMock() {
     res.end(raw);
   }
 
-  function readBody(req) {
+  function readRaw(req) {
     return new Promise((resolve, reject) => {
       const chunks = [];
       req.on("data", (chunk) => chunks.push(chunk));
-      req.on("end", () => {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        if (!raw) {
-          resolve({});
-          return;
-        }
-        try {
-          resolve(JSON.parse(raw));
-        } catch (error) {
-          reject(error);
-        }
-      });
+      req.on("end", () => resolve(Buffer.concat(chunks)));
       req.on("error", reject);
     });
   }
@@ -99,9 +95,49 @@ function startOpsMock() {
         cookie: cookie || "",
         industry: req.headers["x-industry-code"] || "",
       });
-      const body = await readBody(req);
+      const raw = await readRaw(req);
+      if (state.cgwEnvelope) {
+        send(res, 200, state.cgwEnvelope);
+        return;
+      }
       const path = url.pathname;
       const method = req.method || "GET";
+      const contentType = String(req.headers["content-type"] || "");
+      if (method === "POST" && path === "/api/ops/pagelens-flows/shells/upload") {
+        if (!contentType.includes("application/zip")) {
+          send(res, 400, { ok: false, error: "content-type 必须是 application/zip" });
+          return;
+        }
+        const fileNameHeader = String(req.headers["x-file-name"] || "");
+        if (!fileNameHeader) {
+          send(res, 400, { ok: false, error: "缺少 x-file-name" });
+          return;
+        }
+        const sha256 = createHash("sha256").update(raw).digest("hex");
+        state.uploads.push({
+          fileNameHeader,
+          contentType,
+          bytes: Buffer.from(raw),
+          token: token || "",
+          cookie: cookie || "",
+          sha256,
+        });
+        state.counts.upload += 1;
+        const zipSha256 = state.uploadShaOverride || sha256;
+        send(res, 200, {
+          ok: true,
+          data: {
+            extensionId: state.uploadExtensionId || "uploadtestid0123456789abcdef",
+            version: state.uploadVersion || "0.20.0",
+            zipSha256,
+            sizeBytes: raw.length,
+            downloadUrl: `/api/pagelens/flows/shells/${zipSha256}.zip`,
+          },
+        });
+        return;
+      }
+      let body = {};
+      if (raw.length) body = JSON.parse(raw.toString("utf8"));
 
       if (method === "GET" && path === "/api/ops/pagelens-flows/signing-keys") {
         state.counts.signingKeys += 1;
@@ -378,6 +414,7 @@ test("首次同步登记 19 个工作流，重复运行不重复建版", async (
   assert.deepEqual(xhsGrant.paramsCap, { maxPerRun: 5, allowPrefill: false, allowLiveSend: false });
   assert.equal(mock.state.shells[0].channel, "prod");
   assert.equal(mock.state.shells[0].version, "0.12.1");
+  assert.equal(mock.state.shells[0].minRequiredVersion, "0.12.0");
 
   const second = await syncFlowsToAgentNode(options);
   assert.equal(second.totalFlows, 19);
@@ -435,4 +472,309 @@ test("--only-flows 只同步指定工作流，--dry-run 不访问接口", async 
   assert.deepEqual(dry.signingKeys, {});
   assert.deepEqual(mock.state.counts, before);
   assert.equal(mock.state.auths.length, requestsBefore);
+});
+
+function shellFixture(overrides = {}) {
+  return {
+    extensionId: "abcdefghijklmnopqrstuvwxyzabcdef",
+    version: "9.9.9",
+    zipSha256: "ab".repeat(32),
+    sizeBytes: 128,
+    ...overrides,
+  };
+}
+
+test("新壳默认不按自身版本强升，显式 --min-required-version 才提高下限", async (t) => {
+  assert.match(HELP, /--min-required-version/);
+  assert.match(HELP, /--download-url/);
+  assert.match(HELP, /--changelog/);
+  assert.match(HELP, /--upload-zip/);
+  assert.match(HELP, /可选升级/);
+
+  const parsed = parseSyncCli([
+    "--base-url", "https://gw.example",
+    "--cookie", "a=b",
+    "--min-required-version", "1.4.0",
+    "--download-url", "https://cdn.example/shell.zip",
+    "--changelog", "发布说明",
+    "--upload-zip", "/tmp/pagelens-shell.zip",
+    "--register-shell", "/tmp/release-meta.json",
+    "--dry-run",
+  ]);
+  assert.equal(parsed.minRequiredVersion, "1.4.0");
+  assert.equal(parsed.downloadUrl, "https://cdn.example/shell.zip");
+  assert.equal(parsed.changelog, "发布说明");
+  assert.equal(parsed.uploadZip, "/tmp/pagelens-shell.zip");
+  assert.equal(parsed.registerShell, "/tmp/release-meta.json");
+  assert.equal(parsed.dryRun, true);
+
+  const base = shellFixture();
+  const optional = await syncFlowsToAgentNode({ dryRun: true, registerShell: base });
+  assert.equal(optional.shell.body.version, "9.9.9");
+  assert.equal(optional.shell.body.minRequiredVersion, "0.12.0");
+  assert.equal(optional.shell.registered, false);
+  assert.equal(optional.shell.dryRun, true);
+
+  const fromMeta = await syncFlowsToAgentNode({
+    dryRun: true,
+    shellMinVersion: "0.9.0",
+    registerShell: shellFixture({ minRequiredVersion: "1.5.0" }),
+  });
+  assert.equal(fromMeta.shell.minRequiredVersion, "1.5.0");
+
+  const fromSnake = await syncFlowsToAgentNode({
+    dryRun: true,
+    registerShell: shellFixture({ min_required_version: "1.0.1", version: "8.0.0" }),
+  });
+  assert.equal(fromSnake.shell.body.minRequiredVersion, "1.0.1");
+  assert.notEqual(fromSnake.shell.body.minRequiredVersion, "8.0.0");
+
+  const fromShellMin = await syncFlowsToAgentNode({
+    dryRun: true,
+    shellMinVersion: "0.9.5",
+    registerShell: shellFixture({ version: "4.0.0" }),
+  });
+  assert.equal(fromShellMin.shell.body.minRequiredVersion, "0.9.5");
+
+  const explicit = await syncFlowsToAgentNode({
+    dryRun: true,
+    shellMinVersion: "0.9.0",
+    minRequiredVersion: "2.2.2",
+    changelog: "命令行说明",
+    downloadUrl: "http://10.0.0.8/shells/a.zip",
+    registerShell: shellFixture({
+      minRequiredVersion: "1.0.0",
+      changelog: "meta说明",
+      downloadUrl: "https://old.example/a.zip",
+    }),
+  });
+  assert.equal(explicit.shell.body.minRequiredVersion, "2.2.2");
+  assert.equal(explicit.shell.body.changelog, "命令行说明");
+  assert.equal(explicit.shell.body.downloadUrl, "http://10.0.0.8/shells/a.zip");
+
+  const relative = `/api/pagelens/flows/shells/${"cd".repeat(32)}.zip`;
+  const relativePlan = await syncFlowsToAgentNode({
+    dryRun: true,
+    downloadUrl: relative,
+    registerShell: base,
+  });
+  assert.equal(relativePlan.shell.body.downloadUrl, relative);
+
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ dryRun: true, downloadUrl: "ftp://files.example/a.zip", registerShell: base }),
+    /downloadUrl/,
+  );
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ dryRun: true, downloadUrl: "javascript:alert(1)", registerShell: base }),
+    /downloadUrl/,
+  );
+  await assert.rejects(
+    () => syncFlowsToAgentNode({
+      dryRun: true,
+      downloadUrl: "/api/pagelens/flows/shells/abc.zip",
+      registerShell: base,
+    }),
+    /downloadUrl/,
+  );
+  await assert.rejects(
+    () => syncFlowsToAgentNode({
+      dryRun: true,
+      registerShell: shellFixture({ downloadUrl: "not-a-valid-url" }),
+    }),
+    /downloadUrl/,
+  );
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ dryRun: true, minRequiredVersion: "latest", registerShell: base }),
+    /minRequiredVersion/,
+  );
+
+  const mock = await startOpsMock();
+  t.after(() => mock.close());
+  await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    onlyFlows: ["daily-operations"],
+    minRequiredVersion: "2.3.4",
+    downloadUrl: "https://cdn.example/forced.zip",
+    changelog: "强制说明",
+    registerShell: shellFixture({
+      minRequiredVersion: "1.0.0",
+      downloadUrl: "https://old.example/a.zip",
+      changelog: "meta说明",
+    }),
+  });
+  assert.equal(mock.state.shells[0].version, "9.9.9");
+  assert.equal(mock.state.shells[0].minRequiredVersion, "2.3.4");
+  assert.equal(mock.state.shells[0].downloadUrl, "https://cdn.example/forced.zip");
+  assert.equal(mock.state.shells[0].changelog, "强制说明");
+  assert.equal(mock.state.counts.shell, 1);
+  assert.equal(mock.state.counts.upload, 0);
+});
+
+test("--upload-zip 上传并登记，SHA 不一致则拦截", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pagelens-shell-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const zipPath = join(dir, "壳 v1.zip");
+  const bytes = Buffer.from("PK\x03\x04 pagelens shell");
+  await writeFile(zipPath, bytes);
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const metaPath = join(dir, "release-meta.json");
+  await writeFile(metaPath, `${JSON.stringify({
+    extensionId: "metaextid0123456789abcdefghij",
+    version: "1.2.3",
+    zipSha256: sha256,
+    sizeBytes: bytes.length,
+    downloadUrl: "not-a-valid-url",
+  })}\n`);
+
+  const mock = await startOpsMock();
+  t.after(() => mock.close());
+
+  const dry = await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    dryRun: true,
+    uploadZip: join(dir, "missing.zip"),
+    minRequiredVersion: "1.1.1",
+    changelog: "计划说明",
+  });
+  assert.equal(dry.shell.dryRun, true);
+  assert.equal(dry.shell.registered, false);
+  assert.equal(dry.shell.uploadSkipped, true);
+  assert.equal(dry.shell.autoRegister, true);
+  assert.equal(dry.shell.uploadZip, join(dir, "missing.zip"));
+  assert.equal(dry.shell.minRequiredVersion, "1.1.1");
+  assert.equal(dry.shell.changelog, "计划说明");
+  assert.equal(mock.state.auths.length, 0);
+  assert.equal(mock.state.counts.upload, 0);
+  assert.equal(mock.state.counts.shell, 0);
+
+  const registered = await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    cookie: "uid=9",
+    onlyFlows: ["daily-operations"],
+    registerShell: metaPath,
+    uploadZip: zipPath,
+  });
+  assert.equal(registered.shell.registered, true);
+  assert.equal(registered.shell.uploaded, true);
+  assert.equal(registered.shell.version, "1.2.3");
+  assert.equal(registered.shell.minRequiredVersion, "0.12.0");
+  assert.equal(registered.shell.downloadUrl, `/api/pagelens/flows/shells/${sha256}.zip`);
+  assert.equal(mock.state.counts.upload, 1);
+  assert.equal(mock.state.counts.shell, 1);
+  const upload = mock.state.uploads[0];
+  assert.equal(upload.fileNameHeader, encodeURIComponent("壳 v1.zip"));
+  assert.equal(upload.contentType.includes("application/zip"), true);
+  assert.equal(upload.token, "tok");
+  assert.equal(upload.cookie, "uid=9");
+  assert.deepEqual(upload.bytes, bytes);
+  const shell = mock.state.shells[0];
+  assert.equal(shell.extensionId, "metaextid0123456789abcdefghij");
+  assert.equal(shell.version, "1.2.3");
+  assert.equal(shell.zipSha256, sha256);
+  assert.equal(shell.sizeBytes, bytes.length);
+  assert.equal(shell.minRequiredVersion, "0.12.0");
+  assert.equal(shell.downloadUrl, `/api/pagelens/flows/shells/${sha256}.zip`);
+
+  await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    onlyFlows: ["daily-operations"],
+    registerShell: metaPath,
+    uploadZip: zipPath,
+    minRequiredVersion: "3.0.0",
+    downloadUrl: "https://cdn.example/keep.zip",
+    changelog: "覆盖说明",
+  });
+  assert.equal(mock.state.shells[1].minRequiredVersion, "3.0.0");
+  assert.equal(mock.state.shells[1].downloadUrl, "https://cdn.example/keep.zip");
+  assert.equal(mock.state.shells[1].changelog, "覆盖说明");
+  assert.equal(mock.state.shells[1].version, "1.2.3");
+  assert.equal(mock.state.counts.upload, 2);
+
+  mock.state.uploadShaOverride = "cd".repeat(32);
+  await assert.rejects(
+    () => syncFlowsToAgentNode({
+      baseUrl: mock.url,
+      token: "tok",
+      onlyFlows: ["daily-operations"],
+      registerShell: metaPath,
+      uploadZip: zipPath,
+    }),
+    new RegExp(`上传 ZIP 的 zipSha256 与 release-meta.json 不一致: ${"cd".repeat(32)} != ${sha256}`),
+  );
+  assert.equal(mock.state.counts.shell, 2);
+  assert.equal(mock.state.counts.upload, 3);
+
+  mock.state.uploadShaOverride = null;
+  mock.state.uploadExtensionId = "autoextid0123456789abcdefgh";
+  mock.state.uploadVersion = "0.21.4";
+  const auto = await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    onlyFlows: ["daily-operations"],
+    uploadZip: zipPath,
+    minRequiredVersion: "1.8.0",
+    changelog: "自动登记",
+  });
+  assert.equal(auto.shell.registered, true);
+  assert.equal(auto.shell.uploaded, true);
+  assert.equal(auto.shell.extensionId, "autoextid0123456789abcdefgh");
+  assert.equal(auto.shell.version, "0.21.4");
+  assert.equal(auto.shell.minRequiredVersion, "1.8.0");
+  const autoShell = mock.state.shells[2];
+  assert.equal(autoShell.extensionId, "autoextid0123456789abcdefgh");
+  assert.equal(autoShell.version, "0.21.4");
+  assert.equal(autoShell.zipSha256, sha256);
+  assert.equal(autoShell.sizeBytes, bytes.length);
+  assert.equal(autoShell.minRequiredVersion, "1.8.0");
+  assert.equal(autoShell.changelog, "自动登记");
+  assert.equal(autoShell.downloadUrl, `/api/pagelens/flows/shells/${sha256}.zip`);
+  assert.equal(mock.state.counts.shell, 3);
+  assert.equal(mock.state.counts.upload, 4);
+});
+
+test("CGW -702 登录失效时立即报错", async (t) => {
+  const mock = await startOpsMock();
+  t.after(() => mock.close());
+
+  mock.state.cgwEnvelope = { success: false, msg: "会话失效", data: [] };
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ baseUrl: mock.url, token: "tok", onlyFlows: ["daily-operations"] }),
+    /CGW 登录态已失效或网关拒绝：会话失效/,
+  );
+  assert.equal(mock.state.counts.createFlow, 0);
+
+  mock.state.cgwEnvelope = { code: -702, msg: "token校验失败", data: { nested: true } };
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ baseUrl: mock.url, token: "tok", onlyFlows: ["daily-operations"] }),
+    (error) => {
+      assert.match(error.message, /CGW 登录态已失效或网关拒绝：token校验失败/);
+      assert.equal(error instanceof TypeError, false);
+      assert.equal(/is not iterable/.test(error.message), false);
+      return true;
+    },
+  );
+  assert.equal(mock.state.counts.createFlow, 0);
+
+  mock.state.cgwEnvelope = { success: false, code: -702, msg: "登录已过期" };
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ baseUrl: mock.url, token: "tok", onlyFlows: ["daily-operations"] }),
+    /CGW 登录态已失效或网关拒绝：登录已过期/,
+  );
+
+  mock.state.cgwEnvelope = { code: "-702", msg: "字符串错误码", data: [] };
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ baseUrl: mock.url, token: "tok", onlyFlows: ["daily-operations"] }),
+    /CGW 登录态已失效或网关拒绝：字符串错误码/,
+  );
+
+  mock.state.cgwEnvelope = { msg: "网关拒绝", code: 1001 };
+  await assert.rejects(
+    () => syncFlowsToAgentNode({ baseUrl: mock.url, token: "tok", onlyFlows: ["daily-operations"] }),
+    /CGW 登录态已失效或网关拒绝：网关拒绝/,
+  );
+  assert.equal(mock.state.counts.createFlow, 0);
 });

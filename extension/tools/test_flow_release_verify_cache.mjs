@@ -6,6 +6,7 @@ import {
   buildKeySetSignatureMessage,
   encodeBase64,
   hashPayload,
+  judgeReplayAndRollback,
   mergeTrustedKeys,
   verifyKeySet,
   verifyRelease,
@@ -206,7 +207,7 @@ const missingSerial = await verifyRelease(verifyInput(root, {
 }));
 assert.equal(missingSerial.code, "missing_serial");
 
-const older = await signedRelease(root, body(), { version: "1.4.1", serial: 4, rollbackEpoch: 9 });
+const older = await signedRelease(root, body(), { version: "1.4.1", serial: 4, rollbackEpoch: 0 });
 const rolled = await verifyRelease(verifyInput(root, older, { prior: {
   version: "1.4.2",
   contentSha256: pack.hashed.sha256,
@@ -214,6 +215,59 @@ const rolled = await verifyRelease(verifyInput(root, older, { prior: {
   serial: 3,
 }}));
 assert.equal(rolled.code, "rollback");
+assert.equal(rolled.reason, "版本低于已接受版本");
+
+const safeRollback = await signedRelease(root, body({ limits: { daily: 11 } }), {
+  version: "1.4.0",
+  serial: 5,
+  rollbackEpoch: 2,
+});
+const safePrior = {
+  version: "1.4.2",
+  contentSha256: pack.hashed.sha256,
+  signature: pack.envelope.signature,
+  serial: 3,
+  rollbackEpoch: 1,
+};
+const safeOk = await verifyRelease(verifyInput(root, safeRollback, { prior: safePrior }));
+assert.equal(safeOk.ok, true, safeOk.reason);
+assert.equal(safeOk.envelope.version, "1.4.0");
+assert.equal(safeOk.envelope.rollbackEpoch, 2);
+const judgedSafe = judgeReplayAndRollback(safePrior, {
+  version: safeRollback.envelope.version,
+  contentSha256: safeRollback.hashed.sha256,
+  signature: safeRollback.envelope.signature,
+  serial: safeRollback.envelope.serial,
+  rollbackEpoch: safeRollback.envelope.rollbackEpoch,
+});
+assert.equal(judgedSafe.ok, true, judgedSafe.reason);
+assert.equal(judgedSafe.rollbackEpoch, 2);
+
+const legacyPriorOk = await verifyRelease(verifyInput(root, safeRollback, { prior: {
+  version: "1.4.2",
+  contentSha256: pack.hashed.sha256,
+  signature: pack.envelope.signature,
+  serial: 3,
+}}));
+assert.equal(legacyPriorOk.ok, true, legacyPriorOk.reason);
+
+const epochWithoutSerial = await signedRelease(root, body(), {
+  version: "1.4.0",
+  serial: 3,
+  rollbackEpoch: 3,
+});
+const epochOnly = await verifyRelease(verifyInput(root, epochWithoutSerial, { prior: safePrior }));
+assert.equal(epochOnly.code, "rollback");
+assert.equal(epochOnly.reason, "版本低于已接受版本");
+
+const oldEpoch = await signedRelease(root, body(), {
+  version: "1.4.3",
+  serial: 6,
+  rollbackEpoch: 0,
+});
+const oldEpochReplay = await verifyRelease(verifyInput(root, oldEpoch, { prior: safePrior }));
+assert.equal(oldEpochReplay.code, "replay");
+assert.equal(oldEpochReplay.reason, "旧回滚代际被重放");
 
 const replayed = await verifyRelease(verifyInput(root, pack, { prior: {
   version: "1.4.2",
@@ -510,5 +564,40 @@ assert.equal((await cache.lookup({
   scope: SCOPE,
   allowUnverifiedDev: true,
 })).ok, true);
+
+const rolledBack = await signedRelease(root, body({ limits: { daily: 9 } }), {
+  version: "1.2.0",
+  serial: 9,
+  rollbackEpoch: 1,
+});
+const rolledOk = await cache.commitVerified({
+  ...common,
+  ...rolledBack,
+  offlinePolicy: "cache_ttl",
+  ttlSec: 60,
+});
+assert.equal(rolledOk.ok, true, rolledOk.reason);
+const rolledDecision = await cache.getDecision({ scope: SCOPE, flowId: "xhs-lead-discovery", channel: "prod" });
+assert.equal(rolledDecision.version, "1.2.0");
+assert.equal(rolledDecision.serial, 9);
+assert.equal(rolledDecision.rollbackEpoch, 1);
+
+const staleEpoch = await signedRelease(root, body({ limits: { daily: 8 } }), {
+  version: "1.9.0",
+  serial: 10,
+  rollbackEpoch: 0,
+});
+const staleEpochReplay = await cache.commitVerified({
+  ...common,
+  ...staleEpoch,
+  offlinePolicy: "cache_ttl",
+  ttlSec: 60,
+});
+assert.equal(staleEpochReplay.code, "replay");
+assert.equal((await cache.getDecision({
+  scope: SCOPE,
+  flowId: "xhs-lead-discovery",
+  channel: "prod",
+})).rollbackEpoch, 1);
 
 console.log("flow-release verify/cache ok");

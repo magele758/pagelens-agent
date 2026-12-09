@@ -35,6 +35,16 @@ function renderTopbarUpdateIndicators(notice) {
   }
 }
 
+function formatAccountScope(identity) {
+  if (!identity || typeof identity !== "object") return "";
+  const scope = String(identity.scope || "").trim();
+  if (scope) return scope;
+  const tenantId = String(identity.tenantId || "").trim();
+  const userId = String(identity.userId || "").trim();
+  if (tenantId && userId) return `${tenantId}:${userId}`;
+  return userId || tenantId;
+}
+
 function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
   if (result?.code === "auth_required") {
     const message = String(result.message || "").trim();
@@ -46,7 +56,7 @@ function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
   }
   if (!result || result.mode === "local") {
     return unlocked
-      ? "尚未连接公司网关。填写地址后点「授权并连接」。"
+      ? "尚未连接公司网关（本地调试模式，可直接运行 extension/ 本地工作流）。调通后填写地址点「授权并连接」切回远程验证。"
       : "当前为本地模式";
   }
   if (result.ok === false && result.message) return result.message;
@@ -54,6 +64,12 @@ function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
   const count = countVisibleRemoteFlows(result);
   const notice = formatShellUpdateNotice(result.shellUpdate, result.shellVersion || currentVersion);
   if (notice) return `已同步 ai-agent-node · ${count} 个工作流 · ${notice.title}`;
+  if (count === 0 && result.ok === true) {
+    const scope = formatAccountScope(result.identity);
+    return scope
+      ? `已同步 ai-agent-node · 0 个工作流（当前账号 ${scope} 尚未开通工作流，请到管理台「账号授权与白名单」授权）`
+      : "已同步 ai-agent-node · 0 个工作流（当前账号尚未开通工作流，请到管理台「账号授权与白名单」授权）";
+  }
   return `已同步 ai-agent-node · ${count} 个工作流（插件已是最新）`;
 }
 
@@ -82,6 +98,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
   const mode = root.querySelector("[data-flow-release=mode]");
   const base = root.querySelector("[data-flow-release=base]");
   const device = root.querySelector("[data-flow-release=device]");
+  const account = root.querySelector("[data-flow-release=account]");
   const count = root.querySelector("[data-flow-release=count]");
   const status = root.querySelector("[data-flow-release=status]");
   const localGuide = root.querySelector("[data-flow-release=local-guide]");
@@ -111,6 +128,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
       if (updateLink) {
         updateLink.hidden = true;
         updateLink.removeAttribute("href");
+        updateLink.removeAttribute("title");
       }
       return;
     }
@@ -121,14 +139,19 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     if (updateNotes) {
       updateNotes.hidden = !notice.notes;
       updateNotes.textContent = notice.notes;
+      if (notice.zipSha256) updateNotes.title = notice.zipSha256;
+      else updateNotes.removeAttribute("title");
     }
     if (updateLink) {
       if (notice.downloadUrl) {
         updateLink.href = notice.downloadUrl;
         updateLink.hidden = false;
+        if (notice.zipSha256) updateLink.title = notice.zipSha256;
+        else updateLink.removeAttribute("title");
       } else {
         updateLink.hidden = true;
         updateLink.removeAttribute("href");
+        updateLink.removeAttribute("title");
       }
     }
   }
@@ -140,11 +163,25 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     else delete status.dataset.tone;
   }
 
+  function renderAccount(identity) {
+    if (!account) return;
+    const scope = formatAccountScope(identity);
+    if (scope) {
+      account.hidden = false;
+      text(account, `当前账号：${scope}`);
+    } else {
+      account.hidden = true;
+      text(account, "当前账号：—");
+    }
+  }
+
   function showCatalog(result) {
     if (result?.shellVersion) {
       knownVersion = result.shellVersion;
       text(version, `当前插件 ${versionLabel(knownVersion)}`);
     }
+    if (result?.mode === "local" || result?.code === "auth_required") renderAccount(null);
+    else if (result?.identity) renderAccount(result.identity);
     text(count, `已同步工作流：${countVisibleRemoteFlows(result)}`);
     const alert = result?.code === "auth_required" || result?.code === "permission_required" || result?.ok === false;
     setStatus(catalogMessage(result, knownVersion, { unlocked }), alert ? "alert" : "");
@@ -160,6 +197,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     text(mode, enabled ? "远程受控" : (unlocked ? "待连接网关" : "本地模式"));
     text(base, `网关地址：${current?.baseUrl || "—"}`);
     text(device, `设备 ID：${current?.deviceId || "—"}`);
+    renderAccount(enabled ? current?.identity : null);
     text(keys, keyLabel(current));
     if (localGuide) localGuide.hidden = enabled || unlocked;
     if (devForm) devForm.hidden = !unlocked;

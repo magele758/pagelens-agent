@@ -9,6 +9,7 @@
 import { createHash } from "node:crypto";
 import { realpathSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { basename } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { canonicalizeJson } from "../extension/lib/flow-release/contract.js";
 import { workflowPlatforms } from "../extension/flows/catalog.js";
@@ -347,6 +348,22 @@ export function parseSyncCli(argv) {
         options.shellMinVersion = takeArg(argv, i + 1, arg);
         i += 1;
         break;
+      case "--min-required-version":
+        options.minRequiredVersion = takeArg(argv, i + 1, arg);
+        i += 1;
+        break;
+      case "--download-url":
+        options.downloadUrl = takeArg(argv, i + 1, arg);
+        i += 1;
+        break;
+      case "--changelog":
+        options.changelog = takeArg(argv, i + 1, arg);
+        i += 1;
+        break;
+      case "--upload-zip":
+        options.uploadZip = takeArg(argv, i + 1, arg);
+        i += 1;
+        break;
       case "--channel":
         options.channel = takeArg(argv, i + 1, arg);
         i += 1;
@@ -417,6 +434,18 @@ function normalizeOptions(options = {}) {
     if (scope.identify !== "0" && scope.identify !== "1") fail("grant-scope 的 identify 只能是 0 或 1");
     if (typeof scope.edition !== "string" || !scope.edition.trim()) fail("grant-scope 缺少 edition");
   }
+  let minRequiredVersion;
+  if (options.minRequiredVersion != null && String(options.minRequiredVersion).trim() !== "") {
+    minRequiredVersion = assertSemver(String(options.minRequiredVersion), "minRequiredVersion");
+  }
+  let downloadUrl;
+  if (options.downloadUrl != null && String(options.downloadUrl).trim() !== "") {
+    downloadUrl = assertShellDownloadUrl(String(options.downloadUrl));
+  }
+  const changelog = options.changelog == null ? undefined : String(options.changelog);
+  const uploadZip = options.uploadZip == null || String(options.uploadZip).trim() === ""
+    ? undefined
+    : String(options.uploadZip).trim();
   return {
     ...options,
     version,
@@ -431,6 +460,10 @@ function normalizeOptions(options = {}) {
     dryRun: Boolean(options.dryRun),
     insecure: Boolean(options.insecure),
     schemaVersion: 1,
+    minRequiredVersion,
+    downloadUrl,
+    changelog,
+    uploadZip,
   };
 }
 
@@ -447,6 +480,16 @@ function selectFlows(all, onlyFlows) {
     selected.push(flow);
   }
   return selected;
+}
+
+function isCgwEnvelopeFailure(json) {
+  if (!isPlainObject(json)) return false;
+  if (json.success === false) return true;
+  if (json.code === -702 || json.code === "-702") return true;
+  const msg = json.msg == null ? "" : String(json.msg).trim();
+  if (!msg) return false;
+  const data = json.data;
+  return !(Array.isArray(data) || isPlainObject(data));
 }
 
 function withQuery(path, query) {
@@ -472,14 +515,20 @@ async function createClient(options) {
     async close() {
       if (dispatcher && typeof dispatcher.close === "function") await dispatcher.close();
     },
-    async request(method, path, body) {
+    async request(method, path, body, requestOptions = {}) {
       const headers = { accept: "application/json" };
-      if (body !== undefined) headers["content-type"] = "application/json";
+      const rawBody = requestOptions.rawBody === true;
+      if (body !== undefined) {
+        headers["content-type"] = rawBody
+          ? (requestOptions.contentType || "application/octet-stream")
+          : "application/json";
+      }
       if (options.token) headers["x-internal-token"] = String(options.token);
       if (options.cookie) headers.cookie = String(options.cookie);
       if (options.industryCode) headers["x-industry-code"] = options.industryCode;
+      if (requestOptions.headers) Object.assign(headers, requestOptions.headers);
       const init = { method, headers };
-      if (body !== undefined) init.body = JSON.stringify(body);
+      if (body !== undefined) init.body = rawBody ? body : JSON.stringify(body);
       if (dispatcher) init.dispatcher = dispatcher;
       const response = await fetchImpl(`${baseUrl}${path}`, init);
       const text = await response.text();
@@ -490,6 +539,9 @@ async function createClient(options) {
         } catch {
           json = null;
         }
+      }
+      if (response.ok && isCgwEnvelopeFailure(json)) {
+        fail(`CGW 登录态已失效或网关拒绝：${json.msg || json.code}`);
       }
       if (!response.ok || json?.ok === false) {
         const message = json?.error || text || response.statusText || "请求失败";
@@ -554,21 +606,63 @@ async function loadShellMeta(registerShell) {
   return registerShell;
 }
 
-function shellBodyFromMeta(meta, options) {
-  if (!isPlainObject(meta)) fail("release-meta.json 必须是对象");
+function firstFilled(...values) {
+  for (const value of values) {
+    if (value == null) continue;
+    const text = String(value).trim();
+    if (text) return text;
+  }
+  return "";
+}
+
+function assertShellDownloadUrl(value) {
+  const url = String(value || "").trim();
+  if (!url) fail("downloadUrl 不能为空");
+  if (/^\/api\/pagelens\/flows\/shells\/[0-9a-fA-F]{64}\.zip$/.test(url)) return url;
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    fail("downloadUrl 必须是 http(s) URL 或 /api/pagelens/flows/shells/<64位hex>.zip");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    fail("downloadUrl 必须是 http(s) URL 或 /api/pagelens/flows/shells/<64位hex>.zip");
+  }
+  return url;
+}
+
+function resolveShellDownloadUrl(meta, options, uploaded) {
+  if (options.downloadUrl) return assertShellDownloadUrl(options.downloadUrl);
+  const uploadedUrl = uploaded?.downloadUrl || uploaded?.download_url;
+  if (uploadedUrl) return assertShellDownloadUrl(uploadedUrl);
+  const fromMeta = firstFilled(meta?.downloadUrl, meta?.download_url);
+  if (fromMeta) return assertShellDownloadUrl(fromMeta);
+  return "";
+}
+
+function shellBodyFromMeta(meta, options, uploaded = null, sourceLabel = "release-meta.json") {
+  if (!isPlainObject(meta)) fail(`${sourceLabel} 必须是对象`);
   const rawChannel = String(meta.channel || "").trim();
   const channel = rawChannel === "dev" || rawChannel === "prod" ? rawChannel : options.channel;
   const extensionId = String(meta.extensionId || meta.extension_id || "").trim();
   const version = String(meta.version || meta.shellVersion || meta.shell_version || "").trim();
-  const minRequiredVersion = String(meta.minRequiredVersion || meta.min_required_version || version).trim();
+  const minRequiredVersion = assertSemver(
+    firstFilled(
+      options.minRequiredVersion,
+      meta.minRequiredVersion,
+      meta.min_required_version,
+      options.shellMinVersion,
+      DEFAULT_SHELL_MIN_VERSION,
+    ),
+    "minRequiredVersion",
+  );
   const zipSha256 = String(meta.zipSha256 || meta.zip_sha256 || "").trim();
   const sizeBytes = meta.sizeBytes ?? meta.size_bytes;
-  if (!extensionId) fail("release-meta.json 缺少 extensionId");
+  if (!extensionId) fail(`${sourceLabel} 缺少 extensionId`);
   assertSemver(version, "shell version");
-  assertSemver(minRequiredVersion, "minRequiredVersion");
-  if (!/^[0-9a-fA-F]{64}$/.test(zipSha256)) fail("release-meta.json 的 zipSha256 必须是 64 位十六进制");
+  if (!/^[0-9a-fA-F]{64}$/.test(zipSha256)) fail(`${sourceLabel} 的 zipSha256 必须是 64 位十六进制`);
   if (typeof sizeBytes !== "number" || !Number.isInteger(sizeBytes) || sizeBytes < 0) {
-    fail("release-meta.json 的 sizeBytes 必须是非负整数");
+    fail(`${sourceLabel} 的 sizeBytes 必须是非负整数`);
   }
   const body = {
     channel,
@@ -578,13 +672,97 @@ function shellBodyFromMeta(meta, options) {
     zipSha256: zipSha256.toLowerCase(),
     sizeBytes,
   };
-  const downloadUrl = meta.downloadUrl || meta.download_url;
-  if (downloadUrl) body.downloadUrl = String(downloadUrl);
+  const downloadUrl = resolveShellDownloadUrl(meta, options, uploaded);
+  if (downloadUrl) body.downloadUrl = downloadUrl;
   const schemaMax = meta.maxSchemaVersion ?? meta.schemaMax ?? meta.schema_max;
   if (schemaMax != null) body.maxSchemaVersion = schemaMax;
-  if (meta.changelog) body.changelog = String(meta.changelog);
+  const changelog = options.changelog != null ? options.changelog : meta.changelog;
+  if (changelog != null && String(changelog).trim()) body.changelog = String(changelog).trim();
   if (Array.isArray(meta.allowedActions)) body.allowedActions = meta.allowedActions;
   return body;
+}
+
+function assertUploadedShaMatchesMeta(uploaded, meta) {
+  const uploadedSha = String(uploaded?.zipSha256 || uploaded?.zip_sha256 || "").trim().toLowerCase();
+  const metaSha = String(meta?.zipSha256 || meta?.zip_sha256 || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(uploadedSha) || uploadedSha !== metaSha) {
+    fail(`上传 ZIP 的 zipSha256 与 release-meta.json 不一致: ${uploadedSha || "(空)"} != ${metaSha || "(空)"}`);
+  }
+}
+
+async function uploadShellZip(client, options) {
+  const zipPath = String(options.uploadZip);
+  let bytes;
+  try {
+    bytes = await readFile(zipPath);
+  } catch (error) {
+    fail(`无法读取壳 ZIP ${zipPath}: ${error.message}`);
+  }
+  const fileName = basename(zipPath);
+  return client.request("POST", "/api/ops/pagelens-flows/shells/upload", bytes, {
+    rawBody: true,
+    contentType: "application/zip",
+    headers: { "x-file-name": encodeURIComponent(fileName) },
+  });
+}
+
+function shellResult(saved, body, uploaded) {
+  return {
+    registered: true,
+    id: saved?.id ?? null,
+    extensionId: body.extensionId,
+    version: body.version,
+    minRequiredVersion: body.minRequiredVersion,
+    downloadUrl: body.downloadUrl || null,
+    uploaded: Boolean(uploaded),
+  };
+}
+
+async function uploadAndRegisterShell(client, options, shellMeta) {
+  const uploaded = options.uploadZip ? await uploadShellZip(client, options) : null;
+  if (options.uploadZip && !isPlainObject(uploaded)) fail("壳上传响应无效");
+  if (shellMeta && uploaded) assertUploadedShaMatchesMeta(uploaded, shellMeta);
+  let body;
+  if (shellMeta) {
+    body = shellBodyFromMeta(shellMeta, options, uploaded);
+  } else if (uploaded) {
+    body = shellBodyFromMeta({
+      channel: options.channel,
+      extensionId: uploaded.extensionId || uploaded.extension_id,
+      version: uploaded.version,
+      zipSha256: uploaded.zipSha256 || uploaded.zip_sha256,
+      sizeBytes: uploaded.sizeBytes ?? uploaded.size_bytes,
+      downloadUrl: uploaded.downloadUrl || uploaded.download_url,
+    }, options, uploaded, "壳上传响应");
+  } else {
+    return null;
+  }
+  const saved = await client.request("POST", "/api/ops/pagelens-flows/shells", body);
+  return shellResult(saved, body, uploaded);
+}
+
+function planShell(options, shellMeta) {
+  if (!shellMeta && !options.uploadZip) return null;
+  const plan = { registered: false, dryRun: true };
+  if (options.uploadZip) {
+    plan.uploadZip = options.uploadZip;
+    plan.uploadSkipped = true;
+  }
+  if (shellMeta) {
+    const body = shellBodyFromMeta(shellMeta, options);
+    plan.body = body;
+    plan.extensionId = body.extensionId;
+    plan.version = body.version;
+    plan.minRequiredVersion = body.minRequiredVersion;
+    if (body.downloadUrl) plan.downloadUrl = body.downloadUrl;
+    if (body.changelog) plan.changelog = body.changelog;
+  } else {
+    plan.autoRegister = true;
+    plan.minRequiredVersion = options.minRequiredVersion || options.shellMinVersion || DEFAULT_SHELL_MIN_VERSION;
+    if (options.downloadUrl) plan.downloadUrl = options.downloadUrl;
+    if (options.changelog && String(options.changelog).trim()) plan.changelog = String(options.changelog).trim();
+  }
+  return plan;
 }
 
 function plannedEntry(flow, version) {
@@ -617,7 +795,7 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
       channel: options.channel,
       version: options.version,
       rollout: options.rollout,
-      shell: shellMeta ? { registered: false, dryRun: true } : null,
+      shell: planShell(options, shellMeta),
     };
   }
 
@@ -741,10 +919,8 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
     }
 
     let shell = null;
-    if (shellMeta) {
-      const body = shellBodyFromMeta(shellMeta, options);
-      const saved = await client.request("POST", "/api/ops/pagelens-flows/shells", body);
-      shell = { registered: true, id: saved?.id ?? null, extensionId: body.extensionId, version: body.version };
+    if (shellMeta || options.uploadZip) {
+      shell = await uploadAndRegisterShell(client, options, shellMeta);
     }
 
     const keyRows = await client.request("GET", "/api/ops/pagelens-flows/signing-keys");
@@ -764,7 +940,7 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
   }
 }
 
-const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-url <url> (--token <x-internal-token> | --cookie <cookie>) [选项]
+export const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-url <url> (--token <x-internal-token> | --cookie <cookie>) [选项]
 
 把 catalog.js 中的全部工作流（含 daily-operations，共 19 个）幂等同步到 ai-agent-node。
 
@@ -773,15 +949,23 @@ const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-url <url>
   --insecure                   跳过自签 TLS 证书校验
   --only-flows a,b             只同步列出的 flowId
   --version 1.0.0              声明式版本，默认 1.0.0
-  --shell-min-version 0.12.0   最低壳版本，默认 0.12.0
+  --shell-min-version 0.12.0   声明式发布要求的最低壳版本，默认 0.12.0
+  --min-required-version <semver>
+                               壳强升下限。优先级：该参数 > release-meta.minRequiredVersion > --shell-min-version。
+                               缺省不用壳自身版本，新壳登记默认为可选升级
+  --download-url <url>         壳下载地址：http(s) 或 /api/pagelens/flows/shells/<64位hex>.zip
+  --changelog <text>           壳更新说明，覆盖 release-meta.changelog
   --channel prod               dev 或 prod，默认 prod
   --rollout 100                prod 放量百分比，默认 100
   --grant-scope tenant:user:identify:edition
                                可重复。identify 为 0 或 1
   --max-channel prod           授权最高通道，默认 prod
   --xhs-params-cap <json>      xhs-lead-discovery 的 paramsCap
+  --upload-zip <zipPath>       上传本地 ZIP 到 /api/ops/pagelens-flows/shells/upload 并登记壳。
+                               可单独使用；与 --register-shell 同用时核对 zipSha256，并用返回的 downloadUrl
   --register-shell <release-meta.json>
-  --dry-run                    只生成计划，不访问写接口
+                               按 release-meta.json 登记壳
+  --dry-run                    只生成计划，不访问写接口，也不上传 ZIP
 `;
 
 function isDirectRun() {

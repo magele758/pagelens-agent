@@ -400,6 +400,76 @@ test("fetchCatalog normalizes ai-agent-node shellUpdate fields and drops non-htt
   assert.equal(forced.shellUpdate.downloadUrl, "");
 });
 
+test("fetchCatalog resolves a hosted shell ZIP against baseUrl and rejects other relative URLs", async () => {
+  const sha = "ab".repeat(32);
+  const root = await makeSigner("k1");
+  let downloadUrl = `/api/pagelens/flows/shells/${sha}.zip`;
+  const { client } = createHarness({
+    config: enabledConfig(root, { baseUrl: `${BASE}/` }),
+    shellVersion: "0.12.1",
+    routes: () => ({
+      ok: true,
+      serverTime: SERVER_TIME,
+      shellUpdate: {
+        latestVersion: "0.12.2",
+        downloadUrl,
+        zipSha256: sha.toUpperCase(),
+        changelog: "托管 ZIP",
+      },
+      flows: [],
+    }),
+  });
+
+  const hosted = await client.fetchCatalog();
+  assert.equal(hosted.shellUpdate.downloadUrl, `${BASE}/api/pagelens/flows/shells/${sha}.zip`);
+  assert.equal(hosted.shellUpdate.zipSha256, sha);
+
+  downloadUrl = "/evil";
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = `//evil.example/api/pagelens/flows/shells/${sha}.zip`;
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = "data:text/plain,zip";
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = `/api/pagelens/flows/shells/${sha.toUpperCase()}.zip`;
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+});
+
+test("prepareFlowExecution resolves a hosted shell ZIP against config.baseUrl", async () => {
+  const sha = "cd".repeat(32);
+  const root = await makeSigner("k1");
+  let downloadUrl = `/api/pagelens/flows/shells/${sha}.zip`;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      assert.equal(route, "resolve");
+      return {
+        ok: true,
+        server_time: SERVER_TIME,
+        shell_update: {
+          latest: "0.13.0",
+          required: true,
+          download_url: downloadUrl,
+          zip_sha256: sha.toUpperCase(),
+        },
+        flows: [{ flow_id: FLOW_ID, decision: "deny_shell_too_old" }],
+      };
+    },
+  });
+
+  const hosted = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(hosted.shellUpdate.downloadUrl, `${BASE}/api/pagelens/flows/shells/${sha}.zip`);
+  assert.equal(hosted.shellUpdate.zipSha256, sha);
+
+  downloadUrl = "/evil";
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).shellUpdate.downloadUrl, "");
+
+  downloadUrl = "//evil.example/shell.zip";
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).shellUpdate.downloadUrl, "");
+});
+
 test("writes fail closed while a cache_ttl read survives a short outage", async () => {
   const root = await makeSigner("k1");
   const pack = await signedRelease(root, flowBody());

@@ -2,8 +2,9 @@
  * 远程工作流 Ed25519 验签与防重放 / 防回滚。
  *
  * 签名正文只使用 contract.buildReleaseSignatureMessage（camelCase 规范 JSON）。
- * serial / rollbackEpoch 不在签名里，不能用来放行更低的 SemVer。
- * 已接受版本只增不减；同一版本只接受同一 contentSha256 与同一签名。
+ * serial / rollbackEpoch 不在签名里。更低的 SemVer 只有在 rollbackEpoch 与 serial
+ * 都严格大于已接受记录时才允许安全回退；更旧的 rollbackEpoch 视为重放。
+ * 同一版本只接受同一 contentSha256 与同一签名。
  */
 
 import {
@@ -260,24 +261,31 @@ export function judgeReplayAndRollback(prior, next) {
   if (!signature) return fail("bad_signature", "缺少签名");
   const serial = readCounter(next?.serial);
   if (serial == null) return fail("missing_serial", "决定缺少单调序号");
-  if (!prior) return { ok: true, idempotent: false, serial, version, contentSha256, signature };
+  const rollbackEpoch = readCounter(next?.rollbackEpoch) ?? 0;
+  const accepted = { ok: true, idempotent: false, serial, version, contentSha256, signature, rollbackEpoch };
+  if (!prior) return accepted;
 
   const priorHash = normalizeSha256(prior.contentSha256);
   const priorSignature = String(prior.signature || "");
   const priorSerial = readCounter(prior.serial);
+  const priorEpoch = readCounter(prior?.rollbackEpoch) ?? 0;
   if (!parseSemver(prior.version) || priorSerial == null || !priorHash || !priorSignature) {
     return fail("replay", "本地决定记录损坏");
   }
-  if (compareSemver(version, prior.version) < 0) return fail("rollback", "版本低于已接受版本");
+  if (rollbackEpoch < priorEpoch) return fail("replay", "旧回滚代际被重放");
+  if (compareSemver(version, prior.version) < 0) {
+    if (rollbackEpoch > priorEpoch && serial > priorSerial) return accepted;
+    return fail("rollback", "版本低于已接受版本");
+  }
   if (serial < priorSerial) return fail("replay", "旧决定被重放");
   const sameBody = version === prior.version && contentSha256 === priorHash && signature === priorSignature;
   if (serial === priorSerial) {
     return sameBody
-      ? { ok: true, idempotent: true, serial, version, contentSha256, signature }
+      ? { ...accepted, idempotent: true }
       : fail("replay", "同一序号对应了不同签名内容");
   }
   if (version === prior.version && contentSha256 !== priorHash) return fail("replay", "同一版本的内容不可变");
-  return { ok: true, idempotent: false, serial, version, contentSha256, signature };
+  return accepted;
 }
 
 async function importEd25519Spki(spkiBytes) {
@@ -403,6 +411,7 @@ export async function verifyRelease(input = {}) {
     contentSha256: claimedHash,
     signature: decisionSignature,
     serial: envelope.serial,
+    rollbackEpoch: envelope.rollbackEpoch,
   });
   if (!judged.ok) return judged;
 
