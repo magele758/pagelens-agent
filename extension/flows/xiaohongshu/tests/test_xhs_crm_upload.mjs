@@ -175,13 +175,51 @@ describe("resolveCrmBaseUrl", () => {
     assert.equal(alias.baseUrl, "https://locked.example/node");
   });
 
-  test("uses flow release, then the saved URL, then the provider", async () => {
-    const released = await resolveCrmBaseUrl({
-      flowReleaseStatus: { lockedByPackagedDefaults: false, baseUrl: "https://flow.example/node/" },
+  test("fails closed when an enterprise pack lock has an empty or invalid gateway URL", async () => {
+    const emptyLocked = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: true, baseUrl: "" },
       savedBaseUrl: "http://127.0.0.1:8811",
       settings,
     });
+    assert.deepEqual(emptyLocked, {
+      baseUrl: "",
+      source: "flow-release-locked",
+      locked: true,
+    });
+
+    const invalidLocked = await resolveCrmBaseUrl({
+      flowReleaseStatus: { locked: true, baseUrl: "javascript:alert(1)" },
+      savedBaseUrl: "http://127.0.0.1:8811",
+      settings,
+    });
+    assert.deepEqual(invalidLocked, {
+      baseUrl: "",
+      source: "flow-release-locked",
+      locked: true,
+    });
+  });
+
+  test("prefers saved URL over unlocked flow release, ignores disabled flow release, then falls back to provider", async () => {
+    const savedOverUnlocked = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: false, enabled: true, baseUrl: "https://flow.example/node/" },
+      savedBaseUrl: "http://127.0.0.1:8811/",
+      settings,
+    });
+    assert.deepEqual(savedOverUnlocked, { baseUrl: "http://127.0.0.1:8811", source: "saved", locked: false });
+
+    const released = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: false, enabled: true, baseUrl: "https://flow.example/node/" },
+      savedBaseUrl: "",
+      settings,
+    });
     assert.deepEqual(released, { baseUrl: "https://flow.example/node", source: "flow-release", locked: false });
+
+    const disabledFlowRelease = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: false, enabled: false, baseUrl: "https://stale.example/node/" },
+      savedBaseUrl: "",
+      settings,
+    });
+    assert.deepEqual(disabledFlowRelease, { baseUrl: "http://10.0.0.9:8811", source: "provider", locked: false });
 
     const saved = await resolveCrmBaseUrl({ savedBaseUrl: "http://127.0.0.1:8811/", settings });
     assert.deepEqual(saved, { baseUrl: "http://127.0.0.1:8811", source: "saved", locked: false });
@@ -237,9 +275,11 @@ describe("selectValuableLeads", () => {
 });
 
 describe("buildCrmImportPayload", () => {
-  test("matches the import contract and attaches outreach by user id", () => {
+  test("matches the import contract and normalizes outreach records including legacy numeric timestamps and prototype keys", () => {
     const source = report([
-      lead("u1", { tier: "high", intentScore: 91, painPoint: "晒黑", matchReason: "在问链接" }),
+      lead("u1", { tier: "high", intentScore: 91, painPoint: "晒黑", matchReason: "在问链接", commentTime: " 昨天 12:30 " }),
+      lead("u2", { tier: "medium", intentScore: 60 }),
+      lead("toString", { tier: "high", intentScore: 80 }),
     ]);
     const payload = buildCrmImportPayload({
       report: source,
@@ -247,7 +287,15 @@ describe("buildCrmImportPayload", () => {
       deviceId: " device-7 ",
       ledger: {
         reachedUsers: {
-          u1: { userId: "u1", lastChannel: "comment_reply", realTouch: false, lastAt: 10 },
+          u1: {
+            userId: "u1",
+            lastStatus: "sent",
+            lastChannel: "comment_reply",
+            lastMode: "live_send",
+            realTouch: true,
+            lastAt: 1712345678901,
+          },
+          u2: 1712345000000,
         },
       },
     });
@@ -256,15 +304,23 @@ describe("buildCrmImportPayload", () => {
     assert.equal(payload.marketingGoal, source.marketingGoal);
     assert.deepEqual(payload.keywords, ["防晒", "敏感肌"]);
     assert.equal(payload.marketSummary.overview, "夏天防晒需求集中");
-    assert.equal(payload.leads.length, 1);
+    assert.equal(payload.leads.length, 3);
     assert.equal(payload.leads[0].userId, "u1");
     assert.equal(payload.leads[0].painPoint, "晒黑");
+    assert.equal(payload.leads[0].commentTime, "昨天 12:30");
     assert.deepEqual(payload.leads[0].outreach, {
-      userId: "u1",
-      lastChannel: "comment_reply",
-      realTouch: false,
-      lastAt: 10,
+      status: "sent",
+      channel: "comment_reply",
+      mode: "live_send",
+      lastAt: 1712345678901,
     });
+    assert.deepEqual(payload.leads[1].outreach, {
+      status: "sent",
+      channel: null,
+      mode: "live_send",
+      lastAt: 1712345000000,
+    });
+    assert.equal(payload.leads[2].outreach, null);
   });
 });
 
@@ -381,7 +437,7 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(calls[0].body.source, "pagelens_xhs");
     assert.equal(calls[0].body.deviceId, "device-9");
     assert.deepEqual(calls[0].body.leads.map(item => item.userId), ["u1", "u3"]);
-    assert.deepEqual(calls[0].body.leads[0].outreach, { lastAt: 5, channel: "dm" });
+    assert.deepEqual(calls[0].body.leads[0].outreach, { status: null, channel: "dm", mode: null, lastAt: 5 });
     assert.equal(calls[0].body.leads[1].outreach, null);
 
     assert.equal(result.ok, true);
@@ -642,6 +698,71 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(result.code, "http_error");
     assert.equal(result.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
     assert.equal(result.items[0].crmLeadId, "crm-0");
+  });
+
+  test("rejects HTTP 200 HTML/non-JSON responses and { ok: false } envelopes", async () => {
+    const html = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<!doctype html><html><body>SSO Login</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+    });
+    assert.equal(html.ok, false);
+    assert.equal(html.code, "http_error");
+    assert.match(html.message, /非 JSON/);
+
+    const failedEnvelope = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ ok: false, error: "INVALID_IMPORT", message: "批次拒绝" }, 200),
+    });
+    assert.equal(failedEnvelope.ok, false);
+    assert.equal(failedEnvelope.code, "http_error");
+    assert.equal(failedEnvelope.message, "批次拒绝");
+
+    const okEnvelope = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        ok: true,
+        data: {
+          batchId: "b-real",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ index: 0, dedupeKey: "uid:u1", leadId: "crm-real-1", action: "created" }],
+        },
+      }, 200),
+    });
+    assert.equal(okEnvelope.ok, true);
+    assert.equal(okEnvelope.batchId, "b-real");
+    assert.deepEqual(okEnvelope.syncedIndices, [0]);
+    assert.equal(okEnvelope.items[0].crmLeadId, "crm-real-1");
+  });
+
+  test("returns aborted when aborted during response body read", async () => {
+    const controller = new AbortController();
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      signal: controller.signal,
+      requestPermission: () => true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async text() {
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "aborted");
   });
 
   test("stops before the request when the signal is already aborted", async () => {

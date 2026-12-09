@@ -595,6 +595,7 @@ test("CRM upload counts valuable leads, switches with the selection, and opens t
   assert.equal(uploads[0].baseUrl, "http://127.0.0.1:8811");
   assert.equal(uploads[0].flowReleaseStatus.baseUrl, "http://127.0.0.1:8811");
   await t.waitFor(() => assert.equal(byId("lead-list").querySelector(".xhs-crm-badge")?.textContent, "已入 CRM"));
+  await t.waitFor(() => assert.equal(button.disabled, false));
   assert.equal(byId("status").hasAttribute("data-error"), false);
   byId("lead-select-2").click();
   assert.equal(button.textContent, "上传有价值用户到 CRM (2)");
@@ -809,4 +810,72 @@ test("stamps and saves already-synced leads when a multi-batch CRM upload partia
   assert.equal(source.leads[1].crmSyncedAt, undefined);
   assert.equal(saved.length, 1);
   assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1);
+});
+
+test("disables CRM URL inputs during restore, guards javascript: links, and keeps upload disabled until saveReport finishes", async t => {
+  const { byId } = mount(t);
+  let releaseRestore;
+  let releaseSave;
+  const restoreGate = new Promise(resolve => { releaseRestore = resolve; });
+  const saveGate = new Promise(resolve => { releaseSave = resolve; });
+  const { open } = bindCrmPanel({
+    loadReport: async () => {
+      await restoreGate;
+      return cloneReport({ ok: true, scannedNotes: 1, qualifiedNotes: 1, leads: [crmLeads[0]], warnings: [] });
+    },
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    saveReport: async value => { await saveGate; return value; },
+    uploadToCrm: async () => ({
+      ok: true,
+      created: 1,
+      updated: 0,
+      syncedIndices: [0],
+      items: [{ index: 0, crmLeadId: "crm-safe", action: "created" }],
+      crmUrl: "javascript:alert(1)",
+      baseUrl: "http://127.0.0.1:8811",
+    }),
+  });
+  const opening = open();
+  await t.waitFor(() => assert.ok(byId("crm-config-toggle")));
+  assert.equal(byId("crm-config-toggle").disabled, true);
+  assert.equal(byId("crm-base-url").disabled, true);
+  assert.equal(byId("crm-save-url").disabled, true);
+  releaseRestore();
+  await opening;
+  assert.equal(byId("crm-config-toggle").disabled, false);
+
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1));
+  assert.equal(byId("upload-crm").disabled, true);
+  assert.equal(byId("open-crm").href, "http://127.0.0.1:8811/ai-agent-web/crm");
+  releaseSave();
+  await t.waitFor(() => assert.equal(byId("upload-crm").disabled, false));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+});
+
+test("user-aborted CRM upload with partial sync does not set data-error", async t => {
+  const { byId } = mount(t);
+  let signal;
+  const { source, open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async request => {
+      ({ signal } = request);
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return {
+        ok: false,
+        code: "aborted",
+        syncedIndices: [0],
+        items: [{ index: 0, crmLeadId: "crm-aborted-0", action: "created" }],
+        baseUrl: "http://127.0.0.1:8811",
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+      };
+    },
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.ok(signal));
+  byId("stop").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /已停止，已同步前 1 位/u));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(source.leads[0].crmLeadId, "crm-aborted-0");
 });

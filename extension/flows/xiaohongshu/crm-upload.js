@@ -135,14 +135,14 @@ function packagedLock(flowReleaseStatus) {
 
 export async function resolveCrmBaseUrl({ flowReleaseStatus, savedBaseUrl, settings } = {}) {
   const lockedBase = normalizeCrmBaseUrl(flowReleaseStatus?.baseUrl);
-  if (packagedLock(flowReleaseStatus) && lockedBase) {
+  if (packagedLock(flowReleaseStatus)) {
     return { baseUrl: lockedBase, source: "flow-release-locked", locked: true };
-  }
-  if (lockedBase) {
-    return { baseUrl: lockedBase, source: "flow-release", locked: false };
   }
   const saved = normalizeCrmBaseUrl(savedBaseUrl);
   if (saved) return { baseUrl: saved, source: "saved", locked: false };
+  if (flowReleaseStatus?.enabled !== false && lockedBase) {
+    return { baseUrl: lockedBase, source: "flow-release", locked: false };
+  }
   const derived = normalizeCrmBaseUrl(deriveBaseUrlFromSettings(settings));
   if (derived) return { baseUrl: derived, source: "provider", locked: false };
   return { baseUrl: "", source: "none", locked: false };
@@ -271,14 +271,47 @@ function keywordList(raw) {
   return out;
 }
 
+function normalizeOutreachLastAt(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) {
+      const numeric = Number(trimmed);
+      return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  }
+  return null;
+}
+
+function cleanShortString(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
 function outreachFor(lead, ledger) {
   const userId = String(lead?.userId ?? "").trim();
   const reached = ledger?.reachedUsers;
   if (!userId || !reached || typeof reached !== "object" || Array.isArray(reached)) return null;
+  if (!Object.prototype.hasOwnProperty.call(reached, userId)) return null;
   const record = reached[userId];
   if (record == null) return null;
-  if (typeof record !== "object") return record;
-  return cloneData(record, null);
+  if (typeof record === "number") {
+    const lastAt = normalizeOutreachLastAt(record);
+    return lastAt == null ? null : { status: "sent", channel: null, mode: "live_send", lastAt };
+  }
+  if (typeof record !== "object" || Array.isArray(record)) return null;
+  const status = cleanShortString(record.status ?? record.lastStatus);
+  const channel = cleanShortString(record.channel ?? record.lastChannel);
+  const mode = cleanShortString(record.mode ?? record.lastMode);
+  const lastAt = normalizeOutreachLastAt(record.lastAt ?? record.at);
+  if (!status && !channel && !mode && lastAt == null) return null;
+  return { status, channel, mode, lastAt };
 }
 
 function leadRecord(lead, ledger) {
@@ -286,6 +319,11 @@ function leadRecord(lead, ledger) {
   const record = base && typeof base === "object" && !Array.isArray(base) ? base : {};
   delete record.outreach;
   const userId = String(lead?.userId ?? record.userId ?? "").trim();
+  if (typeof record.commentTime === "string") {
+    const trimmed = record.commentTime.trim();
+    if (trimmed) record.commentTime = trimmed;
+    else delete record.commentTime;
+  }
   return {
     ...record,
     userId,
@@ -579,6 +617,7 @@ export async function uploadXhsLeadsToCrm({
     }
     const status = Number(response?.status);
     const { text, json } = await readBody(response);
+    if (signal?.aborted) return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
     if (status === 401 || status === 403) {
       return fail("auth_required", textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。"), {
         status,
@@ -597,6 +636,22 @@ export async function uploadXhsLeadsToCrm({
     }
     if (!response?.ok) {
       return fail("http_error", textMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return fail("http_error", textMessage(null, text, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。"), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+      });
+    }
+    if (json.ok === false) {
+      return fail("http_error", textMessage(json, text, "CRM 上传失败。"), {
         status,
         crmUrl,
         baseUrl: cleanBase,

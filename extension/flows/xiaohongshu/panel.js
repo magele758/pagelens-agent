@@ -294,7 +294,7 @@ function connectPanel(deps, policy, scoring) {
     collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
     suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, saveReport, loadCrmBaseUrl, saveCrmBaseUrl, crm } = deps;
-  const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl } = crm;
+  const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl } = crm;
   const { panel: p, dialog } = panelMarkup(policy, scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
   const filter = p["intent-filter"];
@@ -355,7 +355,7 @@ function connectPanel(deps, policy, scoring) {
 
   function setCrmLink(url) {
     const link = p["open-crm"];
-    const href = typeof url === "string" ? url.trim() : "";
+    const href = normalizeCrmBaseUrl(url);
     if (!href) {
       link.hidden = true;
       link.removeAttribute("href");
@@ -486,11 +486,12 @@ function connectPanel(deps, policy, scoring) {
 
   function rememberCrmResult(result) {
     if (!result?.crmUrl && !result?.baseUrl) return;
-    const baseUrl = result.baseUrl || crmResolved.baseUrl;
+    const baseUrl = normalizeCrmBaseUrl(result.baseUrl) || crmResolved.baseUrl;
+    const crmUrl = normalizeCrmBaseUrl(result.crmUrl) || buildCrmPageUrl(baseUrl);
     crmResolved = {
       ...crmResolved,
       baseUrl,
-      crmUrl: result.crmUrl || buildCrmPageUrl(baseUrl),
+      crmUrl,
     };
     if (crmResolved.crmUrl) setCrmLink(crmResolved.crmUrl);
   }
@@ -521,6 +522,10 @@ function connectPanel(deps, policy, scoring) {
       }
     }
     if (!stillOpen(current)) return;
+    if (result?.code === "aborted") {
+      status(hasSynced ? `已停止，已同步前 ${result.syncedIndices.length} 位。` : "已停止。", false);
+      return;
+    }
     const partialPrefix = hasSynced ? `已同步前 ${result.syncedIndices.length} 位，` : "";
     if (result?.code === "missing_base_url") {
       revealCrmConfig();
@@ -556,10 +561,12 @@ function connectPanel(deps, policy, scoring) {
         storage,
         signal,
       }),
-      onResult(result) {
-        void finishCrmUpload(result, target, current).catch(error => {
+      async onResult(result) {
+        try {
+          await finishCrmUpload(result, target, current);
+        } catch (error) {
           if (stillOpen(current)) status(error?.message || "上传到 CRM 失败。", true);
-        });
+        }
       },
     });
   }
@@ -575,10 +582,10 @@ function connectPanel(deps, policy, scoring) {
     p["stop-outreach"].disabled = p.stop.disabled;
     for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
       p["include-authors"], p["intent-keywords"], p["policy-tier"], p.channel, toggle, p.templates,
-      p["crm-base-url"], p["crm-save-url"], p["crm-config-toggle"],
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
       input.disabled = busy;
     }
+    p["crm-base-url"].disabled = p["crm-save-url"].disabled = p["crm-config-toggle"].disabled = unavailable;
     filter.disabled = busy;
     p["marketing-goal"].disabled = unavailable;
     const hasVisible = visibleIndices().length > 0;
@@ -752,8 +759,10 @@ function connectPanel(deps, policy, scoring) {
       signal.throwIfAborted();
       const result = await action({ tab, signal, onProgress });
       if (!stillOpen(current)) return;
-      onResult(result);
-      if (signal.aborted) status("已停止。");
+      await onResult(result);
+      if (signal.aborted && stillOpen(current) && !(kind === "crm_upload" && result?.syncedIndices?.length)) {
+        status("已停止。");
+      }
     } catch (error) {
       if (!stillOpen(current)) return;
       if (signal.aborted) onPartial?.(error);
@@ -986,7 +995,7 @@ function connectPanel(deps, policy, scoring) {
     p["crm-config-toggle"].setAttribute("aria-expanded", String(open));
   });
   p["crm-save-url"].addEventListener("click", () => {
-    if (crmResolved.locked === true) return;
+    if (crmResolved.locked === true || working || restoring) return;
     const current = generation;
     const raw = p["crm-base-url"].value;
     void (async () => {
@@ -1007,6 +1016,12 @@ function connectPanel(deps, policy, scoring) {
       }
       await refreshCrmTarget(current);
       if (!stillOpen(current)) return;
+      if (crmResolved.locked === true) {
+        status(crmResolved.baseUrl
+          ? `当前为企业绑定网关 ${crmResolved.baseUrl}，无法修改 CRM 地址。`
+          : "暂时无法读取网关配置，未能确认 CRM 地址。", true);
+        return;
+      }
       status(`已保存 CRM 地址 ${crmResolved.baseUrl || saved}`);
     })();
   });
