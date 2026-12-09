@@ -62,6 +62,11 @@ function safeDownloadHref(raw) {
   }
 }
 
+function shellZipSha256(raw) {
+  const hex = String(raw || "").trim().toLowerCase();
+  return /^[0-9a-f]{64}$/.test(hex) ? hex : "";
+}
+
 export function formatShellUpdateNotice(shellUpdate, currentVersion = "") {
   if (!shellUpdate || typeof shellUpdate !== "object") return null;
   const required = shellUpdate.required === true || shellUpdate.forceUpgrade === true;
@@ -77,14 +82,18 @@ export function formatShellUpdateNotice(shellUpdate, currentVersion = "") {
         ? `发现插件新版本 ${latest}${current ? `（当前 ${current}）` : ""}`
         : "发现插件新版本");
   const changelog = String(shellUpdate.changelog || "").trim();
-  const notes = changelog || (required
+  const zipSha256 = shellZipSha256(shellUpdate.zipSha256 || shellUpdate.zip_sha256);
+  const notes = `${changelog || (required
     ? "当前插件版本低于服务端最低要求，升级新版 ZIP 包后即可恢复使用工作流。"
-    : "建议下载最新企业版 ZIP 包升级插件壳，工作流目录与规则已支持在线同步。");
+    : "建议下载最新企业版 ZIP 包升级插件壳，工作流目录与规则已支持在线同步。")}${
+    zipSha256 ? ` · ZIP SHA-256: ${zipSha256.slice(0, 12)}…` : ""
+  }`;
   return {
     required,
     latest,
     title,
     notes,
+    zipSha256,
     downloadUrl: safeDownloadHref(shellUpdate.downloadUrl || shellUpdate.download_url),
   };
 }
@@ -209,7 +218,9 @@ export function bindWorkflowCatalog(handlers) {
       if (updateLink) {
         updateLink.hidden = true;
         updateLink.removeAttribute("href");
+        updateLink.removeAttribute("title");
       }
+      if (updateNotes) updateNotes.removeAttribute("title");
       return;
     }
     updateBanner.hidden = false;
@@ -219,14 +230,19 @@ export function bindWorkflowCatalog(handlers) {
     if (updateNotes) {
       updateNotes.hidden = !notice.notes;
       updateNotes.textContent = notice.notes;
+      if (notice.zipSha256) updateNotes.title = notice.zipSha256;
+      else updateNotes.removeAttribute("title");
     }
     if (updateLink) {
       if (notice.downloadUrl) {
         updateLink.href = notice.downloadUrl;
         updateLink.hidden = false;
+        if (notice.zipSha256) updateLink.title = notice.zipSha256;
+        else updateLink.removeAttribute("title");
       } else {
         updateLink.hidden = true;
         updateLink.removeAttribute("href");
+        updateLink.removeAttribute("title");
       }
     }
   }

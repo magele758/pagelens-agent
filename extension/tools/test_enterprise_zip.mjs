@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { createServer } from "node:http";
 import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { crc32 } from "node:zlib";
+import { crc32, inflateRawSync } from "node:zlib";
 import {
   buildEnterpriseZip,
   chromeExtensionIdFromSha256,
@@ -53,12 +54,16 @@ function readZip(buf) {
     const localNameLen = buf.readUInt16LE(localOff + 26);
     const localExtraLen = buf.readUInt16LE(localOff + 28);
     const dataStart = localOff + 30 + localNameLen + localExtraLen;
-    const data = buf.subarray(dataStart, dataStart + compSize);
-    assert.equal(method, 0, `${name} 应为 STORE`);
+    assert.ok(method === 0 || method === 8, `${name} 压缩方法应为 STORE 或 DEFLATE`);
+    assert.equal(buf.readUInt16LE(localOff + 8), method, `${name} 本地压缩方法`);
+    const uncompSize = buf.readUInt32LE(cursor + 24);
+    let data = buf.subarray(dataStart, dataStart + compSize);
+    if (method === 8) data = inflateRawSync(data);
+    assert.equal(data.length, uncompSize, `${name} 解压长度`);
     assert.equal(crc32(data) >>> 0, crc, `${name} CRC`);
     assert.equal(buf.readUInt16LE(localOff + 10), 0, "固定 DOS 时间");
     assert.equal(buf.readUInt16LE(localOff + 12), 0x21, "固定 DOS 日期");
-    entries.push({ name, data });
+    entries.push({ name, data, method });
     cursor += 46 + nameLen + extraLen + commentLen;
   }
   return entries;
@@ -118,6 +123,36 @@ function assertUnpackedMatchesZip(unpackedDir, entries) {
   for (const item of entries) {
     assert.equal(files.get(item.name).equals(item.data), true, item.name);
   }
+}
+
+function runBuilder(args, options = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [builderScript, ...args], {
+      env: options.env || process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stdout = [];
+    const stderr = [];
+    child.stdout.on("data", (chunk) => stdout.push(chunk));
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.on("error", reject);
+    child.on("close", (code) => {
+      const result = {
+        code,
+        stdout: Buffer.concat(stdout).toString("utf8"),
+        stderr: Buffer.concat(stderr).toString("utf8"),
+      };
+      if (code === 0) {
+        resolve(result);
+        return;
+      }
+      const error = new Error(result.stderr || `builder exited ${code}`);
+      error.stderr = result.stderr;
+      error.stdout = result.stdout;
+      error.status = code;
+      reject(error);
+    });
+  });
 }
 
 function forbidden(name) {
@@ -248,7 +283,8 @@ test("夹具包可复现，并且不带测试文件", async () => {
     assert.equal(zipA.includes(Buffer.from("MAP_SHOULD_NOT_SHIP")), false);
     assert.equal(zipA.includes(Buffer.from("LOCAL_DEV_SHOULD_NOT_SHIP")), false);
     assert.equal(zipA.includes(Buffer.from("DS_STORE_SHOULD_NOT_SHIP")), false);
-    assert.equal(zipA.includes(Buffer.from("KEEP_ME_IN_ENTERPRISE_ZIP")), true);
+    assert.equal(entry(entries, "keep.txt").data.includes(Buffer.from("KEEP_ME_IN_ENTERPRISE_ZIP")), true);
+    assert.equal(entry(entries, "sw.js").data.includes(Buffer.from("KEEP_ME_IN_ENTERPRISE_ZIP")), true);
     const manifest = JSON.parse(entry(entries, "manifest.json").data.toString("utf8"));
     assert.equal(manifest.key, MANIFEST_KEY);
     assert.equal(manifest.incognito, "not_allowed");
@@ -447,11 +483,14 @@ test("CLI --base-url 与 --unpacked-dir 产出相同的无端口权限", () => {
       "--device-id", "device-cli",
       "--account-slot", "slot-cli",
     ], { stdio: "pipe" });
-    const entries = readZip(readFileSync(join(out, "pagelens-enterprise-enterprise-0.13.3.zip")));
+    const entries = readZip(readFileSync(join(out, "pagelens-enterprise-prod-0.13.3.zip")));
     const manifest = JSON.parse(entry(entries, "manifest.json").data.toString("utf8"));
     assert.deepEqual(manifest.host_permissions, [GATEWAY_HOST_PERMISSION]);
     assert.equal(manifest.host_permissions.some((item) => item.includes(":21006")), false);
     const defaults = JSON.parse(entry(entries, "flow-release-defaults.json").data.toString("utf8"));
+    assert.equal(defaults.channel, "prod");
+    const meta = JSON.parse(readFileSync(join(out, "release-meta.json"), "utf8"));
+    assert.equal(meta.channel, "prod");
     assert.equal(defaults.baseUrl, GATEWAY_BASE_URL);
     assert.equal(defaults.deviceId, "device-cli");
     assert.equal(defaults.accountSlot, "slot-cli");
@@ -494,5 +533,330 @@ test("企业打包剔除本机开发文件（local-settings.json、apply-local.h
     rmSync(root, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
     rmSync(unpackedParent, { recursive: true, force: true });
+  }
+});
+
+test("默认 channel 是 prod，显式 dev 仍然可用", async () => {
+  const root = writeFixture();
+  const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-channel-"));
+  try {
+    const prod = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: out,
+      manifestKey: MANIFEST_KEY,
+      flowReleaseBaseUrl: GATEWAY_BASE_URL,
+    });
+    assert.equal(prod.channel, "prod");
+    assert.equal(prod.fileName, "pagelens-enterprise-prod-0.12.1.zip");
+    const prodDefaults = JSON.parse(entry(readZip(readFileSync(prod.zipPath)), "flow-release-defaults.json").data.toString("utf8"));
+    assert.equal(prodDefaults.channel, "prod");
+    const dev = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: join(out, "dev"),
+      manifestKey: MANIFEST_KEY,
+      channel: "dev",
+    });
+    assert.equal(dev.channel, "dev");
+    assert.equal(dev.fileName, "pagelens-enterprise-dev-0.12.1.zip");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("PAGELENS_MANIFEST_KEY 在未传 --manifest-key 时兜底，显式参数优先", async () => {
+  const root = writeFixture();
+  const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-envkey-"));
+  const previous = process.env.PAGELENS_MANIFEST_KEY;
+  const otherKey = "MCowBQYDK2VwAyEA7f3kQ2m0m9o1p2q3r4s5t6u7v8w9x0y1z2A3B4C5D=";
+  try {
+    delete process.env.PAGELENS_MANIFEST_KEY;
+    await assert.rejects(
+      () => buildEnterpriseZip({ rootDir: root, outDir: out }),
+      /manifestKey/,
+    );
+    const envWithoutKey = { ...process.env };
+    delete envWithoutKey.PAGELENS_MANIFEST_KEY;
+    assert.throws(
+      () => execFileSync(process.execPath, [builderScript, "--root", root, "--out", out], { env: envWithoutKey, stdio: "pipe" }),
+      (error) => {
+        assert.match(String(error.stderr), /manifestKey/);
+        return true;
+      },
+    );
+    process.env.PAGELENS_MANIFEST_KEY = MANIFEST_KEY;
+    const fromEnv = await buildEnterpriseZip({ rootDir: root, outDir: out, versionOverride: "0.13.5" });
+    const envManifest = JSON.parse(entry(readZip(readFileSync(fromEnv.zipPath)), "manifest.json").data.toString("utf8"));
+    assert.equal(envManifest.key, MANIFEST_KEY);
+    execFileSync(process.execPath, [
+      builderScript,
+      "--root", root,
+      "--out", join(out, "cli"),
+      "--version", "0.13.6",
+    ], {
+      env: { ...process.env, PAGELENS_MANIFEST_KEY: MANIFEST_KEY },
+      stdio: "pipe",
+    });
+    const cliManifest = JSON.parse(entry(
+      readZip(readFileSync(join(out, "cli", "pagelens-enterprise-prod-0.13.6.zip"))),
+      "manifest.json",
+    ).data.toString("utf8"));
+    assert.equal(cliManifest.key, MANIFEST_KEY);
+    process.env.PAGELENS_MANIFEST_KEY = otherKey;
+    const explicit = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: join(out, "explicit"),
+      manifestKey: MANIFEST_KEY,
+      versionOverride: "0.13.7",
+    });
+    const explicitManifest = JSON.parse(entry(readZip(readFileSync(explicit.zipPath)), "manifest.json").data.toString("utf8"));
+    assert.equal(explicitManifest.key, MANIFEST_KEY);
+  } finally {
+    if (previous == null) delete process.env.PAGELENS_MANIFEST_KEY;
+    else process.env.PAGELENS_MANIFEST_KEY = previous;
+    rmSync(root, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("--fetch-keys 以 POST 拉取活跃公钥，过滤 revoked，并允许显式公钥补充", async () => {
+  const root = writeFixture();
+  const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-fetch-"));
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    if (url.includes("/unauthorized/")) {
+      return { status: 401, ok: false, async json() { return { ok: false }; } };
+    }
+    return {
+      status: 200,
+      ok: true,
+      async json() {
+        return {
+          keys: [
+            { keyId: "k-active", publicKey: "PUB_ACTIVE", status: "active" },
+            { keyId: "k-revoked", publicKey: "PUB_REVOKED", status: "revoked" },
+            { keyId: "k-num", publicKey: "PUB_NUM", status: 3 },
+            { keyId: "k-enabled", publicKey: "PUB_ENABLED", status: "enabled" },
+          ],
+        };
+      },
+    };
+  };
+  try {
+    await assert.rejects(
+      () => buildEnterpriseZip({
+        rootDir: root,
+        outDir: out,
+        manifestKey: MANIFEST_KEY,
+        fetchKeys: true,
+        fetchImpl,
+      }),
+      /--fetch-keys 需要非空的 --base-url/,
+    );
+    assert.equal(calls.length, 0);
+    await assert.rejects(
+      () => buildEnterpriseZip({
+        rootDir: root,
+        outDir: out,
+        manifestKey: MANIFEST_KEY,
+        fetchKeys: true,
+        flowReleaseBaseUrl: "https://gateway.example.invalid/unauthorized",
+        fetchImpl,
+      }),
+      /未登录/,
+    );
+    const cookie = "session=pagelens-fetch-keys-secret";
+    const packed = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: out,
+      manifestKey: MANIFEST_KEY,
+      versionOverride: "0.13.8",
+      flowReleaseBaseUrl: `${GATEWAY_BASE_URL}/`,
+      fetchKeys: true,
+      cookie,
+      fetchImpl,
+      signingKeys: { "k-extra": "PUB_EXTRA" },
+    });
+    assert.equal(calls.length, 2);
+    const call = calls[1];
+    assert.equal(call.url, `${GATEWAY_BASE_URL}/api/pagelens/flows/keys`);
+    assert.equal(call.init.method, "POST");
+    assert.equal(call.init.headers.accept, "application/json");
+    assert.equal(call.init.headers["content-type"], "application/json");
+    assert.equal(call.init.headers.cookie, cookie);
+    assert.equal(call.init.body, "{}");
+    assert.deepEqual(JSON.parse(call.init.body), {});
+    assert.equal(call.init.redirect, "manual");
+    const defaults = JSON.parse(entry(readZip(readFileSync(packed.zipPath)), "flow-release-defaults.json").data.toString("utf8"));
+    assert.deepEqual(defaults.trustedPublicKeys, {
+      "k-active": "PUB_ACTIVE",
+      "k-enabled": "PUB_ENABLED",
+      "k-extra": "PUB_EXTRA",
+    });
+    const zipBytes = readFileSync(packed.zipPath);
+    assert.equal(zipBytes.includes(Buffer.from(cookie)), false);
+    assert.equal(zipBytes.includes(Buffer.from("PUB_REVOKED")), false);
+    assert.equal(zipBytes.includes(Buffer.from("PUB_NUM")), false);
+    await assert.rejects(
+      () => buildEnterpriseZip({
+        rootDir: root,
+        outDir: join(out, "empty"),
+        manifestKey: MANIFEST_KEY,
+        fetchKeys: true,
+        flowReleaseBaseUrl: GATEWAY_BASE_URL,
+        fetchImpl: async () => ({
+          status: 200,
+          ok: true,
+          async json() {
+            return { keys: [{ keyId: "k-revoked", publicKey: "PUB_REVOKED", status: "revoked" }] };
+          },
+        }),
+      }),
+      /没有可用的活跃签名公钥/,
+    );
+    const previousTls = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    try {
+      delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      await buildEnterpriseZip({
+        rootDir: root,
+        outDir: join(out, "insecure"),
+        manifestKey: MANIFEST_KEY,
+        insecure: true,
+      });
+      assert.equal(process.env.NODE_TLS_REJECT_UNAUTHORIZED, "0");
+    } finally {
+      if (previousTls == null) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previousTls;
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("CLI --fetch-keys 向网关 POST JSON，过滤 revoked，--insecure 只改当前进程", async () => {
+  const root = writeFixture();
+  const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-fetch-cli-"));
+  let seen = null;
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      seen = {
+        method: String(req.method || ""),
+        url: String(req.url || ""),
+        contentType: String(req.headers["content-type"] || ""),
+        accept: String(req.headers.accept || ""),
+        cookie: String(req.headers.cookie || ""),
+        body: Buffer.concat(chunks).toString("utf8"),
+      };
+      if (req.url === "/api/pagelens/flows/keys" && req.method === "POST") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({
+          keys: [
+            { keyId: "k-active", publicKey: "PUB_ACTIVE", status: "active" },
+            { keyId: "k-revoked", publicKey: "PUB_REVOKED", status: "revoked" },
+          ],
+        }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  try {
+    const denied = createServer((req, res) => {
+      res.writeHead(403, { "content-type": "application/json" });
+      res.end("{}");
+      req.resume();
+    });
+    await new Promise((resolve) => denied.listen(0, "127.0.0.1", resolve));
+    const deniedPort = denied.address().port;
+    try {
+      await assert.rejects(() => runBuilder([
+        "--root", root,
+        "--out", out,
+        "--manifest-key", MANIFEST_KEY,
+        "--base-url", `http://127.0.0.1:${deniedPort}`,
+        "--fetch-keys",
+      ]), (error) => {
+        assert.match(String(error.stderr), /未登录/);
+        return true;
+      });
+    } finally {
+      await new Promise((resolve) => denied.close(resolve));
+    }
+    await runBuilder([
+      "--root", root,
+      "--out", out,
+      "--manifest-key", MANIFEST_KEY,
+      "--version", "0.13.9",
+      "--base-url", `http://127.0.0.1:${port}`,
+      "--fetch-keys",
+      "--cookie", "session=demo",
+      "--signing-key", "k-extra=PUB_EXTRA",
+      "--insecure",
+    ]);
+    assert.equal(seen.method, "POST");
+    assert.equal(seen.url, "/api/pagelens/flows/keys");
+    assert.match(seen.contentType, /application\/json/i);
+    assert.match(seen.accept, /application\/json/i);
+    assert.equal(seen.cookie, "session=demo");
+    assert.deepEqual(JSON.parse(seen.body), {});
+    const defaults = JSON.parse(entry(
+      readZip(readFileSync(join(out, "pagelens-enterprise-prod-0.13.9.zip"))),
+      "flow-release-defaults.json",
+    ).data.toString("utf8"));
+    assert.deepEqual(defaults.trustedPublicKeys, {
+      "k-active": "PUB_ACTIVE",
+      "k-extra": "PUB_EXTRA",
+    });
+    assert.equal(readFileSync(join(out, "release-meta.json"), "utf8").includes("session=demo"), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    rmSync(root, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("确定性 DEFLATE 压缩后的 ZIP 可解压，且两次构建 SHA-256 一致", async () => {
+  const root = writeFixture();
+  writeFileSync(join(root, "extension", "repeat.txt"), `${"A".repeat(2000)}\n`);
+  const outA = mkdtempSync(join(tmpdir(), "pagelens-enterprise-deflate-a-"));
+  const outB = mkdtempSync(join(tmpdir(), "pagelens-enterprise-deflate-b-"));
+  try {
+    const first = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: outA,
+      manifestKey: MANIFEST_KEY,
+      versionOverride: "0.13.10",
+    });
+    const second = await buildEnterpriseZip({
+      rootDir: root,
+      outDir: outB,
+      manifestKey: MANIFEST_KEY,
+      versionOverride: "0.13.10",
+    });
+    const zipA = readFileSync(first.zipPath);
+    const zipB = readFileSync(second.zipPath);
+    const hashA = createHash("sha256").update(zipA).digest("hex");
+    const hashB = createHash("sha256").update(zipB).digest("hex");
+    assert.equal(hashA, hashB);
+    assert.equal(first.zipSha256, hashA);
+    assert.equal(zipA.equals(zipB), true);
+    const entries = readZip(zipA);
+    const repeated = entry(entries, "repeat.txt");
+    assert.equal(repeated.method, 8);
+    assert.equal(repeated.data.toString("utf8"), `${"A".repeat(2000)}\n`);
+    execFileSync("unzip", ["-tqq", first.zipPath], { stdio: "pipe" });
+    const listing = execFileSync("unzip", ["-p", first.zipPath, "repeat.txt"], { stdio: "pipe" });
+    assert.equal(listing.toString("utf8"), `${"A".repeat(2000)}\n`);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(outA, { recursive: true, force: true });
+    rmSync(outB, { recursive: true, force: true });
   }
 });

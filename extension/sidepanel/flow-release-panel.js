@@ -56,7 +56,7 @@ function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
   }
   if (!result || result.mode === "local") {
     return unlocked
-      ? "尚未连接公司网关。填写地址后点「授权并连接」。"
+      ? "尚未连接公司网关（本地调试模式，可直接运行 extension/ 本地工作流）。调通后填写地址点「授权并连接」切回远程验证。"
       : "当前为本地模式";
   }
   if (result.ok === false && result.message) return result.message;
@@ -128,6 +128,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
       if (updateLink) {
         updateLink.hidden = true;
         updateLink.removeAttribute("href");
+        updateLink.removeAttribute("title");
       }
       return;
     }
@@ -138,14 +139,19 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     if (updateNotes) {
       updateNotes.hidden = !notice.notes;
       updateNotes.textContent = notice.notes;
+      if (notice.zipSha256) updateNotes.title = notice.zipSha256;
+      else updateNotes.removeAttribute("title");
     }
     if (updateLink) {
       if (notice.downloadUrl) {
         updateLink.href = notice.downloadUrl;
         updateLink.hidden = false;
+        if (notice.zipSha256) updateLink.title = notice.zipSha256;
+        else updateLink.removeAttribute("title");
       } else {
         updateLink.hidden = true;
         updateLink.removeAttribute("href");
+        updateLink.removeAttribute("title");
       }
     }
   }

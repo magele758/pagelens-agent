@@ -143,9 +143,23 @@ function decisionMessage(decision, reason) {
   return DECISION_MESSAGES[decision] || "远程规则未允许本次操作。";
 }
 
-function sanitizeHttpUrl(raw) {
+const HOSTED_SHELL_ZIP = /^\/api\/pagelens\/flows\/shells\/[a-f0-9]{64}\.zip$/;
+
+function sanitizeHttpUrl(raw, baseUrl) {
   const value = textOf(raw);
   if (!value) return "";
+  if (value.startsWith("/")) {
+    if (!HOSTED_SHELL_ZIP.test(value)) return "";
+    const base = textOf(baseUrl).replace(/\/+$/, "");
+    if (!base) return "";
+    try {
+      const parsed = new URL(base);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
+    } catch {
+      return "";
+    }
+    return `${base}${value}`;
+  }
   try {
     const parsed = new URL(value);
     return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : "";
@@ -154,7 +168,7 @@ function sanitizeHttpUrl(raw) {
   }
 }
 
-export function normalizeShellUpdate(raw, currentVersion = "") {
+export function normalizeShellUpdate(raw, currentVersion = "", baseUrl = "") {
   if (!raw || typeof raw !== "object") return null;
   const latest = textOf(field(raw, "latestVersion", "latest_version", "latest"));
   const minRequired = textOf(field(raw, "minRequiredVersion", "min_required_version", "minRequired"));
@@ -164,7 +178,7 @@ export function normalizeShellUpdate(raw, currentVersion = "") {
     || raw.required === true
     || Boolean(current && minRequired && compareSemver(current, minRequired) < 0);
   const hasNewer = Boolean(current && latest && compareSemver(current, latest) < 0);
-  const downloadUrl = sanitizeHttpUrl(field(raw, "downloadUrl", "download_url"));
+  const downloadUrl = sanitizeHttpUrl(field(raw, "downloadUrl", "download_url"), baseUrl);
   const zipSha256 = textOf(field(raw, "zipSha256", "zip_sha256")).toLowerCase();
   const changelog = textOf(field(raw, "changelog", "notes"));
   if (!latest && !minRequired && !required && !downloadUrl && !changelog) return null;
@@ -566,7 +580,7 @@ export function createFlowReleaseClient(options = {}) {
       });
       const revokedSha256 = await rememberRevocations(json);
       const serverTime = field(json, "serverTime", "server_time") ?? null;
-      const shellUpdate = normalizeShellUpdate(field(json, "shellUpdate", "shell_update"), shell);
+      const shellUpdate = normalizeShellUpdate(field(json, "shellUpdate", "shell_update"), shell, config.baseUrl);
       const flows = (Array.isArray(json.flows) ? json.flows : []).map(normalizeCatalogFlow);
       return { mode: "remote", ok: json.ok !== false, flows, shellVersion: shell, shellUpdate, revokedSha256, serverTime };
     } catch (error) {
@@ -626,7 +640,7 @@ export function createFlowReleaseClient(options = {}) {
         }],
       });
       const serverTime = field(json, "serverTime", "server_time") ?? null;
-      const shellUpdate = normalizeShellUpdate(field(json, "shellUpdate", "shell_update"), shell);
+      const shellUpdate = normalizeShellUpdate(field(json, "shellUpdate", "shell_update"), shell, config.baseUrl);
       const flow = selectFlow(json, requestedFlow);
       const revokedSha256 = await rememberRevocations(json, flow);
       if (!flow) return denial("none", DECISION_MESSAGES.none, { shellUpdate, upgradeRequired: upgradeRequiredFor("none", shellUpdate) });
