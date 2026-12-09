@@ -175,7 +175,7 @@ test('login waits at the official prompt and rejects edits to the verified selle
   const pending = await call('list');
   assert.equal(pending.current.status, 'requires-action');
   assert.equal(pending.current.canOpenLoginWindow, true);
-  assert.equal(JSON.stringify(pending).includes('456'), false);
+  assert.doesNotMatch(JSON.stringify(pending), /"(?:tabId|windowId|loginTabId)"\s*:/u);
   settle();
   while (manager.isSwitching()) await new Promise(setImmediate);
   const complete = await call('list');
