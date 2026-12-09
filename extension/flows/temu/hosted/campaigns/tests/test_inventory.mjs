@@ -15,6 +15,129 @@ const rows = [
   { info: info("未发布", "3", "31", "未发布"), sku: "311", code: "UK-mug-5", price: "—" },
 ];
 
+for (const title of ["您的商品可调价提效", "商品降价弹窗", "商品提效，预计最高带来 <span>10%</span> 流量增长"]) {
+  const dom = new JSDOM(`<header inert><span class="account-info_mallInfo__X">Sample Shop A</span></header>
+    <div data-testid="beast-core-modal" role="dialog"><div>${title}</div>
+    <svg data-testid="beast-core-modal-icon-close" class="MDL_headerCloseIcon_demo"></svg>
+    <button type="button">关闭</button><button>确认提交</button><button>稍后再说</button>
+    <button type="button">放弃调整</button></div>`, { url: target, runScripts: "outside-only" });
+  try {
+    const { document } = dom.window;
+    document.querySelector("header span").getClientRects = () => [{}];
+    const modal = document.querySelector('[role="dialog"]');
+    const close = modal.querySelector("svg");
+    close.getClientRects = () => [{}];
+    modal.querySelectorAll("button").forEach(button => { button.getClientRects = () => [{}]; });
+    [...modal.querySelectorAll("button")].slice(1).forEach(button => button.addEventListener("click", () =>
+      assert.fail("Price offer action must never be clicked during inventory")));
+    let clicks = 0;
+    let textCloses = 0;
+    close.addEventListener("click", () => { clicks++; });
+    modal.querySelector("button").addEventListener("click", () => { textCloses++; });
+    const run = dom.window.eval("(" + operateTemuSellerData.toString() + ")");
+    const options = { expectedUrl: target, kind: "products", inventoryAccount: "Sample Shop A" };
+    assert.equal(run(options).code, "loading");
+    assert.equal(run(options).code, "loading");
+    assert.equal(clicks, 1);
+    assert.equal(textCloses, 0);
+    close.remove();
+    assert.equal(run(options).code, "loading");
+    assert.equal(textCloses, 1);
+    modal.querySelector("button").remove();
+    assert.equal(run(options).code, "dialog-open");
+    document.querySelector("header").removeAttribute("inert");
+    document.querySelector("header span").getClientRects = () => [{}];
+    modal.querySelector("div").textContent = "另一项操作待确认";
+    modal.removeAttribute("role");
+    assert.equal(run(options).code, "dialog-open");
+    assert.equal(clicks, 1);
+    assert.equal(textCloses, 1);
+  } finally { dom.window.close(); }
+}
+
+{
+  const dom = new JSDOM(`<header><span class="account-info_mallInfo__X">Sample Shop A</span></header>
+    <div data-testid="beast-core-modal"><h2>商品提效，预计最高带来 <span>70%+</span> 流量增长</h2>
+    <svg data-testid="beast-core-modal-icon-close" class="MDL_headerCloseIcon_demo"></svg>
+    <button type="button">确认提交本页</button></div>`, { url: target, runScripts: "outside-only" });
+  try {
+    const { document } = dom.window;
+    const growth = document.querySelector('[data-testid="beast-core-modal"]');
+    const x = growth.querySelector("svg");
+    const confirmation = "放弃将可能影响商品流量， 确定放弃调整价格？";
+    let xClicks = 0;
+    let abandoned = 0;
+    const addConfirmation = (copy, parent = document.body) => {
+      const node = document.createElement("div");
+      node.setAttribute("role", "dialog");
+      node.innerHTML = `<p>${copy}</p><button type="button">继续调整</button>
+        <button type="button">放弃调整报价</button><button type="button">放弃调整</button>`;
+      parent.append(node);
+      [...node.querySelectorAll("button")].forEach(button => {
+        button.getClientRects = () => [{}];
+        button.addEventListener("click", () => {
+          assert.equal(button.textContent, "放弃调整");
+          abandoned++;
+        });
+      });
+      return node;
+    };
+    x.getClientRects = () => [{}];
+    x.addEventListener("click", () => { xClicks++; });
+    document.querySelector("header span").getClientRects = () => [{}];
+    growth.querySelector("button").addEventListener("click", () => assert.fail("Pricing submission must stay untouched"));
+    const run = dom.window.eval("(" + operateTemuSellerData.toString() + ")");
+    const options = { expectedUrl: target, kind: "products", inventoryAccount: "Sample Shop A", inventoryScope: "active" };
+    const early = addConfirmation(confirmation);
+    assert.equal(run(options).code, "dialog-open");
+    assert.equal(abandoned, 0);
+    early.remove();
+    assert.equal(run(options).code, "loading");
+    assert.equal(xClicks, 1);
+    const decoy = addConfirmation("确定调整价格？");
+    assert.equal(run(options).code, "dialog-open");
+    assert.equal(abandoned, 0);
+    decoy.remove();
+    const actual = addConfirmation(confirmation);
+    assert.equal(run({ ...options, inventoryAccount: "Different Shop" }).code, "shop-changed");
+    assert.equal(abandoned, 0);
+    assert.equal(run(options).code, "loading");
+    assert.equal(run(options).code, "loading");
+    assert.equal(abandoned, 1);
+    actual.remove();
+    // The same verified hierarchy can also be present when inventory opens.
+    delete dom.window[Symbol.for("pagelens.temu.inventoryPromptState")];
+    addConfirmation(confirmation, growth);
+    assert.equal(run(options).code, "loading");
+    assert.equal(abandoned, 2);
+  } finally { dom.window.close(); }
+}
+
+{
+  const dom = new JSDOM(`<header><span class="account-info_mallInfo__X">Sample Shop A</span></header>
+    <div class="new-bell_header__test"><span>全部消息</span><svg data-testid="beast-core-icon-close"></svg></div>
+    <div data-testid="beast-core-modal" role="dialog"><span>另一项操作待确认</span>
+    <button type="button" aria-label="关闭">关闭</button></div>`, { url: target, runScripts: "outside-only" });
+  try {
+    const { document } = dom.window;
+    const modal = document.querySelector('[role="dialog"]');
+    const close = document.querySelector('svg');
+    close.getClientRects = () => [{}];
+    document.querySelector('header span').getClientRects = () => [{}];
+    modal.querySelector('button').getClientRects = () => [{}];
+    modal.querySelector('button').addEventListener('click', () => assert.fail("Unrelated prompt close must stay untouched"));
+    let clicks = 0;
+    close.addEventListener("click", () => { clicks++; });
+    const run = dom.window.eval("(" + operateTemuSellerData.toString() + ")");
+    const options = { expectedUrl: target, kind: "products", inventoryAccount: "Sample Shop A" };
+    assert.equal(run(options).code, "dialog-open");
+    assert.equal(clicks, 0);
+    modal.remove();
+    assert.equal(run(options).code, "loading");
+    assert.equal(clicks, 1);
+  } finally { dom.window.close(); }
+}
+
 function fixture({ shop = "Sample Shop A", gap = false, allow500 = false, customSize = false, numberedPager = false, count = 4, bootPlaceholder = false, lateCounts = false, price = "35.25", activateLive = false, plainStatusTabs = false, duplicateLiveTab = false, navigationDelay = 0, initialScroll = 0, scrollRace, statusRace } = {}) {
   const statusTabs = plainStatusTabs ? `<div class="goods-status">
     <div id="all-products"><div class="tab--active___known"><span>全部</span> <span>${count}</span></div></div>

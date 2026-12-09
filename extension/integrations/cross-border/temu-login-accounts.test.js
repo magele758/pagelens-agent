@@ -118,6 +118,26 @@ test('preserves passwords that are still available in the old extension session'
   assert.equal((await restarted.managePlatformAccounts('list', {}, config)).accounts[0].hasPassword, true);
 });
 
+test('uses a saved Hong Kong password independently of a legacy approval preference', async () => {
+  const api = apiFor();
+  const saved = { countryCode: '+852', phone: '87654321', password: 'example-only-password' };
+  const previous = { id: 'legacy-hk', kind: 'local', platformId, label: 'Sample EU Account',
+    agreementRevision: 'temu-seller-authorization-v1', credential: saved };
+  await api.storage.session.set({
+    [accountStateKey]: { owner: config.deviceId, accounts: [previous], selectedId: previous.id },
+  });
+  const tab = { id: 123, windowId: 1 };
+  const manager = createTemuLoginAccounts(api, {
+    session: async () => ({ tab, name: 'Sample EU Shop' }),
+    recover: async (value, { approvedOfficialLogin }) => {
+      assert.deepEqual(value, saved);
+      assert.equal(approvedOfficialLogin, false);
+      return tab;
+    },
+  });
+  assert.equal(await manager.recoverForBot(config, { savedAccountOnly: true }), tab);
+});
+
 test('old masked records can open official manual login without a restore flow or ambiguous account reassignment', async () => {
   const api = apiFor();
   const entry = { id: 'expired-id', kind: 'local', platformId, label: credential.label, identifierMasked: '•••• 1234', countryCode: '+86' };
@@ -276,6 +296,67 @@ test('saved credentials power account selection and Bot task login without an au
   assert.equal(loginRequests.at(-1), '10000005678');
   await call('logout', { platformId });
   assert.equal(await manager.recoverForBot(config, { savedAccountOnly: true }), null);
+});
+
+test('persists only shops returned after a saved-credential login and checks the active shop on refresh', async () => {
+  const api = apiFor();
+  const tab = { id: 123, windowId: 1 };
+  const first = { shopId: '1001', shopName: 'Sample Shop' };
+  const second = { shopId: '1002', shopName: 'Sample Shop EU' };
+  let seller;
+  let reads = 0;
+  let officialLogin = true;
+  const options = {
+    session: async () => {
+      if (seller) return seller;
+      throw Object.assign(Error(), { code: 'login-required' });
+    },
+    recover: async (_value, { onCredentialLogin }) => {
+      if (officialLogin) {
+        onCredentialLogin();
+        seller = { tab, name: first.shopName, membership: { shopId: first.shopId, shops: [first, second] } };
+      } else {
+        seller = { tab, name: second.shopName, membership: { shopId: second.shopId, shops: [second] } };
+      }
+      return tab;
+    },
+    signOut: async () => { seller = undefined; },
+    readSite: async () => '欧区',
+    readAccountShops: async (_api, seller) => {
+      reads++;
+      return seller.membership;
+    },
+  };
+  const manager = createTemuLoginAccounts(api, options);
+  const call = (action, payload = {}) => manager.managePlatformAccounts(action, payload, config);
+  const login = async id => {
+    await call('login', { id, platformId });
+    while (manager.isSwitching()) await new Promise(setImmediate);
+    return call('list');
+  };
+  const [account] = (await call('save', credential)).accounts;
+  const [, other] = (await call('save', { ...credential, identifier: '10000004567' })).accounts;
+  const duringLogin = await login(account.id);
+  const shops = [{ ...first, site: '欧区' }, second];
+  assert.deepEqual(duringLogin.accounts.map(entry => entry.shops), [shops, []]);
+  assert.equal(duringLogin.current.shopId, first.shopId);
+  assert.equal(reads, 1);
+  const restarted = createTemuLoginAccounts({ ...api, storage: { ...api.storage, session: memory() } }, options);
+  assert.deepEqual((await restarted.managePlatformAccounts('list', {}, config)).accounts[0].shops, shops);
+  assert.equal(reads, 1);
+  assert.deepEqual((await restarted.managePlatformAccounts('list', {}, { deviceId: 'different-pairing' })).accounts, []);
+
+  seller = { tab, name: second.shopName, membership: { shopId: second.shopId, shops: [first, second] } };
+  const switchedShop = await call('refresh');
+  assert.equal(switchedShop.current.accountId, account.id);
+  assert.equal(switchedShop.current.shopId, second.shopId);
+  assert.equal(reads, 2);
+  seller = { tab, name: second.shopName, membership: { shopId: second.shopId, shops: [second] } };
+  assert.equal((await call('refresh')).current.accountId, '');
+  officialLogin = false;
+  const manual = await login(other.id);
+  assert.deepEqual(manual.accounts.map(entry => entry.shops), [shops, []]);
+  assert.equal(reads, 3);
 });
 
 test('credential ciphertext can only be opened for the original account in the same profile', async () => {

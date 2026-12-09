@@ -3,6 +3,7 @@ import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_TIMEOUT, createCon
   gatewayWorkerBody, usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
 import { requestRichImageCatalog, RICH_IMAGE_CATALOG_MESSAGE } from "./rich-image-catalog.js";
 import { createTemuLoginAccounts } from './temu-login-accounts.js';
+import { readCurrentTemuPricingShop } from './temu-pricing-shop.js';
 import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
 import { createTencentDocumentAccess } from './tencent-document-access.js';
 import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
@@ -49,7 +50,7 @@ export function workerEndpoint(input) {
 
 export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm, temuLogin,
     focusTab = async () => false,
-    readWorkbenchScope, contentWorkbench, loginPermissionFlow, tencentDocumentAccess,
+    readWorkbenchScope, contentWorkbench, loginPermissionFlow, tencentDocumentAccess, readCurrentPricingShop,
     interval = setInterval, clearInterval: clear = clearInterval,
     schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
@@ -471,11 +472,37 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     const route = action === 'task-center' ? 'task-center' : 'shop-pricing';
     const timeout = action === 'workbook-sources' &&
       ['preview-association', 'base-asset'].includes(payload.operation) ? 50000 : undefined;
-    const result = await post(connection, route, payload, { source: sender, timeout }).catch(error => {
+    const relay = async () => post(connection, route, payload, { source: sender, timeout }).catch(error => {
       if (route === 'shop-pricing' && error?.status >= 400 && error.status < 500)
         throw platformAccountError('platform-account-' + action);
       throw error;
     });
+    if (action === 'shop-pricing' && ['inspect-current', 'register-current'].includes(payload.action)) {
+      if (pairing || (running && !receiving) || temuLogin?.isSwitching())
+        throw platformAccountError('platform-account-busy');
+      pairing = true;
+      cancelRetry();
+      receiving?.abort();
+      try {
+        await running;
+        await requireConnection(config);
+        const shop = await readCurrentPricingShop?.({ windowId: sender.windowId });
+        if (!shop) throw platformAccountError('platform-account-pricing-shop-unverified');
+        await requireWorkbenchScope(sender, browserScope);
+        await requireConnection(config);
+        if (payload.action === 'inspect-current') return { shop };
+        if (shop.shopId !== payload.shopId || shop.shopName !== payload.shopName)
+          throw platformAccountError('platform-account-pricing-shop-changed');
+        const result = await relay();
+        await requireWorkbenchScope(sender, browserScope);
+        await requireConnection(config);
+        return result;
+      } finally {
+        pairing = false;
+        void tick();
+      }
+    }
+    const result = await relay();
     const active = executing;
     if (payload.action === 'cancel' && result?.task?.id === payload.id && result.task.status === 'stopping' &&
         active?.id === payload.id && sameConnection(active.config, config))
@@ -583,6 +610,7 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
     contentWorkbench, loginPermissionFlow, tencentDocumentAccess: createTencentDocumentAccess(api),
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
     readWorkbenchScope: sender => readPlatformAccountScope(api, sender),
+    readCurrentPricingShop: options => readCurrentTemuPricingShop(api, options),
     setAlarm: async () => {
       if (!await api.alarms.get(WORKER_ALARM)) await api.alarms.create(WORKER_ALARM, { periodInMinutes: 1 });
     },

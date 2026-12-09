@@ -5,6 +5,7 @@ import { createTemuCredentialVault } from './temu-credential-vault.js';
 import { listTemuPlatformAccounts, readTemuPlatformLogin } from './temu-platform-login.js';
 import { readCurrentSellerSite } from './temu-current-site.js';
 import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
+import { readTemuAccountShops } from './temu-account-shops.js';
 
 const stateKey = 'pl.temuLogin.accounts';
 const usableLogin = new Set(['hosted-login', 'login-required']);
@@ -44,6 +45,7 @@ function safeEntry(entry, availableWorkbench) {
     identifierMasked: maskPhone(entry.credential?.phone) ||
       (/^•••• \d{4}$/u.test(entry.identifierMasked || '') ? entry.identifierMasked : ''),
     countryCode: entry.credential?.countryCode || entry.countryCode || '',
+    shops: entry.shops || [],
     hasPassword: entry.kind === 'platform' ? Boolean(availableWorkbench && entry.workbenchUrl === availableWorkbench)
       : Boolean(entry.credential?.password),
   };
@@ -62,12 +64,13 @@ function localCredential(input) {
 }
 
 function knownOfficialApproval(entry) {
-  return entry.approvedOfficialLogin === true || entry.agreementRevision === 'temu-seller-authorization-v1';
+  return entry.approvedOfficialLogin === true;
 }
 
 export function createTemuLoginAccounts(api, {
   recover = recoverTemuSession, recoverFromSource = loginTemuFromSource, session = hostedSession, listPlatform = listTemuPlatformAccounts,
   readPlatform = readTemuPlatformLogin, signOut = signOutTemu, readSite = readCurrentSellerSite,
+  readAccountShops = readTemuAccountShops,
   vault = createTemuCredentialVault(),
 } = {}) {
   const storage = api.storage.session;
@@ -117,11 +120,11 @@ export function createTemuLoginAccounts(api, {
       const approval = knownOfficialApproval(entry) ? { approvedOfficialLogin: true } : {};
       if (entry.kind === 'platform') return {
         id: entry.id, kind: entry.kind, label: safeAccountLabel(entry.label),
-        selection: entry.selection, workbenchUrl: entry.workbenchUrl, ...approval,
+        selection: entry.selection, workbenchUrl: entry.workbenchUrl, shops: entry.shops || [], ...approval,
       };
-      const { id, platformId, kind, label, identifierMasked, countryCode } = safeEntry(entry);
+      const { id, platformId, kind, label, identifierMasked, countryCode, shops } = safeEntry(entry);
       const sealedCredential = entry.credential ? await vault.seal(value.owner, id, localCredential(entry.credential)) : entry.sealedCredential;
-      return { id, platformId, kind, label, identifierMasked, countryCode, ...approval, ...(sealedCredential && { sealedCredential }) };
+      return { id, platformId, kind, label, identifierMasked, countryCode, shops, ...approval, ...(sealedCredential && { sealedCredential }) };
     }));
     const ref = id => accounts.some(entry => entry.id === id) ? id : '';
     const previous = (await storage.get(stateKey))[stateKey];
@@ -145,22 +148,40 @@ export function createTemuLoginAccounts(api, {
       throw Error('请重新关联当前工作台的 Temu 账号。');
     return readPlatform(api, config.workbenchUrl, entry.selection, signal);
   };
-  async function openLogin(value, { signal, reportProgress, sourceTabId, approvedOfficialLogin, onOfficialApproval } = {}) {
+  async function openLogin(value, { signal, reportProgress, sourceTabId, approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
     const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
-    const response = { api, signal, reportProgress, approvedOfficialLogin, onOfficialApproval };
+    const response = { api, signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
     return source ? recoverFromSource(source, value, response) : recover(value, response);
   }
-  async function sellerCurrent(current, seller, signal, entry) {
+  async function readShopMembership(seller, signal) {
+    const verified = await readAccountShops(api, seller, signal).catch(() => null);
+    signal?.throwIfAborted();
+    return verified;
+  }
+  async function sellerCurrent(current, seller, signal, entry, observedOnLogin) {
     const site = boundedLabel(await readSite(api, seller, signal, { includeRegion: true }).catch(() => ''));
     signal?.throwIfAborted();
-    const known = current.accounts.find(row => row.id === current.verifiedId && shopKey(current.verifiedShop) === shopKey(seller.name));
-    return { status: 'logged-in', accountId: entry?.id || known?.id || '', shopName: boundedLabel(seller.name), site };
+    const known = current.accounts.find(row => row.id === current.verifiedId);
+    const shops = known?.shops || [];
+    const membership = observedOnLogin === undefined && shops.length ? await readShopMembership(seller, signal) : observedOnLogin;
+    const knownIds = new Set(shops.map(shop => shop.shopId));
+    const knownAccount = shops.length
+      ? knownIds.has(membership?.shopId) && membership.shops.length === knownIds.size &&
+        membership.shops.every(shop => knownIds.has(shop.shopId))
+      : entry?.id || shopKey(current.verifiedShop) === shopKey(seller.name);
+    return {
+      status: 'logged-in', accountId: (observedOnLogin && entry?.id) || (knownAccount && (known?.id || entry?.id)) || '',
+      shopId: membership?.shopId || '', shopName: boundedLabel(seller.name), site,
+    };
   }
   async function finishLogin(current, entry, config, options = {}) {
     const { signal } = options;
     const value = options.credential === undefined ? await credentials(entry, config, signal) : options.credential;
     let approvedOfficialLogin = knownOfficialApproval(entry);
-    const tab = await openLogin(value, { ...options, approvedOfficialLogin, onOfficialApproval: () => { approvedOfficialLogin = true; } });
+    let credentialLogin = false;
+    const tab = await openLogin(value, { ...options, approvedOfficialLogin,
+      onOfficialApproval: () => { approvedOfficialLogin = true; }, onCredentialLogin: () => { credentialLogin = true; },
+    });
     const seller = await session('temu', {
       signal, chromeApi: api, keep: true, previousTabId: tab.id, windowId: tab.windowId,
       preferredTabId: tab.id,
@@ -171,11 +192,14 @@ export function createTemuLoginAccounts(api, {
           entry.kind === 'platform' && shopKey(seller.name) !== shopKey(entry.selection.label)) {
         throw loginError('当前登录的 Temu 店铺与所选工作台店铺无法核对。');
       }
-      const accounts = current.accounts.map(row => row.id === entry.id ? { ...row, approvedOfficialLogin } : row);
+      const membership = credentialLogin && value ? await readShopMembership(seller, signal) : undefined;
       const verifiedEntry = value || options.expectedShop || entry.kind === 'platform' ? entry : null;
+      const currentView = await sellerCurrent({ ...current, verifiedId: verifiedEntry?.id || '' }, seller, signal, verifiedEntry, membership);
+      const shops = membership?.shops.map(shop => shop.shopId === currentView.shopId ? { ...shop, site: currentView.site } : shop);
+      const accounts = current.accounts.map(row => row.id === entry.id
+        ? { ...row, approvedOfficialLogin, ...(shops && { shops }) } : row);
       await save({ ...current, accounts, verifiedId: verifiedEntry?.id || '', verifiedShop: verifiedEntry ? seller.name : '', pendingId: '',
-        currentView: await sellerCurrent({ ...current, verifiedId: verifiedEntry?.id || '' }, seller, signal, verifiedEntry),
-        message: '已核验 Temu 店铺 · ' + seller.name }, true);
+        currentView, message: '已核验 Temu 店铺 · ' + seller.name }, true);
       return tab;
     } finally {
       await seller.release?.().catch(() => {});
@@ -193,6 +217,7 @@ export function createTemuLoginAccounts(api, {
       current: {
         platformId: 'temu', status: active.status, accountId: account?.id || '',
         identifierMasked: account?.identifierMasked || '', shopName: safeAccountLabel(active.shopName),
+        ...(active.shopId && { shopId: active.shopId }),
         site: safeAccountLabel(active.site), message: boundedLabel(active.message),
         canOpenLoginWindow: active.status === 'requires-action' && Number.isInteger(active.tabId),
       },

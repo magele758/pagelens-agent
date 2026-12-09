@@ -69,6 +69,32 @@ test('submits saved credentials on normal forms and leaves a newly required offi
   }
 });
 
+test('selects +852 through a nested country selector and fills only the saved local phone', async () => {
+  const page = fixture();
+  try {
+    const { document } = page;
+    const prefix = document.querySelector('[class*="mobile-number-input_prefix"]');
+    prefix.innerHTML = '<div data-testid="beast-core-select-header" class="ST_head_example"><span class="ST_head_code">+86</span></div>';
+    const header = prefix.firstElementChild;
+    header.addEventListener('click', () => {
+      prefix.insertAdjacentHTML('afterend', '<ul class="ST_dropdownPanel_example"><li role="option">中国香港 +852</li></ul>');
+      document.querySelector('[role="option"]').addEventListener('click', () => {
+        header.firstElementChild.textContent = '+852';
+        document.querySelector('[role="option"]').closest('ul').remove();
+      });
+    }, { once: true });
+    const operate = page.dom.window.eval('(' + operateSellerLogin.toString() + ')');
+    const saved = { ...fields, phone: '87654321' };
+    const action = operation => operate(origin, path, operation, '+852', saved);
+    assert.equal((await action('open-region')).state, 'region-open');
+    assert.equal((await action('pick-region')).state, 'region-picked');
+    assert.equal((await action('fill')).state, 'filled');
+    assert.equal(document.querySelector('[type="tel"]').value, saved.phone);
+    assert.equal((await action('submit')).state, 'agreement');
+    assert.equal(page.agreed, false);
+  } finally { page.dom.window.close(); }
+});
+
 test('declines changes to the statement or controls, duplicated terms, or another origin', async () => {
   const deadline = Date.now() + 10000;
   for (const options of [
@@ -109,19 +135,17 @@ test('verifies the controls again before submitting and pauses at security promp
   } finally { verification.dom.window.close(); }
 });
 
-test('background recovery pins authorization and submission to the same official popup document', async () => {
+test('background recovery follows the official popup from about:blank and pins submission to its document', async () => {
   const source = { id: 1, windowId: 4, url: 'https://agentseller.temu.com/auth/authentication' };
-  const popup = { id: 2, windowId: 5, openerTabId: 1, url: origin + path };
+  const popup = { id: 2, windowId: 4, openerTabId: 1, url: origin + path };
   const documentId = 'official-popup-document';
   const actions = [];
+  let credentialLogins = 0;
   let observed;
   let agreed = false;
   const api = {
     webNavigation: { onCreatedNavigationTarget: {
-      addListener: (listener, filter) => {
-        assert.deepEqual(filter, { url: [{ schemes: ['https'], hostEquals: new URL(origin).hostname, pathEquals: path }] });
-        observed = listener;
-      },
+      addListener: listener => { observed = listener; },
       removeListener: listener => { assert.equal(listener, observed); },
     } },
     tabs: {
@@ -136,7 +160,7 @@ test('background recovery pins authorization and submission to the same official
         if (func.name === 'openSellerCenter') {
           observed({ sourceTabId: source.id, sourceFrameId: 1, tabId: 3, url: popup.url });
           observed({ sourceTabId: source.id, sourceFrameId: 0, tabId: 4, url: 'https://unrelated.test' + path });
-          observed({ sourceTabId: source.id, sourceFrameId: 0, tabId: popup.id, url: popup.url });
+          observed({ sourceTabId: source.id, sourceFrameId: 0, tabId: popup.id, url: 'about:blank' });
           return reply(true);
         }
         if (func.name === 'inspectHostedSellerPage') return reply({ status: 'ready' });
@@ -160,7 +184,9 @@ test('background recovery pins authorization and submission to the same official
   };
   const result = await recoverTemuSession({ ...fields, countryCode: '+86' }, {
     api, signal: AbortSignal.timeout(3000), approvedOfficialLogin: true,
+    onCredentialLogin() { credentialLogins++; },
   });
   assert.equal(result.url, source.url);
   assert.deepEqual(actions, ['fill', 'approve', 'submit']);
+  assert.equal(credentialLogins, 1);
 });

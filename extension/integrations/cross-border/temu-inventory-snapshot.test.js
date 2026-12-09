@@ -35,6 +35,17 @@ test('does not commit an interrupted upload and keeps ambiguous markets availabl
   assert.deepEqual(phases, ['begin', 'page']);
 });
 
+test('preserves exact merchant SKUs and omits contradictory codes for the same Temu SKU', () => {
+  const inventory = fixture(1);
+  const [row] = inventory.products;
+  row.sourceSku = 'CCLY';
+  inventory.products.push({ ...row, skuId: '4000', sourceSku: 'CCL' },
+    { ...row, skuId: '4000', sourceSku: 'CCWY', country: '德国站' },
+    { ...row, skuId: '4000', sourceSku: 'CCL', country: '法国站' });
+  assert.deepEqual(temuShopInventoryProducts(inventory)[0].skuIds, ['3000', '4000']);
+  assert.deepEqual(temuShopInventoryProducts(inventory)[0].sellerSkus, ['CCLY', null]);
+});
+
 test('stop between pages of a 3101-product upload does not send remaining pages or commit', async () => {
   const controller = new AbortController();
   const stopped = Error('stopped');

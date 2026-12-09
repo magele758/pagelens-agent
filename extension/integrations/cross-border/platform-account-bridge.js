@@ -23,6 +23,8 @@ const failures = {
   'platform-account-workbook-sources': '工作簿来源操作未完成，请核对工作台登录和店铺设置后重试。',
   'platform-account-temu-operations-probe': '暂时无法读取本次经营流程的 Temu 店铺，请核对当前对话和浏览器连接。',
   'platform-account-shop-pricing': '本批 Temu 商品操作未受理，请核对店铺、工作簿和原任务。',
+  'platform-account-pricing-shop-unverified': '未能核实当前 Temu 店铺信息，请确认卖家中心已登录。',
+  'platform-account-pricing-shop-changed': '当前 Temu 店铺已切换，请核对后重试。',
   'platform-account-document-access': '暂时无法打开腾讯文档访问页，请重试。',
 };
 
@@ -54,7 +56,8 @@ function readWorkbenchSender(sender) {
   if (!isWorkbenchPage(page) || page.origin !== sender.origin || sender.frameId !== 0 ||
       sender.documentLifecycle !== 'active' || !Number.isInteger(sender.tab?.id) || sender.tab.incognito ||
       typeof sender.documentId !== 'string' || !sender.documentId) return null;
-  return { page, tabId: sender.tab.id, documentId: sender.documentId };
+  return { page, tabId: sender.tab.id, documentId: sender.documentId,
+    ...(Number.isInteger(sender.tab.windowId) && { windowId: sender.tab.windowId }) };
 }
 
 export function platformAccountSender(sender) {
@@ -233,12 +236,58 @@ function podPricingPayload(input, operation, fromWorkbench) {
   return payload;
 }
 
+const pricingProfileFields = new Map([
+  ['list', []], ['list-platform', []], ['inspect-current', []],
+  ['register-current', ['shopId', 'shopName', 'sourceUrl']],
+  ['read', ['shopId', 'shopName']], ['product', ['shopId', 'shopName', 'identityType', 'identity']],
+  ['save', ['shopId', 'shopName', 'revision', 'sourceUrl', 'decrement', 'workbookMinimumCny']],
+  ['sync', ['shopId', 'shopName', 'revision', 'syncSource']],
+  ['status', ['shopId', 'shopName']], ['extract', ['shopId', 'shopName', 'revision']],
+]);
+
+function pricingProfilePayload(input, operation, fromWorkbench) {
+  const allowed = pricingProfileFields.get(operation);
+  const invalid = () => platformAccountError('platform-account-invalid');
+  if (!allowed || !fromWorkbench && operation === 'inspect-current' ||
+      Object.keys(input).some(key => key !== 'action' && !(fromWorkbench && key === 'operation') && !allowed.includes(key)))
+    throw invalid();
+  const payload = { action: operation };
+  if (allowed.includes('shopId')) {
+    payload.shopId = field(input, 'shopId', 24, true);
+    if (!numericIdentity.test(payload.shopId)) throw invalid();
+  }
+  if (input.shopName !== undefined || operation === 'register-current')
+    payload.shopName = field(input, 'shopName', 120, true);
+  if (input.sourceUrl !== undefined || operation === 'register-current')
+    payload.sourceUrl = operation === 'save' && input.sourceUrl === null ? null : field(input, 'sourceUrl', 256, true);
+  if (input.revision !== undefined || operation === 'save' || operation === 'extract') {
+    if (!Number.isSafeInteger(input.revision) || input.revision < 0 || input.revision > 2147483646) throw invalid();
+    payload.revision = input.revision;
+  }
+  if (input.syncSource !== undefined) {
+    if (typeof input.syncSource !== 'boolean') throw invalid();
+    payload.syncSource = input.syncSource;
+  }
+  for (const key of ['decrement', 'workbookMinimumCny']) {
+    if (input[key] === undefined) continue;
+    if (input[key] !== null && !validCny(input[key])) throw invalid();
+    payload[key] = input[key];
+  }
+  if (operation === 'product') {
+    if (!['skuId', 'skcId', 'spuId', 'sellerSku', 'skcCode', 'style'].includes(input.identityType)) throw invalid();
+    payload.identityType = input.identityType;
+    payload.identity = field(input, 'identity', 120, true);
+  }
+  return payload;
+}
+
 export function isAllowedShopPricingFrame(body) {
   if (typeof body !== 'string' || body.length > 4096 || !/^[A-Za-z0-9_-]{43}\n/u.test(body)) return false;
   try {
     const input = JSON.parse(body.slice(44));
     if (input?.action === 'launch-temu-operations-probe') return Boolean(operationsProbePayload(input));
     if (podPricingActions.includes(input?.action)) return Boolean(podPricingPayload(input, input.action, false));
+    if (pricingProfileFields.has(input?.action)) return Boolean(pricingProfilePayload(input, input.action, false));
     return input?.action === 'workbook-sources' && Boolean(workbookSourcePayload(input));
   } catch {
     return false;
@@ -255,7 +304,8 @@ export function platformAccountRequest(input) {
     case 'temu-operations-probe':
       return { action, payload: operationsProbePayload(input) };
     case 'shop-pricing':
-      return { action, payload: podPricingPayload(input, input.operation, true) };
+      return { action, payload: podPricingActions.includes(input.operation)
+        ? podPricingPayload(input, input.operation, true) : pricingProfilePayload(input, input.operation, true) };
     case 'tencent-document-access': {
       if (Object.keys(input).length !== 2 || !['status', 'open'].includes(input.command))
         throw platformAccountError('platform-account-invalid');
