@@ -1,0 +1,8 @@
+:root { color-scheme: light dark; font: 14px/1.5 system-ui, sans-serif; }
+body { margin: 0; background: Canvas; color: CanvasText; }
+main { display: grid; justify-items: start; gap: 16px; max-width: 360px; margin: 0 auto; padding: 32px 24px; }
+h1, p { margin: 0; }
+h1 { font-size: 22px; }
+button { border: 0; border-radius: 8px; background: #1263df; color: white; width: 100%; min-height: 44px; padding: 10px 16px; font: 600 14px/1.5 system-ui, sans-serif; cursor: pointer; }
+button:disabled { opacity: 0.65; cursor: wait; }
+button:focus-visible { outline: 2px solid Highlight; outline-offset: 3px; }

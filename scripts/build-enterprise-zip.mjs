@@ -15,6 +15,8 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32 } from "node:zlib";
 import { FLOW_SCHEMA_VERSION_MAX } from "../extension/lib/flow-release/contract.js";
+import { MERCHANT_PANEL } from "../extension/integrations/cross-border/merchant-conversation.js";
+import { MERCHANT_HOST_PERMISSIONS } from "../extension/lib/merchant-site-access.js";
 
 const SAFE_EXTENSION_PAGES_CSP = "script-src 'self'; object-src 'self'";
 const SCRIPT_DIRECTIVES = new Set(["script-src", "script-src-elem", "script-src-attr", "default-src"]);
@@ -181,7 +183,7 @@ function mergeGatewayHostPermission(manifest, baseUrl) {
   manifest.host_permissions = merged;
 }
 
-export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl }) {
+export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl, merchant = false }) {
   if (!source || typeof source !== "object" || Array.isArray(source)) fail("manifest.json 必须是对象");
   if (source.manifest_version !== 3) fail("企业 ZIP 只打包 Manifest V3");
   const manifest = structuredClone(source);
@@ -190,6 +192,15 @@ export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl 
   manifest.key = key.base64;
   manifest.incognito = "not_allowed";
   ensureEnterpriseCsp(manifest);
+  if (merchant) {
+    manifest.side_panel = { default_path: MERCHANT_PANEL };
+    manifest.permissions = [...new Set([...(manifest.permissions ?? []), "nativeMessaging"])];
+    manifest.optional_permissions = (manifest.optional_permissions ?? []).filter(permission => permission !== "nativeMessaging");
+    manifest.host_permissions = [...MERCHANT_HOST_PERMISSIONS];
+    delete manifest.optional_host_permissions;
+    delete manifest.options_ui;
+    delete manifest.options_page;
+  }
   mergeGatewayHostPermission(manifest, baseUrl);
   return {
     manifest,
@@ -251,7 +262,7 @@ function readJson(path) {
   }
 }
 
-function copyExtensionTree(src, dest) {
+function copyExtensionTree(src, dest, merchant) {
   mkdirSync(dest, { recursive: true });
   const stack = [""];
   while (stack.length) {
@@ -260,7 +271,7 @@ function copyExtensionTree(src, dest) {
     const entries = readdirSync(abs, { withFileTypes: true });
     for (const entry of entries) {
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (isExcludedExtensionPath(childRel)) continue;
+      if (isExcludedExtensionPath(childRel) || (merchant && childRel === "sidepanel/index.html")) continue;
       const from = join(abs, entry.name);
       const to = join(dest, childRel);
       if (entry.isDirectory()) {
@@ -424,6 +435,7 @@ export async function buildEnterpriseZip({
   unpackedDir,
   deviceId,
   accountSlot,
+  merchant = false,
 } = {}) {
   if (!rootDir) fail("rootDir 必填");
   if (!outDir) fail("outDir 必填");
@@ -446,12 +458,13 @@ export async function buildEnterpriseZip({
     || (flowReleaseBaseUrl != null && String(flowReleaseBaseUrl).trim() !== "")
     || packedDeviceId !== ""
     || packedAccountSlot !== "";
-  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, { version, manifestKey, baseUrl });
-  const fileName = `pagelens-enterprise-${packChannel}-${version}.zip`;
+  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, { version, manifestKey, baseUrl, merchant });
+  const fileName = `pagelens-enterprise-${packChannel}${merchant ? "-merchant" : ""}-${version}.zip`;
   const staging = join(output, `.staging-${process.pid}-${Date.now()}`);
   mkdirSync(output, { recursive: true });
   try {
-    copyExtensionTree(extensionDir, staging);
+    copyExtensionTree(extensionDir, staging, merchant);
+    if (merchant) readFileSync(join(staging, MERCHANT_PANEL));
     writeFileSync(join(staging, "manifest.json"), `${JSON.stringify(manifest, null, 2)}\n`);
     if (writeDefaults) {
       writeFileSync(join(staging, "flow-release-defaults.json"), stableStringify(defaultsDocument({
@@ -511,6 +524,7 @@ function parseCli(argv) {
     else if (arg === "--root") options.rootDir = takeArg(argv, i, arg), i += 1;
     else if (arg === "--out") options.outDir = takeArg(argv, i, arg), i += 1;
     else if (arg === "--channel") options.channel = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--merchant") options.merchant = true;
     else if (arg === "--version") options.versionOverride = takeArg(argv, i, arg), i += 1;
     else if (arg === "--manifest-key") options.manifestKey = takeArg(argv, i, arg), i += 1;
     else if (arg === "--manifest-key-file") options.manifestKey = readFileSync(takeArg(argv, i, arg), "utf8"), i += 1;
@@ -540,6 +554,7 @@ function printHelp() {
   --out <dir>               输出目录，默认 dist/enterprise
   --version <semver>        覆盖 manifest.version
   --channel <name>          渠道，默认 enterprise
+  --merchant               商家侧栏仅提供新建对话，并预置跨境站点访问
   --base-url <url>          写入 flow-release-defaults.json，并注入无端口的网关 host_permissions
   --device-id <id>          写入 flow-release-defaults.json 的 deviceId
   --account-slot <slot>     写入 flow-release-defaults.json 的 accountSlot
@@ -569,6 +584,7 @@ async function main() {
     unpackedDir: options.unpackedDir,
     deviceId: options.deviceId,
     accountSlot: options.accountSlot,
+    merchant: options.merchant,
   });
   console.log(`${result.zipPath}`);
   if (result.unpackedDir) console.log(`unpackedDir=${result.unpackedDir}`);

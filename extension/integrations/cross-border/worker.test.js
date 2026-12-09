@@ -19,7 +19,8 @@ const workbenchUrl = workbenchOrigin + '/workspace/bot';
 const workbenchTab = workbenchUrl + '/?view=tools#/market';
 const directWorker = 'https://worker.example/api/worker';
 
-function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow } = {}) {
+function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow,
+  tencentDocumentAccess } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
   let timer;
   let alarmCleared = 0;
@@ -30,7 +31,7 @@ function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScop
       async set(values) { Object.assign(state, structuredClone(values)); },
       async remove(keys) { for (const key of [keys].flat()) delete state[key]; },
     },
-    fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow,
+    fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow, tencentDocumentAccess,
     schedule(run, delay) { return timer = { run, delay }; },
     unschedule(current) { if (timer === current) timer = undefined; },
     interval(run, delay) { intervals.set(delay, run); return delay; },
@@ -80,16 +81,55 @@ test('account management rejects an identity mismatch and keeps credentials off 
       managePlatformAccounts: async (...args) => { calls.push(args); return { accounts: [] }; },
     },
   });
-  const payload = { action: 'save', platformId: 'temu', label: '演示', password: 'local-only-fixture',
-    agreementRevision: 'accepted-revision-fixture' };
+  const payload = { action: 'save', platformId: 'temu', label: '演示', password: 'local-only-fixture' };
   const sender = platformAccountSender(workbenchSender);
   await assert.rejects(worker.managePlatformAccounts(payload, sender), { code: 'platform-account-identity' });
   assert.deepEqual(calls, []);
   browserScope = scope;
   assert.deepEqual(await worker.managePlatformAccounts(payload, sender), { accounts: [] });
   assert.equal(calls[0][1].password, 'local-only-fixture');
-  assert.equal(calls[0][1].agreementRevision, payload.agreementRevision);
+  assert.equal(Object.hasOwn(calls[0][1], 'agreementRevision'), false);
   assert.deepEqual(calls[0][3], scope);
+});
+
+test('opens the Tencent access page only for the matching paired workbench and rejects arbitrary origins', async () => {
+  const paired = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
+  let browserScope = { ...paired, tenantId: '43' };
+  const requests = [];
+  const { worker } = fixture({
+    fetcher: async url => { assert.ok(url.endsWith('/device-scope')); return json({ scope: paired }); },
+    readWorkbenchScope: async () => browserScope,
+    tencentDocumentAccess: async (...args) => { requests.push(args); return { status: 'opened' }; },
+  });
+  const sender = platformAccountSender(workbenchSender);
+  const payload = { action: 'tencent-document-access', command: 'open' };
+  await assert.rejects(worker.managePlatformAccounts({ ...payload, origin: 'https://example.test/*' }, sender),
+    { code: 'platform-account-invalid' });
+  await assert.rejects(worker.managePlatformAccounts(payload, sender), { code: 'platform-account-identity' });
+  assert.deepEqual(requests, []);
+  browserScope = paired;
+  assert.deepEqual(await worker.managePlatformAccounts(payload, sender), { status: 'opened' });
+  assert.deepEqual(requests, [['open', 12]]);
+});
+
+test('automatic catalog access verifies the current workbench against the device pairing', async () => {
+  const scope = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
+  let browserScope = { ...scope, tenantId: '43' };
+  const { worker } = fixture({
+    fetcher: async url => {
+      assert.ok(url.endsWith('/device-scope'));
+      return json({ scope });
+    },
+    readWorkbenchScope: async () => browserScope,
+  });
+  const sender = platformAccountSender(workbenchSender);
+  await assert.rejects(worker.manageRichImageCatalog({ action: 'recent' }, sender), {
+    code: 'platform-account-identity',
+  });
+  browserScope = scope;
+  await assert.rejects(worker.manageRichImageCatalog({ action: 'remove-any-path' }, sender), {
+    code: 'platform-account-invalid',
+  });
 });
 
 const browserIdentity = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
@@ -356,6 +396,68 @@ test('the static workbench script keeps pairing responses off the page and refus
   }));
   assert.equal((await read()).media, null);
   assert.equal(canceled, true);
+});
+
+test('bound workbench routes Temu operating and draft actions through the isolated pricing relay', async () => {
+  const page = new URL(workbenchSender.url);
+  const network = [];
+  const ownId = 'test-extension';
+  let receive;
+  vm.runInNewContext(readFileSync(new URL('./platform-account-marker.js', import.meta.url), 'utf8'), {
+    location: page, AbortController, AbortSignal,
+    document: { createElement: () => ({ dataset: {} }), head: { append() {} } },
+    chrome: { runtime: {
+      id: ownId, onMessage: { addListener: listen => { receive = listen; } },
+      async sendMessage() {},
+    } },
+    async fetch(path, options) {
+      assert.equal(path, new URL(localGateway).pathname + '/shop-pricing');
+      assert.equal(options.credentials, 'same-origin');
+      assert.equal(options.headers['Content-Type'], CGW_WORKER_CONTENT_TYPE);
+      const [secret, body] = options.body.split('\n');
+      assert.equal(secret, token);
+      network.push(JSON.parse(body));
+      return json({ accepted: true });
+    },
+  });
+  const contentWorkbench = createContentWorkbenchTransport({
+    storage: { session: { async get() { return {}; } } },
+    tabs: { async sendMessage(tabId, message, { documentId }) {
+      assert.equal(tabId, actualSource.tabId);
+      assert.equal(documentId, actualSource.documentId);
+      return new Promise(resolve => assert.equal(receive(message, { id: ownId }, resolve), true));
+    } },
+  });
+  let scope = browserIdentity;
+  const { worker } = fixture({
+    fetcher: async url => { assert.match(url, /\/device-scope$/u); return json({ scope: browserIdentity }); },
+    readWorkbenchScope: async () => scope,
+    contentWorkbench,
+  });
+  const sessionId = 'session-10:a';
+  const probe = { action: 'temu-operations-probe', sessionId };
+  const launch = { shopId: '854', shopName: 'Example Temu', site: 'United Kingdom', sessionId,
+    minimumCny: 89, productIds: ['1011', '1012'], browserDrafts: true,
+    workbookProduct: { identityType: 'style', identity: 'Mug 1', snapshotId: 'snapshot-1' } };
+  const draft = { sessionId, draftId: '15', priceCny: 89.01, quantity: 10, followupNotBefore: '2026-12-10T00:00:00.000Z',
+    recovery: 'temu-verify-created-product', recoveryTaskId: '123456ab-cdef-4010-8fed-cba987654321' };
+  for (const payload of [probe, { ...launch, action: 'shop-pricing', operation: 'launch-pod-shop-probe' },
+    { ...draft, action: 'shop-pricing', operation: 'resume-pod-listing' }]) {
+    assert.deepEqual(await worker.managePlatformAccounts(payload, actualSource), { accepted: true });
+  }
+  assert.deepEqual(network, [
+    { action: 'launch-temu-operations-probe', sessionId },
+    { action: 'launch-pod-shop-probe', ...launch },
+    { action: 'resume-pod-listing', ...draft },
+  ]);
+  for (const payload of [{ ...probe, shopId: '854' },
+    { ...launch, action: 'shop-pricing', operation: 'launch-pod-shop-probe', productIds: ['1011', '1011'] },
+    { ...draft, action: 'shop-pricing', operation: 'resume-pod-listing', priceCny: 89.001 }]) {
+    await assert.rejects(worker.managePlatformAccounts(payload, actualSource), { code: 'platform-account-invalid' });
+  }
+  scope = { ...browserIdentity, userId: '102' };
+  await assert.rejects(worker.managePlatformAccounts(probe, actualSource), { code: 'platform-account-identity' });
+  assert.equal(network.length, 3);
 });
 
 test('staged material uses a dedicated capability and auto-paired loopback never downloads from its alias', async () => {
@@ -658,7 +760,7 @@ test('business preflight receives only authorized Temu recovery and leaves other
     await worker.tick();
     assert.equal(state[statusKey].status, 'completed');
   }
-  assert.deepEqual(recoveries, [{ requireAuthorization: true, sourceTabId: 21 }]);
+  assert.deepEqual(recoveries, [{ savedAccountOnly: true, sourceTabId: 21 }]);
 });
 
 test('disconnect cancels an idle request and its retries but preserves the running-task guard', async () => {

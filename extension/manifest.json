@@ -56,7 +56,18 @@
   ],
   "host_permissions": [
     "https://agentseller.temu.com/*",
-    "https://seller.kuajingmaihuo.com/*"
+    "https://agentseller-eu.temu.com/*",
+    "https://agentseller-us.temu.com/*",
+    "https://seller.kuajingmaihuo.com/*",
+    "https://ads.temu.com/*",
+    "https://www.temu.com/*",
+    "https://temu.com/*",
+    "https://img.kwcdn.com/*",
+    "https://seller.shopee.cn/*",
+    "https://sellerhub.shein.com/*",
+    "https://seller.tiktokshopglobalselling.com/*",
+    "https://fangguo.com/*",
+    "https://docs.qq.com/*"
   ],
   "web_accessible_resources": [
     {

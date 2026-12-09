@@ -19,6 +19,7 @@ import { installAgentGateway } from "./lib/bridge/gateway.js";
 import { installHubService } from "./lib/hub/client.js";
 import { installCrossBorderWorker } from "./integrations/cross-border/worker.js";
 import { executeCrossBorderTask } from "./integrations/cross-border/task.js";
+import { installMerchantConversation, usesMerchantPanel } from "./integrations/cross-border/merchant-conversation.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
 import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openOrFocusFullTab } from "./lib/panel-sender.js";
 import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
@@ -44,6 +45,7 @@ const bridge = installBridge();
 installAgentGateway(bridge);
 const hubService = installHubService({ bridge, singleton: true });
 installCrossBorderWorker({ execute: executeCrossBorderTask });
+installMerchantConversation(chrome);
 installInboxConfirm();
 wireAgentInboxAlarm();
 chrome.alarms.onAlarm.addListener(onDailyAlarm);
@@ -65,6 +67,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   hubService.kick();
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
+    if (usesMerchantPanel(chrome)) return;
     chrome.contextMenus.create({
       id: "pagelens-ask-selection",
       title: "用 PageLens 问选区",
@@ -93,7 +96,7 @@ chrome.runtime.onStartup.addListener(() => {
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === OPEN_FULL_TAB_MSG) {
-    if (!isExtensionPanelSender(_sender)) return false;
+    if (usesMerchantPanel(chrome) || !isExtensionPanelSender(_sender)) return false;
     openOrFocusFullTab({
       sessionId: msg.sessionId,
       sourceWindowId: msg.sourceWindowId,
@@ -166,6 +169,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 });
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  if (usesMerchantPanel(chrome)) return;
   if (info.menuItemId === OPEN_FULL_TAB_MENU_ID) {
     await openOrFocusFullTab({
       sourceWindowId: tab?.windowId ?? null,

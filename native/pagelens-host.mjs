@@ -27,6 +27,7 @@ import {
 import { shellPolicyBlock } from "../extension/lib/agent/shell-policy.js";
 import { loadProductDirectory, readProductSizeChartChunk } from "./product-directory.mjs";
 import { pickProductDirectory } from "./product-directory-picker.mjs";
+import { handleRichImageCatalog } from "./rich-image-catalog.mjs";
 import {
   expandUserPath,
   fileExt,
@@ -645,7 +646,7 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
   };
 }
 
-export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry } = {}) {
+export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry, homeDirectory = os.homedir } = {}) {
   const op = String(req?.op || "").trim();
   if (op === "hub") {
     const registry = hubRegistry || getDefaultHubRegistry();
@@ -682,6 +683,9 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory,
       timeoutMs: req.timeoutMs,
     });
     return { op: "exec", ...out };
+  }
+  if (op === "crossBorderRichImageCatalog") {
+    return handleRichImageCatalog(req, homeDirectory());
   }
   if (op === "fs") {
     return handleFs(req);

@@ -1,4 +1,4 @@
-import { isWorkbenchPage } from './platform-account-bridge.js';
+import { isAllowedShopPricingFrame, isWorkbenchPage } from './platform-account-bridge.js';
 
 export const CGW_NODE_PATH = '/aipaas-cgw/ai-agent-node';
 export const CGW_WORKER_CONTENT_TYPE = 'application/x-kj-worker+json';
@@ -128,9 +128,11 @@ export function createContentWorkbenchTransport(api) {
     const media = route === 'media' && method === 'POST' && contentType === CGW_WORKER_CONTENT_TYPE &&
       typeof body === 'string' && mediaBody.test(body) && timeout <= WORKER_MEDIA_TIMEOUT;
     const taskCenter = route === 'task-center' && source && method === 'POST' && contentType === CGW_WORKER_CONTENT_TYPE;
+    const shopPricing = route === 'shop-pricing' && source && method === 'POST' &&
+      contentType === CGW_WORKER_CONTENT_TYPE && isAllowedShopPricingFrame(body);
     if (!isWorkbenchPage(page) || endpoint.origin !== page.origin || endpoint.username || endpoint.password ||
         endpoint.search || endpoint.hash || endpoint.pathname !== CGW_NODE_PATH + '/api/worker/' + route ||
-        (!WORKER_ROUTES.has(route) && !(route === 'workbench-pair' && source) && !taskCenter && !media)) {
+        (!WORKER_ROUTES.has(route) && !(route === 'workbench-pair' && source) && !taskCenter && !shopPricing && !media)) {
       throw new Error('未知的工作台派单操作。');
     }
     await registering;

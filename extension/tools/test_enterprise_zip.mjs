@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { crc32 } from "node:zlib";
+import { MERCHANT_HOST_PERMISSIONS } from "../lib/merchant-site-access.js";
 import {
   buildEnterpriseZip,
   chromeExtensionIdFromSha256,
@@ -325,6 +326,36 @@ test("真实仓库企业 ZIP 锁死扩展 ID、裁剪清单并写登记摘要", 
     assert.equal(manifest.host_permissions.includes("https://gateway.example.invalid/*"), true);
     assert.equal(manifest.host_permissions.includes("https://gateway.example.invalid:443/*"), false);
     assert.equal(manifest.host_permissions.includes("<all_urls>"), (source.host_permissions || []).includes("<all_urls>"));
+    execFileSync("unzip", ["-tqq", result.zipPath], { stdio: "pipe" });
+  } finally {
+    rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test("实际商家 ZIP 只有新建对话入口，预置受支持站点和本机目录权限", { timeout: 25_000 }, async () => {
+  const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-merchant-"));
+  try {
+    const result = await buildEnterpriseZip({
+      rootDir: fileURLToPath(repoRoot), outDir: out, merchant: true, manifestKey: MANIFEST_KEY,
+      flowReleaseBaseUrl: GATEWAY_BASE_URL,
+    });
+    assert.match(result.fileName, /-merchant-/u);
+    const entries = readZip(readFileSync(result.zipPath));
+    const manifest = JSON.parse(entry(entries, "manifest.json").data);
+    assert.deepEqual(manifest.side_panel, { default_path: "sidepanel/merchant.html" });
+    assert.deepEqual(manifest.host_permissions, [...MERCHANT_HOST_PERMISSIONS, GATEWAY_HOST_PERMISSION]);
+    assert.equal(manifest.optional_host_permissions, undefined);
+    assert.equal(manifest.options_ui, undefined);
+    assert.equal(manifest.options_page, undefined);
+    assert.ok(manifest.permissions.includes("nativeMessaging"));
+    assert.equal(manifest.optional_permissions.includes("nativeMessaging"), false);
+    assert.equal(entries.some(item => item.name === "sidepanel/index.html"), false);
+    const html = entry(entries, "sidepanel/merchant.html").data.toString("utf8");
+    assert.equal((html.match(/<button\b/gu) || []).length, 1);
+    assert.match(html, /新建对话/u);
+    assert.doesNotMatch(html, /<a\b|设置|配置/u);
+    entry(entries, "sidepanel/merchant.js");
+    entry(entries, "integrations/cross-border/tencent-document-access.html");
     execFileSync("unzip", ["-tqq", result.zipPath], { stdio: "pipe" });
   } finally {
     rmSync(out, { recursive: true, force: true });
