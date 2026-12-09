@@ -70,7 +70,7 @@ test('oversize, aborted or unavailable reads preserve the previous index', async
   const denied = async () => { throw Error('请允许插件读取 docs.qq.com 后再同步在线核价表。'); };
   const result = await executePricingSheetRead(params, { approved: true }, { read: denied, save });
   assert.equal(result.status, 'needs_review');
-  assert.match(result.message, /设置 → 高级配置 → 跨境 Bot 派单 → 腾讯文档/u);
+  assert.match(result.message, /批量富图.*同步在线文档/u);
 
   const controller = new AbortController();
   await assert.rejects(executePricingSheetRead(params, { approved: true, signal: controller.signal }, {

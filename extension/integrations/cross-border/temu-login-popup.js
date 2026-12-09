@@ -9,7 +9,6 @@ const popupPath = '/settle/seller-login';
 const sellerHomes = new Set(['/', '/main', '/home', '/portal', '/portal/']);
 const listPaths = new Set(['/goods/list', '/goods/list/']);
 const loginError = (code, message) => Object.assign(Error(message), { code: `temu-login-${code}` });
-export const TEMU_LOGIN_AGREEMENT_REVISION = 'temu-seller-authorization-v1';
 
 function routeOf(value, origin) {
   try {
@@ -103,9 +102,10 @@ export async function operateSellerLogin(origin, path, action, countryCode, fiel
   const form = password.form || document;
   const agreementText = norm('您授权您的账号ID和店铺名称在卖家中心各板块共享，并已阅读并同意《账号使用须知》《隐私政策》');
   const matchesAgreement = text => norm(text).replace(/\s+/gu, '') === agreementText;
-  const boxes = [...form.querySelectorAll('input[type="checkbox"][class*="CBX_input_"]')];
-  const statementOf = box => [...new Set([...(box.labels || []), box.parentElement, box.parentElement?.parentElement])]
-    .filter(node => visible(node) && matchesAgreement(label(node)));
+  const boxes = [...form.querySelectorAll('input[type="checkbox"]')];
+  const labelsOf = box => [...new Set([...(box.labels || []), box.parentElement, box.parentElement?.parentElement])]
+    .filter(visible);
+  const statementOf = box => labelsOf(box).filter(node => matchesAgreement(label(node)));
   const agreement = one(boxes.filter(box => {
     return visible(box) && matchesAgreement(box.getAttribute('aria-label')) ||
       statementOf(box).length > 0;
@@ -124,14 +124,19 @@ export async function operateSellerLogin(origin, path, action, countryCode, fiel
       return usable(control) && label(control) === text &&
         control.getAttribute('data-tracking-id') === trackingId && !control.hasAttribute('href');
     }));
-  const agreed = Boolean(agreement?.checked && !agreement.indeterminate);
-  const loginLabels = automaticApprovalDeadline ? new Set(['授权登录']) : new Set(['授权登录', '登录']);
+  const agreementWords = /授权|同意|须知|隐私|条款|协议|consent|privacy|terms|agree/iu;
+  const agreements = boxes.filter(box => (visible(box) && agreementWords.test(box.getAttribute('aria-label') || '')) ||
+    labelsOf(box).some(node => label(node).length <= 340 && agreementWords.test(label(node)) &&
+      !node.querySelector('input[type="password"],button[type="submit"],input[type="submit"]')));
+  const agreed = agreements.every(box => box.checked && !box.indeterminate);
+  const loginLabels = new Set(['授权登录', '登录']);
   const submit = one(shown(form, 'button,[role="button"],input[type="submit"]').filter(node =>
     loginLabels.has(node.matches('input') ? norm(node.value) : label(node) || norm(node.getAttribute('aria-label')))));
   const matchesFields = () => Boolean(countryMatches && phone.form === password.form &&
     phone.value === fields?.phone && password.value === fields?.password);
   if (action === 'approve') {
-    if (!automaticApprovalDeadline || Date.now() >= automaticApprovalDeadline || !matchesApproval || !submit)
+    if (!automaticApprovalDeadline || Date.now() >= automaticApprovalDeadline || !matchesApproval ||
+        agreements.length !== 1 || agreements[0] !== agreement || !submit || label(submit) !== '授权登录')
       return { state: 'agreement-review' };
     if (agreed) return { state: 'agreement-checked' };
     const target = usable(agreement) ? agreement : one([...(agreement.labels || [])]
@@ -149,18 +154,18 @@ export async function operateSellerLogin(origin, path, action, countryCode, fiel
     submit.click();
     return { state: 'submitted' };
   }
-  return { state: 'form', countryMatches, agreed, matchesApproval, canSubmit: agreed && usable(submit) };
+  return { state: 'form', countryMatches, agreed, hasAgreement: agreements.length > 0,
+    matchesApproval, canSubmit: agreed && usable(submit) };
 }
 
-export async function recoverTemuSession(credential, { api = globalThis.chrome, signal, reportProgress, agreementRevision } = {}) {
+export async function recoverTemuSession(credential, { api = globalThis.chrome, signal, reportProgress, approvedOfficialLogin, onOfficialApproval } = {}) {
   signal?.throwIfAborted();
-  const source = await api.tabs.create({ url: listUrl, active: agreementRevision !== TEMU_LOGIN_AGREEMENT_REVISION });
-  return loginTemuFromSource(source, credential, { api, signal, reportProgress, agreementRevision });
+  const source = await api.tabs.create({ url: listUrl, active: credential == null });
+  return loginTemuFromSource(source, credential, { api, signal, reportProgress, approvedOfficialLogin, onOfficialApproval });
 }
 
-export async function loginTemuFromSource(source, credential, { api = globalThis.chrome, signal, reportProgress, agreementRevision } = {}) {
+export async function loginTemuFromSource(source, credential, { api = globalThis.chrome, signal, reportProgress, approvedOfficialLogin, onOfficialApproval } = {}) {
   const manual = credential == null;
-  const automaticApproval = agreementRevision === TEMU_LOGIN_AGREEMENT_REVISION;
   const { countryCode = '+86', phone, password } = credential || {};
   if (!manual && (!['+86', '+852'].includes(countryCode) || typeof phone !== 'string' || !/^\d{1,20}$/u.test(phone) ||
       typeof password !== 'string' || !password.length)) throw loginError('form', 'Temu 登录信息不完整，请重新保存。');
@@ -182,9 +187,9 @@ export async function loginTemuFromSource(source, credential, { api = globalThis
     if (reply?.frameId === 0 && (!documentId || reply.documentId === documentId)) return reply;
   };
   const execute = async (...args) => (await executeInDocument(...args))?.result;
-  const focus = async tab => {
+  const focus = async (tab, required = manual) => {
     signal?.throwIfAborted();
-    if (automaticApproval) return;
+    if (!required) return;
     await api.tabs.update(tab.id, { active: true });
     await api.windows.update(tab.windowId, { focused: true });
   };
@@ -193,6 +198,11 @@ export async function loginTemuFromSource(source, credential, { api = globalThis
     if (lastProgress === step) return;
     lastProgress = step;
     await reportProgress?.({ step, tabId });
+  };
+  const assist = async (step, tab) => {
+    if (lastProgress === step) return;
+    await focus(tab, true);
+    await progress(step, tab.id);
   };
   const sellerDeadline = Date.now() + 30_000;
   const deadline = Date.now() + 5 * 60_000;
@@ -207,8 +217,8 @@ export async function loginTemuFromSource(source, credential, { api = globalThis
   let submitted = false;
   let formDeadline = 0;
   let human = false;
-  let automaticApprovalBlocked = false;
   let automaticApprovalDocument;
+  let requestedOfficialApproval;
   events.addListener(observePopup, {
     url: [{ schemes: ['https'], hostEquals: new URL(popupOrigin).hostname, pathEquals: popupPath }],
   });
@@ -294,8 +304,7 @@ export async function loginTemuFromSource(source, credential, { api = globalThis
       const view = await perform('inspect');
       if (view?.state === 'verification') {
         human = true;
-        automaticApprovalBlocked = true;
-        await progress('请在 Temu 官方登录窗口完成验证', popup.id);
+        await assist('请在 Temu 官方登录窗口完成验证', popup);
       } else if (manual) {
         await progress('请在 Temu 官方窗口完成登录', popup.id);
       } else if (view?.state === 'form') {
@@ -311,28 +320,30 @@ export async function loginTemuFromSource(source, credential, { api = globalThis
         } else if (submitted) {
           await progress('正在等待 Temu 卖家中心恢复', popup.id);
         } else if (!filled) {
-          await progress('请在 Temu 官方窗口核对表单并完成登录', popup.id);
-        } else if ((agreementRevision && (!automaticApproval || !view.matchesApproval)) ||
-            (automaticApprovalDocument && automaticApprovalDocument !== view.documentId)) {
-          await progress('请在 Temu 官方窗口核对已更新的登录协议', popup.id);
+          await assist('请在 Temu 官方窗口核对表单并完成登录', popup);
         } else if (!view.agreed) {
-          if (automaticApproval && !automaticApprovalBlocked && !automaticApprovalDocument && view.documentId) {
+          if (approvedOfficialLogin === true && view.matchesApproval && !automaticApprovalDocument && view.documentId) {
             automaticApprovalDocument = view.documentId;
             const result = await perform('approve', fields, view.documentId, true);
-            if (result?.state === 'verification' || result?.state === 'agreement-review') automaticApprovalBlocked = true;
             if (result?.state === 'agreement-review')
-              await progress('请在 Temu 官方窗口核对登录协议', popup.id);
+              await assist('请在 Temu 官方窗口完成页面提示', popup);
           } else {
-            await progress('请在 Temu 官方窗口阅读并确认登录协议', popup.id);
+            if (view.matchesApproval) requestedOfficialApproval = view.documentId;
+            await assist('请在 Temu 官方窗口完成页面提示', popup);
           }
-        } else if (view.canSubmit && !automaticApprovalBlocked) {
-          const result = await perform('submit', fields, view.documentId, Boolean(automaticApprovalDocument));
+        } else if (automaticApprovalDocument && view.hasAgreement &&
+            (automaticApprovalDocument !== view.documentId || !view.matchesApproval)) {
+          await assist('请在 Temu 官方窗口完成页面提示', popup);
+        } else if (view.canSubmit && view.documentId) {
+          const reusedApproval = automaticApprovalDocument === view.documentId && view.hasAgreement;
+          if (requestedOfficialApproval === view.documentId && view.matchesApproval) onOfficialApproval?.();
+          const result = await perform('submit', fields, view.documentId, reusedApproval);
           // An interrupted script may already have clicked before the popup navigated.
           submitted = !result || result.state === 'submitted';
           if (result?.state === 'manual-submit') filled = false;
-          if (result?.state === 'verification' || result?.state === 'agreement-review') automaticApprovalBlocked = true;
+          if (result?.state === 'agreement-review') await assist('请在 Temu 官方窗口完成页面提示', popup);
         } else {
-          await progress('请在 Temu 官方窗口点击登录', popup.id);
+          await assist('请在 Temu 官方窗口点击登录', popup);
         }
       }
       if (!manual && !human && !fillAttempted && Date.now() >= formDeadline && view?.state !== 'verification')

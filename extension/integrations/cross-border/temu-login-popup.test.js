@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { operateSellerLogin, recoverTemuSession, TEMU_LOGIN_AGREEMENT_REVISION } from './temu-login-popup.js';
+import { operateSellerLogin, recoverTemuSession } from './temu-login-popup.js';
 
 const origin = 'https://seller.kuajingmaihuo.com';
 const path = '/settle/seller-login';
@@ -30,7 +30,7 @@ function fixture({ terms = consent, additional = '', url = origin + path } = {})
   return {
     document, dom,
     get submitted() { return clicks; },
-    get agreed() { return document.querySelector('input[type="checkbox"]').checked; },
+    get agreed() { return document.querySelector('input[type="checkbox"]')?.checked; },
     run: (action, deadline) => operate(origin, path, action, '+86', fields, deadline),
   };
 }
@@ -47,6 +47,26 @@ test('approves the known visible authorization only with an unexpired grant', as
     assert.equal((await page.run('submit', Date.now() + 10000)).state, 'submitted');
     assert.equal(page.submitted, 1);
   } finally { page.dom.window.close(); }
+});
+
+test('submits saved credentials on normal forms and leaves a newly required official agreement to the user', async () => {
+  const normal = fixture({ terms: '<label><input type="checkbox">记住我</label>' });
+  const changed = fixture({ terms: '<label><input type="checkbox">同意新版服务协议</label>' });
+  try {
+    assert.equal((await normal.run('submit')).state, 'submitted');
+    assert.equal(normal.agreed, false);
+    assert.equal(normal.submitted, 1);
+    assert.equal((await changed.run('submit')).state, 'agreement');
+    assert.equal((await changed.run('approve', Date.now() + 10000)).state, 'agreement-review');
+    assert.equal(changed.agreed, false);
+    const box = changed.document.querySelector('input[type="checkbox"]');
+    box.click();
+    assert.equal((await changed.run('submit')).state, 'submitted');
+    assert.equal(changed.submitted, 1);
+  } finally {
+    normal.dom.window.close();
+    changed.dom.window.close();
+  }
 });
 
 test('declines changes to the statement or controls, duplicated terms, or another origin', async () => {
@@ -123,7 +143,7 @@ test('background recovery pins authorization and submission to the same official
         assert.equal(target.tabId, popup.id);
         const action = args[2];
         if (action === 'inspect') return reply({ state: 'form', countryMatches: true, agreed,
-          matchesApproval: true, canSubmit: agreed });
+          hasAgreement: true, matchesApproval: true, canSubmit: agreed });
         actions.push(action);
         assert.deepEqual(target.documentIds, [documentId]);
         if (action === 'fill') return reply({ state: 'filled' });
@@ -139,7 +159,7 @@ test('background recovery pins authorization and submission to the same official
     },
   };
   const result = await recoverTemuSession({ ...fields, countryCode: '+86' }, {
-    api, signal: AbortSignal.timeout(3000), agreementRevision: TEMU_LOGIN_AGREEMENT_REVISION,
+    api, signal: AbortSignal.timeout(3000), approvedOfficialLogin: true,
   });
   assert.equal(result.url, source.url);
   assert.deepEqual(actions, ['fill', 'approve', 'submit']);

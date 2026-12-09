@@ -1,8 +1,10 @@
 import { loopbackMediaWorkerBase, normalizeMediaOrigins } from './media.js';
 import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_TIMEOUT, createContentWorkbenchTransport, createWorkerFetcher,
   gatewayWorkerBody, usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
+import { requestRichImageCatalog, RICH_IMAGE_CATALOG_MESSAGE } from "./rich-image-catalog.js";
 import { createTemuLoginAccounts } from './temu-login-accounts.js';
 import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
+import { createTencentDocumentAccess } from './tencent-document-access.js';
 import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
   platformAccountFailure, platformAccountRequest, platformAccountSender, platformAccountContentSender,
   readPlatformAccountScope, validPlatformAccountScope } from './platform-account-bridge.js';
@@ -47,7 +49,7 @@ export function workerEndpoint(input) {
 
 export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm, temuLogin,
     focusTab = async () => false,
-    readWorkbenchScope, contentWorkbench, loginPermissionFlow,
+    readWorkbenchScope, contentWorkbench, loginPermissionFlow, tencentDocumentAccess,
     interval = setInterval, clearInterval: clear = clearInterval,
     schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
@@ -217,7 +219,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
           recoverTemuLogin: input => temuLogin.recoverForBot(config, input),
         }),
         ...(temuSessionActions.has(task.action) && task.params?.platform === 'temu' && temuLogin && {
-          recoverAuthorizedTemuLogin: input => temuLogin.recoverForBot(config, { ...input, requireAuthorization: true }),
+          recoverAuthorizedTemuLogin: input => temuLogin.recoverForBot(config, { ...input, savedAccountOnly: true }),
           validateTemuSession: shop => temuLogin.validateBotSession(config, shop),
         }),
         ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
@@ -243,7 +245,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         ? { status: 'submission_unknown', message: '已停止浏览器后续操作，请在卖家中心核对是否已提交。' }
         : { status: 'cancelled', message: '已停止浏览器任务。' };
     }
-    await storage.set({ [JOURNAL]: { ...entry, result } });
+    if (task.action !== 'temu_workbook_read') await storage.set({ [JOURNAL]: { ...entry, result } });
     await complete(config, { ...entry, result });
     return 0;
   }
@@ -460,13 +462,20 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return { config, browserScope };
   }
 
-  async function manageTaskCenter(payload, sender) {
+  async function manageWorkbenchRequest(action, payload, sender, expectedConfig) {
     if (!contentWorkbench) throw platformAccountError('platform-account-unavailable');
-    const { config, browserScope } = await requirePairedWorkbench(sender);
+    const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
     await requireWorkbenchScope(sender, browserScope);
     await requireConnection(config);
     const connection = { ...contentConnection(sender.page), token: config.token };
-    const result = await post(connection, 'task-center', payload, { source: sender });
+    const route = action === 'task-center' ? 'task-center' : 'shop-pricing';
+    const timeout = action === 'workbook-sources' &&
+      ['preview-association', 'base-asset'].includes(payload.operation) ? 50000 : undefined;
+    const result = await post(connection, route, payload, { source: sender, timeout }).catch(error => {
+      if (route === 'shop-pricing' && error?.status >= 400 && error.status < 500)
+        throw platformAccountError('platform-account-' + action);
+      throw error;
+    });
     const active = executing;
     if (payload.action === 'cancel' && result?.task?.id === payload.id && result.task.status === 'stopping' &&
         active?.id === payload.id && sameConnection(active.config, config))
@@ -476,10 +485,46 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return result;
   }
 
+  let catalogAuthorization;
+  async function manageRichImageCatalog(payload, sender) {
+    if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
+    const config = (await current())[CONFIG];
+    checkPlatformAccountPairing(config, sender.page);
+    const connection = value => JSON.stringify([
+      value?.token, value?.deviceId, value?.base, value?.workbenchUrl, value?.workbenchTransport,
+    ]);
+    const key = JSON.stringify([connection(config), sender.page.origin, sender.tabId, sender.documentId]);
+    if (catalogAuthorization?.key !== key || catalogAuthorization.expires <= now()) {
+      const verified = Promise.all([
+        post(config, 'device-scope', {}, { source: sender }),
+        readWorkbenchScope(sender),
+      ]).then(([{ scope }, browserScope]) => {
+        if (!matchesPlatformAccountScope(scope, browserScope)) throw platformAccountError('platform-account-identity');
+      });
+      const entry = { key, expires: now() + 10_000, verified };
+      catalogAuthorization = entry;
+      void verified.catch(() => {
+        if (catalogAuthorization === entry) catalogAuthorization = undefined;
+      });
+    }
+    await catalogAuthorization.verified;
+    if (connection((await current())[CONFIG]) !== connection(config))
+      throw platformAccountError('platform-account-pairing');
+    return requestRichImageCatalog(payload);
+  }
+
   async function managePlatformAccounts(input, sender, expectedConfig) {
     const { action, payload } = platformAccountRequest(input);
     if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
-    if (action === 'task-center') return manageTaskCenter(payload, sender);
+    if (['task-center', 'workbook-sources', 'temu-operations-probe', 'shop-pricing'].includes(action))
+      return manageWorkbenchRequest(action, payload, sender, expectedConfig);
+    if (action === 'tencent-document-access') {
+      if (!tencentDocumentAccess) throw platformAccountError('platform-account-unavailable');
+      const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
+      await requireConnection(config);
+      await requireWorkbenchScope(sender, browserScope);
+      return tencentDocumentAccess(payload.command, sender.tabId);
+    }
     if (!temuLogin?.managePlatformAccounts) throw platformAccountError('platform-account-unavailable');
     if (action === 'connect') return connectWorkbench(sender);
     const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
@@ -521,7 +566,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
   }
 
   const resumeTemuLogin = (payload, sender, expectedConfig) => managePlatformAccounts({ ...payload, action: 'login' }, sender, expectedConfig);
-  return { manage, managePlatformAccounts, resumeTemuLogin, tick, async start() {
+  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, tick, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();
@@ -535,7 +580,7 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
   const worker = createCrossBorderWorker({
     storage: api.storage.local, fetcher: createWorkerFetcher(api), execute,
     temuLogin: api.storage.session && createTemuLoginAccounts(api),
-    contentWorkbench, loginPermissionFlow,
+    contentWorkbench, loginPermissionFlow, tencentDocumentAccess: createTencentDocumentAccess(api),
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
     readWorkbenchScope: sender => readPlatformAccountScope(api, sender),
     setAlarm: async () => {
@@ -558,9 +603,14 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
     return true;
   });
   api.runtime.onMessageExternal?.addListener((message, sender, respond) => {
-    if (message?.type !== PLATFORM_ACCOUNT_MESSAGE) return false;
+    if (message?.type !== PLATFORM_ACCOUNT_MESSAGE && message?.type !== RICH_IMAGE_CATALOG_MESSAGE) return false;
     const trustedSender = platformAccountSender(sender);
     if (!trustedSender) return false;
+    if (message.type === RICH_IMAGE_CATALOG_MESSAGE) {
+      void worker.manageRichImageCatalog(message.payload, trustedSender)
+        .then(respond, error => respond(platformAccountFailure(error)));
+      return true;
+    }
     void worker.managePlatformAccounts(message.payload, trustedSender)
       .then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
     return true;

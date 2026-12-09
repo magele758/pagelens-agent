@@ -1,3 +1,5 @@
+import { isTencentWorksheetName } from '../../flows/temu/hosted/pricing/online.js';
+
 export const PLATFORM_ACCOUNT_MESSAGE = 'pl.crossBorder.platform-accounts';
 const PLATFORM_SCOPE_MESSAGE = 'pl.crossBorder.platform-account-scope';
 const WORKBENCH_PATH = '/ai-shop-cross-country';
@@ -10,7 +12,6 @@ const failures = {
   'platform-account-identity': '当前工作台账号与 PageLens 配对账号不一致，请核对后重新配对。',
   'platform-account-workbench': '无法核对当前工作台登录，请刷新工作台后重试。',
   'platform-account-unavailable': '暂时无法读取平台与账号，请检查 PageLens 连接后重试。',
-  'platform-account-agreement': 'Temu 登录协议已更新，请刷新状态后重新授权。',
   'platform-account-invalid': '请核对平台与账号信息后重试。',
   'platform-account-busy': '浏览器正在处理任务，请稍后再操作平台账号。',
   'platform-account-unsupported': '此平台暂未接入浏览器登录。',
@@ -19,6 +20,10 @@ const failures = {
   'platform-account-window': '暂时无法打开官方登录窗口，请检查 Chrome 的弹窗设置。',
   'platform-account-signout': '暂时无法核实 Temu 已退出，请查看当前浏览器里的 Temu 页面。',
   'platform-account-seller-permission': '请允许 PageLens 访问 Temu 卖家中心。',
+  'platform-account-workbook-sources': '工作簿来源操作未完成，请核对工作台登录和店铺设置后重试。',
+  'platform-account-temu-operations-probe': '暂时无法读取本次经营流程的 Temu 店铺，请核对当前对话和浏览器连接。',
+  'platform-account-shop-pricing': '本批 Temu 商品操作未受理，请核对店铺、工作簿和原任务。',
+  'platform-account-document-access': '暂时无法打开腾讯文档访问页，请重试。',
 };
 
 export function platformAccountError(code) {
@@ -101,11 +106,161 @@ function field(input, key, maxLength, required = false) {
   return value;
 }
 
+const numericIdentity = /^[1-9][0-9]{0,23}$/u;
+const sourceUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const compatibleSession = /^[A-Za-z0-9._:-]+$/u;
+const podPricingActions = ['launch-pod-shop-probe', 'resume-pod-listing'];
+const draftRecoveries = ['temu-english-title-punctuation', 'temu-package-confirmation', 'temu-verify-created-product'];
+const validCny = value => typeof value === 'number' && value > 0 && value <= 1_000_000 && Math.round(value * 100) / 100 === value;
+
+function exactFields(input, fields) {
+  if (Object.keys(input).length !== fields.length || !fields.every(key => Object.hasOwn(input, key)))
+    throw platformAccountError('platform-account-invalid');
+}
+
+function sessionField(input, limit) {
+  const id = field(input, 'sessionId', limit, true);
+  if (!compatibleSession.test(id)) throw platformAccountError('platform-account-invalid');
+  return id;
+}
+
+function uuidField(input, key, required = true) {
+  const value = field(input, key, 36, required);
+  if (value !== undefined && !sourceUuid.test(value)) throw platformAccountError('platform-account-invalid');
+  return value;
+}
+
+function workbookAssociationReference(input) {
+  if (!input || typeof input !== 'object' || Array.isArray(input)) throw platformAccountError('platform-account-invalid');
+  const sheet = field(input, 'sheet', 120);
+  const upload = Object.hasOwn(input, 'file');
+  const sourceId = uuidField(input, 'sourceId', !upload);
+  const payload = { ...(sourceId && { sourceId }), ...(sheet && { sheet }) };
+  if (upload) {
+    const file = field(input, 'file', 160, true);
+    if (!/^\/workspace\/uploads\/[^\\]+\.(?:xlsx|csv)$/iu.test(file) ||
+        file.split('/').some(part => part === '.' || part === '..'))
+      throw platformAccountError('platform-account-invalid');
+    payload.file = file;
+  } else payload.taskId = uuidField(input, 'taskId');
+  exactFields(input, Object.keys(payload));
+  return payload;
+}
+
+function workbookSourcePayload(input) {
+  const { operation } = input;
+  if (!['shops', 'list', 'save', 'remove', 'read', 'association-originals', 'preview-association', 'bind-base', 'bound-base', 'base-asset'].includes(operation))
+    throw platformAccountError('platform-account-invalid');
+  const payload = { action: 'workbook-sources', operation };
+  if (operation !== 'shops') {
+    payload.shopId = field(input, 'shopId', 24, true);
+    if (!numericIdentity.test(payload.shopId)) throw platformAccountError('platform-account-invalid');
+  }
+  if (operation === 'save') {
+    const { kind } = input;
+    if (!['pricing', 'catalog', 'image-brief'].includes(kind)) throw platformAccountError('platform-account-invalid');
+    payload.kind = kind;
+    payload.url = field(input, 'url', 256, true);
+  }
+  if (operation === 'read' || operation === 'remove') payload.sourceId = uuidField(input, 'sourceId');
+  if (['read', 'association-originals', 'preview-association', 'base-asset'].includes(operation)) payload.sessionId = sessionField(input, 192);
+  if (operation === 'read' && Object.hasOwn(input, 'sheet')) {
+    if (!isTencentWorksheetName(input.sheet)) throw platformAccountError('platform-account-invalid');
+    payload.sheet = input.sheet;
+  }
+  if (operation === 'preview-association') {
+    payload.catalog = workbookAssociationReference(input.catalog);
+    payload.pricing = workbookAssociationReference(input.pricing);
+    const style = field(input, 'style', 96);
+    if (style !== undefined) payload.style = style;
+  }
+  if (operation === 'bind-base') {
+    payload.previewId = uuidField(input, 'previewId');
+    payload.style = field(input, 'style', 96, true);
+  }
+  if (operation === 'base-asset') {
+    if (!['base-image', 'size-chart'].includes(input.purpose)) throw platformAccountError('platform-account-invalid');
+    payload.purpose = input.purpose;
+    const style = field(input, 'style', 96);
+    const sheet = field(input, 'sheet', 120);
+    const cell = field(input, 'cell', 10);
+    if ((sheet === undefined) !== (cell === undefined) || cell && !/^[A-Z]{1,3}[1-9][0-9]{0,6}$/u.test(cell))
+      throw platformAccountError('platform-account-invalid');
+    if (style !== undefined) payload.style = style;
+    if (sheet !== undefined) Object.assign(payload, { sheet, cell });
+  }
+  exactFields(input, Object.keys(payload));
+  return payload;
+}
+
+function operationsProbePayload(input) {
+  exactFields(input, ['action', 'sessionId']);
+  return { action: 'launch-temu-operations-probe', sessionId: sessionField(input, 192) };
+}
+
+function podPricingPayload(input, operation, fromWorkbench) {
+  if (!podPricingActions.includes(operation)) throw platformAccountError('platform-account-invalid');
+  const payload = { action: operation, sessionId: sessionField(input, 256) };
+  if (operation === 'launch-pod-shop-probe') {
+    const { productIds, minimumCny, workbookProduct, browserDrafts } = input;
+    const shopId = field(input, 'shopId', 24, true);
+    if (!numericIdentity.test(shopId) || !validCny(minimumCny) || minimumCny < 30 ||
+        !Array.isArray(productIds) || productIds.length < 1 || productIds.length > 60 ||
+        !productIds.every(id => typeof id === 'string' && /^[1-9][0-9]{0,18}$/u.test(id)) ||
+        new Set(productIds).size !== productIds.length || browserDrafts !== undefined && browserDrafts !== true ||
+        !workbookProduct || typeof workbookProduct !== 'object' || Array.isArray(workbookProduct))
+      throw platformAccountError('platform-account-invalid');
+    exactFields(workbookProduct, ['identityType', 'identity', 'snapshotId']);
+    const snapshotId = field(workbookProduct, 'snapshotId', 96, true);
+    if (workbookProduct.identityType !== 'style' || !/^[A-Za-z0-9_-]+$/u.test(snapshotId))
+      throw platformAccountError('platform-account-invalid');
+    Object.assign(payload, { shopId, shopName: field(input, 'shopName', 80, true), site: field(input, 'site', 48, true),
+      minimumCny, productIds, workbookProduct: { identityType: 'style', identity: field(workbookProduct, 'identity', 120, true), snapshotId },
+      ...(browserDrafts === true && { browserDrafts }) });
+  } else {
+    const { priceCny, quantity, recovery, recoveryTaskId } = input;
+    const draftId = field(input, 'draftId', 24, true);
+    const followupNotBefore = field(input, 'followupNotBefore', 24, true);
+    const timestamp = Date.parse(followupNotBefore);
+    if (!numericIdentity.test(draftId) || !validCny(priceCny) || !Number.isSafeInteger(quantity) || quantity < 1 || quantity > 1_000_000 ||
+        !Number.isFinite(timestamp) || new Date(timestamp).toISOString() !== followupNotBefore ||
+        ((recovery !== undefined || recoveryTaskId !== undefined) && (!draftRecoveries.includes(recovery) ||
+          typeof recoveryTaskId !== 'string' || !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(recoveryTaskId))))
+      throw platformAccountError('platform-account-invalid');
+    Object.assign(payload, { draftId, priceCny, quantity, followupNotBefore, ...(recovery && { recovery, recoveryTaskId }) });
+  }
+  exactFields(input, [...Object.keys(payload), ...(fromWorkbench ? ['operation'] : [])]);
+  return payload;
+}
+
+export function isAllowedShopPricingFrame(body) {
+  if (typeof body !== 'string' || body.length > 4096 || !/^[A-Za-z0-9_-]{43}\n/u.test(body)) return false;
+  try {
+    const input = JSON.parse(body.slice(44));
+    if (input?.action === 'launch-temu-operations-probe') return Boolean(operationsProbePayload(input));
+    if (podPricingActions.includes(input?.action)) return Boolean(podPricingPayload(input, input.action, false));
+    return input?.action === 'workbook-sources' && Boolean(workbookSourcePayload(input));
+  } catch {
+    return false;
+  }
+}
+
 export function platformAccountRequest(input) {
   if (!input || typeof input !== 'object' || Array.isArray(input))
     throw platformAccountError('platform-account-invalid');
   const { action } = input;
   switch (action) {
+    case 'workbook-sources':
+      return { action, payload: workbookSourcePayload(input) };
+    case 'temu-operations-probe':
+      return { action, payload: operationsProbePayload(input) };
+    case 'shop-pricing':
+      return { action, payload: podPricingPayload(input, input.operation, true) };
+    case 'tencent-document-access': {
+      if (Object.keys(input).length !== 2 || !['status', 'open'].includes(input.command))
+        throw platformAccountError('platform-account-invalid');
+      return { action, payload: { command: input.command } };
+    }
     case 'task-center': {
       const command = input.command;
       if (command === 'list' && Object.keys(input).length === 2) return { action, payload: { action: command } };
@@ -123,13 +278,7 @@ export function platformAccountRequest(input) {
         id: field(input, 'id', 128), platformId: field(input, 'platformId', 128, true),
         label: field(input, 'label', 64, true), countryCode: field(input, 'countryCode', 8),
         identifier: field(input, 'identifier', 32), password: field(input, 'password', 160),
-        agreementRevision: field(input, 'agreementRevision', 64),
       } };
-    case 'set-auto-login':
-      if (typeof input.enabled !== 'boolean') throw platformAccountError('platform-account-invalid');
-      return { action, payload: { id: field(input, 'id', 128, true),
-        platformId: field(input, 'platformId', 128, true), enabled: input.enabled,
-        agreementRevision: field(input, 'agreementRevision', 64, input.enabled) } };
     case 'delete':
     case 'login':
       return { action, payload: { id: field(input, 'id', 128, true),

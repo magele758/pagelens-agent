@@ -7,6 +7,7 @@ import { captureTab, chromeCall, inject, runJsInTab } from "../lib/chrome.js";
 import { runJs } from "../lib/agent/page-fns.js";
 import { acquireCookiesApi } from "../lib/agent/cookie-tools.js";
 import { TEMU_LOGIN_ACCESS } from "../integrations/cross-border/temu-login-permission.js";
+import { MERCHANT_HOST_PERMISSIONS } from "../lib/merchant-site-access.js";
 import {
   ensureOptionalAccess,
   ensureToolPermissions,
@@ -60,7 +61,6 @@ const INSTALL_API = [
   "unlimitedStorage",
   "webNavigation",
 ];
-const INSTALL_HOSTS = ["https://agentseller.temu.com/*", "https://seller.kuajingmaihuo.com/*"];
 const OPTIONAL_API = [
   "bookmarks",
   "clipboardRead",
@@ -92,7 +92,14 @@ for (const pattern of PREVIOUS_HOSTS) {
 assert.equal(manifest.name, "chrome-auto-agent");
 assert.deepEqual([...manifest.permissions].sort(), [...INSTALL_API].sort());
 assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...OPTIONAL_API].sort());
-assert.deepEqual([...(manifest.host_permissions || [])].sort(), [...INSTALL_HOSTS].sort());
+assert.deepEqual(manifest.host_permissions, MERCHANT_HOST_PERMISSIONS);
+assert.equal(new Set(MERCHANT_HOST_PERMISSIONS).size, MERCHANT_HOST_PERMISSIONS.length);
+for (const pattern of MERCHANT_HOST_PERMISSIONS) {
+  assert.match(pattern, /^https:\/\/[a-z0-9]+(?:[.-][a-z0-9]+)+\/\*$/u, "required access is limited to exact HTTPS hosts");
+}
+assert.ok(MERCHANT_HOST_PERMISSIONS.includes("https://docs.qq.com/*"));
+assert.ok(MERCHANT_HOST_PERMISSIONS.includes("https://www.temu.com/*"));
+assert.ok(MERCHANT_HOST_PERMISSIONS.includes("https://temu.com/*"));
 assert.ok(TEMU_LOGIN_ACCESS.origins.every(origin => manifest.host_permissions.includes(origin)));
 assert.ok(TEMU_LOGIN_ACCESS.permissions.every(permission => manifest.permissions.includes(permission)));
 assert.deepEqual([...(manifest.optional_host_permissions || [])].sort(), [...PREVIOUS_HOSTS].sort());
