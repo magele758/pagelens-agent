@@ -75,11 +75,13 @@ import { bindPinnedTab, clearPinnedTab, pickTargetTab, refreshTab } from "./tab-
 import { applyUiTheme, bindThemeEditor } from "./theme.js";
 import { delegatePanel, trustPanel } from "./trust-runtime.js";
 import { bindWorkflowCatalog } from "./workflow-catalog.js";
+import { bindFlowReleasePanel } from "./flow-release-panel.js";
+import { CATALOG_GATE_MESSAGES, remoteLaunchDenial, resetRemoteCatalogSnapshot, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { bindGeekbiSettings } from "../integrations/geekbi/settings.js";
 import { bindTemuPod } from "../flows/temu/pod/panel.js";
 import { bindTemuHosted } from "../flows/temu/hosted/panel.js";
 import { bindDailyOperations } from "../skill-components/daily-operations/panel.js";
-import { bindWorkflowShortcuts } from "./workflow-shortcuts.js";
+import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "./workflow-shortcuts.js";
 import { bindTemuListingPanel } from "./temu-listing-panel.js";
 import { bindTemuSellerOperationsPanel } from "../flows/temu/seller-operations/panel.js";
 import { bindXiaohongshuLeadPanel } from "../flows/xiaohongshu/panel.js";
@@ -94,6 +96,7 @@ import { isResumableRun } from "../lib/agent/context.js";
 import { DELEGATE_STORAGE_KEY } from "../lib/agent/delegate.js";
 import { APPROVAL_STORAGE_KEY } from "../lib/agent/trust/approval-queue.js";
 import { debugLog, exportDebugLogFresh } from "../lib/debug-log.js";
+import { createSidepanelFlowRelease, XHS_PILOT_FLOW_ID } from "../lib/flow-release/index.js";
 import { testLangfuseConnection } from "../lib/langfuse.js";
 import { clearSavedHandle, pickLibraryFolder, setLibraryPath, syncPackToLibrary } from "../lib/library.js";
 import { initMarkdown } from "../lib/markdown.js";
@@ -373,7 +376,179 @@ async function paintInboxActivity() {
   }
 }
 
-function wire() {
+function bindSidepanelWorkflows(handlers, flowRelease) {
+  const shortcutOptions = { getTargetTab: pickTargetTab, handlers, onTabAccess: refreshTab };
+  const daily = $("workflow-catalog-daily");
+  const dialog = $("workflow-catalog-dialog");
+  const status = $("workflow-catalog-status");
+  let snapshot = null;
+  let pendingCatalog = null;
+  let catalogEpoch = 0;
+
+  function publishLocal() {
+    snapshot = null;
+    resetRemoteCatalogSnapshot();
+    if (daily) {
+      daily.hidden = false;
+      daily.removeAttribute("aria-disabled");
+    }
+    const shortcuts = $("workflow-shortcuts");
+    if (shortcuts) delete shortcuts.dataset.target;
+    renderWorkflowShortcuts(state.tab, { skipHubLookup: true });
+    const result = { mode: "local" };
+    document.dispatchEvent(new CustomEvent("pagelens-flow-catalog", { detail: result }));
+    return result;
+  }
+
+  function refreshCatalog() {
+    if (!flowRelease?.enabled) {
+      catalogEpoch += 1;
+      pendingCatalog = null;
+      return Promise.resolve(publishLocal());
+    }
+    if (pendingCatalog) return pendingCatalog;
+    const epoch = catalogEpoch;
+    if (!snapshot || snapshot.mode !== "remote") {
+      snapshot = setActiveRemoteCatalogSnapshot({ mode: "remote", flows: [] });
+      if (daily) daily.hidden = true;
+    }
+    pendingCatalog = flowRelease.fetchCatalog().then(result => {
+      if (epoch !== catalogEpoch || !flowRelease.enabled) return { mode: "local" };
+      snapshot = setActiveRemoteCatalogSnapshot(result?.mode === "local" ? null : result);
+      if (result?.mode === "local") {
+        resetRemoteCatalogSnapshot();
+        snapshot = null;
+        if (daily) {
+          daily.hidden = false;
+          daily.removeAttribute("aria-disabled");
+        }
+      } else if (daily) {
+        const dailyDenial = remoteLaunchDenial("daily-operations", snapshot);
+        daily.hidden = Boolean(dailyDenial && dailyDenial !== CATALOG_GATE_MESSAGES.upgradeShell);
+        daily.setAttribute("aria-disabled", String(Boolean(dailyDenial)));
+      }
+      // A newly released title can change without changing the shortcut IDs.
+      const shortcuts = $("workflow-shortcuts");
+      if (shortcuts) delete shortcuts.dataset.target;
+      renderWorkflowShortcuts(state.tab, { skipHubLookup: true });
+      document.dispatchEvent(new CustomEvent("pagelens-flow-catalog", { detail: result }));
+      return result;
+    }).finally(() => { pendingCatalog = null; });
+    return pendingCatalog;
+  }
+
+  let prepared = null;
+
+  function rememberPrepared(feature, verdict) {
+    if (verdict?.allowed !== true) {
+      prepared = null;
+      return verdict;
+    }
+    const release = verdict.release && typeof verdict.release === "object" ? verdict.release : {};
+    prepared = {
+      flowId: feature.id,
+      releaseId: release.id ?? verdict.releaseId ?? "",
+      contentSha256: verdict.contentSha256 || release.contentSha256 || "",
+      version: verdict.version || release.version || "",
+    };
+    return verdict;
+  }
+
+  function reportPrepared(event, error) {
+    const ticket = prepared;
+    prepared = null;
+    if (!ticket || typeof flowRelease.reportFlowEvent !== "function") return;
+    const detail = { version: ticket.version, contentSha256: ticket.contentSha256 };
+    if (error) detail.error = error?.message || String(error);
+    void flowRelease.reportFlowEvent(event, {
+      flowId: ticket.flowId,
+      releaseId: ticket.releaseId,
+      contentSha256: ticket.contentSha256,
+      detail,
+    });
+  }
+
+  function instrument(handler) {
+    return async (...args) => {
+      try {
+        const opened = await handler(...args);
+        if (prepared) reportPrepared(opened ? "run_ok" : "run_fail", opened ? null : new Error(CATALOG_GATE_MESSAGES.unopenable));
+        return opened;
+      } catch (error) {
+        if (prepared) reportPrepared("run_fail", error);
+        throw error;
+      }
+    };
+  }
+
+  const instrumented = Object.fromEntries(Object.entries(handlers).map(([key, value]) => (
+    [key, typeof value === "function" ? instrument(value) : value]
+  )));
+
+  async function beforeLaunchWorkflow(feature) {
+    if (!flowRelease?.enabled || typeof flowRelease.prepareWorkflow !== "function") {
+      prepared = null;
+      return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    }
+    if (pendingCatalog) await pendingCatalog;
+    if (!flowRelease.enabled) {
+      prepared = null;
+      return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    }
+    const denial = remoteLaunchDenial(feature.id, snapshot);
+    if (denial) {
+      prepared = null;
+      return { allowed: false, message: snapshot?.message || denial };
+    }
+    try {
+      return rememberPrepared(feature, await flowRelease.prepareWorkflow(feature.id, {
+        requireWrite: feature.id !== XHS_PILOT_FLOW_ID,
+      }));
+    } catch (error) {
+      prepared = null;
+      throw error;
+    }
+  }
+
+  const gatedHandlers = {
+    ...instrumented,
+    beforeLaunchWorkflow,
+    onSyncCatalog: refreshCatalog,
+    // The catalog header invokes this action directly, outside the platform list.
+    async openDailyOperations(...args) {
+      const verdict = await beforeLaunchWorkflow({ id: "daily-operations" });
+      if (verdict?.allowed === false) {
+        openCatalog(verdict.message);
+        return false;
+      }
+      return instrumented.openDailyOperations(...args);
+    },
+  };
+  const open = bindWorkflowCatalog(gatedHandlers);
+  bindWorkflowShortcuts({ ...shortcutOptions, handlers: gatedHandlers });
+
+  function openCatalog(message = snapshot?.message) {
+    open();
+    if (message && status) status.textContent = message;
+  }
+
+  const entry = $("btn-ptc-flow");
+  entry?.addEventListener("click", event => {
+    if (!flowRelease?.enabled) {
+      if (snapshot?.mode === "remote") publishLocal();
+      return;
+    }
+    event.stopImmediatePropagation();
+    if (!dialog || dialog.open || entry.hasAttribute("aria-busy")) return;
+    entry.setAttribute("aria-busy", "true");
+    void refreshCatalog().then(() => openCatalog()).finally(() => entry.removeAttribute("aria-busy"));
+  }, { capture: true });
+  if (flowRelease?.enabled) void refreshCatalog();
+  openCatalog.refresh = refreshCatalog;
+  return openCatalog;
+}
+
+function wire(flowRelease) {
   if (!settingsPage) bindSettingsPage(createSettingsPage({
     root: $("view-settings"),
     getSettings: () => state.settings,
@@ -474,15 +649,28 @@ function wire() {
   const openDailyOperations = bindDailyOperations({ getTargetTab: pickTargetTab, onBack });
   const openTemuPod = bindTemuPod({ getSettings: loadSettings, onBack });
   const openTemuHosted = bindTemuHosted({ getTargetTab: pickTargetTab, onBack });
+  const prepareXhs = flowRelease.enabled ? (options) => {
+    if (!flowRelease.enabled || typeof flowRelease.prepareWorkflow !== "function") {
+      return { mode: "local", allowed: true, payload: null, paramsCap: null };
+    }
+    return flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options);
+  } : null;
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
     getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
+    prepareRemoteFlow: prepareXhs,
+    collectTopics: prepareXhs ? async request => {
+      const decision = await prepareXhs({ requireWrite: false });
+      if (!decision.allowed) throw new Error(decision.message);
+      request.signal.throwIfAborted();
+      const { collectXhsHotTopics } = await import("../flows/xiaohongshu/runtime.js");
+      return collectXhsHotTopics(request);
+    } : undefined,
   });
   const workflowHandlers = {
     openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations,
     openDailyOperations, openTemuPod, openTemuHosted, openXiaohongshuLeadDiscovery, ...captureActions,
   };
-  openCatalog = bindWorkflowCatalog(workflowHandlers);
-  bindWorkflowShortcuts({ getTargetTab: pickTargetTab, handlers: workflowHandlers, onTabAccess: refreshTab });
+  openCatalog = bindSidepanelWorkflows(workflowHandlers, flowRelease);
   try {
   on("btn-settings", "click", () => {
     if (state.view === "settings") {
@@ -936,6 +1124,10 @@ function wire() {
   bindExternalPromptBridge();
   bindMxApprovalPanel($("settings-group-mx-approval"));
   bindCrossBorderWorkerPanel($("block-cross-border-worker"));
+  bindFlowReleasePanel($("block-flow-release"), {
+    flowRelease,
+    onCatalogRefresh: () => (typeof openCatalog?.refresh === "function" ? openCatalog.refresh() : flowRelease.fetchCatalog()),
+  });
   createAgentGatewayPanel({
     root: $("view-settings"),
     copyText,
@@ -1043,7 +1235,7 @@ async function boot() {
     }
     applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
     state.histSort = readHistorySortMode();
-    wire();
+    wire(await createSidepanelFlowRelease());
     syncHistSortControls(state.histSort);
     markWired();
     renderComposerChip();
