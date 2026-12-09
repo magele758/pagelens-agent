@@ -168,7 +168,9 @@
   transform: rotate(45deg);
 }
 
-.workflow-feature:hover { background: var(--surface-hover, var(--bg)); }
+.workflow-feature:not([aria-disabled="true"]):hover { background: var(--surface-hover, var(--bg)); }
+.workflow-feature[aria-disabled="true"] { cursor: not-allowed; }
+.workflow-feature[aria-disabled="true"]::after { visibility: hidden; }
 .workflow-feature:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 
 .workflow-feature span,
@@ -182,6 +184,145 @@
 
 #block-flow-release .hint,
 #block-flow-release .status { overflow-wrap: anywhere; }
+
+#block-flow-release .flow-release-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+#block-flow-release .flow-release-summary {
+  min-width: 0;
+  flex: 1;
+}
+
+#block-flow-release .flow-release-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+#block-flow-release .flow-release-summary strong {
+  font-size: 12px;
+  color: var(--ink);
+}
+
+#block-flow-release .flow-release-summary small {
+  display: block;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+#block-flow-release .flow-release-update,
+.workflow-shell-update {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--line));
+  background: var(--accent-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+#block-flow-release .flow-release-update[hidden],
+.workflow-shell-update[hidden] {
+  display: none;
+}
+
+#block-flow-release .flow-release-update[data-required="true"],
+.workflow-shell-update[data-required="true"] {
+  border-color: color-mix(in srgb, var(--danger) 55%, var(--line));
+  background: color-mix(in srgb, var(--danger) 10%, var(--surface));
+}
+
+#block-flow-release .flow-release-update-copy,
+.workflow-shell-update-copy {
+  min-width: 0;
+  flex: 1;
+}
+
+#block-flow-release .flow-release-update strong,
+.workflow-shell-update strong {
+  display: block;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--ink);
+}
+
+#block-flow-release .flow-release-update[data-required="true"] strong,
+.workflow-shell-update[data-required="true"] strong {
+  color: var(--danger);
+}
+
+.workflow-shell-update p {
+  margin: 3px 0 0;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+#block-flow-release .flow-release-download,
+.workflow-shell-update a {
+  text-decoration: none;
+  color: var(--accent);
+  border-color: var(--accent);
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+#block-flow-release .flow-release-update[data-required="true"] .flow-release-download,
+.workflow-shell-update[data-required="true"] a {
+  color: var(--danger);
+  border-color: var(--danger);
+}
+
+@media (max-width: 460px) {
+  #block-flow-release .flow-release-update,
+  .workflow-shell-update {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
+#block-flow-release > .status:empty {
+  display: none;
+}
+
+#block-flow-release > .status {
+  margin: 8px 0 4px;
+  font-size: 11px;
+}
+
+#block-flow-release > .hint {
+  margin: 3px 0 0;
+}
+
+.icon-btn[data-update-available="true"] {
+  position: relative;
+}
+
+.icon-btn[data-update-available="true"]::after {
+  content: "";
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--surface);
+}
+
+.icon-btn[data-update-required="true"]::after {
+  background: var(--danger);
+}
 
 .workflow-dialog-actions {
   display: flex;

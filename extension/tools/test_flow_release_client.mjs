@@ -340,6 +340,54 @@ test("deny_shell_too_old asks the operator to upgrade the ZIP shell", async () =
   assert.equal(calls.some((call) => routeOf(call.url) === "payload"), false);
 });
 
+test("fetchCatalog normalizes ai-agent-node shellUpdate fields and drops non-http download URLs", async () => {
+  const root = await makeSigner("k1");
+  let payload = {
+    latestVersion: "0.12.2",
+    minRequiredVersion: "0.12.1",
+    forceUpgrade: false,
+    downloadUrl: "https://downloads.example.test/pagelens-0.12.2.zip",
+    changelog: "新增目录同步按钮与版本检查卡片",
+  };
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    shellVersion: "0.12.1",
+    routes: ({ route }) => {
+      assert.equal(route, "catalog");
+      return {
+        ok: true,
+        serverTime: SERVER_TIME,
+        shellUpdate: payload,
+        flows: [{ flowId: FLOW_ID, decision: "allow", version: "1.0.0" }],
+      };
+    },
+  });
+
+  const optional = await client.fetchCatalog();
+  assert.equal(optional.ok, true);
+  assert.equal(optional.shellVersion, "0.12.1");
+  assert.equal(optional.shellUpdate.latestVersion, "0.12.2");
+  assert.equal(optional.shellUpdate.latest, "0.12.2");
+  assert.equal(optional.shellUpdate.hasUpdate, true);
+  assert.equal(optional.shellUpdate.required, false);
+  assert.equal(optional.shellUpdate.forceUpgrade, false);
+  assert.equal(optional.shellUpdate.downloadUrl, "https://downloads.example.test/pagelens-0.12.2.zip");
+  assert.equal(optional.shellUpdate.changelog, "新增目录同步按钮与版本检查卡片");
+
+  payload = {
+    latestVersion: "0.13.0",
+    minRequiredVersion: "0.13.0",
+    forceUpgrade: true,
+    downloadUrl: "javascript:alert(1)",
+    changelog: "必须升级",
+  };
+  const forced = await client.fetchCatalog();
+  assert.equal(forced.shellUpdate.hasUpdate, true);
+  assert.equal(forced.shellUpdate.required, true);
+  assert.equal(forced.shellUpdate.forceUpgrade, true);
+  assert.equal(forced.shellUpdate.downloadUrl, "");
+});
+
 test("writes fail closed while a cache_ttl read survives a short outage", async () => {
   const root = await makeSigner("k1");
   const pack = await signedRelease(root, flowBody());
