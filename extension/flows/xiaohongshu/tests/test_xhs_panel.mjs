@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { DEFAULT_MESSAGE_TEMPLATES, recordOutreachAttempt, createEmptyLedger, XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
 import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { XHS_CRM_BASE_URL_KEY } from "../crm-upload.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -150,7 +151,7 @@ test("restores the last report and the default dry run calls the real planner wi
         requestedReport = true;
         return { [key]: report };
       }
-      if (key === XHS_MARKETING_GOAL_KEY) return {};
+      if (key === XHS_MARKETING_GOAL_KEY || key === XHS_CRM_BASE_URL_KEY) return {};
       assert.equal(key, XHS_OUTREACH_LEDGER_KEY);
       return { [key]: createEmptyLedger() };
     },
@@ -519,4 +520,247 @@ test("reanalyze is disabled without a report and stays stoppable", async t => {
   byId("stop").click();
   await t.waitFor(() => assert.equal(byId("status").textContent, "已停止。"));
   assert.equal(byId("reanalyze").disabled, false);
+});
+
+function cloneReport(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+const crmLeads = [
+  { userId: "high1234", nickname: "小乐", role: "commenter", tier: "high", intentScore: 82 },
+  { userId: "mid12345", nickname: "阿晨", role: "author", tier: "medium", intentScore: 48 },
+  { userId: "watch123", nickname: "读者三", role: "commenter", tier: "watch", intentScore: 12 },
+  { userId: "noise123", nickname: "同行号", role: "author", tier: "irrelevant", intentScore: 3 },
+];
+
+function bindCrmPanel(extra = {}) {
+  const source = cloneReport({ ok: true, scannedNotes: 4, qualifiedNotes: 2, leads: crmLeads, warnings: [] });
+  return {
+    source,
+    open: bindXiaohongshuLeadPanel({
+      loadReport: async () => source,
+      loadLedger: async () => createEmptyLedger(),
+      loadGoal: async () => "",
+      saveGoal: async () => "",
+      getCrmGatewayStatus: async () => null,
+      ...extra,
+    }),
+  };
+}
+
+test("CRM upload counts valuable leads, switches with the selection, and opens the CRM page", async t => {
+  const { byId, change } = mount(t);
+  const uploads = [];
+  const storage = memoryStorage();
+  const { open } = bindCrmPanel({
+    storage,
+    getCrmGatewayStatus: async () => ({ baseUrl: "http://127.0.0.1:8811", locked: false }),
+    uploadToCrm: async request => {
+      uploads.push(request);
+      assert.equal(byId("upload-crm").disabled, true);
+      return {
+        ok: true,
+        created: 1,
+        updated: 0,
+        skippedIrrelevant: 0,
+        syncedIndices: [2],
+        items: [{ index: 2, userId: "watch123", crmLeadId: "crm-watch", action: "created" }],
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+        baseUrl: "http://127.0.0.1:8811",
+      };
+    },
+  });
+  await open();
+  const button = byId("upload-crm");
+  const link = byId("open-crm");
+  assert.equal(button.classList.contains("xhs-primary"), true);
+  assert.equal(button.textContent, "上传有价值用户到 CRM (2)");
+  assert.equal(button.disabled, false);
+  assert.equal(link.hidden, false);
+  assert.equal(link.textContent, "打开 CRM");
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.match(link.getAttribute("rel"), /noopener/);
+  assert.equal(link.href, "http://127.0.0.1:8811/ai-agent-web/crm");
+  assert.equal(byId("crm-config").hidden, true);
+  assert.equal(byId("crm-base-url").value, "http://127.0.0.1:8811");
+  byId("crm-config-toggle").click();
+  assert.equal(byId("crm-config").hidden, false);
+  assert.equal(byId("crm-config-toggle").getAttribute("aria-expanded"), "true");
+
+  byId("lead-select-2").click();
+  assert.equal(button.textContent, "上传已选到 CRM (1)");
+  button.click();
+  await t.waitFor(() => assert.equal(uploads.length, 1));
+  assert.deepEqual(uploads[0].selectedIndices, [2]);
+  assert.equal(uploads[0].baseUrl, "http://127.0.0.1:8811");
+  assert.equal(uploads[0].flowReleaseStatus.baseUrl, "http://127.0.0.1:8811");
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelector(".xhs-crm-badge")?.textContent, "已入 CRM"));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  byId("lead-select-2").click();
+  assert.equal(button.textContent, "上传有价值用户到 CRM (2)");
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1);
+
+  change("intent-filter", "all");
+  byId("lead-select-3").click();
+  assert.equal(button.textContent, "上传已选到 CRM (0)");
+  assert.equal(button.disabled, true);
+});
+
+test("successful CRM upload writes the synced badge and persists the report", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const { source, open } = bindCrmPanel({
+    storage,
+    getTargetTab: () => assert.fail("CRM upload must not use the page"),
+    isAgentBusy: () => true,
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async request => {
+      assert.equal(byId("upload-crm").disabled, true);
+      assert.equal(request.selectedIndices, undefined);
+      assert.equal(request.baseUrl, "http://127.0.0.1:8811");
+      assert.equal(request.storage, storage);
+      assert.ok(request.signal instanceof AbortSignal);
+      return {
+        ok: true,
+        created: 1,
+        updated: 1,
+        skipped: 0,
+        skippedIrrelevant: 1,
+        syncedIndices: [0, 1],
+        items: [
+          { index: 0, userId: "high1234", crmLeadId: "crm-high", action: "created" },
+          { index: 1, userId: "mid12345", crmLeadId: "crm-mid", action: "updated" },
+        ],
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+        baseUrl: "http://127.0.0.1:8811",
+      };
+    },
+  });
+  await open();
+  assert.equal(byId("upload-crm").textContent, "上传有价值用户到 CRM (2)");
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /已上传 2 位用户到 CRM（新增 1 · 更新 1）/u));
+  assert.match(byId("status").textContent, /已排除无关 1 位/u);
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 2);
+  assert.equal(source.leads[0].crmLeadId, "crm-high");
+  assert.ok(source.leads[0].crmSyncedAt);
+  assert.equal(source.leads[1].crmLeadId, "crm-mid");
+  assert.equal(source.leads[2].crmSyncedAt, undefined);
+  assert.equal(source.leads[3].crmSyncedAt, undefined);
+  const saved = storage.data[XHS_LAST_REPORT_KEY];
+  assert.equal(saved.leads[0].crmLeadId, "crm-high");
+  assert.equal(saved.leads[1].crmLeadId, "crm-mid");
+  assert.ok(saved.leads[0].crmSyncedAt);
+  assert.equal(byId("open-crm").href, "http://127.0.0.1:8811/ai-agent-web/crm");
+  assert.equal(byId("upload-crm").disabled, false);
+});
+
+test("expands the CRM address form when unset, then uploads after the address is saved", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const uploads = [];
+  const { source, open } = bindCrmPanel({
+    storage,
+    uploadToCrm: async request => {
+      uploads.push(request);
+      return {
+        ok: true,
+        created: 1,
+        updated: 0,
+        syncedIndices: [0],
+        items: [{ index: 0, crmLeadId: "crm-new", action: "created" }],
+        crmUrl: "http://10.0.0.8:8811/ai-agent-web/crm",
+        baseUrl: request.baseUrl,
+      };
+    },
+  });
+  await open();
+  assert.equal(byId("open-crm").hidden, true);
+  assert.equal(byId("crm-config").hidden, true);
+  byId("upload-crm").click();
+  assert.equal(uploads.length, 0);
+  assert.equal(byId("crm-config").hidden, false);
+  assert.equal(byId("crm-config-toggle").getAttribute("aria-expanded"), "true");
+  assert.match(byId("status").textContent, /http:\/\/127\.0\.0\.1:8811/u);
+  assert.match(byId("status").textContent, /公司网关地址/u);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+
+  byId("crm-base-url").value = "http://10.0.0.8:8811";
+  byId("crm-save-url").click();
+  await t.waitFor(() => assert.equal(byId("open-crm").hidden, false));
+  assert.equal(byId("open-crm").href, "http://10.0.0.8:8811/ai-agent-web/crm");
+  assert.equal(storage.data[XHS_CRM_BASE_URL_KEY], "http://10.0.0.8:8811");
+  assert.match(byId("status").textContent, /已保存 CRM 地址 http:\/\/10\.0\.0\.8:8811/u);
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelector(".xhs-crm-badge")?.textContent, "已入 CRM"));
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].baseUrl, "http://10.0.0.8:8811");
+  assert.equal(uploads[0].selectedIndices, undefined);
+  assert.equal(source.leads[0].crmLeadId, "crm-new");
+  assert.equal(source.leads[1].crmSyncedAt, undefined);
+});
+
+test("marks the status when CRM upload requires a login and keeps the CRM link", async t => {
+  const { byId } = mount(t);
+  const { source, open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "https://gw.example/node",
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "auth_required",
+      status: 401,
+      message: "请先登录 ai-agent-node，再上传到 CRM。",
+      crmUrl: "https://gw.example/node/ai-agent-web/crm",
+      baseUrl: "https://gw.example/node",
+    }),
+  });
+  await open();
+  const link = byId("open-crm");
+  assert.equal(link.hidden, false);
+  assert.equal(link.href, "https://gw.example/node/ai-agent-web/crm");
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
+  assert.match(byId("status").textContent, /请先登录 ai-agent-node/u);
+  assert.equal(link.hidden, false);
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.equal(source.leads[0].crmSyncedAt, undefined);
+  assert.equal(source.leads[0].crmLeadId, undefined);
+});
+
+test("disables CRM upload when no lead is valuable", async t => {
+  const { byId } = mount(t);
+  const uploads = [];
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => ({
+      leads: [
+        { userId: "noise", nickname: "无关", tier: "irrelevant", intentScore: 9 },
+        { userId: "cold", nickname: "冷线索", tier: "watch", intentScore: 0 },
+      ],
+    }),
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    uploadToCrm: async request => { uploads.push(request); return { ok: false, code: "no_valuable_leads" }; },
+  });
+  await open();
+  const button = byId("upload-crm");
+  assert.equal(button.textContent, "上传有价值用户到 CRM (0)");
+  assert.equal(button.disabled, true);
+  button.click();
+  assert.equal(uploads.length, 0);
+});
+
+test("enterprise lock hides CRM address editing and shows the bound gateway", async t => {
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({
+    getCrmGatewayStatus: async () => ({ lockedByPackagedDefaults: true, baseUrl: "https://gw.example/node/" }),
+  });
+  await open();
+  assert.equal(byId("crm-config-toggle").hidden, true);
+  assert.equal(byId("crm-config").hidden, true);
+  assert.equal(byId("crm-lock-hint").hidden, false);
+  assert.equal(byId("crm-lock-hint").textContent, "已绑定企业网关 https://gw.example/node");
+  assert.equal(byId("open-crm").hidden, false);
+  assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm");
+  assert.equal(byId("crm-base-url").value, "");
 });

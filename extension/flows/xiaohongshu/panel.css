@@ -147,6 +147,9 @@
 #xhs-ai-summary .xhs-badge { background: var(--surface); }
 .xhs-body .xhs-topic.xhs-suggested { border-style: dashed; }
 .xhs-ai-badge { border-color: var(--accent); background: var(--accent-soft); color: var(--ink); }
+.xhs-crm-badge { border-color: #1b7f4a; background: #1b7f4a1f; color: #1b7f4a; }
+#xhs-open-crm { align-self: center; color: var(--accent); font-weight: 600; }
+#xhs-crm-config { display: grid; gap: 6px; }
 .xhs-stage-badge { background: var(--bg); color: var(--muted); }
 .xhs-badge[data-intent="irrelevant"] { border-style: dashed; color: var(--muted); background: var(--bg); text-decoration: line-through; }
 .xhs-lead-insight { padding-inline-start: 8px; border-inline-start: 2px solid var(--accent); color: var(--ink); }

@@ -658,6 +658,7 @@ function wire(flowRelease) {
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
     getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
     prepareRemoteFlow: prepareXhs,
+    getCrmGatewayStatus: () => flowRelease.getStatus(),
     collectTopics: prepareXhs ? async request => {
       const decision = await prepareXhs({ requireWrite: false });
       if (!decision.allowed) throw new Error(decision.message);
