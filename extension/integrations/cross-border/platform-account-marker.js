@@ -19,6 +19,13 @@
     'bind-base': ['shopId', 'previewId', 'style'], 'bound-base': ['shopId'],
     'base-asset': ['shopId', 'sessionId', 'purpose'],
   };
+  const pricingProfileFields = {
+    list: [], 'list-platform': [], 'register-current': ['shopId', 'shopName', 'sourceUrl'],
+    read: ['shopId', 'shopName'], product: ['shopId', 'shopName', 'identityType', 'identity'],
+    save: ['shopId', 'shopName', 'revision', 'sourceUrl', 'decrement', 'workbookMinimumCny'],
+    sync: ['shopId', 'shopName', 'revision', 'syncSource'], status: ['shopId', 'shopName'],
+    extract: ['shopId', 'shopName', 'revision'],
+  };
   const hasFields = (input, fields) => Object.keys(input).length === fields.length && fields.every(field => Object.hasOwn(input, field));
   const workbookReferenceShape = input => input && typeof input === 'object' && !Array.isArray(input) &&
     hasFields(input, [...(Object.hasOwn(input, 'file')
@@ -38,6 +45,11 @@
       if (input?.action === 'resume-pod-listing') return hasFields(input,
         ['action', 'sessionId', 'draftId', 'priceCny', 'quantity', 'followupNotBefore',
           ...(Object.hasOwn(input, 'recovery') ? ['recovery', 'recoveryTaskId'] : [])]);
+      if (Object.hasOwn(pricingProfileFields, input?.action)) {
+        const allowed = pricingProfileFields[input.action];
+        return Object.keys(input).every(field => field === 'action' || allowed.includes(field)) &&
+          (!allowed.includes('shopId') || typeof input.shopId === 'string' && /^[1-9][0-9]{0,23}$/u.test(input.shopId));
+      }
       if (input?.action !== 'workbook-sources' || typeof input.operation !== 'string' ||
           !Object.hasOwn(workbookSourceFields, input.operation)) return false;
       if (input.operation === 'read' && Object.hasOwn(input, 'sheet')) return typeof input.sheet === 'string' &&

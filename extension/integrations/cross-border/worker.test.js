@@ -20,7 +20,7 @@ const workbenchTab = workbenchUrl + '/?view=tools#/market';
 const directWorker = 'https://worker.example/api/worker';
 
 function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow,
-  tencentDocumentAccess } = {}) {
+  tencentDocumentAccess, readCurrentPricingShop } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
   let timer;
   let alarmCleared = 0;
@@ -32,6 +32,7 @@ function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScop
       async remove(keys) { for (const key of [keys].flat()) delete state[key]; },
     },
     fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow, tencentDocumentAccess,
+    readCurrentPricingShop,
     schedule(run, delay) { return timer = { run, delay }; },
     unschedule(current) { if (timer === current) timer = undefined; },
     interval(run, delay) { intervals.set(delay, run); return delay; },
@@ -398,7 +399,7 @@ test('the static workbench script keeps pairing responses off the page and refus
   assert.equal(canceled, true);
 });
 
-test('bound workbench routes Temu operating and draft actions through the isolated pricing relay', async () => {
+test('bound workbench routes Temu profile, operating and draft actions through the isolated pricing relay', async () => {
   const page = new URL(workbenchSender.url);
   const network = [];
   const ownId = 'test-extension';
@@ -429,11 +430,24 @@ test('bound workbench routes Temu operating and draft actions through the isolat
     } },
   });
   let scope = browserIdentity;
+  const store = { shopId: '854', shopName: 'Example Temu' };
+  let verified = store;
   const { worker } = fixture({
-    fetcher: async url => { assert.match(url, /\/device-scope$/u); return json({ scope: browserIdentity }); },
+    fetcher: async url => /\/next$/u.test(url) ? json(null) : json({ scope: browserIdentity }),
     readWorkbenchScope: async () => scope,
     contentWorkbench,
+    readCurrentPricingShop: async () => verified,
   });
+  const profiles = { action: 'shop-pricing', operation: 'list' };
+  const register = { action: 'shop-pricing', operation: 'register-current', ...store,
+    sourceUrl: 'https://docs.qq.com/sheet/DSVd5WFJRakVwTVVk?tab=cyq1ua' };
+  const inspect = { action: 'shop-pricing', operation: 'inspect-current' };
+  assert.deepEqual(await worker.managePlatformAccounts(inspect, actualSource), { shop: store });
+  verified = { ...store, shopId: '999' };
+  await assert.rejects(worker.managePlatformAccounts(register, actualSource), { code: 'platform-account-pricing-shop-changed' });
+  verified = null;
+  await assert.rejects(worker.managePlatformAccounts(register, actualSource), { code: 'platform-account-pricing-shop-unverified' });
+  verified = store;
   const sessionId = 'session-10:a';
   const probe = { action: 'temu-operations-probe', sessionId };
   const launch = { shopId: '854', shopName: 'Example Temu', site: 'United Kingdom', sessionId,
@@ -441,23 +455,26 @@ test('bound workbench routes Temu operating and draft actions through the isolat
     workbookProduct: { identityType: 'style', identity: 'Mug 1', snapshotId: 'snapshot-1' } };
   const draft = { sessionId, draftId: '15', priceCny: 89.01, quantity: 10, followupNotBefore: '2026-12-10T00:00:00.000Z',
     recovery: 'temu-verify-created-product', recoveryTaskId: '123456ab-cdef-4010-8fed-cba987654321' };
-  for (const payload of [probe, { ...launch, action: 'shop-pricing', operation: 'launch-pod-shop-probe' },
+  for (const payload of [profiles, register, probe, { ...launch, action: 'shop-pricing', operation: 'launch-pod-shop-probe' },
     { ...draft, action: 'shop-pricing', operation: 'resume-pod-listing' }]) {
     assert.deepEqual(await worker.managePlatformAccounts(payload, actualSource), { accepted: true });
   }
   assert.deepEqual(network, [
+    { action: 'list' },
+    { action: 'register-current', ...store, sourceUrl: register.sourceUrl },
     { action: 'launch-temu-operations-probe', sessionId },
     { action: 'launch-pod-shop-probe', ...launch },
     { action: 'resume-pod-listing', ...draft },
   ]);
-  for (const payload of [{ ...probe, shopId: '854' },
+  for (const payload of [{ ...register, ownerScope: 'another-workbench' }, { ...probe, shopId: '854' },
     { ...launch, action: 'shop-pricing', operation: 'launch-pod-shop-probe', productIds: ['1011', '1011'] },
     { ...draft, action: 'shop-pricing', operation: 'resume-pod-listing', priceCny: 89.001 }]) {
     await assert.rejects(worker.managePlatformAccounts(payload, actualSource), { code: 'platform-account-invalid' });
   }
   scope = { ...browserIdentity, userId: '102' };
   await assert.rejects(worker.managePlatformAccounts(probe, actualSource), { code: 'platform-account-identity' });
-  assert.equal(network.length, 3);
+  await assert.rejects(worker.managePlatformAccounts(register, actualSource), { code: 'platform-account-identity' });
+  assert.equal(network.length, 5);
 });
 
 test('staged material uses a dedicated capability and auto-paired loopback never downloads from its alias', async () => {

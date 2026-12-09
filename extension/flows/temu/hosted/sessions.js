@@ -27,7 +27,8 @@ export function isHostedLoginUrl(value, platform) {
 }
 
 // Serialized by chrome.scripting. Route, seller UI and sign-in evidence are checked separately.
-export function inspectHostedSellerPage(platform, { identityOnly = false } = {}) {
+export function inspectHostedSellerPage(platform, { identityOnly = false, includeTemuShopId = false, expectedUrl } = {}) {
+  if (expectedUrl && location.href !== expectedUrl) return { status: 'changed' };
   const visible = node => node.isConnected && node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
     getComputedStyle(node).visibility !== "hidden";
   const text = node => String(node?.innerText || node?.textContent || "").trim().replace(/\s+/gu, " ");
@@ -45,8 +46,22 @@ export function inspectHostedSellerPage(platform, { identityOnly = false } = {})
   const names = identities.map(text).filter(realName);
   let name = names[0] || "";
   if (identityOnly) {
-    const distinct = new Set(names.map(label => label.normalize('NFKC')));
-    return distinct.size === 1 ? { status: 'ready', name } : { status: 'loading' };
+    const header = includeTemuShopId && isTemu
+      ? identities.filter(node => node.matches('[class*="account-info_mallInfo__"]')).map(text).filter(realName)
+      : [];
+    const candidates = header.length ? header : names;
+    const distinct = new Set(candidates.map(label => label.normalize('NFKC')));
+    if (distinct.size !== 1) return { status: 'loading' };
+    const view = { status: 'ready', name: candidates[0] };
+    if (!isTemu || !includeTemuShopId) return view;
+    // Return only Temu's current shop selector; session cookies stay in the browser.
+    const ids = [...new Set(document.cookie.split(';').flatMap(part => {
+      const match = /^mallid=(.*)$/u.exec(part.trim());
+      if (!match) return [];
+      try { return [decodeURIComponent(match[1]).trim()]; } catch { return ['']; }
+    }))];
+    if (ids.length === 1 && /^[1-9]\d{0,23}$/u.test(ids[0])) view.shopId = ids[0];
+    return view;
   }
   if (!isTemu && !name) {
     const labels = shown('header,[role="banner"],[class*="header" i]').flatMap(el => text(el).split(/\s+/u));

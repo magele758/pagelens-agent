@@ -3,6 +3,9 @@ import { isTemuCampaignGroup, temuCampaignMarket, temuProductMarkets } from '../
 
 const chunkSize = 100;
 const validId = value => typeof value === 'string' && /^[1-9]\d{0,23}$/u.test(value);
+const skuEncoder = new TextEncoder();
+const sellerCode = value => typeof value === 'string' && value === value.trim() && value.length > 0 &&
+  value.length <= 96 && !/[\p{Cc}"\\]/u.test(value) && skuEncoder.encode(value).byteLength <= 96;
 
 export function enrichTemuInventoryThumbnails(cached, observed) {
   if (cached?.complete !== true || !observed?.products?.length || !cached.account || cached.account !== observed.account) return null;
@@ -28,11 +31,15 @@ export function temuShopInventoryProducts(inventory, candidates = []) {
     let item = items.get(row.skcId);
     if (!item) {
       item = { skcId: row.skcId, spuId: row.id, title: row.title || `商品 ${row.skcId}`,
-        skuIds: new Set(), sites: new Set(), siteAmbiguous: false };
+        skuIds: new Set(), sellerCodes: new Map(), sites: new Set(), siteAmbiguous: false };
       items.set(row.skcId, item);
     }
     if (item.spuId !== row.id) throw Error('同一个 SKC 对应了不同的 SPU。');
     item.skuIds.add(row.skuId);
+    if (sellerCode(row.sourceSku)) {
+      const previous = item.sellerCodes.get(row.skuId);
+      item.sellerCodes.set(row.skuId, previous === undefined || previous === row.sourceSku ? row.sourceSku : null);
+    }
     const sites = temuProductMarkets(row.country);
     for (const site of sites) item.sites.add(site);
     item.siteAmbiguous ||= !sites.length || /(?:…|\.\.\.)/u.test(row.country || '') ||
@@ -44,9 +51,12 @@ export function temuShopInventoryProducts(inventory, candidates = []) {
     if (row.currency === 'CNY' && Number.isFinite(row.price) && row.price > 0)
       item.priceCny = item.priceCny === undefined ? row.price : Math.min(item.priceCny, row.price);
   }
-  return [...items.values()].map(({ skuIds, sites, thumbnailUrl, ...item }) => {
+  return [...items.values()].map(({ skuIds, sellerCodes, sites, thumbnailUrl, ...item }) => {
     const suggestion = suggestions.get(item.skcId);
-    return { ...item, skuIds: [...skuIds].sort(), sites: [...sites].sort(), ...(thumbnailUrl && { thumbnailUrl }),
+    const ids = [...skuIds].sort();
+    const sellerSkus = ids.map(id => sellerCodes.get(id) ?? null);
+    return { ...item, skuIds: ids, ...(sellerSkus.some(Boolean) && { sellerSkus }),
+      sites: [...sites].sort(), ...(thumbnailUrl && { thumbnailUrl }),
       ...(suggestion && { delistCandidate: true, impressions30d: suggestion.impressions30d,
         clicks30d: suggestion.clicks30d, paidUnits30d: suggestion.paidUnits30d }) };
   });

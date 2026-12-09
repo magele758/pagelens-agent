@@ -23,6 +23,75 @@ export function operateTemuSellerData({
     visibility.set(node, visible);
     return visible;
   };
+  const modalSelector = '[data-testid="beast-core-modal"]';
+  const dialogSelector = `dialog[open],[aria-modal="true"],[role="dialog"],${modalSelector}`;
+  function dismissInventoryPrompt() {
+    const visible = node => rendered(node) && !node.closest("[inert]");
+    const titleMatches = (root, selector, matches) => [root, ...root.querySelectorAll("div,span,p,h1,h2,h3,h4")].some(node =>
+      visible(node) && node.closest(selector) === root && matches(text(node)));
+    const controlMatches = (control, scope, root) => visible(control) && control.getClientRects().length &&
+      !control.closest('[disabled],[aria-disabled="true"]') && control.closest(scope) === root;
+    const clickKey = Symbol.for("pagelens.temu.inventoryPromptState");
+    function close(control, next) {
+      const state = window[clickKey] ??= { closed: new WeakSet() };
+      if (!state.closed.has(control)) {
+        state.closed.add(control);
+        if (next) state.followUp = next;
+        control.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+      }
+      return { ok: false, code: "loading", error: "正在关闭 Temu 提示。" };
+    }
+    const normalizeCopy = value => value.normalize("NFKC").replace(/\s+/gu, "");
+    const modals = [...document.querySelectorAll(modalSelector)].filter(visible);
+    const growthTitle = /^商品提效,预计最高带来\d+(?:\.\d+)?%\+?流量增长$/u;
+    const growthPrompt = root => titleMatches(root, modalSelector, title => growthTitle.test(normalizeCopy(title)));
+    const abandonCopy = /^放弃将可能影响商品流量[,。]?确定放弃调整价格[?。]?$/u;
+    const dialogs = [...document.querySelectorAll(dialogSelector)].filter(visible);
+    const confirms = dialogs.filter(dialog =>
+      titleMatches(dialog, dialogSelector, title => abandonCopy.test(normalizeCopy(title))));
+    if (confirms.length) {
+      const [confirm] = confirms;
+      const previous = window[clickKey]?.followUp;
+      const followsClose = previous?.shop === inventoryAccount && previous.url === expectedUrl &&
+        performance.now() - previous.clickedAt <= 15_000;
+      const outer = confirm.parentElement?.closest(modalSelector);
+      if (confirms.length === 1 && (followsClose || outer && growthPrompt(outer))) {
+        const choices = [...confirm.querySelectorAll('button,[role="button"]')].filter(control =>
+          controlMatches(control, dialogSelector, confirm) && text(control) === "放弃调整" &&
+          (!control.closest("form") || control.type === "button"));
+        if (choices.length === 1) return close(choices[0]);
+      }
+      return { ok: false, code: "dialog-open", error: "Temu 调价确认提示尚未关闭。" };
+    }
+    const messageHeaderSelector = '[class*="new-bell_header__"]';
+    const titles = /^(?:您的商品可调价提效|商品降价弹窗)$/u;
+    let prompt, closeSelector;
+    const [modal] = modals;
+    const singleModal = modals.length === 1 && dialogs.every(dialog => dialog.contains(modal));
+    const growth = singleModal && growthPrompt(modal);
+    if (singleModal && (growth || titleMatches(modal, modalSelector, title => titles.test(title)))) {
+      [prompt] = modals;
+      closeSelector = 'svg[data-testid="beast-core-modal-icon-close"][class*="MDL_headerCloseIcon_"]';
+    } else if (!dialogs.length) {
+      const headers = [...document.querySelectorAll(messageHeaderSelector)].filter(header => visible(header) &&
+        titleMatches(header, messageHeaderSelector, title => title === "全部消息"));
+      if (headers.length !== 1) return null;
+      [prompt] = headers;
+      closeSelector = '[data-testid="beast-core-icon-close"]';
+    } else {
+      return null;
+    }
+    const scope = modals.length ? modalSelector : messageHeaderSelector;
+    const closeControls = selector => [...prompt.querySelectorAll(selector)].filter(control =>
+      controlMatches(control, scope, prompt));
+    const icons = closeControls(closeSelector);
+    const controls = icons.length ? icons : closeControls('button[type="button"]').filter(button =>
+      text(button) === "关闭" || button.getAttribute("aria-label") === "关闭");
+    if (controls.length !== 1) return { ok: false, code: "dialog-open", error: "Temu 提示尚未关闭。" };
+    const followUp = growth && icons.length === 1
+      ? { shop: inventoryAccount, url: expectedUrl, clickedAt: performance.now() } : null;
+    return close(controls[0], followUp);
+  }
   const viewportStateKey = Symbol.for("pagelens.temu.inventoryViewport");
   const viewportProperty = "min-height";
   function restoreInventoryViewport() {
@@ -41,7 +110,7 @@ export function operateTemuSellerData({
       return { ok: false, code: "page-changed", error: "Temu 商品列表已跳转。" };
     const identities = [...document.querySelectorAll(
       '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]',
-    )].filter(node => rendered(node) && node.getClientRects().length && !node.closest("[inert]"))
+    )].filter(node => rendered(node) && node.getClientRects().length && !node.closest(dialogSelector))
       .map(node => text(node).normalize("NFKC"));
     // Match the same first visible seller identity used to open the goods-list session.
     // The header also renders nested or secondary shop labels that aren't the active identity.
@@ -51,6 +120,10 @@ export function operateTemuSellerData({
       return { ok: false, code: "loading", error: "正在核实 Temu 店铺名称。" };
     if (account !== inventoryAccount)
       return { ok: false, code: "shop-changed", error: "Temu 商品列表与任务店铺不同。" };
+    if (kind === "products" && action === "read") {
+      const dismissal = dismissInventoryPrompt();
+      if (dismissal) return dismissal;
+    }
     if (kind === "products" && action === "inventory-viewport-reset")
       return { ok: true, restored: restoreInventoryViewport() };
   }
@@ -60,7 +133,7 @@ export function operateTemuSellerData({
   if ([...document.querySelectorAll("input[type='password']")].some(rendered)) {
     return { ok: false, code: "login-required", error: "Temu 会话已失效，请登录后重新读取。" };
   }
-  if ([...document.querySelectorAll("dialog[open],[aria-modal='true'],[role='dialog']")].some(rendered)) {
+  if ([...document.querySelectorAll(dialogSelector)].some(rendered)) {
     return { ok: false, code: "dialog-open", error: "当前有弹窗，请回到列表或报表后读取。" };
   }
 
