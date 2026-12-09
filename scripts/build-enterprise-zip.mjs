@@ -7,13 +7,13 @@
  * /api/ops/pagelens-flows/shells 的 release-meta.json。
  *
  * 打包不用系统 zip：它会写入本地时间和宿主扩展字段，SHA-256 无法复现。
- * 这里使用固定 DOS 时间戳的 STORE 归档。
+ * 这里使用固定 DOS 时间戳；能缩小的文件用确定性 DEFLATE（method 8），否则 STORE。
  */
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { crc32 } from "node:zlib";
+import { crc32, deflateRawSync } from "node:zlib";
 import { FLOW_SCHEMA_VERSION_MAX } from "../extension/lib/flow-release/contract.js";
 import { MERCHANT_PANEL } from "../extension/integrations/cross-border/merchant-conversation.js";
 import { MERCHANT_HOST_PERMISSIONS } from "../extension/lib/merchant-site-access.js";
@@ -34,6 +34,7 @@ const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DOS_TIME = 0;
 const DOS_DATE = (1 << 5) | 1;
 const SHELL_REGISTER_PATH = "/api/ops/pagelens-flows/shells";
+const FLOW_KEYS_PATH = "/api/pagelens/flows/keys";
 
 function fail(message) {
   throw new Error(message);
@@ -77,7 +78,7 @@ export function assertPackVersion(raw) {
 }
 
 function assertChannel(raw) {
-  const channel = String(raw ?? "").trim() || "enterprise";
+  const channel = String(raw ?? "").trim() || "prod";
   if (!CHANNEL_RE.test(channel)) fail(`channel 只能包含小写字母、数字、_ 和 -: ${channel}`);
   return channel;
 }
@@ -325,15 +326,19 @@ function zipStore(files) {
     const data = file.data;
     if (data.length > 0xffffffff) fail(`文件过大: ${file.name}`);
     const crc = crc32(data) >>> 0;
+    const compressed = deflateRawSync(data, { level: 9 });
+    const method = compressed.length < data.length ? 8 : 0;
+    const payload = method === 8 ? compressed : data;
+    if (payload.length > 0xffffffff) fail(`文件过大: ${file.name}`);
     const local = Buffer.alloc(30 + nameBuf.length);
     local.writeUInt32LE(0x04034b50, 0);
     local.writeUInt16LE(20, 4);
     local.writeUInt16LE(0x0800, 6);
-    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(method, 8);
     local.writeUInt16LE(DOS_TIME, 10);
     local.writeUInt16LE(DOS_DATE, 12);
     local.writeUInt32LE(crc, 14);
-    local.writeUInt32LE(data.length, 18);
+    local.writeUInt32LE(payload.length, 18);
     local.writeUInt32LE(data.length, 22);
     local.writeUInt16LE(nameBuf.length, 26);
     local.writeUInt16LE(0, 28);
@@ -344,11 +349,11 @@ function zipStore(files) {
     central.writeUInt16LE(0x0314, 4);
     central.writeUInt16LE(20, 6);
     central.writeUInt16LE(0x0800, 8);
-    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(method, 10);
     central.writeUInt16LE(DOS_TIME, 12);
     central.writeUInt16LE(DOS_DATE, 14);
     central.writeUInt32LE(crc, 16);
-    central.writeUInt32LE(data.length, 20);
+    central.writeUInt32LE(payload.length, 20);
     central.writeUInt32LE(data.length, 24);
     central.writeUInt16LE(nameBuf.length, 28);
     central.writeUInt16LE(0, 30);
@@ -358,9 +363,9 @@ function zipStore(files) {
     central.writeUInt32LE(0o100644 * 0x10000, 38);
     central.writeUInt32LE(offset, 42);
     nameBuf.copy(central, 46);
-    parts.push(local, data);
+    parts.push(local, payload);
     centrals.push(central);
-    offset += local.length + data.length;
+    offset += local.length + payload.length;
   }
   const cd = Buffer.concat(centrals);
   const eocd = Buffer.alloc(22);
@@ -432,6 +437,135 @@ function releaseMetaDocument({ channel, extensionId, fileName, version, zipSha25
   };
 }
 
+function resolveManifestKey(manifestKey) {
+  const explicit = manifestKey == null ? "" : String(manifestKey);
+  if (explicit.trim()) return explicit;
+  const fromEnv = process.env.PAGELENS_MANIFEST_KEY;
+  if (fromEnv != null && String(fromEnv).trim()) return String(fromEnv);
+  return explicit;
+}
+
+function isRevokedSigningStatus(status) {
+  if (status === 3 || status === "3") return true;
+  return String(status ?? "").trim().toLowerCase() === "revoked";
+}
+
+function absorbSigningKey(target, rejected, id, pub) {
+  const keyId = String(id || "").trim();
+  const value = String(pub || "").replace(/\s+/g, "");
+  if (!keyId || !value || rejected.has(keyId)) return;
+  target[keyId] = value;
+}
+
+function absorbSigningKeyList(target, rejected, list) {
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const keyId = String(item.keyId || item.kid || item.id || item.key_id || "").trim();
+    if (!keyId) continue;
+    if (isRevokedSigningStatus(item.status ?? item.state)) {
+      rejected.add(keyId);
+      delete target[keyId];
+      continue;
+    }
+    absorbSigningKey(target, rejected, keyId, item.publicKey || item.public_key || item.spki);
+  }
+}
+
+function absorbSigningKeyMap(target, rejected, raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+  for (const [kid, pub] of Object.entries(raw)) {
+    if (typeof pub !== "string") continue;
+    absorbSigningKey(target, rejected, kid, pub);
+  }
+}
+
+function collectActiveSigningKeys(payload) {
+  if (payload == null || payload === "") return {};
+  if (typeof payload !== "object") fail("签名公钥接口没有返回 JSON。");
+  const keys = {};
+  const rejected = new Set();
+  if (Array.isArray(payload)) {
+    absorbSigningKeyList(keys, rejected, payload);
+  } else {
+    absorbSigningKeyList(keys, rejected, payload.keys);
+    const data = payload.data;
+    if (Array.isArray(data)) absorbSigningKeyList(keys, rejected, data);
+    else if (data && typeof data === "object") {
+      absorbSigningKeyList(keys, rejected, data.keys);
+      absorbSigningKeyMap(keys, rejected, data.signingKeys);
+      absorbSigningKeyMap(keys, rejected, data.trustedPublicKeys);
+    }
+    absorbSigningKeyMap(keys, rejected, payload.signingKeys);
+    absorbSigningKeyMap(keys, rejected, payload.trustedPublicKeys);
+    const structured = payload.keys != null
+      || payload.signingKeys != null
+      || payload.trustedPublicKeys != null
+      || payload.data != null;
+    if (!structured) absorbSigningKeyMap(keys, rejected, payload);
+  }
+  for (const id of rejected) delete keys[id];
+  return keys;
+}
+
+async function discardResponseBody(response) {
+  try {
+    if (typeof response?.body?.cancel === "function") await response.body.cancel();
+    else if (typeof response?.arrayBuffer === "function") await response.arrayBuffer();
+  } catch {
+    // 失败响应的正文不影响错误提示。
+  }
+}
+
+async function readSigningKeyResponse(response) {
+  if (typeof response?.json === "function") {
+    try {
+      return await response.json();
+    } catch {
+      fail("签名公钥接口没有返回 JSON。");
+    }
+  }
+  const text = typeof response?.text === "function" ? await response.text() : "";
+  try {
+    return JSON.parse(String(text ?? ""));
+  } catch {
+    fail("签名公钥接口没有返回 JSON。");
+  }
+}
+
+async function fetchActiveSigningKeys(baseUrl, { cookie, fetchImpl } = {}) {
+  const headers = {
+    accept: "application/json",
+    "content-type": "application/json",
+  };
+  const cookieValue = String(cookie ?? "").trim();
+  if (cookieValue) headers.cookie = cookieValue;
+  const fetchFn = fetchImpl || globalThis.fetch;
+  if (typeof fetchFn !== "function") fail("当前 Node 进程没有 fetch，无法 --fetch-keys");
+  let response;
+  try {
+    response = await fetchFn(`${baseUrl}${FLOW_KEYS_PATH}`, {
+      method: "POST",
+      headers,
+      body: "{}",
+      redirect: "manual",
+    });
+  } catch (error) {
+    fail(`无法连接网关拉取签名公钥：${error?.message || error}`);
+  }
+  if (!response) fail("拉取签名公钥失败：没有响应");
+  const status = Number(response.status);
+  if (status === 401 || status === 403) {
+    await discardResponseBody(response);
+    fail("未登录公司网关，请先登录后再拉取签名公钥。");
+  }
+  if (response.ok === false || !Number.isFinite(status) || status < 200 || status >= 300) {
+    await discardResponseBody(response);
+    fail(`拉取签名公钥失败：HTTP ${Number.isFinite(status) ? status : "unknown"}`);
+  }
+  return collectActiveSigningKeys(await readSigningKeyResponse(response));
+}
+
 export async function buildEnterpriseZip({
   rootDir,
   outDir,
@@ -444,7 +578,12 @@ export async function buildEnterpriseZip({
   deviceId,
   accountSlot,
   merchant = false,
+  fetchKeys = false,
+  cookie = "",
+  fetchImpl,
+  insecure = false,
 } = {}) {
+  if (insecure) process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
   if (!rootDir) fail("rootDir 必填");
   if (!outDir) fail("outDir 必填");
   const root = resolve(rootDir);
@@ -457,8 +596,16 @@ export async function buildEnterpriseZip({
   const sourceManifest = readJson(manifestPath);
   const version = assertPackVersion(versionOverride == null ? sourceManifest.version : versionOverride);
   const packChannel = assertChannel(channel);
-  const keys = normalizeSigningKeys(signingKeys);
   const baseUrl = normalizeBaseUrl(flowReleaseBaseUrl);
+  const explicitKeys = normalizeSigningKeys(signingKeys);
+  let keys = explicitKeys;
+  if (fetchKeys) {
+    if (!baseUrl) fail("--fetch-keys 需要非空的 --base-url");
+    const fetched = await fetchActiveSigningKeys(baseUrl, { cookie, fetchImpl });
+    keys = normalizeSigningKeys({ ...fetched, ...explicitKeys });
+    if (!Object.keys(keys).length) fail("没有可用的活跃签名公钥。");
+  }
+  const resolvedManifestKey = resolveManifestKey(manifestKey);
   const packedDeviceId = String(deviceId ?? "").trim();
   const packedAccountSlot = String(accountSlot ?? "").trim();
   const unpackedPath = resolveUnpackedDir(unpackedDir, { root, extensionDir, output });
@@ -466,7 +613,12 @@ export async function buildEnterpriseZip({
     || (flowReleaseBaseUrl != null && String(flowReleaseBaseUrl).trim() !== "")
     || packedDeviceId !== ""
     || packedAccountSlot !== "";
-  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, { version, manifestKey, baseUrl, merchant });
+  const { manifest, extensionId } = buildEnterpriseManifest(sourceManifest, {
+    version,
+    manifestKey: resolvedManifestKey,
+    baseUrl,
+    merchant,
+  });
   const fileName = `pagelens-enterprise-${packChannel}${merchant ? "-merchant" : ""}-${version}.zip`;
   const staging = join(output, `.staging-${process.pid}-${Date.now()}`);
   mkdirSync(output, { recursive: true });
@@ -540,6 +692,9 @@ function parseCli(argv) {
     else if (arg === "--device-id") options.deviceId = takeArg(argv, i, arg), i += 1;
     else if (arg === "--account-slot") options.accountSlot = takeArg(argv, i, arg), i += 1;
     else if (arg === "--unpacked-dir") options.unpackedDir = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--fetch-keys") options.fetchKeys = true;
+    else if (arg === "--cookie") options.cookie = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--insecure") options.insecure = true;
     else if (arg === "--signing-keys") {
       Object.assign(options.signingKeys, normalizeSigningKeys(readJson(takeArg(argv, i, arg))));
       i += 1;
@@ -555,21 +710,25 @@ function parseCli(argv) {
 }
 
 function printHelp() {
-  console.log(`用法: node scripts/build-enterprise-zip.mjs --manifest-key <base64-spki> [选项]
+  console.log(`用法: node scripts/build-enterprise-zip.mjs [--manifest-key <base64-spki>] [选项]
 
 选项:
   --root <dir>              仓库根目录，默认是脚本上级目录
   --out <dir>               输出目录，默认 dist/company
   --version <semver>        覆盖 manifest.version
-  --channel <name>          渠道，默认 enterprise
+  --channel <name>          渠道，默认 prod（仍可用 dev 或其它小写通道名）
   --merchant               商家侧栏仅提供新建对话，并预置跨境站点访问
   --base-url <url>          写入 flow-release-defaults.json，并注入无端口的网关 host_permissions
   --device-id <id>          写入 flow-release-defaults.json 的 deviceId
   --account-slot <slot>     写入 flow-release-defaults.json 的 accountSlot
   --unpacked-dir <dir>      输出与 ZIP 内容一致的解包目录
-  --signing-key <kid=b64>   内置验签公钥，可重复
+  --signing-key <kid=b64>   内置验签公钥，可重复；可补充 --fetch-keys 的结果
   --signing-keys <file>     公钥表 JSON
+  --manifest-key <base64>   公司扩展公钥；未传时读取环境变量 PAGELENS_MANIFEST_KEY
   --manifest-key-file <f>   从文件读取 manifest.key
+  --fetch-keys              POST <base-url>/api/pagelens/flows/keys，拉取未吊销公钥
+  --cookie <str>            拉取公钥时附带的 Cookie，不会写入包内
+  --insecure                仅当前进程设置 NODE_TLS_REJECT_UNAUTHORIZED=0
 
 登记: POST ${SHELL_REGISTER_PATH}，正文为输出目录里的 release-meta.json`);
 }
@@ -593,6 +752,9 @@ async function main() {
     deviceId: options.deviceId,
     accountSlot: options.accountSlot,
     merchant: options.merchant,
+    fetchKeys: options.fetchKeys,
+    cookie: options.cookie,
+    insecure: options.insecure,
   });
   console.log(`${result.zipPath}`);
   if (result.unpackedDir) console.log(`unpackedDir=${result.unpackedDir}`);

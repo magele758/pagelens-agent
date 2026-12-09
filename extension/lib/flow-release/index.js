@@ -142,6 +142,7 @@ export async function createSidepanelFlowRelease() {
   const defaults = readPackagedDefaults(runtime, fetchImpl);
   const storage = chromeLocalStorageAdapter(chromeStorage.local);
   let liveEnabled = false;
+  let lastIdentity = null;
 
   async function readConfig() {
     const [packagedRaw, savedRaw, storedDeviceId] = await Promise.all([
@@ -196,6 +197,35 @@ export async function createSidepanelFlowRelease() {
     }
   }
 
+  async function fetchCurrentIdentity(cleanBase) {
+    if (!cleanBase) return null;
+    try {
+      const init = {
+        method: "GET",
+        credentials: "include",
+        cache: "no-store",
+        redirect: "error",
+        headers: { Accept: "application/json" },
+      };
+      if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(5_000);
+      const response = await fetchImpl(`${cleanBase}/api/identity`, init);
+      if (!response.ok) return null;
+      const json = await response.json().catch(() => null);
+      if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+      const tenantId = String(json.tenantId ?? "").trim();
+      const userId = String(json.userId ?? "").trim();
+      const identify = String(json.identify ?? "").trim();
+      const edition = String(json.clientType ?? json.edition ?? json.clientTypeBucket ?? "").trim();
+      if (!tenantId && !userId) return null;
+      const scope = tenantId && userId && (identify === "0" || identify === "1") && edition
+        ? `${tenantId}:${userId}:${identify}:${edition}`
+        : "";
+      return { tenantId, userId, identify, edition, scope };
+    } catch {
+      return null;
+    }
+  }
+
   async function statusOf() {
     const raw = rawObject(await defaults);
     const packaged = normalizeFlowReleaseConfig(raw);
@@ -209,6 +239,7 @@ export async function createSidepanelFlowRelease() {
       baseUrl: config.baseUrl,
       deviceId: config.deviceId,
       accountSlot: config.accountSlot,
+      identity: config.enabled ? lastIdentity : null,
       trustedKeyIds: Object.keys(config.trustedPublicKeys).sort(),
       hasHostPermission: await hostPermissionGranted(config.baseUrl),
       opsUrl: config.baseUrl ? `${config.baseUrl}/ai-agent-web/ops` : "",
@@ -231,7 +262,14 @@ export async function createSidepanelFlowRelease() {
   async function fetchActiveSigningKeys(cleanBase) {
     let response;
     try {
-      const init = { credentials: "include", cache: "no-store", redirect: "error" };
+      const init = {
+        method: "POST",
+        credentials: "include",
+        cache: "no-store",
+        redirect: "error",
+        headers: { Accept: "application/json", "Content-Type": "application/json" },
+        body: "{}",
+      };
       if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(10_000);
       response = await fetchImpl(`${cleanBase}/api/pagelens/flows/keys`, init);
     } catch (error) {
@@ -345,6 +383,7 @@ export async function createSidepanelFlowRelease() {
       if (await isLockedByPackagedDefaults()) return { ok: false, code: "locked", message: LOCKED };
       await persistConfig({ enabled: false });
       liveEnabled = false;
+      lastIdentity = null;
       return { ok: true, status: await statusOf() };
     },
     async refreshSigningKeys() {
@@ -391,6 +430,7 @@ export async function createSidepanelFlowRelease() {
       }
       if (!result.ok) {
         if (result.code === "auth_required") {
+          lastIdentity = null;
           return {
             ...result,
             mode: "remote",
@@ -402,11 +442,14 @@ export async function createSidepanelFlowRelease() {
         }
         return { ...result, flows: [], message: CATALOG_UNAVAILABLE };
       }
-      if (!result.shellUpdate?.required) return result;
+      const identity = await fetchCurrentIdentity(config.baseUrl);
+      lastIdentity = identity;
+      const enriched = identity ? { ...result, identity } : result;
+      if (!enriched.shellUpdate?.required) return enriched;
       return {
-        ...result,
-        message: shellUpgradeMessage(result.shellUpdate),
-        flows: result.flows.map(flow => flow.decision === "allow"
+        ...enriched,
+        message: shellUpgradeMessage(enriched.shellUpdate),
+        flows: enriched.flows.map(flow => flow.decision === "allow"
           ? { ...flow, decision: "deny_shell_too_old" }
           : flow),
       };

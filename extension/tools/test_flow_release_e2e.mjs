@@ -29,7 +29,7 @@ const MANAGED_FLOW_IDS = [
   "daily-operations",
 ];
 
-function mount(t, { defaults, request, seedDevice = true, permissions } = {}) {
+function mount(t, { defaults, request, seedDevice = true, permissions, identity } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", error => errors.push(error));
   const dom = new JSDOM(html, {
@@ -78,6 +78,11 @@ function mount(t, { defaults, request, seedDevice = true, permissions } = {}) {
             const route = String(url).split("?")[0].split("/").at(-1);
             const body = init?.body ? JSON.parse(init.body) : undefined;
             return request?.(route, body, init);
+          }
+          if (String(url) === `${GATEWAY}/api/identity`) {
+            if (typeof identity === "function") return identity(init);
+            if (identity) return Response.json(identity);
+            return new Response(null, { status: 404 });
           }
           return fixtureFetch(url, init);
         },
@@ -290,6 +295,25 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(byId("workflow-shell-update-link").getAttribute("href"), "https://downloads.example.test/pagelens-0.12.2.zip");
   assert.equal(byId("btn-ptc-flow").dataset.updateAvailable, "true");
   assert.equal(byId("btn-settings").dataset.updateAvailable, "true");
+
+  const zipSha = "0123456789abcdef".repeat(4);
+  byId("workflow-catalog-close").click();
+  shellUpdate = {
+    latestVersion: "0.12.3",
+    minRequiredVersion: "0.12.1",
+    forceUpgrade: false,
+    downloadUrl: `/api/pagelens/flows/shells/${zipSha}.zip`,
+    zipSha256: zipSha.toUpperCase(),
+    changelog: "托管 ZIP 可核对摘要",
+  };
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open
+    && byId("workflow-shell-update-link").getAttribute("href") === `${GATEWAY}/api/pagelens/flows/shells/${zipSha}.zip`,
+    "hosted shell zip resolves against the gateway");
+  assert.match(byId("workflow-shell-update-notes").textContent, /托管 ZIP 可核对摘要 · ZIP SHA-256: 0123456789ab…/);
+  assert.equal(byId("workflow-shell-update-link").getAttribute("title"), zipSha);
+  assert.equal(byId("workflow-shell-update-notes").getAttribute("title"), zipSha);
+
   selectPlatform("xiaohongshu");
   assert.equal(catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).getAttribute("aria-disabled"), null);
 
@@ -527,9 +551,11 @@ test("a directly loaded extension connects and disconnects without reloading the
         },
       };
     },
-    request(route, body) {
-      calls.push({ route, body });
+    request(route, body, init) {
+      calls.push({ route, body, method: init?.method || "GET", headers: init?.headers || {} });
       if (route === "keys") {
+        assert.equal(init?.method, "POST");
+        assert.deepEqual(body, {});
         return Response.json({
           keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
         });
@@ -562,7 +588,7 @@ test("a directly loaded extension connects and disconnects without reloading the
     && byId("btn-flow-release-disconnect").hidden === false
     && byId("btn-flow-release-disconnect").disabled === false,
     "connected and synced without reloading the side panel");
-  assert.equal(calls.some(call => call.route === "keys" && call.body == null), true);
+  assert.equal(calls.some(call => call.route === "keys" && call.method === "POST" && call.body != null), true);
   assert.match(calls.find(call => call.route === "catalog").body.device_id, /^pl-/);
   const seen = new Set();
   for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu"]) {
@@ -580,7 +606,11 @@ test("a directly loaded extension connects and disconnects without reloading the
     && byId("btn-flow-release-disconnect").hidden === true
     && byId("workflow-catalog-sync").hidden === true,
     "disconnect returns to the unconnected state");
-  assert.match(block.querySelector("[data-flow-release=status]").textContent, /尚未连接/);
+  const disconnected = block.querySelector("[data-flow-release=status]").textContent;
+  assert.match(disconnected, /尚未连接公司网关/);
+  assert.match(disconnected, /本地调试模式/);
+  assert.match(disconnected, /extension\//);
+  assert.match(disconnected, /授权并连接/);
 });
 
 test("unlocked local defaults auto-connect and keep the gateway form visible", async t => {
@@ -724,4 +754,38 @@ test("a gateway 401 shows the login prompt and the ops link on the settings card
   assert.equal(link.hidden, false);
   const message = block.querySelector("[data-flow-release=status]").textContent;
   assert.doesNotMatch(message, /网络不可用|无法读取远程工作流目录/);
+});
+
+test("synced catalog with zero entitled flows shows current account scope and entitlement guidance", async t => {
+  const { byId, catalog, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: false,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    identity: {
+      tenantId: "acme",
+      userId: "9001",
+      identify: "1",
+      clientType: "1",
+      clientTypeBucket: "1",
+    },
+    request(route) {
+      if (route === "catalog") return Response.json({ ok: true, flows: [] });
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "zero-entitlement boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  await until(() => {
+    const accountEl = block.querySelector("[data-flow-release=account]");
+    return accountEl && accountEl.hidden === false && accountEl.textContent === "当前账号：acme:9001:1:1";
+  }, "settings card shows logged-in account 4-tuple");
+  assert.match(block.querySelector("[data-flow-release=status]").textContent, /acme:9001:1:1.*尚未开通工作流/u);
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open, "catalog opens with zero flows");
+  assert.equal(byId("workflow-catalog-status").textContent, "已同步 ai-agent-node · 0 个工作流");
+  assert.match(byId("workflow-feature-empty").textContent, /当前账号（acme:9001:1:1）尚未开通工作流/u);
 });
