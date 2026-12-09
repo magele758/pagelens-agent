@@ -295,6 +295,25 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(byId("workflow-shell-update-link").getAttribute("href"), "https://downloads.example.test/pagelens-0.12.2.zip");
   assert.equal(byId("btn-ptc-flow").dataset.updateAvailable, "true");
   assert.equal(byId("btn-settings").dataset.updateAvailable, "true");
+
+  const zipSha = "0123456789abcdef".repeat(4);
+  byId("workflow-catalog-close").click();
+  shellUpdate = {
+    latestVersion: "0.12.3",
+    minRequiredVersion: "0.12.1",
+    forceUpgrade: false,
+    downloadUrl: `/api/pagelens/flows/shells/${zipSha}.zip`,
+    zipSha256: zipSha.toUpperCase(),
+    changelog: "托管 ZIP 可核对摘要",
+  };
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open
+    && byId("workflow-shell-update-link").getAttribute("href") === `${GATEWAY}/api/pagelens/flows/shells/${zipSha}.zip`,
+    "hosted shell zip resolves against the gateway");
+  assert.match(byId("workflow-shell-update-notes").textContent, /托管 ZIP 可核对摘要 · ZIP SHA-256: 0123456789ab…/);
+  assert.equal(byId("workflow-shell-update-link").getAttribute("title"), zipSha);
+  assert.equal(byId("workflow-shell-update-notes").getAttribute("title"), zipSha);
+
   selectPlatform("xiaohongshu");
   assert.equal(catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).getAttribute("aria-disabled"), null);
 
@@ -587,7 +606,11 @@ test("a directly loaded extension connects and disconnects without reloading the
     && byId("btn-flow-release-disconnect").hidden === true
     && byId("workflow-catalog-sync").hidden === true,
     "disconnect returns to the unconnected state");
-  assert.match(block.querySelector("[data-flow-release=status]").textContent, /尚未连接/);
+  const disconnected = block.querySelector("[data-flow-release=status]").textContent;
+  assert.match(disconnected, /尚未连接公司网关/);
+  assert.match(disconnected, /本地调试模式/);
+  assert.match(disconnected, /extension\//);
+  assert.match(disconnected, /授权并连接/);
 });
 
 test("unlocked local defaults auto-connect and keep the gateway form visible", async t => {
