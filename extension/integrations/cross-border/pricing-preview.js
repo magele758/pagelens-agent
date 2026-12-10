@@ -18,7 +18,7 @@ export async function executePricingPreview(params, context = {}, {
   loadPricing = loadPricingState,
   prepare = prepareTemuDeclarations,
 } = {}) {
-  const { platform, shopName, site, decrement, pricingSource, pricingSheet, executionMode, demoFloor, minimumCny,
+  const { platform, shopName, site, decrement, pricingSource, pricingSheet, executionMode, demoFloor, strategyFloor, minimumCny,
     pricingShop, spuIds } = params || {};
   const published = pricingSource === 'shop_pricing';
   const batch = published ? publishedWorkbookPricing(params) : undefined;
@@ -27,9 +27,10 @@ export async function executePricingPreview(params, context = {}, {
       (decrement !== undefined && !positiveCny(decrement)) ||
       (pricingSource !== undefined && pricingSource !== 'online' && !published) ||
       (published && (!batch || !positiveWorkbookCny(decrement) || executionMode !== 'demo' || demoFloor !== undefined ||
-        batch.quotes.some(quote => !scopeText(quote.style, 120)))) ||
+        strategyFloor !== undefined || batch.quotes.some(quote => !scopeText(quote.style, 120)))) ||
       (!published && (minimumCny !== undefined || spuIds !== undefined)) ||
       (demoFloor !== undefined && (executionMode !== 'demo' || !countryName(site) || !positiveCny(demoFloor))) ||
+      (strategyFloor !== undefined && (executionMode !== 'configured' || demoFloor !== undefined || !countryName(site) || !positiveCny(strategyFloor))) ||
       (executionMode !== undefined && !['demo', 'configured'].includes(executionMode))) throw Error('Temu 核价参数不正确。');
 
   const timeout = AbortSignal.timeout(225_000);
@@ -43,12 +44,13 @@ export async function executePricingPreview(params, context = {}, {
   const book = pricingSource === 'online' ? onlinePricingBook(pricingSheet) : undefined;
   if (pricingSource === 'online' && !book) return review('未读取到可用的腾讯核价表同步记录。');
   const state = published ? undefined : await loadPricing(book ? { book } : undefined);
-  if (!published && !state?.book?.quotes?.length && demoFloor === undefined)
+  if (!published && !state?.book?.quotes?.length && demoFloor === undefined && strategyFloor === undefined)
     return review('未读取到核价表。请先在 Bot 同步腾讯核价表，或在浏览器助手导入 Excel。');
   if (state?.book?.quotes?.length) data.pricingSource = book ? 'online' : 'local';
-  data.executionMode = executionMode === 'configured' && state?.options?.executionMode === 'live' ? 'live' : 'demo';
+  data.executionMode = executionMode === 'configured' && (state?.options?.executionMode === 'live' || strategyFloor !== undefined) ? 'live' : 'demo';
   data.decrement = decrement ?? state?.options?.decrement ?? 1;
   if (demoFloor !== undefined) data.demoFloor = demoFloor;
+  if (strategyFloor !== undefined) data.strategyFloor = strategyFloor;
 
   signal.throwIfAborted();
   let seller;
@@ -63,9 +65,10 @@ export async function executePricingPreview(params, context = {}, {
     const getQuote = product => {
       if (published) return product.currency === 'CNY' && temuCampaignMarket(product.country) === batch.market
         ? byProduct.get(product.productId) ?? null : null;
+      const fallbackFloor = demoFloor ?? strategyFloor;
       return lookupProductQuote(state, product) ??
-        (demoFloor !== undefined && product.currency === 'CNY' && countryName(product.country) === countryName(site)
-          ? { country: product.country, currency: 'CNY', floor: demoFloor, floorSource: 'demo' } : null);
+        (fallbackFloor !== undefined && product.currency === 'CNY' && countryName(product.country) === countryName(site)
+          ? { country: product.country, currency: 'CNY', floor: fallbackFloor, floorSource: demoFloor !== undefined ? 'demo' : 'strategy' } : null);
     };
     const result = await prepare({
       api,
