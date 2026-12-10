@@ -1,0 +1,791 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
+import test from "node:test";
+import { buildReleaseSignatureMessage, gatewayOriginPattern } from "../lib/flow-release/contract.js";
+import { createMemoryStorage } from "../lib/flow-release/cache.js";
+import {
+  createFlowReleaseClient,
+  getDefaultFlowReleaseClient,
+  loadFlowReleaseConfig,
+  saveFlowReleaseConfig,
+  setDefaultFlowReleaseClientForTest,
+} from "../lib/flow-release/client.js";
+import { buildKeySetSignatureMessage, encodeBase64, hashPayload } from "../lib/flow-release/verify.js";
+
+const NOW = Date.parse("2026-12-08T08:00:00.000Z");
+const SERVER_TIME = "2026-12-08T08:00:05.000Z";
+const FLOW_ID = "xhs-lead-discovery";
+const BASE = "https://gateway.example.invalid/aipaas-cgw/ai-agent-node";
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+function authWall(status, kind) {
+  if (kind === "html") {
+    return new Response("<!doctype html><html><body>请登录公司网关</body></html>", {
+      status,
+      headers: { "Content-Type": "text/html; charset=utf-8" },
+    });
+  }
+  return jsonResponse({ ok: false, error: "unauthorized", loginUrl: "/login" }, status);
+}
+
+const AUTH_LOGIN_MESSAGE = "未登录公司网关，请先打开网关页面登录后重试。";
+
+function routeOf(url) {
+  return String(url).split("?")[0].split("/").pop();
+}
+
+function flowBody(extra = {}) {
+  return {
+    flowId: FLOW_ID,
+    implVersion: "1.4.0",
+    selectors: { card: ".note" },
+    copy: { title: "发现" },
+    limits: { daily: 20 },
+    xhs: { dryRun: true },
+    ...extra,
+  };
+}
+
+async function makeSigner(id) {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const pkcs8 = privateKey.export({ type: "pkcs8", format: "der" });
+  const key = await crypto.subtle.importKey("pkcs8", pkcs8, { name: "Ed25519" }, false, ["sign"]);
+  return {
+    id,
+    spki,
+    async sign(message) {
+      const signature = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(message)));
+      return encodeBase64(signature);
+    },
+  };
+}
+
+async function signedRelease(signer, value, overrides = {}) {
+  const hashed = await hashPayload(value);
+  const envelope = {
+    flowId: FLOW_ID,
+    version: "1.4.2",
+    channel: "prod",
+    schemaVersion: 1,
+    contentSha256: hashed.sha256,
+    sizeBytes: hashed.sizeBytes,
+    shellMinVersion: "0.12.0",
+    shellMaxVersion: "0.13.0",
+    notAfter: "2027-01-08T00:00:00.000Z",
+    signingKeyId: signer.id,
+    serial: 3,
+    rollbackEpoch: 0,
+    ...overrides,
+  };
+  envelope.signature = await signer.sign(buildReleaseSignatureMessage(envelope));
+  return { envelope, payload: value, hashed };
+}
+
+function allowFlow(pack, extra = {}) {
+  return {
+    flow_id: FLOW_ID,
+    decision: "allow",
+    unchanged: false,
+    release: pack.envelope,
+    params_cap: { tier: "conservative", maxPerRun: 2 },
+    offline_policy: "fail_closed",
+    ttl_sec: 0,
+    ...extra,
+  };
+}
+
+function createHarness({ config, now = () => NOW, routes }) {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = init?.body ? JSON.parse(init.body) : null;
+    const call = { url: String(url), init, body };
+    calls.push(call);
+    assert.equal(init.method, "POST");
+    assert.equal(init.credentials, "include");
+    assert.equal(init.cache, "no-store");
+    assert.equal(init.headers["Content-Type"], "application/json");
+    const produced = await routes({ ...call, route: routeOf(url) });
+    if (produced instanceof Response) return produced;
+    return jsonResponse(produced ?? { ok: true });
+  };
+  const storage = createMemoryStorage();
+  const client = createFlowReleaseClient({
+    fetchImpl,
+    storage,
+    now,
+    getConfig: async () => config,
+    getShellVersion: async () => "0.12.1",
+    headers: { "X-PageLens-Test": "1" },
+  });
+  return { client, calls, storage };
+}
+
+function enabledConfig(signer, extra = {}) {
+  return {
+    enabled: true,
+    baseUrl: BASE,
+    deviceId: "device-1",
+    accountSlot: "slot-a",
+    trustedPublicKeys: { [signer.id]: signer.spki },
+    ...extra,
+  };
+}
+
+test("disabled remote governance stays on the local catalog and does not fetch", async () => {
+  const calls = [];
+  const client = createFlowReleaseClient({
+    fetchImpl: async (url) => {
+      calls.push(url);
+      throw new Error("network should stay idle");
+    },
+    getConfig: async () => ({ enabled: true, baseUrl: "  " }),
+    getShellVersion: () => "0.12.1",
+  });
+  assert.deepEqual(await client.fetchCatalog(), { mode: "local" });
+  assert.deepEqual(await client.prepareFlowExecution(FLOW_ID, { requireWrite: true }), {
+    mode: "local",
+    allowed: true,
+    payload: null,
+    paramsCap: null,
+  });
+  const reported = await client.reportFlowEvent("run_ok", { flowId: FLOW_ID, releaseId: "rel-1" });
+  assert.equal(reported.ok, false);
+  assert.equal(reported.skipped, true);
+  assert.deepEqual(calls, []);
+});
+
+test("resolve then payload is cached and the next unchanged resolve does not download again", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let payloadHits = 0;
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    pack,
+    routes: ({ route, body }) => {
+      if (route === "resolve") {
+        const have = body.flows[0].have_sha256 || "";
+        assert.equal(body.shell_version, "0.12.1");
+        assert.equal(body.device_id, "device-1");
+        assert.equal(body.flows[0].flow_id, FLOW_ID);
+        return {
+          ok: true,
+          server_time: SERVER_TIME,
+          revoked_sha256: [],
+          flows: [allowFlow(pack, { unchanged: have === pack.hashed.sha256 })],
+        };
+      }
+      if (route === "payload") {
+        payloadHits += 1;
+        assert.equal(body.content_sha256, pack.hashed.sha256);
+        return { ok: true, payload: pack.payload, release: pack.envelope, server_time: SERVER_TIME };
+      }
+      return { ok: true };
+    },
+  });
+
+  const first = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(first.mode, "remote");
+  assert.equal(first.allowed, true);
+  assert.equal(first.fromCache, false);
+  assert.equal(first.degradedOffline, false);
+  assert.equal(first.contentSha256, pack.hashed.sha256);
+  assert.deepEqual(first.payload, flowBody());
+  assert.deepEqual(first.paramsCap, { tier: "conservative", maxPerRun: 2 });
+  assert.equal(payloadHits, 1);
+  assert.equal(calls[0].init.headers["X-PageLens-Test"], "1");
+  assert.equal(calls[0].url, `${BASE}/api/pagelens/flows/resolve`);
+
+  const second = await client.prepareFlowExecution(FLOW_ID, { requireWrite: true });
+  assert.equal(second.allowed, true);
+  assert.equal(second.fromCache, true);
+  assert.deepEqual(second.payload, flowBody());
+  assert.equal(payloadHits, 1);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, 1);
+  assert.equal(calls.at(-1).body.flows[0].have_sha256, pack.hashed.sha256);
+});
+
+test("a one-byte payload change fails verification and reports verify_fail", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const canonical = new TextDecoder().decode(pack.hashed.bytes);
+  const tampered = canonical.replace('"daily":20', '"daily":21');
+  assert.equal(tampered.length, canonical.length);
+  assert.notEqual(tampered, canonical);
+  const events = [];
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route, body }) => {
+      if (route === "resolve") {
+        return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })] };
+      }
+      if (route === "payload") return { ok: true, payload: tampered, release: pack.envelope };
+      if (route === "report") {
+        events.push(body);
+        return jsonResponse({ ok: false, error: "unavailable" }, 500);
+      }
+      return { ok: true };
+    },
+  });
+
+  const result = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(result.allowed, false);
+  assert.equal(result.decision, "hash_mismatch");
+  assert.equal(result.payload, null);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, "verify_fail");
+  assert.equal(events[0].flow_id, FLOW_ID);
+  assert.equal(events[0].detail.code, "hash_mismatch");
+
+  const offline = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(offline.allowed, false);
+});
+
+test("revokedSha256 drops the cached payload and refuses execution", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let resolves = 0;
+  let online = true;
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (!online) throw new Error("network down");
+      if (route === "resolve") {
+        resolves += 1;
+        if (resolves > 1) {
+          return {
+            ok: true,
+            server_time: SERVER_TIME,
+            revoked_sha256: [pack.hashed.sha256],
+            flows: [{ flow_id: FLOW_ID, decision: "none" }],
+          };
+        }
+        return {
+          ok: true,
+          server_time: SERVER_TIME,
+          flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })],
+        };
+      }
+      if (route === "payload") return { payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  const cached = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(cached.allowed, true);
+  const revoked = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(revoked.allowed, false);
+  assert.equal(revoked.decision, "none");
+  assert.match(revoked.message, /没有可用/);
+  online = false;
+  const offline = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(offline.allowed, false);
+  assert.notEqual(offline.degradedOffline, true);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, 1);
+});
+
+test("deny_entitlement refuses execution and blocks a previously cached read", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let phase = "allow";
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (phase === "offline") throw new Error("network down");
+      if (route === "resolve") {
+        if (phase === "deny") {
+          return {
+            ok: true,
+            server_time: SERVER_TIME,
+            shell_update: null,
+            flows: [{ flow_id: FLOW_ID, decision: "deny_entitlement", reason: "未开通" }],
+          };
+        }
+        return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })] };
+      }
+      if (route === "payload") return { payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).allowed, true);
+  const payloadCalls = calls.filter((call) => routeOf(call.url) === "payload").length;
+  phase = "deny";
+  const denied = await client.prepareFlowExecution(FLOW_ID, { requireWrite: true });
+  assert.equal(denied.mode, "remote");
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.decision, "deny_entitlement");
+  assert.equal(denied.upgradeRequired, false);
+  assert.equal(denied.message, "未开通");
+  phase = "offline";
+  const offline = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(offline.allowed, false);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, payloadCalls);
+});
+
+test("deny_shell_too_old asks the operator to upgrade the ZIP shell", async () => {
+  const root = await makeSigner("k1");
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      assert.equal(route, "resolve");
+      return {
+        ok: true,
+        server_time: SERVER_TIME,
+        shell_update: { latest: "0.13.0", required: true },
+        flows: [{ flow_id: FLOW_ID, decision: "deny_shell_too_old" }],
+      };
+    },
+  });
+  const result = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(result.allowed, false);
+  assert.equal(result.decision, "deny_shell_too_old");
+  assert.equal(result.upgradeRequired, true);
+  assert.match(result.message, /升级/);
+  assert.equal(result.shellUpdate.latest, "0.13.0");
+  assert.equal(calls.some((call) => routeOf(call.url) === "payload"), false);
+});
+
+test("fetchCatalog normalizes ai-agent-node shellUpdate fields and drops non-http download URLs", async () => {
+  const root = await makeSigner("k1");
+  let payload = {
+    latestVersion: "0.12.2",
+    minRequiredVersion: "0.12.1",
+    forceUpgrade: false,
+    downloadUrl: "https://downloads.example.test/pagelens-0.12.2.zip",
+    changelog: "新增目录同步按钮与版本检查卡片",
+  };
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    shellVersion: "0.12.1",
+    routes: ({ route }) => {
+      assert.equal(route, "catalog");
+      return {
+        ok: true,
+        serverTime: SERVER_TIME,
+        shellUpdate: payload,
+        flows: [{ flowId: FLOW_ID, decision: "allow", version: "1.0.0" }],
+      };
+    },
+  });
+
+  const optional = await client.fetchCatalog();
+  assert.equal(optional.ok, true);
+  assert.equal(optional.shellVersion, "0.12.1");
+  assert.equal(optional.shellUpdate.latestVersion, "0.12.2");
+  assert.equal(optional.shellUpdate.latest, "0.12.2");
+  assert.equal(optional.shellUpdate.hasUpdate, true);
+  assert.equal(optional.shellUpdate.required, false);
+  assert.equal(optional.shellUpdate.forceUpgrade, false);
+  assert.equal(optional.shellUpdate.downloadUrl, "https://downloads.example.test/pagelens-0.12.2.zip");
+  assert.equal(optional.shellUpdate.changelog, "新增目录同步按钮与版本检查卡片");
+
+  payload = {
+    latestVersion: "0.13.0",
+    minRequiredVersion: "0.13.0",
+    forceUpgrade: true,
+    downloadUrl: "javascript:alert(1)",
+    changelog: "必须升级",
+  };
+  const forced = await client.fetchCatalog();
+  assert.equal(forced.shellUpdate.hasUpdate, true);
+  assert.equal(forced.shellUpdate.required, true);
+  assert.equal(forced.shellUpdate.forceUpgrade, true);
+  assert.equal(forced.shellUpdate.downloadUrl, "");
+});
+
+test("fetchCatalog resolves a hosted shell ZIP against baseUrl and rejects other relative URLs", async () => {
+  const sha = "ab".repeat(32);
+  const root = await makeSigner("k1");
+  let downloadUrl = `/api/pagelens/flows/shells/${sha}.zip`;
+  const { client } = createHarness({
+    config: enabledConfig(root, { baseUrl: `${BASE}/` }),
+    shellVersion: "0.12.1",
+    routes: () => ({
+      ok: true,
+      serverTime: SERVER_TIME,
+      shellUpdate: {
+        latestVersion: "0.12.2",
+        downloadUrl,
+        zipSha256: sha.toUpperCase(),
+        changelog: "托管 ZIP",
+      },
+      flows: [],
+    }),
+  });
+
+  const hosted = await client.fetchCatalog();
+  assert.equal(hosted.shellUpdate.downloadUrl, `${BASE}/api/pagelens/flows/shells/${sha}.zip`);
+  assert.equal(hosted.shellUpdate.zipSha256, sha);
+
+  downloadUrl = "/evil";
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = `//evil.example/api/pagelens/flows/shells/${sha}.zip`;
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = "data:text/plain,zip";
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = `/api/pagelens/flows/shells/${sha.toUpperCase()}.zip`;
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+});
+
+test("prepareFlowExecution resolves a hosted shell ZIP against config.baseUrl", async () => {
+  const sha = "cd".repeat(32);
+  const root = await makeSigner("k1");
+  let downloadUrl = `/api/pagelens/flows/shells/${sha}.zip`;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      assert.equal(route, "resolve");
+      return {
+        ok: true,
+        server_time: SERVER_TIME,
+        shell_update: {
+          latest: "0.13.0",
+          required: true,
+          download_url: downloadUrl,
+          zip_sha256: sha.toUpperCase(),
+        },
+        flows: [{ flow_id: FLOW_ID, decision: "deny_shell_too_old" }],
+      };
+    },
+  });
+
+  const hosted = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(hosted.shellUpdate.downloadUrl, `${BASE}/api/pagelens/flows/shells/${sha}.zip`);
+  assert.equal(hosted.shellUpdate.zipSha256, sha);
+
+  downloadUrl = "/evil";
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).shellUpdate.downloadUrl, "");
+
+  downloadUrl = "//evil.example/shell.zip";
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).shellUpdate.downloadUrl, "");
+});
+
+test("writes fail closed while a cache_ttl read survives a short outage", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let nowMs = NOW;
+  let online = true;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    now: () => nowMs,
+    routes: ({ route }) => {
+      if (!online) throw new Error("network down");
+      if (route === "resolve") {
+        return {
+          ok: true,
+          server_time: SERVER_TIME,
+          flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })],
+        };
+      }
+      if (route === "payload") return { payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  const primed = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(primed.allowed, true);
+  assert.equal(primed.offlinePolicy, "cache_ttl");
+  online = false;
+  const write = await client.prepareFlowExecution(FLOW_ID, { requireWrite: true });
+  assert.equal(write.allowed, false);
+  assert.equal(write.decision, "offline");
+  assert.equal(write.degradedOffline, false);
+
+  const read = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(read.allowed, true);
+  assert.equal(read.degradedOffline, true);
+  assert.deepEqual(read.payload, flowBody());
+  assert.deepEqual(read.paramsCap, { tier: "conservative", maxPerRun: 2 });
+
+  nowMs = NOW + 601_000;
+  const expired = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(expired.allowed, false);
+
+  const closed = createFlowReleaseClient({
+    fetchImpl: async () => { throw new Error("network down"); },
+    storage: createMemoryStorage(),
+    now: () => NOW,
+    getConfig: async () => enabledConfig(root),
+    getShellVersion: async () => "0.12.1",
+  });
+  const cold = await closed.prepareFlowExecution(FLOW_ID);
+  assert.equal(cold.allowed, false);
+  assert.equal(cold.degradedOffline, false);
+});
+
+test("catalog returns remote decisions and purges revoked payloads", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let phase = "prime";
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (phase === "offline") throw new Error("network down");
+      if (route === "catalog") {
+        return {
+          ok: true,
+          server_time: SERVER_TIME,
+          shell_update: { latest: "0.12.1" },
+          revoked_sha256: [pack.hashed.sha256.toUpperCase()],
+          flows: [{
+            flow_id: FLOW_ID,
+            decision: "allow",
+            title: "线索只读",
+            description: "仅摘录公开笔记。",
+            version: "1.4.2",
+            params_cap: { tier: "conservative" },
+          }, {
+            flow_id: "unknown-flow",
+            decision: "deny_entitlement",
+          }],
+        };
+      }
+      if (route === "resolve") {
+        return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })] };
+      }
+      if (route === "payload") return { payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).allowed, true);
+  phase = "catalog";
+  const catalog = await client.fetchCatalog();
+  assert.equal(catalog.mode, "remote");
+  assert.equal(catalog.flows[0].flowId, FLOW_ID);
+  assert.equal(catalog.flows[0].id, FLOW_ID);
+  assert.equal(catalog.flows[0].title, "线索只读");
+  assert.deepEqual(catalog.flows[0].paramsCap, { tier: "conservative" });
+  assert.equal(catalog.revokedSha256[0], pack.hashed.sha256);
+  assert.equal(catalog.serverTime, SERVER_TIME);
+  assert.equal(calls.some((call) => call.url === `${BASE}/api/pagelens/flows/catalog`), true);
+  phase = "offline";
+  const offline = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(offline.allowed, false);
+});
+
+test("refreshSigningKeys accepts a root-signed key set and then verifies that key", async () => {
+  const root = await makeSigner("k1");
+  const next = await makeSigner("k2");
+  const pack = await signedRelease(next, flowBody(), { signingKeyId: "k2", serial: 6 });
+  const keySet = {
+    schemaVersion: 1,
+    notAfter: "2027-01-08T00:00:00.000Z",
+    signingKeyId: "k1",
+    keys: [
+      { keyId: "k2", publicKey: next.spki },
+      { keyId: "k1", publicKey: root.spki },
+    ],
+  };
+  keySet.signature = await root.sign(buildKeySetSignatureMessage(keySet));
+  let keysReady = false;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (route === "keys") return { ...keySet, server_time: SERVER_TIME };
+      if (!keysReady) return jsonResponse({ ok: false, error: "too soon" }, 500);
+      if (route === "resolve") return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack)] };
+      if (route === "payload") return { payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  const refreshed = await client.refreshSigningKeys();
+  assert.equal(refreshed.ok, true, refreshed.reason);
+  assert.equal(refreshed.keys.k2, next.spki);
+  assert.equal(refreshed.keys.k1, root.spki);
+  keysReady = true;
+  const admitted = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(admitted.allowed, true, admitted.reason);
+  assert.equal(admitted.release.signingKeyId, "k2");
+});
+
+test("config roundtrip keeps the normalized remote settings and the test seam", async () => {
+  const storage = createMemoryStorage();
+  const saved = await saveFlowReleaseConfig({
+    enabled: true,
+    baseUrl: `${BASE}/`,
+    deviceId: "device-9",
+    accountSlot: "slot-z",
+    trustedPublicKeys: { k1: "abc" },
+  }, storage);
+  assert.equal(saved.enabled, true);
+  assert.equal(saved.baseUrl, BASE);
+  const loaded = await loadFlowReleaseConfig(storage);
+  assert.equal(loaded.deviceId, "device-9");
+  assert.equal(loaded.trustedPublicKeys.k1, "abc");
+
+  const client = createFlowReleaseClient({
+    storage,
+    getConfig: async () => loaded,
+    getShellVersion: () => "0.12.1",
+  });
+  setDefaultFlowReleaseClientForTest(client);
+  try {
+    assert.equal(getDefaultFlowReleaseClient(), client);
+  } finally {
+    setDefaultFlowReleaseClientForTest(null);
+  }
+  const replacement = getDefaultFlowReleaseClient();
+  assert.notEqual(replacement, client);
+  setDefaultFlowReleaseClientForTest(null);
+
+  const quiet = await client.reportFlowEvent("not-an-event", {});
+  assert.equal(quiet.ok, false);
+  assert.equal(quiet.code, "bad_event");
+});
+
+test("carries flow-level serial and rollbackEpoch from ai-agent-node resolve shape across payload fetch", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const { serial, rollbackEpoch, ...releaseWithoutCounters } = pack.envelope;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (route === "resolve") {
+        return {
+          ok: true,
+          serverTime: SERVER_TIME,
+          flows: [{
+            flowId: FLOW_ID,
+            decision: "allow",
+            unchanged: false,
+            serial,
+            rollbackEpoch,
+            release: { ...releaseWithoutCounters, id: 7 },
+            paramsCap: { maxPerRun: 2 },
+          }],
+        };
+      }
+      if (route === "payload") {
+        return {
+          ok: true,
+          flowId: FLOW_ID,
+          release: { ...releaseWithoutCounters, id: 7 },
+          payloadCanonicalJson: new TextDecoder().decode(pack.hashed.bytes),
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  const admitted = await client.prepareFlowExecution(FLOW_ID, { mode: "read" });
+  assert.equal(admitted.allowed, true, admitted.reason);
+  assert.equal(admitted.version, pack.envelope.version);
+  assert.equal(admitted.release.serial, serial);
+  assert.equal(admitted.release.rollbackEpoch, rollbackEpoch);
+});
+
+test("gatewayOriginPattern strips the port and rejects non-http origins", () => {
+  assert.equal(
+    gatewayOriginPattern("https://10.2.31.12:21006/aipaas-cgw/ai-agent-node"),
+    "https://10.2.31.12/*",
+  );
+  assert.equal(gatewayOriginPattern("http://localhost:3000"), "http://localhost/*");
+  assert.equal(gatewayOriginPattern("file:///tmp/pagelens.zip"), "");
+  assert.equal(gatewayOriginPattern("javascript:alert(1)"), "");
+  assert.equal(gatewayOriginPattern(""), "");
+  assert.equal(gatewayOriginPattern("   "), "");
+});
+
+test("401 and 403 login pages stay auth_required for catalog and key refresh", async () => {
+  const root = await makeSigner("k1");
+  for (const status of [401, 403]) {
+    for (const kind of ["html", "json"]) {
+      const { client, calls } = createHarness({
+        config: enabledConfig(root),
+        routes: () => authWall(status, kind),
+      });
+      const catalog = await client.fetchCatalog();
+      assert.equal(catalog.mode, "remote");
+      assert.equal(catalog.ok, false);
+      assert.equal(catalog.code, "auth_required");
+      assert.equal(catalog.message, AUTH_LOGIN_MESSAGE);
+      assert.equal(catalog.reason, AUTH_LOGIN_MESSAGE);
+      assert.notEqual(catalog.code, "network");
+      assert.deepEqual(catalog.flows, []);
+
+      const keys = await client.refreshSigningKeys();
+      assert.equal(keys.ok, false);
+      assert.equal(keys.code, "auth_required");
+      assert.equal(keys.reason, AUTH_LOGIN_MESSAGE);
+      assert.notEqual(keys.code, "network");
+      assert.equal(calls.length, 2);
+    }
+  }
+});
+
+test("a payload envelope for another flow or digest is rejected before it can replace the request", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const wrongSha = "ab".repeat(32);
+  let swap = "flow";
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (route === "resolve") return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack)] };
+      if (route === "payload") {
+        const release = swap === "flow"
+          ? { ...pack.envelope, flowId: "product-listing" }
+          : { ...pack.envelope, contentSha256: wrongSha };
+        return { ok: true, payload: pack.payload, release, server_time: SERVER_TIME };
+      }
+      return { ok: true };
+    },
+  });
+
+  const wrongFlow = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(wrongFlow.allowed, false);
+  assert.equal(wrongFlow.decision, "bad_envelope");
+  assert.equal(wrongFlow.payload, null);
+  assert.match(wrongFlow.message, /载荷信封与请求的工作流或摘要不一致/);
+
+  swap = "sha";
+  const wrongHash = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(wrongHash.allowed, false);
+  assert.equal(wrongHash.decision, "bad_envelope");
+  assert.equal(wrongHash.payload, null);
+  assert.match(wrongHash.message, /载荷信封与请求的工作流或摘要不一致/);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "report").length, 0);
+  assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, 2);
+});
+
+test("allow plus a top-level forceUpgrade still refuses the shell as too old", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      assert.equal(route, "resolve");
+      return {
+        ok: true,
+        server_time: SERVER_TIME,
+        shellUpdate: {
+          latestVersion: "0.13.0",
+          forceUpgrade: true,
+          downloadUrl: "https://downloads.example.test/pagelens-0.13.0.zip",
+        },
+        flows: [allowFlow(pack)],
+      };
+    },
+  });
+  const result = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(result.allowed, false);
+  assert.equal(result.decision, "deny_shell_too_old");
+  assert.equal(result.upgradeRequired, true);
+  assert.equal(result.payload, null);
+  assert.match(result.message, /升级/);
+  assert.equal(result.shellUpdate.forceUpgrade, true);
+  assert.equal(result.shellUpdate.required, true);
+  assert.equal(calls.some((call) => routeOf(call.url) === "payload"), false);
+});

@@ -35,6 +35,23 @@ test('does not commit an interrupted upload and keeps ambiguous markets availabl
   assert.deepEqual(phases, ['begin', 'page']);
 });
 
+test('stop between pages of a 3101-product upload does not send remaining pages or commit', async () => {
+  const controller = new AbortController();
+  const stopped = Error('stopped');
+  const sent = [];
+  await assert.rejects(syncTemuShopInventory(fixture(3101), {
+    signal: controller.signal,
+    async reportProgress({ current }) {
+      if (current === 2) controller.abort(stopped);
+    },
+    async upload(fields) {
+      sent.push(fields.phase);
+      return { snapshotId: 'not-published' };
+    },
+  }), stopped);
+  assert.deepEqual(sent, ['begin', 'page']);
+});
+
 test('a partially read viewport can only fill missing images on exact cached identities', () => {
   const cached = fixture(3);
   const thumbnailUrl = 'https://img.kwcdn.com/product/open/original.jpeg';

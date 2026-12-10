@@ -1,0 +1,782 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import {
+  CRM_IMPORT_PATH,
+  MAX_CRM_IMPORT_BATCH,
+  XHS_CRM_BASE_URL_KEY,
+  buildCrmImportPayload,
+  buildCrmPageUrl,
+  deriveBaseUrlFromSettings,
+  loadSavedCrmBaseUrl,
+  normalizeCrmBaseUrl,
+  resolveCrmBaseUrl,
+  saveCrmBaseUrl,
+  selectValuableLeads,
+  uploadXhsLeadsToCrm,
+} from "../crm-upload.js";
+
+function lead(userId, extra = {}) {
+  return {
+    userId,
+    nickname: extra.nickname || `用户${userId}`,
+    role: extra.role || "commenter",
+    intentScore: extra.intentScore ?? 10,
+    tier: extra.tier || "watch",
+    commentExcerpt: extra.commentExcerpt || "想了解",
+    ...extra,
+    userId,
+  };
+}
+
+function report(leads, extra = {}) {
+  return {
+    marketingGoal: "找正在问购买方式的人",
+    keywords: ["防晒", "敏感肌"],
+    marketSummary: { overview: "夏天防晒需求集中", qualifiedLeadCount: leads.length },
+    leads,
+    ...extra,
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function chromeArea(initial = {}) {
+  const bag = { ...initial };
+  const calls = [];
+  return {
+    calls,
+    bag,
+    async get(key) {
+      if (typeof key === "string") return { [key]: bag[key] };
+      return { ...bag };
+    },
+    async set(items) {
+      calls.push(items);
+      Object.assign(bag, items);
+    },
+    async remove(key) {
+      delete bag[key];
+    },
+    clear() {
+      for (const key of Object.keys(bag)) delete bag[key];
+    },
+  };
+}
+
+describe("normalizeCrmBaseUrl / buildCrmPageUrl", () => {
+  test("keeps http(s) origin and path, and drops query, hash, and trailing slashes", () => {
+    assert.equal(normalizeCrmBaseUrl(" https://CRM.Example/ai-agent-node/// "), "https://crm.example/ai-agent-node");
+    assert.equal(normalizeCrmBaseUrl("http://127.0.0.1:8811/root/?token=1#panel"), "http://127.0.0.1:8811/root");
+    assert.equal(normalizeCrmBaseUrl("http://[::1]:8811/api/"), "http://[::1]:8811/api");
+    assert.equal(buildCrmPageUrl("https://crm.example/ai-agent-node/"), "https://crm.example/ai-agent-node/ai-agent-web/crm");
+    assert.equal(buildCrmPageUrl("http://127.0.0.1:8811"), "http://127.0.0.1:8811/ai-agent-web/crm");
+  });
+
+  test("rejects empty, invalid, and non-http protocols", () => {
+    for (const raw of ["", "   ", "not a url", "ftp://files.example/crm", "javascript:alert(1)", "file:///tmp/crm", "//crm.example/a"]) {
+      assert.equal(normalizeCrmBaseUrl(raw), "", raw);
+      assert.equal(buildCrmPageUrl(raw), "", raw);
+    }
+  });
+});
+
+describe("deriveBaseUrlFromSettings", () => {
+  test("strips the model-proxy suffix from an ai-agent-node provider", () => {
+    assert.equal(deriveBaseUrlFromSettings({
+      textProviders: [
+        { preset: "openai", baseUrl: "https://api.openai.com/v1" },
+        { preset: "ai-agent-node", authMode: "cookie-proxy", baseUrl: "http://127.0.0.1:8811/api/model-proxy/v1/?x=1" },
+      ],
+    }), "http://127.0.0.1:8811");
+    assert.equal(deriveBaseUrlFromSettings({
+      textProviders: [
+        { preset: "ai-agent-node", baseUrl: "https://gw.example/aipaas-cgw/ai-agent-node/api/model-proxy/" },
+      ],
+    }), "https://gw.example/aipaas-cgw/ai-agent-node");
+  });
+
+  test("accepts cookie-proxy model-proxy providers and ignores unrelated ones", () => {
+    assert.equal(deriveBaseUrlFromSettings({
+      textProviders: [
+        { preset: "custom", authMode: "cookie-proxy", baseUrl: "http://10.0.0.8:9000/v1" },
+        { preset: "custom", authMode: "cookie-proxy", baseUrl: "http://10.0.0.8:8811/api/model-proxy" },
+      ],
+    }), "http://10.0.0.8:8811");
+    assert.equal(deriveBaseUrlFromSettings({ textProviders: [] }), "");
+    assert.equal(deriveBaseUrlFromSettings(null), "");
+  });
+
+  test("prefers preset ai-agent-node over an earlier cookie-proxy provider", () => {
+    assert.equal(deriveBaseUrlFromSettings({
+      textProviders: [
+        { preset: "custom", authMode: "cookie-proxy", baseUrl: "http://10.0.0.2:8811/api/model-proxy/v1" },
+        { preset: "ai-agent-node", authMode: "cookie-proxy", baseUrl: "http://127.0.0.1:8811/api/model-proxy/v1" },
+      ],
+    }), "http://127.0.0.1:8811");
+  });
+});
+
+describe("saved CRM base URL", () => {
+  test("round-trips through a Chrome storage area, a Map, and a key-value adapter", async () => {
+    const area = chromeArea();
+    assert.equal(await saveCrmBaseUrl("http://127.0.0.1:8811/api/?q=1", area), "http://127.0.0.1:8811/api");
+    assert.deepEqual(area.calls[0], { [XHS_CRM_BASE_URL_KEY]: "http://127.0.0.1:8811/api" });
+    assert.equal(await loadSavedCrmBaseUrl({ local: area }), "http://127.0.0.1:8811/api");
+
+    const map = new Map();
+    assert.equal(await saveCrmBaseUrl("https://gw.example/node/", map), "https://gw.example/node");
+    assert.equal(map.get(XHS_CRM_BASE_URL_KEY), "https://gw.example/node");
+    assert.equal(await loadSavedCrmBaseUrl(map), "https://gw.example/node");
+
+    const bag = new Map();
+    const adapter = {
+      async get(key) { return bag.get(key); },
+      async set(key, value) { bag.set(key, value); },
+    };
+    assert.equal(await saveCrmBaseUrl("https://adapter.example/crm/", adapter), "https://adapter.example/crm");
+    assert.equal(await loadSavedCrmBaseUrl(adapter), "https://adapter.example/crm");
+    assert.equal(await saveCrmBaseUrl("ftp://nope.example", adapter), "");
+    assert.equal(await loadSavedCrmBaseUrl(adapter), "");
+  });
+});
+
+describe("resolveCrmBaseUrl", () => {
+  const settings = {
+    textProviders: [
+      { preset: "ai-agent-node", baseUrl: "http://10.0.0.9:8811/api/model-proxy/v1" },
+    ],
+  };
+
+  test("locks an enterprise pack to the packaged gateway", async () => {
+    const resolved = await resolveCrmBaseUrl({
+      flowReleaseStatus: {
+        lockedByPackagedDefaults: true,
+        baseUrl: "https://gw.example/ai-agent-node/",
+      },
+      savedBaseUrl: "http://127.0.0.1:8811",
+      settings,
+    });
+    assert.deepEqual(resolved, {
+      baseUrl: "https://gw.example/ai-agent-node",
+      source: "flow-release-locked",
+      locked: true,
+    });
+    const alias = await resolveCrmBaseUrl({
+      flowReleaseStatus: { locked: true, baseUrl: "https://locked.example/node" },
+      savedBaseUrl: "http://127.0.0.1:8811",
+    });
+    assert.equal(alias.locked, true);
+    assert.equal(alias.source, "flow-release-locked");
+    assert.equal(alias.baseUrl, "https://locked.example/node");
+  });
+
+  test("fails closed when an enterprise pack lock has an empty or invalid gateway URL", async () => {
+    const emptyLocked = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: true, baseUrl: "" },
+      savedBaseUrl: "http://127.0.0.1:8811",
+      settings,
+    });
+    assert.deepEqual(emptyLocked, {
+      baseUrl: "",
+      source: "flow-release-locked",
+      locked: true,
+    });
+
+    const invalidLocked = await resolveCrmBaseUrl({
+      flowReleaseStatus: { locked: true, baseUrl: "javascript:alert(1)" },
+      savedBaseUrl: "http://127.0.0.1:8811",
+      settings,
+    });
+    assert.deepEqual(invalidLocked, {
+      baseUrl: "",
+      source: "flow-release-locked",
+      locked: true,
+    });
+  });
+
+  test("prefers saved URL over unlocked flow release, ignores disabled flow release, then falls back to provider", async () => {
+    const savedOverUnlocked = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: false, enabled: true, baseUrl: "https://flow.example/node/" },
+      savedBaseUrl: "http://127.0.0.1:8811/",
+      settings,
+    });
+    assert.deepEqual(savedOverUnlocked, { baseUrl: "http://127.0.0.1:8811", source: "saved", locked: false });
+
+    const released = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: false, enabled: true, baseUrl: "https://flow.example/node/" },
+      savedBaseUrl: "",
+      settings,
+    });
+    assert.deepEqual(released, { baseUrl: "https://flow.example/node", source: "flow-release", locked: false });
+
+    const disabledFlowRelease = await resolveCrmBaseUrl({
+      flowReleaseStatus: { lockedByPackagedDefaults: false, enabled: false, baseUrl: "https://stale.example/node/" },
+      savedBaseUrl: "",
+      settings,
+    });
+    assert.deepEqual(disabledFlowRelease, { baseUrl: "http://10.0.0.9:8811", source: "provider", locked: false });
+
+    const saved = await resolveCrmBaseUrl({ savedBaseUrl: "http://127.0.0.1:8811/", settings });
+    assert.deepEqual(saved, { baseUrl: "http://127.0.0.1:8811", source: "saved", locked: false });
+
+    const provider = await resolveCrmBaseUrl({ settings });
+    assert.deepEqual(provider, { baseUrl: "http://10.0.0.9:8811", source: "provider", locked: false });
+
+    const none = await resolveCrmBaseUrl({});
+    assert.deepEqual(none, { baseUrl: "", source: "none", locked: false });
+  });
+});
+
+describe("selectValuableLeads", () => {
+  const leads = [
+    lead("high", { tier: "high", intentScore: 90 }),
+    lead("noise", { tier: "irrelevant", intentScore: 80 }),
+    lead("watch", { tier: "watch", intentScore: 12 }),
+    lead("medium", { tier: "medium", intentScore: 55 }),
+    lead("ai", { tier: "watch", intentScore: 0, aiQualified: true }),
+    lead("zero", { tier: "watch", intentScore: 0 }),
+  ];
+
+  test("selected mode keeps checked rows and drops irrelevant ones", () => {
+    const selected = selectValuableLeads(report(leads), [0, 1, 2, 2, "4", 99, -1]);
+    assert.equal(selected.mode, "selected");
+    assert.deepEqual(selected.indices, [0, 2, 4]);
+    assert.deepEqual(selected.leads.map(item => item.userId), ["high", "watch", "ai"]);
+    assert.equal(selected.skippedIrrelevant, 1);
+    assert.equal(selected.totalCandidates, leads.length);
+  });
+
+  test("automatic mode prefers high, medium, and AI-qualified leads", () => {
+    const picked = selectValuableLeads(report(leads), []);
+    assert.equal(picked.mode, "valuable");
+    assert.deepEqual(picked.leads.map(item => item.userId), ["high", "medium", "ai"]);
+    assert.deepEqual(picked.indices, [0, 3, 4]);
+    assert.equal(picked.skippedIrrelevant, 1);
+  });
+
+  test("falls back to positive rule scores when nothing is high, medium, or AI-qualified", () => {
+    const rules = [
+      lead("noise", { tier: "irrelevant", intentScore: 40 }),
+      lead("plain", { tier: "watch", intentScore: 8 }),
+      lead("cold", { tier: "watch", intentScore: 0 }),
+    ];
+    const picked = selectValuableLeads({ leads: rules });
+    assert.equal(picked.mode, "valuable");
+    assert.deepEqual(picked.leads.map(item => item.userId), ["plain"]);
+    assert.deepEqual(picked.indices, [1]);
+    assert.equal(picked.skippedIrrelevant, 1);
+    assert.equal(picked.totalCandidates, 3);
+  });
+});
+
+describe("buildCrmImportPayload", () => {
+  test("matches the import contract and normalizes outreach records including legacy numeric timestamps and prototype keys", () => {
+    const source = report([
+      lead("u1", { tier: "high", intentScore: 91, painPoint: "晒黑", matchReason: "在问链接", commentTime: " 昨天 12:30 " }),
+      lead("u2", { tier: "medium", intentScore: 60 }),
+      lead("toString", { tier: "high", intentScore: 80 }),
+    ]);
+    const payload = buildCrmImportPayload({
+      report: source,
+      leads: source.leads,
+      deviceId: " device-7 ",
+      ledger: {
+        reachedUsers: {
+          u1: {
+            userId: "u1",
+            lastStatus: "sent",
+            lastChannel: "comment_reply",
+            lastMode: "live_send",
+            realTouch: true,
+            lastAt: 1712345678901,
+          },
+          u2: 1712345000000,
+        },
+      },
+    });
+    assert.equal(payload.source, "pagelens_xhs");
+    assert.equal(payload.deviceId, "device-7");
+    assert.equal(payload.marketingGoal, source.marketingGoal);
+    assert.deepEqual(payload.keywords, ["防晒", "敏感肌"]);
+    assert.equal(payload.marketSummary.overview, "夏天防晒需求集中");
+    assert.equal(payload.leads.length, 3);
+    assert.equal(payload.leads[0].userId, "u1");
+    assert.equal(payload.leads[0].painPoint, "晒黑");
+    assert.equal(payload.leads[0].commentTime, "昨天 12:30");
+    assert.deepEqual(payload.leads[0].outreach, {
+      status: "sent",
+      channel: "comment_reply",
+      mode: "live_send",
+      lastAt: 1712345678901,
+    });
+    assert.deepEqual(payload.leads[1].outreach, {
+      status: "sent",
+      channel: null,
+      mode: "live_send",
+      lastAt: 1712345000000,
+    });
+    assert.equal(payload.leads[2].outreach, null);
+  });
+});
+
+describe("uploadXhsLeadsToCrm", () => {
+  test("returns missing_base_url before asking for permission", async () => {
+    let asked = false;
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      requestPermission: () => { asked = true; return true; },
+      fetchImpl: () => { throw new Error("should not fetch"); },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "missing_base_url");
+    assert.equal(asked, false);
+  });
+
+  test("returns no_valuable_leads when every candidate is irrelevant", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "irrelevant", intentScore: 90 })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: () => { throw new Error("should not fetch"); },
+    });
+    assert.equal(result.code, "no_valuable_leads");
+    assert.equal(result.mode, "valuable");
+    assert.equal(result.skippedIrrelevant, 1);
+  });
+
+  test("returns permission_denied without calling the gateway", async () => {
+    const patterns = [];
+    let fetched = false;
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811/",
+      requestPermission: (pattern) => {
+        patterns.push(pattern);
+        return false;
+      },
+      fetchImpl: () => { fetched = true; return jsonResponse({}); },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "permission_denied");
+    assert.deepEqual(patterns, ["http://127.0.0.1/*"]);
+    assert.equal(fetched, false);
+  });
+
+  test("asks chrome.permissions with the portless origin pattern", async () => {
+    const previous = globalThis.chrome;
+    const requests = [];
+    globalThis.chrome = {
+      permissions: {
+        async contains() { return false; },
+        async request(query) {
+          requests.push(query);
+          return true;
+        },
+      },
+    };
+    try {
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "medium", intentScore: 40 })]),
+        baseUrl: "https://crm.example:8443/node/",
+        fetchImpl: async () => jsonResponse({
+          batchId: "once",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "c1", action: "created" }],
+        }),
+      });
+      assert.equal(result.ok, true);
+      assert.deepEqual(requests, [{ origins: ["https://crm.example/*"] }]);
+    } finally {
+      if (previous === undefined) delete globalThis.chrome;
+      else globalThis.chrome = previous;
+    }
+  });
+
+  test("posts the selected valuable leads and merges the receipt", async () => {
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u1", { tier: "high", intentScore: 90, painPoint: "晒黑" }),
+        lead("u2", { tier: "irrelevant", intentScore: 70 }),
+        lead("u3", { tier: "watch", intentScore: 15 }),
+      ]),
+      selectedIndices: [0, 1, 2],
+      ledger: { reachedUsers: { u1: { lastAt: 5, channel: "dm" } } },
+      baseUrl: "http://127.0.0.1:8811",
+      flowReleaseStatus: { deviceId: "device-9" },
+      requestPermission: () => true,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, init, body: JSON.parse(init.body) });
+        return jsonResponse({
+          batchId: "batch-1",
+          created: 1,
+          updated: 1,
+          skipped: 1,
+          items: [
+            { userId: "u1", crmLeadId: "crm-1", action: "created" },
+            { userId: "u3", action: "skipped" },
+          ],
+        });
+      },
+    });
+
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].url, `http://127.0.0.1:8811${CRM_IMPORT_PATH}`);
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.credentials, "include");
+    assert.equal(calls[0].init.cache, "no-store");
+    assert.equal(calls[0].init.redirect, "error");
+    assert.equal(calls[0].init.headers["Content-Type"], "application/json");
+    assert.equal(calls[0].body.source, "pagelens_xhs");
+    assert.equal(calls[0].body.deviceId, "device-9");
+    assert.deepEqual(calls[0].body.leads.map(item => item.userId), ["u1", "u3"]);
+    assert.deepEqual(calls[0].body.leads[0].outreach, { status: null, channel: "dm", mode: null, lastAt: 5 });
+    assert.equal(calls[0].body.leads[1].outreach, null);
+
+    assert.equal(result.ok, true);
+    assert.equal(result.batchId, "batch-1");
+    assert.equal(result.created, 1);
+    assert.equal(result.updated, 1);
+    assert.equal(result.skipped, 1);
+    assert.equal(result.totalSubmitted, 2);
+    assert.deepEqual(result.syncedIndices, [0]);
+    assert.equal(result.items[0].crmLeadId, "crm-1");
+    assert.equal(result.items[0].index, 0);
+    assert.equal(result.items[1].skipped, true);
+    assert.equal(result.items[1].index, 2);
+    assert.equal(result.mode, "selected");
+    assert.equal(result.skippedIrrelevant, 1);
+    assert.equal(result.crmUrl, "http://127.0.0.1:8811/ai-agent-web/crm");
+    assert.equal(result.baseUrl, "http://127.0.0.1:8811");
+  });
+
+  test("an enterprise lock overrides a typed URL and the saved provider", async () => {
+    const area = chromeArea({ [XHS_CRM_BASE_URL_KEY]: "http://127.0.0.1:8811" });
+    let requested = "";
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://10.9.9.9:8811",
+      storage: area,
+      settings: {
+        textProviders: [{ preset: "ai-agent-node", baseUrl: "http://10.0.0.3:8811/api/model-proxy/v1" }],
+      },
+      flowReleaseStatus: {
+        lockedByPackagedDefaults: true,
+        baseUrl: "https://gw.example/ai-agent-node/",
+        deviceId: "pack-1",
+      },
+      requestPermission: () => true,
+      fetchImpl: async (url) => {
+        requested = url;
+        return jsonResponse({
+          batchId: "locked",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "c-lock", action: "created" }],
+        });
+      },
+    });
+    assert.equal(requested, "https://gw.example/ai-agent-node/api/crm/leads/import");
+    assert.equal(result.ok, true);
+    assert.equal(result.baseUrl, "https://gw.example/ai-agent-node");
+    assert.equal(result.crmUrl, "https://gw.example/ai-agent-node/ai-agent-web/crm");
+  });
+
+  test("reads a saved base URL when the caller does not pass one", async () => {
+    const map = new Map([[XHS_CRM_BASE_URL_KEY, "http://127.0.0.1:8811/"]]);
+    let requested = "";
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "medium" })]),
+      storage: map,
+      requestPermission: () => ({ ok: true }),
+      fetchImpl: async (url) => {
+        requested = url;
+        return jsonResponse({
+          batchId: "saved",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ index: 0, dedupeKey: "uid:u1", leadId: "crm-saved-1", action: "created" }],
+        });
+      },
+    });
+    assert.equal(requested, "http://127.0.0.1:8811/api/crm/leads/import");
+    assert.equal(result.ok, true);
+    assert.equal(result.batchId, "saved");
+    assert.deepEqual(result.syncedIndices, [0]);
+    assert.equal(result.items[0].crmLeadId, "crm-saved-1");
+  });
+
+  test("splits more than 200 leads and merges the batch receipts", async () => {
+    const count = MAX_CRM_IMPORT_BATCH + 1;
+    const leads = Array.from({ length: count }, (_, index) => lead(`u${index}`, {
+      tier: index % 2 === 0 ? "high" : "medium",
+      intentScore: 70,
+    }));
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        const body = JSON.parse(init.body);
+        calls.push(body);
+        const created = calls.length === 1 ? MAX_CRM_IMPORT_BATCH : 0;
+        const updated = calls.length === 1 ? 0 : 1;
+        return jsonResponse({
+          batchId: calls.length === 1 ? "batch-a" : "batch-b",
+          created,
+          updated,
+          skipped: 0,
+          items: body.leads.map(item => ({
+            userId: item.userId,
+            crmLeadId: `crm-${item.userId}`,
+            action: calls.length === 1 ? "created" : "updated",
+          })),
+        });
+      },
+    });
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].leads.length, MAX_CRM_IMPORT_BATCH);
+    assert.equal(calls[1].leads.length, 1);
+    assert.equal(calls[0].leads[0].userId, "u0");
+    assert.equal(calls[1].leads[0].userId, `u${MAX_CRM_IMPORT_BATCH}`);
+    assert.equal(result.ok, true);
+    assert.equal(result.batchId, "batch-a,batch-b");
+    assert.equal(result.created, MAX_CRM_IMPORT_BATCH);
+    assert.equal(result.updated, 1);
+    assert.equal(result.skipped, 0);
+    assert.equal(result.totalSubmitted, count);
+    assert.equal(result.items.length, count);
+    assert.equal(result.items[count - 1].crmLeadId, `crm-u${MAX_CRM_IMPORT_BATCH}`);
+    assert.equal(result.items[count - 1].action, "updated");
+    assert.equal(result.syncedIndices.length, count);
+    assert.equal(result.syncedIndices[0], 0);
+    assert.equal(result.syncedIndices[count - 1], MAX_CRM_IMPORT_BATCH);
+    assert.equal(result.mode, "valuable");
+  });
+
+  test("maps 401 and 403 to auth_required and includes the CRM page", async () => {
+    for (const status of [401, 403]) {
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "https://gw.example/node",
+        requestPermission: () => true,
+        fetchImpl: async () => new Response("<html>请登录公司网关</html>", {
+          status,
+          headers: { "Content-Type": "text/html" },
+        }),
+      });
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "auth_required");
+      assert.equal(result.status, status);
+      assert.equal(result.crmUrl, "https://gw.example/node/ai-agent-web/crm");
+      assert.match(result.message, /登录/);
+    }
+  });
+
+  test("maps 503 CLOUD_ONLY and leaves other 503 responses as http errors", async () => {
+    const cloud = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ code: "CLOUD_ONLY", message: "本地版不提供 CRM" }, 503),
+    });
+    assert.equal(cloud.code, "cloud_only");
+    assert.equal(cloud.message, "本地版不提供 CRM");
+    assert.equal(cloud.crmUrl, "http://127.0.0.1:8811/ai-agent-web/crm");
+
+    const busy = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ message: "网关繁忙" }, 503),
+    });
+    assert.equal(busy.code, "http_error");
+    assert.equal(busy.status, 503);
+    assert.equal(busy.message, "网关繁忙");
+  });
+
+  test("reports network failures and other 4xx responses", async () => {
+    const network = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => { throw new TypeError("Failed to fetch"); },
+    });
+    assert.equal(network.code, "network");
+    assert.equal(network.message, "Failed to fetch");
+
+    const rejected = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ message: "线索字段不完整" }, 400),
+    });
+    assert.equal(rejected.code, "http_error");
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.message, "线索字段不完整");
+  });
+
+  test("aligns reordered server items by chunk index and dedupeKey without misassigning crmLeadId", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u0", { tier: "high" }),
+        lead("u1", { tier: "medium" }),
+        lead("u2", { tier: "high" }),
+      ]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "reordered",
+        created: 2,
+        updated: 0,
+        skipped: 1,
+        items: [
+          { index: 2, dedupeKey: "uid:u2", leadId: "crm-2", action: "created" },
+          { index: 0, dedupeKey: "uid:u0", leadId: "crm-0", action: "updated" },
+          { index: 1, dedupeKey: "uid:u1", leadId: null, action: "skipped" },
+          { index: 99, dedupeKey: "uid:bogus", leadId: "crm-99", action: "created" },
+        ],
+      }),
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.syncedIndices, [0, 2]);
+    assert.equal(result.items[0].crmLeadId, "crm-0");
+    assert.equal(result.items[1].skipped, true);
+    assert.equal(result.items[2].crmLeadId, "crm-2");
+  });
+
+  test("does not mark leads as synced when server items are empty or omit a lead", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u0", { tier: "high" }),
+        lead("u1", { tier: "medium" }),
+      ]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ batchId: "empty-items", created: 0, updated: 0, skipped: 0, items: [] }),
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.syncedIndices, []);
+    assert.equal(result.items.every(item => item.skipped === true && item.action === "unconfirmed"), true);
+  });
+
+  test("preserves confirmed syncedIndices from earlier batches when a later batch fails", async () => {
+    const count = MAX_CRM_IMPORT_BATCH + 1;
+    const leads = Array.from({ length: count }, (_, index) => lead(`u${index}`, { tier: "high", intentScore: 80 }));
+    let calls = 0;
+    const result = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        calls += 1;
+        const body = JSON.parse(init.body);
+        if (calls === 1) {
+          return jsonResponse({
+            batchId: "batch-ok",
+            created: body.leads.length,
+            updated: 0,
+            skipped: 0,
+            items: body.leads.map((item, idx) => ({ index: idx, dedupeKey: `uid:${item.userId}`, leadId: `crm-${idx}`, action: "created" })),
+          });
+        }
+        return jsonResponse({ message: "网关超时" }, 502);
+      },
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "http_error");
+    assert.equal(result.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
+    assert.equal(result.items[0].crmLeadId, "crm-0");
+  });
+
+  test("rejects HTTP 200 HTML/non-JSON responses and { ok: false } envelopes", async () => {
+    const html = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<!doctype html><html><body>SSO Login</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+    });
+    assert.equal(html.ok, false);
+    assert.equal(html.code, "http_error");
+    assert.match(html.message, /非 JSON/);
+
+    const failedEnvelope = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ ok: false, error: "INVALID_IMPORT", message: "批次拒绝" }, 200),
+    });
+    assert.equal(failedEnvelope.ok, false);
+    assert.equal(failedEnvelope.code, "http_error");
+    assert.equal(failedEnvelope.message, "批次拒绝");
+
+    const okEnvelope = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        ok: true,
+        data: {
+          batchId: "b-real",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ index: 0, dedupeKey: "uid:u1", leadId: "crm-real-1", action: "created" }],
+        },
+      }, 200),
+    });
+    assert.equal(okEnvelope.ok, true);
+    assert.equal(okEnvelope.batchId, "b-real");
+    assert.deepEqual(okEnvelope.syncedIndices, [0]);
+    assert.equal(okEnvelope.items[0].crmLeadId, "crm-real-1");
+  });
+
+  test("returns aborted when aborted during response body read", async () => {
+    const controller = new AbortController();
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      signal: controller.signal,
+      requestPermission: () => true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        async text() {
+          controller.abort();
+          throw new DOMException("Aborted", "AbortError");
+        },
+      }),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "aborted");
+  });
+
+  test("stops before the request when the signal is already aborted", async () => {
+    const controller = new AbortController();
+    controller.abort();
+    let fetched = false;
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      signal: controller.signal,
+      requestPermission: () => true,
+      fetchImpl: () => { fetched = true; return jsonResponse({}); },
+    });
+    assert.equal(result.code, "aborted");
+    assert.equal(fetched, false);
+  });
+});

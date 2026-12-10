@@ -3,7 +3,8 @@ import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { DEFAULT_MESSAGE_TEMPLATES, recordOutreachAttempt, createEmptyLedger, XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
-import { XHS_LAST_REPORT_KEY } from "../runtime.js";
+import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { XHS_CRM_BASE_URL_KEY } from "../crm-upload.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -150,6 +151,7 @@ test("restores the last report and the default dry run calls the real planner wi
         requestedReport = true;
         return { [key]: report };
       }
+      if (key === XHS_MARKETING_GOAL_KEY || key === XHS_CRM_BASE_URL_KEY) return {};
       assert.equal(key, XHS_OUTREACH_LEDGER_KEY);
       return { [key]: createEmptyLedger() };
     },
@@ -292,4 +294,588 @@ test("single-lead dry run displays initial zero-second wait hint", async t => {
   byId("lead-select-0").click();
   byId("run-outreach").click();
   await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预计等待 0 秒（首条）/u));
+});
+
+const aiLeads = [
+  {
+    userId: "ai-high1", nickname: "小米", role: "commenter", tier: "high", intentScore: 90, aiAnalyzed: true,
+    buyerStage: "比价阶段", painPoint: "投放成本高", matchReason: "正在比较获客工具", suggestedAngle: "可以分享我们的试用经验",
+    commentExcerpt: "有没有靠谱的获客工具", intentKeywords: ["获客"],
+  },
+  { userId: "ai-watch", nickname: "路人乙", role: "commenter", tier: "watch", intentScore: 5, aiAnalyzed: true, intentKeywords: [] },
+  {
+    userId: "peer0001", nickname: "同行号", role: "author", tier: "irrelevant", intentScore: 0, aiAnalyzed: true,
+    matchReason: "同行推广", intentKeywords: [],
+  },
+];
+const aiReport = {
+  ok: true, scannedNotes: 6, qualifiedNotes: 3, leads: aiLeads, hotTopics: [], warnings: [], marketingGoal: "卖获客 SaaS",
+  marketSummary: { overview: "用户关注获客成本", topPainPoints: ["投放成本高"], recommendedKeywords: ["获客工具", "私域运营"] },
+};
+
+function memoryStorage(initial = {}) {
+  const data = { ...initial };
+  return {
+    data,
+    async get(key) { return key in data ? { [key]: data[key] } : {}; },
+    async set(key, value) { data[key] = value; },
+  };
+}
+
+test("restores and persists the marketing goal, wires pacing / model toggle / settings into discovery", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage({ [XHS_MARKETING_GOAL_KEY]: "卖获客 SaaS，目标是小微商家" });
+  const settings = { id: "settings" };
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab, storage, getSettings: () => settings,
+    loadReport: async () => null, loadLedger: async () => createEmptyLedger(),
+    discoverLeads: async request => { requests.push(request); return report; },
+  });
+  await open();
+  assert.equal(byId("marketing-goal").value, "卖获客 SaaS，目标是小微商家");
+  assert.equal(byId("use-model").checked, true);
+  assert.equal(byId("pacing").value, "standard");
+  assert.deepEqual([...byId("pacing").options].map(option => option.value), ["relaxed", "standard", "fast"]);
+  assert.match(byId("pacing-hint").textContent, /模拟点击/u);
+
+  change("marketing-goal", "卖 AI 工具；排除同行");
+  byId("marketing-goal").dispatchEvent(new (byId("marketing-goal").ownerDocument.defaultView.Event)("blur"));
+  await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "卖 AI 工具；排除同行"));
+
+  change("pacing", "relaxed");
+  change("use-model", false);
+  change("marketing-goal", "最终目标");
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  const [request] = requests;
+  assert.equal(request.marketingGoal, "最终目标");
+  assert.equal(request.pacing, "relaxed");
+  assert.equal(request.useModel, false);
+  assert.equal(request.getSettings(), settings);
+  assert.equal(request.storage, storage);
+  assert.deepEqual(Object.keys(request.criteria).sort(), ["includeAuthors", "intentKeywords", "maxNotes", "minComments", "minLikes"]);
+  await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "最终目标"));
+});
+
+test("falls back to the saved report goal and tolerates goal storage write failures", async t => {
+  const { byId } = mount(t);
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab, loadReport: async () => aiReport, loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "", saveGoal: async () => { throw new Error("quota"); },
+    discoverLeads: async request => { requests.push(request); return report; },
+  });
+  await open();
+  assert.equal(byId("marketing-goal").value, "卖获客 SaaS");
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  assert.equal(requests[0].marketingGoal, "卖获客 SaaS");
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成/u));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+});
+
+test("AI keyword suggestions work offline while the agent is busy and become hinted topic chips", async t => {
+  const { byId, change } = mount(t);
+  const calls = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: () => assert.fail("suggestions must not touch the page"),
+    isAgentBusy: () => true, getSettings: () => ({ s: 1 }),
+    loadReport: async () => null, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    suggestKeywords: async request => {
+      calls.push(request);
+      return { ok: true, keywords: [{ keyword: "获客工具", intent: "比价", rationale: "买家会搜索工具名" }, { keyword: "私域运营" }] };
+    },
+  });
+  await open();
+  change("marketing-goal", "卖获客 SaaS");
+  change("keywords", "已有词", "input");
+  byId("suggest-keywords").click();
+  await t.waitFor(() => assert.ok(byId("topic-0")));
+  const [call] = calls;
+  assert.equal(call.marketingGoal, "卖获客 SaaS");
+  assert.deepEqual(call.existingKeywords, ["已有词"]);
+  assert.deepEqual(call.hotTopics, []);
+  assert.equal(typeof call.getSettings, "function");
+  assert.ok(call.signal instanceof AbortSignal);
+  const chips = byId("hot-topics").children;
+  assert.equal(chips.length, 2);
+  const hinted = [...chips].find(chip => chip.textContent === "获客工具");
+  assert.match(hinted.title, /比价.*买家会搜索工具名/u);
+  hinted.click();
+  assert.equal(byId("keywords").value, "已有词\n获客工具");
+  assert.match(byId("status").textContent, /2 个建议搜索词/u);
+});
+
+test("AI keyword suggestion failures are shown as errors", async t => {
+  const { byId } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => null, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    suggestKeywords: async () => ({ ok: false, keywords: [], error: "未配置文本模型" }),
+  });
+  await open();
+  byId("suggest-keywords").click();
+  await t.waitFor(() => assert.equal(byId("status").textContent, "未配置文本模型"));
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+});
+
+test("shows the AI market summary, AI lead insight, and switches qualified / irrelevant filters", async t => {
+  const { byId, change } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => aiReport, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+  });
+  await open();
+  assert.equal(byId("ai-summary").hidden, false);
+  assert.match(byId("ai-summary").textContent, /用户关注获客成本.*投放成本高.*获客工具.*私域运营/u);
+  byId("ai-keyword-0").click();
+  byId("ai-keyword-0").click();
+  byId("ai-keyword-1").click();
+  assert.equal(byId("keywords").value, "获客工具\n私域运营");
+
+  assert.equal(byId("intent-filter").value, "qualified");
+  assert.equal(byId("lead-list").children.length, 2);
+  assert.doesNotMatch(byId("lead-list").textContent, /同行号/u);
+  const first = byId("lead-list").children[0];
+  assert.match(first.textContent, /小米.*高意向 · 90 分.*AI 精准.*比价阶段/u);
+  assert.match(first.textContent, /痛点　投放成本高/u);
+  assert.match(first.textContent, /匹配理由　正在比较获客工具/u);
+  assert.match(first.textContent, /建议切入　可以分享我们的试用经验/u);
+  assert.equal(first.querySelector(".xhs-ai-badge")?.textContent, "AI 精准");
+  assert.match(byId("summary").textContent, /潜在用户 2 位.*已排除无关 1 位/su);
+
+  change("intent-filter", "irrelevant");
+  assert.equal(byId("lead-list").children.length, 1);
+  assert.match(byId("lead-list").textContent, /同行号.*无关\/排除/u);
+  assert.equal(byId("lead-list").querySelector('[data-intent="irrelevant"]')?.textContent, "无关/排除 · 0 分");
+  change("intent-filter", "all");
+  assert.equal(byId("lead-list").children.length, 3);
+});
+
+test("heuristic reports without irrelevant leads default to the all filter and hide the AI summary", async t => {
+  const { byId } = mount(t);
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => report, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+  });
+  await open();
+  assert.equal(byId("intent-filter").value, "all");
+  assert.equal(byId("ai-summary").hidden, true);
+  assert.doesNotMatch(byId("summary").textContent, /已排除/u);
+  assert.equal(byId("lead-list").querySelector(".xhs-ai-badge"), null);
+  assert.equal(byId("reanalyze").disabled, false);
+});
+
+test("reanalyze runs offline even when the agent is busy and refreshes the report", async t => {
+  const { byId } = mount(t);
+  const calls = [];
+  const settings = { id: "s" };
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: () => assert.fail("reanalyze must never touch Chrome tabs"),
+    isAgentBusy: () => assert.fail("reanalyze must not check agent busy"),
+    getSettings: () => settings,
+    loadReport: async () => report, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "旧目标", saveGoal: async () => "",
+    reanalyzeReport: async request => {
+      calls.push(request);
+      request.onProgress({ batch: 1, batches: 2 });
+      assert.match(byId("status").textContent, /第 1\/2 批/u);
+      return aiReport;
+    },
+  });
+  await open();
+  assert.equal(byId("marketing-goal").value, "旧目标");
+  byId("reanalyze").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /重新分析完成，识别 2 位匹配用户/u));
+  const [call] = calls;
+  assert.equal(call.report, report);
+  assert.equal(call.marketingGoal, "旧目标");
+  assert.equal(call.getSettings(), settings);
+  assert.ok(call.signal instanceof AbortSignal);
+  assert.equal(byId("intent-filter").value, "qualified");
+  assert.match(byId("lead-list").textContent, /AI 精准/u);
+  assert.equal(byId("ai-summary").hidden, false);
+});
+
+test("reanalyze is disabled without a report and stays stoppable", async t => {
+  const { byId } = mount(t);
+  let signal;
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => { await gate; return report; },
+    loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    reanalyzeReport: request => new Promise((_, reject) => {
+      ({ signal } = request);
+      signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
+    }),
+  });
+  const restoring = open();
+  await t.waitFor(() => assert.ok(byId("reanalyze")));
+  assert.equal(byId("reanalyze").disabled, true);
+  release();
+  await restoring;
+  byId("reanalyze").click();
+  await t.waitFor(() => assert.ok(signal));
+  assert.equal(byId("reanalyze").disabled, true);
+  assert.equal(byId("suggest-keywords").disabled, true);
+  assert.equal(byId("marketing-goal").disabled, true);
+  byId("stop").click();
+  await t.waitFor(() => assert.equal(byId("status").textContent, "已停止。"));
+  assert.equal(byId("reanalyze").disabled, false);
+});
+
+function cloneReport(value) {
+  return JSON.parse(JSON.stringify(value));
+}
+
+const crmLeads = [
+  { userId: "high1234", nickname: "小乐", role: "commenter", tier: "high", intentScore: 82 },
+  { userId: "mid12345", nickname: "阿晨", role: "author", tier: "medium", intentScore: 48 },
+  { userId: "watch123", nickname: "读者三", role: "commenter", tier: "watch", intentScore: 12 },
+  { userId: "noise123", nickname: "同行号", role: "author", tier: "irrelevant", intentScore: 3 },
+];
+
+function bindCrmPanel(extra = {}) {
+  const source = cloneReport({ ok: true, scannedNotes: 4, qualifiedNotes: 2, leads: crmLeads, warnings: [] });
+  return {
+    source,
+    open: bindXiaohongshuLeadPanel({
+      loadReport: async () => source,
+      loadLedger: async () => createEmptyLedger(),
+      loadGoal: async () => "",
+      saveGoal: async () => "",
+      getCrmGatewayStatus: async () => null,
+      ...extra,
+    }),
+  };
+}
+
+test("CRM upload counts valuable leads, switches with the selection, and opens the CRM page", async t => {
+  const { byId, change } = mount(t);
+  const uploads = [];
+  const storage = memoryStorage();
+  const { open } = bindCrmPanel({
+    storage,
+    getCrmGatewayStatus: async () => ({ baseUrl: "http://127.0.0.1:8811", locked: false }),
+    uploadToCrm: async request => {
+      uploads.push(request);
+      assert.equal(byId("upload-crm").disabled, true);
+      return {
+        ok: true,
+        created: 1,
+        updated: 0,
+        skippedIrrelevant: 0,
+        syncedIndices: [2],
+        items: [{ index: 2, userId: "watch123", crmLeadId: "crm-watch", action: "created" }],
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+        baseUrl: "http://127.0.0.1:8811",
+      };
+    },
+  });
+  await open();
+  const button = byId("upload-crm");
+  const link = byId("open-crm");
+  assert.equal(button.classList.contains("xhs-primary"), true);
+  assert.equal(button.textContent, "上传有价值用户到 CRM (2)");
+  assert.equal(button.disabled, false);
+  assert.equal(link.hidden, false);
+  assert.equal(link.textContent, "打开 CRM");
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.match(link.getAttribute("rel"), /noopener/);
+  assert.equal(link.href, "http://127.0.0.1:8811/ai-agent-web/crm");
+  assert.equal(byId("crm-config").hidden, true);
+  assert.equal(byId("crm-base-url").value, "http://127.0.0.1:8811");
+  byId("crm-config-toggle").click();
+  assert.equal(byId("crm-config").hidden, false);
+  assert.equal(byId("crm-config-toggle").getAttribute("aria-expanded"), "true");
+
+  byId("lead-select-2").click();
+  assert.equal(button.textContent, "上传已选到 CRM (1)");
+  button.click();
+  await t.waitFor(() => assert.equal(uploads.length, 1));
+  assert.deepEqual(uploads[0].selectedIndices, [2]);
+  assert.equal(uploads[0].baseUrl, "http://127.0.0.1:8811");
+  assert.equal(uploads[0].flowReleaseStatus.baseUrl, "http://127.0.0.1:8811");
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelector(".xhs-crm-badge")?.textContent, "已入 CRM"));
+  await t.waitFor(() => assert.equal(button.disabled, false));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  byId("lead-select-2").click();
+  assert.equal(button.textContent, "上传有价值用户到 CRM (2)");
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1);
+
+  change("intent-filter", "all");
+  byId("lead-select-3").click();
+  assert.equal(button.textContent, "上传已选到 CRM (0)");
+  assert.equal(button.disabled, true);
+});
+
+test("successful CRM upload writes the synced badge and persists the report", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const { source, open } = bindCrmPanel({
+    storage,
+    getTargetTab: () => assert.fail("CRM upload must not use the page"),
+    isAgentBusy: () => true,
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async request => {
+      assert.equal(byId("upload-crm").disabled, true);
+      assert.equal(request.selectedIndices, undefined);
+      assert.equal(request.baseUrl, "http://127.0.0.1:8811");
+      assert.equal(request.storage, storage);
+      assert.ok(request.signal instanceof AbortSignal);
+      return {
+        ok: true,
+        created: 1,
+        updated: 1,
+        skipped: 0,
+        skippedIrrelevant: 1,
+        syncedIndices: [0, 1],
+        items: [
+          { index: 0, userId: "high1234", crmLeadId: "crm-high", action: "created" },
+          { index: 1, userId: "mid12345", crmLeadId: "crm-mid", action: "updated" },
+        ],
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+        baseUrl: "http://127.0.0.1:8811",
+      };
+    },
+  });
+  await open();
+  assert.equal(byId("upload-crm").textContent, "上传有价值用户到 CRM (2)");
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /已上传 2 位用户到 CRM（新增 1 · 更新 1）/u));
+  assert.match(byId("status").textContent, /已排除无关 1 位/u);
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 2);
+  assert.equal(source.leads[0].crmLeadId, "crm-high");
+  assert.ok(source.leads[0].crmSyncedAt);
+  assert.equal(source.leads[1].crmLeadId, "crm-mid");
+  assert.equal(source.leads[2].crmSyncedAt, undefined);
+  assert.equal(source.leads[3].crmSyncedAt, undefined);
+  const saved = storage.data[XHS_LAST_REPORT_KEY];
+  assert.equal(saved.leads[0].crmLeadId, "crm-high");
+  assert.equal(saved.leads[1].crmLeadId, "crm-mid");
+  assert.ok(saved.leads[0].crmSyncedAt);
+  assert.equal(byId("open-crm").href, "http://127.0.0.1:8811/ai-agent-web/crm");
+  assert.equal(byId("upload-crm").disabled, false);
+});
+
+test("expands the CRM address form when unset, then uploads after the address is saved", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const uploads = [];
+  const { source, open } = bindCrmPanel({
+    storage,
+    uploadToCrm: async request => {
+      uploads.push(request);
+      return {
+        ok: true,
+        created: 1,
+        updated: 0,
+        syncedIndices: [0],
+        items: [{ index: 0, crmLeadId: "crm-new", action: "created" }],
+        crmUrl: "http://10.0.0.8:8811/ai-agent-web/crm",
+        baseUrl: request.baseUrl,
+      };
+    },
+  });
+  await open();
+  assert.equal(byId("open-crm").hidden, true);
+  assert.equal(byId("crm-config").hidden, true);
+  byId("upload-crm").click();
+  assert.equal(uploads.length, 0);
+  assert.equal(byId("crm-config").hidden, false);
+  assert.equal(byId("crm-config-toggle").getAttribute("aria-expanded"), "true");
+  assert.match(byId("status").textContent, /http:\/\/127\.0\.0\.1:8811/u);
+  assert.match(byId("status").textContent, /公司网关地址/u);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+
+  byId("crm-base-url").value = "http://10.0.0.8:8811";
+  byId("crm-save-url").click();
+  await t.waitFor(() => assert.equal(byId("open-crm").hidden, false));
+  assert.equal(byId("open-crm").href, "http://10.0.0.8:8811/ai-agent-web/crm");
+  assert.equal(storage.data[XHS_CRM_BASE_URL_KEY], "http://10.0.0.8:8811");
+  assert.match(byId("status").textContent, /已保存 CRM 地址 http:\/\/10\.0\.0\.8:8811/u);
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelector(".xhs-crm-badge")?.textContent, "已入 CRM"));
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].baseUrl, "http://10.0.0.8:8811");
+  assert.equal(uploads[0].selectedIndices, undefined);
+  assert.equal(source.leads[0].crmLeadId, "crm-new");
+  assert.equal(source.leads[1].crmSyncedAt, undefined);
+});
+
+test("marks the status when CRM upload requires a login and keeps the CRM link", async t => {
+  const { byId } = mount(t);
+  const { source, open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "https://gw.example/node",
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "auth_required",
+      status: 401,
+      message: "请先登录 ai-agent-node，再上传到 CRM。",
+      crmUrl: "https://gw.example/node/ai-agent-web/crm",
+      baseUrl: "https://gw.example/node",
+    }),
+  });
+  await open();
+  const link = byId("open-crm");
+  assert.equal(link.hidden, false);
+  assert.equal(link.href, "https://gw.example/node/ai-agent-web/crm");
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
+  assert.match(byId("status").textContent, /请先登录 ai-agent-node/u);
+  assert.equal(link.hidden, false);
+  assert.equal(link.getAttribute("target"), "_blank");
+  assert.equal(source.leads[0].crmSyncedAt, undefined);
+  assert.equal(source.leads[0].crmLeadId, undefined);
+});
+
+test("disables CRM upload when no lead is valuable", async t => {
+  const { byId } = mount(t);
+  const uploads = [];
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => ({
+      leads: [
+        { userId: "noise", nickname: "无关", tier: "irrelevant", intentScore: 9 },
+        { userId: "cold", nickname: "冷线索", tier: "watch", intentScore: 0 },
+      ],
+    }),
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    uploadToCrm: async request => { uploads.push(request); return { ok: false, code: "no_valuable_leads" }; },
+  });
+  await open();
+  const button = byId("upload-crm");
+  assert.equal(button.textContent, "上传有价值用户到 CRM (0)");
+  assert.equal(button.disabled, true);
+  button.click();
+  assert.equal(uploads.length, 0);
+});
+
+test("enterprise lock hides CRM address editing and shows the bound gateway", async t => {
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({
+    getCrmGatewayStatus: async () => ({ lockedByPackagedDefaults: true, baseUrl: "https://gw.example/node/" }),
+  });
+  await open();
+  assert.equal(byId("crm-config-toggle").hidden, true);
+  assert.equal(byId("crm-config").hidden, true);
+  assert.equal(byId("crm-lock-hint").hidden, false);
+  assert.equal(byId("crm-lock-hint").textContent, "已绑定企业网关 https://gw.example/node");
+  assert.equal(byId("open-crm").hidden, false);
+  assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm");
+  assert.equal(byId("crm-base-url").value, "");
+});
+
+test("fails closed when gateway status cannot be read and hides CRM URL editor", async t => {
+  const { byId } = mount(t);
+  let uploads = 0;
+  const { open } = bindCrmPanel({
+    getCrmGatewayStatus: async () => { throw new Error("storage unavailable"); },
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async () => { uploads += 1; return { ok: true }; },
+  });
+  await open();
+  assert.equal(byId("crm-config-toggle").hidden, true);
+  assert.equal(byId("crm-config").hidden, true);
+  assert.equal(byId("crm-lock-hint").hidden, false);
+  assert.match(byId("crm-lock-hint").textContent, /暂时无法读取网关配置/u);
+  byId("upload-crm").click();
+  assert.equal(uploads, 0);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+});
+
+test("stamps and saves already-synced leads when a multi-batch CRM upload partially fails", async t => {
+  const { byId } = mount(t);
+  const saved = [];
+  const { source, open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    saveReport: async value => { saved.push(structuredClone(value)); return value; },
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "http_error",
+      message: "第二批超时",
+      baseUrl: "http://127.0.0.1:8811",
+      crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+      syncedIndices: [0],
+      items: [{ index: 0, crmLeadId: "crm-partial-0", action: "created", skipped: false }],
+    }),
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
+  assert.match(byId("status").textContent, /已同步前 1 位/u);
+  assert.match(byId("status").textContent, /第二批超时/u);
+  assert.equal(source.leads[0].crmLeadId, "crm-partial-0");
+  assert.ok(source.leads[0].crmSyncedAt);
+  assert.equal(source.leads[1].crmSyncedAt, undefined);
+  assert.equal(saved.length, 1);
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1);
+});
+
+test("disables CRM URL inputs during restore, guards javascript: links, and keeps upload disabled until saveReport finishes", async t => {
+  const { byId } = mount(t);
+  let releaseRestore;
+  let releaseSave;
+  const restoreGate = new Promise(resolve => { releaseRestore = resolve; });
+  const saveGate = new Promise(resolve => { releaseSave = resolve; });
+  const { open } = bindCrmPanel({
+    loadReport: async () => {
+      await restoreGate;
+      return cloneReport({ ok: true, scannedNotes: 1, qualifiedNotes: 1, leads: [crmLeads[0]], warnings: [] });
+    },
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    saveReport: async value => { await saveGate; return value; },
+    uploadToCrm: async () => ({
+      ok: true,
+      created: 1,
+      updated: 0,
+      syncedIndices: [0],
+      items: [{ index: 0, crmLeadId: "crm-safe", action: "created" }],
+      crmUrl: "javascript:alert(1)",
+      baseUrl: "http://127.0.0.1:8811",
+    }),
+  });
+  const opening = open();
+  await t.waitFor(() => assert.ok(byId("crm-config-toggle")));
+  assert.equal(byId("crm-config-toggle").disabled, true);
+  assert.equal(byId("crm-base-url").disabled, true);
+  assert.equal(byId("crm-save-url").disabled, true);
+  releaseRestore();
+  await opening;
+  assert.equal(byId("crm-config-toggle").disabled, false);
+
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1));
+  assert.equal(byId("upload-crm").disabled, true);
+  assert.equal(byId("open-crm").href, "http://127.0.0.1:8811/ai-agent-web/crm");
+  releaseSave();
+  await t.waitFor(() => assert.equal(byId("upload-crm").disabled, false));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+});
+
+test("user-aborted CRM upload with partial sync does not set data-error", async t => {
+  const { byId } = mount(t);
+  let signal;
+  const { source, open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async request => {
+      ({ signal } = request);
+      await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+      return {
+        ok: false,
+        code: "aborted",
+        syncedIndices: [0],
+        items: [{ index: 0, crmLeadId: "crm-aborted-0", action: "created" }],
+        baseUrl: "http://127.0.0.1:8811",
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+      };
+    },
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.ok(signal));
+  byId("stop").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /已停止，已同步前 1 位/u));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(source.leads[0].crmLeadId, "crm-aborted-0");
 });

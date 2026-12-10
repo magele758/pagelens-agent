@@ -21,6 +21,7 @@ const COMMERCIAL_BONUS = /多少钱|怎么买|求链接|哪里买|有同款|求�
 const CSV_COLUMNS = Object.freeze([
   "用户ID", "昵称", "角色", "意向等级", "意向分", "匹配话题", "命中意向词",
   "评论/内容摘要", "IP属地", "来源笔记标题", "来源笔记链接", "用户主页链接", "建议触达渠道",
+  "评分来源", "需求阶段", "核心痛点", "AI匹配理由", "建议切入点",
 ]);
 
 function clamp(value, min, max) {
@@ -183,13 +184,19 @@ function tierLabel(tier) {
   if (tier === "high") return "高意向";
   if (tier === "medium") return "中意向";
   if (tier === "watch") return "观察";
+  if (tier === "irrelevant") return "无关/排除";
   return tier || "";
 }
 
 function channelLabel(channel) {
   if (channel === "comment_reply") return "评论回复";
   if (channel === "dm") return "私信";
+  if (channel === "skip") return "暂不触达";
   return channel || "";
+}
+
+function scoreSourceLabel(source) {
+  return cleanText(source).toLowerCase() === "ai" ? "AI分析" : "规则初筛";
 }
 
 function tierOf(score) {
@@ -609,6 +616,11 @@ export function xhsLeadsToCsv(report) {
       来源笔记链接: lead?.sourceNoteUrl || "",
       用户主页链接: lead?.profileUrl || "",
       建议触达渠道: channelLabel(lead?.recommendedChannel),
+      评分来源: scoreSourceLabel(lead?.scoreSource),
+      需求阶段: lead?.buyerStage || "",
+      核心痛点: lead?.painPoint || "",
+      AI匹配理由: lead?.matchReason || "",
+      建议切入点: lead?.suggestedAngle || "",
     };
     lines.push(CSV_COLUMNS.map(column => csvCell(row[column])).join(","));
   }

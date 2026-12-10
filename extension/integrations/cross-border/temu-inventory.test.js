@@ -184,3 +184,26 @@ test('a sensitive snapshot error leaves a readable needs-review receipt without 
   assert.match(receipt.message, /未同步到服务端清单/);
   assert.doesNotMatch(JSON.stringify(receipt), /example\.test|password/);
 });
+
+test('stop after the first inventory page closes owned browser work and skips cache and upload', async () => {
+  const { deps } = fixture([], snapshot);
+  const controller = new AbortController();
+  const stopped = Error('stopped');
+  const released = [];
+  deps.session = async () => ({ name: account, tab: { windowId: 20 }, release: async () => released.push('seller') });
+  deps.api.tabs.remove = async id => { released.push(id); };
+  deps.loadInventory = () => assert.fail('A stopped read returned a cached receipt');
+  deps.scan = async ({ signal, onProgress }) => {
+    assert.equal(signal.aborted, false);
+    await onProgress({ page: 1, pages: 1, total: 3101, pageSize: 500, skcCount: 500 });
+    return incomplete;
+  };
+  await assert.rejects(executeTemuInventory(params, {
+    signal: controller.signal,
+    reportProgress: async ({ step }) => {
+      if (step === '读取 Temu 商品分页') controller.abort(stopped);
+    },
+    uploadInventory: () => assert.fail('A stopped read tried to stage an inventory snapshot'),
+  }, deps), stopped);
+  assert.deepEqual(released, [21, 'seller']);
+});

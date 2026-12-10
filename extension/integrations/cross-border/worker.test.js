@@ -744,6 +744,144 @@ test('running progress acknowledges focus only for the current task tab and igno
   assert.equal(instance.intervals.size, 0);
 });
 
+test('remote stop aborts the exact live lease and preserves write uncertainty and confirmed receipts', async () => {
+  const cases = [
+    { action: 'temu_inventory', expected: 'cancelled' },
+    { action: 'list', expected: 'submission_unknown' },
+    { action: 'list', params: { platform: 'temu', mode: 'fill' }, expected: 'cancelled' },
+    { action: 'pricing_preview', params: { executionMode: 'configured' }, expected: 'submission_unknown' },
+    { action: 'pricing_preview', params: { executionMode: 'demo' }, expected: 'cancelled' },
+    { action: 'list', preserve: { status: 'completed', data: { submitted: true } }, expected: 'completed' },
+  ];
+  for (const { action, params, preserve, expected } of cases) {
+    const lease = { ...job, action, params };
+    const started = Promise.withResolvers();
+    const receipts = [];
+    const { intervals, state, worker } = fixture({
+      async fetcher(url, options) {
+        if (url.endsWith('/next')) return json({ task: lease });
+        const body = JSON.parse(options.body);
+        assert.equal(body.id, lease.id);
+        assert.equal(body.lease, lease.lease);
+        if (url.endsWith('/renew')) return json({ cancelRequested: true });
+        assert.ok(url.endsWith('/complete'));
+        receipts.push(body.result);
+        return json({ task: { id: lease.id } });
+      },
+      async execute(_task, { signal }) {
+        const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        started.resolve(signal);
+        await stopped;
+        if (preserve) return preserve;
+        signal.throwIfAborted();
+      },
+    });
+    const pending = worker.tick();
+    const signal = await started.promise;
+    assert.equal(signal.aborted, false);
+    intervals.get(30000)();
+    await pending;
+    assert.equal(signal.reason.name, 'AbortError');
+    assert.equal(receipts.length, 1);
+    assert.equal(receipts[0].status, expected);
+    if (preserve) assert.deepEqual(receipts[0], preserve);
+    assert.equal(state[statusKey].status, expected);
+    assert.equal(state[journalKey], undefined);
+    assert.equal(intervals.size, 0);
+  }
+});
+
+test('progress stop is handled before any focus action and can stop the initial inventory step', async () => {
+  const actions = [];
+  const { worker, state } = fixture({
+    async fetcher(url, options) {
+      if (url.endsWith('/next')) return json({ task: { ...job, action: 'temu_inventory' } });
+      const { id, lease, result } = JSON.parse(options.body);
+      assert.equal(id, job.id);
+      assert.equal(lease, job.lease);
+      if (url.endsWith('/progress')) {
+        actions.push('progress');
+        return json({ cancelRequested: true, focus: { id: 'old-focus', tabId: 42 } });
+      }
+      assert.ok(url.endsWith('/complete'));
+      assert.equal(result.status, 'cancelled');
+      actions.push('complete');
+      return json({ task: { id: job.id } });
+    },
+    focusTab: () => assert.fail('Cancelled operation tried to focus a managed tab'),
+    async execute(_task, { reportProgress, signal }) {
+      await reportProgress({ step: '读 Temu 店铺', tabId: 42 });
+      signal.throwIfAborted();
+      assert.fail('Cancelled operation continued its inventory read');
+    },
+  });
+  await worker.tick();
+  assert.deepEqual(actions, ['progress', 'complete']);
+  assert.equal(state[statusKey].status, 'cancelled');
+});
+
+test('task center verifies its paired workbench while busy and only a matching server acknowledgement stops execution', async () => {
+  const began = Promise.withResolvers();
+  const forwarded = [];
+  const { worker, state } = fixture({
+    async fetcher(url, options) {
+      if (url.endsWith('/next')) return json({ task: { ...job, action: 'temu_inventory' } });
+      if (url.endsWith('/device-scope')) return json({ scope: browserIdentity });
+      assert.ok(url.endsWith('/complete'));
+      assert.equal(JSON.parse(options.body).result.status, 'cancelled');
+      return json({ task: { id: job.id } });
+    },
+    readWorkbenchScope: async () => currentScope,
+    temuLogin: {
+      ...accountStore,
+      async managePlatformAccounts(action) {
+        assert.equal(action, 'list');
+        return accountOverview;
+      },
+    },
+    contentWorkbench: {
+      request: async (url, options, { source, workbenchUrl: page }) => {
+        assert.equal(url, localGateway + '/task-center');
+        assert.equal(page, localWorkbench);
+        assert.equal(source, actualSource);
+        assert.equal(options.headers['Content-Type'], CGW_WORKER_CONTENT_TYPE);
+        const [authority, jsonBody] = options.body.split('\n');
+        assert.equal(authority, token);
+        const payload = JSON.parse(jsonBody);
+        forwarded.push(payload);
+        const active = { id: job.id, status: 'running' };
+        if (payload.action === 'list') return json({ tasks: [active] });
+        return json({ task: { id: payload.id, status: invalidAck ? 'running' : 'stopping' } });
+      },
+    },
+    async execute(_task, { signal }) {
+      const stopped = new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+      began.resolve(signal);
+      await stopped;
+      signal.throwIfAborted();
+    },
+  });
+  let currentScope = browserIdentity;
+  let invalidAck = true;
+  const task = worker.tick();
+  const signal = await began.promise;
+  const request = (command, fields) => worker.managePlatformAccounts({ action: 'task-center', command, ...fields }, actualSource);
+  currentScope = { ...browserIdentity, tenantId: '93' };
+  await assert.rejects(request('cancel', { id: job.id }), { code: 'platform-account-identity' });
+  assert.deepEqual(forwarded, []);
+  currentScope = browserIdentity;
+  assert.deepEqual(await worker.managePlatformAccounts({ action: 'refresh' }, actualSource), accountOverview);
+  assert.deepEqual(await request('list'), { tasks: [{ id: job.id, status: 'running' }] });
+  await request('cancel', { id: job.id });
+  invalidAck = false;
+  await request('cancel', { id: 'another-task' });
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(await request('cancel', { id: job.id }), { task: { id: job.id, status: 'stopping' } });
+  await task;
+  assert.equal(signal.aborted, true);
+  assert.equal(state[statusKey].status, 'cancelled');
+});
+
 test('focus activation never navigates or activates a tab outside the current Temu seller route', async () => {
   const seller = { url: 'https://agentseller.temu.com/activity/marketing-activity', windowId: 13 };
   let tab = seller;

@@ -16,6 +16,7 @@ import {
   filterAndRankNotes,
   mergeHotTopics,
   parseKeywordList,
+  scoreNote,
 } from "./scoring.js";
 import {
   executeXhsOutreachAction,
@@ -30,11 +31,20 @@ import {
   recordOutreachAttempt,
   saveOutreachLedger,
 } from "./outreach-policy.js";
+import { createBrowsingRhythm, XHS_PACING_PROFILES } from "./human-pacing.js";
+import {
+  XHS_MARKETING_GOAL_KEY,
+  analyzeXhsLeadsWithModel,
+  loadMarketingGoal,
+  saveMarketingGoal,
+  screenXhsFeedNotes,
+  suggestXhsSearchKeywords,
+} from "./ai-analyzer.js";
+
+export { XHS_MARKETING_GOAL_KEY, XHS_PACING_PROFILES, loadMarketingGoal, saveMarketingGoal };
 
 export const XHS_LAST_REPORT_KEY = "pagelens.xhs.lastReport.v1";
 
-const HUMAN_DELAY_MIN_MS = 1200;
-const HUMAN_DELAY_MAX_MS = 2800;
 const READY_POLL_MS = 500;
 const READY_MAX_POLLS = 12;
 const COMMENT_SETTLE_POLLS = 4;
@@ -151,12 +161,6 @@ async function checkPermission(ctx) {
   return denied ? String(denied) : "";
 }
 
-// 拟人随机等待：每次翻页/打开笔记之间。
-function humanPause(ctx) {
-  const unit = Math.min(1, Math.max(0, Number(ctx.random()) || 0));
-  return ctx.sleep(Math.round(HUMAN_DELAY_MIN_MS + unit * (HUMAN_DELAY_MAX_MS - HUMAN_DELAY_MIN_MS)));
-}
-
 async function reportRisk(ctx, risk) {
   const pacer = ctx.pacer;
   try {
@@ -238,14 +242,28 @@ async function pollSearchReady(ctx, args) {
   return last;
 }
 
+function modalPoll(args) {
+  return Boolean(String(args?.expectedNoteId || "").trim()) && !String(args?.expectedUrl || "").trim();
+}
+
 async function pollDetailReady(ctx, args) {
   let last = null;
   let bodyReadyAt = -1;
+  const modalMode = modalPoll(args);
+  const expectedId = String(args?.expectedNoteId || "");
   for (let i = 0; i < READY_MAX_POLLS; i += 1) {
     last = await readDetail(ctx, { ...args, action: "read" });
-    const note = last.note;
-    if (last.urlMatches === false) return last;
-    if (note && (note.title || note.content)) {
+    const note = last?.note;
+    // The note modal often mounts one or two ticks after click-note. In that
+    // window urlMatches is false because the dialog is not in the DOM yet.
+    if (modalMode && !last?.modalOpen && last?.urlMatches === false) {
+      await ctx.sleep(READY_POLL_MS);
+      continue;
+    }
+    if (!modalMode && last?.urlMatches === false) return last;
+    const idOk = !modalMode || !note?.noteId || String(note.noteId) === expectedId;
+    const modalOk = !modalMode || last?.modalOpen === true;
+    if (note && (note.title || note.content) && idOk && modalOk) {
       if (bodyReadyAt < 0) bodyReadyAt = i;
       const loadedComments = (last.comments || []).length;
       const expectedComments = Number(note.comments) || 0;
@@ -331,31 +349,164 @@ function emptyReport({ keywords, sort }) {
   };
 }
 
-function detailUrlOf(note) {
-  const raw = String(note?.url || "");
-  const normalized = raw ? normalizeNoteUrl(raw) : null;
-  if (normalized) return normalized;
-  const id = String(note?.noteId || "").trim();
-  return id ? `${XHS_ORIGIN}/explore/${id}` : "";
+function pushWarning(warnings, text) {
+  const message = String(text || "").trim();
+  if (message && !warnings.includes(message)) warnings.push(message);
+}
+
+function keywordInSearchUrl(url, keyword) {
+  try {
+    const parsed = new URL(String(url || ""));
+    if (!parsed.pathname.startsWith("/search_result")) return false;
+    const clean = String(keyword || "").trim().replace(/^#+/u, "");
+    return (parsed.searchParams.get("keyword") || "") === clean;
+  } catch {
+    return false;
+  }
+}
+
+function noteLimitOf(rules) {
+  const value = Math.floor(Number(rules?.maxNotes));
+  if (!Number.isFinite(value)) return DEFAULT_COLLECTION_CRITERIA.maxNotes;
+  return Math.max(0, value);
+}
+
+function commentCapOf(rules) {
+  return clampInt(rules?.maxComments, 1, 200, 40);
+}
+
+function rankCriteriaFor(report, rules) {
+  return report.summary?.relaxed ? { ...rules, minLikes: 0, minComments: 0 } : rules;
+}
+
+function scoreCriteriaFor(rules, keywordList) {
+  return { ...rules, keywords: rules.keywords ?? (keywordList.length ? keywordList : undefined) };
+}
+
+function summarizeLeadTiers(leads, analysisStatus) {
+  const list = Array.isArray(leads) ? leads : [];
+  const count = (tier) => list.filter(lead => lead?.tier === tier).length;
+  return {
+    totalLeads: list.length,
+    highIntent: count("high"),
+    mediumIntent: count("medium"),
+    watchIntent: count("watch"),
+    irrelevantLeads: count("irrelevant"),
+    qualifiedLeads: list.filter(lead => lead?.tier !== "irrelevant").length,
+    aiAnalyzedLeads: Number(analysisStatus?.analyzedLeads ?? list.filter(lead => lead?.aiAnalyzed).length) || 0,
+    filteredIrrelevant: Number(analysisStatus?.filteredIrrelevant ?? list.filter(lead => lead?.aiAnalyzed && lead?.tier === "irrelevant").length) || 0,
+  };
+}
+
+function compactStoredDetail(entry, maxComments) {
+  const note = entry?.note && typeof entry.note === "object" ? entry.note : {};
+  const sourceComments = Array.isArray(entry?.comments) ? entry.comments : [];
+  const comments = sourceComments.slice(0, maxComments).map(item => {
+    const text = String(item?.text || item?.content || "");
+    return { ...item, text: text.length > 300 ? text.slice(0, 300) : text };
+  });
+  const content = String(note.content || entry?.content || "");
+  const commentCount = Number(note.comments ?? entry?.commentCount);
+  return {
+    noteId: String(note.noteId || entry?.noteId || ""),
+    url: String(entry?.url || note.url || ""),
+    title: String(note.title || entry?.title || ""),
+    content: content.length > 1200 ? content.slice(0, 1200) : content,
+    hashtags: Array.isArray(note.hashtags) ? note.hashtags : Array.isArray(entry?.hashtags) ? entry.hashtags : [],
+    authorName: String(note.authorName || entry?.authorName || ""),
+    authorId: String(note.authorId || entry?.authorId || ""),
+    authorProfileUrl: String(note.authorProfileUrl || entry?.authorProfileUrl || ""),
+    likes: note.likes ?? entry?.likes ?? 0,
+    collects: note.collects ?? entry?.collects ?? 0,
+    commentCount: Number.isFinite(commentCount) ? commentCount : comments.length,
+    commentsKnown: note.commentsKnown === true || entry?.commentsKnown === true || comments.length > 0,
+    matchedTopic: String(entry?.matchedTopic || ""),
+    aiScreening: entry?.aiScreening || null,
+    comments,
+  };
+}
+
+function preservedNoteUrl(card, detail) {
+  const noteUrl = String(detail?.note?.url || "");
+  const cardUrl = String(card?.url || "");
+  if (/xsec_token=/u.test(noteUrl)) return noteUrl;
+  if (/xsec_token=/u.test(cardUrl)) return cardUrl;
+  return noteUrl || cardUrl;
+}
+
+export async function suggestXhsKeywords(options = {}) {
+  return suggestXhsSearchKeywords(options);
+}
+
+export async function reanalyzeXhsReport({
+  report,
+  marketingGoal = "",
+  keywords,
+  storage,
+  settings,
+  getSettings,
+  complete,
+  signal,
+  onProgress,
+} = {}) {
+  const notes = Array.isArray(report?.details) ? report.details : [];
+  const leads = Array.isArray(report?.leads) ? report.leads : [];
+  if (!report || typeof report !== "object" || Array.isArray(report) || (!notes.length && !leads.length)) {
+    throw new Error("无法重新分析：请提供包含笔记或线索的小红书采集报告。");
+  }
+  const aiRes = await analyzeXhsLeadsWithModel({
+    notesWithDetails: notes,
+    leads,
+    marketingGoal,
+    keywords: keywords ?? report.keywords ?? [],
+    settings,
+    getSettings,
+    complete,
+    signal,
+    onProgress,
+  });
+  const next = {
+    ...report,
+    leads: aiRes.leads,
+    noteInsights: aiRes.noteInsights,
+    marketSummary: aiRes.marketSummary,
+    aiAnalysis: aiRes.analysisStatus,
+    marketingGoal: String(marketingGoal || "").trim(),
+    analyzedAt: new Date().toISOString(),
+    summary: { ...(report.summary || {}), ...summarizeLeadTiers(aiRes.leads, aiRes.analysisStatus) },
+  };
+  if (aiRes.analysisStatus?.warning) pushWarning(next.warnings = Array.isArray(next.warnings) ? [...next.warnings] : [], aiRes.analysisStatus.warning);
+  if (storage) await saveLastXhsReport(next, storage);
+  return next;
 }
 
 export async function runXhsLeadDiscovery({
   tab, keywords, sort = "general", criteria = {}, signal, onProgress, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random,
+  marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
   return withXhsLock(signal, async () => {
     const rules = { ...DEFAULT_COLLECTION_CRITERIA, ...(criteria && typeof criteria === "object" ? criteria : {}) };
     const maxScrollRounds = clampInt(rules.maxScrollRounds, 0, MAX_SCROLL_ROUNDS, DEFAULT_COLLECTION_CRITERIA.maxScrollRounds);
+    const noteLimit = noteLimitOf(rules);
+    const maxComments = commentCapOf(rules);
     let keywordList = parseKeywordList(keywords);
     const report = emptyReport({ keywords: keywordList, sort });
     const warnings = report.warnings;
-    const notePool = new Map(); // noteId -> 搜索结果笔记
+    const notePool = new Map();
     const noteKeyword = new Map();
     const topicLists = [];
     const details = [];
+    const visitedNoteIds = new Set();
+    const qualifiedSeen = new Set();
     let leadsCount = 0;
     let qualifiedCount = 0;
+    let screenedSkippedCount = 0;
+    let openedPage = false;
+    const rhythm = createBrowsingRhythm({ profile: pacing, random: ctx.random });
+    const goal = String(marketingGoal || "").trim();
+    const modelArgs = { settings, getSettings, complete, signal };
 
     const emit = (stage, message, extra = {}) => {
       try {
@@ -372,25 +523,297 @@ export async function runXhsLeadDiscovery({
       } catch { /* 进度回调异常不影响采集 */ }
     };
 
-    const finalize = async (extra = {}, { persist = true } = {}) => {
+    const syncQualified = () => {
+      qualifiedCount = report.summary?.fallback ? details.length : qualifiedSeen.size;
+    };
+
+    const liveLeads = () => extractAndRankLeads(details, rankCriteriaFor(report, rules)).leads.length;
+
+    const rememberPage = (url) => {
+      if (!isXiaohongshuUrl(url) || !ctx.tab) return;
+      ctx.tab = { ...ctx.tab, url };
+    };
+
+    const absorb = (data, keyword) => {
+      let added = 0;
+      topicLists.push(data?.hotTopics);
+      for (const item of data?.notes || []) {
+        const id = String(item?.noteId || "");
+        if (!id) continue;
+        if (!notePool.has(id)) {
+          noteKeyword.set(id, keyword);
+          added += 1;
+        }
+        const prev = notePool.get(id);
+        notePool.set(id, prev ? { ...prev, ...item, url: item.url || prev.url } : item);
+      }
+      if (data?.loggedIn === false) pushWarning(warnings, "未检测到小红书登录状态，结果可能受限。");
+      return added;
+    };
+
+    const openKeyword = async (keyword) => {
+      const href = buildSearchUrl(keyword, { sort });
+      if (!isXiaohongshuUrl(ctx.tab?.url)) {
+        await navigate(ctx, href);
+        return href;
+      }
+      const submitted = await readSearch(ctx, { action: "submit-search", keyword, sort });
+      await ctx.sleep(READY_POLL_MS);
+      let pageUrl = submitted.url || ctx.tab?.url || "";
+      let matched = keywordInSearchUrl(pageUrl, keyword);
+      if (submitted.searchSubmitted && !matched) {
+        const check = await readSearch(ctx, { action: "read", keyword, sort });
+        pageUrl = check.url || pageUrl;
+        matched = keywordInSearchUrl(pageUrl, keyword);
+      }
+      if (submitted.searchSubmitted && sort !== "general") {
+        const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort });
+        await ctx.sleep(READY_POLL_MS);
+        if (sorted?.url) pageUrl = sorted.url;
+        matched = matched || keywordInSearchUrl(pageUrl, keyword);
+      }
+      if (submitted.searchSubmitted && matched) {
+        rememberPage(pageUrl);
+        return pageUrl;
+      }
+      await navigate(ctx, href);
+      return href;
+    };
+
+    const openCard = async (card, keyword) => {
+      const noteId = String(card?.noteId || "");
+      if (!noteId || details.length >= noteLimit) return;
+      visitedNoteIds.add(noteId);
+      await ctx.sleep(rhythm.nextCardSkimMs());
+      emit("detail", `读取笔记 ${details.length + 1}/${noteLimit}：${card.title || noteId}`, {
+        current: details.length + 1,
+        total: noteLimit,
+      });
+      const clicked = await readSearch(ctx, { action: "click-note", noteId, keyword, sort });
+      if (!clicked?.clicked) {
+        pushWarning(warnings, `未能在页面内打开笔记，已跳过：${card.title || noteId}`);
+        return;
+      }
+      let detail = await pollDetailReady(ctx, { expectedNoteId: noteId, maxComments });
+      const readable = detail?.note && (detail.note.title || detail.note.content)
+        && (!detail.note.noteId || String(detail.note.noteId) === noteId);
+      if (!readable) {
+        if (detail?.modalOpen) {
+          try {
+            await readDetail(ctx, { expectedNoteId: noteId, action: "close-note" });
+          } catch (error) {
+            if (error instanceof XhsHalt || error?.name === "AbortError") throw error;
+          }
+        }
+        pushWarning(warnings, `笔记详情未能读取，已跳过：${card.title || noteId}`);
+        return;
+      }
+      const plan = rhythm.planNoteReading({
+        title: detail.note.title,
+        content: detail.note.content,
+        imageCount: detail.imageCount ?? detail.note.imageCount ?? 0,
+        commentCount: Number(detail.note.comments) || 0,
+        commentsLoaded: (detail.comments || []).length,
+        hasMoreComments: (Number(detail.note.comments) || 0) > (detail.comments || []).length
+          || Boolean(detail.commentsPending && !(detail.comments || []).length),
+      });
+      emit("reading", `按真人节奏阅读：${detail.note.title || noteId}`, { current: details.length + 1, total: noteLimit });
+      await ctx.sleep(plan.openGlanceMs);
+      for (const swipe of plan.imageSwipes) {
+        await ctx.sleep(swipe.delayMs);
+        await readDetail(ctx, { expectedNoteId: noteId, action: "next-image" });
+      }
+      for (const step of plan.bodyScrollSteps) {
+        await ctx.sleep(step.dwellMs);
+        await readDetail(ctx, { expectedNoteId: noteId, action: "read-scroll", scrollRatio: step.ratio, target: "body", maxComments });
+      }
+      for (const step of plan.commentScrollSteps) {
+        await ctx.sleep(step.dwellMs);
+        const scrolled = await readDetail(ctx, {
+          expectedNoteId: noteId,
+          action: "read-scroll",
+          scrollRatio: step.ratio,
+          target: "comments",
+          maxComments,
+        });
+        if (scrolled?.note && (scrolled.comments || []).length >= (detail.comments || []).length) detail = scrolled;
+      }
+      if (plan.expandComments) {
+        await ctx.sleep(plan.expandDelayMs);
+        const expanded = await readDetail(ctx, { expectedNoteId: noteId, action: "expand-one-comment", maxComments });
+        if (expanded?.expandedComments > 0) {
+          await ctx.sleep(READY_POLL_MS);
+          const again = await readDetail(ctx, { expectedNoteId: noteId, action: "read", maxComments });
+          if (again?.note && (again.comments || []).length >= (detail.comments || []).length) detail = again;
+        }
+      }
+      const url = preservedNoteUrl(card, detail);
+      details.push({
+        ...card,
+        noteId,
+        url,
+        matchedTopic: noteKeyword.get(noteId) || keyword || "",
+        aiScreening: card.aiScreening || null,
+        note: { ...detail.note, url },
+        comments: detail.comments || [],
+      });
+      topicLists.push(detail.hotTopics);
+      syncQualified();
+      leadsCount = liveLeads();
+      emit("leads", `已识别 ${leadsCount} 位潜在用户`, { current: details.length, total: noteLimit });
+      let closed = await readDetail(ctx, { expectedNoteId: noteId, action: "close-note" });
+      if (closed?.modalOpen) {
+        await ctx.sleep(READY_POLL_MS);
+        closed = await readDetail(ctx, { expectedNoteId: noteId, action: "close-note" });
+      }
+      const rest = rhythm.onNoteFinished();
+      await ctx.sleep(rest.afterCloseMs);
+      if (rest.tookMicroBreak) {
+        emit("rest", "模拟真人阅读间隙，稍作停顿…");
+        await ctx.sleep(rest.microBreakMs);
+      }
+    };
+
+    const openCandidates = async (cards, keyword) => {
+      for (const card of cards) {
+        if (details.length >= noteLimit) break;
+        await openCard(card, keyword);
+      }
+    };
+
+    const browseFeed = async ({ keyword, expectedUrl }) => {
+      let latestVisibleNotes = [];
+      for (let round = 0; round <= maxScrollRounds && details.length < noteLimit; round += 1) {
+        const pageArgs = { expectedUrl, keyword, sort };
+        const result = round === 0
+          ? await pollSearchReady(ctx, pageArgs)
+          : await readSearch(ctx, { ...pageArgs, action: "read" });
+        if (result?.urlMatches === false) pushWarning(warnings, `页面与预期地址不一致，已跳过：${keyword || expectedUrl}`);
+        const added = absorb(result, keyword);
+        latestVisibleNotes = Array.isArray(result?.notes) ? result.notes : [];
+        const visible = latestVisibleNotes.filter(card => {
+          const id = String(card?.noteId || "");
+          return id && !visitedNoteIds.has(id);
+        });
+        const qualifying = visible
+          .map(card => ({ ...card, ...scoreNote(card, scoreCriteriaFor(rules, keywordList)) }))
+          .filter(card => card.qualified)
+          .sort((a, b) => b.qualityScore - a.qualityScore || b.likes - a.likes || String(a.noteId).localeCompare(String(b.noteId), "zh"));
+        for (const card of qualifying) qualifiedSeen.add(String(card.noteId));
+        syncQualified();
+        let toOpen = qualifying;
+        if (useModel !== false && (goal || keywordList.length) && qualifying.length) {
+          const screenRes = await screenXhsFeedNotes({
+            notes: qualifying,
+            marketingGoal: goal,
+            keywords: keywordList,
+            maxSelect: Math.max(0, noteLimit - details.length),
+            ...modelArgs,
+          });
+          screenedSkippedCount += (screenRes.skippedNotes || []).length;
+          pushWarning(warnings, screenRes.warning);
+          for (const skipped of screenRes.skippedNotes || []) {
+            const id = String(skipped?.noteId || "");
+            if (id) visitedNoteIds.add(id);
+          }
+          toOpen = screenRes.selectedNotes || [];
+        }
+        if (toOpen.length) {
+          emit("filter", `本页 ${qualifying.length} 篇通过初筛，准备打开 ${Math.min(toOpen.length, noteLimit - details.length)} 篇`, {
+            current: details.length,
+            total: noteLimit,
+          });
+        }
+        await openCandidates(toOpen, keyword);
+        if (details.length >= noteLimit) break;
+        if (round >= maxScrollRounds) break;
+        if (round > 0 && added === 0) break;
+        const motion = rhythm.nextFeedScroll();
+        await ctx.sleep(motion.pauseMs);
+        await readSearch(ctx, { action: "scroll", scrollRatio: motion.scrollRatio, keyword, sort, expectedUrl });
+        await ctx.sleep(READY_POLL_MS);
+        emit("search", `「${keyword || "发现页"}」滚动加载第 ${round + 1}/${maxScrollRounds} 轮`, {
+          current: keywordList.indexOf(keyword) + 1,
+          total: keywordList.length,
+        });
+      }
+      if (details.length === 0) {
+        const unvisited = latestVisibleNotes.filter(card => {
+          const id = String(card?.noteId || "");
+          return id && !visitedNoteIds.has(id);
+        });
+        const ranked = filterAndRankNotes(unvisited, scoreCriteriaFor(rules, keywordList));
+        if (ranked.fallbackNotes.length) {
+          report.summary.fallback = true;
+          report.summary.relaxed = true;
+          pushWarning(warnings, `${ranked.stats.fallbackReason}，已降级采用 ${ranked.fallbackNotes.length} 篇高赞笔记。`);
+          syncQualified();
+          await openCandidates(ranked.fallbackNotes, keyword);
+          syncQualified();
+        }
+      }
+    };
+
+    const finalize = async (extra = {}, { persist = true, runAi = true } = {}) => {
       const extraSummary = extra.summary;
       const rest = { ...extra };
       delete rest.summary;
       Object.assign(report, rest);
+      const poolRanked = filterAndRankNotes([...notePool.values()], scoreCriteriaFor(rules, keywordList));
       report.hotTopics = mergeHotTopics(...topicLists);
       report.scannedNotes = notePool.size;
+      syncQualified();
       report.qualifiedNotes = qualifiedCount;
       report.keywords = keywordList;
       report.collectedAt = new Date().toISOString();
-      const rankCriteria = report.summary.relaxed ? { ...rules, minLikes: 0, minComments: 0 } : rules;
-      const ranked = extractAndRankLeads(details, rankCriteria);
+      const ranked = extractAndRankLeads(details, rankCriteriaFor(report, rules));
       report.leads = ranked.leads;
-      report.summary = { ...report.summary, ...ranked.summary, detailedNotes: details.length, ...(extraSummary || {}) };
+      report.details = details.map(entry => compactStoredDetail(entry, maxComments));
+      report.notes = details.map(entry => ({
+        noteId: entry.noteId,
+        url: entry.url,
+        title: entry.note?.title || entry.title,
+        authorName: entry.note?.authorName || entry.authorName,
+        likes: entry.note?.likes ?? entry.likes,
+        qualityScore: entry.qualityScore,
+        relaxed: entry.relaxed === true,
+        aiScreening: entry.aiScreening || null,
+      }));
+      report.summary = {
+        ...report.summary,
+        filteredOut: poolRanked.stats.filteredOut,
+        duplicates: poolRanked.stats.duplicates,
+        screenedSkipped: screenedSkippedCount,
+        ...ranked.summary,
+        detailedNotes: details.length,
+        ...(extraSummary || {}),
+      };
+      if (runAi && useModel !== false && (details.length > 0 || ranked.leads.length > 0)) {
+        emit("analyze", "正在用模型按市场获客目标分析笔记与潜在客户…");
+        const aiRes = await analyzeXhsLeadsWithModel({
+          notesWithDetails: details,
+          leads: ranked.leads,
+          marketingGoal: goal,
+          keywords: keywordList,
+          ...modelArgs,
+          onProgress: (info) => emit("analyze", `正在分析第 ${info.batch}/${info.batches} 批笔记与线索…`, info),
+        });
+        report.leads = aiRes.leads;
+        report.noteInsights = aiRes.noteInsights;
+        report.marketSummary = aiRes.marketSummary;
+        report.aiAnalysis = aiRes.analysisStatus;
+        Object.assign(report.summary, summarizeLeadTiers(aiRes.leads, aiRes.analysisStatus));
+        pushWarning(warnings, aiRes.analysisStatus?.warning);
+      }
+      report.browsingMode = "in_page_click";
+      report.pacing = rhythm.profile.id;
+      report.marketingGoal = goal;
+      if (!details.length && !report.summary.fallback && !report.summary.halted) pushWarning(warnings, "没有符合条件的笔记。");
       if (persist) {
         try {
           await saveLastXhsReport(report, storage);
         } catch (error) {
-          warnings.push(`报告未能持久化：${errorMessage(error)}`);
+          pushWarning(warnings, `报告未能持久化：${errorMessage(error)}`);
         }
       }
       return report;
@@ -405,128 +828,57 @@ export async function runXhsLeadDiscovery({
       return report;
     }
 
-    let first = true;
-    const scanPage = async ({ keyword, href }) => {
-      if (!first) await humanPause(ctx);
-      first = false;
-      await navigate(ctx, href);
-      const args = { expectedUrl: href, keyword, sort };
-      let result = await pollSearchReady(ctx, args);
-      if (result.urlMatches === false) warnings.push(`页面与预期地址不一致，已跳过：${keyword || href}`);
-      if (result.loggedIn === false && !warnings.some(item => item.includes("未检测到登录"))) {
-        warnings.push("未检测到小红书登录状态，结果可能受限。");
-      }
-      const absorb = (data) => {
-        topicLists.push(data.hotTopics);
-        for (const note of data.notes || []) {
-          const id = String(note?.noteId || "");
-          if (!id) continue;
-          if (!notePool.has(id)) noteKeyword.set(id, keyword);
-          const prev = notePool.get(id);
-          notePool.set(id, prev ? { ...prev, ...note, url: note.url || prev.url } : note);
-        }
-      };
-      absorb(result);
-      for (let round = 1; round <= maxScrollRounds && result.urlMatches !== false; round += 1) {
-        await humanPause(ctx);
-        const before = notePool.size;
-        await readSearch(ctx, { ...args, action: "scroll" });
-        await ctx.sleep(READY_POLL_MS);
-        result = await readSearch(ctx, { ...args, action: "read" });
-        absorb(result);
-        emit("search", `「${keyword || "发现页"}」滚动加载第 ${round}/${maxScrollRounds} 轮`);
-        if (notePool.size === before) break;
-      }
-    };
-
     try {
       if (!keywordList.length) {
         emit("hot-topics", "未指定关键词，读取发现页热点话题…");
-        await scanPage({ keyword: "", href: XHS_EXPLORE_URL });
+        if (!isXiaohongshuUrl(ctx.tab?.url)) await navigate(ctx, XHS_EXPLORE_URL);
+        else {
+          let path = "";
+          try { path = new URL(ctx.tab.url).pathname || ""; } catch { path = ""; }
+          const onExplore = path === "/" || path === "/explore" || path === "/explore/";
+          if (!onExplore) await navigate(ctx, XHS_EXPLORE_URL);
+        }
+        const exploreUrl = ctx.tab?.url || XHS_EXPLORE_URL;
+        let explorePage = null;
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          explorePage = await readSearch(ctx, { expectedUrl: exploreUrl, action: "read" });
+          if ((explorePage.hotTopics || []).length || (explorePage.notes || []).length) break;
+          await ctx.sleep(READY_POLL_MS);
+        }
+        topicLists.push(explorePage?.hotTopics);
+        if (explorePage?.loggedIn === false) pushWarning(warnings, "未检测到小红书登录状态，结果可能受限。");
         const auto = mergeHotTopics(...topicLists).slice(0, MAX_AUTO_KEYWORDS).map(item => item.topic);
+        openedPage = true;
         if (auto.length) {
           keywordList = auto;
-          notePool.clear();
-          noteKeyword.clear();
-          warnings.push(`未指定关键词，已采用发现页热点话题：${auto.join("、")}`);
+          pushWarning(warnings, `未指定关键词，已采用发现页热点话题：${auto.join("、")}`);
         } else {
-          warnings.push("未指定关键词且未读取到热点话题，已直接采集当前发现页笔记。");
+          pushWarning(warnings, "未指定关键词且未读取到热点话题，已直接采集当前发现页笔记。");
+          await browseFeed({ keyword: "", expectedUrl: exploreUrl });
         }
       }
       for (let i = 0; i < keywordList.length; i += 1) {
         const keyword = keywordList[i];
+        if (openedPage) await ctx.sleep(rhythm.nextKeywordSwitchMs());
+        openedPage = true;
         emit("search", `搜索关键词「${keyword}」`, { current: i + 1, total: keywordList.length });
-        await scanPage({ keyword, href: buildSearchUrl(keyword, { sort }) });
+        const expectedUrl = await openKeyword(keyword);
+        await browseFeed({ keyword, expectedUrl });
+        if (details.length >= noteLimit) break;
       }
       report.keywords = keywordList;
-
-      const filtered = filterAndRankNotes([...notePool.values()], {
-        ...rules,
-        keywords: rules.keywords ?? (keywordList.length ? keywordList : undefined),
-      });
-      let selected = filtered.notes;
-      report.summary = { filteredOut: filtered.stats.filteredOut, duplicates: filtered.stats.duplicates, fallback: false, relaxed: false };
-      qualifiedCount = filtered.notes.length;
-      if (!selected.length && filtered.fallbackNotes.length) {
-        selected = filtered.fallbackNotes;
-        qualifiedCount = selected.length;
-        report.summary.fallback = true;
-        report.summary.relaxed = true;
-        warnings.push(`${filtered.stats.fallbackReason}，已降级采用 ${selected.length} 篇高赞笔记。`);
-      }
-      if (!selected.length) warnings.push("没有符合条件的笔记。");
-      emit("filter", `共扫描 ${notePool.size} 篇笔记，筛选出 ${selected.length} 篇高质量笔记`);
-      report.notes = selected.map(note => ({
-        noteId: note.noteId, url: note.url, title: note.title, authorName: note.authorName,
-        likes: note.likes, qualityScore: note.qualityScore, relaxed: note.relaxed === true,
-      }));
-
-      for (let i = 0; i < selected.length; i += 1) {
-        const note = selected[i];
-        const url = detailUrlOf(note);
-        if (!url) {
-          warnings.push(`笔记缺少链接，已跳过：${note.title || note.noteId || "未知"}`);
-          continue;
-        }
-        await humanPause(ctx);
-        emit("detail", `读取笔记 ${i + 1}/${selected.length}：${note.title || note.noteId}`, { current: i + 1, total: selected.length });
-        await navigate(ctx, url);
-        const args = { expectedUrl: url, maxComments: clampInt(rules.maxComments, 1, 200, 40) };
-        let detail = await pollDetailReady(ctx, args);
-        if (detail.urlMatches === false || !detail.note) {
-          warnings.push(`笔记详情未能读取，已跳过：${note.title || note.noteId}`);
-          continue;
-        }
-        const total = Number(detail.note.comments) || 0;
-        if (total > (detail.comments || []).length || (detail.commentsPending && !(detail.comments || []).length)) {
-          await humanPause(ctx);
-          const more = await readDetail(ctx, { ...args, action: "load-more-comments" });
-          if (more.note && (more.comments || []).length >= (detail.comments || []).length) detail = more;
-        }
-        details.push({
-          ...note,
-          url,
-          matchedTopic: noteKeyword.get(String(note.noteId)) || "",
-          note: {
-            ...detail.note,
-            url: /xsec_token=/u.test(String(detail.note.url || "")) ? detail.note.url : url,
-          },
-          comments: detail.comments || [],
-        });
-        topicLists.push(detail.hotTopics);
-        leadsCount = extractAndRankLeads(details, report.summary.relaxed ? { ...rules, minLikes: 0, minComments: 0 } : rules).leads.length;
-        emit("leads", `已识别 ${leadsCount} 位潜在用户`, { current: i + 1, total: selected.length });
-      }
-      await finalize();
+      await finalize({}, { runAi: true });
+      leadsCount = report.leads.length;
+      syncQualified();
       emit("done", `采集完成：${report.qualifiedNotes} 篇高质量笔记，${report.leads.length} 位潜在用户`);
       return report;
     } catch (error) {
       if (error instanceof XhsHalt) {
-        warnings.push(error.message);
+        pushWarning(warnings, error.message);
         const hasProgress = notePool.size > 0 || details.length > 0;
         await finalize(
           { ok: false, riskSignal: error.riskSignal, error: error.message, summary: { halted: true } },
-          { persist: hasProgress },
+          { persist: hasProgress, runAi: false },
         );
         emit("halted", error.message);
         return report;

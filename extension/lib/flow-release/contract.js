@@ -1,0 +1,157 @@
+/**
+ * PageLens 扩展端远程工作流拉取、验签与缓存契约（与 ai-agent-node /api/pagelens/flows/* 对齐）。
+ */
+
+export const FLOW_RELEASE_STORAGE_KEYS = Object.freeze({
+  config: "pagelens.flowRelease.config.v1",
+  cache: "pagelens.flowRelease.cache.v1",
+  decisions: "pagelens.flowRelease.decisions.v1",
+  keys: "pagelens.flowRelease.keys.v1",
+});
+
+export const FLOW_SCHEMA_VERSION_MAX = 1;
+export const MAX_FLOW_PAYLOAD_BYTES = 256 * 1024;
+export const MAX_CACHE_TTL_SEC = 15 * 60;
+
+export const DEFAULT_FLOW_RELEASE_CONFIG = Object.freeze({
+  enabled: false,
+  locked: false,
+  baseUrl: "",
+  deviceId: "",
+  accountSlot: "",
+  trustedPublicKeys: Object.freeze({}), // { [keyId]: base64DerSpki }
+  allowUnverifiedDev: false,
+});
+
+export const ALLOWED_DECLARATIVE_TOP_KEYS = Object.freeze([
+  "flowId",
+  "implVersion",
+  "ui",
+  "selectors",
+  "copy",
+  "limits",
+  "featureFlags",
+  "params",
+  "meta",
+  "xhs",
+]);
+
+/**
+ * 递归按 key 升序序列化 JSON，保证与 ai-agent-node crypto.ts 的 canonicalizeJson 逐字节一致。
+ */
+export function canonicalizeJson(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map((item) => canonicalizeJson(item)).join(",")}]`;
+  const keys = Object.keys(value)
+    .filter((k) => value[k] !== undefined)
+    .sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeJson(value[k])}`).join(",")}}`;
+}
+
+export function buildReleaseSignatureMessage(envelope) {
+  return canonicalizeJson({
+    channel: envelope.channel,
+    contentSha256: envelope.contentSha256,
+    flowId: envelope.flowId,
+    notAfter: envelope.notAfter ?? null,
+    schemaVersion: envelope.schemaVersion,
+    shellMaxVersion: envelope.shellMaxVersion ?? null,
+    shellMinVersion: envelope.shellMinVersion,
+    version: envelope.version,
+  });
+}
+
+const SEMVER_RE = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+
+export function parseSemver(raw) {
+  const m = SEMVER_RE.exec(String(raw || "").trim());
+  if (!m) return null;
+  return {
+    major: Number(m[1]),
+    minor: Number(m[2]),
+    patch: Number(m[3]),
+    prerelease: m[4] ? m[4].split(".") : [],
+  };
+}
+
+export function compareSemver(a, b) {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa && !pb) return String(a).localeCompare(String(b));
+  if (!pa) return -1;
+  if (!pb) return 1;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (!pa.prerelease.length && !pb.prerelease.length) return 0;
+  if (!pa.prerelease.length) return 1;
+  if (!pb.prerelease.length) return -1;
+  const len = Math.max(pa.prerelease.length, pb.prerelease.length);
+  for (let i = 0; i < len; i++) {
+    const ai = pa.prerelease[i];
+    const bi = pb.prerelease[i];
+    if (ai === undefined) return -1;
+    if (bi === undefined) return 1;
+    if (ai === bi) continue;
+    const aNum = /^\d+$/.test(ai);
+    const bNum = /^\d+$/.test(bi);
+    if (aNum && bNum) return Number(ai) < Number(bi) ? -1 : 1;
+    if (aNum !== bNum) return aNum ? -1 : 1;
+    return ai < bi ? -1 : 1;
+  }
+  return 0;
+}
+
+export function isShellVersionCompatible(shellVersion, minVersion, maxVersion = null) {
+  if (!parseSemver(shellVersion) || !parseSemver(minVersion)) return false;
+  if (compareSemver(shellVersion, minVersion) < 0) return false;
+  if (maxVersion && String(maxVersion).trim()) {
+    if (!parseSemver(maxVersion)) return false;
+    if (compareSemver(shellVersion, maxVersion) > 0) return false;
+  }
+  return true;
+}
+
+/**
+ * Chrome 的 host permission 不能带端口。`protocol//hostname/*` 匹配该主机上的全部端口。
+ * 无效 URL，或协议不是 http/https，返回空字符串。
+ */
+export function gatewayOriginPattern(baseUrl) {
+  const raw = String(baseUrl ?? "").trim();
+  if (!raw) return "";
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return "";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  let hostname = String(url.hostname || "");
+  if (hostname.startsWith("[") && hostname.endsWith("]")) hostname = hostname.slice(1, -1);
+  if (!hostname || hostname === "*") return "";
+  const host = hostname.includes(":") ? `[${hostname}]` : hostname;
+  return `${url.protocol}//${host}/*`;
+}
+
+export function normalizeFlowReleaseConfig(raw = {}) {
+  const obj = raw && typeof raw === "object" ? raw : {};
+  const baseUrl = String(obj.baseUrl || "").trim().replace(/\/+$/, "");
+  const trustedPublicKeys = {};
+  if (obj.trustedPublicKeys && typeof obj.trustedPublicKeys === "object") {
+    for (const [kid, pub] of Object.entries(obj.trustedPublicKeys)) {
+      const k = String(kid || "").trim();
+      const v = String(pub || "").trim();
+      if (k && v) trustedPublicKeys[k] = v;
+    }
+  }
+  return {
+    enabled: Boolean(obj.enabled && baseUrl),
+    // 显式 false 才是可编辑。缺省字段在这里仍是 false；发行包是否锁定要看原始 JSON 的 locked !== false。
+    locked: obj.locked === false ? false : Boolean(obj.locked),
+    baseUrl,
+    deviceId: String(obj.deviceId || "").trim(),
+    accountSlot: String(obj.accountSlot || "").trim(),
+    trustedPublicKeys,
+    allowUnverifiedDev: Boolean(obj.allowUnverifiedDev),
+  };
+}

@@ -701,3 +701,68 @@ export function recordOutreachAttempt(ledger, attempt = {}) {
     reachedUsers: { ...base.reachedUsers },
   };
 }
+
+const TIER_ORDER = Object.freeze(["conservative", "standard", "pro"]);
+
+function remoteCapObject(paramsCap) {
+  return paramsCap && typeof paramsCap === "object" && !Array.isArray(paramsCap) ? paramsCap : null;
+}
+
+function remoteCapTier(paramsCap) {
+  const cap = remoteCapObject(paramsCap);
+  if (!cap) return "";
+  const raw = cap.maxTier ?? cap.max_tier ?? cap.tier;
+  if (raw == null || raw === "") return "";
+  const id = String(raw).trim().toLowerCase();
+  return TIERS.has(id) ? id : "";
+}
+
+function remotePositiveInt(value) {
+  const number = Math.floor(Number(value));
+  if (!Number.isFinite(number) || number < 1) return null;
+  return number;
+}
+
+function remoteFlagTrue(cap, camel, snake) {
+  if (camel in cap) return cap[camel] === true;
+  if (snake in cap) return cap[snake] === true;
+  return false;
+}
+
+function remoteFlagFalse(cap, camel, snake) {
+  if (camel in cap) return cap[camel] === false;
+  if (snake in cap) return cap[snake] === false;
+  return false;
+}
+
+/**
+ * 用服务端 paramsCap 收窄触达配置。没有 cap 时与 normalizeOutreachConfig 相同。
+ * allowLiveSend 不是严格 true 时禁止 live_send。
+ * prefill_only 只在 allowPrefill === false 时关闭，避免归一化把仍被允许的预填收成演练。
+ */
+export function clampOutreachConfigWithRemoteCap(config = {}, paramsCap = null) {
+  const base = normalizeOutreachConfig(config);
+  const cap = remoteCapObject(paramsCap);
+  if (!cap) return base;
+
+  let next = base;
+  const ceiling = remoteCapTier(cap);
+  if (ceiling && TIER_ORDER.indexOf(ceiling) < TIER_ORDER.indexOf(next.tier)) {
+    next = normalizeOutreachConfig({ ...next, tier: ceiling });
+  }
+
+  const serverMax = remotePositiveInt(cap.maxPerRun ?? cap.max_per_run);
+  if (serverMax != null && serverMax < next.maxPerRun) next = { ...next, maxPerRun: serverMax };
+
+  const liveAllowed = remoteFlagTrue(cap, "allowLiveSend", "allow_live_send");
+  if (!liveAllowed && next.executionMode === "live_send") {
+    next = { ...next, realSendEnabled: false, executionMode: "dry_run" };
+  } else if (!liveAllowed && next.realSendEnabled && next.executionMode !== "prefill_only") {
+    next = { ...next, realSendEnabled: false, executionMode: "dry_run" };
+  }
+
+  if (remoteFlagFalse(cap, "allowPrefill", "allow_prefill") && next.executionMode === "prefill_only") {
+    next = { ...next, realSendEnabled: false, executionMode: "dry_run" };
+  }
+  return next;
+}
