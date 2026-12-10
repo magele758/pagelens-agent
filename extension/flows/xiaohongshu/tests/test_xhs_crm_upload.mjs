@@ -779,4 +779,80 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(result.code, "aborted");
     assert.equal(fetched, false);
   });
+  test("resolves the CRM identity scope when resolveIdentity is requested", async () => {
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      resolveIdentity: true,
+      fetchImpl: async (url, init) => {
+        calls.push({ url, method: init.method });
+        if (url.endsWith("/api/identity")) {
+          return jsonResponse({ userId: "2816446863325978743", tenantId: "zhizaoye", identify: "1", clientType: "0" });
+        }
+        return jsonResponse({
+          batchId: "b-id",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "c-id", action: "created" }],
+        });
+      },
+    });
+    assert.deepEqual(calls, [
+      { url: "https://gw.example/node/api/identity", method: "GET" },
+      { url: `https://gw.example/node${CRM_IMPORT_PATH}`, method: "POST" },
+    ]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.identity, {
+      tenantId: "zhizaoye",
+      userId: "2816446863325978743",
+      identify: "1",
+      edition: "0",
+    });
+  });
+
+  test("keeps the upload successful when the identity probe fails", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      resolveIdentity: true,
+      fetchImpl: async (url) => {
+        if (url.endsWith("/api/identity")) return new Response("nope", { status: 401 });
+        return jsonResponse({
+          batchId: "b-ok",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "c-ok", action: "created" }],
+        });
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.identity, null);
+  });
+
+  test("does not fetch the identity by default", async () => {
+    const urls = [];
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async (url) => {
+        urls.push(url);
+        return jsonResponse({
+          batchId: "b-default",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "c-default", action: "created" }],
+        });
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(urls, [`https://gw.example/node${CRM_IMPORT_PATH}`]);
+    assert.equal(result.identity, null);
+  });
 });

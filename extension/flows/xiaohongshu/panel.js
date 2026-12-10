@@ -403,6 +403,16 @@ function connectPanel(deps, policy, scoring) {
     return Math.floor(number);
   }
 
+  function crmIdentityLabel(identity) {
+    const tenant = String(identity?.tenantId || "").trim();
+    const userId = String(identity?.userId || "").trim();
+    if (!tenant && !userId) return "";
+    const who = [tenant, userId ? `…${userId.slice(-4)}` : ""].filter(Boolean).join(" · ");
+    const identify = String(identity?.identify || "").trim();
+    const edition = identify === "1" ? "企业" : identify === "0" ? "个人" : "";
+    return edition ? `${who}（${edition}）` : who;
+  }
+
   function crmSummary(result) {
     const created = nonNegative(result?.created);
     const updated = nonNegative(result?.updated);
@@ -413,6 +423,8 @@ function connectPanel(deps, policy, scoring) {
     if (irrelevant > 0) bits.push(`已排除无关 ${irrelevant} 位`);
     const skipped = nonNegative(result?.skipped);
     if (skipped > 0) bits.push(`跳过 ${skipped} 位`);
+    const identityLabel = crmIdentityLabel(result?.identity);
+    if (identityLabel) bits.push(`CRM 账号：${identityLabel}`);
     return bits.join("，");
   }
 
@@ -555,6 +567,7 @@ function connectPanel(deps, policy, scoring) {
         report: target,
         selectedIndices,
         ledger,
+        resolveIdentity: true,
         baseUrl: crmResolved.baseUrl,
         flowReleaseStatus,
         settings,
