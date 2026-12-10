@@ -200,10 +200,32 @@ export function operateTemuSupport({
     const value = text(node);
     return value.length <= 600 && identifier.test(value) && messagePattern.test(value);
   })).filter(node => !dialog?.contains(node));
+  const confirmDelistButton = () => {
+    const headings = leaves(shown("div,p,span,h1,h2,h3,h4,[role=heading]")
+      .filter(node => !dialog?.contains(node) && /^确认下架[？?]?$/u.test(text(node))));
+    for (const heading of headings) {
+      for (let node = heading.parentElement, depth = 0; node && depth < 8; node = node.parentElement, depth++) {
+        if (node === document.body || node === document.documentElement || node === dialog) break;
+        const okBtn = exact("确认", node) || exact("确定", node) || exact("确认下架", node);
+        const cancelBtn = exact("取消", node);
+        if (okBtn && cancelBtn) return okBtn.closest("button,[role=button]") || okBtn;
+      }
+    }
+  };
   function response() {
     if (!state?.submitted) return fail("not-requested");
     const messages = receipts();
-    if (messages.length <= state.receiptCount) return pending("receipt");
+    if (messages.length <= state.receiptCount) {
+      if (operation === "delist" && state.mutationAllowed === true && !state.confirmed) {
+        const confirmBtn = confirmDelistButton();
+        if (clickable(confirmBtn)) {
+          state.confirmed = true;
+          confirmBtn.click();
+          return pending("confirm-delist");
+        }
+      }
+      return pending("receipt");
+    }
     const message = text(messages.at(-1));
     if (/失败|无法|被拒/u.test(message)) return { ok: true, status: "rejected", message };
     if (/已下架|下架成功|价格已刷新|刷新成功|已完成价格刷新/u.test(message))
@@ -290,6 +312,7 @@ export function operateTemuSupport({
     if (!clickable(target)) return pending(operation === "delist" ? "reason" : "price-result");
     state.receiptCount = receipts().length;
     state.submitted = true;
+    state.mutationAllowed = true;
     return click(target, action);
   }
   return fail("unknown-action");
