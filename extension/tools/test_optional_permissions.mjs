@@ -60,7 +60,14 @@ const INSTALL_API = [
   "unlimitedStorage",
   "webNavigation",
 ];
-const INSTALL_HOSTS = ["https://agentseller.temu.com/*", "https://seller.kuajingmaihuo.com/*"];
+const INSTALL_HOSTS = [
+  "https://agentseller.temu.com/*",
+  "https://agentseller-eu.temu.com/*",
+  "https://agentseller-us.temu.com/*",
+  "https://seller.kuajingmaihuo.com/*",
+  "https://docs.qq.com/*",
+  "https://*.feishu.cn/*",
+];
 const OPTIONAL_API = [
   "bookmarks",
   "clipboardRead",

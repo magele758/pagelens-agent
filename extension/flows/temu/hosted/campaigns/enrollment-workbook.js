@@ -50,6 +50,7 @@ export function filterTemuEnrollmentWorkbook(workbook, {
 } = {}) {
   const activityName = clean(activityTheme), type = clean(activityType);
   const reference = policy?.kind === 'workbookReference';
+  const exactSpu = reference && policy.exactSpuQuotes === true;
   const market = reference ? temuCampaignMarket(site) : countryName(site);
   const marketOf = reference ? temuCampaignMarket : countryName;
   const inMarket = value => marketOf(value) === market ||
@@ -140,7 +141,7 @@ export function filterTemuEnrollmentWorkbook(workbook, {
         (!product.sourceSku || !sourceSku || product.sourceSku === sourceSku));
       const identities = parentMatches.filter(product => temuProductMatchesMarket(product, nativeSite));
       let verifiedSku = reference ? (identities.length === 1 ? identities[0] : null) : skus.get(skuId);
-      if (reference && !verifiedSku && !identities.length && nativeMarkets.get(productId)?.has(nativeSite) &&
+      if (reference && !exactSpu && !verifiedSku && !identities.length && nativeMarkets.get(productId)?.has(nativeSite) &&
           (!sourceSkus.length || sourceSkus.length === 1 && parentMatches.length === 1)) {
         // Native templates can contain a SKU folded in the catalog. The current picker
         // proves the SPU/site, and the catalog must still prove the listed parent SKC.
@@ -155,7 +156,7 @@ export function filterTemuEnrollmentWorkbook(workbook, {
       skuMarkets.add(nativeSite);
       seen.set(skuId, skuMarkets);
       if (requiredCategory && clean(verifiedSku.category) !== requiredCategory) { reject = 'category'; break; }
-      if ((!reference && !Number.isSafeInteger(verifiedSku.stock)) ||
+      if (((!reference || exactSpu) && !Number.isSafeInteger(verifiedSku.stock)) ||
           (Number.isSafeInteger(verifiedSku.stock) && verifiedSku.stock < activityStock)) { reject = 'stock'; break; }
       const currency = prices.cell(row, '币种');
       const suggestedCents = cnyCents(prices.cell(row, '活动申报价格'));
@@ -165,7 +166,7 @@ export function filterTemuEnrollmentWorkbook(workbook, {
         const amount = suggestedCents / 100;
         const declared = verifiedSku.currency === 'CNY' && verifiedSku.price > 0 ? verifiedSku.price : null;
         const product = { ...verifiedSku, ...(sourceSku && { sourceSku }) };
-        const floorFor = priceBasis => workbookCampaignPriceFloor(resolve(product, nativeSite, { priceBasis, currency }), policy.marginPct);
+        const floorFor = priceBasis => workbookCampaignPriceFloor(resolve(product, nativeSite, { priceBasis, currency }), policy.marginPct, exactSpu);
         const floor = floorFor(declared || amount);
         if (floor === null || amount < floor || (declared !== null && amount > declared)) { reject = 'policy'; break; }
         // Historical prices can veto a row, but cannot establish today's qualification.

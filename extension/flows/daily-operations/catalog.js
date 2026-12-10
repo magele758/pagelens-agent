@@ -88,10 +88,47 @@ export function dailySectionName(id, section) {
   return [platform, module, section].join(" › ");
 }
 
+const temuSellerHosts = new Set([
+  "agentseller.temu.com",
+  "agentseller-eu.temu.com",
+  "agentseller-us.temu.com",
+  "seller.kuajingmaihuo.com",
+]);
+
+export function isTemuSellerOrigin(href) {
+  try {
+    const url = new URL(href);
+    return url.protocol === "https:" && temuSellerHosts.has(url.hostname);
+  } catch { return false; }
+}
+
+export function resolveDailySourceUrl(id, activeTemuOrigin) {
+  const config = dailySources[id];
+  if (!config) return "";
+  if (config.platform !== "Temu" || !activeTemuOrigin || !isTemuSellerOrigin(activeTemuOrigin)) {
+    return config.url;
+  }
+  try {
+    const base = new URL(config.url);
+    const target = new URL(activeTemuOrigin);
+    if (temuSellerHosts.has(base.hostname)) {
+      return target.origin + base.pathname + base.search;
+    }
+  } catch { /* fall back to default */ }
+  return config.url;
+}
+
 export function dailySourceForUrl(href) {
   try {
     const url = new URL(href);
     if (url.username || url.password) return undefined;
-    return Object.keys(dailySources).find(key => dailySources[key].url === url.origin + url.pathname);
+    const normPath = url.pathname.replace(/\/+$/u, "") || "/";
+    return Object.keys(dailySources).find(key => {
+      const cfg = new URL(dailySources[key].url);
+      const cfgPath = cfg.pathname.replace(/\/+$/u, "") || "/";
+      if (cfgPath !== normPath) return false;
+      if (cfg.origin === url.origin) return true;
+      return dailySources[key].platform === "Temu" && temuSellerHosts.has(cfg.hostname) && temuSellerHosts.has(url.hostname);
+    });
   } catch { return undefined; }
 }

@@ -1,7 +1,6 @@
-import { readOnlineWorkbook } from '../../flows/temu/hosted/pricing/online.js';
+import { isTencentSheetUrl, readOnlineWorkbook, tencentSheetPermissionError } from '../../flows/temu/hosted/pricing/online.js';
 import { indexWorkbook, saveBook } from '../../flows/temu/hosted/pricing/store.js';
 
-const sheetUrl = /^https:\/\/docs\.qq\.com\/sheet\/[A-Za-z0-9_-]{8,96}(?:\?tab=[A-Za-z0-9_-]{1,64})?$/u;
 const maxSheets = 100;
 const maxQuotes = 600;
 const maxReceiptBytes = 144 * 1024;
@@ -9,7 +8,6 @@ const snapshotIdPattern = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u;
 const issue = message => ({ status: 'needs_review', message });
 const validName = (value, limit) => typeof value === 'string' && value.length > 0 && value.length <= limit &&
   value === value.trim() && !/[\u0000-\u001F\u007F]/u.test(value);
-const validUrl = value => typeof value === 'string' && value === value.trim() && sheetUrl.test(value);
 const validIdentity = quote => quote?.currency === 'CNY' && validName(quote.style, 120) && validName(quote.country, 64);
 const withinByteLimit = data => new TextEncoder().encode(JSON.stringify(data)).length <= maxReceiptBytes;
 
@@ -17,7 +15,7 @@ export function onlinePricingBook(snapshot) {
   const { sourceUrl, readAt, quotes, snapshotId } = snapshot || {};
   const positive = value => Number.isFinite(value) && value > 0;
   if (typeof snapshotId !== 'string' || snapshotId.length !== 36 || !snapshotIdPattern.test(snapshotId) ||
-    !validUrl(sourceUrl) || !Number.isSafeInteger(readAt) || readAt <= 0 || !Array.isArray(quotes) ||
+    !isTencentSheetUrl(sourceUrl) || !Number.isSafeInteger(readAt) || readAt <= 0 || !Array.isArray(quotes) ||
     !quotes.length || quotes.length > maxQuotes || !quotes.every(quote => validIdentity(quote) &&
       positive(quote.listing) && positive(quote.floor) &&
       ['activity', 'traffic', 'startupTraffic', 'costAfterSales', 'selling'].every(key => quote[key] == null || positive(quote[key]))) ||
@@ -29,7 +27,7 @@ export async function executePricingSheetRead({ platform, url } = {}, { approved
   read = readOnlineWorkbook, save = saveBook,
 } = {}) {
   if (approved !== true) throw Error('请先确认同步腾讯核价表。');
-  if (platform !== 'temu' || !validUrl(url)) {
+  if (platform !== 'temu' || !isTencentSheetUrl(url)) {
     throw Error('请输入有效的腾讯文档在线表格链接。');
   }
   signal?.throwIfAborted();
@@ -45,7 +43,7 @@ export async function executePricingSheetRead({ platform, url } = {}, { approved
   } catch (error) {
     signal?.throwIfAborted();
     if (timeout.aborted) return issue('腾讯核价表加载超时，请稍后重试。');
-    if (error.message === '请允许插件读取 docs.qq.com 后再同步在线核价表。') {
+    if (error.message === tencentSheetPermissionError) {
       return issue('请在 PageLens「设置 → 高级配置 → 跨境 Bot 派单 → 腾讯文档」授权后，再重试同步。');
     }
     if (error.message === '工作簿中没有同时包含站点、发品价和申报价的有效行。') return issue(error.message);

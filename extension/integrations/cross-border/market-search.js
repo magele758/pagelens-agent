@@ -1,7 +1,9 @@
 import { hostedFs } from '../../flows/temu/hosted/output.js';
+import { nativeMarketOutputDirectory } from '../../lib/native-host.js';
 import { temuMarketPage } from './market-page.js';
 
 const storefront = 'https://www.temu.com/';
+const storefrontPermissionMessage = '请在 PageLens 设置的「跨境 Bot 派单」中点击「允许 Temu 选品访问」。';
 const maxFileBytes = 8 * 1024 * 1024;
 const maxCatalogImageBytes = 160 * 1024 * 1024;
 const maxProducts = 90;
@@ -9,16 +11,23 @@ const maxPreviewBytes = 150 * 1024;
 const maxDecodePixels = 24_000_000;
 const imageFailure = code => Object.assign(Error('商品图片读取失败。'), { code });
 
-function validateRequest(params) {
-  const keyword = typeof params?.keyword === 'string' ? params.keyword.normalize('NFKC').trim() : '';
-  const destination = typeof params?.outputRoot === 'string' ? params.outputRoot.trim() : '';
+function normalizeOutputRoot(destination) {
   const windows = /^[A-Za-z]:[/\\]/u.test(destination);
   const normalized = windows ? destination.replace(/\\/gu, '/') : destination;
   const root = /^[A-Za-z]:\/+$/u.test(normalized) ? normalized.slice(0, 3) : normalized.replace(/\/+$/u, '');
-  const maxPages = params?.maxPages ?? 1;
-  if (!keyword || keyword.length > 100 || /[\u0000-\u001f\u007f]/u.test(keyword)) throw Error('请输入有效的商品关键词。');
   if (!/^(?:\/[^/]|[A-Za-z]:\/)/u.test(root) || root.length > 600 || /[\u0000-\u001f\u007f\\]/u.test(root) ||
       root.split('/').some(part => part === '.' || part === '..')) throw Error('请填写一个已存在的绝对输出目录。');
+  return root;
+}
+
+function validateRequest(params) {
+  const keyword = typeof params?.keyword === 'string' ? params.keyword.normalize('NFKC').trim() : '';
+  const destination = typeof params?.outputRoot === 'string' ? params.outputRoot.trim() : '';
+  const maxPages = params?.maxPages ?? 1;
+  if (!keyword || keyword.length > 100 || /[\u0000-\u001f\u007f]/u.test(keyword)) throw Error('请输入有效的商品关键词。');
+  const root = destination ? normalizeOutputRoot(destination) : '';
+  if (params?.outputDirectory != null && params.outputDirectory !== 'choose') throw Error('请选择有效的商品输出目录。');
+  if (root && params?.outputDirectory === 'choose') throw Error('请仅选择一种商品输出目录。');
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 3) throw Error('一次可读取 1–3 页 Temu 搜索结果。');
   return { keyword, root, maxPages };
 }
@@ -220,12 +229,13 @@ async function exportProducts(products, { keyword, root, pages, hasMore, limitRe
       (imageFailures ? ' 图片读取或格式失败 ' + imageFailures + ' 张。' : '') +
       (limitReached ? '本次结果达到采集上限。' : '') +
       (interrupted ? '下一批结果未能读取，目录保留了已经采集的商品。' : ''),
-    data: { ...summary, path, manifest: 'catalog.json', products: preview, previewCount: preview.length },
+    data: { ...summary, path, outputRoot: root, manifest: 'catalog.json', products: preview, previewCount: preview.length },
   };
 }
 
 export async function executeMarketSearch(params, context = {}, {
   api = globalThis.chrome, fs = hostedFs, fetcher = fetch,
+  localDirectory = nativeMarketOutputDirectory,
   pause = wait, date = new Date(), makeId = () => crypto.randomUUID(),
   decodeImage = typeof createImageBitmap === 'function' ? createImageBitmap.bind(globalThis) : undefined,
   makeCanvas = typeof OffscreenCanvas === 'function' ? (width, height) => new OffscreenCanvas(width, height) : undefined,
@@ -233,13 +243,23 @@ export async function executeMarketSearch(params, context = {}, {
   if (!context.approved) throw Error('请核对选品关键词和本地输出目录。');
   const { signal = new AbortController().signal } = context;
   const input = validateRequest(params);
+  signal.throwIfAborted();
+  if (!input.root) {
+    const choice = await localDirectory({ choose: params?.outputDirectory === 'choose', signal });
+    signal.throwIfAborted();
+    if (choice?.cancelled) return review('directory-cancelled', '已取消选择文件夹。');
+    if (!choice?.ok || typeof choice.path !== 'string') {
+      return review('directory-unavailable', choice?.error || '本机商品目录暂不可用。');
+    }
+    input.root = normalizeOutputRoot(choice.path);
+  }
   const directory = await fs('stat', { path: input.root });
   if (directory.kind !== 'directory') return review('invalid-directory', '输出目录无效，请填入已存在的目录。');
   const [granted, bareGranted] = await Promise.all([
     api.permissions.contains({ origins: ['https://www.temu.com/*'] }),
     api.permissions.contains({ origins: ['https://temu.com/*'] }),
   ]);
-  if (!granted && !bareGranted) return review('permission-required', '当前浏览器助手未获 Temu 前台站点读取权限。');
+  if (!granted && !bareGranted) return review('permission-required', storefrontPermissionMessage);
 
   const tab = await api.tabs.create({ url: storefront, active: false });
   try {
@@ -265,7 +285,7 @@ export async function executeMarketSearch(params, context = {}, {
     const issue = result => verification(result)
       ? review('verification-required', 'Temu 前台显示验证提示，本轮暂停。')
       : result?.code === 'permission-required'
-        ? review('permission-required', '当前浏览器助手未获 Temu 前台站点读取权限。')
+        ? review('permission-required', storefrontPermissionMessage)
         : changedSite(result) ? review('site-changed', '浏览器离开了 Temu 前台。') : null;
     const stop = result => Boolean(issue(result));
     const failure = async (code, message, phase) => {

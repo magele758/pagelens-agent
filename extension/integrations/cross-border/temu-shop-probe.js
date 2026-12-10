@@ -31,15 +31,16 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
   const review = message => ({ status: 'needs_review', message, data });
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
     return review('请允许浏览器助手读取 Temu 卖家中心。');
+  const sessionOptions = { signal, keep: true, chromeApi: api, fresh: true };
   let seller, tab;
   try {
     await reportProgress?.({ step: '核对 Temu 店铺登录状态' });
     try {
-      seller = await session('temu', { signal, keep: true, chromeApi: api });
+      seller = await session('temu', sessionOptions);
     } catch (error) {
       if (!recoverTemuLogin || !['hosted-login', 'login-required'].includes(error.code)) throw error;
       const ready = await recoverTemuLogin({ signal, reportProgress, sourceTabId: error.login?.tabId });
-      seller = await session('temu', { signal, keep: true, chromeApi: api, preferredTabId: ready.id, windowId: ready.windowId });
+      seller = await session('temu', { ...sessionOptions, windowId: ready.windowId, keepLoginTab: false });
     }
     const shopName = normalizeShopName(seller.name);
     if (!isVerifiedTemuShop(shopName)) return review('未能核实浏览器正在使用的 Temu 店铺。');

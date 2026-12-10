@@ -337,9 +337,10 @@ export async function temuControls(request) {
     return openMenus.length === 1 && openMenus[0] === menu;
   };
 
+  const isParentSpec = field => /^minorSpec\.\d+\.selectedRootSpecId$/u.test(field.key);
   async function readyOptions(control, menu, { allowEmpty = false } = {}) {
     const needsHydration = control.field.key === "freightTemplateId" ||
-      control.field.skuMember === "productSkuMultiPack.skuClassification";
+      control.field.skuMember === "productSkuMultiPack.skuClassification" || isParentSpec(control.field);
     return settle(() => {
       const current = owns(menu) ? menu : associatedMenu(control);
       if (!current || !owns(current)) return null;
@@ -956,9 +957,9 @@ export async function temuControls(request) {
           { ok: true, status: "filled" } : fail("READBACK_MISMATCH", "实际点击后未能读回目标下拉值。", true);
     }
     if (!menu || !validPage() || blocked()) return changed();
-    if (control.field.skuMember === "productSkuMultiPack.skuClassification") {
+    if (control.field.skuMember === "productSkuMultiPack.skuClassification" || isParentSpec(control.field)) {
       const ready = await readyOptions(control, menu);
-      if (!ready) return fail("OPTIONS_NOT_READY", "Temu SKU 分类选项尚未完成加载。");
+      if (!ready) return fail("OPTIONS_NOT_READY", "Temu 下拉选项尚未完成加载。");
       menu = ready.node;
     }
     let choice = pickOption(choices(menu, field), value);

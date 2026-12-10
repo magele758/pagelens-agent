@@ -1,7 +1,10 @@
 import { loopbackMediaWorkerBase, normalizeMediaOrigins } from './media.js';
+import { queryLocalTemuInventory } from '../../flows/temu/hosted/campaigns/inventory-cache.js';
 import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_TIMEOUT, createContentWorkbenchTransport, createWorkerFetcher,
   gatewayWorkerBody, usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
+import { requestRichImageCatalog, RICH_IMAGE_CATALOG_MESSAGE } from "./rich-image-catalog.js";
 import { createTemuLoginAccounts } from './temu-login-accounts.js';
+import { readCurrentTemuPricingShop } from './temu-pricing-shop.js';
 import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
 import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
   platformAccountFailure, platformAccountRequest, platformAccountSender, platformAccountContentSender,
@@ -22,8 +25,8 @@ const progressTimeoutMs = 2400;
 const taskStop = new DOMException('已收到停止请求。', 'AbortError');
 const mutatingActions = new Set(['list', 'temu_seller_support', 'temu_seller_support_batch']);
 const temuSessionActions = new Set(['list', 'campaign_preview', 'pricing_preview', 'temu_shop_probe',
-  'temu_inventory', 'temu_listing_review', 'temu_seller_support', 'temu_seller_support_batch']);
-const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory', 'temu_listing_review',
+  'temu_inventory', 'temu_listing_review', 'temu_verify_created_product', 'temu_seller_support', 'temu_seller_support_batch']);
+const progressActions = new Set(['campaign_preview', 'temu_shop_probe', 'temu_inventory', 'temu_listing_review', 'temu_workbook_read',
   'temu_seller_support', 'temu_seller_support_batch']);
 
 function contentConnection(page) {
@@ -33,6 +36,25 @@ function contentConnection(page) {
     workbenchTransport: 'content-script',
   };
 }
+
+const inventorySnapshotErrors = new Set([
+  '插件请求超过大小限制。',
+  '插件请求参数无效。',
+  '当前任务已请求停止，未同步新的商品快照。',
+  '仅完整的 Temu 在售商品任务可同步后台目录。',
+  '商品快照店铺与当前任务不一致。',
+  '商品快照任务已过期。',
+  '商品快照范围、时间或数量无效。',
+  '当前任务已在上传另一份商品快照。',
+  '当前浏览器任务没有这份商品快照。',
+  '商品快照已结束上传。',
+  '商品快照分页的商品数量与全量读数不一致。',
+  '商品快照包含无效的商品规格。',
+  '同一页的商品快照内容发生变化。',
+  '商品快照的规格规模超出浏览器任务上限。',
+  '商品快照尚未接收完整。',
+  '商品快照存在重复规格或未读全。',
+]);
 
 export function workerEndpoint(input) {
   const url = new URL(input);
@@ -47,7 +69,7 @@ export function workerEndpoint(input) {
 
 export function createCrossBorderWorker({ storage, fetcher = fetch, execute, setAlarm, clearAlarm, temuLogin,
     focusTab = async () => false,
-    readWorkbenchScope, contentWorkbench, loginPermissionFlow,
+    readWorkbenchScope, contentWorkbench, loginPermissionFlow, readCurrentPricingShop,
     interval = setInterval, clearInterval: clear = clearInterval,
     schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
@@ -80,11 +102,15 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     }, { workbenchUrl, timeout, ...(source && { source }) });
     if (!response.ok) {
       let message = '任务服务请求失败（HTTP ' + response.status + '）。';
-      if (gatewaySession && response.status === 401) {
+      const inventoryUpload = route === 'inventory-snapshot';
+      if ((gatewaySession && response.status === 401) || inventoryUpload) {
         const error = await response.json().catch(() => null);
-        if (String(error?.code) === '-702') message = '请先在当前 Chrome 登录已配置的工作台。';
+        if (gatewaySession && response.status === 401 && String(error?.code) === '-702')
+          message = '请先在当前 Chrome 登录已配置的工作台。';
+        else if (inventoryUpload && inventorySnapshotErrors.has(error?.error))
+          message = `${error.error.slice(0, -1)}（HTTP ${response.status}）。`;
       }
-      throw Object.assign(new Error(message), { status: response.status });
+      throw Object.assign(new Error(message), { status: response.status, ...(inventoryUpload && { inventorySnapshotMessage: message }) });
     }
     return response.json();
   }
@@ -217,12 +243,14 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
           recoverTemuLogin: input => temuLogin.recoverForBot(config, input),
         }),
         ...(temuSessionActions.has(task.action) && task.params?.platform === 'temu' && temuLogin && {
-          recoverAuthorizedTemuLogin: input => temuLogin.recoverForBot(config, { ...input, requireAuthorization: true }),
+          recoverAuthorizedTemuLogin: input => temuLogin.recoverForBot(config, { ...input, savedAccountOnly: true }),
           validateTemuSession: shop => temuLogin.validateBotSession(config, shop),
         }),
         ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
-          uploadInventory: fields => post(config, 'inventory-snapshot', { ...fields, ...leaseBody },
-            { signal: controller.signal }),
+          uploadInventory: (fields, { signal = controller.signal } = {}) =>
+            post(config, 'inventory-snapshot', { ...fields, ...leaseBody }, { signal }),
+          uploadOpsData: (fields, { signal = controller.signal } = {}) =>
+            post(config, 'shop-ops-sync', { ...fields, ...leaseBody }, { signal }),
         }),
         ...(supportsProgress && { reportProgress }) });
     } catch (error) {
@@ -243,7 +271,8 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         ? { status: 'submission_unknown', message: '已停止浏览器后续操作，请在卖家中心核对是否已提交。' }
         : { status: 'cancelled', message: '已停止浏览器任务。' };
     }
-    await storage.set({ [JOURNAL]: { ...entry, result } });
+    // Workbook rows belong to the scoped server receipt. Retry an interrupted read instead of journaling those rows.
+    if (task.action !== 'temu_workbook_read') await storage.set({ [JOURNAL]: { ...entry, result } });
     await complete(config, { ...entry, result });
     return 0;
   }
@@ -460,13 +489,46 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return { config, browserScope };
   }
 
-  async function manageTaskCenter(payload, sender) {
+  async function manageWorkbenchRequest(action, payload, sender) {
     if (!contentWorkbench) throw platformAccountError('platform-account-unavailable');
     const { config, browserScope } = await requirePairedWorkbench(sender);
     await requireWorkbenchScope(sender, browserScope);
     await requireConnection(config);
     const connection = { ...contentConnection(sender.page), token: config.token };
-    const result = await post(connection, 'task-center', payload, { source: sender });
+    const route = action === 'task-center' ? 'task-center' : 'shop-pricing';
+    const timeout = payload.action === 'workbook-sources' &&
+      ['preview-association', 'base-asset'].includes(payload.operation) ? 50000 : undefined;
+    const relay = async () => post(connection, route, payload, { source: sender, timeout }).catch(error => {
+      if (route === 'shop-pricing' && error?.status >= 400 && error.status < 500)
+        throw platformAccountError('platform-account-' + action);
+      throw error;
+    });
+    if (action === 'shop-pricing' && ['inspect-current', 'register-current'].includes(payload.action)) {
+      if (pairing || (running && !receiving) || temuLogin?.isSwitching())
+        throw platformAccountError('platform-account-busy');
+      pairing = true;
+      cancelRetry();
+      receiving?.abort();
+      try {
+        await running;
+        await requireConnection(config);
+        const shop = await readCurrentPricingShop?.({ windowId: sender.windowId });
+        if (!shop) throw platformAccountError('platform-account-pricing-shop-unverified');
+        await requireWorkbenchScope(sender, browserScope);
+        await requireConnection(config);
+        if (payload.action === 'inspect-current') return { shop };
+        if (shop.shopId !== payload.shopId || shop.shopName !== payload.shopName)
+          throw platformAccountError('platform-account-pricing-shop-changed');
+        const result = await relay();
+        await requireWorkbenchScope(sender, browserScope);
+        await requireConnection(config);
+        return result;
+      } finally {
+        pairing = false;
+        void tick();
+      }
+    }
+    const result = await relay();
     const active = executing;
     if (payload.action === 'cancel' && result?.task?.id === payload.id && result.task.status === 'stopping' &&
         active?.id === payload.id && sameConnection(active.config, config))
@@ -476,12 +538,46 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return result;
   }
 
+  let catalogAuthorization;
+  async function manageRichImageCatalog(payload, sender) {
+    if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
+    const config = (await current())[CONFIG];
+    checkPlatformAccountPairing(config, sender.page);
+    const connection = value => JSON.stringify([
+      value?.token, value?.deviceId, value?.base, value?.workbenchUrl, value?.workbenchTransport,
+    ]);
+    const key = JSON.stringify([connection(config), sender.page.origin, sender.tabId, sender.documentId]);
+    if (catalogAuthorization?.key !== key || catalogAuthorization.expires <= now()) {
+      const verified = Promise.all([
+        post(config, 'device-scope', {}, { source: sender }),
+        readWorkbenchScope(sender),
+      ]).then(([{ scope }, browserScope]) => {
+        if (!matchesPlatformAccountScope(scope, browserScope)) throw platformAccountError('platform-account-identity');
+      });
+      const entry = { key, expires: now() + 10_000, verified };
+      catalogAuthorization = entry;
+      void verified.catch(() => {
+        if (catalogAuthorization === entry) catalogAuthorization = undefined;
+      });
+    }
+    await catalogAuthorization.verified;
+    if (connection((await current())[CONFIG]) !== connection(config))
+      throw platformAccountError('platform-account-pairing');
+    return requestRichImageCatalog(payload);
+  }
+
   async function managePlatformAccounts(input, sender, expectedConfig) {
     const { action, payload } = platformAccountRequest(input);
     if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
-    if (action === 'task-center') return manageTaskCenter(payload, sender);
-    if (!temuLogin?.managePlatformAccounts) throw platformAccountError('platform-account-unavailable');
+    if (['task-center', 'workbook-sources', 'temu-operations-probe', 'shop-pricing'].includes(action))
+      return manageWorkbenchRequest(action, payload, sender);
     if (action === 'connect') return connectWorkbench(sender);
+    if (action === 'local-inventory-query') {
+      const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
+      await requireWorkbenchScope(sender, browserScope);
+      return queryLocalTemuInventory(payload.shopName, { ...payload, scope: 'active', storage: api.storage.local, workerBase: config.base });
+    }
+    if (!temuLogin?.managePlatformAccounts) throw platformAccountError('platform-account-unavailable');
     const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
 
     const invoke = async (operation = action) => {
@@ -521,7 +617,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
   }
 
   const resumeTemuLogin = (payload, sender, expectedConfig) => managePlatformAccounts({ ...payload, action: 'login' }, sender, expectedConfig);
-  return { manage, managePlatformAccounts, resumeTemuLogin, tick, async start() {
+  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, tick, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();
@@ -538,6 +634,7 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
     contentWorkbench, loginPermissionFlow,
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),
     readWorkbenchScope: sender => readPlatformAccountScope(api, sender),
+    readCurrentPricingShop: options => readCurrentTemuPricingShop(api, { ...options, create: false }),
     setAlarm: async () => {
       if (!await api.alarms.get(WORKER_ALARM)) await api.alarms.create(WORKER_ALARM, { periodInMinutes: 1 });
     },
@@ -558,9 +655,14 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
     return true;
   });
   api.runtime.onMessageExternal?.addListener((message, sender, respond) => {
-    if (message?.type !== PLATFORM_ACCOUNT_MESSAGE) return false;
+    if (message?.type !== PLATFORM_ACCOUNT_MESSAGE && message?.type !== RICH_IMAGE_CATALOG_MESSAGE) return false;
     const trustedSender = platformAccountSender(sender);
     if (!trustedSender) return false;
+    if (message.type === RICH_IMAGE_CATALOG_MESSAGE) {
+      void worker.manageRichImageCatalog(message.payload, trustedSender)
+        .then(respond, error => respond(platformAccountFailure(error)));
+      return true;
+    }
     void worker.managePlatformAccounts(message.payload, trustedSender)
       .then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
     return true;

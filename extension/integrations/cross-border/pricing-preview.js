@@ -4,6 +4,8 @@ import { prepareTemuDeclarations } from '../../flows/temu/hosted/pricing/declara
 import { countryName, loadPricingState, lookupProductQuote } from '../../flows/temu/hosted/pricing/store.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
 import { onlinePricingBook } from './pricing-sheet-read.js';
+import { temuCampaignMarket } from '../../flows/temu/hosted/campaigns/markets.js';
+import { positiveWorkbookCny, publishedWorkbookPricing } from './published-workbook-pricing.js';
 
 const pricingPage = 'https://agentseller.temu.com/newon/product-select';
 const scopeText = (value, limit) => typeof value === 'string' && value.length <= limit &&
@@ -16,24 +18,32 @@ export async function executePricingPreview(params, context = {}, {
   loadPricing = loadPricingState,
   prepare = prepareTemuDeclarations,
 } = {}) {
-  const { platform, shopName, site, decrement, pricingSource, pricingSheet, executionMode, demoFloor } = params || {};
+  const { platform, shopName, site, decrement, pricingSource, pricingSheet, executionMode, demoFloor, minimumCny,
+    pricingShop, spuIds } = params || {};
+  const published = pricingSource === 'shop_pricing';
+  const batch = published ? publishedWorkbookPricing(params) : undefined;
   if (platform !== 'temu' || (shopName !== undefined && !scopeText(shopName, 120)) ||
       (site !== undefined && !scopeText(site, 64)) ||
       (decrement !== undefined && !positiveCny(decrement)) ||
-      (pricingSource !== undefined && pricingSource !== 'online') ||
+      (pricingSource !== undefined && pricingSource !== 'online' && !published) ||
+      (published && (!batch || !positiveWorkbookCny(decrement) || executionMode !== 'demo' || demoFloor !== undefined ||
+        batch.quotes.some(quote => !scopeText(quote.style, 120)))) ||
+      (!published && (minimumCny !== undefined || spuIds !== undefined)) ||
       (demoFloor !== undefined && (executionMode !== 'demo' || !countryName(site) || !positiveCny(demoFloor))) ||
       (executionMode !== undefined && !['demo', 'configured'].includes(executionMode))) throw Error('Temu 核价参数不正确。');
 
   const timeout = AbortSignal.timeout(225_000);
   const signal = context.signal ? AbortSignal.any([context.signal, timeout]) : timeout;
   const data = { platform, ...(site && { site }), total: 0, filled: 0, abandoned: 0, skipped: 0, submitted: false };
+  if (published) Object.assign(data, { pricingSource, pricingShop, snapshotId: pricingSheet.snapshotId, minimumCny,
+    requestedProductIds: spuIds, confirmedProductIds: [] });
   const review = message => ({ status: 'needs_review', message, data });
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
     return review('浏览器助手尚未获得 Temu 店铺访问权限。');
   const book = pricingSource === 'online' ? onlinePricingBook(pricingSheet) : undefined;
   if (pricingSource === 'online' && !book) return review('未读取到可用的腾讯核价表同步记录。');
-  const state = await loadPricing(book ? { book } : undefined);
-  if (!state?.book?.quotes?.length && demoFloor === undefined)
+  const state = published ? undefined : await loadPricing(book ? { book } : undefined);
+  if (!published && !state?.book?.quotes?.length && demoFloor === undefined)
     return review('未读取到核价表。请先在 Bot 同步腾讯核价表，或在浏览器助手导入 Excel。');
   if (state?.book?.quotes?.length) data.pricingSource = book ? 'online' : 'local';
   data.executionMode = executionMode === 'configured' && state?.options?.executionMode === 'live' ? 'live' : 'demo';
@@ -43,37 +53,60 @@ export async function executePricingPreview(params, context = {}, {
   signal.throwIfAborted();
   let seller;
   try {
-    seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api }, context);
+    seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api, ...(published && { fresh: true }) }, context);
     const account = normalizeShopName(seller?.name);
     if (!isVerifiedTemuShop(account) || (shopName && normalizeShopName(shopName) !== account))
       return review('未能核实任务指定的 Temu 店铺。');
 
     data.shopName = account;
+    const byProduct = published ? new Map(batch.quotes.map(quote => [quote.identity, { ...quote, country: batch.market }])) : undefined;
+    const getQuote = product => {
+      if (published) return product.currency === 'CNY' && temuCampaignMarket(product.country) === batch.market
+        ? byProduct.get(product.productId) ?? null : null;
+      return lookupProductQuote(state, product) ??
+        (demoFloor !== undefined && product.currency === 'CNY' && countryName(product.country) === countryName(site)
+          ? { country: product.country, currency: 'CNY', floor: demoFloor, floorSource: 'demo' } : null);
+    };
     const result = await prepare({
       api,
       signal,
       expectedShop: account,
       windowId: seller.tab.windowId,
-      site,
+      site: published ? batch.market : site,
       decrement: data.decrement,
       executionMode: data.executionMode,
       approvedSubmission: data.executionMode === 'live',
-      getQuote: product => lookupProductQuote(state, product) ??
-        (demoFloor !== undefined && product.currency === 'CNY' && countryName(product.country) === countryName(site)
-          ? { country: product.country, currency: 'CNY', floor: demoFloor, floorSource: 'demo' } : null),
+      getQuote,
+      ...(published && { productIds: spuIds }),
     });
     const { total, filled, abandoned = 0, skipped, submitted = false } = result;
     Object.assign(data, { total, filled, abandoned, skipped, submitted });
+    if (published) {
+      if (submitted || result.status === 'submission_unknown')
+        return { status: 'submission_unknown', message: '本批核价未核实为预览，请检查 Temu 申报价。', data };
+      const rows = result.rows || [];
+      const priced = rows.filter(row => row.status === 'filled');
+      if (abandoned || rows.some(row => !getQuote(row)) || priced.length !== filled || priced.some(row =>
+        !positiveWorkbookCny(row.amount) || row.amount < byProduct.get(row.productId).floor))
+        return review('核价回执与本次指定的商品、站点或人民币底价不一致。');
+      const confirmed = new Set(rows.map(row => row.productId));
+      data.confirmedProductIds = spuIds.filter(id => confirmed.has(id));
+      if (priced.length) data.lowestCny = Math.min(...priced.map(row => row.amount));
+    }
     if (result.rows) {
-      data.rows = result.rows.map(({ status, productName, skcId, country, style, previous, adjusted, amount, proposed, floor, floorSource, reason }) =>
-        ({ status, productName, skcId, country, style, previous, adjusted, baseline: previous, baselineSource: 'original', amount, proposed, floor, floorSource, reason }));
+      data.rows = result.rows.map(({ status, productName, productId, skcId, country, currency, style, previous, adjusted, amount, proposed, floor, floorSource, reason }) =>
+        ({ status, productName, ...(published && { productId, currency }), skcId, country, style, previous, adjusted, baseline: previous,
+          baselineSource: 'original', amount, proposed, floor, floorSource, reason }));
     }
     if (result.acknowledgement) data.acknowledgement = result.acknowledgement;
-    if (result.url === pricingPage && !submitted && result.status !== 'submission_unknown' && (result.drawerOpen || total > 0)) {
+    const verifiedForm = published ? result.status !== 'paused' && filled > 0 : result.drawerOpen || total > 0;
+    if (result.url === pricingPage && !submitted && result.status !== 'submission_unknown' && verifiedForm) {
       data.form = { url: result.url, filledCount: filled + abandoned, drawerOpen: true };
     }
     if (result.status === 'submission_unknown') return { status: 'submission_unknown', message: result.reason, data };
     if (result.status === 'paused') return review(result.reason || 'Temu 核价表单还有项目待核对。');
+    if (published && (result.status === 'empty' || data.confirmedProductIds.length !== spuIds.length))
+      return review(`本批 ${spuIds.length} 款中已核对 ${data.confirmedProductIds.length} 款待确认报价，已试填 ${filled} 项。`);
     if (result.status === 'empty') return { status: 'completed', message: '当前店铺没有待卖家确认的申报价。', data };
     if (submitted) return { status: 'completed', message: `Temu 已确认提交。已调价 ${filled} 项，已放弃 ${abandoned} 项。`, data };
     if (!filled && !abandoned && skipped) return review('本批报价缺少可用的调价依据。请核对款式、站点、币种和申报底价。');

@@ -401,6 +401,7 @@ export async function collectHostedCampaigns({
   matchCampaign,
   fullInventory = false,
   activeInventory = false,
+  freshInventory = false,
   readOnlySuggestedPrices = false,
   preferWorkbook = false,
   workbookReference = false,
@@ -469,7 +470,7 @@ export async function collectHostedCampaigns({
       inventoryIssues = [e.message];
     }
   }
-  if (platform === "temu" && fullInventory && activeInventory) {
+  if (platform === "temu" && fullInventory && activeInventory && !freshInventory) {
     const forNativeWorkbook = workbookReference === true && !readOnlySuggestedPrices && !skuPrefix;
     const cached = await loadTemuCampaignInventory(expectedAccount, { now, signal, forNativeWorkbook }).catch(() => {
       signal?.throwIfAborted();

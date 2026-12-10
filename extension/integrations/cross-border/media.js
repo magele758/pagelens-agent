@@ -4,6 +4,8 @@ import { CGW_NODE_PATH, CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_MAX_BYTES, WORKER_
 
 const MAX_TOTAL = 48 * 1024 * 1024;
 const MAX_COUNT = 24;
+const TEMU_MUG_IMAGE_BYTES = 2 * 1024 * 1024;
+const TEMU_MUG_IMAGE_SIDE = 4096;
 const WORKER_MEDIA_PATH = /^\/api\/worker\/media\/[A-Za-z0-9_-]{43}\/[A-Za-z0-9_-]{1,100}\.jpg$/u;
 const GATEWAY_MEDIA_PREFIX = CGW_NODE_PATH + '/api/worker/media/';
 const GATEWAY_MEDIA_REFERENCE = /^([A-Za-z0-9_-]{43})\/(\d{1,2})\.jpg$/u;
@@ -78,8 +80,61 @@ async function readImage(url, request, limit, signal, fetcher) {
   return bytes;
 }
 
+const imageList = value => Array.isArray(value) ? value : [];
+
+function temuMugGalleryReferences(product) {
+  const references = new Set([product.imagePath, ...imageList(product.mainImages || product.images),
+    ...imageList(product.galleryImages), ...imageList(product.detailImages), ...imageList(product.sharedGalleryImages),
+    ...imageList(product.temu?.sharedGalleryImages)]);
+  for (const group of imageList(product.variantGroups)) {
+    for (const option of imageList(group?.options)) {
+      references.add(option?.imagePath);
+      for (const reference of imageList(option?.galleryImages)) references.add(reference);
+    }
+  }
+  references.delete(product.sizeChartImagePath);
+  references.delete(product.temu?.sizeChartImagePath);
+  return references;
+}
+
+async function stageSquareMugImage(bytes, limit, signal, decodeImage, makeCanvas) {
+  const ext = extension(bytes);
+  const type = 'image/' + (ext === 'jpg' ? 'jpeg' : ext);
+  let bitmap;
+  try { bitmap = await decodeImage(new Blob([bytes], { type })); } catch {
+    throw Error('无法读取马克杯素材的图片尺寸。');
+  }
+  try {
+    signal.throwIfAborted();
+    const { width, height } = bitmap;
+    const side = Math.max(width, height);
+    if (![width, height].every(size => Number.isSafeInteger(size) && size >= 1) || side > TEMU_MUG_IMAGE_SIDE)
+      throw Error('马克杯素材单边不能超过 4096 像素。');
+    if (width === height) {
+      if (bytes.byteLength > limit) throw Error('马克杯方图超过上传大小限制。');
+      return bytes;
+    }
+    if (!makeCanvas) throw Error('当前浏览器无法在本机补齐马克杯图片白边。');
+    const canvas = makeCanvas(side, side);
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) throw Error('当前浏览器无法在本机补齐马克杯图片白边。');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, side, side);
+    ctx.drawImage(bitmap, Math.floor((side - width) / 2), Math.floor((side - height) / 2));
+    // Keep the full canvas and prefer lossless PNG when it fits Temu's limit.
+    for (const format of [{ type: 'image/png' }, { type: 'image/jpeg', quality: 0.95 }, { type: 'image/jpeg', quality: 0.90 }]) {
+      const blob = await canvas.convertToBlob(format);
+      signal.throwIfAborted();
+      if (blob.size && blob.size <= limit && blob.type === format.type) return new Uint8Array(await blob.arrayBuffer());
+    }
+    throw Error('补齐白边后的马克杯图片超过上传大小限制。');
+  } finally { bitmap.close?.(); }
+}
+
 export async function materializeProduct(raw, { signal, mediaOrigins, workerOrigin, workerBase, fs = hostedFs,
-    fetcher = fetch, fetchWorkerMedia, loopbackMediaBase } = {}) {
+    fetcher = fetch, fetchWorkerMedia, loopbackMediaBase, squareTemuMugGallery = false,
+    decodeImage = globalThis.createImageBitmap?.bind(globalThis),
+    makeCanvas = typeof OffscreenCanvas === 'function' ? (width, height) => new OffscreenCanvas(width, height) : undefined } = {}) {
   const allowed = new Set([...(mediaOrigins || []), workerOrigin]);
   const gatewayOrigin = workerBase && usesGatewaySession(workerBase) ? new URL(workerBase).origin : undefined;
   const loopbackPrefix = fetchWorkerMedia && loopbackMediaWorkerBase(loopbackMediaBase, workerOrigin) &&
@@ -87,6 +142,7 @@ export async function materializeProduct(raw, { signal, mediaOrigins, workerOrig
   let work;
   const batchId = crypto.randomUUID();
   const files = new Map();
+  const mugGallery = squareTemuMugGallery ? temuMugGalleryReferences(raw) : undefined;
   let total = 0;
   async function stage(reference) {
     if (typeof reference !== 'string' || !reference.trim()) return undefined;
@@ -117,7 +173,9 @@ export async function materializeProduct(raw, { signal, mediaOrigins, workerOrig
       };
       downloader = fetchWorkerMedia || fetcher;
     }
-    const bytes = await readImage(downloadUrl, request, Math.min(WORKER_MEDIA_MAX_BYTES, MAX_TOTAL - total), signal, downloader);
+    const source = await readImage(downloadUrl, request, Math.min(WORKER_MEDIA_MAX_BYTES, MAX_TOTAL - total), signal, downloader);
+    const bytes = mugGallery?.has(reference) ? await stageSquareMugImage(source,
+      Math.min(TEMU_MUG_IMAGE_BYTES, MAX_TOTAL - total), signal, decodeImage, makeCanvas) : source;
     const index = files.size + 1;
     // Temu's material library shows basenames across products and browser tabs.
     const name = `${batchId}-${index}.${extension(bytes)}`;
@@ -141,7 +199,7 @@ export async function materializeProduct(raw, { signal, mediaOrigins, workerOrig
   }
   async function list(value) {
     const result = [];
-    for (const ref of Array.isArray(value) ? value : []) {
+    for (const ref of imageList(value)) {
       const path = await stage(ref);
       if (path) result.push(path);
     }

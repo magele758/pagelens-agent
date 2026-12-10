@@ -1,4 +1,4 @@
-import { dailyPlan, dailySelectionKey, dailySourceForUrl, dailySources, savedDailyPlan } from "./catalog.js";
+import { dailyPlan, dailySelectionKey, dailySourceForUrl, dailySources, isTemuSellerOrigin, resolveDailySourceUrl, savedDailyPlan } from "./catalog.js";
 import { getCdp } from "../../lib/cdp.js";
 import { isHostedLoginUrl } from "../temu/hosted/sessions.js";
 import { readDailyPage } from "./page.js";
@@ -30,12 +30,17 @@ async function existingOrderTab(windowId) {
 
 async function sellerWindow(source) {
   if (!chrome.tabs.query) return;
-  const origin = new URL(dailySources[source].url).origin;
-  const tabs = await chrome.tabs.query({ url: origin + "/*" });
+  const config = dailySources[source];
+  const origin = new URL(config.url).origin;
+  const patterns = config.platform === "Temu"
+    ? ["https://agentseller.temu.com/*", "https://agentseller-eu.temu.com/*", "https://agentseller-us.temu.com/*", "https://seller.kuajingmaihuo.com/*"]
+    : [origin + "/*"];
+  const tabs = await chrome.tabs.query({ url: patterns });
   const matches = tabs.filter(tab => {
     if (tab.incognito || !Number.isInteger(tab.id) || !Number.isInteger(tab.windowId) || tab.pendingUrl) return false;
     const url = new URL(tab.url || "about:blank");
-    return url.origin === origin && !url.pathname.startsWith("/auth/") &&
+    const hostOk = config.platform === "Temu" ? isTemuSellerOrigin(tab.url) : url.origin === origin;
+    return hostOk && !url.pathname.startsWith("/auth/") &&
       !isHostedLoginUrl(tab.url, "temu");
   });
   matches.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
@@ -45,7 +50,10 @@ async function sellerWindow(source) {
 async function openCollector(id, windowId, visible, lane, signal, onLogin, { reuseOrders = true } = {}) {
   signal?.throwIfAborted();
   const config = dailySources[id];
-  const permission = new URL(config.url).origin + "/*";
+  const anchor = id !== "orders" ? await sellerWindow(id) : undefined;
+  const activeOrigin = anchor?.url ? new URL(anchor.url).origin : undefined;
+  const targetUrl = resolveDailySourceUrl(id, activeOrigin);
+  const permission = new URL(targetUrl).origin + "/*";
   if (!await chrome.permissions.contains({ origins: [permission] })) throw new Error("请在每日运营面板允许读取对应站点。");
   const existing = id === "orders" && reuseOrders ? await existingOrderTab(windowId) : undefined;
   let tab = existing;
@@ -56,18 +64,17 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
     }
   } else if (lane?.tabId != null) {
     // Reuse the owned collector tab so switching modules never exceeds the three-tab limit.
-    tab = await chrome.tabs.update(lane.tabId, { url: config.url });
+    tab = await chrome.tabs.update(lane.tabId, { url: targetUrl });
   } else if (lane) {
-    const win = await chrome.windows.create({ url: config.url, type: "normal", focused: false });
+    const win = await chrome.windows.create({ url: targetUrl, type: "normal", focused: false });
     tab = win.tabs?.[0] || (await chrome.tabs.query({ windowId: win.id }))[0];
     if (!tab?.id) throw new Error("无法定位采集窗口的标签页。");
     lane.windowId = win.id;
     lane.tabId = tab.id;
   } else {
-    const anchor = id !== "orders" && windowId === undefined ? await sellerWindow(id) : undefined;
-    tab = await chrome.tabs.create({ url: config.url, active: visible,
+    tab = await chrome.tabs.create({ url: targetUrl, active: visible,
       ...(Number.isInteger(windowId) && { windowId }),
-      ...(anchor && { windowId: anchor.windowId, openerTabId: anchor.id }) });
+      ...(anchor && windowId === undefined && { windowId: anchor.windowId, openerTabId: anchor.id }) });
   }
   const tabId = tab.id;
   let documentId;
@@ -100,14 +107,11 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
         }
         if (waitingForLogin) return { ok: false, code: "loading", error: "正在等待方果恢复订单页面" };
       }
-      const regionRedirect = new URL(config.url).hostname === "agentseller-eu.temu.com" &&
-        url.hostname === "agentseller.temu.com" && (url.pathname === "/" || url.pathname === new URL(config.url).pathname);
       const euAuthentication = url.hostname === "agentseller-eu.temu.com" && url.pathname === "/auth/authentication" &&
-        new URL(config.url).hostname === url.hostname;
+        new URL(targetUrl).hostname === url.hostname;
       if (euAuthentication) throw Object.assign(new Error("当前浏览器会话无法访问欧洲站。"), { code: "unavailable" });
-      if (regionRedirect) throw Object.assign(new Error("当前店铺未进入欧洲站。"), { code: "unavailable" });
       if (id !== "orders" && (isHostedLoginUrl(tab.url, "temu") ||
-          url.origin === new URL(config.url).origin && url.pathname === "/auth/authentication")) {
+          url.origin === new URL(targetUrl).origin && url.pathname === "/auth/authentication")) {
         return { ok: false, code: "login-required", error: "请在当前 Chrome 登录 Temu 卖家后台后重试。" };
       }
       throw new Error("页面跳转至 " + url.origin + url.pathname + "，请检查店铺访问权限或登录状态。");
@@ -115,7 +119,7 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
     const [reply] = await chrome.scripting.executeScript({
       target: documentId && !waitingForLogin ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
       injectImmediately: true, func: readDailyPage,
-      args: [{ source: id, targetUrl: config.url, sections: config.sections, translations: config.translations,
+      args: [{ source: id, targetUrl: tab.url, sections: config.sections, translations: config.translations,
         header: config.header, allowedFields: config.fields?.source, mode: config.mode, action, section, ...filters }],
     });
     if (reply?.frameId !== 0 || !reply.documentId || (!waitingForLogin && documentId && reply.documentId !== documentId)) {

@@ -1,9 +1,11 @@
 // Executed in the seller tab. Keep this function independent of extension state.
 export function operateTemuSellerData({
   expectedUrl, kind, action = "read", expectedPageKey, inventoryAccount, inventoryScope = "all", scrollTop, pageSizeChoice = 500, targetPage,
-  inventoryDiagnostics = false,
+  inventoryDiagnostics = false, expandVariants = false, sweepBudgetMs = 15_000, resumeTop = null, completedSkcIds = null,
 } = {}) {
   const inventory = Boolean(inventoryAccount);
+  const scrollOnly = inventory && kind === "products" && action === "inventory-scroll";
+  const sweepOnly = inventory && kind === "products" && action === "inventory-sweep";
   const origin = location.origin;
   if (location.href !== expectedUrl || !["https://agentseller.temu.com", "https://seller.kuajingmaihuo.com",
       "https://ads.temu.com"].includes(origin)) {
@@ -11,7 +13,45 @@ export function operateTemuSellerData({
   }
 
   const compact = value => String(value ?? "").replace(/\s+/gu, " ").trim();
-  const text = node => compact(node?.innerText ?? node?.textContent);
+  const blockTags = new Set(["DIV", "P", "BR", "LI", "TR", "TD", "TH", "H1", "H2", "H3", "H4", "H5", "H6",
+    "SECTION", "ARTICLE", "HEADER", "FOOTER", "DT", "DD", "PRE", "BLOCKQUOTE"]);
+  function fastText(root) {
+    if (!root) return "";
+    if (root.childElementCount === 0) return compact(root.textContent);
+    let out = "";
+    const walk = node => {
+      for (let child = node.firstChild; child; child = child.nextSibling) {
+        if (child.nodeType === 3) {
+          const val = child.nodeValue;
+          if (val) out += val;
+        } else if (child.nodeType === 1) {
+          const tag = child.tagName;
+          if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG" ||
+              child.hidden || child.getAttribute("aria-hidden") === "true" ||
+              child.style?.display === "none" || child.style?.visibility === "hidden") continue;
+          const isBlock = blockTags.has(tag);
+          if (isBlock) out += " ";
+          if (tag !== "BR") walk(child);
+          if (isBlock) out += " ";
+        }
+      }
+    };
+    walk(root);
+    return compact(out);
+  }
+  const visibleText = new WeakMap();
+  const text = node => {
+    if (!node) return "";
+    if (!visibleText.has(node)) visibleText.set(node, compact(node.innerText ?? node.textContent));
+    return visibleText.get(node);
+  };
+  const variantControls = "a,button,[role='button'],[role='link']";
+  const skuNumber = /^[1-9]\d{0,23}$/u;
+  function remainingVariants(value) {
+    const count = Number(/^展开剩余\s*([1-9]\d*(?:,\d{3})*)\s*个$/u.exec(compact(value))?.[1]?.replaceAll(",", ""));
+    return Number.isSafeInteger(count) ? count : 0;
+  }
+  const variantLabel = node => text(node) || compact(node.getAttribute("aria-label"));
   const visibility = new WeakMap();
   const rendered = node => {
     if (!node?.isConnected) return false;
@@ -23,6 +63,75 @@ export function operateTemuSellerData({
     visibility.set(node, visible);
     return visible;
   };
+  const modalSelector = '[data-testid="beast-core-modal"]';
+  const dialogSelector = `dialog[open],[aria-modal="true"],[role="dialog"],${modalSelector}`;
+  function dismissInventoryPrompt() {
+    const visible = node => rendered(node) && !node.closest("[inert]");
+    const titleMatches = (root, selector, matches) => [root, ...root.querySelectorAll("div,span,p,h1,h2,h3,h4")].some(node =>
+      visible(node) && node.closest(selector) === root && matches(text(node)));
+    const controlMatches = (control, scope, root) => visible(control) && control.getClientRects().length &&
+      !control.closest('[disabled],[aria-disabled="true"]') && control.closest(scope) === root;
+    const clickKey = Symbol.for("pagelens.temu.inventoryPromptState");
+    function close(control, next) {
+      const state = window[clickKey] ??= { closed: new WeakSet() };
+      if (!state.closed.has(control)) {
+        state.closed.add(control);
+        if (next) state.followUp = next;
+        control.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, view: window }));
+      }
+      return { ok: false, code: "loading", error: "正在关闭 Temu 提示。" };
+    }
+    const normalizeCopy = value => value.normalize("NFKC").replace(/\s+/gu, "");
+    const modals = [...document.querySelectorAll(modalSelector)].filter(visible);
+    const growthTitle = /^商品提效,预计最高带来\d+(?:\.\d+)?%\+?流量增长$/u;
+    const growthPrompt = root => titleMatches(root, modalSelector, title => growthTitle.test(normalizeCopy(title)));
+    const abandonCopy = /^放弃将可能影响商品流量[,。]?确定放弃调整价格[?。]?$/u;
+    const dialogs = [...document.querySelectorAll(dialogSelector)].filter(visible);
+    const confirms = dialogs.filter(dialog =>
+      titleMatches(dialog, dialogSelector, title => abandonCopy.test(normalizeCopy(title))));
+    if (confirms.length) {
+      const [confirm] = confirms;
+      const previous = window[clickKey]?.followUp;
+      const followsClose = previous?.shop === inventoryAccount && previous.url === expectedUrl &&
+        performance.now() - previous.clickedAt <= 15_000;
+      const outer = confirm.parentElement?.closest(modalSelector);
+      if (confirms.length === 1 && (followsClose || outer && growthPrompt(outer))) {
+        const choices = [...confirm.querySelectorAll('button,[role="button"]')].filter(control =>
+          controlMatches(control, dialogSelector, confirm) && text(control) === "放弃调整" &&
+          (!control.closest("form") || control.type === "button"));
+        if (choices.length === 1) return close(choices[0]);
+      }
+      return { ok: false, code: "dialog-open", error: "Temu 调价确认提示尚未关闭。" };
+    }
+    const messageHeaderSelector = '[class*="new-bell_header__"]';
+    const titles = /^(?:您的商品可调价提效|商品降价弹窗)$/u;
+    let prompt, closeSelector;
+    const [modal] = modals;
+    const singleModal = modals.length === 1 && dialogs.every(dialog => dialog.contains(modal));
+    const growth = singleModal && growthPrompt(modal);
+    if (singleModal && (growth || titleMatches(modal, modalSelector, title => titles.test(title)))) {
+      [prompt] = modals;
+      closeSelector = 'svg[data-testid="beast-core-modal-icon-close"][class*="MDL_headerCloseIcon_"]';
+    } else if (!dialogs.length) {
+      const headers = [...document.querySelectorAll(messageHeaderSelector)].filter(header => visible(header) &&
+        titleMatches(header, messageHeaderSelector, title => title === "全部消息"));
+      if (headers.length !== 1) return null;
+      [prompt] = headers;
+      closeSelector = '[data-testid="beast-core-icon-close"]';
+    } else {
+      return null;
+    }
+    const scope = modals.length ? modalSelector : messageHeaderSelector;
+    const closeControls = selector => [...prompt.querySelectorAll(selector)].filter(control =>
+      controlMatches(control, scope, prompt));
+    const icons = closeControls(closeSelector);
+    const controls = icons.length ? icons : closeControls('button[type="button"]').filter(button =>
+      text(button) === "关闭" || button.getAttribute("aria-label") === "关闭");
+    if (controls.length !== 1) return { ok: false, code: "dialog-open", error: "Temu 提示尚未关闭。" };
+    const followUp = growth && icons.length === 1
+      ? { shop: inventoryAccount, url: expectedUrl, clickedAt: performance.now() } : null;
+    return close(controls[0], followUp);
+  }
   const viewportStateKey = Symbol.for("pagelens.temu.inventoryViewport");
   const viewportProperty = "min-height";
   function restoreInventoryViewport() {
@@ -36,12 +145,17 @@ export function operateTemuSellerData({
     else style.removeProperty(viewportProperty);
     return true;
   }
+  const temuSellerOrigins = new Set([
+    "https://agentseller.temu.com",
+    "https://agentseller-eu.temu.com",
+    "https://agentseller-us.temu.com",
+  ]);
   if (inventory) {
-    if (window.top !== window || origin !== "https://agentseller.temu.com" || location.pathname.replace(/\/$/u, "") !== "/goods/list")
+    if (window.top !== window || !temuSellerOrigins.has(origin) || location.pathname.replace(/\/$/u, "") !== "/goods/list")
       return { ok: false, code: "page-changed", error: "Temu 商品列表已跳转。" };
     const identities = [...document.querySelectorAll(
       '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]',
-    )].filter(node => rendered(node) && node.getClientRects().length && !node.closest("[inert]"))
+    )].filter(node => rendered(node) && node.getClientRects().length && !node.closest(dialogSelector))
       .map(node => text(node).normalize("NFKC"));
     // Match the same first visible seller identity used to open the goods-list session.
     // The header also renders nested or secondary shop labels that aren't the active identity.
@@ -51,6 +165,10 @@ export function operateTemuSellerData({
       return { ok: false, code: "loading", error: "正在核实 Temu 店铺名称。" };
     if (account !== inventoryAccount)
       return { ok: false, code: "shop-changed", error: "Temu 商品列表与任务店铺不同。" };
+    if (kind === "products" && action === "read") {
+      const dismissal = dismissInventoryPrompt();
+      if (dismissal) return dismissal;
+    }
     if (kind === "products" && action === "inventory-viewport-reset")
       return { ok: true, restored: restoreInventoryViewport() };
   }
@@ -60,7 +178,7 @@ export function operateTemuSellerData({
   if ([...document.querySelectorAll("input[type='password']")].some(rendered)) {
     return { ok: false, code: "login-required", error: "Temu 会话已失效，请登录后重新读取。" };
   }
-  if ([...document.querySelectorAll("dialog[open],[aria-modal='true'],[role='dialog']")].some(rendered)) {
+  if ([...document.querySelectorAll(dialogSelector)].some(rendered)) {
     return { ok: false, code: "dialog-open", error: "当前有弹窗，请回到列表或报表后读取。" };
   }
 
@@ -69,6 +187,15 @@ export function operateTemuSellerData({
     document.body;
 
   function tableParts(table) {
+    // Scrolling and sweeping need only the verified body and header up front, not every rendered SKU.
+    if ((scrollOnly || sweepOnly) && table.tBodies?.length) {
+      const first = [...table.tBodies].flatMap(body => {
+        const rows = Array.from(body.rows);
+        return rows.find(row => rendered(row) && row.children.length > 1) || rows.find(rendered) || [];
+      });
+      const headings = table.tHead?.rows.length ? Array.from(table.tHead.rows).filter(rendered) : [];
+      return { table, headings, body: first };
+    }
     const all = [...table.querySelectorAll("tr,[role='row']")];
     const content = all.filter(row => rendered(row) && row.closest("table,[role='table'],[role='grid']") === table);
     const headings = content.filter(row => row.parentElement?.tagName === "THEAD" ||
@@ -76,8 +203,10 @@ export function operateTemuSellerData({
     return { table, headings, body: content.filter(row => !headings.includes(row)) };
   }
 
-  function flattened(rows, readCell = text) {
+  function flattened(rows, readCell = text, { singleCellSpans, thumbnailCells, siteCells } = {}) {
     const expanded = [];
+    const thumbnailColumn = thumbnailCells?.column;
+    const siteColumn = siteCells?.column;
     for (const [index, row] of rows.entries()) {
       const output = expanded[index] ||= [];
       const cells = [...row.children].filter(cell => cell.matches("td,th,[role='cell'],[role='gridcell'],[role='rowheader'],[role='columnheader']"));
@@ -86,9 +215,14 @@ export function operateTemuSellerData({
         while (output[column] !== undefined) column++;
         const colSpan = Math.min(100, Math.max(1, Number(cell.getAttribute("colspan") || cell.getAttribute("aria-colspan")) || 1));
         const rowSpan = Math.min(rows.length - index, Math.max(1, Number(cell.getAttribute("rowspan") || cell.getAttribute("aria-rowspan")) || 1));
+        if (singleCellSpans && cells.length === 1 && colSpan > 1) singleCellSpans.set(index, { cell, column, colSpan });
         const value = readCell(cell, column).slice(0, 4000);
+        const coversThumbnail = thumbnailColumn != null && column <= thumbnailColumn && thumbnailColumn < column + colSpan;
+        const coversSite = siteColumn != null && column <= siteColumn && siteColumn < column + colSpan;
         for (let rowOffset = 0; rowOffset < rowSpan; rowOffset++) {
           const target = expanded[index + rowOffset] ||= [];
+          if (coversThumbnail) thumbnailCells.rows[index + rowOffset] = column === thumbnailColumn ? cell : null;
+          if (coversSite) siteCells.rows[index + rowOffset] = column === siteColumn ? cell : null;
           for (let displacement = 0; displacement < colSpan; displacement++) {
             target[column + displacement] = value;
           }
@@ -130,15 +264,54 @@ export function operateTemuSellerData({
     };
   }
 
-  const busySelector = "[role='progressbar'],[aria-busy='true'],[class*='spinning']";
-  if (inventory && (main.matches(busySelector) ||
-      [...main.querySelectorAll(busySelector + ",[data-testid='beast-core-loading'],[data-testid='beast-core-spin']")].some(rendered))) {
+  function productThumbnail(cell) {
+    const urls = [...cell.querySelectorAll("img,[class*='index-module__img__'][style*='background-image']")]
+      .map(image => image.currentSrc || image.getAttribute("src") ||
+        /^url\(["']?([^"')]+)["']?\)$/u.exec(image.style.backgroundImage)?.[1]);
+    for (const value of urls.filter(Boolean)) {
+      try {
+        const url = new URL(value, location.href);
+        if (url.protocol === "https:" && !url.username && !url.password &&
+          /(?:^|\.)kwcdn\.com$/iu.test(url.hostname) && url.pathname.startsWith("/product/") && url.href.length <= 650) {
+          if (url.search === "?imageMogr2/thumbnail/60x60") url.search = "imageMogr2/thumbnail/240x240";
+          return url.href;
+        }
+      } catch { /* Placeholder or malformed image. */ }
+    }
+    return "";
+  }
+
+  const busySelector = "[role='progressbar'],[aria-busy='true'],[class*='spinning' i],[class*='SPN_mask'],[class*='SPN_dot'],[class*='TB_loading'],[class*='table-loading'],[data-testid='beast-core-loading'],[data-testid='beast-core-spin']";
+  const isTableAreaLoading = (scopeRoot = main, tableNode = null) => {
+    const tableWrap = tableNode?.closest?.("[class*='TB_'],[class*='table' i],[data-testid*='table' i]") || null;
+    const roots = tableWrap && tableWrap !== scopeRoot ? [tableWrap, scopeRoot] : [scopeRoot];
+    const mainRect = main?.getBoundingClientRect?.();
+    const hasLayout = Boolean(mainRect && (mainRect.width > 0 || mainRect.height > 0));
+    for (const root of roots) {
+      if (!root) continue;
+      if (root.matches?.(busySelector) && rendered(root)) return true;
+      const loaders = root.querySelectorAll(busySelector);
+      for (const el of loaders) {
+        if (!rendered(el)) continue;
+        if (hasLayout) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          // Skip tiny button-inline spinners unrelated to the product table area.
+          if (el.closest("button,[role='button']") && rect.width <= 28 && rect.height <= 28) continue;
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+  if (inventory && isTableAreaLoading(main)) {
     return { ok: false, code: "loading", error: "Temu 正在加载商品列表。" };
   }
 
   const warnings = [];
   const groups = [];
-  let productBody, productTableRows = [];
+  let productBody, productTableRows = [], productHeadings = null, auxiliaryVariantRows = 0, unresolvedVariantDisclosures = 0;
+  const inventoryTables = new Set(), disclosures = new Map(), rowCoverage = new Map(), coverageGroups = [];
   const rowLimit = inventory ? 10000 : 500;
   const parts = [...main.querySelectorAll("table,[role='grid'],[role='table']")]
     .filter(table => rendered(table) && !table.parentElement?.closest("table,[role='grid'],[role='table']"))
@@ -150,53 +323,104 @@ export function operateTemuSellerData({
     if (!headings.length) continue;
     const headerWidth = Math.max(...headings.map(row => row.length));
     let body = part.body;
+    let linkedBody = true;
     const next = parts[i + 1];
     if (!body.length && next && next.headings.length === 0 && next.body.length) {
       // Temu uses separate fixed headers and scrollable rows for wide seller tables.
       const wrapper = part.table.parentElement?.parentElement;
       const related = wrapper && (wrapper.contains(next.table) || wrapper.parentElement?.contains(next.table));
-      const bodyWidth = flattened(next.body.slice(0, 1))[0]?.length;
-      if (related || headerWidth === bodyWidth) {
+      if (related || headerWidth === flattened(next.body.slice(0, 1), () => "")[0]?.length) {
         body = next.body;
+        linkedBody = Boolean(related);
         i++;
       }
     }
     if (body.length > rowLimit) warnings.push(inventory ? "可读取的表格行数超过单次上限。" : "表格每页最多读取 500 行。");
-    if (inventory && headings.flat().some(value => /^商品信息$/u.test(value)) &&
-        headings.flat().some(value => /^SKU\s*ID$/iu.test(value))) {
+    const inventoryTable = inventory && kind === "products" && headings.flat().some(value => /^商品信息$/u.test(value)) &&
+      headings.flat().some(value => /^SKU\s*ID$/iu.test(value));
+    if (inventoryTable) {
       productBody = body[0]?.closest("table,[role='grid'],[role='table']") ?? part.table;
       productTableRows = body.filter(row => row.children.length > 1);
+      productHeadings = headings;
+      if (linkedBody) inventoryTables.add(productBody);
     }
+    if (scrollOnly || sweepOnly) continue;
     const readRows = body.slice(0, rowLimit);
-    const expanded = flattened(readRows);
+    const headerColumns = columnNames(headings, headerWidth);
+    const infoIndex = inventory ? headerColumns.findIndex(column => column.label === "商品信息") : -1;
+    const thumbnailCells = infoIndex < 0 ? undefined : { column: infoIndex, rows: [] };
+    const siteIndex = inventoryTable ? headerColumns.findIndex(column => /^(经营站点|站点|市场|销售国家)$/u.test(column.label)) : -1;
+    const siteCells = siteIndex < 0 ? undefined : { column: siteIndex, rows: [] };
+    const thumbnails = thumbnailCells && new WeakMap();
+    const coverage = inventoryTable && linkedBody ? new Map() : undefined;
+    const singleCellSpans = coverage && new Map();
+    const expanded = flattened(readRows, text, { singleCellSpans, thumbnailCells, siteCells });
     const width = Math.max(headerWidth, 0, ...expanded.map(row => row.length));
-    const columns = columnNames(headings, width);
-    const infoIndex = inventory ? columns.findIndex(column => column.label === "商品信息") : -1;
-    const images = infoIndex < 0 ? [] : flattened(readRows, (cell, index) => {
-      if (index !== infoIndex) return "";
-      const urls = [...cell.querySelectorAll("img,[class*='index-module__img__'][style*='background-image']")]
-        .map(image => image.currentSrc || image.getAttribute("src") ||
-          /^url\(["']?([^"')]+)["']?\)$/u.exec(image.style.backgroundImage)?.[1]);
-      for (const value of urls.filter(Boolean)) {
-        try {
-          const url = new URL(value, location.href);
-          if (url.protocol === "https:" && !url.username && !url.password &&
-            /(?:^|\.)kwcdn\.com$/iu.test(url.hostname) && url.pathname.startsWith("/product/") && url.href.length <= 650) {
-            if (url.search === "?imageMogr2/thumbnail/60x60") url.search = "imageMogr2/thumbnail/240x240";
-            return url.href;
-          }
-        } catch { /* Placeholder or malformed image. */ }
-      }
-      return "";
-    });
+    const columns = width === headerWidth ? headerColumns : columnNames(headings, width);
+    const skuColumn = inventoryTable ? columns.findIndex(column => /^SKU\s*ID$/iu.test(column.label)) : -1;
     const records = expanded.flatMap((row, rowIndex) => {
+      let group;
+      if (coverage && skuColumn >= 0) {
+        const info = thumbnailCells?.rows[rowIndex], site = siteCells?.rows[rowIndex];
+        const span = cell => Number(cell?.getAttribute("rowspan") || cell?.getAttribute("aria-rowspan")) || 0;
+        const anchor = span(info) || !span(site) ? info : site;
+        const skcId = row[infoIndex]?.match(/(?:商品)?SKC\s*ID\s*[:：]\s*([1-9]\d{0,23})\b/iu)?.[1];
+        if (anchor && skcId) {
+          group = coverage.get(anchor);
+          if (!group) {
+            group = { skcId, span: span(anchor), observed: 0, skuIds: new Set(), pending: 0, auxiliary: 0, uncertain: false };
+            coverage.set(anchor, group);
+          }
+          group.observed++;
+          group.uncertain ||= group.skcId !== skcId;
+          rowCoverage.set(readRows[rowIndex], group);
+        }
+      }
+      const auxiliary = singleCellSpans?.get(rowIndex);
+      if (auxiliary && auxiliary.column <= skuColumn && skuColumn < auxiliary.column + auxiliary.colSpan) {
+        const value = text(auxiliary.cell);
+        const controls = [...auxiliary.cell.querySelectorAll(variantControls)];
+        const known = controls.filter(node => remainingVariants(variantLabel(node)) || variantLabel(node) === "收起");
+        const control = known.length === 1 && known[0];
+        const label = control && variantLabel(control);
+        // A native control spans the SKU columns while inheriting product and site rowspans.
+        // Excluding it only after flattening keeps the following SKU cells aligned.
+        if (label && controls.length === 1 && (!value || value === label)) {
+          const remaining = remainingVariants(label);
+          const ariaLabel = compact(control.getAttribute("aria-label"));
+          const contradiction = ariaLabel && ariaLabel !== label && (remainingVariants(ariaLabel) || ariaLabel === "收起") ||
+            control.getAttribute("aria-expanded") === (remaining ? "true" : "false");
+          const unresolved = !group || !rendered(control) || contradiction;
+          if (unresolved) unresolvedVariantDisclosures++;
+          if (remaining) disclosures.set(control, { remaining, safe: !contradiction && rendered(control) });
+          if (group) {
+            group.auxiliary++;
+            group.pending = Math.max(remaining, group.pending);
+            group.uncertain ||= unresolved || group.auxiliary !== 1;
+          }
+          auxiliaryVariantRows++;
+          return [];
+        }
+        if (known.length || remainingVariants(value)) unresolvedVariantDisclosures++;
+      }
+      if (group) {
+        const sku = row[skuColumn];
+        if (skuNumber.test(sku) && !group.skuIds.has(sku)) group.skuIds.add(sku);
+        else group.uncertain = true;
+      }
       if (!row.some(Boolean) || new Set(row.filter(Boolean)).size === 1 && emptyHint.test(row.find(Boolean))) return [];
       const fields = Object.fromEntries(columns.flatMap((column, index) =>
         column.visible && (row[index] || !/^列 \d+$/u.test(column.label)) ? [[column.label, row[index] || ""]] : []));
-      if (images[rowIndex]?.[infoIndex]) fields.商品主图 = images[rowIndex][infoIndex];
+      const thumbnailCell = thumbnailCells?.rows[rowIndex];
+      if (thumbnailCell) {
+        if (!thumbnails.has(thumbnailCell)) thumbnails.set(thumbnailCell, productThumbnail(thumbnailCell));
+        const image = thumbnails.get(thumbnailCell);
+        if (image) fields.商品主图 = image;
+      }
       return [fields];
     });
     const filtered = records.filter(row => Object.values(row).some(Boolean)).map(structuredFields);
+    if (coverage) coverageGroups.push(...coverage.values());
     const caption = text(part.table.querySelector("caption")) || part.table.getAttribute("aria-label") ||
       "表格 " + (groups.length + 1);
     if (columns.some(column => !/^列 \d+$/u.test(column.label))) {
@@ -204,9 +428,10 @@ export function operateTemuSellerData({
     }
   }
 
-  const lines = String(main.innerText || main.textContent || "").split(/\r?\n/u).map(compact).filter(Boolean);
+  let bodyLines;
+  const lines = () => bodyLines ??= String(main.innerText || main.textContent || "").split(/\r?\n/u).map(compact).filter(Boolean);
   const indicatesEmpty = line => emptyHint.test(line) || /^共有?\s*0\s*(条|笔|个)(?:记录|订单|商品)?$/u.test(line);
-  const emptyMessage = lines.find(indicatesEmpty) || text([...main.querySelectorAll("p,span,td,[role='status']")].find(
+  const readEmptyMessage = () => lines().find(indicatesEmpty) || text([...main.querySelectorAll("p,span,td,[role='status']")].find(
     node => indicatesEmpty(text(node)) && rendered(node)
   )) || undefined;
   if (!inventory && !groups.some(group => group.records.length) && [...main.querySelectorAll(busySelector)].some(rendered)) {
@@ -289,17 +514,6 @@ export function operateTemuSellerData({
     ];
   }
 
-  const definitionStats = [...main.querySelectorAll("dl")].filter(rendered).flatMap(list =>
-    [...list.querySelectorAll("dt")].flatMap(term => term.nextElementSibling?.tagName === "DD" && rendered(term)
-      ? [[text(term), text(term.nextElementSibling)]] : [])
-  ).filter(([label, value]) => label && value).slice(0, 80);
-  const stats = Object.fromEntries([...definitionStats, ...(kind === "finance" ? financeBalances() : [])]);
-
-  const sectionHeadings = [...main.querySelectorAll("h1,h2,h3,[role='heading'],[class*='pageTitle']")]
-    .filter(rendered).map(text).filter(Boolean).slice(0, 20);
-  const filters = [...main.querySelectorAll("[role='tab'][aria-selected='true'],select")]
-    .filter(rendered).map(control => control.tagName === "SELECT"
-      ? text(control.selectedOptions[0]) : text(control)).filter(Boolean).slice(0, 25);
   const pagers = [...main.querySelectorAll("[data-testid='beast-core-pagination'],[class*='pagination' i],[class*='PGT_outerWrapper_'],[aria-label*='分页']")].filter(rendered);
 
   function safePaginationTarget(node) {
@@ -336,27 +550,14 @@ export function operateTemuSellerData({
   const activePageNode = pagers.flatMap(pager => [...pager.querySelectorAll("[aria-current='page'],[class*='item-active'],[class*='PGT_pagerItemActive_']")])
     .find(node => rendered(node) && /^\d+$/u.test(text(node)));
   const page = activePageNode ? Number(text(activePageNode)) : null;
-  const countLine = lines.find(line => /^共有?\s*[\d,]+\s*(条|个|笔)/u.test(line));
-  const total = countLine ? Number(countLine.match(/[\d,]+/u)[0].replaceAll(",", "")) : null;
+  function readTotal() {
+    const countLine = lines().find(line => /^共有?\s*[\d,]+\s*(条|个|笔)/u.test(line));
+    return countLine ? Number(countLine.match(/[\d,]+/u)[0].replaceAll(",", "")) : null;
+  }
   const records = groups.flatMap(group => group.records.map(row => ({
     table: group.table, fields: row,
   })));
-  const reportKey = JSON.stringify([page, records.length, records.slice(0, 2), records.at(-1)]);
   if (inventory) {
-    const remainingVariants = value => {
-      const count = Number(/^展开剩余\s*([\d,]+)\s*个$/u.exec(compact(value))?.[1]?.replaceAll(",", ""));
-      return Number.isSafeInteger(count) && count > 0 ? count : 0;
-    };
-    const productRows = records.filter(({ fields }) => {
-      const sku = Object.keys(fields).find(key => /^SKU\s*ID$/iu.test(key));
-      return Object.hasOwn(fields, "商品信息") && sku && !remainingVariants(fields[sku]) &&
-        !(!fields[sku] && remainingVariants(fields.商品信息));
-    });
-    const variantToggles = [...(productBody?.querySelectorAll('a,button,[role="button"],[role="link"]') || [])].filter(node =>
-      rendered(node) && remainingVariants(text(node)) > 0 &&
-      node.closest("table,[role='grid'],[role='table']") === productBody && node.closest("tbody,[role='rowgroup'],tr,[role='row']"));
-    const expandable = variantToggles.filter(node => !variantToggles.some(inner => inner !== node && node.contains(inner)));
-    const hiddenVariantRows = expandable.reduce((sum, node) => sum + remainingVariants(text(node)), 0);
     const zone = [...new Set(pagers.map(pager => pager.closest(
       '[data-testid="beast-core-pagination"],[class*="PGT_outerWrapper_"],[class*="PGT_pagination_"]',
     ) || pager).filter(pager => pager.querySelector("[data-testid='beast-core-pagination-next']") ||
@@ -391,7 +592,7 @@ export function operateTemuSellerData({
       return innermostMenus.length === 1 ? innermostMenus[0] : null;
     }
     const exactTotal = footer && text(footer).match(/共有?\s*([\d,]+)\s*条/u);
-    const rowTotal = exactTotal ? Number(exactTotal[1].replaceAll(",", "")) : total;
+    const rowTotal = exactTotal ? Number(exactTotal[1].replaceAll(",", "")) : readTotal();
 
     const allLabel = /^(?:全部|全部商品)\s*[（(]?\s*(?:[\d,]+\s*[)）]?)?$/u;
     const liveLabel = /^在售中?\s*[（(]?\s*([\d,]+)\s*[)）]?$/u;
@@ -435,9 +636,6 @@ export function operateTemuSellerData({
     const allScope = !activeFilters.length && (selectedAll || allCount !== null && allCount === rowTotal);
     const liveScope = selectedLive && liveCount !== null && liveCount === rowTotal;
     const verifiedScope = inventoryScope === "active" ? liveScope : allScope;
-    const mountedSkcs = new Set(productRows.map(({ fields }) => fields["SKC ID"]).filter(Boolean)).size;
-    const expectedSkcs = Number.isSafeInteger(rowTotal) && size > 0
-      ? Math.max(0, Math.min(size, rowTotal - ((page ?? 1) - 1) * size)) : null;
     const tableAncestors = [];
     const tableStart = productTableRows[0]?.parentElement || productBody;
     for (let node = tableStart; node && node !== main && node !== document.body; node = node.parentElement) {
@@ -457,8 +655,643 @@ export function operateTemuSellerData({
     const scrollOwner = scrollable[0];
     const viewport = scrollOwner?.node;
     const scroll = scrollOwner ? { top: scrollOwner.top, height: scrollOwner.height, end: travel(scrollOwner) } : null;
+    let prior;
+    try { prior = JSON.parse(expectedPageKey); } catch { /* Missing proof for state changes. */ }
+    const samePage = verifiedScope && Array.isArray(prior) && prior[0] === page && prior[1] === rowTotal &&
+      (prior[2] == null || size == null || prior[2] === size);
+    if (action === "inventory-scroll") {
+      // Virtual rows can refresh between a read and a scroll. The account,
+      // scope, page, total and size must still agree with the readback.
+      if (!samePage || prior[2] !== size || !Number.isFinite(scrollTop) || scrollTop < 0)
+        return { ok: false, code: "pager-changed", error: "无法核对商品列表滚动位置。" };
+      if (!scroll && scrollTop > 0)
+        return { ok: false, code: "scroll-unavailable", error: "未找到商品表格内可以滚动的区域。" };
+      const top = Math.min(scrollTop, scroll?.end ?? 0);
+      if (scroll && typeof viewport.scrollTo === "function") viewport.scrollTo({ top, behavior: "instant" });
+      else if (scroll) viewport.scrollTop = top;
+      return { ok: true, top };
+    }
+    if (action === "inventory-sweep") {
+      if (!samePage || prior[2] !== size || !productBody || !productHeadings || kind !== "products")
+        return { ok: false, code: "pager-changed", error: "快速读取前未能核实商品列表的页码和筛选范围。" };
+      const sweepExpectedSkcs = Number.isSafeInteger(rowTotal) && size > 0
+        ? Math.max(0, Math.min(size, rowTotal - ((page ?? 1) - 1) * size)) : null;
+      const sweepHeaderWidth = Math.max(...productHeadings.map(row => row.length));
+      const sweepHeaderColumns = columnNames(productHeadings, sweepHeaderWidth);
+      const neededColumnPattern = /^(?:商品信息|商品名称|SPU ID|SKC ID|类目|商品类目|商品分类|SKU\s*ID|经营站点|站点|市场|销售国家|SKU货号|卖家SKU|卖家货号|商家SKU|库存|库存数量|商品状态|SKC状态|上架状态|创建时间|(?:申报价格|售价|销售价|价格)(?:\s*[（(][A-Z]{3}[）)])?)$/iu;
+      const neededColumnSet = new Set();
+      for (let ci = 0; ci < sweepHeaderColumns.length; ci++) {
+        if (sweepHeaderColumns[ci].visible && neededColumnPattern.test(sweepHeaderColumns[ci].label)) {
+          neededColumnSet.add(ci);
+        }
+      }
+      const sweepInfoIndex = sweepHeaderColumns.findIndex(col => col.label === "商品信息");
+      const sweepSiteIndex = sweepHeaderColumns.findIndex(col => /^(?:经营站点|站点|市场|销售国家)$/u.test(col.label));
+      const sweepSkuIndex = sweepHeaderColumns.findIndex(col => /^SKU\s*ID$/iu.test(col.label));
+      if (sweepInfoIndex < 0 || sweepSkuIndex < 0)
+        return { ok: false, code: "sweep-unsupported", error: "当前表格结构不支持快速页内扫描。" };
+      neededColumnSet.add(sweepInfoIndex);
+      neededColumnSet.add(sweepSkuIndex);
+      if (sweepSiteIndex >= 0) neededColumnSet.add(sweepSiteIndex);
+
+      const waitMs = ms => new Promise(resolve => setTimeout(resolve, ms));
+      const waitFrame = (fallbackMs = 16) => {
+        if (typeof requestAnimationFrame !== "function" || document.visibilityState !== "visible") {
+          return waitMs(fallbackMs);
+        }
+        return new Promise(resolve => {
+          let done = false;
+          const finish = () => { if (!done) { done = true; clearTimeout(t); resolve(); } };
+          const t = setTimeout(finish, fallbackMs + 24);
+          requestAnimationFrame(finish);
+        });
+      };
+      const waitDomUpdate = (root, timeoutMs, predicate) => new Promise(resolve => {
+        if (predicate?.()) { resolve(true); return; }
+        let settled = false, observer, settleTimer, maxTimer;
+        const finish = matched => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(settleTimer);
+          clearTimeout(maxTimer);
+          observer?.disconnect();
+          resolve(matched);
+        };
+        maxTimer = setTimeout(() => finish(Boolean(predicate?.())), timeoutMs);
+        if (typeof MutationObserver === "function" && root) {
+          observer = new MutationObserver(() => {
+            if (predicate) {
+              if (predicate()) {
+                clearTimeout(settleTimer);
+                settleTimer = setTimeout(() => finish(true), 12);
+              }
+            } else {
+              clearTimeout(settleTimer);
+              settleTimer = setTimeout(() => finish(true), 16);
+            }
+          });
+          observer.observe(root, {
+            childList: true, subtree: true, characterData: true,
+          });
+        }
+      });
+
+      const isRowVisible = row => row.isConnected && !row.hidden && row.getAttribute("aria-hidden") !== "true" &&
+        row.style?.display !== "none" && row.style?.visibility !== "hidden";
+      const readLiveBodyRows = () => {
+        const tbodyList = productBody.tBodies;
+        if (tbodyList?.length) {
+          const out = [];
+          for (let bi = 0; bi < tbodyList.length; bi++) {
+            const rows = tbodyList[bi].rows;
+            for (let ri = 0; ri < rows.length; ri++) {
+              const row = rows[ri];
+              if (isRowVisible(row)) out.push(row);
+            }
+          }
+          return out;
+        }
+        return [...productBody.querySelectorAll("tr,[role='row']")].filter(row =>
+          isRowVisible(row) && row.closest("table,[role='table'],[role='grid']") === productBody &&
+          row.parentElement?.tagName !== "THEAD" &&
+          ![...row.children].some(cell => cell.matches("th:not([scope='row']),[role='columnheader']")));
+      };
+
+      const checkInvariants = () => {
+        if (location.href !== expectedUrl || location.pathname.replace(/\/$/u, "") !== "/goods/list")
+          return { ok: false, code: "page-changed", error: "Temu 商品列表已跳转。" };
+        const pw = document.querySelector("input[type='password']");
+        if (pw && rendered(pw))
+          return { ok: false, code: "login-required", error: "Temu 会话已失效，请登录后重新读取。" };
+        const dlg = document.querySelector(dialogSelector);
+        if (dlg && rendered(dlg)) {
+          const dismissal = dismissInventoryPrompt();
+          if (dismissal) return dismissal;
+          return { ok: false, code: "dialog-open", error: "当前有弹窗，请回到列表或报表后读取。" };
+        }
+        if (isTableAreaLoading(main, productBody))
+          return { ok: false, code: "loading", error: "Temu 正在加载商品列表。" };
+        const curActive = footer?.querySelector("[aria-current='page'],[class*='item-active'],[class*='PGT_pagerItemActive_']");
+        const curPage = curActive ? Number(fastText(curActive)) : page;
+        if (Number.isSafeInteger(page) && Number.isSafeInteger(curPage) && curPage !== page)
+          return { ok: false, code: "pager-changed", error: "采集期间商品列表页码发生变化。" };
+        if (footer) {
+          const footerText = fastText(footer);
+          const totalMatch = footerText.match(/共有?\s*([\d,]+)\s*条/u);
+          if (totalMatch && Number(totalMatch[1].replaceAll(",", "")) !== rowTotal)
+            return { ok: false, code: "pager-changed", error: "盘点期间商品总数发生变化。" };
+        }
+        return null;
+      };
+
+      const readScrollPos = () => viewport ? {
+        top: viewport.scrollTop,
+        height: viewport.clientHeight,
+        end: Math.max(0, viewport.scrollHeight - viewport.clientHeight),
+      } : null;
+
+      const thumbCache = new WeakMap();
+      const infoTextCache = new WeakMap();
+      const completedRowNodes = new WeakSet();
+      const collectedRecords = new Map();
+      const collectedBySku = new Map();
+      const seenSkcs = new Set(Array.isArray(completedSkcIds) ? completedSkcIds : []);
+      const completeSkcs = new Set(Array.isArray(completedSkcIds) ? completedSkcIds : []);
+      const skcMinimums = new Map();
+      const skcSkuIds = new Map();
+
+      function scanViewportOnce() {
+        const allBodyRows = readLiveBodyRows().slice(0, rowLimit);
+        const readRows = allBodyRows.filter(row => !completedRowNodes.has(row));
+        if (!readRows.length) {
+          return { rows: [], expandable: [], hiddenVariantRows: 0, variantCoverage: [], unresolvedVariantDisclosures: 0, completedGroups: [] };
+        }
+        const singleCellSpans = new Map();
+        const thumbnailCells = { column: sweepInfoIndex, rows: [] };
+        const siteCells = sweepSiteIndex < 0 ? undefined : { column: sweepSiteIndex, rows: [] };
+        const expanded = [];
+        for (let index = 0; index < readRows.length; index++) {
+          const row = readRows[index];
+          const output = expanded[index] ||= [];
+          const children = row.children;
+          let cellCount = 0;
+          let singleCell = null;
+          for (let ci = 0; ci < children.length; ci++) {
+            const cell = children[ci];
+            const tag = cell.tagName;
+            if (tag !== "TD" && tag !== "TH") {
+              const role = cell.getAttribute("role");
+              if (role !== "cell" && role !== "gridcell" && role !== "rowheader" && role !== "columnheader") continue;
+            }
+            cellCount++;
+            singleCell = cell;
+          }
+          let column = 0;
+          for (let ci = 0; ci < children.length; ci++) {
+            const cell = children[ci];
+            const tag = cell.tagName;
+            if (tag !== "TD" && tag !== "TH") {
+              const role = cell.getAttribute("role");
+              if (role !== "cell" && role !== "gridcell" && role !== "rowheader" && role !== "columnheader") continue;
+            }
+            while (output[column] !== undefined) column++;
+            const colSpan = Math.min(100, Math.max(1, Number(cell.getAttribute("colspan") || cell.getAttribute("aria-colspan")) || 1));
+            const rowSpan = Math.min(readRows.length - index, Math.max(1, Number(cell.getAttribute("rowspan") || cell.getAttribute("aria-rowspan")) || 1));
+            if (cellCount === 1 && colSpan > 1 && cell === singleCell) singleCellSpans.set(index, { cell, column, colSpan });
+            const coversInfo = column <= sweepInfoIndex && sweepInfoIndex < column + colSpan;
+            const coversSite = siteCells && column <= sweepSiteIndex && sweepSiteIndex < column + colSpan;
+            let needsText = false;
+            for (let d = 0; d < colSpan; d++) {
+              if (neededColumnSet.has(column + d)) { needsText = true; break; }
+            }
+            let value = "";
+            if (needsText) {
+              if (coversInfo && column === sweepInfoIndex) {
+                let cached = infoTextCache.get(cell);
+                if (cached === undefined) {
+                  cached = fastText(cell).slice(0, 4000);
+                  infoTextCache.set(cell, cached);
+                }
+                value = cached;
+              } else {
+                value = fastText(cell).slice(0, 4000);
+              }
+            }
+            for (let rowOffset = 0; rowOffset < rowSpan; rowOffset++) {
+              const target = expanded[index + rowOffset] ||= [];
+              if (coversInfo) thumbnailCells.rows[index + rowOffset] = column === sweepInfoIndex ? cell : null;
+              if (coversSite) siteCells.rows[index + rowOffset] = column === sweepSiteIndex ? cell : null;
+              for (let displacement = 0; displacement < colSpan; displacement++) {
+                target[column + displacement] = value;
+              }
+            }
+            column += colSpan;
+          }
+        }
+        const width = Math.max(sweepHeaderWidth, 0, ...expanded.map(r => r.length));
+        const columns = width === sweepHeaderWidth ? sweepHeaderColumns : columnNames(productHeadings, width);
+        const coverage = new Map();
+        const localRowCoverage = new Map();
+        const localDisclosures = new Map();
+        let localUnresolved = 0;
+        const rowsOut = [];
+        for (let rowIndex = 0; rowIndex < expanded.length; rowIndex++) {
+          const row = expanded[rowIndex];
+          let group;
+          const infoCell = thumbnailCells.rows[rowIndex];
+          const siteCell = siteCells?.rows[rowIndex];
+          const spanOf = cell => Number(cell?.getAttribute("rowspan") || cell?.getAttribute("aria-rowspan")) || 0;
+          const anchor = spanOf(infoCell) || !spanOf(siteCell) ? infoCell : siteCell;
+          const skcId = row[sweepInfoIndex]?.match(/(?:商品)?SKC\s*ID\s*[:：]\s*([1-9]\d{0,23})\b/iu)?.[1];
+          if (anchor && skcId) {
+            group = coverage.get(anchor);
+            if (!group) {
+              group = { skcId, span: spanOf(anchor), observed: 0, skuIds: new Set(), pending: 0, auxiliary: 0, uncertain: false,
+                firstRow: readRows[rowIndex], rowNodes: [] };
+              coverage.set(anchor, group);
+            }
+            group.observed++;
+            group.rowNodes.push(readRows[rowIndex]);
+            group.uncertain ||= group.skcId !== skcId;
+            localRowCoverage.set(readRows[rowIndex], group);
+          }
+          const auxiliary = singleCellSpans.get(rowIndex);
+          if (auxiliary && auxiliary.column <= sweepSkuIndex && sweepSkuIndex < auxiliary.column + auxiliary.colSpan) {
+            const rawAux = fastText(auxiliary.cell);
+            const controls = [...auxiliary.cell.querySelectorAll(variantControls)];
+            const labelOf = n => fastText(n) || compact(n.getAttribute("aria-label"));
+            const known = controls.filter(n => remainingVariants(labelOf(n)) || labelOf(n) === "收起");
+            const control = known.length === 1 && known[0];
+            const label = control && labelOf(control);
+            if (label && controls.length === 1 && (!rawAux || rawAux === label)) {
+              const remaining = remainingVariants(label);
+              const ariaLabel = compact(control.getAttribute("aria-label"));
+              const contradiction = ariaLabel && ariaLabel !== label && (remainingVariants(ariaLabel) || ariaLabel === "收起") ||
+                control.getAttribute("aria-expanded") === (remaining ? "true" : "false");
+              const vis = isRowVisible(control);
+              const unresolved = !group || !vis || contradiction;
+              if (unresolved) localUnresolved++;
+              if (remaining) localDisclosures.set(control, { remaining, safe: !contradiction && vis });
+              if (group) {
+                group.auxiliary++;
+                group.pending = Math.max(remaining, group.pending);
+                group.uncertain ||= unresolved || group.auxiliary !== 1;
+              }
+              continue;
+            }
+            if (known.length || remainingVariants(rawAux)) localUnresolved++;
+          }
+          if (group) {
+            const sku = row[sweepSkuIndex];
+            if (skuNumber.test(sku) && !group.skuIds.has(sku)) group.skuIds.add(sku);
+            else group.uncertain = true;
+          }
+          if (!row.some(Boolean) || new Set(row.filter(Boolean)).size === 1 && emptyHint.test(row.find(Boolean))) continue;
+          const fields = {};
+          for (let ci = 0; ci < columns.length; ci++) {
+            if (!neededColumnSet.has(ci)) continue;
+            const col = columns[ci];
+            if (col.visible && (row[ci] || !/^列 \d+$/u.test(col.label))) fields[col.label] = row[ci] || "";
+          }
+          if (infoCell) {
+            if (!thumbCache.has(infoCell)) thumbCache.set(infoCell, productThumbnail(infoCell));
+            const image = thumbCache.get(infoCell);
+            if (image) fields.商品主图 = image;
+          }
+          const structured = structuredFields(fields);
+          const skuKey = Object.keys(structured).find(k => /^SKU\s*ID$/iu.test(k));
+          if (!Object.hasOwn(structured, "商品信息") || !skuKey || remainingVariants(structured[skuKey]) ||
+              (!structured[skuKey] && remainingVariants(structured.商品信息))) continue;
+          rowsOut.push({ table: "表格 1", fields: structured });
+        }
+        // Fast fallback check ONLY on unprocessed rows that contain "展开剩余" (O(new rows), never full-table querySelectorAll)
+        for (let ri = 0; ri < readRows.length; ri++) {
+          const tr = readRows[ri];
+          if (!(tr.textContent || "").includes("展开剩余")) continue;
+          for (const node of tr.querySelectorAll(variantControls)) {
+            const raw = node.textContent || "";
+            const aria = node.getAttribute("aria-label") || "";
+            if (!raw.includes("展开剩余") && !aria.includes("展开剩余")) continue;
+            const label = fastText(node) || compact(aria);
+            const remaining = remainingVariants(label);
+            if (remaining && !localDisclosures.has(node) && isRowVisible(node) &&
+                node.closest("table,[role='grid'],[role='table']") === productBody) {
+              localDisclosures.set(node, { remaining, safe: true });
+              const group = localRowCoverage.get(tr);
+              if (!group) localUnresolved++;
+              else group.pending = Math.max(remaining, group.pending);
+            }
+          }
+        }
+        const cand = [...localDisclosures.keys()];
+        const toggles = cand.filter(n => !cand.some(inner => inner !== n && n.contains(inner)));
+        const expandableNow = toggles.filter(n => localDisclosures.get(n).safe);
+        const hiddenNow = toggles.reduce((sum, n) => sum + localDisclosures.get(n).remaining, 0);
+        const groupsList = [...coverage.values()];
+        const completedGroups = [];
+        const covOut = groupsList.flatMap(g => {
+          const minimum = g.skuIds.size + g.pending;
+          const isComplete = !g.uncertain && !g.pending && g.span > 0 && g.observed === g.span &&
+            g.skuIds.size + g.auxiliary === g.span;
+          if (isComplete) completedGroups.push(g);
+          return minimum <= 0 ? [] : [{
+            skcId: g.skcId, minimum, firstRow: g.firstRow, complete: isComplete,
+          }];
+        });
+        return { rows: rowsOut, expandable: expandableNow, hiddenVariantRows: hiddenNow,
+          variantCoverage: covOut, unresolvedVariantDisclosures: localUnresolved, completedGroups };
+      }
+
+      const skuDigits = /^[1-9]\d{0,23}$/u;
+      const extractRowIds = fields => {
+        const info = fields.商品信息 || "";
+        const spuId = fields["SPU ID"] || info.match(/(?:商品)?SPU\s*ID\s*[:：]\s*(\d+)\b/iu)?.[1] || null;
+        const skcId = fields["SKC ID"] || info.match(/(?:商品)?SKC\s*ID\s*[:：]\s*(\d+)\b/iu)?.[1] || null;
+        const skuEntry = Object.entries(fields).find(([k]) => /^SKU\s*ID$/iu.test(k));
+        const skuId = skuEntry?.[1]?.trim() || null;
+        const siteEntry = Object.entries(fields).find(([k]) => /^(?:经营站点|站点|市场|销售国家)$/u.test(k));
+        const country = siteEntry?.[1]?.trim() || "";
+        return {
+          spuId: skuDigits.test(spuId || "") ? spuId : null,
+          skcId: skuDigits.test(skcId || "") ? skcId : null,
+          skuId: skuDigits.test(skuId || "") ? skuId : null,
+          country,
+        };
+      };
+
+      const mergeViewport = snap => {
+        let orphan = false;
+        const resolved = [];
+        for (const record of snap.rows) {
+          const ids = extractRowIds(record.fields);
+          let spuId = ids.spuId, skcId = ids.skcId, country = ids.country;
+          let known = null;
+          if ((!spuId || !skcId) && ids.skuId) {
+            const matches = collectedBySku.get(ids.skuId)?.filter(p =>
+              (!spuId || p.spuId === spuId) && (!skcId || p.skcId === skcId) && (!country || p.country === country));
+            if (matches?.length === 1) {
+              known = matches[0];
+              spuId ||= known.spuId;
+              skcId ||= known.skcId;
+              country ||= known.country;
+            }
+          }
+          if (!spuId || !skcId) { orphan = true; continue; }
+          resolved.push({ record, spuId, skcId, skuId: ids.skuId, country, known });
+        }
+        if (orphan) return { orphan: true, added: 0 };
+        let added = 0;
+        const siteColLabel = sweepSiteIndex >= 0 ? sweepHeaderColumns[sweepSiteIndex]?.label : null;
+        for (const item of resolved) {
+          const key = JSON.stringify([item.spuId, item.skcId, item.skuId || "", item.country || ""]);
+          const existing = collectedRecords.get(key);
+          if (!existing) {
+            const fields = item.known ? {
+              ...item.record.fields,
+              ...(!item.record.fields["SPU ID"] && { "SPU ID": item.spuId }),
+              ...(!item.record.fields["SKC ID"] && { "SKC ID": item.skcId }),
+              ...(!item.record.fields.商品主图 && item.known.fields.商品主图 && { 商品主图: item.known.fields.商品主图 }),
+              ...(!item.record.fields.商品信息 && item.known.fields.商品信息 && { 商品信息: item.known.fields.商品信息 }),
+              ...(siteColLabel && !item.record.fields[siteColLabel] && item.country && { [siteColLabel]: item.country }),
+            } : item.record.fields;
+            const entry = { record: { table: item.record.table, fields }, spuId: item.spuId, skcId: item.skcId,
+              skuId: item.skuId, country: item.country, fields };
+            collectedRecords.set(key, entry);
+            if (item.skuId) {
+              let list = collectedBySku.get(item.skuId);
+              if (!list) collectedBySku.set(item.skuId, list = []);
+              list.push(entry);
+            }
+            added++;
+          } else if (!existing.fields.商品主图 && item.record.fields.商品主图) {
+            existing.fields.商品主图 = item.record.fields.商品主图;
+          }
+          seenSkcs.add(item.skcId);
+          if (item.skuId) {
+            let set = skcSkuIds.get(item.skcId);
+            if (!set) skcSkuIds.set(item.skcId, set = new Set());
+            set.add(item.skuId);
+          }
+        }
+        for (const cov of snap.variantCoverage) {
+          const prevMin = skcMinimums.get(cov.skcId) || 0;
+          const nextMin = Math.max(prevMin, cov.minimum);
+          skcMinimums.set(cov.skcId, nextMin);
+          if (cov.complete && (skcSkuIds.get(cov.skcId)?.size || 0) >= nextMin) {
+            completeSkcs.add(cov.skcId);
+          }
+        }
+        for (const group of snap.completedGroups || []) {
+          if (completeSkcs.has(group.skcId)) {
+            for (const rowNode of group.rowNodes) completedRowNodes.add(rowNode);
+          }
+        }
+        return { orphan: false, added };
+      };
+
+      const pageSatisfied = () => {
+        if (sweepExpectedSkcs == null) return false;
+        if (expandVariants) return completeSkcs.size >= sweepExpectedSkcs && maxHidden === 0 && maxUnresolved === 0;
+        return seenSkcs.size >= sweepExpectedSkcs;
+      };
+
+      let maxHidden = 0, maxUnresolved = 0, steps = 0, expandedClicks = 0, didGapPass = false, incompleteSweep = false;
+      const sweepStart = performance.now();
+
+      return (async () => {
+        const waitIfLoading = async () => {
+          let inv = checkInvariants();
+          if (!inv) return null;
+          if (inv.code !== "loading") return inv;
+          const loadDeadline = performance.now() + 20_000;
+          let waited = false;
+          while (inv?.code === "loading" && performance.now() < loadDeadline) {
+            waited = true;
+            await waitMs(120);
+            inv = checkInvariants();
+          }
+          if (!inv && waited) {
+            // Let newly rendered table rows settle after the loading overlay disappears.
+            await waitMs(220);
+            inv = checkInvariants();
+          }
+          return inv;
+        };
+
+        const processStop = async () => {
+          let snap = scanViewportOnce();
+          for (let round = 0; expandVariants && snap.expandable.length > 0 && round < 8; round++) {
+            const clicked = [];
+            for (const control of snap.expandable) {
+              if (!productBody.contains(control) || !safePaginationTarget(control)) continue;
+              const lbl = fastText(control) || compact(control.getAttribute("aria-label"));
+              if (!remainingVariants(lbl)) continue;
+              control.click();
+              clicked.push(control);
+            }
+            if (!clicked.length) break;
+            expandedClicks += clicked.length;
+            await waitDomUpdate(productBody, 2500, () =>
+              clicked.every(c => !c.isConnected || !remainingVariants(fastText(c) || compact(c.getAttribute("aria-label")))));
+            await waitFrame(16);
+            const inv = await waitIfLoading();
+            if (inv) return { fatal: inv };
+            snap = scanViewportOnce();
+          }
+          for (const cov of snap.variantCoverage) {
+            skcMinimums.set(cov.skcId, Math.max(cov.minimum, skcMinimums.get(cov.skcId) || 0));
+          }
+          const merged = mergeViewport(snap);
+          if (!merged.orphan) {
+            maxHidden = Math.max(maxHidden, snap.hiddenVariantRows);
+            maxUnresolved = Math.max(maxUnresolved, snap.unresolvedVariantDisclosures);
+          }
+          return { ...merged, snap };
+        };
+
+        const scrollAndWait = async targetTop => {
+          if (!viewport) return;
+          const clamped = Math.max(0, Math.min(targetTop, Math.max(0, viewport.scrollHeight - viewport.clientHeight)));
+          const beforeTop = viewport.scrollTop;
+          if (Math.abs(beforeTop - clamped) <= 1) return;
+          if (typeof viewport.scrollTo === "function") viewport.scrollTo({ top: clamped, behavior: "instant" });
+          else viewport.scrollTop = clamped;
+          steps++;
+          await waitDomUpdate(productBody, 70);
+          await waitFrame(16);
+        };
+
+        if (viewport) {
+          const sc0 = readScrollPos();
+          if (Number.isFinite(resumeTop) && resumeTop > 2) {
+            await scrollAndWait(resumeTop);
+          } else if (sc0.top > 2) {
+            await scrollAndWait(0);
+          }
+        }
+
+        let inv = await waitIfLoading();
+        if (inv) return inv;
+        let stop = await processStop();
+        if (stop.fatal) return stop.fatal;
+        if (stop.orphan) incompleteSweep = true;
+
+        let stride = 0.78;
+        let partialSweep = false;
+        let lastTop = viewport ? readScrollPos().top : 0;
+
+        while (viewport && !pageSatisfied() && !incompleteSweep) {
+          if (steps > 0 && performance.now() - sweepStart >= sweepBudgetMs) {
+            partialSweep = true;
+            break;
+          }
+          const sc = readScrollPos();
+          if (sc.top >= sc.end - 2) {
+            if (sweepExpectedSkcs != null && !pageSatisfied()) {
+              const prevEnd = sc.end;
+              await waitDomUpdate(productBody, 1200, () => Math.max(0, viewport.scrollHeight - viewport.clientHeight) > prevEnd + 2);
+              const afterWait = readScrollPos();
+              if (afterWait.end > prevEnd + 2) continue;
+              if (!didGapPass && !(Number.isFinite(resumeTop) && resumeTop > 2)) {
+                didGapPass = true;
+                stride = 0.5;
+                maxHidden = 0;
+                maxUnresolved = 0;
+                await scrollAndWait(0);
+                lastTop = readScrollPos().top;
+                stop = await processStop();
+                if (stop.fatal) return stop.fatal;
+                continue;
+              }
+            }
+            break;
+          }
+
+          let stepStride = stride;
+          const tailCov = stop.snap?.variantCoverage?.at(-1);
+          if (tailCov && !tailCov.complete && !completeSkcs.has(tailCov.skcId) && stepStride > 0.55) {
+            stepStride = 0.55;
+          }
+          const prevTop = sc.top;
+          const nextTop = Math.min(sc.end, prevTop + Math.max(2, Math.floor(sc.height * stepStride)));
+          await scrollAndWait(nextTop);
+          inv = await waitIfLoading();
+          if (inv) return inv;
+          stop = await processStop();
+          if (stop.fatal) return stop.fatal;
+          if (stop.orphan) {
+            let recovered = false;
+            const distance = readScrollPos().top - prevTop;
+            for (const frac of [0.5, 0.25]) {
+              const back = prevTop + Math.floor(distance * frac);
+              if (back <= prevTop + 2) break;
+              await scrollAndWait(back);
+              inv = await waitIfLoading();
+              if (inv) return inv;
+              stop = await processStop();
+              if (stop.fatal) return stop.fatal;
+              if (!stop.orphan) { recovered = true; break; }
+            }
+            if (!recovered) {
+              incompleteSweep = true;
+              break;
+            }
+          }
+          const curTop = readScrollPos().top;
+          if (curTop <= lastTop + 1 && curTop < readScrollPos().end - 2) {
+            incompleteSweep = true;
+            break;
+          }
+          lastTop = curTop;
+        }
+
+        const recordsOut = [...collectedRecords.values()].map(entry => entry.record);
+        const sweepRecordsKey = JSON.stringify([
+          recordsOut.length, recordsOut.slice(0, 2).map(r => r.fields), recordsOut.at(-1)?.fields,
+        ]);
+        const sweepInventoryKey = JSON.stringify([page, rowTotal, size, sweepRecordsKey, liveCount, maxHidden, maxUnresolved]);
+        const sweepMore = nextButtons.length > 0 || Number.isInteger(page) && size > 0 && page * size < rowTotal;
+        const emptyMessage = recordsOut.length ? undefined : readEmptyMessage();
+        const currentScroll = viewport ? readScrollPos() : null;
+        const nextResumeTop = partialSweep && currentScroll
+          ? Math.max(0, currentScroll.top - Math.floor(currentScroll.height * 0.2)) : currentScroll?.top ?? 0;
+        return {
+          ok: true, swept: true, partialSweep, incompleteSweep,
+          resumeTop: nextResumeTop,
+          records: recordsOut, empty: Boolean(emptyMessage), page, total: rowTotal, size,
+          more: sweepMore, allScope, selectedAll, allCount, liveCount, liveScope,
+          confirmedEmpty: Boolean(emptyMessage && exactTotal && rowTotal === 0 &&
+            (inventoryScope === "active" ? liveScope : selectedAll && allCount === 0)),
+          tableFound: Boolean(productBody), pageKey: sweepInventoryKey, recordsKey: sweepRecordsKey,
+          fullyRendered: pageSatisfied(), scroll: currentScroll, warnings,
+          expectedSkcs: sweepExpectedSkcs, hiddenVariantRows: maxHidden, expandableGroupCount: 0,
+          variantCoverage: [...skcMinimums.entries()].map(([skcId, minimum]) => ({
+            skcId, minimum, complete: completeSkcs.has(skcId),
+          })),
+          unresolvedVariantDisclosures: maxUnresolved,
+          visibility: document.visibilityState,
+          sweepStats: { steps, expandedClicks, elapsedMs: Math.round(performance.now() - sweepStart), didGapPass },
+        };
+      })();
+    }
+    const productRows = records.filter(({ fields }) => {
+      const sku = Object.keys(fields).find(key => /^SKU\s*ID$/iu.test(key));
+      return Object.hasOwn(fields, "商品信息") && sku && !remainingVariants(fields[sku]) &&
+        !(!fields[sku] && remainingVariants(fields.商品信息));
+    });
+    for (const table of inventoryTables) {
+      for (const node of table.querySelectorAll(variantControls)) {
+        const raw = node.textContent || "";
+        const aria = node.getAttribute("aria-label") || "";
+        if (!raw.includes("展开剩余") && !aria.includes("展开剩余")) continue;
+        const remaining = remainingVariants(variantLabel(node));
+        if (remaining && !disclosures.has(node) && rendered(node) && node.closest("table,[role='grid'],[role='table']") === table &&
+            node.closest("tbody,[role='rowgroup'],tr,[role='row']")) {
+          disclosures.set(node, { remaining, safe: true });
+          const group = rowCoverage.get(node.closest("tr,[role='row']"));
+          if (!group) unresolvedVariantDisclosures++;
+          else group.pending = Math.max(remaining, group.pending);
+        }
+      }
+    }
+    const candidates = [...disclosures.keys()];
+    const variantToggles = candidates.filter(node => !candidates.some(inner => inner !== node && node.contains(inner)));
+    const expandable = variantToggles.filter(node => disclosures.get(node).safe);
+    const hiddenVariantRows = variantToggles.reduce((sum, node) => sum + disclosures.get(node).remaining, 0);
+    const variantCoverage = coverageGroups.flatMap(group => {
+      const minimum = group.skuIds.size + group.pending;
+      return minimum <= 0 ? [] : [{ skcId: group.skcId, minimum,
+        complete: !group.uncertain && !group.pending && group.span > 0 && group.observed === group.span &&
+          group.skuIds.size + group.auxiliary === group.span }];
+    });
+    const mountedSkcs = new Set(productRows.map(({ fields }) => fields["SKC ID"]).filter(Boolean)).size;
+    const expectedSkcs = Number.isSafeInteger(rowTotal) && size > 0
+      ? Math.max(0, Math.min(size, rowTotal - ((page ?? 1) - 1) * size)) : null;
     const viewportDiagnostic = inventoryDiagnostics === true && {
       mountedSkcs, expectedSkcs, mountedRows: productTableRows.length,
+      auxiliaryVariantRows, unresolvedVariantDisclosures,
+      unresolvedSkuRows: productRows.filter(({ fields }) => !Object.entries(fields)
+        .some(([label, value]) => /^SKU\s*ID$/iu.test(label) && /^[1-9]\d{0,23}$/u.test(value))).length,
       ancestors: tableAncestors.map(({ node, height, scrollHeight, top, overflowY, overflowX, outside }) => ({
         tag: node.tagName, role: node.getAttribute("role") || "", classes: [...node.classList].slice(0, 4).map(name => name.slice(0, 48)),
         height, scrollHeight, top, overflowY, overflowX, outside, selected: node === viewport,
@@ -467,17 +1300,13 @@ export function operateTemuSellerData({
     const recordsKey = JSON.stringify([
       productRows.length, productRows.slice(0, 2).map(row => row.fields), productRows.at(-1)?.fields,
     ]);
-    const inventoryKey = JSON.stringify([page, rowTotal, size, recordsKey, liveCount]);
-    let prior;
-    try { prior = JSON.parse(expectedPageKey); } catch { /* Missing proof for state changes. */ }
-    const samePage = verifiedScope && Array.isArray(prior) && prior[0] === page && prior[1] === rowTotal &&
-      (prior[2] == null || size == null || prior[2] === size);
+    const inventoryKey = JSON.stringify([page, rowTotal, size, recordsKey, liveCount, hiddenVariantRows, unresolvedVariantDisclosures]);
     if (action === "inventory-viewport") {
       if (!samePage || prior[2] !== size || !productBody || kind !== "products")
         return { ok: false, code: "pager-changed", error: "调整可视区域前未能核实商品列表的页码和筛选范围。" };
       if (expectedSkcs != null && mountedSkcs >= expectedSkcs) return { ok: true, applied: false, reason: "already-complete" };
       if (!scrollOwner || !expectedSkcs) return { ok: true, applied: false, reason: "unavailable" };
-      const height = Math.min(14_000, scrollOwner.scrollHeight + 40);
+      const height = Math.min(size === 500 ? 6000 : 14_000, scrollOwner.scrollHeight + 40);
       const state = window[viewportStateKey];
       const style = viewport.style;
       const stillApplied = state?.account === inventoryAccount && state.node === viewport &&
@@ -511,18 +1340,6 @@ export function operateTemuSellerData({
       liveTabs[0].click();
       return { ok: true };
     }
-    if (action === "inventory-scroll") {
-      // Virtual rows can refresh between a read and a scroll. The account,
-      // scope, page, total and size must still agree with the readback.
-      if (!samePage || prior[2] !== size || !Number.isFinite(scrollTop) || scrollTop < 0)
-        return { ok: false, code: "pager-changed", error: "无法核对商品列表滚动位置。" };
-      if (!scroll && scrollTop > 0)
-        return { ok: false, code: "scroll-unavailable", error: "未找到商品表格内可以滚动的区域。" };
-      const top = Math.min(scrollTop, scroll?.end ?? 0);
-      if (scroll && typeof viewport.scrollTo === "function") viewport.scrollTo({ top, behavior: "instant" });
-      else if (scroll) viewport.scrollTop = top;
-      return { ok: true, top };
-    }
     if (action === "inventory-expand") {
       if (!samePage || prior[2] !== size || expectedPageKey !== inventoryKey || !productBody || kind !== "products")
         return { ok: false, code: "pager-changed", error: "展开规格前未能核实商品列表的可见数据和筛选范围。" };
@@ -530,7 +1347,8 @@ export function operateTemuSellerData({
       for (const control of expandable) {
         // A native toggle can synchronously replace its row group. Check that
         // remaining controls still belong to the same table before using them.
-        if (!productBody.contains(control) || !remainingVariants(text(control)) || !safePaginationTarget(control)) continue;
+        if (!inventoryTables.has(control.closest("table,[role='grid'],[role='table']")) ||
+            !remainingVariants(compact(control.innerText || control.textContent || control.getAttribute("aria-label"))) || !safePaginationTarget(control)) continue;
         control.click();
         expandedGroups++;
       }
@@ -661,16 +1479,19 @@ export function operateTemuSellerData({
       fullyRendered = first.height > 0 && last.height > 0 && first.top - track.top >= -2 && first.top - track.top <= 160 &&
         last.bottom - track.top >= viewport.scrollHeight - 16;
     }
+    const emptyMessage = productRows.length ? undefined : readEmptyMessage();
     return {
       ok: true, records: productRows, empty: Boolean(emptyMessage), page, total: rowTotal, size,
       more, allScope, selectedAll, allCount, liveCount, liveScope,
       confirmedEmpty: Boolean(emptyMessage && exactTotal && rowTotal === 0 &&
         (inventoryScope === "active" ? liveScope : selectedAll && allCount === 0)),
       tableFound: Boolean(productBody), pageKey: inventoryKey, recordsKey, fullyRendered, scroll, warnings,
-      expectedSkcs, hiddenVariantRows, expandableGroupCount: expandable.length, visibility: document.visibilityState,
+      expectedSkcs, hiddenVariantRows, expandableGroupCount: expandable.length, variantCoverage, unresolvedVariantDisclosures,
+      visibility: document.visibilityState,
       ...(viewportDiagnostic && { viewportDiagnostic }),
     };
   }
+  const reportKey = JSON.stringify([page, records.length, records.slice(0, 2), records.at(-1)]);
   if (action === "next-page") {
     if (!records.length || nextButtons.length !== 1 || expectedPageKey !== reportKey) {
       return { ok: false, code: "pager-changed", error: "未能验证当前表格的下一页，已停止翻页。" };
@@ -685,8 +1506,9 @@ export function operateTemuSellerData({
   const readOverview = kind === "marketing" || kind === "finance" || kind === "campaigns" && !records.length;
   const ignoredOverview = /^(Temu|账户资金|资金管理|经营分析|商品推广|店铺营销|首页|客服|反馈|消息|规则中心|履约中心|服务市场|全部|刷新|下载)$/iu;
   const overview = readOverview
-    ? [...new Set(lines.filter(line => line.length < 1300 && !ignoredOverview.test(line)))].slice(0, 220)
+    ? [...new Set(lines().filter(line => line.length < 1300 && !ignoredOverview.test(line)))].slice(0, 220)
     : [];
+  const emptyMessage = readEmptyMessage();
   if (!records.length && !groups.length && !overview.length && !emptyMessage) {
     return { ok: false, code: "loading", error: "当前页面没有可识别的数据，请等页面加载后重试。" };
   }
@@ -694,8 +1516,18 @@ export function operateTemuSellerData({
     warnings.push("保留页面文字指标和表格，图表没有可读取的时间序列时不计算图点。");
   }
   if (nextButtons.length > 1) warnings.push("页面有多个可用的分页控件，仅保留已读数据。");
+  const definitionStats = [...main.querySelectorAll("dl")].filter(rendered).flatMap(list =>
+    [...list.querySelectorAll("dt")].flatMap(term => term.nextElementSibling?.tagName === "DD" && rendered(term)
+      ? [[text(term), text(term.nextElementSibling)]] : [])
+  ).filter(([label, value]) => label && value).slice(0, 80);
+  const stats = Object.fromEntries([...definitionStats, ...(kind === "finance" ? financeBalances() : [])]);
+  const sectionHeadings = [...main.querySelectorAll("h1,h2,h3,[role='heading'],[class*='pageTitle']")]
+    .filter(rendered).map(text).filter(Boolean).slice(0, 20);
+  const filters = [...main.querySelectorAll("[role='tab'][aria-selected='true'],select")]
+    .filter(rendered).map(control => control.tagName === "SELECT"
+      ? text(control.selectedOptions[0]) : text(control)).filter(Boolean).slice(0, 25);
   return {
     ok: true, title: document.title, sectionHeadings, records, filters, stats, overview, emptyMessage,
-    page, total, pageKey: reportKey, next: nextButtons.length === 1, warnings,
+    page, total: readTotal(), pageKey: reportKey, next: nextButtons.length === 1, warnings,
   };
 }

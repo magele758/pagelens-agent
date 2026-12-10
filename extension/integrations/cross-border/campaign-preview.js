@@ -12,6 +12,7 @@ import { countryName, loadPricingState, lookupProductQuote } from '../../flows/t
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
 import { openTemuTaskSession } from './temu-task-session.js';
 import { onlinePricingBook } from './pricing-sheet-read.js';
+import { publishedWorkbookPricing } from './published-workbook-pricing.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
 import { calculateSkuCampaigns, validSkuCampaignStrategy } from './campaign-sku-strategy.js';
 
@@ -27,6 +28,7 @@ const bookSource = (book) => {
 const normalizeShop = value => normalizeShopName(shortText(value, 120));
 const idList = (values, pattern) => values === undefined || Array.isArray(values) && values.length > 0 && values.length <= 50 &&
   values.every(value => typeof value === 'string' && pattern.test(value));
+const spuPattern = /^[1-9]\d{0,23}$/u;
 
 async function campaignRef(shop, id, snapshotId, scope) {
   const key = snapshotId ? [shop, id, snapshotId] : [shop, id];
@@ -68,18 +70,20 @@ export async function executeCampaignPreview(params, context, {
   link = linkCostRows,
   scan = collectHostedCampaigns,
   prefill = prefillHostedCampaign,
-  prepareExcel = (scope, createTab) => scope.policy?.kind === 'workbookReference'
+  prepareExcel = (scope, createTab) => scope.policy?.kind === 'workbookReference' && !scope.policy.exactSpuQuotes
     ? prepareHostedTemuExcelBySite(scope, { api, createTab, freshCountryTabs: true })
     : prepareHostedTemuExcel(scope, { api }),
   traffic = (scope) => readHostedTemuTraffic(scope, { api }),
   now = Date.now,
 } = {}) {
   const { approved, reportProgress } = context;
-  const { platform, phase, shopName, campaignRef: requestedRef, minMargin: requestedMargin, pricingSource, pricingSheet,
+  const { platform, phase, shopName, campaignRef: requestedRef, minMargin: requestedMargin, pricingSource, pricingSheet, minimumCny,
     site, keyword, activityIds, spuIds, strategy, fullInventory, enrollmentPolicy, program, inventoryTabs = 5,
     inventoryPageSize = 'auto', inventoryWorkerMode = 'windows' } = params || {};
   const fixed = strategy !== undefined;
   const auto = phase === 'auto';
+  const published = pricingSource === 'shop_pricing';
+  const publishedBook = published ? publishedWorkbookPricing(params) : undefined;
   if (platform !== 'temu' || !['scan', 'prefill', 'auto'].includes(phase) ||
     !Number.isSafeInteger(inventoryTabs) || inventoryTabs < 1 || inventoryTabs > 10 ||
     !['auto', 20, 50, 100, 200, 500].includes(inventoryPageSize) || !['windows', 'tabs'].includes(inventoryWorkerMode) ||
@@ -88,13 +92,15 @@ export async function executeCampaignPreview(params, context, {
     (site !== undefined && (typeof site !== 'string' || site !== shortText(site, 64))) ||
     (keyword !== undefined && (typeof keyword !== 'string' || keyword !== shortText(keyword, 120))) ||
     (site !== undefined && !site) || (keyword !== undefined && !keyword) ||
-    !idList(activityIds, /^[\w.-]{1,128}$/u) || !idList(spuIds, /^[1-9]\d{0,23}$/u) ||
+    !idList(activityIds, /^[\w.-]{1,128}$/u) || !idList(spuIds, spuPattern) ||
     (requestedRef != null && (phase !== 'prefill' || !campaignRefPattern.test(requestedRef))) ||
-    (pricingSource != null && pricingSource !== 'online') ||
+    (pricingSource != null && pricingSource !== 'online' && !published) ||
+    (published && (!auto || !publishedBook || program !== undefined || enrollmentPolicy !== undefined)) ||
+    (minimumCny !== undefined && !published) ||
     (program !== undefined && (program !== 'traffic' || !auto)) ||
     (auto && (fullInventory !== true || !shopName || !site || keyword !== undefined || activityIds !== undefined)) ||
     (enrollmentPolicy !== undefined && (!auto || !validEnrollmentPolicy(enrollmentPolicy))) ||
-    (fullInventory !== undefined && (fullInventory !== true || fixed || !shopName || !site || spuIds ||
+    (fullInventory !== undefined && (fullInventory !== true || fixed || !shopName || !site || spuIds && !published ||
       (phase === 'prefill' && !requestedRef))) ||
     (fixed && (!validSkuCampaignStrategy(strategy) || phase !== 'scan' || !shopName || !site ||
       pricingSource !== undefined || pricingSheet !== undefined || params.minMargin !== undefined || requestedRef !== undefined ||
@@ -110,6 +116,7 @@ export async function executeCampaignPreview(params, context, {
     ...(auto && { forms: [], filledSkuCount: 0, eligibleCampaignCount: 0, pendingFormCount: 0 }),
     ...(program && { program }),
     ...(enrollmentPolicy && { enrollmentPolicy }),
+    ...(published && { minimumCny, submitted: false, requestedProductIds: spuIds, activeProductIds: [] }),
   };
   const country = fixed || !fullInventory ? countryName(site) : temuCampaignMarket(site);
   const search = normalizeShopName(keyword).toLowerCase();
@@ -129,7 +136,7 @@ export async function executeCampaignPreview(params, context, {
   if (!auto && pricingSource === 'online' && !onlineBook) return review('没有可用于本次活动核算的腾讯核价表，请先同步。');
   let local;
   try {
-    local = fixed ? undefined : await loadPricing(onlineBook ? { book: onlineBook } : undefined);
+    local = fixed || published ? undefined : await loadPricing(onlineBook ? { book: onlineBook } : undefined);
   } catch (error) {
     if (!auto) throw error;
     data.issues.push('当前本地报价无法读取。');
@@ -161,7 +168,7 @@ export async function executeCampaignPreview(params, context, {
   if (!await api.permissions.contains({ origins: [temuOrigin + '/*'] }))
     return review('浏览器助手尚未获得 Temu 店铺访问权限。');
   await progress('核对 Temu 店铺和站点', { detail: country });
-  const seller = await openTemuTaskSession(session, { signal, keep: true }, context);
+  const seller = await openTemuTaskSession(session, { signal, keep: true, ...(published && { fresh: true }) }, context);
   let tab, keep = false;
   const created = [];
   const retained = [];
@@ -197,9 +204,53 @@ export async function executeCampaignPreview(params, context, {
       ...(fixed && { fullInventory: true, readOnlySuggestedPrices: true, site: country, skuPrefix: strategy.skuPrefix }),
       ...(auto && { parallelRead: true, windowId: seller.tab.windowId, skuPrefix: enrollmentPolicy?.skuPrefix,
         ...(referencePolicy && { workbookReference, preferWorkbook: isTemuCampaignGroup(country) }) }),
+      ...(published && { freshInventory: true, workbookReference: true, preferWorkbook: true }),
     });
     if (read.campaigns.some((item) => item.account !== seller.name))
       return review('活动目录的店铺与本轮核对的店铺不同。');
+    if (published) {
+      data.inventoryComplete = read.coverage?.products === true && read.inventory?.complete === true;
+      data.issues.push(...(read.issues || []).slice(0, 8).map(issue => shortText(issue)));
+      if (!data.inventoryComplete || !read.coverage?.catalog)
+        return review('未读全当前店铺的在售商品或活动，请重新核对。');
+      const active = scopeTemuCampaignProducts(read.products, country).filter(row => row.skuId && requiredProducts.includes(row.id));
+      const activeIds = new Set(active.map(row => row.id));
+      data.activeProductIds = spuIds.filter(id => activeIds.has(id));
+      if (!activeIds.size) return review('本批商品暂未核实为当前站点在售，请查看 Temu 发布审核状态。');
+      await progress('仅核算本批已发布商品', { tabId: tab.id, detail: `${activeIds.size}/${spuIds.length} 款在售` });
+      const excel = await prepareExcel({ tabId: tab.id, shopName: account, site, inventory: active,
+        policy: { kind: 'workbookReference', exactSpuQuotes: true, book: { quotes: publishedBook.quotes },
+          minimumSuggestedCny: minimumCny, marginPct: minMargin },
+        productIds: data.activeProductIds, campaigns: read.campaigns, signal, reportProgress });
+      data.officialTemplate = excel;
+      if (excel.issue) data.issues.push(shortText(excel.issue));
+      const url = campaignFormUrl(excel.url);
+      if (!url || excel.submitted !== false || !Number.isSafeInteger(excel.filledCount) || excel.filledCount < 1)
+        return review(excel.status === 'no-match' || excel.status === 'no-candidates'
+          ? '本批商品暂无通过 Temu 活动要求及核价底线的规格。' : 'Temu 未生成可核对的本批活动导入预览。');
+      if (!Array.isArray(excel.templateProductIds) || !Array.isArray(excel.eligibleProductIds))
+        return review('Temu 导入预览缺少本批商品编号。');
+      const templateIds = new Set(excel.templateProductIds);
+      const eligibleIds = new Set(excel.eligibleProductIds);
+      if (templateIds.size !== excel.templateProductIds.length || [...templateIds].some(id => !activeIds.has(id)) ||
+          eligibleIds.size !== excel.eligibleProductIds.length || !eligibleIds.size ||
+          [...eligibleIds].some(id => !templateIds.has(id))) return review('Temu 导入预览和本批商品范围不一致。');
+      const complete = excel.importStatus === 'validated' && Number.isSafeInteger(excel.importItemCount) &&
+        excel.importItemCount > 0 && excel.importItemCount <= excel.filledCount &&
+        excel.importAccepted === excel.importItemCount && excel.importRejected === 0 &&
+        Number.isFinite(excel.minimumPriceCny) && excel.minimumPriceCny >= minimumCny;
+      retained.push(tab);
+      data.forms = [{ name: 'Temu 本批商品活动报名', url, filledCount: excel.filledCount,
+        expectedCount: excel.filledCount, complete }];
+      data.filledSkuCount = excel.filledCount;
+      data.eligibleCampaignCount = excel.themes?.length || 0;
+      data.pendingFormCount = complete ? 0 : 1;
+      await api.tabs.update(tab.id, { active: true }).catch(() => {});
+      await api.windows.update(tab.windowId, { focused: true }).catch(() => {});
+      const message = complete ? `Temu 已校验通过 ${excel.importAccepted} 条报名项，活动尚未提交。`
+        : '已准备本批报名文件，Temu 导入校验待核对。';
+      return complete && activeIds.size === spuIds.length ? { status: 'completed', message, data } : review(message);
+    }
     await progress('按店铺策略筛选活动和商品', { tabId: tab.id,
       detail: `${read.campaigns.length} 个活动 · ${read.inventory?.productCount ?? read.products.length} 件商品` });
     const metrics = { inventorySource: read.inventory?.source, inventoryScannedAt: read.inventory?.scannedAt,

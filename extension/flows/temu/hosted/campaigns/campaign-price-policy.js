@@ -6,6 +6,10 @@ const roundup = value => Math.ceil(value * 100 - 1e-8) / 100;
 
 export function campaignPriceResolver(pricing, { reference = false } = {}) {
   const book = pricing?.book;
+  if (pricing?.exactSpuQuotes === true) {
+    const quotes = new Map(book.quotes.map(quote => [JSON.stringify([quote.identity, temuCampaignMarket(quote.country)]), quote]));
+    return (product, market) => quotes.get(JSON.stringify([product.id, temuCampaignMarket(market)])) || null;
+  }
   const rows = (book?.quotes || []).filter(row => row.currency === "CNY" &&
     validAmount(row.listing) && validAmount(row.floor) && row.floor <= row.listing);
   const exactMarketRows = new Map();
@@ -42,10 +46,14 @@ export function campaignPriceResolver(pricing, { reference = false } = {}) {
   };
 }
 
-export function workbookCampaignPriceFloor(quote, marginPct) {
+export function workbookCampaignPriceFloor(quote, marginPct, exactSpuQuote = false) {
   if (quote?.currency !== "CNY" || !validAmount(quote.floor) ||
       !Number.isFinite(marginPct) || marginPct < 0 || marginPct >= 100) return null;
   if (quote.provisional === true) return roundup(quote.floor);
+  if (exactSpuQuote) {
+    if (quote.activity != null && !validAmount(quote.activity) || quote.costAfterSales != null && !validAmount(quote.costAfterSales)) return null;
+    return roundup(Math.max(quote.floor, quote.activity ?? 0, (quote.costAfterSales ?? 0) / (1 - marginPct / 100)));
+  }
   if (!validAmount(quote.activity) || !validAmount(quote.costAfterSales)) return null;
   return roundup(Math.max(quote.floor, quote.activity, quote.costAfterSales / (1 - marginPct / 100)));
 }

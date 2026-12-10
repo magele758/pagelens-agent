@@ -4,8 +4,9 @@ import { executeTemuInventory } from './temu-inventory.js';
 
 const account = 'Sample shop';
 const snapshot = { account, complete: true, scannedAt: 1796236800000, total: 1, pages: 1, pageSize: 100,
-  products: [{ id: '1', skcId: '2', skuId: '3' }] };
-const incomplete = { account, complete: false, issues: ['等待 Temu 更新商品列表时超时。'] };
+  skcCount: 1, products: [{ id: '1', skcId: '2', skuId: '3', listed: true, country: '英国站' }] };
+const timeout = '等待 Temu 更新商品列表时超时。';
+const incomplete = { account, complete: false, pages: 4, pageSize: 500, total: 3800, skcCount: 2000, issues: [timeout] };
 const params = { platform: 'temu', shopName: account, inventoryWorkerMode: 'tabs', inventoryTabs: 1 };
 
 function fixture(results, saved = null) {
@@ -31,20 +32,157 @@ test('prefers 500 and tries exactly 100 once before returning a fresh successful
   assert.equal(receipt.data.pageSize, 100);
 });
 
+test('starts at 100 for a full cloud scan and publishes only a completed snapshot', async () => {
+  const { options, deps } = fixture([snapshot]);
+  const phases = [];
+  const receipt = await executeTemuInventory(params, {
+    uploadInventory: async ({ phase }) => {
+      phases.push(phase);
+      return { snapshotId: 'fixture-snapshot' };
+    },
+  }, deps);
+  assert.deepEqual(options.map(x => [x.preferPageSize, x.strictPageSize, x.expandVariants]), [[100, true, true]]);
+  assert.deepEqual(phases, ['begin', 'page', 'commit']);
+  assert.equal(receipt.data.catalogSnapshotId, 'fixture-snapshot');
+});
+
 test('shows the exact same-shop complete cache and timestamp after both reads fail', async () => {
   const { options, deps } = fixture([incomplete, incomplete], snapshot);
   const receipt = await executeTemuInventory(params, {}, deps);
   assert.equal(options.length, 2);
   assert.deepEqual(receipt.data, { platform: 'temu', inventoryScope: 'active', shopName: account, complete: true,
-    cached: true, cachedFallback: true, observedAt: snapshot.scannedAt, productCount: 1, skcCount: 1, skuCount: 1, total: 1 });
+    cached: true, cachedFallback: true, observedAt: snapshot.scannedAt, productCount: 1, skcCount: 1, skuCount: 1, total: 1,
+    issues: [timeout], stopReason: 'inventory-incomplete' });
+  assert.match(receipt.message, /更新商品列表时超时/);
 });
 
-test('an explicitly selected 100-row read goes directly to neutral empty when a matching cache does not exist', async () => {
+test('an explicitly selected 100-row read preserves verified partial counts and the actual read issue', async () => {
   const { options, deps } = fixture([incomplete], { ...snapshot, account: 'Another shop' });
   const receipt = await executeTemuInventory({ ...params, inventoryPageSize: 100 }, {}, deps);
   assert.deepEqual(options.map(x => x.preferPageSize), [100]);
-  assert.equal(receipt.message, '暂无可用商品数据。');
-  assert.equal(receipt.data.issues, undefined);
+  assert.equal(receipt.status, 'needs_review');
+  assert.equal(receipt.message, timeout);
+  assert.equal(receipt.data.pages, 4);
+  assert.equal(receipt.data.skcCount, 2000);
+  assert.equal(receipt.data.stopReason, 'inventory-incomplete');
+});
+
+test('steady viewport progress keeps the read alive for longer than 20 minutes', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { deps } = fixture([]);
+  const reported = [];
+  let clock = 0;
+  deps.now = () => clock;
+  deps.scan = async ({ onVerifiedSkcs, signal }) => {
+    for (const id of ['1', '2', '3', '4']) {
+      t.mock.timers.tick(8 * 60_000);
+      clock += 8 * 60_000;
+      signal.throwIfAborted();
+      await onVerifiedSkcs({ page: 1, tabId: 21, total: 100, pageSize: 100, skcs: new Set([id]) });
+    }
+    return snapshot;
+  };
+  const receipt = await executeTemuInventory(params, { reportProgress: frame => reported.push(frame) }, deps);
+  assert.equal(receipt.status, 'completed');
+  assert.deepEqual(reported.filter(frame => 'verifiedSkcCount' in frame).map(frame => frame.verifiedSkcCount), [1, 2, 3, 4]);
+});
+
+test('repeated rows do not postpone a no-progress stop', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { deps } = fixture([]);
+  deps.scan = async ({ onVerifiedSkcs, signal }) => {
+    const viewport = { page: 1, tabId: 21, total: 3800, pageSize: 100, skcs: new Set(['1']) };
+    await onVerifiedSkcs(viewport);
+    t.mock.timers.tick(9 * 60_000);
+    await onVerifiedSkcs(viewport);
+    t.mock.timers.tick(60_000);
+    signal.throwIfAborted();
+    return snapshot;
+  };
+  const receipt = await executeTemuInventory(params, {}, deps);
+  assert.equal(receipt.status, 'needs_review');
+  assert.equal(receipt.data.stopReason, 'no-progress');
+  assert.equal(receipt.data.skcCount, 1);
+  assert.equal(receipt.data.total, 3800);
+  assert.match(receipt.message, /连续 10 分钟/);
+});
+
+test('viewport telemetry is throttled and does not count repeated SKCs when page size falls back', async () => {
+  const { deps } = fixture([]);
+  const counts = [];
+  let clock = 0;
+  deps.now = () => clock;
+  deps.scan = async ({ onVerifiedSkcs, onProgress, preferPageSize }) => {
+    const viewport = { page: 1, tabId: 21, pageSize: preferPageSize, total: 5000 };
+    if (preferPageSize === 500) {
+      await onVerifiedSkcs({ ...viewport, skcs: new Set(['1', '2']) });
+      await onVerifiedSkcs({ ...viewport, skcs: new Set(['3']) });
+      await onProgress({ ...viewport, pages: 1 });
+      return incomplete;
+    }
+    clock += 10_000;
+    await onVerifiedSkcs({ ...viewport, skcs: new Set(['2', '3']) });
+    await onVerifiedSkcs({ ...viewport, skcs: new Set(['4']) });
+    return snapshot;
+  };
+  await executeTemuInventory(params, { reportProgress: frame => {
+    if ('verifiedSkcCount' in frame) counts.push(frame.verifiedSkcCount);
+  } }, deps);
+  assert.deepEqual(counts, [2, 3, 4]);
+});
+
+test('a progressing fallback may take over ten minutes to overtake the failed attempt', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { deps } = fixture([]);
+  const counts = [];
+  let clock = 0;
+  deps.now = () => clock;
+  deps.scan = async ({ onVerifiedSkcs, preferPageSize, signal }) => {
+    const viewport = { page: 1, tabId: 21, pageSize: preferPageSize, total: 5000 };
+    if (preferPageSize === 500) {
+      await onVerifiedSkcs({ ...viewport, skcs: new Set(['1', '2', '3']) });
+      return incomplete;
+    }
+    for (const id of ['1', '2', '3', '4']) {
+      t.mock.timers.tick(8 * 60_000);
+      clock += 8 * 60_000;
+      signal.throwIfAborted();
+      await onVerifiedSkcs({ ...viewport, skcs: new Set([id]) });
+    }
+    return snapshot;
+  };
+  const receipt = await executeTemuInventory(params, { reportProgress: frame => {
+    if ('verifiedSkcCount' in frame) counts.push(frame.verifiedSkcCount);
+  } }, deps);
+  assert.equal(receipt.status, 'completed');
+  assert.deepEqual(counts, [3, 4]);
+});
+
+test('a user stop remains cancellation and cleans up the worker tab', async () => {
+  const { deps } = fixture([]);
+  const controller = new AbortController();
+  const reason = new Error('fixture user stop');
+  const removed = [];
+  deps.api.tabs.remove = async id => removed.push(id);
+  deps.scan = async ({ signal }) => {
+    controller.abort(reason);
+    signal.throwIfAborted();
+  };
+  await assert.rejects(executeTemuInventory(params, { signal: controller.signal }, deps), error => error === reason);
+  assert.deepEqual(removed, [21]);
+});
+
+test('a sensitive snapshot error leaves a readable needs-review receipt without its private details', async () => {
+  const { deps } = fixture([snapshot]);
+  const receipt = await executeTemuInventory(params, {
+    uploadInventory: async () => { throw Error('数据库异常 https://example.test/?password=fixture'); },
+  }, deps);
+  assert.equal(receipt.status, 'needs_review');
+  assert.equal(receipt.data.complete, false);
+  assert.equal(receipt.data.catalogSnapshotId, undefined);
+  assert.equal(receipt.data.stopReason, 'snapshot-write-failed');
+  assert.match(receipt.message, /未同步到服务端清单/);
+  assert.doesNotMatch(JSON.stringify(receipt), /example\.test|password/);
 });
 
 test('stop after the first inventory page closes owned browser work and skips cache and upload', async () => {

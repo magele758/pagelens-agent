@@ -15,6 +15,11 @@ export async function declarationPage(command) {
     return null;
   };
   const normalizedShop = value => value.normalize('NFKC').replace(/\s+/gu, ' ').trim();
+  const scope = command.productScope;
+  if (scope !== undefined && (!command.expectedShop || typeof scope?.site !== 'string' || !scope.site.trim() ||
+      !Array.isArray(scope.productIds) || !scope.productIds.length || scope.productIds.length > 50 ||
+      new Set(scope.productIds).size !== scope.productIds.length || !scope.productIds.every(id => typeof id === 'string' && /^[1-9]\d{0,23}$/u.test(id)) ||
+      ['submit', 'abandon'].includes(command.kind))) return fail('本批核价仅允许核对指定商品和站点');
   const sameShop = () => {
     if (!command.expectedShop) return true;
     const header = nodes(document, '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]');
@@ -46,7 +51,7 @@ export async function declarationPage(command) {
     const match = /^[¥￥]?\s*(\d+(?:\.\d{1,2})?)\s*(?:元)?$/.exec(text(node));
     return match ? Number(match[1]) : null;
   };
-  const siteKey = site => norm(site.normalize('NFKC')).replace(/站$/u, '');
+  const siteKey = site => norm(site.normalize('NFKC')).replace(/站点?$/u, '');
   const pendingPriceKey = (skcId, site) => JSON.stringify([skcId, siteKey(site)]);
   const priceStatus = '[class*="site-supplier-price_status__"]';
   function sourcePrices(table) {
@@ -101,9 +106,27 @@ export async function declarationPage(command) {
     const complete = skuKeys.size > 0 && [...skuKeys.values()].every(skcId => verified.has(skcId));
     return { pending, complete, source };
   }
+  const checked = node => node.getAttribute('data-checked') === 'true';
+  const checkboxesForProducts = (table, evidence) => {
+    const checkbox = 'label[data-testid="beast-core-checkbox"]';
+    const headings = [...table.tHead.rows[0].cells].map(cell => norm(text(cell)));
+    const productColumn = headings.indexOf('商品信息');
+    const controls = new Map();
+    for (const line of expand(table)) {
+      const productId = text(line[productColumn]).match(/SPU[：:]\s*(\d+)/u)?.[1];
+      const control = only(nodes(line[0], checkbox));
+      if (!productId || !control || !['true', 'false'].includes(control.getAttribute('data-checked')) ||
+          controls.has(control) && controls.get(control) !== productId) return null;
+      controls.set(control, productId);
+    }
+    if (!controls.size || nodes(table.root, 'tbody ' + checkbox).some(control => !controls.has(control))) return null;
+    const pending = new Set([...evidence.source].filter(([skcId]) => evidence.pending.has(pendingPriceKey(skcId, scope.site)))
+      .map(([, row]) => row.productId));
+    return { controls, wanted: new Set([...controls].filter(([, id]) => pending.has(id) && scope.productIds.includes(id)).map(([control]) => control)) };
+  };
   const opened = () => ({ ok: true, drawer: !!drawer() });
   if (command.kind === 'open') {
-    if (drawer()) return filterReady() ? opened() : fail('已打开抽屉的筛选状态无法核实');
+    if (drawer()) return !scope && filterReady() ? opened() : fail('已打开抽屉的筛选状态无法核实');
     if (drawers().length) return fail('请核对已打开的其他抽屉');
     const dialog = nodes(document, '[role="dialog"],[data-testid="beast-core-modal-container"]').at(-1);
     if (dialog) {
@@ -137,7 +160,8 @@ export async function declarationPage(command) {
         emptySince = undefined;
         return null;
       }
-      if (sourcePrices(t)?.complete) return { t };
+      const evidence = sourcePrices(t);
+      if (evidence?.complete) return { t, evidence };
       const businessRows = nodes(t.widget, 'tbody tr').some(row => row.cells.length > 1 && !!text(row));
       const emptyMessage = nodes(t.widget, 'div,span,td').some(node => emptyText.test(text(node)));
       if (!businessRows && emptyMessage) {
@@ -148,18 +172,36 @@ export async function declarationPage(command) {
     }, 10500);
     if (ready?.empty) return { ok: true, empty: true };
     if (!ready) return fail('未核对到只含待卖家确认的商品表');
-    const selectAll = only(nodes(ready.t.tHead, 'label[data-testid="beast-core-checkbox"]'));
-    if (!selectAll) return fail('未找到商品列表全选框');
-    if (selectAll.getAttribute('data-checked') !== 'true') selectAll.click();
+    let selectionReady;
+    let productIds;
+    if (scope) {
+      const target = checkboxesForProducts(ready.t, ready.evidence);
+      if (!target || [...target.controls.keys()].some(checked)) return fail('无法核对本批开始前的商品选择');
+      if (!target.wanted.size) return { ok: true, empty: true };
+      for (const control of target.wanted) {
+        if (!sameShop() || !control.isConnected || control.closest('[disabled],[aria-disabled="true"]'))
+          return fail('本批商品选择控件已变化');
+        control.click();
+        if (!await poll(() => control.isConnected && checked(control))) return fail('未核实本批商品已选中');
+      }
+      selectionReady = () => sameShop() && filterReady() && [...target.controls]
+        .every(([control]) => control.isConnected && checked(control) === target.wanted.has(control));
+      productIds = [...new Set([...target.wanted].map(control => target.controls.get(control)))];
+    } else {
+      const selectAll = only(nodes(ready.t.tHead, 'label[data-testid="beast-core-checkbox"]'));
+      if (!selectAll) return fail('未找到商品列表全选框');
+      if (!checked(selectAll)) selectAll.click();
+      selectionReady = () => checked(selectAll);
+    }
     const batch = await poll(() => only(nodes(document, 'button').filter(b => text(b) === '批量管理申报价' && !b.disabled)));
-    if (!batch || selectAll.getAttribute('data-checked') !== 'true') return fail('未核实当前页全选');
+    if (!batch || !selectionReady()) return fail('未核实当前页的商品选择');
     batch.click();
     batch.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
     const entry = await poll(() => only(nodes(document, 'li,span,a,div').filter(n =>
       !n.closest('table,button') && direct(n) === '查看并确认申报价格' && !n.closest('[aria-disabled="true"],[data-disabled="true"]'))));
-    if (!entry) return fail('未找到批量查看并确认申报价格菜单');
+    if (!entry || scope && !selectionReady()) return fail('未找到与商品范围匹配的批量查看并确认申报价格菜单');
     entry.click();
-    return await poll(drawer, 6000) ? opened() : fail('批量核价抽屉未打开');
+    return await poll(drawer, 6000) ? { ...opened(), ...(scope && { productIds }) } : fail('批量核价抽屉未打开');
   }
   if (!drawer() || !filterReady()) return fail('抽屉或状态筛选已发生变化');
   const table = await poll(priceTable);
@@ -219,6 +261,9 @@ export async function declarationPage(command) {
   const available=[...groups.values()].filter(g=>!g.invalid);
   const expected = Number(headers[ix.skc].match(/[（(](\d+)[）)]/)?.[1]);
   if (!groups.size || !Number.isInteger(expected) || expected!==groups.size) return fail('抽屉行数与 SKC 数不一致，请核对价格表');
+  if (scope && (available.length !== groups.size || available.some(({ data }) =>
+    !scope.productIds.includes(data.productId) || siteKey(data.country) !== siteKey(scope.site))))
+    return fail('核价抽屉含其他商品、站点或无法核对的报价');
   if (command.kind === 'read') return { ok: true, rows: available.map(group => group.data), ambiguous: groups.size - available.length };
 
   const operationNames = { adjust: '重新调整报价', abandon: '放弃调整报价' };

@@ -1,5 +1,12 @@
+import { createTemuCredentialVault } from './temu-credential-vault.js';
+
 export const TEMU_LOGIN_ACCESS = Object.freeze({
-  origins: Object.freeze(['https://agentseller.temu.com/*', 'https://seller.kuajingmaihuo.com/*']),
+  origins: Object.freeze([
+    'https://agentseller.temu.com/*',
+    'https://agentseller-eu.temu.com/*',
+    'https://agentseller-us.temu.com/*',
+    'https://seller.kuajingmaihuo.com/*',
+  ]),
   permissions: Object.freeze(['webNavigation']),
 });
 
@@ -23,7 +30,11 @@ function requestOwner(sender, config) {
   };
 }
 
-export function installTemuLoginPermissionFlow(api, resume) {
+const credentialScope = (owner, accountId) => JSON.stringify([
+  owner.page, owner.tabId, owner.documentId, owner.deviceId, owner.base, owner.workbenchUrl, accountId,
+]);
+
+export function installTemuLoginPermissionFlow(api, resume, { vault = createTemuCredentialVault() } = {}) {
   const storage = api.storage.session;
   const guideUrl = nonce => api.runtime.getURL(guidePath) + '#' + nonce;
   let operations = Promise.resolve();
@@ -59,21 +70,30 @@ export function installTemuLoginPermissionFlow(api, resume) {
   function open({ payload, sender, config }) {
     return serialize(async () => {
       const owner = requestOwner(sender, config);
+      const { identifier, countryCode, password } = payload;
+      const credentials = identifier && countryCode && password && { identifier, countryCode, password };
+      const sealLogin = nonce => credentials && vault.seal(credentialScope(owner, payload.id), nonce, credentials);
       const rows = await requests();
       try {
         const existing = await findGuide(rows, owner);
         if (existing && existing.request.accountId === payload.id) {
+          if (credentials) {
+            const sealedLogin = await sealLogin(existing.request.nonce);
+            await storage.set({ [guideState]: rows.map(row => row === existing.request ? { ...row, sealedLogin } : row) });
+          }
           await focus(existing.tab);
           return true;
         }
         const sourceTab = await api.tabs.get(owner.tabId);
         if (!sourceTab || sourceTab.incognito) throw guideError('platform-account-window');
         const nonce = crypto.randomUUID();
+        const sealedLogin = await sealLogin(nonce);
         const tab = await api.tabs.create({ url: guideUrl(nonce), openerTabId: owner.tabId, active: true,
           ...(Number.isInteger(sourceTab.windowId) && { windowId: sourceTab.windowId }) });
         if (!Number.isInteger(tab?.id)) throw guideError('platform-account-window');
         const kept = rows.filter(row => row.owner.tabId !== owner.tabId);
-        const request = { nonce, owner, accountId: payload.id, guideTabId: tab.id, expiresAt: Date.now() + guideLifetime };
+        const request = { nonce, owner, accountId: payload.id, guideTabId: tab.id, expiresAt: Date.now() + guideLifetime,
+          ...(sealedLogin && { sealedLogin }) };
         try {
           await storage.set({ [guideState]: [...kept, request] });
         } catch (error) {
@@ -120,7 +140,10 @@ export function installTemuLoginPermissionFlow(api, resume) {
     });
     if (message.action !== 'complete') return;
     const { page, tabId, documentId, deviceId, base, workbenchUrl } = request.owner;
-    await resume({ id: request.accountId, platformId: 'temu' },
+    const credentials = request.sealedLogin && await vault.open(
+      credentialScope(request.owner, request.accountId), request.nonce, request.sealedLogin);
+    if (request.sealedLogin && !credentials) throw guideError('platform-account-credentials');
+    await resume({ ...credentials, id: request.accountId, platformId: 'temu' },
       { page: new URL(page), tabId, documentId }, { deviceId, base, workbenchUrl });
   }
 

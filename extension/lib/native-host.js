@@ -55,32 +55,43 @@ export async function pingNativeHost(options) {
 let directorySelection;
 
 export function chooseNativeProductDirectory() {
-  directorySelection ??= requestDirectorySelection().finally(() => { directorySelection = undefined; });
+  directorySelection ??= requestDirectorySelection({ op: "chooseProductDirectory" })
+    .finally(() => { directorySelection = undefined; });
   return directorySelection;
 }
 
-async function requestDirectorySelection() {
+export function nativeMarketOutputDirectory({ choose = false, signal } = {}) {
+  return choose
+    ? requestDirectorySelection({ op: "marketOutputDirectory", mode: "choose" }, signal)
+    : nativeSend({ op: "marketOutputDirectory", mode: "default" }, { interactive: false });
+}
+
+async function requestDirectorySelection(message, signal) {
   const denied = await requireOptionalFeature("nativeMessaging", { interactive: false });
   if (denied) return { ok: false, error: denied };
+  if (signal?.aborted) return { ok: true, cancelled: true };
   try {
     const port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
     return await new Promise(resolve => {
       const timer = setTimeout(() => finish({ ok: false, error: "目录选择已超时，请重新选择。" }), 125_000);
       let completed = false;
+      const cancel = () => finish({ ok: true, cancelled: true });
       function finish(result) {
         if (completed) return;
         completed = true;
         clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
         resolve(result);
         port.disconnect();
       }
+      signal?.addEventListener("abort", cancel, { once: true });
       port.onMessage.addListener(finish);
       port.onDisconnect.addListener(() => finish({
         ok: false,
         error: describeNativeError(chrome.runtime.lastError, chrome.runtime.id),
       }));
       try {
-        port.postMessage({ op: "chooseProductDirectory" });
+        port.postMessage(message);
       } catch (error) {
         finish({ ok: false, error: describeNativeError(error, chrome.runtime.id) });
       }

@@ -39,13 +39,18 @@ export function quoteLookupRows(rows) {
 
 // Pricing is prepared for review by default. A live run requires its own approval and a verified shop.
 export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowId, expectedShop, site, signal, api = chrome,
-  executionMode = 'demo', approvedSubmission = false } = {}) {
+  executionMode = 'demo', approvedSubmission = false, productIds } = {}) {
   if (typeof getQuote !== 'function') throw Error('报价表尚未配置');
   if (!(cents(decrement) > 0)) throw Error('降价金额必须为正数，最多两位小数');
   if (!['demo', 'live'].includes(executionMode)) throw Error('核价运行模式无效');
   if (executionMode === 'live' && (approvedSubmission !== true || typeof expectedShop !== 'string' || !expectedShop.trim()))
     throw Error('正式提交报价须确认本次操作和目标店铺');
-  const tabs = await api.tabs.query({ url: url + '*', ...(Number.isInteger(windowId) && { windowId }) });
+  const scoped = productIds !== undefined;
+  if (scoped && (executionMode !== 'demo' || approvedSubmission || !expectedShop || !site || !Array.isArray(productIds) ||
+      !productIds.length || productIds.length > 50 || new Set(productIds).size !== productIds.length ||
+      !productIds.every(id => typeof id === 'string' && /^[1-9]\d{0,23}$/u.test(id)))) throw Error('请核对本批核价商品和站点');
+  let productScope = scoped ? { productIds, site } : undefined;
+  const tabs = scoped ? [] : await api.tabs.query({ url: url + '*', ...(Number.isInteger(windowId) && { windowId }) });
   const matches = tabs.filter(t => t.url && new URL(t.url).origin + new URL(t.url).pathname === url);
   const old = matches.find(t => t.active) || matches.at(-1);
   const tab = old ? await api.tabs.update(old.id, { active: true }) :
@@ -60,7 +65,7 @@ export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowI
   const run = async command => {
     signal?.throwIfAborted();
     const target = documentId ? { tabId: tab.id, documentIds: [documentId] } : { tabId: tab.id, frameIds: [0] };
-    const [response] = await api.scripting.executeScript({ target, func: declarationPage, args: [{ ...command, expectedShop }] });
+    const [response] = await api.scripting.executeScript({ target, func: declarationPage, args: [{ ...command, expectedShop, productScope }] });
     if (!response?.result || documentId && response.documentId !== documentId) return { ok: false, reason: '原核价文档已离开' };
     documentId ||= response.documentId;
     return response.result;
@@ -96,9 +101,18 @@ export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowI
     if (!opened.ok) return pause(opened.reason);
     result.drawerOpen = opened.drawer === true;
     if (opened.empty) return { ...result, status: 'empty' };
+    if (scoped) {
+      const selected = opened.productIds;
+      if (!Array.isArray(selected) || !selected.length || selected.some(id => !productIds.includes(id)) ||
+          new Set(selected).size !== selected.length) return pause('抽屉未核实本批选中的商品');
+      productScope = { productIds: selected, site };
+    }
     let snapshot = await run({ kind: 'read' });
     if (snapshot.retryCurrency) snapshot = await run({ kind: 'read' });
     if (!snapshot.ok || snapshot.retryCurrency || !Array.isArray(snapshot.rows)) return pause(snapshot.reason || '人民币币种未确认');
+    if (scoped && (snapshot.ambiguous || snapshot.rows.some(row => !productScope.productIds.includes(row.productId) ||
+      countryName(row.country) !== countryName(site) || row.currency !== 'CNY')))
+      return pause('核价抽屉与本批商品、站点或币种不一致');
     result.total = snapshot.rows.length + snapshot.ambiguous;
     result.skipped = snapshot.ambiguous;
     const lookupRows = quoteLookupRows(snapshot.rows);
@@ -107,7 +121,7 @@ export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowI
       const plan = site && countryName(site) !== countryName(row.country)
         ? { status: 'skipped', reason: '不属于本次指定的经营站点' }
         : planTemuDeclaration(row, await getQuote(lookupRows[index]), decrement);
-      if (plan.status === 'skipped' || (executionMode === 'live' && plan.floorSource === 'demo')) {
+      if (plan.status === 'skipped' || scoped && plan.status === 'abandon' || (executionMode === 'live' && plan.floorSource === 'demo')) {
         result.skipped++;
         result.rows.push({ ...row, status: 'skipped', reason: plan.reason || '提交前需核实同款同站点的正式底价' });
         continue;

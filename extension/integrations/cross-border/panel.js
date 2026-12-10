@@ -4,11 +4,13 @@ import { normalizeMediaOrigins } from './media.js';
 import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
 import { usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
 
-const sellerOrigins = {
+const accessOrigins = {
   fangguo: ['https://fangguo.com/*'],
   temu: ['https://agentseller-eu.temu.com/*'],
+  'temu-market': ['https://www.temu.com/*', 'https://temu.com/*'],
   shopee: ['https://seller.shopee.cn/*'],
   tencent: ['https://docs.qq.com/*'],
+  feishu: ['https://*.feishu.cn/*'],
 };
 
 const stateLabel = {
@@ -82,9 +84,10 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
         const platform = button.dataset.crossBorderAccess;
         const access = platform === 'native'
           ? { permissions: ['nativeMessaging'] }
-          : { origins: sellerOrigins[platform] };
+          : { origins: accessOrigins[platform] };
         const granted = await api.permissions.request(access);
-        get('access-status').textContent = granted ? '已允许 ' + button.textContent : '该权限尚未授予。';
+        const success = platform === 'temu-market' ? 'Temu 选品访问已允许。' : '已允许 ' + button.textContent;
+        get('access-status').textContent = granted ? success : '该权限尚未授予。';
       } catch (error) { get('access-status').textContent = error.message; }
     });
   }

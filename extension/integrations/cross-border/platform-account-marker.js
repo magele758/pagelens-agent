@@ -8,10 +8,63 @@
 
   const currentDocument = document;
   const current = () => document === currentDocument && location.origin === origin && location.pathname === pathname;
-  const workerRoutes = ['workbench-pair', 'pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'device-scope'];
+  const workerRoutes = ['workbench-pair', 'pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'shop-ops-sync', 'device-scope'];
   const workerRequests = new Map();
   const mediaMaxBytes = 8 * 1024 * 1024;
   const mediaFrame = /^[A-Za-z0-9_-]{43}\n\{"index":(?:[0-9]|1[0-9]|2[0-3])\}$/u;
+  const workbookSourceFields = {
+    shops: [], list: ['shopId'], save: ['shopId', 'kind', 'url'], remove: ['shopId', 'sourceId'],
+    read: ['shopId', 'sourceId', 'sessionId'], 'association-originals': ['shopId', 'sessionId'],
+    'preview-association': ['shopId', 'sessionId', 'catalog', 'pricing'],
+    'bind-base': ['shopId', 'previewId', 'style'], 'bound-base': ['shopId'],
+    'base-asset': ['shopId', 'sessionId', 'purpose'],
+  };
+  const pricingProfileFields = {
+    list: [], 'list-platform': [], 'register-current': ['shopId', 'shopName', 'sourceUrl'],
+    read: ['shopId', 'shopName'], product: ['shopId', 'shopName', 'identityType', 'identity'],
+    save: ['shopId', 'shopName', 'revision', 'sourceUrl', 'decrement', 'workbookMinimumCny'],
+    sync: ['shopId', 'shopName', 'revision', 'syncSource'], status: ['shopId', 'shopName'],
+    extract: ['shopId', 'shopName', 'revision'],
+  };
+  const hasFields = (input, fields) => Object.keys(input).length === fields.length && fields.every(field => Object.hasOwn(input, field));
+  const workbookReferenceShape = input => input && typeof input === 'object' && !Array.isArray(input) &&
+    hasFields(input, [...(Object.hasOwn(input, 'file')
+      ? ['file', ...(Object.hasOwn(input, 'sourceId') ? ['sourceId'] : [])] : ['taskId', 'sourceId']),
+    ...(Object.hasOwn(input, 'sheet') ? ['sheet'] : [])]);
+
+  function isAllowedShopPricingFrame(body) {
+    // The worker checks field values before dispatch. The isolated receiver only forwards these operations.
+    if (typeof body !== 'string' || body.length > 4096 || !/^[A-Za-z0-9_-]{43}\n/u.test(body)) return false;
+    try {
+      const input = JSON.parse(body.slice(44));
+      if (input?.action === 'launch-temu-operations-probe') return Object.keys(input).length === 2 &&
+        typeof input.sessionId === 'string' && /^[A-Za-z0-9._:-]{1,192}$/u.test(input.sessionId);
+      if (input?.action === 'launch-pod-shop-probe') return hasFields(input,
+        ['action', 'shopId', 'shopName', 'site', 'sessionId', 'productIds', 'minimumCny', 'workbookProduct',
+          ...(Object.hasOwn(input, 'browserDrafts') ? ['browserDrafts'] : [])]);
+      if (input?.action === 'resume-pod-listing') return hasFields(input,
+        ['action', 'sessionId', 'draftId', 'priceCny', 'quantity', 'followupNotBefore',
+          ...(Object.hasOwn(input, 'recovery') ? ['recovery', 'recoveryTaskId'] : [])]);
+      if (Object.hasOwn(pricingProfileFields, input?.action)) {
+        const allowed = pricingProfileFields[input.action];
+        return Object.keys(input).every(field => field === 'action' || allowed.includes(field)) &&
+          (!allowed.includes('shopId') || typeof input.shopId === 'string' && /^[1-9][0-9]{0,23}$/u.test(input.shopId));
+      }
+      if (input?.action !== 'workbook-sources' || typeof input.operation !== 'string' ||
+          !Object.hasOwn(workbookSourceFields, input.operation)) return false;
+      if (input.operation === 'read' && Object.hasOwn(input, 'sheet')) return typeof input.sheet === 'string' &&
+        input.sheet.length <= 120 && Boolean(input.sheet.trim()) && !/[\u0000-\u001f\u007f]/u.test(input.sheet) &&
+        hasFields(input, ['action', 'operation', ...workbookSourceFields.read, 'sheet']);
+      if (input.operation === 'preview-association') return workbookReferenceShape(input.catalog) && workbookReferenceShape(input.pricing) &&
+        hasFields(input, ['action', 'operation', ...workbookSourceFields[input.operation], ...(Object.hasOwn(input, 'style') ? ['style'] : [])]);
+      if (input.operation === 'base-asset') return hasFields(input, ['action', 'operation', ...workbookSourceFields[input.operation],
+        ...(Object.hasOwn(input, 'style') ? ['style'] : []), ...(Object.hasOwn(input, 'sheet') ? ['sheet', 'cell'] : [])]);
+      return hasFields(input, ['action', 'operation', ...workbookSourceFields[input.operation]]);
+    } catch {
+      return false;
+    }
+  }
+
   function identify() {
     const values = document.cookie.split(';').map(item => item.trim()).filter(item => item.startsWith('identify='));
     if (!values.length) return '0';
@@ -101,7 +154,9 @@
       typeof message.body === 'string' && mediaFrame.test(message.body) && message.timeout <= 20000;
     const taskCenter = message.route === 'task-center' && message.contentType === 'application/x-kj-worker+json' &&
       typeof message.body === 'string' && message.body.length <= 4096;
-    if (workerRequests.has(message.requestId) || (!workerRoutes.includes(message.route) && !taskCenter && !media) ||
+    const shopPricing = message.route === 'shop-pricing' && message.contentType === 'application/x-kj-worker+json' &&
+      isAllowedShopPricingFrame(message.body);
+    if (workerRequests.has(message.requestId) || (!workerRoutes.includes(message.route) && !taskCenter && !shopPricing && !media) ||
         !['application/json', 'application/x-kj-worker+json'].includes(message.contentType) ||
         (message.route === 'workbench-pair' && message.contentType !== 'application/json') ||
         typeof message.body !== 'string' || message.body.length > 512 * 1024 ||
@@ -114,6 +169,7 @@
   marker.name = 'pagelens-cross-border-extension';
   marker.content = chrome.runtime.id;
   marker.dataset.workbenchConnect = '1';
+  marker.dataset.existingAccountLogin = '1';
   document.head.append(marker);
   void chrome.runtime.sendMessage({ type: 'pl.crossBorder.workbench-ready' }).catch(() => {});
 })();

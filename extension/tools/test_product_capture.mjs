@@ -25,9 +25,11 @@ test("only exposes capabilities that match each site's surface and current route
   assert.deepEqual(featureIds("https://shopee.sg/product/1/2"), []);
   assert.deepEqual(featureIds("https://seller.shopee.cn.evil.test/portal/marketing"), []);
   for (const url of ["https://www.temu.com/", "https://agentseller.temu.com/goods/edit?goods_id=123",
-    "https://agentseller-us.temu.com/", "https://www.amazon.com/s?k=gloves", "https://erp.zhfulfill.com/#/catalog"]) {
+    "https://agentseller-us.temu.com/goods/edit?goods_id=123", "https://www.amazon.com/s?k=gloves", "https://erp.zhfulfill.com/#/catalog"]) {
     assert.deepEqual(featureIds(url), [], url);
   }
+  assert.deepEqual(featureIds("https://agentseller-us.temu.com/"), ["daily-operations"]);
+  assert.deepEqual(featureIds("https://agentseller-eu.temu.com/"), ["daily-operations"]);
   assert.equal(identifyWorkflowPage("https://agentseller.temu.com/").surface, "seller");
   assert.equal(identifyWorkflowPage("https://www.temu.com/").surface, "retail");
   assert.deepEqual(featureIds("https://agentseller.temu.com/goods/list"), ["temu-product-listing", "temu-product-data"]);

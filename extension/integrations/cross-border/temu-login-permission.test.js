@@ -31,7 +31,12 @@ function fixture(resume) {
     permissions: {
       async contains(access) {
         assert.deepEqual(access, {
-          origins: ['https://agentseller.temu.com/*', 'https://seller.kuajingmaihuo.com/*'],
+          origins: [
+            'https://agentseller.temu.com/*',
+            'https://agentseller-eu.temu.com/*',
+            'https://agentseller-us.temu.com/*',
+            'https://seller.kuajingmaihuo.com/*',
+          ],
           permissions: ['webNavigation'],
         });
         return allowed;
