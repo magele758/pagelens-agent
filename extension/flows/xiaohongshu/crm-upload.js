@@ -420,6 +420,34 @@ function responsePayload(json) {
   if (data && typeof data === "object" && !Array.isArray(data)) return { ...json, ...data };
   return json;
 }
+function normalizeCrmIdentity(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+  const tenantId = String(json.tenantId ?? "").trim();
+  const userId = String(json.userId ?? "").trim();
+  const identify = String(json.identify ?? "").trim();
+  const edition = String(json.clientType ?? json.edition ?? json.clientTypeBucket ?? "").trim();
+  if (!tenantId && !userId) return null;
+  return { tenantId, userId, identify, edition };
+}
+
+/** 回读网关身份（租户/用户/个人企业），让用户能核对数据落在哪个 CRM 账号。best-effort，失败不影响上传。 */
+async function fetchCrmIdentity({ baseUrl, fetchFn }) {
+  try {
+    const init = {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: { Accept: "application/json" },
+    };
+    if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(5000);
+    const response = await fetchFn(`${baseUrl}/api/identity`, init);
+    if (!response?.ok) return null;
+    return normalizeCrmIdentity(await response.json().catch(() => null));
+  } catch {
+    return null;
+  }
+}
 
 function textMessage(json, text, fallback) {
   const candidates = [json?.message, json?.error, json?.reason];
@@ -544,6 +572,7 @@ export async function uploadXhsLeadsToCrm({
   requestPermission,
   signal,
   deviceId,
+  resolveIdentity = false,
 } = {}) {
   if (signal?.aborted) return aborted();
   const explicit = normalizeCrmBaseUrl(baseUrl);
@@ -577,13 +606,15 @@ export async function uploadXhsLeadsToCrm({
   if (typeof fetchFn !== "function") {
     return fail("network", "网络异常，无法连接 CRM。", { baseUrl: cleanBase, crmUrl });
   }
+  const identity = resolveIdentity ? await fetchCrmIdentity({ baseUrl: cleanBase, fetchFn }) : null;
+  const meta = { crmUrl, baseUrl: cleanBase, ...selection, identity };
   const resolvedDeviceId = String(deviceId || flowReleaseStatus?.deviceId || "").trim();
   const pairs = selection.leads.map((lead, index) => ({ lead, index: selection.indices[index] }));
   const batches = slicePairs(pairs, MAX_CRM_IMPORT_BATCH);
   const parts = [];
 
   for (const batch of batches) {
-    if (signal?.aborted) return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
+    if (signal?.aborted) return aborted(partialReceipt(parts, meta));
     const payload = buildCrmImportPayload({
       report,
       leads: batch.map(item => item.lead),
@@ -607,23 +638,23 @@ export async function uploadXhsLeadsToCrm({
       response = await fetchFn(`${cleanBase}${CRM_IMPORT_PATH}`, init);
     } catch (error) {
       if (error?.name === "AbortError" || signal?.aborted) {
-        return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
+        return aborted(partialReceipt(parts, meta));
       }
       return fail("network", error?.message || "网络异常，无法连接 CRM。", {
         baseUrl: cleanBase,
         crmUrl,
-        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+        ...partialReceipt(parts, meta),
       });
     }
     const status = Number(response?.status);
     const { text, json } = await readBody(response);
-    if (signal?.aborted) return aborted(partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }));
+    if (signal?.aborted) return aborted(partialReceipt(parts, meta));
     if (status === 401 || status === 403) {
       return fail("auth_required", textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。"), {
         status,
         crmUrl,
         baseUrl: cleanBase,
-        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+        ...partialReceipt(parts, meta),
       });
     }
     if (isCloudOnly(status, json, text)) {
@@ -631,7 +662,7 @@ export async function uploadXhsLeadsToCrm({
         status,
         crmUrl,
         baseUrl: cleanBase,
-        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+        ...partialReceipt(parts, meta),
       });
     }
     if (!response?.ok) {
@@ -639,7 +670,7 @@ export async function uploadXhsLeadsToCrm({
         status,
         crmUrl,
         baseUrl: cleanBase,
-        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+        ...partialReceipt(parts, meta),
       });
     }
     if (!json || typeof json !== "object" || Array.isArray(json)) {
@@ -647,7 +678,7 @@ export async function uploadXhsLeadsToCrm({
         status,
         crmUrl,
         baseUrl: cleanBase,
-        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+        ...partialReceipt(parts, meta),
       });
     }
     if (json.ok === false) {
@@ -655,7 +686,7 @@ export async function uploadXhsLeadsToCrm({
         status,
         crmUrl,
         baseUrl: cleanBase,
-        ...partialReceipt(parts, { crmUrl, baseUrl: cleanBase, ...selection }),
+        ...partialReceipt(parts, meta),
       });
     }
     const body = responsePayload(json);
@@ -676,6 +707,7 @@ export async function uploadXhsLeadsToCrm({
     baseUrl: cleanBase,
     mode: selection.mode,
     skippedIrrelevant: selection.skippedIrrelevant,
+    identity,
   });
 }
 
@@ -712,5 +744,6 @@ function mergeReceipt(parts, meta) {
     baseUrl: meta.baseUrl,
     mode: meta.mode,
     skippedIrrelevant: meta.skippedIrrelevant,
+    identity: meta.identity,
   };
 }

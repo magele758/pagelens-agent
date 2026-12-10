@@ -657,6 +657,28 @@ test("successful CRM upload writes the synced badge and persists the report", as
   assert.equal(byId("upload-crm").disabled, false);
 });
 
+test("CRM upload summary shows which account received the data", async t => {
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({
+    storage: memoryStorage(),
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async () => ({
+      ok: true,
+      created: 2,
+      updated: 0,
+      syncedIndices: [0, 1],
+      items: [],
+      identity: { tenantId: "zhizaoye", userId: "2816446863325978743", identify: "1", edition: "0" },
+      crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+      baseUrl: "http://127.0.0.1:8811",
+    }),
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /已上传 2 位用户到 CRM/u));
+  assert.match(byId("status").textContent, /CRM 账号：zhizaoye · …8743（企业）/u);
+});
+
 test("expands the CRM address form when unset, then uploads after the address is saved", async t => {
   const { byId } = mount(t);
   const storage = memoryStorage();
