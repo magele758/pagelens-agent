@@ -505,7 +505,7 @@ export function createTemuListingToolCaller({
           if (!ownership.ok) return ownership;
           const selectedFiles = await selectMaterialFiles(ownership, [path], baseline);
           if (!selectedFiles.ok) return selectedFiles;
-          const previous = snapshot.knownMedia || [];
+          const previous = (snapshot.knownMedia || []).filter(card => card.filename === filename);
           let settled = await media("settle-upload", { filenames: [filename], name: filename, previous, baseline,
             localFilename, uploadToken, previouslySelected, duplicateOnly: Boolean(existingSource) });
           if (existingSource && settled.ok) {

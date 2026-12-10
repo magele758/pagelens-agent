@@ -181,7 +181,7 @@ test("keeps five work windows visible, reuses them across page ranges and closes
   assert.equal(result.visibleWorkers, 5);
   assert.equal(fixture.peakWindows(), 5);
   assert.deepEqual(fixture.createdWindows.map(({ left, top, width, height }) => [left, top, width, height]),
-    [[640, 100, 600, 500], [1240, 100, 600, 500], [40, 600, 600, 500], [640, 600, 600, 500]]);
+    [[130, 135, 1440, 860], [220, 170, 1440, 860], [310, 205, 1440, 860], [400, 240, 1440, 860]]);
   for (const window of fixture.createdWindows) {
     assert.equal(window.url, targetUrl);
     assert.equal(window.type, "normal");

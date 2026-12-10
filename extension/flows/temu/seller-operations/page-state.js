@@ -285,16 +285,20 @@ export function operateTemuSellerData({
   const isTableAreaLoading = (scopeRoot = main, tableNode = null) => {
     const tableWrap = tableNode?.closest?.("[class*='TB_'],[class*='table' i],[data-testid*='table' i]") || null;
     const roots = tableWrap && tableWrap !== scopeRoot ? [tableWrap, scopeRoot] : [scopeRoot];
+    const mainRect = main?.getBoundingClientRect?.();
+    const hasLayout = Boolean(mainRect && (mainRect.width > 0 || mainRect.height > 0));
     for (const root of roots) {
       if (!root) continue;
       if (root.matches?.(busySelector) && rendered(root)) return true;
       const loaders = root.querySelectorAll(busySelector);
       for (const el of loaders) {
         if (!rendered(el)) continue;
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) continue;
-        // Skip tiny button-inline spinners unrelated to the product table area.
-        if (el.closest("button,[role='button']") && rect.width <= 28 && rect.height <= 28) continue;
+        if (hasLayout) {
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          // Skip tiny button-inline spinners unrelated to the product table area.
+          if (el.closest("button,[role='button']") && rect.width <= 28 && rect.height <= 28) continue;
+        }
         return true;
       }
     }

@@ -70,14 +70,6 @@ export function platformAccountContentSender(sender, extensionId) {
   return extensionId && sender?.id === extensionId ? readWorkbenchSender(sender) : null;
 }
 
-export function platformAccountSender(sender) {
-  return sender?.id ? null : readWorkbenchSender(sender);
-}
-
-export function platformAccountContentSender(sender, extensionId) {
-  return extensionId && sender?.id === extensionId ? readWorkbenchSender(sender) : null;
-}
-
 export function checkPlatformAccountPairing(config, page) {
   const endpoint = parseUrl(config?.base);
   if (!config?.deviceId || !config?.token || !endpoint)
