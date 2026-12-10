@@ -10,15 +10,17 @@ export const normalizeShopName = value =>
 export const isVerifiedTemuShop = name =>
   Boolean(name && name !== '当前登录的 Temu 店铺');
 
-export async function confirmTemuPageShop(live, shopName, signal, api) {
+export async function confirmTemuPageShop(live, shopName, signal, api, { mallId } = {}) {
   const deadline = Date.now() + 4_000;
   do {
     signal?.throwIfAborted();
     const page = await api.tabs.get(live.id);
     if (page.url !== live.url || page.pendingUrl) return false;
     const [reply] = await api.scripting.executeScript({ target: { tabId: live.id, frameIds: [0] },
-      func: inspectHostedSellerPage, args: ['temu', { identityOnly: true }] });
-    if (reply?.result?.status === 'ready') return normalizeShopName(reply.result.name) === normalizeShopName(shopName);
+      func: inspectHostedSellerPage, args: ['temu', { identityOnly: true,
+        ...(mallId && { expectedUrl: page.url, preferSellerHeader: true, includeTemuShopId: true }) }] });
+    if (reply?.result?.status === 'ready') return normalizeShopName(reply.result.name) === normalizeShopName(shopName) &&
+      (!mallId || reply.result.shopId === mallId);
     await waitForTemu(signal, 250);
   } while (Date.now() < deadline);
   return false;

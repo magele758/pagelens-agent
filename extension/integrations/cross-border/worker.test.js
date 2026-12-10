@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import vm from 'node:vm';
-import { createWorkerFetcher } from './worker-transport.js';
+import { CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_MAX_BYTES, createContentWorkbenchTransport, createWorkerFetcher } from './worker-transport.js';
 import { createCrossBorderWorker, focusTemuTaskTab } from './worker.js';
-import { platformAccountSender } from './platform-account-bridge.js';
+import { platformAccountContentSender, platformAccountSender } from './platform-account-bridge.js';
+import { loopbackMediaWorkerBase, materializeProduct } from './media.js';
 
 const configKey = 'pl.crossBorderWorker.connection';
 const statusKey = 'pl.crossBorderWorker.status';
@@ -17,7 +19,7 @@ const workbenchUrl = workbenchOrigin + '/workspace/bot';
 const workbenchTab = workbenchUrl + '/?view=tools#/market';
 const directWorker = 'https://worker.example/api/worker';
 
-function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope } = {}) {
+function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
   let timer;
   let alarmCleared = 0;
@@ -28,7 +30,7 @@ function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScop
       async set(values) { Object.assign(state, structuredClone(values)); },
       async remove(keys) { for (const key of [keys].flat()) delete state[key]; },
     },
-    fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope,
+    fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow,
     schedule(run, delay) { return timer = { run, delay }; },
     unschedule(current) { if (timer === current) timer = undefined; },
     interval(run, delay) { intervals.set(delay, run); return delay; },
@@ -54,6 +56,10 @@ test('account management admits only the workbench top-level document', () => {
   assert.equal(platformAccountSender({
     ...workbenchSender, origin: 'http://127.0.0.1:3013', url: 'http://127.0.0.1:3013/ai-shop-cross-country/',
   }), null);
+  const own = { ...workbenchSender, id: 'pagelens-extension' };
+  assert.equal(platformAccountContentSender(own, own.id)?.tabId, 12);
+  assert.equal(platformAccountContentSender(own, 'other-extension'), null);
+  assert.equal(platformAccountContentSender({ ...own, frameId: 2 }, own.id), null);
 });
 
 test('account management rejects an identity mismatch and keeps credentials off the worker HTTP requests', async () => {
@@ -74,14 +80,332 @@ test('account management rejects an identity mismatch and keeps credentials off 
       managePlatformAccounts: async (...args) => { calls.push(args); return { accounts: [] }; },
     },
   });
-  const payload = { action: 'save', platformId: 'temu', label: '演示', password: 'local-only-fixture' };
+  const payload = { action: 'save', platformId: 'temu', label: '演示', password: 'local-only-fixture',
+    agreementRevision: 'accepted-revision-fixture' };
   const sender = platformAccountSender(workbenchSender);
   await assert.rejects(worker.managePlatformAccounts(payload, sender), { code: 'platform-account-identity' });
   assert.deepEqual(calls, []);
   browserScope = scope;
   assert.deepEqual(await worker.managePlatformAccounts(payload, sender), { accounts: [] });
   assert.equal(calls[0][1].password, 'local-only-fixture');
+  assert.equal(calls[0][1].agreementRevision, payload.agreementRevision);
   assert.deepEqual(calls[0][3], scope);
+});
+
+const browserIdentity = { userId: '101', tenantId: '42', identify: '1', edition: '0-6' };
+const actualSource = platformAccountSender(workbenchSender);
+const accountOverview = { accounts: [{ id: 'remembered' }] };
+const accountStore = {
+  isSwitching: () => false,
+  managePlatformAccounts: async () => accountOverview,
+};
+const localWorkbench = workbenchSender.origin + '/ai-shop-cross-country';
+const localGateway = workbenchSender.origin + '/aipaas-cgw/ai-agent-node/api/worker';
+const localMediaAlias = 'http://localhost:18881/api/worker';
+const assetToken = 'm'.repeat(43);
+const assetFrame = assetToken + '\n{"index":2}';
+const assetBytes = Uint8Array.of(255, 216, 255, 0, 243);
+
+test('a workbench without a verified browser identity cannot read, pair, or update account data', async () => {
+  const unexpected = () => assert.fail('Unverified identity used worker or account data');
+  const { state, worker } = fixture({
+    fetcher: unexpected,
+    readWorkbenchScope: async () => null,
+    contentWorkbench: { register: unexpected, request: unexpected },
+    temuLogin: { ...accountStore, managePlatformAccounts: unexpected },
+  });
+  const old = structuredClone(state[configKey]);
+  for (const action of ['list', 'connect']) {
+    await assert.rejects(worker.managePlatformAccounts({ action }, actualSource), { code: 'platform-account-workbench' });
+  }
+  await assert.rejects(worker.managePlatformAccounts({ action: 'connect', userId: '101' }, actualSource),
+    { code: 'platform-account-invalid' });
+  assert.deepEqual(state[configKey], old);
+});
+
+test('account overview checks that workbench identity did not change during device verification', async () => {
+  let scope = browserIdentity;
+  const { worker } = fixture({
+    fetcher: async url => {
+      assert.ok(url.endsWith('/device-scope'));
+      scope = { ...browserIdentity, tenantId: '52' };
+      return json({ scope: browserIdentity });
+    },
+    readWorkbenchScope: async () => scope,
+    temuLogin: { ...accountStore, managePlatformAccounts() { assert.fail('The previous account overview was exposed'); } },
+  });
+  await assert.rejects(worker.managePlatformAccounts({ action: 'list' }, actualSource), { code: 'platform-account-identity' });
+});
+
+test('workbench connection reuses the current healthy device and account owner', async () => {
+  const unexpected = () => assert.fail('Healthy connection triggered a new pairing');
+  const { state, worker } = fixture({
+    fetcher: async url => {
+      assert.ok(url.endsWith('/device-scope'));
+      return json({ scope: browserIdentity });
+    },
+    readWorkbenchScope: async () => browserIdentity,
+    contentWorkbench: { register: unexpected, request: unexpected },
+    temuLogin: accountStore,
+  });
+  const old = structuredClone(state[configKey]);
+  assert.deepEqual(await worker.managePlatformAccounts({ action: 'connect' }, actualSource), accountOverview);
+  assert.deepEqual(state[configKey], old);
+});
+
+for (const scenario of ['verified', 'candidate-mismatch', 'workbench-changed', 'expired']) {
+  test('workbench pairing preserves connection isolation for ' + scenario, async () => {
+    const selected = [];
+    let browserScope = browserIdentity;
+    const oldScope = { ...browserIdentity, tenantId: '45' };
+    const { state, worker } = fixture({
+      fetcher: async url => url.endsWith('/next') ? json({ task: null }) : json({ scope: oldScope }),
+      readWorkbenchScope: async () => browserScope,
+      temuLogin: accountStore,
+      contentWorkbench: {
+        async register(source) { assert.equal(source, actualSource); },
+        async request(url, options, { workbenchUrl: page, source }) {
+          assert.equal(page, localWorkbench);
+          if (url === localGateway + '/next') return json({ task: null });
+          assert.equal(source, actualSource);
+          selected.push(url.slice(localGateway.length + 1));
+          if (url === localGateway + '/workbench-pair') {
+            const { edition, ...payload } = browserIdentity;
+            assert.deepEqual(JSON.parse(options.body), payload);
+            return json({ code: 'test-pair-01', workerUrl: localMediaAlias });
+          }
+          if (url === localGateway + '/pair') {
+            assert.deepEqual(JSON.parse(options.body), { code: 'test-pair-01', deviceName: '本机 Chrome' });
+            if (scenario === 'workbench-changed') browserScope = oldScope;
+            return json({ deviceId: 'new-device', token });
+          }
+          assert.equal(url, localGateway + '/device-scope');
+          assert.equal(options.body, token + '\n{}');
+          assert.equal(options.headers.Authorization, undefined);
+          if (scenario === 'expired') return new Response(null, { status: 401 });
+          return json({ scope: scenario === 'candidate-mismatch' ? oldScope : browserIdentity });
+        },
+      },
+    });
+    const old = structuredClone(state[configKey]);
+    const previousJournal = { deviceId: 'older-device', id: 'previous-result' };
+    state[journalKey] = previousJournal;
+    const result = worker.managePlatformAccounts({ action: 'connect' }, actualSource);
+    if (scenario === 'verified') {
+      assert.deepEqual(await result, accountOverview);
+      assert.equal(state[configKey].deviceId, 'new-device');
+      assert.equal(state[configKey].workbenchTransport, 'content-script');
+      assert.equal(state[configKey].base, localGateway);
+      assert.equal(state[configKey].loopbackMediaBase, localMediaAlias);
+      assert.equal(state[journalKey], null);
+    } else {
+      await assert.rejects(result, { code: scenario === 'expired' ? 'platform-account-pairing' : 'platform-account-identity' });
+      assert.deepEqual(state[configKey], old);
+      assert.deepEqual(state[journalKey], previousJournal);
+    }
+    assert.deepEqual(selected, ['workbench-pair', 'pair', 'device-scope']);
+  });
+}
+
+test('missing seller permission opens a guide and resume checks the active workbench again', async () => {
+  const payload = { id: 'remembered', platformId: 'temu' };
+  let guidePending = false;
+  let calls = 0;
+  let scope = browserIdentity;
+  const { state, worker } = fixture({
+    fetcher: async url => json(url.endsWith('/next') ? { task: null } : { scope: browserIdentity }),
+    readWorkbenchScope: async () => scope,
+    temuLogin: {
+      ...accountStore,
+      async managePlatformAccounts(action, account) {
+        if (action === 'list') return accountOverview;
+        assert.equal(action, 'login');
+        assert.deepEqual(account, payload);
+        if (++calls === 1) throw Object.assign(new Error(), { code: 'platform-account-seller-permission' });
+        return { current: { status: 'connected' } };
+      },
+    },
+    loginPermissionFlow: {
+      async pendingFor() { return guidePending; },
+      async focusFor() { return guidePending; },
+      async open({ payload: requested, sender }) {
+        assert.deepEqual(requested, payload);
+        assert.equal(sender, actualSource);
+        return guidePending = true;
+      },
+    },
+  });
+  const expected = { ...state[configKey], workbenchUrl: '' };
+  assert.deepEqual(await worker.managePlatformAccounts({ action: 'login', ...payload }, actualSource),
+    { ...accountOverview, loginPermissionPending: true });
+  for (const action of ['list', 'open']) {
+    assert.equal((await worker.managePlatformAccounts({ action }, actualSource)).loginPermissionPending, true);
+  }
+  scope = null;
+  await assert.rejects(worker.resumeTemuLogin(payload, actualSource, expected), { code: 'platform-account-workbench' });
+  scope = browserIdentity;
+  await assert.rejects(worker.resumeTemuLogin(payload, actualSource, { ...expected, deviceId: 'changed' }),
+    { code: 'platform-account-pairing' });
+  guidePending = false;
+  assert.deepEqual(await worker.resumeTemuLogin(payload, actualSource, expected), { current: { status: 'connected' } });
+  assert.equal(calls, 2);
+});
+
+test('the isolated workbench relay uses only a registered document and fixed same-origin routes', async () => {
+  const state = {};
+  const sent = [];
+  const stale = { ...actualSource, tabId: 13, documentId: 'closed-document' };
+  const transport = createContentWorkbenchTransport({
+    storage: { session: {
+      async get(key) { return { [key]: structuredClone(state[key]) }; },
+      async set(values) { Object.assign(state, structuredClone(values)); },
+    } },
+    tabs: { async sendMessage(tabId, message, { documentId }) {
+      sent.push({ tabId, documentId, ...message });
+      if (tabId === stale.tabId) throw new Error('Could not establish connection. Receiving end does not exist.');
+      if (message.route === 'media') {
+        return { status: 200, media: Buffer.from(assetBytes).toString('base64') };
+      }
+      return { status: 200, body: '{"ok":true}' };
+    } },
+  });
+  await transport.register(actualSource);
+  await transport.register(stale);
+  const options = {
+    body: '{}', headers: { 'Content-Type': 'application/json' }, signal: new AbortController().signal,
+  };
+  const route = { workbenchUrl: localWorkbench, timeout: 12000 };
+  for (const url of [localGateway + '/workbench-pair', localGateway + '/unknown', localGateway + '/next?token=test',
+    localGateway.replace('3012', '3013') + '/next', localGateway.replace('/api/worker', '/other/api/worker') + '/next']) {
+    await assert.rejects(transport.request(url, options, route));
+  }
+  assert.deepEqual(sent, []);
+  const response = await transport.request(localGateway + '/next', options, route);
+  assert.deepEqual(await response.json(), { ok: true });
+  assert.deepEqual(sent.map(({ tabId, documentId }) => [tabId, documentId]),
+    [[stale.tabId, stale.documentId], [actualSource.tabId, actualSource.documentId]]);
+  assert.equal(sent[1].origin, workbenchSender.origin);
+  assert.equal(sent[1].pathname, actualSource.page.pathname);
+  sent.length = 0;
+  await transport.request(localGateway + '/workbench-pair', options, { ...route, source: actualSource });
+  assert.deepEqual(sent.map(({ tabId, route }) => [tabId, route]), [[actualSource.tabId, 'workbench-pair']]);
+  const mediaOpts = {
+    ...options, method: 'POST', headers: { 'Content-Type': CGW_WORKER_CONTENT_TYPE }, body: assetFrame,
+  };
+  for (const unsupported of [{ ...mediaOpts, method: 'GET' }, { ...mediaOpts, body: token },
+    { ...mediaOpts, body: assetFrame.replace('2}', '24}') }, { ...mediaOpts, headers: options.headers }]) {
+    await assert.rejects(transport.request(localGateway + '/media', unsupported, route));
+  }
+  const media = await transport.request(localGateway + '/media', mediaOpts, route);
+  assert.deepEqual(new Uint8Array(await media.arrayBuffer()), assetBytes);
+  assert.deepEqual(sent.at(-1).body, assetFrame);
+});
+
+test('the static workbench script keeps pairing responses off the page and refuses non-extension requests', async () => {
+  const register = [];
+  const markup = [];
+  const network = [];
+  let receive;
+  let mediaResponse;
+  const page = new URL(workbenchSender.url);
+  vm.runInNewContext(readFileSync(new URL('./platform-account-marker.js', import.meta.url), 'utf8'), {
+    location: page, AbortController, AbortSignal, btoa,
+    document: { createElement: () => ({ dataset: {} }), head: { append: marker => markup.push(marker) } },
+    chrome: { runtime: {
+      id: 'own-extension', onMessage: { addListener: listen => { receive = listen; } },
+      async sendMessage(message) { register.push(message.type); },
+    } },
+    async fetch(path, options) {
+      network.push({ path, credentials: options.credentials, body: options.body });
+      return path.endsWith('/media') ? mediaResponse : json({ code: 'private-pair-code' });
+    },
+  });
+  assert.deepEqual(register, ['pl.crossBorder.workbench-ready']);
+  assert.equal(markup[0].dataset.workbenchConnect, '1');
+  const valid = {
+    type: 'pl.crossBorder.workbench-worker-request',
+    origin: page.origin, pathname: page.pathname, requestId: '123456ab-cdef-4010-8fed-cba987654321',
+    route: 'workbench-pair', contentType: 'application/json', body: '{}', timeout: 12000,
+  };
+  const own = { id: 'own-extension' };
+  const refuse = () => assert.fail('An invalid route received a response');
+  assert.equal(receive(valid, { id: 'outside-extension' }, refuse), false);
+  assert.equal(receive({ ...valid, route: '../../elsewhere' }, own, refuse), false);
+  assert.equal(receive({ ...valid, origin: page.origin.replace('3012', '3013') }, own, refuse), false);
+  assert.deepEqual(network, []);
+  const { status, body } = await new Promise(resolve => assert.equal(receive(valid, own, resolve), true));
+  assert.deepEqual(JSON.parse(body), { code: 'private-pair-code' });
+  assert.equal(status, 200);
+  assert.deepEqual(network, [{
+    path: '/aipaas-cgw/ai-agent-node/api/worker/workbench-pair', credentials: 'same-origin', body: '{}',
+  }]);
+  assert.equal(JSON.stringify(markup).includes('private-pair-code'), false);
+
+  const media = { ...valid, route: 'media', contentType: CGW_WORKER_CONTENT_TYPE, body: assetFrame };
+  assert.equal(receive({ ...media, contentType: 'application/json' }, own, refuse), false);
+  assert.equal(receive({ ...media, timeout: 20001 }, own, refuse), false);
+  assert.equal(receive({ ...media, body: assetFrame.replace('2}', '24}') }, own, refuse), false);
+  assert.equal(network.length, 1);
+  const read = () => new Promise(resolve => assert.equal(receive(media, own, resolve), true));
+  mediaResponse = new Response(assetBytes);
+  assert.equal((await read()).media, Buffer.from(assetBytes).toString('base64'));
+  let canceled = false;
+  mediaResponse = new Response(new ReadableStream({
+    start(controller) { controller.enqueue(new Uint8Array(WORKER_MEDIA_MAX_BYTES + 1)); },
+    cancel() { canceled = true; },
+  }));
+  assert.equal((await read()).media, null);
+  assert.equal(canceled, true);
+});
+
+test('staged material uses a dedicated capability and auto-paired loopback never downloads from its alias', async () => {
+  const requests = [];
+  const signal = new AbortController().signal;
+  const prodGateway = 'https://allinone.uban360.com/aipaas-cgw/ai-agent-node/api/worker';
+  const context = {
+    signal, async fs(action, data) {
+      if (action === 'openCrossBorderMedia') return { root: '/tmp/native', folder: 'materials' };
+      if (action === 'writeHostedFile') {
+        assert.deepEqual(Buffer.from(data.data, 'base64'), Buffer.from(assetBytes));
+        return { offset: assetBytes.byteLength };
+      }
+    },
+  };
+  const record = type => async (url, options) => {
+    requests.push([type, url, options.method, options.body]);
+    return new Response(assetBytes);
+  };
+  for (const workerBase of [localGateway, prodGateway]) {
+    const local = workerBase === localGateway;
+    const reference = (local ? localMediaAlias : prodGateway) + '/media/' + assetToken + '/2.jpg';
+    const staged = await materializeProduct({ imagePath: reference }, {
+      ...context, workerBase, workerOrigin: new URL(workerBase).origin,
+      fetchWorkerMedia: record('isolated'), fetcher: record('direct'), loopbackMediaBase: localMediaAlias,
+    });
+    assert.match(staged.product.imagePath, /^\/tmp\/native\/materials\/[\w-]+\.jpg$/u);
+    assert.deepEqual(requests.pop(), ['isolated', workerBase + '/media', 'POST', assetFrame]);
+    await staged.release();
+  }
+  const file = '/media/' + assetToken + '/2.jpg';
+  const legacy = await materializeProduct({ imagePath: localMediaAlias + file }, {
+    ...context, workerBase: localMediaAlias, workerOrigin: new URL(localMediaAlias).origin, fetcher: record('direct'),
+  });
+  assert.deepEqual(requests.pop(), ['direct', localMediaAlias + file, undefined, undefined]);
+  await legacy.release();
+  assert.equal(loopbackMediaWorkerBase(localMediaAlias, new URL(prodGateway).origin), undefined);
+  for (const value of [localMediaAlias + '/', localMediaAlias + '?query=1', localMediaAlias.replace('localhost', 'bad.example'),
+    localMediaAlias.replace('localhost', 'user@localhost'), localMediaAlias.replace('http:', 'https:')]) {
+    assert.equal(loopbackMediaWorkerBase(value, workbenchSender.origin), undefined);
+  }
+  for (const reference of [localMediaAlias.replace('18881', '18880') + file, localMediaAlias + file + '?extra=1',
+    localMediaAlias + file.replace('2.jpg', '24.jpg'), localMediaAlias + file.replace('2.jpg', 'preview.jpg'),
+    localMediaAlias.replace('/api/worker', '/unsafe/../api/worker') + file]) {
+    await assert.rejects(materializeProduct({ imagePath: reference }, {
+      ...context, workerBase: localGateway, workerOrigin: workbenchSender.origin,
+      fetchWorkerMedia: record('isolated'), fetcher: record('direct'), loopbackMediaBase: localMediaAlias,
+    }));
+  }
+  assert.deepEqual(requests, []);
 });
 
 test('an idle worker coalesces alarm and manual polls, then drains the queue after completing once', async () => {

@@ -2,7 +2,7 @@ const loginCodes = new Set(['hosted-login', 'login-required']);
 
 // Use only at the initial seller check. A later login error must follow the runner's normal failure path.
 export async function openTemuTaskSession(session, options, context = {}) {
-  const { recoverAuthorizedTemuLogin, validateTemuSession, reportProgress } = context;
+  const { recoverAuthorizedTemuLogin, validateTemuSession, reportProgress, pricingShop } = context;
   const { signal } = options;
   let seller;
   try {
@@ -11,7 +11,7 @@ export async function openTemuTaskSession(session, options, context = {}) {
     if (!recoverAuthorizedTemuLogin || !loginCodes.has(error.code)) throw error;
     signal?.throwIfAborted();
     const ready = await recoverAuthorizedTemuLogin({
-      signal, reportProgress, sourceTabId: error.login?.tabId,
+      signal, reportProgress, sourceTabId: error.login?.tabId, ...(pricingShop && { pricingShop }),
     });
     if (!Number.isInteger(ready?.id)) throw error;
     signal?.throwIfAborted();
@@ -21,7 +21,8 @@ export async function openTemuTaskSession(session, options, context = {}) {
     });
   }
   if (seller && validateTemuSession) {
-    try { await validateTemuSession({ shopName: seller.name }); }
+    try { await validateTemuSession({ shopName: seller.name, ...(pricingShop && { pricingShop }),
+      ...(pricingShop?.browserRegistered === true && { sellerTab: seller.tab, signal }) }); }
     catch (error) {
       await seller.release?.().catch(() => {});
       throw error;

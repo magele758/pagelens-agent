@@ -219,7 +219,11 @@ export async function prepareHostedTemuExcel({ tabId, shopName, site, inventory,
   let market = temuCampaignMarket(site);
   let siteLabel = isTemuCampaignGroup(market) ? market : market + "站";
   let siteLabels = [siteLabel];
-  const data = { activityType, site: siteLabel, status: "reading", ...(independentSite && { tabId, submitted: false, sites: requestedSites }) };
+  const exactSpu = policy?.kind === "workbookReference" && policy.exactSpuQuotes === true;
+  const data = { activityType, site: siteLabel, status: "reading", ...(independentSite && { tabId, submitted: false, sites: requestedSites }),
+    ...(exactSpu && { submitted: false, templateProductIds: [], eligibleProductIds: [] }) };
+  if (exactSpu && (independentSite || wholeSite || discoverOnly || collectionId || isTemuCampaignGroup(market) || !productIds?.length))
+    return { ...data, status: "unavailable", issue: "本批活动要求已核实的单一国家站点和商品范围。" };
   if (independentSite && (productIds !== undefined || collectionId || wholeSite || discoverOnly ||
       !Array.isArray(requestedSites) || requestedSites.length !== 1 || isTemuCampaignGroup(requestedSites[0]) ||
       !temuCountryInMarket(requestedSites[0], market) || policy?.kind !== "workbookReference" || !workbookActivities))
@@ -629,6 +633,9 @@ export async function prepareHostedTemuExcel({ tabId, shopName, site, inventory,
     }
     if (batchProductIds && (selectedProducts.size !== queryScope.size || batchProductIds.some(id => !selectedProducts.has(id))))
       throw Error("Temu 回显的商品编号与本批范围不一致，未请求生成模板。");
+    if (exactSpu && (seenProducts.size !== total || selectedProducts.size !== total || !queryScope ||
+        [...selectedProducts].some(id => !queryScope.has(id))))
+      throw Error("Temu 未完整回显本批可报商品，未请求生成模板。");
     if (!totalSelected) return { empty: true, topics };
     await doStep("confirm-products", { ...scope, expectedPage: Math.ceil(total / bestSize), expectedSelectedCount: totalSelected });
     await until(() => page("inspect"), result => result.ok && result.stage === "template" && result.templateProductCount === totalSelected,
@@ -728,6 +735,7 @@ export async function prepareHostedTemuExcel({ tabId, shopName, site, inventory,
       }
       if (full.empty) return { ...data, status: "no-candidates", candidateCount: 0, qualifyingSkuCount: 0 };
       data.templateProductCount = full.total;
+      if (exactSpu) data.templateProductIds = productIds.filter(id => full.selectedProducts.has(id));
       if (independentSite) data.uninspectedProductCount = 0;
       await progress("按报名规则核算并整理 Excel", `${full.total} 件商品 · ${activityRules.length} 个活动`);
       const analyzedInventory = workbookReference ? inventory.filter(product => full.selectedProducts.has(product.id)) : inventory;
@@ -746,6 +754,14 @@ export async function prepareHostedTemuExcel({ tabId, shopName, site, inventory,
         templateProductCount: full.total, ...(collectionId && { candidateProductIds: batch.candidateProductIds }),
         ...(batch.rejected && { rejected: batch.rejected }) });
       if (!batch.priceRowCount) return { ...data, status: "no-match" };
+      if (exactSpu) {
+        const eligible = new Set(Array.isArray(batch.productIds) ? batch.productIds : []);
+        if (!eligible.size || eligible.size !== batch.productCount ||
+            eligible.size !== batch.productIds.length || [...eligible].some(id => !full.selectedProducts.has(id)) ||
+            !Number.isFinite(batch.minimumPriceCny) || batch.minimumPriceCny < policy.minimumSuggestedCny)
+          return { ...data, status: "unavailable", issue: "导入报价与本批商品或人民币底线不一致。" };
+        data.eligibleProductIds = data.templateProductIds.filter(id => eligible.has(id));
+      }
       if (collectionId) return { ...data, status: "collected" };
       await progress("上传已核对的报名 Excel", `${batch.priceRowCount} 条报价${Number.isFinite(batch.minimumPriceCny)
         ? ` · 最低 ¥${batch.minimumPriceCny.toFixed(2)}` : ""}`);

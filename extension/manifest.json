@@ -51,7 +51,16 @@
     "contextMenus",
     "unlimitedStorage",
     "offscreen",
-    "alarms"
+    "alarms",
+    "webNavigation"
+  ],
+  "host_permissions": [
+    "https://agentseller.temu.com/*",
+    "https://agentseller-eu.temu.com/*",
+    "https://agentseller-us.temu.com/*",
+    "https://seller.kuajingmaihuo.com/*",
+    "https://docs.qq.com/*",
+    "https://*.feishu.cn/*"
   ],
   "web_accessible_resources": [
     {
@@ -84,7 +93,6 @@
     "clipboardWrite",
     "clipboardRead",
     "nativeMessaging",
-    "webNavigation",
     "favicon",
     "declarativeNetRequestWithHostAccess"
   ],

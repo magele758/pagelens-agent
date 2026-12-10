@@ -1,19 +1,23 @@
 import { originPatternFromUrl } from '../../lib/optional-permissions.js';
 import { workerEndpoint } from './worker.js';
 import { normalizeMediaOrigins } from './media.js';
+import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
 import { usesGatewaySession, workbenchEndpoint } from './worker-transport.js';
 
-const sellerOrigins = {
+const accessOrigins = {
   fangguo: ['https://fangguo.com/*'],
-  temu: ['https://agentseller.temu.com/*', 'https://agentseller-eu.temu.com/*'],
+  temu: ['https://agentseller-eu.temu.com/*'],
+  'temu-market': ['https://www.temu.com/*', 'https://temu.com/*'],
   shopee: ['https://seller.shopee.cn/*'],
   tencent: ['https://docs.qq.com/*'],
+  feishu: ['https://*.feishu.cn/*'],
 };
 
 const stateLabel = {
   paired: '已连接，等待任务',
   running: '执行中',
   completed: '已完成，回执已送回 Bot',
+  cancelled: '已停止，回执已送回 Bot',
   needs_review: '待核对，回执已送回 Bot',
   submission_unknown: '提交结果待核对，回执已送回 Bot',
   failed: '任务失败，回执已送回 Bot',
@@ -80,9 +84,10 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
         const platform = button.dataset.crossBorderAccess;
         const access = platform === 'native'
           ? { permissions: ['nativeMessaging'] }
-          : { origins: sellerOrigins[platform] };
+          : { origins: accessOrigins[platform] };
         const granted = await api.permissions.request(access);
-        get('access-status').textContent = granted ? '已允许 ' + button.textContent : '该权限尚未授予。';
+        const success = platform === 'temu-market' ? 'Temu 选品访问已允许。' : '已允许 ' + button.textContent;
+        get('access-status').textContent = granted ? success : '该权限尚未授予。';
       } catch (error) { get('access-status').textContent = error.message; }
     });
   }
@@ -166,9 +171,8 @@ function bindTemuLogin(get, send, api) {
   switchButton.addEventListener('click', async () => {
     switchButton.disabled = true;
     try {
-      if (api.permissions?.request && !await api.permissions.request({ origins: [
-        'https://agentseller.temu.com/*', 'https://seller.kuajingmaihuo.com/*',
-      ], permissions: ['webNavigation'] })) throw Error('请允许访问 Temu 官方卖家中心和登录窗口。');
+      if (api.permissions?.request && !await api.permissions.request(TEMU_LOGIN_ACCESS))
+        throw Error('请允许访问 Temu 官方卖家中心和登录窗口。');
       paintLogin(await request('switch', { id: select.value }));
     } catch (error) { status.textContent = error.message; switchButton.disabled = false; }
   });

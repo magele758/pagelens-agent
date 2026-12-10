@@ -1,5 +1,7 @@
 /** Read and operate the material picker only while the new Temu draft remains open. */
-export async function temuMediaPage({ href, kind, key, filenames = [], previous = [], expected = [], name, localFilename, baseline, added, approvedNames, verifySlots = false, reorderUploaded = false, trustedHover = false, trustedClickAvailable = false, gestureToken }) {
+export async function temuMediaPage({ href, kind, key, filenames = [], previous = [], expected = [], name, localFilename, baseline,
+  added, approvedNames, verifySlots = false, reorderUploaded = false, trustedHover = false, trustedClickAvailable = false,
+  gestureToken, uploadToken, previouslySelected = [], verifyNativeFilter = false, duplicateOnly = false }) {
   const onPage = () => window === window.top && location.origin === "https://agentseller.temu.com" &&
     location.pathname === "/goods/edit" && location.href === href;
   const clean = value => String(value ?? "").replace(/\s+/gu, " ").trim();
@@ -9,6 +11,9 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
   const modalSelector = '[class*="MDL_inner_"],dialog[open],[role="alertdialog"],[aria-modal="true"],[data-testid="beast-core-modal-container"]';
   const modals = () => [...document.querySelectorAll(modalSelector)].filter(visible);
   const unique = items => items.length === 1 ? items[0] : null;
+  const generatedFilename = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}-[1-9]\d?\.(?:jpe?g|png|webp)$/iu;
+  const uploadKey = "pagelensTemuSingleUpload";
+  const priorSelection = JSON.stringify(previouslySelected.map(card => [card.identity, card.src]));
   const hasTitle = (node, text) => [...node.querySelectorAll('h1,h2,h3,[role="heading"],span,div')]
     .some(heading => visible(heading) && heading.childElementCount === 0 && clean(heading.textContent) === text);
   const withTitle = (text, matchesTitle = hasTitle) => {
@@ -74,7 +79,7 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
   const state = selected(dialog);
   if (!state) return fail("UPLOAD_UNVERIFIED", "无法核对素材中心已选图片数。");
   const { count, available } = state;
-  if (kind === "open" || kind === "inspect") {
+  if (kind === "open" || kind === "inspect" || kind === "arm-single-upload") {
     const input = unique([...dialog.querySelectorAll('[class*="UPD_outerWrapper_"] input[type="file"]')].filter(node => !node.disabled));
     if (!input) {
       return fail("UPLOAD_CONTROL_MISSING", "素材中心没有唯一可用的本地图片上传控件。");
@@ -84,6 +89,26 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
       parts.unshift(`${node.localName}:nth-child(${[...node.parentElement.children].indexOf(node) + 1})`);
     }
     const selector = `body > ${parts.join(" > ")}[type="file"]`;
+    if (kind === "arm-single-upload") {
+      if (filenames.length !== 1 || filenames[0] !== name || name !== localFilename?.replace(/\.[^.]+$/u, "") ||
+          !generatedFilename.test(localFilename || "") || !/^[a-f\d-]{36}$/u.test(uploadToken || "") || count !== baseline)
+        return fail("UPLOAD_UNVERIFIED", "无法核对单张图片的上传来源。");
+      const armed = { uploadToken, href, key, dialog, baseline, localFilename, priorSelection, expires: Date.now() + 30_000, observed: false };
+      const abort = new AbortController();
+      const previousArm = globalThis[uploadKey];
+      previousArm?.dispose();
+      const timer = setTimeout(() => armed.dispose(), 30_000);
+      armed.dispose = () => {
+        abort.abort();
+        clearTimeout(timer);
+        if (globalThis[uploadKey] === armed) delete globalThis[uploadKey];
+      };
+      input.addEventListener("change", () => {
+        armed.observed = picker() === dialog && selected(dialog)?.count === baseline &&
+          input.files?.length === 1 && input.files[0].name === localFilename;
+      }, { capture: true, once: true, signal: abort.signal });
+      globalThis[uploadKey] = armed;
+    }
     return { ok: true, selector, count, available, multiple: input.multiple, ordered: isOrdered,
       knownMedia: mediaCards(dialog).map(receipt) };
   }
@@ -168,12 +193,15 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     }, 4500);
     return found || fail("UPLOAD_PENDING", "重新打开素材中心后，仍未核对到本次上传的图片。");
   }
+  if (kind === "select-verified-details") return await selectVerifiedDetails();
   if (kind === "select-new") {
     const addedByTemu = count - baseline;
+    const verifyNativeSelection = addedByTemu === 1 && filenames.length === 1 &&
+      expected.length === 1 && expected[0].nativeDuplicate === true;
     const verifyAutoSelection = reorderUploaded && Number.isInteger(addedByTemu) &&
       addedByTemu > 0 && addedByTemu <= filenames.length;
-    if (!filenames.length || filenames.length > available + (verifyAutoSelection ? addedByTemu : 0) ||
-        new Set(filenames).size !== filenames.length || (!verifyAutoSelection && count !== baseline) ||
+    if (!filenames.length || filenames.length > available + (verifyAutoSelection || verifyNativeSelection ? addedByTemu : 0) ||
+        new Set(filenames).size !== filenames.length || (!verifyAutoSelection && !verifyNativeSelection && count !== baseline) ||
         (isOrdered || verifyAutoSelection) &&
           (expected.length !== filenames.length || new Set(expected.map(card => card.identity)).size !== expected.length)) {
       return fail("UPLOAD_UNVERIFIED", "当前素材选择或上传文件名与计划不一致。");
@@ -182,13 +210,23 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     const approved = new Map(expected.map(card => [card.filename, card]));
     const find = name => {
       const accepted = approved.get(name);
-      return unique(mediaCards(dialog).filter(card => card.filename === name && (accepted ?
-        card.identity === accepted.identity && card.libraryFilename === (accepted.libraryFilename ?? name) &&
-          (!accepted.src || card.src === accepted.src) :
-        card.libraryFilename === name && !existing.has(card.identity))));
+      const matches = mediaCards(dialog).filter(card => card.filename === name && (accepted ?
+        card.libraryFilename === (accepted.libraryFilename ?? name) && (!accepted.src || card.src === accepted.src) &&
+          (card.identity === accepted.identity || accepted.nativeDuplicate && !card.materialId && accepted.src === card.src &&
+            (!verifyNativeFilter && !verifyNativeSelection || uniqueNativeMaterialId(dialog) === accepted.identity)) :
+        card.libraryFilename === name && !existing.has(card.identity)));
+      const card = unique(matches);
+      return card && accepted?.nativeDuplicate ? { ...card, identity: accepted.identity, nativeDuplicate: true } : card;
     };
     const cards = filenames.map(find);
     if (cards.some(card => !card)) return fail("UPLOAD_PENDING", "尚未出现所有新上传的素材卡片。");
+    if (verifyNativeSelection) {
+      const [card] = cards;
+      if (!(isOrdered ? card.slot === count : card.checked)) {
+        return fail("UPLOAD_UNVERIFIED", "Temu 新增的素材选择与本次筛选结果不一致。");
+      }
+      return { ok: true, count, ordered: isOrdered, media: [receipt({ ...card, nativeDuplicate: true })] };
+    }
     if (verifyAutoSelection) {
       // The detail picker uses checkmarks. Description rendering uses the verified file order.
       if (detail && baseline === 0 && addedByTemu === cards.length && cards.every(card => card.checked)) {
@@ -217,13 +255,16 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
       if (!onPage() || picker() !== dialog || foreignModals().length || !current) return fail("UPLOAD_UNVERIFIED", "新上传的素材卡片已变化。");
       current.target.click();
       const slot = baseline + index + 1;
+      const waitMs = detail && approved.get(name)?.src ? 4500 : 2500;
       if (!await waitFor(() => {
         if (picker() !== dialog || foreignModals().length || selected(dialog)?.count !== slot) return false;
         if (!verifySlots) return true;
         const readback = find(name);
         return isOrdered ? readback?.slot === slot : readback?.checked;
-      })) {
-        return fail("UPLOAD_UNVERIFIED", "没有核对到刚上传的图片进入选择列表。");
+      }, waitMs)) {
+        const readback = picker() === dialog && !foreignModals().length ? selected(dialog) : null;
+        const state = readback ? "预计 " + slot + " 张，已选 " + Math.min(readback.count, 99) + " 张" : "原素材对话框未回读";
+        return fail("UPLOAD_UNVERIFIED", "没有核对到刚上传的图片进入选择列表（" + state + "）。");
       }
       media.push(receipt(current));
     }
@@ -236,8 +277,105 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
   button.click();
   return await waitFor(() => !picker()) ? { ok: true } : fail("UPLOAD_UNVERIFIED", "素材中心尚未关闭。");
 
-  function receipt({ identity, filename, libraryFilename, src }) {
-    return { identity, filename, libraryFilename, src };
+  async function selectVerifiedDetails() {
+    const imageKey = source => {
+      try {
+        const url = new URL(source);
+        return url.protocol === "https:" ? url.origin + url.pathname.replace(/\/\d{2,4}x(?:\d{2,4})?$/u, "") : "";
+      } catch { return ""; }
+    };
+    const sources = expected.map(card => imageKey(card.src));
+    if (!detail || baseline !== 0 || count !== baseline || !expected.length || expected.length > available ||
+        expected.length !== filenames.length || new Set(filenames).size !== filenames.length ||
+        expected.some((card, index) => !card.identity || card.filename !== filenames[index] || !sources[index]) ||
+        new Set(expected.map(card => card.identity)).size !== expected.length || new Set(sources).size !== sources.length) {
+      return fail("UPLOAD_UNVERIFIED", "详情选图范围与已核对的主图库不一致。");
+    }
+    const samePicker = () => picker() === dialog && !foreignModals().length && !uploadLists(dialog).length;
+    const find = (card, index) => {
+      const matching = materialLibraryCards(dialog).flatMap(tile => {
+        const img = materialPreview(tile);
+        return img && imageKey(materialSource(img)) === sources[index] ? [{ tile, img }] : [];
+      });
+      const found = unique(matching);
+      if (!found) return null;
+      const id = materialIdentity(found.tile);
+      const label = materialLabel(found.tile).replace(/\.(?:jpe?g|png|webp)$/iu, "");
+      if ((/^\d{5,30}$/u.test(card.identity) && id && id !== card.identity) ||
+          (label && card.libraryFilename && label !== card.libraryFilename && id !== card.identity)) return null;
+      return found;
+    };
+    const warmed = new Set();
+    let refreshed = false;
+    const ready = await waitFor(() => {
+      if (!samePicker() || selected(dialog)?.count !== baseline) {
+        return fail("MODAL_BLOCKED", "查找详情图片时素材中心状态已变化。");
+      }
+      const cards = expected.map(find);
+      if (cards.every(Boolean)) return { ok: true };
+      if (!warmMaterialCard(dialog, (filename, tile) => expected.some(card =>
+        (filename && filename === card.libraryFilename) || materialIdentity(tile) === card.identity), warmed) && !refreshed) {
+        refreshed = refreshLibrary(dialog);
+      }
+      return null;
+    }, 3500);
+    if (ready && !ready.ok) return ready;
+    const nameInput = () => unique([...dialog.querySelectorAll('input[placeholder="请输入素材名称"]')].filter(visible));
+    async function searchExact(card, index) {
+      const name = card.libraryFilename;
+      const input = nameInput();
+      const block = input?.closest('[class*="IPT_inputBlock_"]');
+      const button = block && unique([...block.querySelectorAll('[data-testid="beast-core-icon-search"]')].filter(visible));
+      if (!samePicker() || selected(dialog)?.count !== index || !input || input.disabled || input.readOnly ||
+          !button || button.closest('[disabled],[aria-disabled="true"]') ||
+          typeof name !== "string" || !/^[A-Za-z0-9][\w.-]{0,179}$/u.test(name)) return null;
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set.call(input, name);
+      input.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+      await new Promise(resolve => setTimeout(resolve, 70));
+      if (!samePicker() || selected(dialog)?.count !== index || nameInput() !== input || input.value !== name ||
+          !visible(button) || !block.contains(button) || button.closest('[disabled],[aria-disabled="true"]')) return null;
+      button.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, composed: true }));
+      return await waitFor(() => {
+        if (!samePicker() || selected(dialog)?.count !== index || nameInput()?.value !== name) {
+          return fail("MODAL_BLOCKED", "搜索详情图片时素材中心状态已变化。");
+        }
+        const totals = new Set([...dialog.querySelectorAll('div,span,p,li[class*="PGT_totalText_"]')].filter(visible)
+          .map(node => /^共有\s*(\d+)\s*条$/u.exec(clean(node.innerText || node.textContent))?.[1]).filter(Boolean));
+        const match = find(card, index);
+        if (totals.size === 1 && totals.has("1") && materialLibraryCards(dialog).length === 1 && match) return match;
+        warmMaterialCard(dialog, (filename, tile) => filename === name || materialIdentity(tile) === card.identity, warmed);
+        return null;
+      }, 4500);
+    }
+    for (const [index, card] of expected.entries()) {
+      const match = find(card, index) || await searchExact(card, index);
+      if (match?.ok === false) return match;
+      if (!match) return fail("UPLOAD_DUPLICATE_UNVERIFIED", "详情素材中心未唯一找到本次批准的对应图片。");
+      if (!samePicker() || selected(dialog)?.count !== index || materialSelection(match.tile).checked) {
+        return fail("UPLOAD_UNVERIFIED", "详情素材或已选图片在加入前已变化。");
+      }
+      match.img.click();
+      const read = await waitFor(() => {
+        if (!samePicker()) return fail("MODAL_BLOCKED", "详情素材中心已切换。");
+        const currentCount = selected(dialog)?.count;
+        if (typeof currentCount === "number" && (currentCount < index || currentCount > index + 1)) {
+          return fail("UPLOAD_UNVERIFIED", "详情图片的选择数量超出本轮范围。");
+        }
+        const current = find(card, index);
+        const priorVisibleSelections = expected.slice(0, index).every((previous, slot) => {
+          const present = find(previous, slot);
+          return !present || materialSelection(present.tile).checked;
+        });
+        return currentCount === index + 1 && current && materialSelection(current.tile).checked &&
+          priorVisibleSelections ? { ok: true } : null;
+      }, 3500);
+      if (!read?.ok) return read || fail("UPLOAD_UNVERIFIED", "没有核对到本次指定的详情图片进入选择列表。");
+    }
+    return { ok: true, media: expected.map(receipt) };
+  }
+
+  function receipt({ identity, filename, libraryFilename, src, nativeDuplicate }) {
+    return { identity, filename, libraryFilename, src, ...(nativeDuplicate && { nativeDuplicate: true }) };
   }
 
   function isActiveUploadList(portal) {
@@ -256,8 +394,18 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     const mask = modal?.parentElement;
     if (!mask?.matches('[data-testid="beast-core-modal-mask"]')) return [];
     return [...mask.children].filter(portal => portal.matches('[data-testid="beast-core-portal"][class*="PP_popover_"]') &&
-      isActiveUploadList(portal) && [...portal.querySelectorAll('[class*="PP_popoverContent_"] [class*="index-module_modalContainer"] header')]
-        .some(header => visible(header) && clean(header.textContent) === "上传列表"));
+      isActiveUploadList(portal) && uploadListHeader(portal));
+  }
+
+  function uploadListHeader(portal) {
+    return unique([...portal.querySelectorAll('[class*="PP_popoverContent_"] [class*="index-module_modalContainer"] header')]
+      .filter(header => visible(header) && clean(header.textContent) === "上传列表"));
+  }
+
+  function hitsButton(button) {
+    const { left, top, width, height } = button.getBoundingClientRect();
+    if (width < 2 || height < 2) return false;
+    return button.contains(document.elementFromPoint(left + width / 2, top + height / 2));
   }
 
   function clickPickerHeading(dialog) {
@@ -318,7 +466,13 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     }
     const existing = new Set(previous.map(card => card.identity));
     const initialCount = Number.isInteger(baseline) ? baseline : selected(dialog)?.count;
+    const armed = globalThis[uploadKey];
+    const ownedSingle = !batch && Boolean(armed && uploadToken && armed.uploadToken === uploadToken &&
+      armed.href === href && armed.key === key && armed.dialog === dialog && armed.baseline === baseline &&
+      armed.localFilename === localFilename && armed.priorSelection === priorSelection && armed.observed && armed.expires > Date.now());
+    if (ownedSingle) armed.dispose();
     let cropped = false;
+    let cropUploadList;
     let savedAt = 0;
     let refreshed = false;
     let closingList;
@@ -328,6 +482,10 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     let refreshCount = 0;
     let duplicateDismissed = false;
     let filteredDuplicates = false;
+    let renamedDuplicate;
+    let nativeSingleDuplicate;
+    let observedSingleDuplicate;
+    let duplicateFilterState = "";
     const warmedDuplicateCards = new Set();
     const duplicateSources = new Map();
     // Library cards can append a thumbnail size path to the uploaded image URL.
@@ -336,7 +494,22 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
       .filter(card => imageKey(card.src) === duplicateSources.get(filename))
       .map(card => ({ ...card, filename }));
     let duplicateLibraryReadyAt = 0;
-    const unverifiedDuplicate = () => fail("UPLOAD_DUPLICATE_UNVERIFIED", "已关闭重复上传提示，素材中心没有可唯一核对的同款图片。");
+    function unverifiedDuplicate() {
+      const fallback = "已关闭重复上传提示，素材中心没有可唯一核对的同款图片。";
+      if (!observedSingleDuplicate) return fail("UPLOAD_DUPLICATE_UNVERIFIED", fallback);
+      const { filename, src } = observedSingleDuplicate;
+      const tiles = materialLibraryCards(dialog);
+      const aliases = tiles.filter(tile => clean(materialLabel(tile)).replace(/\.(?:jpe?g|png|webp)$/iu, "") === filename);
+      const visibleAliases = [...dialog.querySelectorAll("span,div,p,[title]")].filter(node => visible(node) &&
+        !node.childElementCount && clean(node.getAttribute("title") || node.textContent).replace(/\.(?:jpe?g|png|webp)$/iu, "") === filename);
+      const thumbnails = aliases.map(materialPreview).filter(Boolean);
+      const matching = src ? thumbnails.filter(img => imageKey(materialSource(img)) === src).length : 0;
+      const amount = size => size > 99 ? "99+" : String(size);
+      return fail("UPLOAD_DUPLICATE_UNVERIFIED", fallback +
+        `核对结果（弹窗缩略图${src ? "有" : "无"}，${renamedDuplicate || nativeSingleDuplicate ? duplicateFilterState || "筛选未读取" : "同名复用"}，` +
+        `卡片${amount(tiles.length)}，同名标签${amount(visibleAliases.length)}，同名卡片${amount(aliases.length)}，` +
+        `有效缩略图${amount(thumbnails.length)}，同源缩略图${amount(matching)}）。`);
+    }
     const outcome = await waitFor(() => {
       if (picker() !== dialog) return fail("MODAL_BLOCKED", "处理上传时素材中心已切换。");
       const alert = [...document.querySelectorAll('[role="alert"],[data-testid*="toast" i],[class*="Toast_content"]')]
@@ -345,11 +518,23 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
       if (alert) return fail("UPLOAD_REJECTED", alert.slice(0, 180));
       const extra = foreignModals();
       // Temu may place the crop dialog in a portal or nest it within the picker.
-      const crop = withTitle("裁剪") || withTitle("图片裁剪");
+      const crop = withTitle("裁剪", (node, title) => hasTitle(node, title) || hasTitle(node, "图片裁剪"));
       const upload = withTitle("本地上传") || withTitle("上传图片");
       const duplicateTitle = "素材中心已有如下素材，无需重复上传";
       const duplicate = withTitle(duplicateTitle, (modal, title) => hasTitle(modal, title) || duplicateTitles(modal, title).length);
-      const unknown = extra.find(node => ![crop, upload, duplicate].some(owned => owned && (node === owned || node.contains(owned))));
+      const lists = uploadLists(dialog);
+      if (lists.length > 1) return fail("MODAL_BLOCKED", "素材中心出现多个上传列表，需要核对。");
+      const [list] = lists;
+      const liveCrop = !batch && crop && crop !== dialog && crop !== known &&
+        Number.isInteger(initialCount) && selected(dialog)?.count === initialCount;
+      const cropList = list && !duplicate && !duplicateDismissed &&
+        (liveCrop && (!cropUploadList || cropUploadList === list) || cropped && cropUploadList === list);
+      const closedCropList = cropUploadList && !isActiveUploadList(cropUploadList) ? cropUploadList : null;
+      const allowedList = cropList ? list : closedCropList;
+      const listHeader = allowedList && uploadListHeader(allowedList);
+      const listModal = node => listHeader && allowedList.contains(node) && node.contains(listHeader);
+      const unknown = extra.find(node => !listModal(node) &&
+        ![crop, upload, duplicate].some(owned => owned && (node === owned || node.contains(owned))));
       if (unknown) {
         const title = [...unknown.querySelectorAll('h1,h2,h3,[role="heading"],[data-testid="beast-core-modal-header"]')].find(visible);
         const label = clean(title?.innerText || title?.textContent).slice(0, 100);
@@ -372,20 +557,36 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
         const matchedBatch = batch && items.length > 0 && items.every(item => item.src && requested.includes(stem(item.filename))) &&
           new Set(items.map(item => stem(item.filename))).size === items.length &&
           new Set(items.map(item => imageKey(item.src))).size === items.length;
+        const renamed = ownedSingle && !sameFile && view && items.length === 1 &&
+          generatedFilename.test(filename || "") && generatedFilename.test(localFilename || "");
         filteredDuplicates = Boolean(batch && allDuplicates && view);
-        if (!(sameFile || matchedBatch || filteredDuplicates) || !close || !Number.isInteger(initialCount) ||
+        if (!(sameFile || matchedBatch || filteredDuplicates || renamed) || !close || !Number.isInteger(initialCount) ||
             selected(dialog)?.count !== initialCount) {
           return fail("UPLOAD_UNVERIFIED", "Temu 的重复素材提示与本次上传的文件不一致。");
         }
         for (const item of items) if (item.src) duplicateSources.set(stem(item.filename), imageKey(item.src));
+        if (!batch && filename)
+          observedSingleDuplicate = { filename: stem(filename), src: duplicateSources.get(stem(filename)) };
+        if (renamed) renamedDuplicate = observedSingleDuplicate;
+        if (ownedSingle && sameFile && view) {
+          nativeSingleDuplicate = {
+            ...observedSingleDuplicate,
+            previousFilters: materialIdInputs(dialog).map(input => clean(input.value)),
+          };
+        }
         duplicateDismissed = true;
         lastCard = null;
-        (filteredDuplicates ? view : close).click();
+        (filteredDuplicates || renamedDuplicate || nativeSingleDuplicate ? view : close).click();
         return null;
+      }
+      if (duplicateOnly && !duplicateDismissed && [crop, upload].some(area => area && area !== dialog && area !== known)) {
+        return fail("UPLOAD_UNVERIFIED", "Temu 未提供原图库图片的重复素材提示，停止处理现有图片。");
       }
       if (crop && crop !== dialog && crop !== known && !cropped && !duplicateDismissed) {
         const confirm = enabledButton(crop, "确认裁剪");
         if (confirm) {
+          if (list && !(cropList && hitsButton(confirm))) return fail("MODAL_BLOCKED", "无法核对上传列表前方的「确认裁剪」按钮。");
+          if (cropList) cropUploadList = list;
           cropped = true;
           confirm.click();
         }
@@ -395,17 +596,17 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
       if (saveArea && saveArea !== dialog && saveArea !== known && !savedAt && !duplicateDismissed) {
         const save = enabledButton(saveArea, "保存");
         if (save) {
+          if (list && (crop || cropped) && !(cropList && hitsButton(save)))
+            return fail("MODAL_BLOCKED", "无法核对上传列表前方的「保存」按钮。");
           savedAt = Date.now();
           save.click();
         }
         return null;
       }
-      if (extra.length) return null;
+      if (extra.some(node => !listModal(node))) return null;
       if (closingList && isActiveUploadList(closingList)) return null;
-      const lists = uploadLists(dialog);
-      if (lists.length > 1) return fail("MODAL_BLOCKED", "素材中心出现多个上传列表，需要核对。");
-      if (lists.length) {
-        closingList = lists[0];
+      if (list) {
+        closingList = list;
         if (!clickPickerHeading(dialog)) return fail("UPLOAD_UNVERIFIED", "未找到可安全关闭上传列表的位置。");
         lastCard = null;
         return null;
@@ -439,14 +640,35 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
       }
       if (duplicateDismissed) {
         duplicateLibraryReadyAt ||= Date.now();
-        const timedOut = Date.now() - duplicateLibraryReadyAt >= (duplicateSources.size ? 4500 : 1200);
-        if (selected(dialog)?.count !== initialCount) {
+        const waitMs = nativeSingleDuplicate ? 6500 : duplicateSources.size || renamedDuplicate ? 4500 : 1200;
+        const timedOut = Date.now() - duplicateLibraryReadyAt >= waitMs;
+        const selection = selected(dialog);
+        const nativeCard = nativeSingleDuplicate && unique(duplicateList(nativeSingleDuplicate, selection?.count) || []);
+        const checkedByTemu = selection?.count === initialCount + 1 && nativeCard &&
+          (isOrdered ? nativeCard.slot === selection.count : nativeCard.checked);
+        if (selection?.count !== initialCount && !checkedByTemu) {
           lastCard = null;
-          return timedOut ? fail("UPLOAD_UNVERIFIED", "关闭重复素材提示后，无法核对原有图片选择。") : null;
+          if (!timedOut) return null;
+          const state = selection ? "读回 " + Math.min(selection.count, 99) + " 张" : "计数未核实";
+          const proof = nativeSingleDuplicate ? "（开始 " + Math.min(initialCount, 99) + " 张，" + state + "，" +
+            (duplicateFilterState || "筛选未读取") + (nativeCard?.checked ? "，筛选素材已选" : "") + "）" : "";
+          return fail("UPLOAD_UNVERIFIED", "关闭重复素材提示后，无法核对原有图片选择。" + proof);
         }
-        const card = unique(duplicateSources.has(name) ? bySource(name) :
-          mediaCards(dialog, true).filter(card => card.libraryFilename === name));
-        if (!card && !refreshed && duplicateSources.size) refreshed = refreshLibrary(dialog);
+        const filtered = renamedDuplicate && duplicateList();
+        // A single server-reported existing alias plus its exact canonical
+        // image source also identifies the card when this picker omits the
+        // ID filter/counter. Never use a name-only scan of the unfiltered library.
+        const exactSource = renamedDuplicate?.src && mediaCards(dialog, true).filter(card =>
+          card.libraryFilename === renamedDuplicate.filename && imageKey(card.src) === renamedDuplicate.src);
+        const card = nativeSingleDuplicate
+          ? nativeCard
+          : renamedDuplicate
+          ? unique((filtered || exactSource || []).filter(card => card.libraryFilename === renamedDuplicate.filename &&
+              (!renamedDuplicate.src || imageKey(card.src) === renamedDuplicate.src)).map(card => ({ ...card, filename: name })))
+          : unique(duplicateSources.has(name) ? bySource(name) : mediaCards(dialog, true).filter(card => card.libraryFilename === name));
+        if (!card && renamedDuplicate?.src)
+          warmMaterialCard(dialog, filename => filename === renamedDuplicate.filename, warmedDuplicateCards);
+        if (!card && !renamedDuplicate && !nativeSingleDuplicate && !refreshed && duplicateSources.size) refreshed = refreshLibrary(dialog);
         if (card && card.identity === lastCard?.identity && card.src === lastCard?.src) {
           return { ok: true, duplicate: true, card: receipt(card) };
         }
@@ -457,7 +679,9 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
         (card.libraryFilename === name || cropped && savedAt));
       if (matches.length > 1) return fail("UPLOAD_UNVERIFIED", "出现多张同名的新素材，无法核对这次上传的文件。");
       const [card] = matches;
-      if (card && card.identity === lastCard?.identity && card.src === lastCard?.src) return { ok: true, card: receipt(card) };
+      if (card && card.identity === lastCard?.identity && card.src === lastCard?.src) {
+        return duplicateOnly ? fail("UPLOAD_UNVERIFIED", "Temu 未提供原图库图片的重复素材提示。") : { ok: true, card: receipt(card) };
+      }
       lastCard = card;
       if (!card && !refreshed) refreshed = refreshLibrary(dialog);
       return null;
@@ -473,24 +697,65 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
         .map(card => ({ ...card, filename }));
     }
 
-    function duplicateList() {
-      const filter = unique([...dialog.querySelectorAll('input[placeholder="请输入素材ID"]')].filter(visible));
+    function duplicateList(nativeSingle, selectedCount) {
+      const inputs = materialIdInputs(dialog);
+      const filter = unique(inputs);
+      const unresolved = reason => { duplicateFilterState = reason; return null; };
+      if (!filter) return unresolved(inputs.length ? "多个素材编号筛选框" : "缺少素材编号筛选框");
       const ids = clean(filter?.value).split(/[\s,，]+/u);
-      if (ids.length !== requested.length || new Set(ids).size !== ids.length || ids.some(id => !/^\d{5,30}$/u.test(id))) return null;
+      if (ids.length !== requested.length || new Set(ids).size !== ids.length || ids.some(id => !/^\d{5,30}$/u.test(id)))
+        return unresolved("筛选框未回读到指定数量的素材编号");
+      if (nativeSingle?.previousFilters.includes(ids[0])) return unresolved("未观察到新的素材编号筛选");
       const counts = new Set([...dialog.querySelectorAll("div,span,p")].filter(visible)
         .map(node => /^共有\s*(\d+)\s*条$/u.exec(clean(node.innerText || node.textContent))?.[1]).filter(Boolean));
-      if (counts.size !== 1 || !counts.has(String(ids.length))) return null;
+      if (counts.size !== 1 || !counts.has(String(ids.length))) return unresolved("筛选结果总数未通过核对");
       const tiles = materialLibraryCards(dialog);
-      if (tiles.some(tile => /^\d{5,30}$/u.test(materialIdentity(tile)) && !ids.includes(materialIdentity(tile)))) return null;
+      if (tiles.some(tile => /^\d{5,30}$/u.test(materialIdentity(tile)) && !ids.includes(materialIdentity(tile))))
+        return unresolved("筛选编号和卡片编号不符");
+      if (nativeSingle) {
+        const tile = unique(tiles);
+        if (!tile) return unresolved("原生筛选未显示唯一素材卡片");
+        const tileId = materialIdentity(tile);
+        if (tileId && tileId !== ids[0]) return unresolved("筛选编号和卡片编号不符");
+        const libraryFilename = clean(materialLabel(tile)).replace(/\.(?:jpe?g|png|webp)$/iu, "");
+        const proof = materialSelection(tile);
+        const thumbnail = materialPreview(tile);
+        if (!thumbnail) {
+          warmMaterialCard(dialog, (_name, candidate) => candidate === tile, warmedDuplicateCards);
+          return unresolved("原生筛选卡片的缩略图尚未加载");
+        }
+        const src = materialSource(thumbnail);
+        if (!src || (nativeSingle.src && imageKey(src) !== nativeSingle.src)) return unresolved("缩略图来源与弹窗不符");
+        if (libraryFilename !== nativeSingle.filename && !tileId) {
+          // Temu may omit the card's ID after picking this result for us.
+          const priorIds = new Set(previouslySelected.map(card => clean(card.identity)).filter(Boolean));
+          const priorSources = new Set(previouslySelected.map(card => imageKey(clean(card.src))).filter(Boolean));
+          const exactBaseline = previouslySelected.length === initialCount &&
+            priorIds.size === initialCount && priorSources.size === initialCount &&
+            !priorIds.has(ids[0]) && !priorSources.has(imageKey(src));
+          const alreadySelected = selectedCount === initialCount + 1 &&
+            (isOrdered ? proof.slot === selectedCount : proof.checked);
+          const readyToSelect = selectedCount === initialCount && !proof.checked;
+          if (!exactBaseline) return unresolved("原选择或新素材来源未通过核对");
+          if (!(alreadySelected || readyToSelect)) return unresolved("素材选择未到预期（开始 " + Math.min(initialCount, 99) +
+            " 张，前序已核对 " + Math.min(previouslySelected.length, 99) + " 张，读回 " +
+            (Number.isInteger(selectedCount) ? Math.min(selectedCount, 99) : "未知") +
+            "，筛选卡片" + (proof.checked ? "已选" : "未选") + (proof.slot ? "，第 " + proof.slot + " 槽" : "") + "）");
+        }
+        duplicateFilterState = "已核对原生筛选的唯一素材";
+        return [{ filename: name, libraryFilename, identity: ids[0], src, ...proof, nativeDuplicate: true }];
+      }
       const cards = mediaCards(dialog, true);
       if (cards.length !== ids.length) {
         // Filtering can reveal old upload names and thumbnails that load only when visible.
         // Warm solely within the exact filtered set; selecting still requires a source match.
         warmMaterialCard(dialog, (_filename, tile) => ids.includes(materialIdentity(tile)) || tiles.length === ids.length,
           warmedDuplicateCards);
-        return null;
+        return unresolved("可读取的卡片数与筛选结果总数不符");
       }
-      if (cards.some(card => /^\d{5,30}$/u.test(card.identity) && !ids.includes(card.identity))) return null;
+      if (cards.some(card => /^\d{5,30}$/u.test(card.identity) && !ids.includes(card.identity)))
+        return unresolved("筛选编号和素材回读编号不符");
+      duplicateFilterState = "筛选编号和结果数量已核对";
       return cards;
     }
   }
@@ -507,6 +772,19 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     if (!control || !dialog.contains(control) || picker() !== dialog) return false;
     control.click();
     return true;
+  }
+
+  function materialIdInputs(dialog) {
+    return [...dialog.querySelectorAll('input[placeholder="请输入素材ID"]')].filter(visible);
+  }
+
+  function uniqueNativeMaterialId(dialog) {
+    const filter = unique(materialIdInputs(dialog));
+    const tiles = materialLibraryCards(dialog);
+    const count = new Set([...dialog.querySelectorAll("div,span,p")].filter(visible)
+      .map(node => /^共有\s*(\d+)\s*条$/u.exec(clean(node.innerText || node.textContent))?.[1]).filter(Boolean));
+    const id = clean(filter?.value);
+    return count.size === 1 && count.has("1") && tiles.length === 1 && /^\d{5,30}$/u.test(id) ? id : "";
   }
 
   function materialLibraryCards(dialog) {
@@ -541,6 +819,14 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     return false;
   }
 
+  function materialSelection(card) {
+    const marker = unique([...card.querySelectorAll('[class*="index-module_checkedIcon__"]')].filter(visible));
+    const selectedOrder = clean(marker?.innerText || marker?.textContent);
+    const checked = card.matches('[class*="index-module_checked__"]');
+    const slot = checked && /^\d{1,3}$/u.test(selectedOrder) ? Number(selectedOrder) : null;
+    return { checked, slot };
+  }
+
   function mediaCards(dialog, allNames = false) {
     if (!filenames.length) return [];
     const names = new Set(filenames);
@@ -555,13 +841,11 @@ export async function temuMediaPage({ href, kind, key, filenames = [], previous 
     }
     function record({ libraryFilename, candidates }, image, card) {
       const src = materialSource(image);
-      const identity = materialIdentity(card) || src;
-      const marker = unique([...card.querySelectorAll('[class*="index-module_checkedIcon__"]')].filter(visible));
-      const selectedOrder = clean(marker?.innerText || marker?.textContent);
-      const checked = card.matches('[class*="index-module_checked__"]');
-      const slot = checked && /^\d{1,3}$/u.test(selectedOrder) ? Number(selectedOrder) : null;
+      const materialId = materialIdentity(card);
+      const identity = materialId || src;
+      const { checked, slot } = materialSelection(card);
       for (const filename of candidates) {
-        found.set(filename + "\0" + libraryFilename + "\0" + identity, { filename, libraryFilename, identity, src, checked, slot, target: image });
+        found.set(filename + "\0" + libraryFilename + "\0" + identity, { filename, libraryFilename, identity, materialId, src, checked, slot, target: image });
       }
     }
 

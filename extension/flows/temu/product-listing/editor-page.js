@@ -1,5 +1,5 @@
 /** Executed as a self-contained function in the pinned Temu editor document. */
-export async function temuEditorPage({ kind, href, categoryPath, key, value, role, identifier, expectedCount }) {
+export async function temuEditorPage({ kind, href, categoryPath, expectedSite, workbookParcelOptions, key, value, role, identifier, expectedCount }) {
   const scope = () => window === window.top && location.origin === "https://agentseller.temu.com" &&
     location.pathname === "/goods/edit" && location.href === href;
   const fail = (code, message) => ({ ok: false, code, message });
@@ -35,8 +35,25 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
   };
 
   if (!scope()) return fail("PAGE_CHANGED", "Temu 商品页已切换。");
+  if (kind === "visibility") return { ok: true, visible: document.visibilityState === "visible" && document.hasFocus() };
   if (blocked()) return fail("MODAL_BLOCKED", "Temu 表单上有弹窗，请核对后继续。");
   if (!ready()) return fail("EDITOR_LOADING", "商品信息表单还在加载。");
+  if (expectedSite) {
+    const siteLabels = [...root.querySelectorAll('label,span,div,[data-field-label]')].filter(node =>
+      visible(node) && translated(node.innerText || node.textContent) === "经营站点" &&
+      ![...node.children].some(child => translated(child.innerText || child.textContent) === "经营站点"));
+    const visibleSites = new Set();
+    for (const label of siteLabels) {
+      for (let node = label, depth = 0; node && node !== root && depth < 4; node = node.parentElement, depth++) {
+        if (translated(node.innerText || node.textContent) !== "经营站点") break;
+        const value = node.nextElementSibling;
+        const text = visible(value) && translated(value.innerText || value.textContent);
+        if (/^[\p{L} .'-]{2,40}(?:站|地区)$/u.test(text)) { visibleSites.add(text); break; }
+      }
+    }
+    if (visibleSites.size !== 1 || !visibleSites.has(expectedSite))
+      return fail("RESUME_SITE_CHANGED", "原草稿经营站点与本次指定站点未能核对。");
+  }
   const titleFields = kind === "inspect" ? resolveTitles() : null;
   if (titleFields?.size === 0) return fail("EDITOR_LOADING", "商品名称输入框尚未加载或无法唯一定位。");
   if (categoryPath?.length) {
@@ -140,10 +157,10 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
   }
 
   function rowLabelSet(input) {
-    const row = input.closest("tr");
+    const row = input.closest('tr,[role="row"]');
     if (!row) return [];
-    const cells = [...row.cells];
-    for (let index = row.sectionRowIndex - 1; index >= 0; index--) {
+    const cells = [...row.cells || row.querySelectorAll(':scope > [role="cell"],:scope > [role="gridcell"],:scope > [role="rowheader"]')];
+    for (let index = (row.sectionRowIndex ?? 0) - 1; index >= 0; index--) {
       for (const cell of row.parentElement.rows[index]?.cells || []) {
         if (cell.rowSpan === 0 || index + cell.rowSpan > row.sectionRowIndex) cells.push(cell);
       }
@@ -153,14 +170,74 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       .filter(text => text && !/^[-–—]+$/u.test(text)).slice(0, 12);
   }
 
+  function workbookParcelBindings() {
+    const bound = new Map();
+    const normalize = text => translated(text).replace(/\s+/gu, "").toLowerCase();
+    if (!Array.isArray(workbookParcelOptions) || !workbookParcelOptions.length ||
+        workbookParcelOptions.some(value => typeof value !== "string" || !normalize(value))) return bound;
+    const expected = workbookParcelOptions.map(normalize);
+    const belongs = node => {
+      const row = node.closest('tbody tr,[role="row"]');
+      if (!row) return false;
+      const observed = new Set(rowLabelSet(node).map(normalize));
+      return expected.every(label => observed.has(label));
+    };
+    const ids = new Set([...root.querySelectorAll('[id*=".siteSupplierPriceMap."]')].filter(node => visible(node) && belongs(node))
+      .map(node => skuId(node.id)?.[1]).filter(Boolean));
+    if (ids.size !== 1) return bound;
+    const [skuGroup] = ids;
+    const logisticsTables = [...root.querySelectorAll("table")].filter(table => {
+      if (!visible(table) || !table.tHead) return false;
+      const cells = [...(table.tHead.rows[table.tHead.rows.length - 1]?.cells ?? table.tHead.children)];
+      const headings = cells.filter(visible).map(cell => normalize(cell.innerText || cell.textContent));
+      return headings.length === 4 && headings[0] === "容量" && /^敏感属性(?:说明及测量示例)?$/u.test(headings[1]) &&
+        /^体积\(单位:cm\)(?:货品体积测量示例)?$/u.test(headings[2]) && headings[3] === "重量";
+    });
+    if (logisticsTables.length !== 1) return bound;
+    const rows = [...logisticsTables[0].tBodies].flatMap(body => [...body.rows]).filter(row => visible(row) &&
+      row.cells.length === 4 && expected.includes(normalize(row.cells[0].innerText || row.cells[0].textContent)) && belongs(row.cells[0]));
+    if (rows.length !== 1) return bound;
+    const [, , volume, weight] = rows[0].cells;
+    const inputTypes = 'input[type="text"],input[type="number"],input:not([type])';
+    const editable = node => visible(node) && !node.matches(':disabled,[readonly]') && !node.closest(csselect);
+    const lengthInputs = [...volume.querySelectorAll(inputTypes)].filter(editable);
+    const weightInputs = [...weight.querySelectorAll(inputTypes)].filter(editable);
+    if (lengthInputs.length !== 3 || weightInputs.length !== 1 ||
+        !/^(?:g|克)$/u.test(normalize(weight.innerText || weight.textContent))) return bound;
+    const axes = new Map([["最长边", "inputLen"], ["次长边", "inputWidth"], ["最短边", "inputHeight"]]);
+    const members = new Map();
+    for (const input of lengthInputs) {
+      const known = [input.getAttribute("aria-label"), input.getAttribute("placeholder"),
+        ...[...input.labels || []].filter(visible).map(node => node.textContent)];
+      for (let holder = input.parentElement; holder && holder !== volume; holder = holder.parentElement) {
+        if ([...holder.querySelectorAll(inputTypes)].filter(editable).length !== 1) break;
+        known.push(holder.innerText || holder.textContent);
+      }
+      const axis = new Set(known.map(text => axes.get(normalize(text).replace(/(?:\((?:cm|厘米)\)|cm|厘米)$/u, "")))
+        .filter(Boolean));
+      if (axis.size !== 1) return bound;
+      const [member] = axis;
+      if (members.has(member)) return bound;
+      members.set(member, input);
+    }
+    members.set("inputWeight", weightInputs[0]);
+    for (const [member, input] of members) {
+      bound.set(input, { key: `temu-parcel:${skuGroup}:${member}`, skuGroup, member });
+    }
+    return bound;
+  }
+
+  let parcelBindings;
+
   function fromField(input, titleKey) {
     const holder = holderFor(input);
     const property = !titleKey && singleProperty(input);
-    const id = titleKey || property?.key || holder?.id;
+    const parcel = workbookParcelOptions && !titleKey && !property && (parcelBindings ??= workbookParcelBindings()).get(input);
+    const id = titleKey || property?.key || parcel?.key || holder?.id;
     if (!id || !titleKey && Object.hasOwn(titleLabels, id) || input.matches(':disabled,[readonly]') ||
         input.closest('[aria-disabled="true"],[aria-readonly="true"]')) return null;
     const section = input.closest(formItem);
-    const sku = skuId(id);
+    const sku = parcel ? [id, parcel.skuGroup, parcel.member] : skuId(id);
     if (sku && input.closest('[data-placeholder="true"],[class*="skeleton" i]')) return null;
     const label = property?.label || names[id] || shipping[sku?.[2]] || skuNames[sku?.[2]] ||
       (sku?.[2]?.startsWith("siteSupplierPriceMap.") ? "申报价格（CNY）" : "") ||
@@ -189,7 +266,7 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
           input.isContentEditable ? input.textContent : input.value,
         options, min: constraint("min"), max: constraint("max"), maxLength: constraint("maxlength"),
         ...(box.width && box.height && { position: [box.top, box.left] }),
-        ...(sku && { skuGroup: sku[1], skuMember: sku[2], rowLabels: rowLabelSet(holder) }),
+        ...(sku && { skuGroup: sku[1], skuMember: sku[2], rowLabels: rowLabelSet(parcel ? input : holder) }),
       },
     };
   }
@@ -205,7 +282,7 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       const title = resolveTitles().get(id);
       return title && fromField(title, id);
     }
-    if (id.startsWith("temu-property:")) {
+    if (id.startsWith("temu-property:") || id.startsWith("temu-parcel:")) {
       const matches = [...root.querySelectorAll(control)].filter(visibleField)
         .map(input => fromField(input)).filter(entry => entry?.field.key === id);
       return matches.length === 1 ? matches[0] : null;
@@ -332,18 +409,31 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       const main = area.id === "noCostumeCarouselImgsI18n.common";
       const sku = /^productSkuMap\.[\w-]*\.previewImgsI18n\.common$/u.test(area.id);
       const skc = /^productSkcList\[(\d{1,3})\]\.carouselImgsI18n\.common$/u.exec(area.id);
-      if ((!main && !sku && !skc) || !visible(area) || !area.querySelector('[class^="upload-trigger_wrap__"]')) continue;
-      const images = [...area.querySelectorAll('img[src]')].filter(node => visible(node) &&
-        !node.closest('[class^="upload-trigger_wrap__"],[aria-busy="true"],[class*="uploading" i]') &&
-        /^https?:\/\//iu.test(node.src) && !node.matches('[class*="placeholder" i],[class*="icon" i]')).map(node => {
+      if ((!main && !sku && !skc) || !visible(area)) continue;
+      const hasTrigger = Boolean(area.querySelector('[class^="upload-trigger_wrap__"]'));
+      // A filled one-image SKU slot replaces its upload trigger with the actual sortable preview.
+      if (!hasTrigger && !sku) continue;
+      const images = [...area.querySelectorAll('img[src]')].flatMap(node => {
+        if (!visible(node) || node.closest('[aria-busy="true"],[class*="uploading" i]') ||
+            node.matches('[class*="placeholder" i],[class*="icon" i]') || !/^https?:\/\//iu.test(node.src)) return [];
         const url = new URL(node.currentSrc || node.src);
-        return url.origin + url.pathname;
+        const isSellerPhoto = url.protocol === "https:" && /(?:^|\.)kwcdn\.com$/iu.test(url.hostname) &&
+          (/^\/product\//u.test(url.pathname) || /\/\d{2,4}x(?:\d{2,4})?$/u.test(url.pathname));
+        if (!hasTrigger) {
+          const preview = node.closest('[class*="preview-image_itemProduct__"]');
+          const sortable = node.closest(".beast-sortable-item");
+          if (!isSellerPhoto || !node.matches('[class*="preview-image_img__"]') ||
+              !area.contains(preview) || !area.contains(sortable)) return [];
+        }
+        if (node.closest('[class^="upload-trigger_wrap__"]') && !((main || sku) && isSellerPhoto)) return [];
+        return [url.origin + url.pathname];
       });
       const markers = images.length;
+      if (!hasTrigger && markers !== 1) continue;
       if (main) {
-        list.push({ key: area.id, role: "main", mode: "material", multiple: true, markers, minimum: 3 });
+        list.push({ key: area.id, role: "main", mode: "material", multiple: true, markers, images, minimum: 3 });
       } else if (sku) {
-        list.push({ key: area.id, role: "variant", mode: "material", multiple: true, markers, rowLabels: rowLabelSet(area) });
+        list.push({ key: area.id, role: "variant", mode: "material", multiple: true, markers, images, filledReadbackOnly: !hasTrigger, rowLabels: rowLabelSet(area) });
       } else {
         const color = document.getElementById(`productSkcList[${skc[1]}].mainSpec[0]`);
         const input = color?.querySelector('input[data-testid="beast-core-input-htmlInput"]');
@@ -434,7 +524,7 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
     const rows = new Map();
     for (const { input, field } of uniqueFields) {
       if (!field.skuGroup || !/^(?:siteSupplierPriceMap\.[\w-]+|stock|quantity)$/u.test(field.skuMember) ||
-          !visible(input.closest("tbody tr"))) continue;
+          !visible(input.closest('tbody tr,[role="row"]'))) continue;
       const prior = rows.get(field.skuGroup) || [];
       rows.set(field.skuGroup, [...new Set([...prior, ...field.rowLabels])]);
     }
@@ -484,7 +574,7 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
       return fail("VALUE_INVALID", `「${field.label}」超出平台校验范围。`);
     }
   }
-  const titleComparable = text => text.normalize("NFKC").replace(/[‘’]/gu, "'").toLowerCase();
+  const titleComparable = text => text.toLowerCase();
   const sameValue = actual => actual === wanted || key === "productEnName" &&
     typeof actual === "string" && typeof wanted === "string" && titleComparable(actual) === titleComparable(wanted);
   if (sameValue(field.value)) return { ok: true, status: "unchanged", ...defaultOutcome };
@@ -502,6 +592,7 @@ export async function temuEditorPage({ kind, href, categoryPath, key, value, rol
   }
   await new Promise(resolve => setTimeout(resolve, 35));
   if (!scope() || blocked()) return fail("PAGE_CHANGED", "写入后页面发生变化，请检查结果。");
+  if (key.startsWith("temu-parcel:")) parcelBindings = undefined;
   const readback = getField(key);
   if (!readback || !sameValue(readback.field.value) || readback.input.getAttribute("aria-invalid") === "true" ||
       readback?.input.validity?.valid === false) return fail("READBACK_MISMATCH", `「${field.label}」的填写结果未能核对。`);

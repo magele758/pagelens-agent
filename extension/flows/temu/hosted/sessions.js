@@ -2,32 +2,51 @@ import { shopeeShopId } from "../../shopee/product-listing/definition.js";
 import { waitForTemu } from "../workflow-tab.js";
 
 export const defaultHostedShopId = "1901697826";
+export const TEMU_REGION_ORIGINS = Object.freeze({
+  global: "https://agentseller.temu.com",
+  us: "https://agentseller-us.temu.com",
+  eu: "https://agentseller-eu.temu.com",
+});
+export const TEMU_REGION_LABELS = Object.freeze({
+  global: "全球",
+  us: "美国",
+  eu: "欧区",
+});
+export function temuRegionOrigin(region = "global") {
+  return TEMU_REGION_ORIGINS[region] || TEMU_REGION_ORIGINS.global;
+}
 const temuList = "https://agentseller.temu.com/goods/list";
 const shopName = platform => platform === "temu" ? "Temu" : "Shopee";
-export const hostedListUrl = (platform, shopId = defaultHostedShopId) => platform === "temu" ? temuList :
-  `https://seller.shopee.cn/portal/product/mtsku/list?cnsc_shop_id=${encodeURIComponent(shopId)}`;
+export const hostedListUrl = (platform, shopId = defaultHostedShopId, region = "global") => platform === "temu"
+  ? `${temuRegionOrigin(region)}/goods/list`
+  : `https://seller.shopee.cn/portal/product/mtsku/list?cnsc_shop_id=${encodeURIComponent(shopId)}`;
 
 function urlOf(value) {
   try { const url = new URL(value); return url.protocol === "https:" && !url.username && !url.password ? url : null; }
   catch { return null; }
 }
 
-function sameList(value, target) {
+function sameList(value, target, anyTemuRegion = false) {
   const url = urlOf(value);
-  return url && url.origin === target.origin && url.pathname.replace(/\/$/u, "") === target.pathname &&
-    (target.href === temuList || shopeeShopId(url.href) === shopeeShopId(target.href));
+  if (!url || url.pathname.replace(/\/$/u, "") !== target.pathname) return false;
+  if (anyTemuRegion && Object.values(TEMU_REGION_ORIGINS).includes(url.origin)) return true;
+  return url.origin === target.origin &&
+    (target.pathname === "/goods/list" || shopeeShopId(url.href) === shopeeShopId(target.href));
 }
 
 export function isHostedLoginUrl(value, platform) {
   const url = urlOf(value);
   if (!url) return false;
-  const allowed = platform === "temu" ? ["agentseller.temu.com", "agentseller-eu.temu.com", "seller.kuajingmaihuo.com", "passport.temu.com"] :
-    ["seller.shopee.cn", "account.seller.shopee.cn", "accounts.shopee.cn", "passport.shopee.cn"];
+  const allowed = platform === "temu"
+    ? ["agentseller.temu.com", "agentseller-eu.temu.com", "agentseller-us.temu.com", "seller.kuajingmaihuo.com", "passport.temu.com"]
+    : ["seller.shopee.cn", "account.seller.shopee.cn", "accounts.shopee.cn", "passport.shopee.cn"];
   return allowed.includes(url.hostname) && /(?:^|\/)(?:login|seller-login|sign[-_]?in|auth\/(?:login|authentication)|account\/signin)(?:[/.]|$)/iu.test(url.pathname);
 }
 
 // Serialized by chrome.scripting. Route, seller UI and sign-in evidence are checked separately.
-export function inspectHostedSellerPage(platform, { identityOnly = false } = {}) {
+export function inspectHostedSellerPage(platform, { identityOnly = false, preferSellerHeader = false,
+  includeTemuShopId = false, expectedUrl } = {}) {
+  if (expectedUrl && location.href !== expectedUrl) return { status: 'changed' };
   const visible = node => node.isConnected && node.getClientRects().length && !node.closest('[hidden],[inert],[aria-hidden="true"]') &&
     getComputedStyle(node).visibility !== "hidden";
   const text = node => String(node?.innerText || node?.textContent || "").trim().replace(/\s+/gu, " ");
@@ -45,35 +64,63 @@ export function inspectHostedSellerPage(platform, { identityOnly = false } = {})
   const names = identities.map(text).filter(realName);
   let name = names[0] || "";
   if (identityOnly) {
-    const distinct = new Set(names.map(label => label.normalize('NFKC')));
-    return distinct.size === 1 ? { status: 'ready', name } : { status: 'loading' };
+    const header = preferSellerHeader && isTemu
+      ? identities.filter(node => node.matches('[class*="account-info_mallInfo__"]')).map(text).filter(realName) : [];
+    const current = header.length ? header : names;
+    const distinct = new Set(current.map(label => label.normalize('NFKC')));
+    if (distinct.size !== 1) return { status: 'loading' };
+    const view = { status: 'ready', name: current[0] };
+    if (!isTemu || !includeTemuShopId) return view;
+
+    // Project only Temu's non-secret mall selector, never the session cookies or an Ads ID.
+    const ids = [...new Set(document.cookie.split(';').flatMap(part => {
+      const match = /^mallid=(.*)$/u.exec(part.trim());
+      if (!match) return [];
+      try { return [decodeURIComponent(match[1]).trim()]; } catch { return ['invalid']; }
+    }))];
+    if (!ids.length || ids.length === 1 && ['', 'undefined', 'null'].includes(ids[0]))
+      return { ...view, identityFailure: 'id-missing' };
+    if (ids.length !== 1 || !/^[1-9]\d{0,31}$/u.test(ids[0])) return { ...view, identityFailure: 'selector-conflict' };
+    return { ...view, shopId: ids[0] };
   }
   if (!isTemu && !name) {
     const labels = shown('header,[role="banner"],[class*="header" i]').flatMap(el => text(el).split(/\s+/u));
     name = labels.find(label => /^[\w.-]+:main$/iu.test(label)) || labels.find(label => /^[\p{Script=Han}A-Za-z0-9（）()·]{3,60}公司$/u.test(label)) || "";
   }
-  const catalog = isTemu ? /商品列表|商品管理|Product List|Manage Products/iu : /全球商品|全球SKU|Global (?:Products?|SKU)|我的商品/iu;
-  const tools = isTemu ? /商品名称|商品ID|商品名称\/ID|商品状态|新增商品|发布商品|Product Name|Product ID/iu :
-    /全球商品编号|全球商品名称|全球商品货号|商品货号|创建全球商品|新增全球商品|添加全球商品|Global SKU|商品名称/iu;
+  const isOrderPage = isTemu && /\/mmsos\/(?:orders|order-list)\.html/iu.test(location.pathname);
+  const catalog = isOrderPage
+    ? /订单列表|全部订单|卖家履约订单|合作对接仓履约订单|Orders/iu
+    : (isTemu ? /商品列表|商品管理|Product List|Manage Products/iu : /全球商品|全球SKU|Global (?:Products?|SKU)|我的商品/iu);
+  const tools = isOrderPage
+    ? /订单信息|订单状态|子订单信息|订单号|导出订单|查询/iu
+    : (isTemu ? /商品名称|商品ID|商品名称\/ID|商品状态|新增商品|发布商品|Product Name|Product ID/iu :
+      /全球商品编号|全球商品名称|全球商品货号|商品货号|创建全球商品|新增全球商品|添加全球商品|Global SKU|商品名称/iu);
   if (catalog.test(body) && (name || tools.test(body))) return { status: "ready", name };
   return { status: "loading" };
 }
 
-export async function hostedSession(platform, { shopId = defaultHostedShopId, windowId, signal,
-  create = true, timeout = 25000, chromeApi = chrome, previousTabId, previousOwned = false, keep = false, preferredTabId } = {}) {
-  const target = new URL(hostedListUrl(platform, shopId));
+export async function hostedSession(platform, { shopId = defaultHostedShopId, region, windowId, signal,
+  create = true, timeout = 25000, chromeApi = chrome, previousTabId, previousOwned = false, keep = false,
+  preferredTabId, fresh = false, keepLoginTab = true } = {}) {
+  const target = new URL(hostedListUrl(platform, shopId, region || "global"));
+  const anyTemuRegion = platform === "temu" && !region;
   const tabs = chromeApi.tabs;
-  const previous = Number.isInteger(previousTabId) && await tabs.get(previousTabId).catch(() => null);
-  const all = await tabs.query({ url: target.origin + "/*" });
-  const matching = all.filter(tab => sameList(tab.pendingUrl || tab.url, target));
+  const previous = !fresh && Number.isInteger(previousTabId) && await tabs.get(previousTabId).catch(() => null);
+  const queryUrls = anyTemuRegion
+    ? Object.values(TEMU_REGION_ORIGINS).map(o => o + "/*")
+    : [target.origin + "/*"];
+  const all = fresh ? [] : await tabs.query({ url: queryUrls });
+  const matching = all.filter(tab => sameList(tab.pendingUrl || tab.url, target, anyTemuRegion));
   matching.sort((a, b) => Number(b.id === preferredTabId) - Number(a.id === preferredTabId) ||
     Number(b.windowId === windowId) - Number(a.windowId === windowId) ||
     Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
   let tab = matching[0] || (previous && isHostedLoginUrl(previous.pendingUrl || previous.url, platform) ? previous : null);
   let owned = Boolean(tab && tab.id === previousTabId && previousOwned);
-  if (!tab && previous && previousOwned && urlOf(previous.url)?.origin === target.origin &&
+  const prevOrigin = urlOf(previous?.url)?.origin;
+  const prevOriginMatches = prevOrigin && (prevOrigin === target.origin || (anyTemuRegion && Object.values(TEMU_REGION_ORIGINS).includes(prevOrigin)));
+  if (!tab && previous && previousOwned && prevOriginMatches &&
       ["/", "/portal", "/portal/", "/home", "/main"].includes(urlOf(previous.url).pathname)) {
-    tab = await tabs.update(previous.id, { url: target.href });
+    tab = await tabs.update(previous.id, { url: (anyTemuRegion ? prevOrigin + "/goods/list" : target.href) });
     owned = true;
   }
   if (!tab && create) {
@@ -89,7 +136,9 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, wi
   const release = async () => {
     if (!owned) return;
     const live = await tabs.get(tab.id).catch(() => null);
-    if (live && live.windowId === tab.windowId && sameList(live.pendingUrl || live.url, target)) await tabs.remove(tab.id).catch(() => {});
+    const url = live?.pendingUrl || live?.url;
+    if (live && live.windowId === tab.windowId &&
+        (sameList(url, target) || !keepLoginTab && isHostedLoginUrl(url, platform))) await tabs.remove(tab.id).catch(() => {});
   };
   try {
     do {
@@ -121,7 +170,7 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, wi
           name: view.name || `当前登录的 ${shopName(platform)} 店铺`, release };
       }
       if (view?.status === "login") {
-        leaveForLogin = true;
+        leaveForLogin = keepLoginTab;
         throw Object.assign(new Error(`请登录 ${shopName(platform)}，然后继续全托管。`), { code: "hosted-login",
           login: { platform, tabId: live.id, windowId: live.windowId, owned: owned || undefined } });
       }

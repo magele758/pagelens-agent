@@ -1,21 +1,49 @@
 import { hostedSession, isHostedLoginUrl } from '../../flows/temu/hosted/sessions.js';
 import { waitForTemu } from '../../flows/temu/workflow-tab.js';
-import { loginTemuFromSource, recoverTemuSession, TEMU_LOGIN_AGREEMENT_REVISION } from './temu-login-popup.js';
+import { loginTemuFromSource, recoverTemuSession } from './temu-login-popup.js';
+import { createTemuCredentialVault } from './temu-credential-vault.js';
 import { listTemuPlatformAccounts, readTemuPlatformLogin } from './temu-platform-login.js';
 import { readCurrentSellerSite } from './temu-current-site.js';
+import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
+import { readTemuAccountShops } from './temu-account-shops.js';
+import { createNativeTemuAccountStore, temuAccountOwner } from './temu-native-account-store.js';
 
 const stateKey = 'pl.temuLogin.accounts';
 const usableLogin = new Set(['hosted-login', 'login-required']);
 const emptyState = () => ({ accounts: [], selectedId: '', verifiedId: '', verifiedShop: '', pendingId: '' });
 const shopKey = value => String(value || '').trim().normalize('NFKC').replace(/\s+/gu, ' ');
 const loginError = message => Object.assign(Error(message), { code: 'temu-login-account' });
-const temuPlatform = { id: 'temu', name: 'Temu', canLogin: true, managed: false, countryCodes: ['+86', '+852'] };
+const temuPlatform = {
+  id: 'temu',
+  name: 'Temu',
+  canLogin: true,
+  managed: false,
+  countryCodes: ['+86', '+852'],
+  regions: [
+    { value: 'global', label: '全球' },
+    { value: 'us', label: '美国' },
+    { value: 'eu', label: '欧区' },
+  ],
+};
+const validRegions = new Set(['global', 'us', 'eu']);
+const normalizeRegion = value => validRegions.has(value) ? value : 'global';
 const platformIdOf = entry => entry.platformId || 'temu';
 const accountError = (code, message) => Object.assign(Error(message), { code: 'platform-account-' + code });
 const invalid = () => accountError('invalid', '请核对平台或账号资料。');
+const storageError = () => accountError('local-storage', '暂时无法访问本机 Temu 账号目录，请稍后再试。');
 const boundedLabel = value => typeof value === 'string' && value.length <= 120 && !/\p{Cc}/u.test(value) ? value.trim() : '';
 const maskPhone = value => /^\d{6,15}$/u.test(value || '') ? '•••• ' + value.slice(-4) : '';
 const signedOut = () => ({ status: 'signed-out' });
+const officialLoginFailures = Object.freeze({
+  'temu-login-account': '暂时无法确认登录的 Temu 店铺与所选账号一致。',
+  'temu-login-closed': 'Temu 登录窗口已关闭，请重新点击登录。',
+  'temu-login-form': '无法核对 Temu 登录表单，请在官方窗口确认后重试。',
+  'temu-login-popup': '未能核实 Temu 官方登录窗口，请检查 Chrome 的弹窗设置。',
+  'temu-login-rejected': 'Temu 未接受登录，请在官方窗口核对账户状态及密码。',
+  'temu-login-route': 'Temu 登录页已离开卖家中心，请重新点击登录。',
+  'temu-login-timeout': '等待 Temu 登录超时，请在官方窗口确认后重试。',
+  'temu-manual-signout': '请在当前 Chrome 的 Temu 卖家中心退出原账号，然后重新点选目标账号。',
+});
 
 function safeAccountLabel(label, credential) {
   const text = boundedLabel(label);
@@ -32,7 +60,8 @@ function safeEntry(entry, availableWorkbench) {
     identifierMasked: maskPhone(entry.credential?.phone) ||
       (/^•••• \d{4}$/u.test(entry.identifierMasked || '') ? entry.identifierMasked : ''),
     countryCode: entry.credential?.countryCode || entry.countryCode || '',
-    autoLoginEnabled: entry.agreementRevision === TEMU_LOGIN_AGREEMENT_REVISION,
+    region: normalizeRegion(entry.region),
+    shops: entry.shops || [],
     hasPassword: entry.kind === 'platform' ? Boolean(availableWorkbench && entry.workbenchUrl === availableWorkbench)
       : Boolean(entry.credential?.password),
   };
@@ -50,10 +79,16 @@ function localCredential(input) {
   return { phone, countryCode, password };
 }
 
-// Credentials live in extension session storage. The local backup contains account metadata only.
+function knownOfficialApproval(entry) {
+  return entry.approvedOfficialLogin === true;
+}
+
 export function createTemuLoginAccounts(api, {
   recover = recoverTemuSession, recoverFromSource = loginTemuFromSource, session = hostedSession, listPlatform = listTemuPlatformAccounts,
   readPlatform = readTemuPlatformLogin, signOut = signOutTemu, readSite = readCurrentSellerSite,
+  readAccountShops = readTemuAccountShops,
+  vault = createTemuCredentialVault(),
+  nativeStore = createNativeTemuAccountStore(),
 } = {}) {
   const storage = api.storage.session;
   const result = state => ({
@@ -68,44 +103,159 @@ export function createTemuLoginAccounts(api, {
   let switchAbort;
   let discovered = [];
   const localKey = owner => stateKey + ':' + encodeURIComponent(owner);
-  async function state(device) {
-    const owner = device?.deviceId || 'standalone';
-    const value = (await storage.get(stateKey))[stateKey];
-    if (value?.owner === owner) return value;
+  const bindingKey = deviceId => stateKey + ':binding:' + encodeURIComponent(deviceId);
+  const nativeSeenKey = owner => stateKey + ':native:' + owner;
+
+  async function bindingFor(device, verifiedScope) {
+    if (!device?.deviceId) return;
+    const key = bindingKey(device.deviceId);
+    const previous = (await api.storage.local.get(key))[key];
+    const scope = verifiedScope && {
+      tenantId: verifiedScope.tenantId, userId: verifiedScope.userId,
+      identify: verifiedScope.identify, edition: verifiedScope.edition,
+    };
+    const owner = scope && await temuAccountOwner(device, scope);
+    if (!owner) {
+      if (previous && await temuAccountOwner(device, previous.scope) === previous.owner) return previous;
+      return;
+    }
+    if (previous?.owner === owner) return previous;
+    const binding = { owner, scope, canSeedLegacy: !previous };
+    await api.storage.local.set({ [key]: binding });
+    return binding;
+  }
+
+  async function readChromeBackup(owner) {
     const key = localKey(owner);
     const backup = await api.storage.local.get([key, stateKey]);
     const saved = backup[key] || backup[stateKey];
-    return saved?.owner === owner ? saved : { ...emptyState(), owner };
+    if (saved?.owner !== owner || !Array.isArray(saved.accounts)) return;
+    const accounts = await Promise.all(saved.accounts.map(async entry => {
+      if (!entry.sealedCredential || entry.kind !== 'local' || platformIdOf(entry) !== 'temu') return entry;
+      try {
+        const value = await vault.open(owner, entry.id, entry.sealedCredential);
+        return { ...entry, credential: localCredential(value) };
+      } catch { return entry; }
+    }));
+    return { ...saved, accounts, savedInVault: true };
   }
+
+  async function readChromeState(owner) {
+    const value = (await storage.get(stateKey))[stateKey];
+    if (value?.owner === owner && Array.isArray(value.accounts)) {
+      if (!value.savedInVault && value.accounts.some(entry => entry.kind === 'local' && entry.credential)) {
+        const available = value.accounts.filter(entry => platformIdOf(entry) === 'temu' && entry.credential?.password);
+        const selectedId = value.selectedId || (!value.selectionCleared && available.length === 1 ? available[0].id : '');
+        const upgraded = { ...value, selectedId };
+        await save(upgraded, true);
+        return upgraded;
+      }
+      return value;
+    }
+    return await readChromeBackup(owner) || { ...emptyState(), owner };
+  }
+
+  async function state(device, verifiedScope) {
+    const legacyOwner = device?.deviceId || 'standalone';
+    const binding = await bindingFor(device, verifiedScope);
+    if (!binding) return readChromeState(legacyOwner);
+    const { owner, canSeedLegacy } = binding;
+    const scratch = (await storage.get(stateKey))[stateKey];
+    if (switching && scratch?.owner === owner) return scratch;
+    const seenKey = nativeSeenKey(owner);
+    const seen = (await api.storage.local.get(seenKey))[seenKey] === true;
+    let primary;
+    let failed = false;
+    try { primary = await nativeStore.read(owner); }
+    catch { failed = true; }
+    const stored = primary?.state;
+    if (stored?.owner === owner && Array.isArray(stored.accounts) && stored.accounts.length <= 25) {
+      const live = scratch?.owner === owner && scratch.native?.revision === primary.revision && !scratch.pendingId;
+      if (!seen) await api.storage.local.set({ [seenKey]: true });
+      return { ...emptyState(), ...stored, native: { revision: primary.revision, available: true, seen: true },
+        savedInVault: true, ...(live && { currentView: scratch.currentView, message: scratch.message }) };
+    }
+    const chrome = await readChromeBackup(owner);
+    if (failed || stored || seen) {
+      const fallback = chrome || (!seen && canSeedLegacy && await readChromeBackup(legacyOwner));
+      return { ...emptyState(), ...fallback, owner, savedInVault: true,
+        accounts: (fallback?.accounts || []).map(({ credential, ...entry }) => entry),
+        currentView: { status: 'unknown', message: storageError().message },
+        native: { revision: null, available: false, seen: true } };
+    }
+    if (!primary && scratch?.owner === owner && !scratch.pendingId) return scratch;
+    const legacy = !chrome && canSeedLegacy && await readChromeState(legacyOwner);
+    const saved = chrome || legacy;
+    if (saved?.accounts.some(row => row.sealedCredential && !row.credential)) {
+      // A browser key may be temporarily unavailable. Keep the ciphertext under its original owner until it can be decrypted.
+      return legacy || { ...chrome, native: { revision: null, available: false, seen: false } };
+    }
+    const restored = { ...emptyState(), ...saved, owner, savedInVault: true, pendingId: '',
+      native: { revision: null, available: Boolean(primary), seen: false } };
+    if ((!chrome && restored.accounts.length) || (primary && chrome)) {
+      const persisted = await save(restored, true);
+      if (legacy) {
+        const previousKey = localKey(legacyOwner);
+        const backups = await api.storage.local.get([previousKey, stateKey]);
+        for (const key of [previousKey, stateKey]) {
+          if (backups[key]?.owner === legacyOwner) await api.storage.local.remove(key);
+        }
+      }
+      return persisted;
+    }
+    return restored;
+  }
+
+  async function accountBackup(value, native = false) {
+    const accounts = await Promise.all(value.accounts.map(async entry => {
+      const approval = knownOfficialApproval(entry) ? { approvedOfficialLogin: true } : {};
+      if (entry.kind === 'platform') return {
+        id: entry.id, kind: entry.kind, label: safeAccountLabel(entry.label),
+        region: normalizeRegion(entry.region),
+        selection: entry.selection, workbenchUrl: entry.workbenchUrl, shops: entry.shops || [], ...approval,
+      };
+      const { id, platformId, kind, label, identifierMasked, countryCode, region, shops } = safeEntry(entry);
+      const credential = entry.credential && localCredential(entry.credential);
+      const sealedCredential = !native && credential ? await vault.seal(value.owner, id, credential) : entry.sealedCredential;
+      return { id, platformId, kind, label, identifierMasked, countryCode, region, shops, ...approval,
+        ...(native && credential ? { credential } : sealedCredential && { sealedCredential }) };
+    }));
+    const ref = id => accounts.some(entry => entry.id === id) ? id : '';
+    const verifiedId = ref(value.verifiedId);
+    return { owner: value.owner, accounts, selectedId: ref(value.selectedId),
+      verifiedId, verifiedShop: verifiedId ? value.verifiedShop : '', platforms: value.platforms || [],
+      selectionCleared: value.selectionCleared === true };
+  }
+
   async function save(value, rememberAccounts = false) {
     if (!rememberAccounts) {
       await storage.set({ [stateKey]: value });
-      return;
+      return value;
     }
-    const previous = (await storage.get(stateKey))[stateKey];
-    await storage.set({ [stateKey]: value });
-    const accounts = value.accounts.map(entry => {
-      const agreement = entry.agreementRevision === TEMU_LOGIN_AGREEMENT_REVISION
-        ? { agreementRevision: entry.agreementRevision } : {};
-      if (entry.kind === 'platform') return {
-        id: entry.id, kind: entry.kind, label: safeAccountLabel(entry.label),
-        selection: entry.selection, workbenchUrl: entry.workbenchUrl, ...agreement,
-      };
-      const { id, platformId, kind, label, identifierMasked, countryCode } = safeEntry(entry);
-      return { id, platformId, kind, label, identifierMasked, countryCode, ...agreement };
+    if (value.native?.seen && !value.native.available) throw storageError();
+    const usingNative = value.native?.available === true;
+    if (usingNative) {
+      let revision;
+      try { revision = await nativeStore.write(value.owner, value.native.revision, await accountBackup(value, true)); }
+      catch { throw storageError(); }
+      if (!revision) throw storageError();
+      value = { ...value, native: { revision, available: true, seen: true } };
+      await api.storage.local.set({ [nativeSeenKey(value.owner)]: true });
+    }
+    const backup = await accountBackup(value).catch(error => {
+      if (!usingNative) throw error;
+      return accountBackup({ ...value, accounts: value.accounts.map(({ credential, ...entry }) => entry) });
     });
-    const ref = id => accounts.some(entry => entry.id === id) ? id : '';
+    const previous = (await storage.get(stateKey))[stateKey];
+    await storage.set({ [stateKey]: { ...value, savedInVault: true } });
     try {
-      const verifiedId = ref(value.verifiedId);
-      await api.storage.local.set({ [localKey(value.owner)]: {
-        owner: value.owner, accounts, selectedId: ref(value.selectedId),
-        verifiedId, verifiedShop: verifiedId ? value.verifiedShop : '', platforms: value.platforms || [],
-      } });
+      await api.storage.local.set({ [localKey(value.owner)]: backup });
     } catch (error) {
       if (previous) await storage.set({ [stateKey]: previous });
       else await storage.remove(stateKey);
       throw error;
     }
+    return value;
   }
   const credentials = (entry, config, signal) => {
     if (entry.kind === 'local') return localCredential(entry.credential);
@@ -113,35 +263,61 @@ export function createTemuLoginAccounts(api, {
       throw Error('请重新关联当前工作台的 Temu 账号。');
     return readPlatform(api, config.workbenchUrl, entry.selection, signal);
   };
-  async function openLogin(value, { signal, reportProgress, sourceTabId, agreementRevision } = {}) {
+  async function openLogin(value, { signal, reportProgress, sourceTabId, region = 'global', approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
     const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
-    const response = { api, signal, reportProgress, agreementRevision };
+    const response = { api, region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
     return source ? recoverFromSource(source, value, response) : recover(value, response);
   }
-  async function sellerCurrent(current, seller, signal, entry) {
+  async function readShopMembership(seller, signal) {
+    const verified = await readAccountShops(api, seller, signal).catch(() => null);
+    signal?.throwIfAborted();
+    return verified;
+  }
+  async function sellerCurrent(current, seller, signal, entry, observedOnLogin) {
     const site = boundedLabel(await readSite(api, seller, signal, { includeRegion: true }).catch(() => ''));
     signal?.throwIfAborted();
-    const known = current.accounts.find(row => row.id === current.verifiedId && shopKey(current.verifiedShop) === shopKey(seller.name));
-    return { status: 'logged-in', accountId: entry?.id || known?.id || '', shopName: boundedLabel(seller.name), site };
+    const known = current.accounts.find(row => row.id === current.verifiedId);
+    const shops = known?.shops || [];
+    const membership = observedOnLogin === undefined && shops.length ? await readShopMembership(seller, signal) : observedOnLogin;
+    const knownIds = new Set(shops.map(shop => shop.shopId));
+    const knownAccount = shops.length
+      ? knownIds.has(membership?.shopId) && membership.shops.length === knownIds.size &&
+        membership.shops.every(shop => knownIds.has(shop.shopId))
+      : entry?.id || shopKey(current.verifiedShop) === shopKey(seller.name);
+    return {
+      status: 'logged-in', accountId: (observedOnLogin && entry?.id) || (knownAccount && (known?.id || entry?.id)) || '',
+      shopId: membership?.shopId || '', shopName: boundedLabel(seller.name), site,
+    };
   }
   async function finishLogin(current, entry, config, options = {}) {
     const { signal } = options;
+    // Temu product catalog (/goods/list) only works under Global; entry.region configures the order sync region.
+    const region = normalizeRegion(options.region ?? 'global');
     const value = options.credential === undefined ? await credentials(entry, config, signal) : options.credential;
-    const agreementRevision = entry.agreementRevision === TEMU_LOGIN_AGREEMENT_REVISION ? entry.agreementRevision : undefined;
-    const tab = await openLogin(value, { ...options, agreementRevision });
+    let approvedOfficialLogin = knownOfficialApproval(entry);
+    let credentialLogin = false;
+    const tab = await openLogin(value, { ...options, region, approvedOfficialLogin,
+      onOfficialApproval: () => { approvedOfficialLogin = true; }, onCredentialLogin: () => { credentialLogin = true; },
+    });
     const seller = await session('temu', {
-      signal, chromeApi: api, keep: true, previousTabId: tab.id, windowId: tab.windowId,
+      signal, chromeApi: api, keep: true, region, previousTabId: tab.id, windowId: tab.windowId,
       preferredTabId: tab.id,
     });
     try {
       if (!seller.name || seller.name === '当前登录的 Temu 店铺' ||
           options.expectedShop && shopKey(seller.name) !== shopKey(options.expectedShop) ||
+          options.saveCredential && !credentialLogin ||
           entry.kind === 'platform' && shopKey(seller.name) !== shopKey(entry.selection.label)) {
         throw loginError('当前登录的 Temu 店铺与所选工作台店铺无法核对。');
       }
-      await save({ ...current, verifiedId: entry.id, verifiedShop: seller.name, pendingId: '',
-        currentView: await sellerCurrent(current, seller, signal, entry),
-        message: '已核验 Temu 店铺 · ' + seller.name }, true);
+      const membership = credentialLogin && value ? await readShopMembership(seller, signal) : undefined;
+      const verifiedEntry = value || options.expectedShop || entry.kind === 'platform' ? entry : null;
+      const currentView = await sellerCurrent({ ...current, verifiedId: verifiedEntry?.id || '' }, seller, signal, verifiedEntry, membership);
+      const shops = membership?.shops.map(shop => shop.shopId === currentView.shopId ? { ...shop, site: currentView.site } : shop);
+      const accounts = current.accounts.map(row => row.id === entry.id
+        ? { ...row, approvedOfficialLogin, ...(shops && { shops }), ...(options.saveCredential && { credential: value }) } : row);
+      await save({ ...current, accounts, verifiedId: verifiedEntry?.id || '', verifiedShop: verifiedEntry ? seller.name : '', pendingId: '',
+        currentView, message: '已核验 Temu 店铺 · ' + seller.name }, true);
       return tab;
     } finally {
       await seller.release?.().catch(() => {});
@@ -156,11 +332,12 @@ export function createTemuLoginAccounts(api, {
     return {
       platforms: platformsFor(current),
       accounts,
-      temuLoginAgreementRevision: TEMU_LOGIN_AGREEMENT_REVISION,
       current: {
         platformId: 'temu', status: active.status, accountId: account?.id || '',
         identifierMasked: account?.identifierMasked || '', shopName: safeAccountLabel(active.shopName),
+        ...(active.shopId && { shopId: active.shopId }),
         site: safeAccountLabel(active.site), message: boundedLabel(active.message),
+        canOpenLoginWindow: active.status === 'requires-action' && Number.isInteger(active.tabId),
       },
       running: Boolean(switching),
     };
@@ -175,7 +352,8 @@ export function createTemuLoginAccounts(api, {
       const url = new URL(value);
       return !url.username && !url.password && (
         url.origin === 'https://seller.kuajingmaihuo.com' && url.pathname === '/settle/seller-login' ||
-        url.origin === 'https://agentseller.temu.com' && url.pathname === '/auth/authentication'
+        ['https://agentseller.temu.com', 'https://agentseller-eu.temu.com', 'https://agentseller-us.temu.com'].includes(url.origin) &&
+          url.pathname === '/auth/authentication'
       );
     } catch { return false; }
   };
@@ -186,16 +364,15 @@ export function createTemuLoginAccounts(api, {
     if (platformId !== 'temu') throw accountError('unsupported', '该平台暂未接入浏览器登录。');
   };
   const readSellerRights = async (login = false) => {
-    const origins = ['https://agentseller.temu.com/*'];
-    if (login) origins.push('https://seller.kuajingmaihuo.com/*');
-    if (!await api.permissions.contains({ origins, ...(login && { permissions: ['webNavigation'] }) }))
-      throw accountError('unavailable', '请允许 PageLens 访问 Temu 卖家中心。');
+    const access = login ? TEMU_LOGIN_ACCESS : { origins: TEMU_LOGIN_ACCESS.origins.slice(0, 1) };
+    if (!await api.permissions.contains(access))
+      throw accountError(login ? 'seller-permission' : 'unavailable', '请在登录时允许 PageLens 访问 Temu 卖家中心。');
   };
-  async function managePlatformAccounts(action, payload, config) {
+  async function managePlatformAccounts(action, payload, config, verifiedScope) {
     if (!config?.deviceId) throw accountError('unavailable', '请先连接当前浏览器。');
     const fields = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
     const input = action === 'refresh' && fields.platformId == null ? { ...fields, platformId: 'temu' } : fields;
-    const current = await state(config);
+    const current = await state(config, verifiedScope);
     const result = async () => viewOf(await state(config), config);
     if (action === 'list') return viewOf(current, config);
     if (action === 'open') {
@@ -210,6 +387,10 @@ export function createTemuLoginAccounts(api, {
     }
     if (action === 'refresh' && switching) return viewOf(current, config);
     requireAvailable();
+    if (current.native?.seen && !current.native.available) {
+      if (action === 'refresh') return viewOf(current, config);
+      throw storageError();
+    }
     const platforms = current.platforms || [];
     if (action === 'save-platform') {
       const name = boundedLabel(input.name);
@@ -243,11 +424,9 @@ export function createTemuLoginAccounts(api, {
             else active = await sellerCurrent(current, seller, signal);
           } finally { await seller.release?.().catch(() => {}); }
         }
-        const loggedOut = action === 'logout' || active.status === 'signed-out';
         await save({ ...current, currentView: active, pendingId: '',
-          ...(loggedOut && { verifiedId: '', verifiedShop: '' }),
-          ...(action === 'logout' && { selectedId: '' }),
-        }, true);
+          ...(action === 'logout' && { selectedId: '', verifiedId: '', verifiedShop: '', selectionCleared: true }),
+        }, action === 'logout');
       } catch (error) {
         if (action === 'refresh') return viewOf({ ...current, currentView: { status: 'unknown',
           message: error.code === 'platform-account-unavailable' ? error.message : '暂时无法核对 Temu 登录状态。' },
@@ -261,37 +440,36 @@ export function createTemuLoginAccounts(api, {
     if (input.id && !entry || action !== 'save' && !entry)
       throw accountError('missing', '找不到该账号，请刷新后重试。');
     if (action === 'save') {
-      if (!boundedLabel(input.label) || input.label.length > 64 || !entry && current.accounts.length >= 25) throw invalid();
-      let updated;
-      let changedIdentity = false;
-      if (input.platformId === 'temu' && entry?.kind !== 'platform') {
-        const previous = entry?.credential;
-        const phone = input.identifier || previous?.phone;
-        const password = input.password === '' || input.password == null ? previous?.password : input.password;
-        const countryCode = input.countryCode || previous?.countryCode || entry?.countryCode;
-        let credential;
-        if (input.identifier || input.password || previous || !entry) {
-          try { credential = localCredential({ countryCode, phone, password }); }
-          catch { throw accountError('credentials', '请填写有效的区号、手机号和密码。'); }
-        }
-        changedIdentity = Boolean(entry && credential &&
-          (credential.phone !== previous?.phone || credential.countryCode !== previous?.countryCode));
-        updated = { ...entry, kind: 'local', credential, countryCode,
-          identifierMasked: maskPhone(credential?.phone) || entry?.identifierMasked || '',
-          label: safeAccountLabel(input.label, credential) };
-        if (changedIdentity) delete updated.agreementRevision;
-      } else {
-        if (input.identifier || input.password || input.countryCode) throw invalid();
-        updated = { ...entry, kind: entry?.kind || 'local', label: safeAccountLabel(input.label) };
+      if (!boundedLabel(input.label) || input.label.length > 64) throw invalid();
+      if (input.region !== undefined && !validRegions.has(input.region)) throw invalid();
+      const region = input.region !== undefined ? normalizeRegion(input.region) : normalizeRegion(entry?.region);
+      const hasCredentialFields = [input.identifier, input.countryCode, input.password]
+        .some(value => value !== undefined);
+      if (entry) {
+        if (hasCredentialFields) throw invalid();
+        const updated = { ...entry, label: safeAccountLabel(input.label, entry.credential), region };
+        await save({ ...current, accounts: current.accounts.map(row => row === entry ? updated : row) }, true);
+        return result();
       }
-      updated = { ...updated, id: entry?.id || crypto.randomUUID(), platformId: input.platformId };
-      const accounts = entry ? current.accounts.map(row => row.id === entry.id ? updated : row)
-        : [...current.accounts, updated];
-      await save({ ...current, accounts,
-        ...(changedIdentity && entry.id === current.selectedId && { selectedId: '' }),
-        ...(changedIdentity && entry.id === current.verifiedId && { verifiedId: '', verifiedShop: '' }),
-        ...(changedIdentity && entry.id === current.currentView?.accountId &&
-          { currentView: { ...current.currentView, accountId: '' } }),
+
+      let credential;
+      if (input.platformId === 'temu') {
+        try {
+          credential = localCredential({
+            countryCode: input.countryCode, phone: input.identifier, password: input.password,
+          });
+        } catch { throw accountError('credentials', '请填写有效的区号、手机号和密码。'); }
+      } else if (hasCredentialFields) {
+        throw invalid();
+      }
+      const existing = credential && current.accounts.find(row => row.kind === 'local' && platformIdOf(row) === 'temu' &&
+        row.credential?.phone === credential.phone && row.credential?.countryCode === credential.countryCode);
+      if (!existing && current.accounts.length >= 25) throw invalid();
+      const created = { ...existing, id: existing?.id || crypto.randomUUID(), kind: 'local', platformId: input.platformId,
+        label: safeAccountLabel(input.label, credential), region,
+        ...(credential && { credential, countryCode: credential.countryCode, identifierMasked: maskPhone(credential.phone) }) };
+      await save({ ...current, accounts: existing ? current.accounts.map(row => row === existing ? created : row) : [...current.accounts, created],
+        ...(credential && !current.selectedId && { selectedId: created.id, selectionCleared: false }),
       }, true);
       return result();
     }
@@ -303,28 +481,21 @@ export function createTemuLoginAccounts(api, {
       }, true);
       return result();
     }
-    if (action === 'set-auto-login') {
-      requireTemu(input.platformId);
-      if (typeof input.enabled !== 'boolean') throw invalid();
-      if (input.enabled && input.agreementRevision !== TEMU_LOGIN_AGREEMENT_REVISION)
-        throw accountError('agreement', 'Temu 登录协议已更新，请刷新状态后重新授权。');
-      if (input.enabled && !safeEntry(entry, config.workbenchUrl).hasPassword)
-        throw accountError('credentials', '请先在账号卡片补齐登录资料。');
-      const updated = { ...entry };
-      if (input.enabled) updated.agreementRevision = TEMU_LOGIN_AGREEMENT_REVISION;
-      else delete updated.agreementRevision;
-      await save({ ...current, accounts: current.accounts.map(row => row === entry ? updated : row),
-        ...(input.enabled && !current.selectedId && { selectedId: entry.id }),
-      }, true);
-      return result();
-    }
     if (action !== 'login') throw invalid();
     requireTemu(input.platformId);
     await readSellerRights(true);
-    if (!safeEntry(entry, config.workbenchUrl).hasPassword)
-      throw accountError('credentials', '请编辑账号并保存登录资料。');
+    let suppliedCredential;
     try {
-      await manager.manage({ type: 'pl.crossBorder.temu-login-switch', id: entry.id, useAccountCard: true }, config);
+      if ([input.identifier, input.countryCode, input.password].some(value => value !== undefined)) {
+        suppliedCredential = localCredential({ countryCode: input.countryCode, phone: input.identifier, password: input.password });
+        if (entry.kind !== 'local' || entry.credential || maskPhone(suppliedCredential.phone) !== entry.identifierMasked ||
+            (entry.countryCode && entry.countryCode !== suppliedCredential.countryCode) ||
+            current.accounts.some(other => other.id !== entry.id && platformIdOf(other) === 'temu' &&
+              other.credential?.phone === suppliedCredential.phone && other.credential.countryCode === suppliedCredential.countryCode))
+          throw invalid();
+      }
+      await manager.manage({ type: 'pl.crossBorder.temu-login-switch', id: entry.id, useAccountCard: true }, config,
+        suppliedCredential);
     } catch {
       throw accountError('credentials', '暂时无法读取该账号的登录资料。');
     }
@@ -334,8 +505,9 @@ export function createTemuLoginAccounts(api, {
   const manager = {
     async status(config) { return result(await state(config)); },
     managePlatformAccounts,
-    async manage(message, config) {
+    async manage(message, config, suppliedCredential) {
       const current = await state(config);
+      if (current.native?.seen && !current.native.available) throw storageError();
       if (message.type === 'pl.crossBorder.temu-login-cancel') {
         switchAbort?.abort();
         await switching;
@@ -380,8 +552,14 @@ export function createTemuLoginAccounts(api, {
       switchAbort = new AbortController();
       const signal = AbortSignal.any([switchAbort.signal, AbortSignal.timeout(300000)]);
       // Resolve the new account before signing out a working seller session.
-      const credential = localCredential(await credentials(entry, config, signal));
-      const switchingState = { ...current, selectedId: entry.id, pendingId: entry.id,
+      let credential;
+      try { credential = suppliedCredential || localCredential(await credentials(entry, config, signal)); }
+      catch (error) {
+        if (!message.useAccountCard || entry.kind !== 'local' || entry.credential) throw error;
+        credential = null;
+      }
+      const expectedShop = current.verifiedId === entry.id ? current.verifiedShop : '';
+      const switchingState = { ...current, selectedId: entry.id, pendingId: entry.id, selectionCleared: false,
         currentView: { status: 'signing-in' }, message: '正在核对 Chrome 中的 Temu 登录状态' };
       await save(switchingState);
       switching = (async () => {
@@ -394,9 +572,9 @@ export function createTemuLoginAccounts(api, {
         }
         if (seller) {
           try {
-            const knownShop = current.verifiedId === entry.id && current.verifiedShop ||
+            const knownShop = expectedShop ||
               (!message.useAccountCard && entry.kind === 'platform' ? entry.selection.label : '');
-            if (knownShop && shopKey(seller.name) === shopKey(knownShop)) {
+            if (!suppliedCredential && knownShop && shopKey(seller.name) === shopKey(knownShop)) {
               await save({ ...switchingState, verifiedId: entry.id, verifiedShop: seller.name, pendingId: '',
                 currentView: await sellerCurrent(current, seller, signal, entry),
                 message: '已复用当前登录 · ' + seller.name }, true);
@@ -405,16 +583,16 @@ export function createTemuLoginAccounts(api, {
             await signOut(api, seller, signal);
           } finally { await seller.release?.().catch(() => {}); }
         }
-        await finishLogin(switchingState, entry, config, { signal, credential, sourceTabId,
+        await finishLogin(switchingState, entry, config, { signal, credential, sourceTabId, expectedShop,
+          saveCredential: Boolean(suppliedCredential),
           reportProgress: ({ step, tabId }) => save({ ...switchingState, message: step,
             currentView: { status: step.startsWith('请在') ? 'requires-action' : 'signing-in', message: step, tabId },
           }),
         });
       })().catch(async error => {
-        const message = error.code === 'temu-manual-signout'
-          ? '请在当前 Chrome 的 Temu 卖家中心退出原账号，然后重新点选目标账号。'
-          : 'Temu 登录尚未完成，请检查官方窗口后重试。';
-        await save({ ...current, verifiedId: '', verifiedShop: '', pendingId: '',
+        const message = Object.hasOwn(officialLoginFailures, error?.code)
+          ? officialLoginFailures[error.code] : 'Temu 登录尚未完成，请检查官方窗口后重试。';
+        await save({ ...current, pendingId: '',
           currentView: { status: 'unknown', message }, message });
       }).finally(() => { switching = undefined; switchAbort = undefined; });
       return result(switchingState);
@@ -428,22 +606,21 @@ export function createTemuLoginAccounts(api, {
       if (expected && shopName && shopKey(shopName) !== shopKey(expected))
         throw loginError('当前 Chrome 登录的店铺与选择的 Temu 账号不一致。');
     },
-    async recoverForBot(config, { signal, reportProgress, sourceTabId, requireAuthorization = false } = {}) {
+    async recoverForBot(config, { signal, reportProgress, sourceTabId, savedAccountOnly = false } = {}) {
       const current = await state(config);
+      if (current.native?.seen && !current.native.available) throw storageError();
       if (current.pendingId || switching) throw loginError('Temu 账号切换尚未完成，请先核对官方登录窗口。');
       const entry = current.accounts.find(row => row.id === current.selectedId);
-      if (requireAuthorization && entry?.agreementRevision !== TEMU_LOGIN_AGREEMENT_REVISION) return null;
-      if (!entry) return openLogin(null, { signal, reportProgress, sourceTabId });
+      if (!entry) return savedAccountOnly ? null : openLogin(null, { signal, reportProgress, sourceTabId });
       let credential;
       try { credential = localCredential(await credentials(entry, config, signal)); }
       catch {
         signal?.throwIfAborted();
-        if (requireAuthorization) return null;
+        if (savedAccountOnly) return null;
         // A manual login can restore the browser session without proving the saved account's identity.
         return openLogin(null, { signal, reportProgress, sourceTabId });
       }
-      const expectedShop = entry.agreementRevision === TEMU_LOGIN_AGREEMENT_REVISION &&
-        current.verifiedId === entry.id ? current.verifiedShop : '';
+      const expectedShop = current.verifiedId === entry.id ? current.verifiedShop : '';
       return finishLogin(current, entry, config, { signal, reportProgress, sourceTabId, credential, expectedShop });
     },
   };
@@ -486,7 +663,8 @@ async function signOutTemu(api, seller, signal) {
 
 // Serialized into the official seller tab by chrome.scripting.
 function changeTemuSellerMenu(url, shopName, action) {
-  if (location.href !== url || location.origin !== 'https://agentseller.temu.com' ||
+  if (location.href !== url ||
+      !['https://agentseller.temu.com', 'https://agentseller-eu.temu.com', 'https://agentseller-us.temu.com'].includes(location.origin) ||
       location.pathname.replace(/\/$/u, '') !== '/goods/list') return false;
   const normalize = value => value.trim().normalize('NFKC').replace(/\s+/gu, ' ');
   const text = el => normalize(el.innerText || el.textContent || '');

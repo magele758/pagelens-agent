@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  parseActivityTableRows,
+  parseFluxPerformanceRows,
+  parseOrderTableRows,
+  resolveShopOrderRegion,
+  resolveTemuSellerOrigin,
+} from './temu-ops-enrichment.js';
+
+test('resolveTemuSellerOrigin supports global, EU, US, and defaults safely', () => {
+  assert.equal(resolveTemuSellerOrigin('https://agentseller.temu.com/goods/list'), 'https://agentseller.temu.com');
+  assert.equal(resolveTemuSellerOrigin('https://agentseller-eu.temu.com/main/flux-analysis'), 'https://agentseller-eu.temu.com');
+  assert.equal(resolveTemuSellerOrigin('https://evil.example/goods/list'), 'https://agentseller.temu.com');
+});
+
+test('parseActivityTableRows extracts enrolled activities per SPU/SKC/SKU', () => {
+  const rows = parseActivityTableRows([
+    {
+      商品信息: 'Cute Mug SPU ID: 46991678473 SKC ID: 402386033209',
+      生效站点: '英国站',
+      '活动类型&名称': '直降促销活动 - 冬季热卖',
+      场次信息: '2026-12-01 ~ 2026-12-31',
+      活动价: '¥26.50',
+      状态: '生效中',
+    },
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].spuId, '46991678473');
+  assert.equal(rows[0].skcId, '402386033209');
+  assert.equal(rows[0].site, '英国');
+  assert.equal(rows[0].activityPriceCny, 26.5);
+  assert.equal(rows[0].startDay, '2026-12-01');
+});
+
+test('parseFluxPerformanceRows extracts impressions, clicks, paid units, and revenue', () => {
+  const rows = parseFluxPerformanceRows([
+    {
+      商品信息: 'Mug SKC ID: 402386033209',
+      '商品情况 / 曝光量': '12,340',
+      '商品情况 / 点击量': '456',
+      '支付情况 / 支付件数': '38',
+      '支付情况 / 支付金额': '¥1,102.00',
+    },
+  ]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].skcId, '402386033209');
+  assert.equal(rows[0].impressions30d, 12340);
+  assert.equal(rows[0].clicks30d, 456);
+  assert.equal(rows[0].paidUnits30d, 38);
+  assert.equal(rows[0].revenueCny, 1102);
+});
+
+test('parseOrderTableRows respects incremental watermark and extracts order fields', () => {
+  const oldMs = Date.parse('2026-12-08T10:00:00+08:00');
+  const parsed = parseOrderTableRows([
+    {
+      订单号: 'PO-211000999888',
+      商品信息: 'Mug SKC ID: 402386033209 SPU ID: 46991678473',
+      货号: 'MUG-11OZ-01',
+      站点: '英国站',
+      数量: '3',
+      订单金额: '¥87.00',
+      订单状态: '已发货',
+      下单时间: '2026-12-09 14:20:00',
+    },
+    {
+      订单号: 'PO-211000111222',
+      商品信息: 'Old Mug SKC ID: 402386033209',
+      数量: '1',
+      订单金额: '¥29.00',
+      下单时间: '2026-12-08 09:00:00',
+    },
+  ], oldMs);
+  assert.equal(parsed.orders.length, 1);
+  assert.equal(parsed.orders[0].orderSn, 'PO-211000999888');
+  assert.equal(parsed.orders[0].quantity, 3);
+  assert.equal(parsed.orders[0].amountCny, 87);
+  assert.equal(parsed.reachedWatermark, true);
+});
+
+test('parseOrderTableRows extracts EU Seller Central order columns (订单信息 / 订单状态 / 子订单信息)', () => {
+  const parsed = parseOrderTableRows([
+    {
+      订单信息: 'PO-210-21654188319350179 站点名: 英国站 国家/地区: 英国 请在21时37分内发货',
+      订单状态: '• 待发货',
+      子订单信息: 'Cute Red Panda Coffee Mug, K... x1 子订单号: 210-21654222398070179 SKU ID: 544344364608 SKC ID: 537713457874 SPU ID: 52454671634 SKU 货号: UK-mug 属性: 11oz (330ml)',
+    },
+    {
+      订单信息: 'PO-210-05163940577910165 站点名: 英国站 国家/地区: 英国',
+      订单状态: '• 已发货',
+      子订单信息: 'Cute Orange Tabby Cat with Bl... x2 子订单号: 210-05163961549430165 SKU ID: 539814977279 SKC ID: 434508142088 SPU ID: 48620706099 SKU 货号: UK-mug 属性: one size',
+    },
+  ]);
+  assert.equal(parsed.orders.length, 2);
+  assert.equal(parsed.orders[0].orderSn, 'PO-210-21654188319350179');
+  assert.equal(parsed.orders[0].skcId, '537713457874');
+  assert.equal(parsed.orders[0].spuId, '52454671634');
+  assert.equal(parsed.orders[0].skuId, '544344364608');
+  assert.equal(parsed.orders[0].sellerSku, 'UK-mug');
+  assert.equal(parsed.orders[0].site, '英国');
+  assert.equal(parsed.orders[0].status, '待发货');
+  assert.equal(parsed.orders[0].quantity, 1);
+  assert.equal(parsed.orders[1].orderSn, 'PO-210-05163940577910165');
+  assert.equal(parsed.orders[1].skcId, '434508142088');
+  assert.equal(parsed.orders[1].quantity, 2);
+});
+
+test('resolveShopOrderRegion reads saved region from local Temu account state', async () => {
+  const api = {
+    storage: {
+      local: {
+        async get() {
+          return {
+            'pl.temuLogin.accounts': {
+              verifiedId: 'acc-1',
+              accounts: [
+                { id: 'acc-1', label: '英国-马克杯', region: 'eu', shops: [{ shopId: '1', shopName: 'Zolva one' }] },
+                { id: 'acc-2', label: '美国店', region: 'us', shops: [{ shopId: '2', shopName: 'US Store' }] },
+              ],
+            },
+          };
+        },
+      },
+    },
+  };
+  assert.equal(await resolveShopOrderRegion(api, 'Zolva one'), 'eu');
+  assert.equal(await resolveShopOrderRegion(api, 'US Store'), 'us');
+  assert.equal(await resolveShopOrderRegion(api, 'Unknown'), 'eu'); // falls back to verifiedId
+  assert.equal(await resolveShopOrderRegion(api, 'Zolva one', 'global'), 'global');
+});

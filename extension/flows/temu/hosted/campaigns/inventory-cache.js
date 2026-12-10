@@ -1,6 +1,7 @@
-import { idbDel, idbGet, idbSetAll, idbValuesWithPrefix } from "../../../../lib/idb-kv.js";
+import { idbDel, idbGet, idbListKeys, idbSetAll, idbValuesWithPrefix } from "../../../../lib/idb-kv.js";
 import { isVerifiedTemuShop, normalizeShopName } from "../../../../integrations/cross-border/temu-shop.js";
 import { dayInChina } from "../../../daily-operations/history.js";
+import { isTemuCampaignGroup, temuCampaignMarket, temuProductMarkets } from "./markets.js";
 
 const prefix = "pagelens.temuHosted.inventory.v2.";
 const legacyPrefix = "pagelens.temuHosted.inventory.v1.";
@@ -8,7 +9,7 @@ const chunkSize = 250;
 const bucketCount = 64;
 const digits = /^[1-9]\d{0,23}$/u;
 const pending = new Map();
-const browserStore = { get: idbGet, putAll: idbSetAll, values: idbValuesWithPrefix, delete: idbDel };
+const browserStore = { get: idbGet, putAll: idbSetAll, values: idbValuesWithPrefix, keys: idbListKeys, delete: idbDel };
 
 function address(expectedAccount, { scope = "all", shopId } = {}) {
   const account = normalizeShopName(expectedAccount);
@@ -137,9 +138,18 @@ export async function saveTemuInventory(snapshot, { storage = globalThis.chrome?
       return row;
     });
     const revision = `${snapshot.startedAt}:${snapshot.scannedAt}`;
+    const serverSnapshots = { ...(prior?.serverSnapshots || {}), ...(snapshot.serverSnapshots || {}) };
+    const skcIds = new Set();
+    const marketSites = new Set();
+    for (const row of rows) {
+      if (row?.skcId) skcIds.add(row.skcId);
+      for (const s of temuProductMarkets(row?.country)) marketSites.add(s);
+    }
     const meta = { ...snapshotFields, version: 2, scope: scope.scope, shopId: scope.shopId, revision,
-      rowCount: rows.length, observationRanges, fresh: snapshot.fresh !== false,
-      fullScanAt: snapshot.fullScanAt ?? snapshot.scannedAt };
+      rowCount: rows.length, skcCount: skcIds.size, sites: [...marketSites].sort(),
+      observationRanges, fresh: snapshot.fresh !== false,
+      fullScanAt: snapshot.fullScanAt ?? snapshot.scannedAt,
+      ...(Object.keys(serverSnapshots).length && { serverSnapshots }) };
     signal?.throwIfAborted();
     if (!db) { await storage.set({ [scope.meta]: { ...meta, products: rows } }); return true; }
     const writes = { [scope.meta]: meta };
@@ -164,6 +174,30 @@ export async function saveTemuInventory(snapshot, { storage = globalThis.chrome?
     for (let offset = Math.ceil(rows.length / chunkSize) * chunkSize; offset < (prior?.rowCount || 0); offset += chunkSize)
       obsolete.push(chunkKey(scope, offset));
     if (obsolete.length) await db.delete?.(obsolete);
+    return true;
+  });
+}
+
+export async function recordTemuInventoryServerSnapshot(expectedAccount, serverOrigin, snapshotMeta, {
+  storage = globalThis.chrome?.storage?.local, idb, signal, ...options
+} = {}) {
+  const scope = address(expectedAccount, options);
+  if (!scope || typeof serverOrigin !== "string" || !serverOrigin || typeof snapshotMeta?.snapshotId !== "string" || !snapshotMeta.snapshotId)
+    return false;
+  const db = storeFor(idb);
+  if (!db && !storage?.set) return false;
+  return withInventory(scope.key, "exclusive", signal, async () => {
+    const saved = await db?.get(scope.meta);
+    if (validMeta(saved, scope)) {
+      const serverSnapshots = { ...(saved.serverSnapshots || {}), [serverOrigin]: snapshotMeta };
+      signal?.throwIfAborted();
+      return Boolean(await db.putAll({ [scope.meta]: { ...saved, serverSnapshots } }));
+    }
+    const fallback = await fallbackSnapshot(storage, scope);
+    if (!fallback || !storage?.set) return false;
+    const serverSnapshots = { ...(fallback.serverSnapshots || {}), [serverOrigin]: snapshotMeta };
+    signal?.throwIfAborted();
+    await storage.set({ [scope.meta]: { ...fallback, serverSnapshots } });
     return true;
   });
 }
@@ -266,4 +300,134 @@ export function reuseTemuInventoryTail(cached, { headProducts, total, order, pag
   if (cached.unit === "spu-or-skc" && new Set(products.map(row => row.skcId)).size !== total) return null;
   return { products, total, complete: true, fresh: false, fullScanAt: cached.fullScanAt,
     freshHeadRows: headProducts.length, reusedRows: tail.length, incremental: { added, overlap: overlap.length } };
+}
+
+function summarizeLocalProducts(rows) {
+  const items = new Map();
+  for (const row of rows) {
+    if (!row?.id || !row?.skcId || !row?.skuId) continue;
+    let item = items.get(row.skcId);
+    if (!item) {
+      item = {
+        skcId: row.skcId, spuId: row.id, title: row.title || `商品 ${row.skcId}`,
+        skuIds: new Set(), sellerCodes: new Map(), sites: new Set(), siteAmbiguous: false,
+      };
+      items.set(row.skcId, item);
+    }
+    item.skuIds.add(row.skuId);
+    if (typeof row.sourceSku === "string" && row.sourceSku.trim()) {
+      const prev = item.sellerCodes.get(row.skuId);
+      item.sellerCodes.set(row.skuId, prev === undefined || prev === row.sourceSku ? row.sourceSku : null);
+    }
+    const sites = temuProductMarkets(row.country);
+    for (const s of sites) item.sites.add(s);
+    item.siteAmbiguous ||= !sites.length || /(?:…|\.\.\.)/u.test(row.country || "") ||
+      isTemuCampaignGroup(temuCampaignMarket(row.country));
+    item.thumbnailUrl ||= row.thumbnailUrl;
+    const createdAt = inventoryCreationTime(row.createdAt);
+    if (createdAt !== null && (item.createdAt === undefined || createdAt > inventoryCreationTime(item.createdAt)))
+      item.createdAt = row.createdAt;
+    if (row.currency === "CNY" && Number.isFinite(row.price) && row.price > 0)
+      item.priceCny = item.priceCny === undefined ? row.price : Math.min(item.priceCny, row.price);
+  }
+  return [...items.values()].map(({ skuIds, sellerCodes, sites, thumbnailUrl, ...item }) => {
+    const ids = [...skuIds].sort();
+    const sellerSkus = ids.map(id => sellerCodes.get(id) ?? null);
+    return {
+      ...item, skuIds: ids, ...(sellerSkus.some(Boolean) && { sellerSkus }),
+      sites: [...sites].sort(), ...(thumbnailUrl && { thumbnailUrl }),
+    };
+  });
+}
+
+export async function listLocalTemuInventories({ scope = "active", storage = globalThis.chrome?.storage?.local, idb, signal, workerBase } = {}) {
+  signal?.throwIfAborted();
+  const db = storeFor(idb);
+  const metas = [];
+  let records = [];
+  if (db?.keys && db?.get) {
+    const keys = (await db.keys(prefix).catch(() => [])).filter(k => typeof k === "string" && k.endsWith(":meta"));
+    records = (await Promise.all(keys.map(k => db.get(k).catch(() => null)))).filter(Boolean);
+  } else if (db?.values) {
+    records = await db.values(prefix).catch(() => []);
+  }
+  for (const item of records) {
+    if (item?.version === 2 && item.complete === true && item.scope === scope &&
+        typeof item.account === "string" && Number.isFinite(item.scannedAt)) {
+      const srv = workerBase ? item.serverSnapshots?.[workerBase] : undefined;
+      metas.push({
+        snapshotId: srv?.snapshotId || `local:${item.revision || item.scannedAt}`,
+        shopName: item.account,
+        site: "全球",
+        productCount: item.skcCount ?? item.total ?? item.rowCount ?? 0,
+        observedAt: item.scannedAt,
+        sites: Array.isArray(item.sites) ? item.sites : [],
+        localCached: true,
+        cloudSyncedAt: srv?.committedAt ?? null,
+        cloudSnapshotId: srv?.snapshotId ?? null,
+      });
+    }
+  }
+  metas.sort((a, b) => b.observedAt - a.observedAt);
+  return metas;
+}
+
+export async function queryLocalTemuInventory(expectedAccount, {
+  site = "全球", fromDay, throughDay, eligibleOnly = false, keyword = "", skcId, skuId,
+  page = 1, pageSize = 100, scope = "active", storage = globalThis.chrome?.storage?.local, idb, signal, workerBase,
+} = {}) {
+  const shops = await listLocalTemuInventories({ scope, storage, idb, signal, workerBase });
+  if (!expectedAccount) {
+    return { shops, page, pageSize, total: 0, eligibleCount: 0, metricsCovered: 0, items: [], source: "local" };
+  }
+  const snapshot = await loadTemuInventory(expectedAccount, storage, { scope, idb, signal });
+  if (!snapshot?.complete || !Array.isArray(snapshot.products)) {
+    return { shops, page, pageSize, total: 0, eligibleCount: 0, metricsCovered: 0, items: [], source: "local" };
+  }
+  const allProducts = summarizeLocalProducts(snapshot.products);
+  const allSites = [...new Set(allProducts.flatMap(p => p.sites))].sort();
+  const q = typeof keyword === "string" ? keyword.trim().normalize("NFKC").toLowerCase() : "";
+  const market = site && site !== "全球" ? site : null;
+  const filtered = allProducts.filter(item => {
+    if (market && !item.sites.includes(market)) return false;
+    const day = typeof item.createdAt === "string" ? item.createdAt.slice(0, 10) : "";
+    if (fromDay && (!day || day < fromDay)) return false;
+    if (throughDay && (!day || day > throughDay)) return false;
+    if (skcId && item.skcId !== skcId) return false;
+    if (skuId && !item.skuIds.includes(skuId)) return false;
+    if (eligibleOnly && item.delistCandidate !== true) return false;
+    if (q) {
+      const hay = [item.title, item.skcId, item.spuId, ...(item.skuIds || []), ...(item.sellerSkus || []).filter(Boolean)]
+        .join(" ").normalize("NFKC").toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+  const srv = workerBase ? snapshot.serverSnapshots?.[workerBase] : undefined;
+  const inventory = {
+    snapshotId: srv?.snapshotId || `local:${snapshot.revision || snapshot.scannedAt}`,
+    shopName: snapshot.account,
+    site: "全球",
+    productCount: allProducts.length,
+    observedAt: snapshot.scannedAt,
+    sites: allSites,
+    localCached: true,
+    localOnly: !srv?.snapshotId,
+    cloudSyncedAt: srv?.committedAt ?? null,
+    cloudSnapshotId: srv?.snapshotId ?? null,
+  };
+  const safePage = Math.max(1, Number.isSafeInteger(page) ? page : 1);
+  const safeSize = Math.max(1, Math.min(200, Number.isSafeInteger(pageSize) ? pageSize : 100));
+  const offset = (safePage - 1) * safeSize;
+  return {
+    shops: shops.map(s => s.shopName === inventory.shopName ? { ...s, sites: allSites, productCount: allProducts.length } : s),
+    inventory,
+    page: safePage,
+    pageSize: safeSize,
+    total: filtered.length,
+    eligibleCount: 0,
+    metricsCovered: 0,
+    items: filtered.slice(offset, offset + safeSize),
+    source: "local",
+  };
 }

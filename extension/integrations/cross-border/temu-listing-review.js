@@ -19,13 +19,17 @@ export async function executeTemuListingReview(params, context = {}, {
   let seller, tab, inventory, account, site;
   const issues = [];
   const receipt = async metrics => {
+    signal.throwIfAborted();
     let candidates;
     const result = recommendTemuDelists({ inventory: inventory ?? { account }, site, ...metrics,
       onCandidates: rows => { candidates = rows; } });
     if (inventory?.complete && uploadInventory) {
       try { await syncTemuShopInventory(inventory, { upload: uploadInventory, candidates,
         signal, reportProgress }); }
-      catch { issues.push('本次未能同步服务端商品清单。'); }
+      catch {
+        signal.throwIfAborted();
+        issues.push('本次未能同步服务端商品清单。');
+      }
     }
     if (requestedSite) result.data.requestedSite = requestedSite;
     result.data.issues = [...new Set(issues)].slice(0, 6);
@@ -66,6 +70,7 @@ export async function executeTemuListingReview(params, context = {}, {
     issues.push(...(metricIssues || []));
     return receipt({ traffic, sales });
   } catch (error) {
+    signal.throwIfAborted();
     if (!isVerifiedTemuShop(account) || shopName && normalizeShopName(shopName) !== account) throw error;
     issues.push(String(error.message || 'Temu 商品筛选中断。').slice(0, 180));
     return receipt();

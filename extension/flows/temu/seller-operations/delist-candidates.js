@@ -4,7 +4,6 @@ import { inventoryCreationTime } from "../hosted/campaigns/inventory-cache.js";
 import { isTemuCampaignGroup, temuCampaignMarket, temuCountryInMarket, temuProductMarkets } from "../hosted/campaigns/markets.js";
 
 const periodDays = 30;
-const maximumImpressions = 10;
 const maximumCandidates = 40;
 const identifier = /^[1-9]\d{0,23}$/u;
 
@@ -131,18 +130,18 @@ export function recommendTemuDelists({ inventory, traffic, sales, site, now = Da
     }
     const [impressions30d, clicks30d] = activity;
     const [paidUnits30d] = sold;
-    if (impressions30d > maximumImpressions || clicks30d > 0 || paidUnits30d > 0) continue;
+    if (impressions30d !== 0 || clicks30d !== 0 || paidUnits30d !== 0) continue;
 
     const ageDays = Math.floor((todayStart - newest) / 86_400_000);
     candidates.push({ productId, skcId, skuIds, title: String(title || "").slice(0, 220), ageDays, ageBasis,
       ...(ageBasis === "listing" && { listedDays: ageDays }), impressions30d, clicks30d, paidUnits30d });
   }
-  candidates.sort((a, b) => a.impressions30d - b.impressions30d || b.ageDays - a.ageDays || a.skcId.localeCompare(b.skcId));
+  candidates.sort((a, b) => b.ageDays - a.ageDays || a.skcId.localeCompare(b.skcId));
   onCandidates?.(candidates);
   Object.assign(data, { coverageComplete: unverifiedCount === 0, unverifiedCount, candidateCount: candidates.length,
     candidates: candidates.slice(0, maximumCandidates) });
   return result(unverifiedCount ? "needs_review" : "completed", candidates.length
-    ? `核对出 ${candidates.length} 款下架候选，近 30 天曝光不超过 ${maximumImpressions}，点击和支付件数均为 0。`
+    ? `核对出 ${candidates.length} 款下架候选，近 30 天曝光、点击和支付件数均为 0。`
     : unverifiedCount ? "部分商品缺少可核实的历史指标，暂未找到有依据的下架候选。"
       : "已核对该站点商品，当前没有符合条件的下架候选。");
 }

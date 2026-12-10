@@ -40,7 +40,7 @@ function dataRow(row, length) {
 
 // Each source is the filtered result of one verified native template. A repeated
 // product keeps its own price and stock for each exact Temu activity theme.
-export function mergeTemuEnrollmentWorkbooks(entries, { expectedSite, minimumCny = 28, regionalReference = false } = {}) {
+export function mergeTemuEnrollmentWorkbooks(entries, { expectedSite, minimumCny = 28, regionalReference = false, includeProductIds = false } = {}) {
   const marketOf = regionalReference ? temuCampaignMarket : countryName;
   const market = marketOf(expectedSite);
   const minCents = typeof minimumCny === 'number' ? cents(String(minimumCny)) : null;
@@ -104,7 +104,8 @@ export function mergeTemuEnrollmentWorkbooks(entries, { expectedSite, minimumCny
   return {
     sheets: [{ name: priceSheet, rows: prices }, { name: stockSheet, rows: stocks }],
     themes: [...themes], priceRowCount: prices.length - 1, stockRowCount: stocks.length - 1,
-    productCount: products.size, minimumPriceCny: minimumPrice / 100, minimumRequiredCny: minCents / 100,
+    productCount: products.size, ...(includeProductIds && { productIds: [...products.keys()] }),
+    minimumPriceCny: minimumPrice / 100, minimumRequiredCny: minCents / 100,
     repeatedProductCount: [...products.values()].filter(active => active.size > 1).length,
   };
 }
@@ -203,9 +204,10 @@ export async function buildTemuEnrollmentBatch(bytes, scope, { collect } = {}) {
   if (!entries.length)
     return { ...receipt, productCount: 0, priceRowCount: 0, stockRowCount: 0, repeatedProductCount: 0 };
   const batch = mergeTemuEnrollmentWorkbooks(entries, { expectedSite: scope.site, minimumCny,
-    regionalReference: scope.policy?.kind === 'workbookReference' });
+    regionalReference: scope.policy?.kind === 'workbookReference', includeProductIds: scope.policy?.exactSpuQuotes === true });
   const { productCount, priceRowCount, stockRowCount, repeatedProductCount, minimumPriceCny } = batch;
-  const summary = { ...receipt, productCount, priceRowCount, stockRowCount, repeatedProductCount, minimumPriceCny };
+  const summary = { ...receipt, productCount, priceRowCount, stockRowCount, repeatedProductCount, minimumPriceCny,
+    ...(batch.productIds && { productIds: batch.productIds }) };
   if (collect) {
     await collect({ sheets: batch.sheets, templateBytes: bytes, themes });
     return summary;
