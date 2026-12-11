@@ -537,7 +537,7 @@ export function createFlowTaskPoller(deps = {}) {
       const retryAfter = parseRetryAfterMs(response.headers?.get?.("Retry-After"), now());
       const wait = Math.max(RATE_LIMIT_FLOOR_MS, retryAfter ?? readNextPollMs(json, RATE_LIMIT_FLOOR_MS));
       await writeStatus({ state: "backoff", lastPollAt: now(), lastError: "rate_limited" });
-      await schedule(wait, { minMs: RATE_LIMIT_FLOOR_MS });
+      await schedule(wait, { minMs: wait, maxMs: Math.max(FLOW_TASK_DEFAULTS.maxPollMs, wait) });
       return { ok: false, code: "rate_limited" };
     }
     if (response?.status === 401 || response?.status === 403) {

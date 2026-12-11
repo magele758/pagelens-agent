@@ -46,6 +46,7 @@ function isPrivateIpv4(parts) {
   if (!parts) return false;
   const [a, b] = parts;
   if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
   if (a === 169 && b === 254) return true;
   if (a === 172 && b >= 16 && b <= 31) return true;
   if (a === 192 && b === 168) return true;
@@ -91,6 +92,7 @@ function isPrivateIpv6(groups) {
   const first = groups[0];
   if (first >= 0xfc00 && first <= 0xfdff) return true;
   if (first >= 0xfe80 && first <= 0xfebf) return true;
+  if (first >= 0xfec0 && first <= 0xfeff) return true;
   return false;
 }
 
@@ -343,18 +345,9 @@ async function readTab(tabs, tabId) {
 
 async function findReusableTab(tabs, href) {
   if (typeof tabs.query !== "function") return null;
-  const target = new URL(href);
   const open = await tabs.query({});
   const list = Array.isArray(open) ? open : [];
-  return list.find(tab => tab?.url === href)
-    || list.find(tab => {
-      try {
-        return new URL(tab.url).origin === target.origin;
-      } catch {
-        return false;
-      }
-    })
-    || null;
+  return list.find(tab => tab?.url === href) || null;
 }
 
 async function waitForComplete(tabs, tabId, { wait, signal }) {
