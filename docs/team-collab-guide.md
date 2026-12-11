@@ -134,3 +134,12 @@ openssl rsa -in pagelens-ext.pem -pubout -outform DER | openssl base64 -A
 **Q5：两把公钥会提交进插件 git 仓库吗？**
 
 不会。`extension/manifest.json` 不写 `key`，`extension/flow-release-defaults.json` 已被 `.gitignore` 忽略；两把公钥只在打包 ZIP 时动态写入产物，或由开发者本机连接网关时自动拉取。
+
+## 7. 多浏览器 / 指纹浏览器接入与 Bot 定时遥控
+
+同一台电脑安装多个 Chrome Profile 或指纹浏览器（AdsPower、BitBrowser、HubStudio、MoreLogin 等）时，可直接连接同一 `ai-agent-node` 网关接收 Bot 定时采集任务：
+
+1. **各自独立命名**：在每个浏览器侧栏「设置 → 版本与远程工作流」填写唯一的「浏览器名称（`deviceName`）」与「账号槽位（`accountSlot`）」并保存，勾选「接收 Bot 远程定时任务」。
+2. **指纹克隆防撞 ID**：插件在 `chrome.storage.session` 维护瞬态 `instanceId`。即使直接克隆指纹环境复制了旧 `deviceId`，服务端检测到同 `deviceId` 出现不同 `instanceId` 并发轮询后会返回 `deviceIdConflict: true`，插件自动重生成独立 `deviceId` 并重报，不会互相抢单。
+3. **防拖死短轮询设计**：采用无长连接瞬时短轮询（`POST /api/pagelens/flows/tasks/poll`），空闲期按服务端 `nextPollAfterMs`（默认 60s，大池 >15 台自动拉长至 120s，高负载 180s 或 `429 Retry-After`）走 MV3 `chrome.alarms` 休眠唤醒并叠加 ±15% 随机抖动；服务端心跳落库按 120s 节流，仅在元数据变化或超窗时写库。
+4. **Bot 定时调度与多浏览器路由**：在 `ai-agent-node` 新建普通 Bot 并配置 Cron 定时任务，直接调用内置工具 `pagelens_list_devices`（查在线浏览器）、`pagelens_dispatch_flow`（按 `targetDeviceId`/`deviceName`/`accountSlot` 定向派发，多台在线未指定时默认拒绝盲派除非显式 `routing: "any_online"`）和 `pagelens_query_task`（查采集结果与执行浏览器溯源）。插件执行远程任务前仍强制走完整 Ed25519 验签与 `paramsCap` 限流。

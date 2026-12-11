@@ -319,8 +319,8 @@ test("collectAllPagelensFlows 与 KNOWN_WORKFLOW_IDS 一致，且声明式载荷
   const flows = collectAllPagelensFlows();
   const ids = flows.map((flow) => flow.flowId);
   assert.equal(new Set(ids).size, ids.length);
-  assert.equal(ids.length, 19);
-  assert.equal(KNOWN_WORKFLOW_IDS.size, 19);
+  assert.equal(ids.length, 20);
+  assert.equal(KNOWN_WORKFLOW_IDS.size, 20);
   assert.deepEqual(ids.slice().sort(), [...KNOWN_WORKFLOW_IDS].sort());
 
   const capture = flows.find((flow) => flow.flowId === "product-capture");
@@ -358,6 +358,13 @@ test("collectAllPagelensFlows 与 KNOWN_WORKFLOW_IDS 一致，且声明式载荷
         assert.equal(selectorKeys.has(key), true, key);
         assert.equal(typeof payload.selectors[key], "string");
       }
+    } else if (flow.flowId === "web-page-collector") {
+      assert.equal(flow.platform, "general");
+      assert.equal(payload.meta.platform, "general");
+      assert.deepEqual(payload.limits, { maxChars: 20000, maxWaitMs: 15000 });
+      assert.deepEqual(payload.featureFlags, { managedRemote: true });
+      assert.equal(Object.hasOwn(payload, "selectors"), false);
+      assert.equal(Object.hasOwn(payload, "copy"), false);
     } else {
       assert.equal(payload.meta.platform, flow.platform);
       assert.equal(Object.hasOwn(payload, "selectors"), false);
@@ -367,7 +374,7 @@ test("collectAllPagelensFlows 与 KNOWN_WORKFLOW_IDS 一致，且声明式载荷
   }
 });
 
-test("首次同步登记 19 个工作流，重复运行不重复建版", async (t) => {
+test("首次同步登记 20 个工作流，重复运行不重复建版", async (t) => {
   const mock = await startOpsMock();
   t.after(() => mock.close());
   const options = {
@@ -386,27 +393,27 @@ test("首次同步登记 19 个工作流，重复运行不重复建版", async (
     },
   };
   const first = await syncFlowsToAgentNode(options);
-  assert.equal(first.totalFlows, 19);
+  assert.equal(first.totalFlows, 20);
   assert.equal(first.dryRun, false);
-  assert.equal(first.synced.length, 19);
+  assert.equal(first.synced.length, 20);
   assert.deepEqual(first.synced.map((item) => item.flowId).sort(), [...KNOWN_WORKFLOW_IDS].sort());
-  assert.equal(first.synced.filter((item) => item.action === "created").length, 19);
-  assert.equal(first.synced.filter((item) => item.releaseAction === "created").length, 19);
-  assert.equal(first.synced.filter((item) => item.promoteAction === "promoted").length, 19);
-  assert.equal(first.entitlementsGranted, 19);
+  assert.equal(first.synced.filter((item) => item.action === "created").length, 20);
+  assert.equal(first.synced.filter((item) => item.releaseAction === "created").length, 20);
+  assert.equal(first.synced.filter((item) => item.promoteAction === "promoted").length, 20);
+  assert.equal(first.entitlementsGranted, 20);
   assert.deepEqual(first.signingKeys, { "plf-test": "QUJDRA==" });
   assert.equal(first.shell.registered, true);
-  assert.equal(mock.state.counts.createFlow, 19);
-  assert.equal(mock.state.counts.createRelease, 19);
-  assert.equal(mock.state.counts.promote, 19);
-  assert.equal(mock.state.counts.rollout, 19);
-  assert.equal(mock.state.counts.entitlement, 19);
+  assert.equal(mock.state.counts.createFlow, 20);
+  assert.equal(mock.state.counts.createRelease, 20);
+  assert.equal(mock.state.counts.promote, 20);
+  assert.equal(mock.state.counts.rollout, 20);
+  assert.equal(mock.state.counts.entitlement, 20);
   assert.equal(mock.state.counts.shell, 1);
   assert.equal(mock.state.auths[0].token, "tok");
   assert.equal(mock.state.auths[0].cookie, "uid=1");
   assert.equal(mock.state.auths[0].industry, "123456");
-  assert.equal(mock.state.releases.filter((row) => row.channel === "dev").length, 19);
-  assert.equal(mock.state.releases.filter((row) => row.channel === "prod" && row.rolloutPercentage === 100).length, 19);
+  assert.equal(mock.state.releases.filter((row) => row.channel === "dev").length, 20);
+  assert.equal(mock.state.releases.filter((row) => row.channel === "prod" && row.rolloutPercentage === 100).length, 20);
   const xhs = mock.state.releasePayloads.find((payload) => payload.flowId === "xhs-lead-discovery");
   assert.equal(xhs.limits.maxNotes, 8);
   assert.equal(xhs.entitlements, undefined);
@@ -417,19 +424,19 @@ test("首次同步登记 19 个工作流，重复运行不重复建版", async (
   assert.equal(mock.state.shells[0].minRequiredVersion, "0.12.0");
 
   const second = await syncFlowsToAgentNode(options);
-  assert.equal(second.totalFlows, 19);
-  assert.equal(second.synced.length, 19);
+  assert.equal(second.totalFlows, 20);
+  assert.equal(second.synced.length, 20);
   assert.equal(second.synced.every((item) => item.action === "unchanged"), true);
   assert.equal(second.synced.every((item) => item.releaseAction === "reused"), true);
   assert.equal(second.synced.every((item) => item.promoteAction === "reused"), true);
-  assert.equal(second.entitlementsGranted, 19);
+  assert.equal(second.entitlementsGranted, 20);
   assert.deepEqual(second.signingKeys, { "plf-test": "QUJDRA==" });
-  assert.equal(mock.state.counts.createFlow, 19);
+  assert.equal(mock.state.counts.createFlow, 20);
   assert.equal(mock.state.counts.patchFlow, 0);
-  assert.equal(mock.state.counts.createRelease, 19);
-  assert.equal(mock.state.counts.promote, 19);
-  assert.equal(mock.state.counts.rollout, 19);
-  assert.equal(mock.state.releases.length, 38);
+  assert.equal(mock.state.counts.createRelease, 20);
+  assert.equal(mock.state.counts.promote, 20);
+  assert.equal(mock.state.counts.rollout, 20);
+  assert.equal(mock.state.releases.length, 40);
 });
 
 test("--only-flows 只同步指定工作流，--dry-run 不访问接口", async (t) => {
@@ -447,7 +454,7 @@ test("--only-flows 只同步指定工作流，--dry-run 不访问接口", async 
   assert.equal(parsed.grantScopes.length, 1);
   assert.equal(parsed.insecure, true);
   const limited = await syncFlowsToAgentNode({ ...parsed, insecure: false });
-  assert.equal(limited.totalFlows, 19);
+  assert.equal(limited.totalFlows, 20);
   assert.deepEqual(limited.synced.map((item) => item.flowId), ["product-listing", "daily-operations"]);
   assert.equal(limited.entitlementsGranted, 2);
   assert.equal(mock.state.counts.createFlow, 2);
@@ -465,7 +472,7 @@ test("--only-flows 只同步指定工作流，--dry-run 不访问接口", async 
     "--grant-scope", "tenant-a:user-a:1:0-6",
   ]));
   assert.equal(dry.dryRun, true);
-  assert.equal(dry.totalFlows, 19);
+  assert.equal(dry.totalFlows, 20);
   assert.deepEqual(dry.synced.map((item) => item.flowId), ["temu-pod", "xhs-lead-discovery"]);
   assert.equal(dry.synced.every((item) => item.action === "dry-run" && /^[0-9a-f]{64}$/.test(item.sha256)), true);
   assert.equal(dry.entitlementsGranted, 0);
@@ -791,9 +798,12 @@ test("--cross-border-only 排除小红书工作流且 --exclude-flows 支持按 
   });
   const cbFlowIds = cbSummary.synced.map((item) => item.flowId);
   assert.equal(cbFlowIds.includes("xhs-lead-discovery"), false);
+  assert.equal(cbFlowIds.includes("web-page-collector"), false);
   assert.equal(cbFlowIds.includes("temu-product-listing"), true);
   assert.equal(cbFlowIds.includes("daily-operations"), true);
-  assert.equal(cbFlowIds.length, cbSummary.totalFlows - 1);
+  assert.equal(cbSummary.totalFlows, 20);
+  assert.equal(cbFlowIds.length, 18);
+  assert.equal(cbFlowIds.length, cbSummary.totalFlows - 2);
 
   const exSummary = await syncFlowsToAgentNode({
     baseUrl: mock.url,
@@ -804,6 +814,7 @@ test("--cross-border-only 排除小红书工作流且 --exclude-flows 支持按 
   });
   const exFlowIds = exSummary.synced.map((item) => item.flowId);
   assert.equal(exFlowIds.includes("xhs-lead-discovery"), false);
+  assert.equal(exFlowIds.includes("web-page-collector"), false);
   assert.equal(exFlowIds.includes("tiktok-mx-draft"), false);
   assert.equal(exFlowIds.includes("shein-product-listing"), false);
   assert.equal(exFlowIds.length, cbFlowIds.length - 2);

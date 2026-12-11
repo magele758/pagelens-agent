@@ -26,7 +26,7 @@ const MANAGED_FLOW_IDS = [
   "temu-pod", "temu-hosted", "temu-product-listing", "temu-product-data", "temu-campaign-data",
   "temu-campaign-draft", "temu-marketing-data", "temu-order-data", "temu-finance-data",
   "product-capture", "shein-product-listing", "tiktok-mx-draft", "xhs-lead-discovery",
-  "daily-operations",
+  "web-page-collector", "daily-operations",
 ];
 
 function mount(t, { defaults, request, seedDevice = true, permissions, identity } = {}) {
@@ -351,7 +351,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(shortcuts.querySelector('[data-workflow="campaign-data"]'), null);
 });
 
-test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workflows", async t => {
+test("a fresh enterprise ZIP mints a device id and can show or trim all 20 workflows", async t => {
   const denied = new Set();
   const upgrades = new Set();
   const calls = [];
@@ -391,12 +391,12 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workf
   assert.match(block.querySelector("[data-flow-release=base]").textContent, new RegExp(GATEWAY.replaceAll(".", "\\.")));
   assert.match(block.querySelector("[data-flow-release=device]").textContent, new RegExp(deviceId));
   byId("btn-ptc-flow").click();
-  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 19 个工作流",
+  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 20 个工作流",
     "all managed workflows synced");
   assert.equal(byId("workflow-catalog-sync").hidden, false);
   assert.equal(byId("workflow-catalog-daily").hidden, false);
   const seen = new Set();
-  for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu"]) {
+  for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu", "general"]) {
     selectPlatform(platform);
     const buttons = [...catalog.querySelectorAll("[data-workflow]")];
     assert.ok(buttons.length, platform);
@@ -406,12 +406,12 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workf
       assert.equal(button.querySelector(".workflow-feature-upgrade"), null);
     }
   }
-  assert.equal(seen.size, 18);
+  assert.equal(seen.size, 19);
   const before = calls.filter(call => call.route === "catalog").length;
   byId("btn-flow-release-sync").click();
   await until(() => calls.filter(call => call.route === "catalog").length > before, "manual catalog sync");
   assert.equal(calls.at(-1).body.device_id, deviceId);
-  await until(() => block.querySelector("[data-flow-release=status]").textContent.includes("19"), "panel sync count");
+  await until(() => block.querySelector("[data-flow-release=status]").textContent.includes("20"), "panel sync count");
   denied.add("product-listing");
   denied.add("temu-pod");
   denied.add("daily-operations");
@@ -419,7 +419,7 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 19 workf
   const beforeInDialog = calls.filter(call => call.route === "catalog").length;
   byId("workflow-catalog-sync").click();
   await until(() => calls.filter(call => call.route === "catalog").length > beforeInDialog
-    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 16 个工作流",
+    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 17 个工作流",
     "in-dialog sync refreshes workflows without closing the dialog");
   assert.equal(catalog.open, true);
   assert.equal(byId("workflow-catalog-daily").hidden, true);
@@ -583,7 +583,7 @@ test("a directly loaded extension connects and disconnects without reloading the
     "host permission request");
   assert.equal(permissionQueries.at(-1).origins[0], "https://release.fixture.invalid/*");
   await until(() => mode.textContent === "远程受控"
-    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 19 个工作流"
+    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 20 个工作流"
     && byId("workflow-catalog-sync").hidden === false
     && byId("btn-flow-release-disconnect").hidden === false
     && byId("btn-flow-release-disconnect").disabled === false,
@@ -591,7 +591,7 @@ test("a directly loaded extension connects and disconnects without reloading the
   assert.equal(calls.some(call => call.route === "keys" && call.method === "POST" && call.body != null), true);
   assert.match(calls.find(call => call.route === "catalog").body.device_id, /^pl-/);
   const seen = new Set();
-  for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu"]) {
+  for (const platform of ["shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu", "general"]) {
     selectPlatform(platform);
     const buttons = [...catalog.querySelectorAll("[data-workflow]")];
     assert.ok(buttons.length, platform);
@@ -600,7 +600,7 @@ test("a directly loaded extension connects and disconnects without reloading the
       assert.equal(button.querySelector(".workflow-feature-version").textContent, "v1.0.0");
     }
   }
-  assert.equal(seen.size, 18);
+  assert.equal(seen.size, 19);
   byId("btn-flow-release-disconnect").click();
   await until(() => mode.textContent === "待连接网关"
     && byId("btn-flow-release-disconnect").hidden === true
@@ -652,6 +652,12 @@ test("locked and omitted-lock enterprise packages hide the gateway form", async 
     const block = byId("block-flow-release");
     await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "locked package stays remote");
     assert.equal(byId("flow-release-dev-form").hidden, true, JSON.stringify(defaults.locked ?? "omitted"));
+    assert.equal(byId("flow-release-device-name").closest("#flow-release-dev-form"), null);
+    assert.equal(byId("flow-release-account-slot").closest("#flow-release-dev-form"), null);
+    assert.equal(byId("btn-flow-release-save-device").closest("#flow-release-dev-form"), null);
+    assert.equal(byId("flow-release-task-polling").closest("#flow-release-dev-form"), null);
+    assert.ok(block.querySelector("[data-flow-release=poller]"));
+    assert.equal(byId("btn-flow-release-poll-now").closest("#flow-release-dev-form"), null);
   }
 });
 
@@ -788,4 +794,68 @@ test("synced catalog with zero entitled flows shows current account scope and en
   await until(() => catalog.open, "catalog opens with zero flows");
   assert.equal(byId("workflow-catalog-status").textContent, "已同步 ai-agent-node · 0 个工作流");
   assert.match(byId("workflow-feature-empty").textContent, /当前账号（acme:9001:1:1）尚未开通工作流/u);
+});
+
+test("locked enterprise card saves device identity and reads the bot task poller", async t => {
+  const messages = [];
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    request(route) {
+      if (route === "catalog") return Response.json({ ok: true, flows: [] });
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "device card boot");
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  view.chrome.runtime.sendMessage = async (message) => {
+    messages.push(message);
+    if (message?.type === "pl.flowTasks.status") {
+      return {
+        state: "idle",
+        browserVendor: "adspower",
+        nextPollAt: Date.parse("2026-12-11T08:00:00.000Z"),
+        lastTask: { taskId: "task-1", flowId: "web-page-collector", status: "succeeded" },
+      };
+    }
+    if (message?.type === "pl.flowTasks.pollNow") return { ok: true, task: "task-1" };
+    return { ok: true };
+  };
+  byId("btn-settings").click();
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "locked remote mode");
+  assert.equal(byId("flow-release-dev-form").hidden, true);
+  assert.equal(byId("flow-release-device-name").placeholder, "如：办公室 Mac / AdsPower-01");
+  assert.equal(byId("flow-release-account-slot").placeholder, "如：主号 / 环境01");
+  assert.equal(byId("btn-flow-release-save-device").textContent, "保存设备标识");
+  assert.equal(byId("btn-flow-release-poll-now").textContent, "立即检查任务");
+  byId("flow-release-device-name").value = "办公室 Mac / AdsPower-01";
+  byId("flow-release-account-slot").value = "环境01";
+  const polling = byId("flow-release-task-polling");
+  polling.checked = false;
+  polling.dispatchEvent(new view.Event("change", { bubbles: true }));
+  let savedPolling;
+  for (let attempt = 0; attempt < 150; attempt += 1) {
+    const stored = await view.chrome.storage.local.get(FLOW_RELEASE_STORAGE_KEYS.config);
+    savedPolling = stored[FLOW_RELEASE_STORAGE_KEYS.config]?.taskPollingEnabled;
+    if (savedPolling === false) break;
+    await delay(10);
+  }
+  assert.equal(savedPolling, false);
+  byId("btn-flow-release-save-device").click();
+  await until(() => block.querySelector("[data-flow-release=status]").textContent.includes("已保存设备标识"), "device identity saved");
+  const stored = await view.chrome.storage.local.get(FLOW_RELEASE_STORAGE_KEYS.config);
+  const config = stored[FLOW_RELEASE_STORAGE_KEYS.config];
+  assert.equal(config.deviceName, "办公室 Mac / AdsPower-01");
+  assert.equal(config.accountSlot, "环境01");
+  assert.equal(config.taskPollingEnabled, false);
+  byId("btn-flow-release-poll-now").click();
+  const poller = block.querySelector("[data-flow-release=poller]");
+  await until(() => poller.textContent.includes("adspower") && poller.textContent.includes("web-page-collector"), "poller status");
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.status"), true);
 });

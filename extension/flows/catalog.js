@@ -35,4 +35,7 @@ export const workflowPlatforms = [
   { id: "xiaohongshu", name: "小红书", icon: "xiaohongshu.png", features: [
     { id: "xhs-lead-discovery", name: "热点话题获客", description: "搜索热点与关键词话题，筛选高质笔记并收集潜在用户，内置防封频控与发送开关。" },
   ] },
+  { id: "general", name: "通用网页", icon: "", features: [
+    { id: "web-page-collector", name: "网页自动化采集", description: "按安全白名单打开目标网页并提取正文、链接、表格或指定选择器数据，支持 Bot 定时任务远程调度上报。" },
+  ] },
 ];

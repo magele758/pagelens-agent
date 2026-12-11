@@ -563,6 +563,25 @@
               <p class="hint" data-flow-release="base">网关地址：—</p>
               <p class="hint" data-flow-release="device">设备 ID：—</p>
               <p class="hint" data-flow-release="account" hidden>当前账号：—</p>
+              <div class="flow-release-device-fields">
+                <label class="field" for="flow-release-device-name">浏览器名称
+                  <input id="flow-release-device-name" type="text" spellcheck="false" autocomplete="off" maxlength="80" placeholder="如：办公室 Mac / AdsPower-01" />
+                </label>
+                <label class="field" for="flow-release-account-slot">账号槽位
+                  <input id="flow-release-account-slot" type="text" spellcheck="false" autocomplete="off" maxlength="80" placeholder="如：主号 / 环境01" />
+                </label>
+                <div class="flow-release-dev-actions">
+                  <button class="compact secondary" type="button" id="btn-flow-release-save-device">保存设备标识</button>
+                </div>
+              </div>
+              <label class="check" for="flow-release-task-polling">
+                <input type="checkbox" id="flow-release-task-polling" />
+                接收 Bot 远程定时任务
+              </label>
+              <p class="hint" data-flow-release="poller" role="status">轮询状态读取中…</p>
+              <div class="flow-release-dev-actions">
+                <button class="compact secondary" type="button" id="btn-flow-release-poll-now">立即检查任务</button>
+              </div>
               <p class="hint" data-flow-release="local-guide" hidden>当前加载的是本地开发版；加载企业版 ZIP 包后会自动连接 ai-agent-node 同步工作流并检查新版本。</p>
               <form id="flow-release-dev-form" class="flow-release-dev-form" hidden>
                 <label class="field" for="flow-release-base-url">公司网关地址

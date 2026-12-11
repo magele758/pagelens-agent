@@ -1,0 +1,97 @@
+/**
+ * PageLens 扩展端远程 Bot 定时任务轮询、多浏览器/指纹浏览器识别与采集上报契约。
+ * 与 ai-agent-node/src/node/src/pagelens-flow/browser-task-types.ts 逐字段对齐。
+ */
+
+export const WEB_COLLECTOR_FLOW_ID = "web-page-collector";
+
+export const FLOW_TASK_POLL_ALARM = "pagelens.flowTaskPoller.v1";
+
+export const FLOW_TASK_STORAGE_KEYS = Object.freeze({
+  status: "pagelens.flowTaskPoller.status.v1",
+  instanceId: "pagelens.flowTaskPoller.instanceId.v1",
+  deviceName: "pagelens.flowRelease.deviceName.v1",
+  taskPollingEnabled: "pagelens.flowRelease.taskPollingEnabled.v1",
+});
+
+export const FLOW_TASK_ROUTES = Object.freeze({
+  poll: "/api/pagelens/flows/tasks/poll",
+  report: (taskId) => `/api/pagelens/flows/tasks/${encodeURIComponent(String(taskId || ""))}/report`,
+  devices: "/api/pagelens/flows/devices",
+});
+
+export const FLOW_TASK_DEFAULTS = Object.freeze({
+  activePollMs: 15_000,
+  idlePollMs: 60_000,
+  minPollMs: 5_000,
+  maxPollMs: 600_000,
+  authBackoffMs: 300_000,
+  jitterRatio: 0.15,
+  maxResultBytes: 256 * 1024,
+  maxDeviceNameLen: 80,
+  maxAccountSlotLen: 80,
+});
+
+export const WEB_COLLECTOR_MODES = Object.freeze(["text", "links", "table", "selectors"]);
+
+export const WEB_COLLECTOR_LIMITS = Object.freeze({
+  defaultWaitMs: 1500,
+  maxWaitMs: 15_000,
+  defaultMaxChars: 20_000,
+  maxCharsCap: 100_000,
+  maxLinks: 200,
+  maxTableRows: 200,
+  maxSelectors: 32,
+});
+
+const FINGERPRINT_VENDORS = Object.freeze([
+  [/adspower|sunbrowser/i, "adspower"],
+  [/bitbrowser/i, "bitbrowser"],
+  [/hubstudio/i, "hubstudio"],
+  [/morelogin/i, "morelogin"],
+  [/roxybrowser/i, "roxybrowser"],
+  [/dolphin[_\s-]?anty/i, "dolphin-anty"],
+  [/gologin|orbita/i, "gologin"],
+  [/ixbrowser/i, "ixbrowser"],
+  [/edg\//i, "edge"],
+  [/chrome\//i, "chrome"],
+  [/chromium\//i, "chromium"],
+]);
+
+/**
+ * 识别当前浏览器类型（含常见指纹浏览器内核标识），用于多浏览器设备管理展示。
+ */
+export function detectBrowserVendor(userAgent = globalThis.navigator?.userAgent || "") {
+  const ua = String(userAgent || "");
+  for (const [pattern, vendor] of FINGERPRINT_VENDORS) {
+    if (pattern.test(ua)) return vendor;
+  }
+  return "chromium";
+}
+
+export function detectBrowserProfileHint(nav = globalThis.navigator) {
+  const ua = String(nav?.userAgent || "");
+  const platform = String(nav?.userAgentData?.platform || nav?.platform || "").trim();
+  const os = platform
+    || (/Mac OS X/i.test(ua) ? "macOS" : /Windows/i.test(ua) ? "Windows" : /Linux/i.test(ua) ? "Linux" : "Unknown");
+  const chromeMatch = /Chrom(?:e|ium)\/(\d+)/i.exec(ua);
+  const vendor = detectBrowserVendor(ua);
+  const ver = chromeMatch ? `/${chromeMatch[1]}` : "";
+  return `${os} · ${vendor}${ver}`.slice(0, 120);
+}
+
+export function normalizeDeviceName(raw, fallback = "") {
+  const text = String(raw ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").trim();
+  if (!text) return String(fallback || "").trim().slice(0, FLOW_TASK_DEFAULTS.maxDeviceNameLen);
+  return text.slice(0, FLOW_TASK_DEFAULTS.maxDeviceNameLen);
+}
+
+/**
+ * 计算带随机抖动的下次轮询延迟，防止成百上千指纹浏览器同秒齐发惊群。
+ */
+export function computeJitteredDelay(baseMs, { random = Math.random, minMs = FLOW_TASK_DEFAULTS.minPollMs, maxMs = FLOW_TASK_DEFAULTS.maxPollMs } = {}) {
+  const safeBase = Number.isFinite(Number(baseMs)) ? Number(baseMs) : FLOW_TASK_DEFAULTS.idlePollMs;
+  const clamped = Math.min(maxMs, Math.max(minMs, safeBase));
+  const factor = 1 + ((random() * 2) - 1) * FLOW_TASK_DEFAULTS.jitterRatio;
+  return Math.round(Math.min(maxMs, Math.max(minMs, clamped * factor)));
+}
