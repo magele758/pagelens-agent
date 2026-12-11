@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>PageLens</title>
   <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="merchant-mode.css" />
   <link rel="stylesheet" href="focus-mode.css" />
   <link rel="stylesheet" href="themes.css" />
   <link rel="stylesheet" href="sidechat.css" />
@@ -63,6 +64,7 @@
       </button>
       <div class="brand">
         <span class="mark" aria-hidden="true"></span><span class="brand-name">PageLens</span>
+        <a id="merchant-conn-badge" class="merchant-conn-badge" data-state="offline" target="_blank" rel="noopener noreferrer" title="打开跨境工作台">待连接工作台</a>
         <span class="focus-mode-badge" id="focus-mode-badge">专注</span>
         <span class="hitl-badge hidden" id="hitl-badge" title="当前处于全自动模式">⚡️全自动</span>
       </div>
@@ -431,7 +433,18 @@
 
         <div class="settings-scroll" id="settings-scroll">
           <div id="settings-basic" role="tabpanel" aria-labelledby="settings-tab-basic">
-            <h3 class="section-label">模型连接 <span class="badge" id="settings-model-state">未配置</span></h3>
+            <h3 class="section-label" id="settings-heading-merchant">跨境工作台连接</h3>
+            <div class="card settings-basic-card" id="block-merchant-status">
+              <div class="merchant-status-row">
+                <div class="merchant-status-meta">
+                  <strong id="merchant-status-title">等待连接跨境工作台</strong>
+                  <small id="merchant-status-desc">打开并登录跨境工作台页面后会自动配对连接，无需手动配置。</small>
+                </div>
+                <a class="compact secondary" id="merchant-open-workbench" target="_blank" rel="noopener noreferrer">打开工作台</a>
+              </div>
+            </div>
+
+            <h3 class="section-label" id="settings-heading-model">模型连接 <span class="badge" id="settings-model-state">未配置</span></h3>
             <div class="card settings-basic-card" id="block-text">
               <div class="model-top">
                 <div class="model-icon" aria-hidden="true">✳</div>
@@ -493,7 +506,7 @@
               <p class="status" id="theme-status" role="status" aria-live="polite"></p>
             </div>
 
-            <h3 class="section-label">文稿保存 <span class="muted">可选</span></h3>
+            <h3 class="section-label" id="settings-heading-library">文稿保存 <span class="muted">可选</span></h3>
             <div class="card settings-basic-card" id="block-library">
               <div class="row">
                 <div class="folder">

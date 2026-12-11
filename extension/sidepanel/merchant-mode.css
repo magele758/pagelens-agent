@@ -1,0 +1,132 @@
+/* Customer-lite ("merchant") sidepanel profile.
+ * Activated ONLY when html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]).
+ * Preserves native New Chat + History + simplified Settings + workbench connection pill,
+ * while hiding developer/debugging/API-key/workflow chrome.
+ */
+
+.merchant-conn-badge {
+  display: none;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.4;
+  white-space: nowrap;
+  border: 1px solid rgba(59, 130, 246, 0.25);
+  background: rgba(59, 130, 246, 0.1);
+  color: #1d4ed8;
+  cursor: pointer;
+  text-decoration: none;
+}
+
+.merchant-conn-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #94a3b8;
+  flex: none;
+}
+
+.merchant-conn-badge[data-state="online"] {
+  border-color: rgba(16, 185, 129, 0.28);
+  background: rgba(16, 185, 129, 0.1);
+  color: #047857;
+}
+
+.merchant-conn-badge[data-state="online"]::before {
+  background: #10b981;
+}
+
+.merchant-conn-badge[data-state="offline"] {
+  border-color: rgba(245, 158, 11, 0.3);
+  background: rgba(245, 158, 11, 0.1);
+  color: #b45309;
+}
+
+.merchant-conn-badge[data-state="offline"]::before {
+  background: #f59e0b;
+}
+
+html[data-ui-profile="merchant"] .merchant-conn-badge {
+  display: inline-flex;
+}
+
+html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
+  /* Header: keep brand, connection pill, New Chat, History, Settings */
+  #btn-sidechat-header,
+  #btn-debug-export,
+  #btn-review,
+  #btn-obsidian,
+  #btn-ptc-flow,
+  #btn-open-tab,
+  #window-mail,
+  #btn-allow-current-site,
+  #hitl-badge,
+  #focus-mode-badge {
+    display: none !important;
+  }
+
+  /* Chat view: hide internal developer/agent-hub/sidechat chrome */
+  #trust-bar,
+  #recall-banner,
+  #workflow-shortcuts,
+  #hub-online-bar,
+  #hub-followup-strip,
+  #delegate-tasks,
+  #sc-margin-rail,
+  #sc-selection-bar,
+  #sidechat-pane,
+  #text-model-pick {
+    display: none !important;
+  }
+
+  /* Settings view: hide advanced tabs, API-key provider editor, Obsidian, dev flow-release form */
+  .settings-tabs,
+  #settings-advanced,
+  #block-text,
+  #settings-heading-model,
+  #block-library,
+  #settings-heading-library,
+  #settings-group-shortcuts,
+  #flow-release-dev-form,
+  #flow-release-ops-link,
+  [data-flow-release="count"],
+  [data-flow-release="base"],
+  [data-flow-release="device"],
+  [data-flow-release="local-guide"] {
+    display: none !important;
+  }
+
+  /* Show the friendly merchant status card in settings */
+  #settings-heading-merchant,
+  #block-merchant-status {
+    display: block !important;
+  }
+}
+
+#settings-heading-merchant,
+#block-merchant-status {
+  display: none;
+}
+
+.merchant-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.merchant-status-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.merchant-status-meta small {
+  color: var(--muted, #666);
+  font-size: 12px;
+}

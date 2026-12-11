@@ -28,6 +28,9 @@ const EXCLUDED_FILES = new Set([
   ".DS_Store",
 ]);
 const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const UI_PROFILES = new Set(["full", "merchant"]);
+const MERCHANT_FOLDER_NAME = "PageLens-Extension";
+const MERCHANT_BRAND_NAME = "PageLens 跨境助手";
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DOS_TIME = 0;
 const DOS_DATE = (1 << 5) | 1;
@@ -79,6 +82,33 @@ function assertChannel(raw) {
   const channel = String(raw ?? "").trim() || "prod";
   if (!CHANNEL_RE.test(channel)) fail(`channel 只能包含小写字母、数字、_ 和 -: ${channel}`);
   return channel;
+}
+
+function assertUiProfile(raw) {
+  const profile = String(raw ?? "").trim().toLowerCase() || "full";
+  if (!UI_PROFILES.has(profile)) fail(`uiProfile 只能是 full 或 merchant: ${raw}`);
+  return profile;
+}
+
+function buildMerchantInstallReadme({ folderName = MERCHANT_FOLDER_NAME, version = "", workbenchUrl = "" } = {}) {
+  const lines = [
+    `${MERCHANT_BRAND_NAME}（v${version || "latest"}）Chrome 插件安装说明`,
+    "",
+    "仅需 3 步，约 30 秒即可完成安装（无需任何账号或 API 配置）：",
+    "",
+    `1. 先把本压缩包完整解压，得到「${folderName}」文件夹（安装后请勿删除该文件夹）。`,
+    "2. 用谷歌浏览器（Chrome）在地址栏输入并打开：chrome://extensions/",
+    "   打开页面右上角的「开发者模式」开关。",
+    `3. 将解压后的「${folderName}」文件夹直接拖入谷歌浏览器扩展页面即可完成安装。`,
+    "4. 回到跨境工作台刷新页面，插件会自动连接，随后即可直接对话或执行自动选品/上架/核价任务。",
+    ...(workbenchUrl ? ["", `跨境工作台地址：${workbenchUrl}`] : []),
+    "",
+    "常见问题：",
+    "- 首次使用时如浏览器弹出权限提示，点击「允许」即可。",
+    `- 后续更新版本时，下载新版压缩包覆盖解压到同一个「${folderName}」文件夹，在 chrome://extensions/ 点击刷新图标即可升级。`,
+    "",
+  ];
+  return lines.join("\r\n");
 }
 
 export function isExcludedExtensionPath(relPosix) {
@@ -188,7 +218,24 @@ function mergeGatewayHostPermission(manifest, baseUrl) {
   manifest.host_permissions = merged;
 }
 
-export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl }) {
+function mergeGatewayWorkbenchPattern(manifest, baseUrl) {
+  const hostPattern = gatewayHostPermission(baseUrl);
+  if (!hostPattern || hostPattern === "<all_urls>") return;
+  const workbenchPattern = hostPattern.replace(/\/\*$/, "/ai-shop-cross-country*");
+  if (Array.isArray(manifest.content_scripts)) {
+    for (const script of manifest.content_scripts) {
+      if (Array.isArray(script?.matches) && !script.matches.includes(workbenchPattern)) {
+        script.matches.push(workbenchPattern);
+      }
+    }
+  }
+  if (Array.isArray(manifest.externally_connectable?.matches) &&
+      !manifest.externally_connectable.matches.includes(workbenchPattern)) {
+    manifest.externally_connectable.matches.push(workbenchPattern);
+  }
+}
+
+export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl, uiProfile = "full" }) {
   if (!source || typeof source !== "object" || Array.isArray(source)) fail("manifest.json 必须是对象");
   if (source.manifest_version !== 3) fail("企业 ZIP 只打包 Manifest V3");
   const manifest = structuredClone(source);
@@ -196,8 +243,23 @@ export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl 
   const key = normalizeManifestKey(manifestKey);
   manifest.key = key.base64;
   manifest.incognito = "not_allowed";
+  if (uiProfile === "merchant") {
+    manifest.name = MERCHANT_BRAND_NAME;
+    if (manifest.action && typeof manifest.action === "object") {
+      manifest.action.default_title = MERCHANT_BRAND_NAME;
+    }
+    // Pre-grant cookies permission in merchant builds so the default zero-API-key
+    // workbench model proxy works on first chat with zero permission prompts.
+    const perms = Array.isArray(manifest.permissions) ? [...manifest.permissions] : [];
+    if (!perms.includes("cookies")) perms.push("cookies");
+    manifest.permissions = perms;
+    if (Array.isArray(manifest.optional_permissions)) {
+      manifest.optional_permissions = manifest.optional_permissions.filter((p) => p !== "cookies");
+    }
+  }
   ensureEnterpriseCsp(manifest);
   mergeGatewayHostPermission(manifest, baseUrl);
+  if (uiProfile === "merchant") mergeGatewayWorkbenchPattern(manifest, baseUrl);
   return {
     manifest,
     extensionId: chromeExtensionIdFromSha256(createHash("sha256").update(key.der).digest()),
@@ -267,7 +329,7 @@ function copyExtensionTree(src, dest) {
     const entries = readdirSync(abs, { withFileTypes: true });
     for (const entry of entries) {
       const childRel = rel ? `${rel}/${entry.name}` : entry.name;
-      if (childRel === "flow-release-defaults.json" || isExcludedExtensionPath(childRel)) continue;
+      if (childRel === "flow-release-defaults.json" || childRel === "ui-profile.json" || isExcludedExtensionPath(childRel)) continue;
       const from = join(abs, entry.name);
       const to = join(dest, childRel);
       if (entry.isDirectory()) {
@@ -565,6 +627,9 @@ export async function buildEnterpriseZip({
   unpackedDir,
   deviceId,
   accountSlot,
+  uiProfile = "full",
+  workbenchUrl = "",
+  merchantBundle = false,
   fetchKeys = false,
   cookie = "",
   fetchImpl,
@@ -583,7 +648,10 @@ export async function buildEnterpriseZip({
   const sourceManifest = readJson(manifestPath);
   const version = assertPackVersion(versionOverride == null ? sourceManifest.version : versionOverride);
   const packChannel = assertChannel(channel);
+  const resolvedUiProfile = assertUiProfile(uiProfile);
   const baseUrl = normalizeBaseUrl(flowReleaseBaseUrl);
+  const resolvedWorkbenchUrl = String(workbenchUrl ?? "").trim()
+    || (baseUrl ? `${new URL(baseUrl).origin}/ai-shop-cross-country/#/ai-tools-kj-cross?view=tools&menu=market` : "");
   const explicitKeys = normalizeSigningKeys(signingKeys);
   let keys = explicitKeys;
   if (fetchKeys) {
@@ -604,6 +672,7 @@ export async function buildEnterpriseZip({
     version,
     manifestKey: resolvedManifestKey,
     baseUrl,
+    uiProfile: resolvedUiProfile,
   });
   const fileName = `pagelens-enterprise-${packChannel}-${version}.zip`;
   const staging = join(output, `.staging-${process.pid}-${Date.now()}`);
@@ -619,6 +688,14 @@ export async function buildEnterpriseZip({
         deviceId: packedDeviceId,
         accountSlot: packedAccountSlot,
       })));
+    }
+    if (resolvedUiProfile === "merchant") {
+      writeFileSync(join(staging, "ui-profile.json"), stableStringify({
+        brandName: MERCHANT_BRAND_NAME,
+        gatewayBaseUrl: baseUrl,
+        profile: "merchant",
+        workbenchUrl: resolvedWorkbenchUrl,
+      }));
     }
     const packedFiles = collectFiles(staging);
     const zipBytes = zipStore(packedFiles);
@@ -637,6 +714,28 @@ export async function buildEnterpriseZip({
     writeFileSync(zipPath, zipBytes);
     writeFileSync(metaPath, stableStringify(releaseMeta));
     if (unpackedPath) writeUnpacked(packedFiles, unpackedPath);
+    let merchantBundleInfo = {};
+    if (merchantBundle) {
+      const bundleFileName = `pagelens-cross-border-${packChannel}-${version}.zip`;
+      const readmeText = buildMerchantInstallReadme({
+        folderName: MERCHANT_FOLDER_NAME,
+        version,
+        workbenchUrl: resolvedWorkbenchUrl,
+      });
+      const bundleEntries = [
+        { name: "安装说明.txt", data: Buffer.from(readmeText, "utf8") },
+        ...packedFiles.map((item) => ({ name: `${MERCHANT_FOLDER_NAME}/${item.name}`, data: item.data })),
+      ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+      const bundleBytes = zipStore(bundleEntries);
+      const bundlePath = join(output, bundleFileName);
+      writeFileSync(bundlePath, bundleBytes);
+      merchantBundleInfo = {
+        merchantBundlePath: bundlePath,
+        merchantBundleFileName: bundleFileName,
+        merchantBundleSha256: createHash("sha256").update(bundleBytes).digest("hex"),
+        merchantBundleSizeBytes: bundleBytes.length,
+      };
+    }
     return {
       zipPath,
       metaPath,
@@ -646,9 +745,11 @@ export async function buildEnterpriseZip({
       sizeBytes,
       version,
       channel: packChannel,
+      uiProfile: resolvedUiProfile,
       registerPath: SHELL_REGISTER_PATH,
       releaseMeta,
       unpackedDir: unpackedPath,
+      ...merchantBundleInfo,
     };
   } finally {
     rmSync(staging, { recursive: true, force: true });
@@ -676,6 +777,9 @@ function parseCli(argv) {
     else if (arg === "--device-id") options.deviceId = takeArg(argv, i, arg), i += 1;
     else if (arg === "--account-slot") options.accountSlot = takeArg(argv, i, arg), i += 1;
     else if (arg === "--unpacked-dir") options.unpackedDir = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--ui-profile") options.uiProfile = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--workbench-url") options.workbenchUrl = takeArg(argv, i, arg), i += 1;
+    else if (arg === "--merchant-bundle") options.merchantBundle = true;
     else if (arg === "--fetch-keys") options.fetchKeys = true;
     else if (arg === "--cookie") options.cookie = takeArg(argv, i, arg), i += 1;
     else if (arg === "--insecure") options.insecure = true;
@@ -705,6 +809,9 @@ function printHelp() {
   --device-id <id>          写入 flow-release-defaults.json 的 deviceId
   --account-slot <slot>     写入 flow-release-defaults.json 的 accountSlot
   --unpacked-dir <dir>      输出与 ZIP 内容一致的解包目录
+  --ui-profile <profile>    界面形态：full（默认完整版）或 merchant（客户精简版，仅保留新对话与历史）
+  --workbench-url <url>     写入客户版 ui-profile.json 与安装说明的工作台地址
+  --merchant-bundle         额外打包可直接发给客户的 ZIP（含「PageLens跨境助手/」和「安装说明.txt」）
   --signing-key <kid=b64>   内置验签公钥，可重复；可补充 --fetch-keys 的结果
   --signing-keys <file>     公钥表 JSON
   --manifest-key <base64>   公司扩展公钥；未传时读取环境变量 PAGELENS_MANIFEST_KEY
@@ -734,11 +841,19 @@ async function main() {
     unpackedDir: options.unpackedDir,
     deviceId: options.deviceId,
     accountSlot: options.accountSlot,
+    uiProfile: options.uiProfile,
+    workbenchUrl: options.workbenchUrl,
+    merchantBundle: options.merchantBundle,
     fetchKeys: options.fetchKeys,
     cookie: options.cookie,
     insecure: options.insecure,
   });
   console.log(`${result.zipPath}`);
+  if (result.merchantBundlePath) {
+    console.log(`merchantBundle=${result.merchantBundlePath}`);
+    console.log(`merchantBundleSha256=${result.merchantBundleSha256}`);
+    console.log(`merchantBundleSizeBytes=${result.merchantBundleSizeBytes}`);
+  }
   if (result.unpackedDir) console.log(`unpackedDir=${result.unpackedDir}`);
   console.log(`extensionId=${result.extensionId}`);
   console.log(`zipSha256=${result.zipSha256}`);
