@@ -703,6 +703,33 @@ function slicePairs(pairs, size) {
   return batches;
 }
 
+const SAFE_REQUEST_ID_CHARS_RE = /^[A-Za-z0-9._-]+$/;
+
+function safeRequestId(value) {
+  if (typeof value !== "string") return "";
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 256 || !SAFE_REQUEST_ID_CHARS_RE.test(trimmed)) return "";
+  return trimmed.slice(0, 64);
+}
+
+function extractRequestId(response, json) {
+  let headerId = "";
+  try {
+    const headers = response?.headers;
+    if (headers && typeof headers.get === "function") {
+      headerId = safeRequestId(headers.get("x-request-id"));
+    }
+  } catch {
+    headerId = "";
+  }
+  return headerId || safeRequestId(json?.requestId) || safeRequestId(json?.request_id) || "";
+}
+
+function withRequestId(message, requestId) {
+  if (!requestId || String(message).includes(requestId)) return message;
+  return `${message}（请求号 ${requestId}）`;
+}
+
 export async function uploadXhsLeadsToCrm({
   report,
   selectedIndices,
@@ -797,44 +824,51 @@ export async function uploadXhsLeadsToCrm({
     const status = Number(response?.status);
     const { text, json } = await readBody(response);
     if (signal?.aborted) return aborted(partialReceipt(parts, meta));
+    const requestId = extractRequestId(response, json);
+    const requestIdField = requestId ? { requestId } : {};
     if (status === 401 || status === 403) {
-      return fail("auth_required", textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。"), {
+      return fail("auth_required", withRequestId(textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。"), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
         ...partialReceipt(parts, meta),
+        ...requestIdField,
       });
     }
     if (isCloudOnly(status, json, text)) {
-      return fail("cloud_only", textMessage(json, text, "CRM 仅在云端节点可用（CLOUD_ONLY）。"), {
+      return fail("cloud_only", withRequestId(textMessage(json, text, "CRM 仅在云端节点可用（CLOUD_ONLY）。"), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
         ...partialReceipt(parts, meta),
+        ...requestIdField,
       });
     }
     if (!response?.ok) {
-      return fail("http_error", textMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), {
+      return fail("http_error", withRequestId(textMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
         ...partialReceipt(parts, meta),
+        ...requestIdField,
       });
     }
     if (!json || typeof json !== "object" || Array.isArray(json)) {
-      return fail("http_error", textMessage(null, text, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。"), {
+      return fail("http_error", withRequestId(textMessage(null, text, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。"), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
         ...partialReceipt(parts, meta),
+        ...requestIdField,
       });
     }
     if (json.ok === false) {
-      return fail("http_error", textMessage(json, text, "CRM 上传失败。"), {
+      return fail("http_error", withRequestId(textMessage(json, text, "CRM 上传失败。"), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
         ...partialReceipt(parts, meta),
+        ...requestIdField,
       });
     }
     const body = responsePayload(json);
@@ -842,6 +876,7 @@ export async function uploadXhsLeadsToCrm({
     const items = alignItems(serverItems, batch.map(item => item.lead), batch.map(item => item.index), payload.leads);
     parts.push({
       batchId: String(body.batchId || body.batch_id || "").trim(),
+      ...(requestId ? { requestId } : {}),
       created: countOf(body, "created", items.filter(item => item.action === "created").length),
       updated: countOf(body, "updated", items.filter(item => item.action === "updated").length),
       skipped: countOf(body, "skipped", items.filter(item => item.skipped).length),
@@ -864,14 +899,17 @@ function partialReceipt(parts, meta) {
   if (!parts.length) return {};
   const merged = mergeReceipt(parts, meta);
   delete merged.ok;
+  delete merged.requestId;
   return merged;
 }
 
 function mergeReceipt(parts, meta) {
   const items = parts.flatMap(part => part.items);
   const batchIds = [];
+  const requestIds = [];
   for (const part of parts) {
     if (part.batchId && !batchIds.includes(part.batchId)) batchIds.push(part.batchId);
+    if (part.requestId && !requestIds.includes(part.requestId)) requestIds.push(part.requestId);
   }
   const synced = [];
   const seen = new Set();
@@ -883,6 +921,7 @@ function mergeReceipt(parts, meta) {
   return {
     ok: true,
     batchId: batchIds.join(","),
+    ...(requestIds.length ? { requestId: requestIds.join(",") } : {}),
     created: parts.reduce((sum, part) => sum + part.created, 0),
     updated: parts.reduce((sum, part) => sum + part.updated, 0),
     skipped: parts.reduce((sum, part) => sum + part.skipped, 0),

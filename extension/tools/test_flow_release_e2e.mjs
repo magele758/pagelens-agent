@@ -224,8 +224,14 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(called("payload").length, 1);
   byId("xhs-max-notes").value = "8";
   byId("xhs-collect").click();
-  await until(() => byId("xhs-status").textContent.includes("远程规则 v1.4.2") && !byId("xhs-collect").disabled,
-    "second resolve reuses a signed payload and applies its rule to the UI");
+  await until(() => byId("xhs-status").textContent.includes("远程规则 v1.4.2")
+    && !byId("xhs-collect").disabled
+    && called("report").some(call => call.body.event === "run_fail" && call.body.flow_id === FLOW_ID),
+    "second resolve reuses a signed payload, applies its rule to the UI, and reports the failed collection run");
+  const xhsRunFail = called("report").find(call => call.body.event === "run_fail" && call.body.flow_id === FLOW_ID);
+  assert.equal(xhsRunFail.body.release_id, String(pack.envelope.id));
+  assert.equal(xhsRunFail.body.detail.trigger, "panel");
+  assert.equal(xhsRunFail.body.detail.kind, "collection");
   assert.equal(byId("xhs-max-notes").value, "2");
   assert.deepEqual(called("resolve").at(-1).body.flows, [{ flow_id: FLOW_ID, have_sha256: pack.envelope.contentSha256 }]);
   assert.equal(called("resolve").length, 2);
@@ -273,7 +279,8 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   catalog.querySelector('[data-workflow="tiktok-mx-draft"]').click();
   await until(() => called("report").some(call => call.body.event === "run_fail"
     && call.body.flow_id === "tiktok-mx-draft"), "run_fail receipt");
-  const runFail = called("report").find(call => call.body.event === "run_fail");
+  const runFail = called("report").find(call => call.body.event === "run_fail"
+    && call.body.flow_id === "tiktok-mx-draft");
   assert.equal(runFail.body.release_id, String(activePack.envelope.id));
   assert.equal(runFail.body.detail.version, "2.0.0");
   assert.match(runFail.body.detail.error, /启用 Skill/);

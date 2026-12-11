@@ -363,6 +363,8 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   const gateway = "https://gateway.example";
   const state = {};
   const resolved = [];
+  const reports = [];
+  const reportsReceived = Promise.withResolvers();
   let tabQueries = 0;
   let permissionRequests = 0;
   globalThis.chrome = {
@@ -385,6 +387,11 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   globalThis.fetch = async (url, init) => {
     if (url.endsWith("/flow-release-defaults.json")) {
       return Response.json({ enabled: true, baseUrl: gateway, deviceId: "managed-device" });
+    }
+    if (url === `${gateway}/api/pagelens/flows/report`) {
+      reports.push({ method: init.method, body: JSON.parse(init.body) });
+      if (reports.length === 2) reportsReceived.resolve();
+      return Response.json({ ok: true });
     }
     assert.equal(url, `${gateway}/api/pagelens/flows/resolve`);
     resolved.push(JSON.parse(init.body));
@@ -410,13 +417,30 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
       id: "xhs-direct-denied",
       action: "xhs_collect_leads",
       keywords: ["咖啡"],
-      autoUploadCrm: true,
+      autoUploadCrm: false,
     });
     assert.equal(directDenied.ok, false);
     assert.equal(directDenied.code, "remote_denied");
     assert.equal(directDenied.error, "当前设备未获准采集");
     assert.equal(tabQueries, 0);
     assert.equal(permissionRequests, 0);
+
+    const reportTimeout = setTimeout(() => reportsReceived.reject(new Error("Expected reports from both XHS inbox jobs")), 1000);
+    try {
+      await reportsReceived.promise;
+    } finally {
+      clearTimeout(reportTimeout);
+    }
+    assert.deepEqual(reports.map(({ body }) => body.detail.autoUploadCrm).sort(), [false, true]);
+    for (const { method, body } of reports) {
+      assert.equal(method, "POST");
+      assert.equal(body.event, "run_fail");
+      assert.equal(body.flow_id, "xhs-lead-discovery");
+      assert.equal(body.device_id, "managed-device");
+      assert.equal(body.detail.trigger, "inbox");
+      assert.equal(body.detail.kind, "collection");
+      assert.equal(body.detail.errorCode, "remote_denied");
+    }
   } finally {
     globalThis.chrome = previousChrome;
     globalThis.fetch = previousFetch;

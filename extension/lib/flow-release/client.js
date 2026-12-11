@@ -807,7 +807,7 @@ export function createFlowReleaseClient(options = {}) {
   return {
     fetchCatalog: () => exclusive(fetchCatalog),
     prepareFlowExecution: (flowId, callOptions) => exclusive(() => prepareFlowExecution(flowId, callOptions)),
-    reportFlowEvent: (event, info) => exclusive(() => reportFlowEvent(event, info)),
+    reportFlowEvent: (event, info) => reportFlowEvent(event, info),
     refreshSigningKeys: () => exclusive(refreshSigningKeys),
     clearCache: () => exclusive(clearCache),
     getConfig: () => exclusive(readConfig),

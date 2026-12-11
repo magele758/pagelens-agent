@@ -11,6 +11,7 @@ import { applyXhsRemotePayload } from "./remote-config.js";
 import { isXiaohongshuUrl, XHS_SEARCH_SORTS } from "./routes.js";
 import { loadMarketingGoal, runXhsLeadDiscovery, XHS_PACING_PROFILES } from "./runtime.js";
 import { parseKeywordList } from "./scoring.js";
+import { emitXhsRunReport } from "./telemetry.js";
 
 export const XHS_COLLECT_INBOX_ACTION = "xhs_collect_leads";
 
@@ -88,6 +89,7 @@ async function hasCrmHostPermission(pattern) {
 }
 
 export async function runXhsCollectAutomation(job, deps = {}) {
+  const startedAt = Date.now();
   const {
     loadSettings = loadExtensionSettings,
     loadGoal = loadMarketingGoal,
@@ -96,6 +98,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     uploadToCrm = uploadXhsLeadsToCrm,
     getFlowReleaseStatus = null,
     prepareRemoteFlow = null,
+    reportRemoteEvent = null,
     requestCrmPermission = hasCrmHostPermission,
     storage = globalThis.chrome?.storage,
     signal,
@@ -108,61 +111,83 @@ export async function runXhsCollectAutomation(job, deps = {}) {
   } = deps;
   const request = normalizeXhsCollectJob(job);
   const { criteria } = request;
+  let releaseMeta = null;
+  let autoUploadCrm = request.autoUploadCrm ?? false;
   let selectors;
-  signal?.throwIfAborted();
-  if (prepareRemoteFlow) {
-    let decision;
-    try {
-      decision = await prepareRemoteFlow({ requireWrite: false });
-    } catch (error) {
-      decision = { message: error?.message };
-    }
-    if (decision?.allowed !== true) {
-      return { ok: false, code: "remote_denied", error: decision?.message || "远程规则未允许本次采集。" };
-    }
-    const applied = applyXhsRemotePayload({ criteria }, decision.payload, decision.paramsCap);
-    criteria.maxNotes = applied.config.maxNotes;
-    selectors = applied.selectorsOverride ?? undefined;
-  }
 
-  const needsCrmPrefs = request.categoryTags === undefined
-    || request.autoTagKeywords === undefined || request.autoUploadCrm === undefined;
-  const [settings, marketingGoal, savedPrefs, flowReleaseStatus, tab] = await Promise.all([
-    deps.settings ?? loadSettings(),
-    request.marketingGoal ?? loadGoal(storage),
-    needsCrmPrefs ? loadCrmPrefs(storage) : null,
-    getFlowReleaseStatus ? getFlowReleaseStatus() : null,
-    getTab(request.tabId),
-  ]);
-  const prefs = normalizeXhsCrmPrefs(savedPrefs);
-  const categoryTags = request.categoryTags ?? prefs.categoryTags;
-  const autoTagKeywords = request.autoTagKeywords ?? prefs.autoTagKeywords;
-  const autoUploadCrm = request.autoUploadCrm ?? prefs.autoUploadCrm;
-  signal?.throwIfAborted();
-  const result = await discoverLeads({
-    tab, keywords: request.keywords, sort: request.sort, marketingGoal, pacing: request.pacing,
-    useModel: request.useModel, criteria, categoryTags, autoTagKeywords, autoUploadCrm,
-    crm: {
-      baseUrl: request.crmBaseUrl, flowReleaseStatus, settings, fetchImpl,
-      requestPermission: requestCrmPermission, resolveIdentity: true, uploadFn: uploadToCrm,
-    },
-    storage, settings, signal, tabs, scripting, requireHost, pacer, selectors,
-  });
-  return {
-    ok: result.ok !== false,
-    platform: "xiaohongshu",
-    collectedAt: result.collectedAt,
-    keywords: result.keywords || [],
-    categoryTags: result.categoryTags || [],
-    appliedTags: result.appliedTags || [],
-    autoTagKeywords: result.autoTagKeywords !== false,
-    autoUploadCrm,
-    scannedNotes: result.scannedNotes ?? 0,
-    qualifiedNotes: result.qualifiedNotes ?? 0,
-    summary: result.summary || {},
-    crmUpload: result.crmUpload || null,
-    riskSignal: result.riskSignal || null,
-    warnings: result.warnings || [],
-    ...(result.error ? { error: result.error } : {}),
+  const reportRun = ({ result, error }) => {
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    void emitXhsRunReport(reportRemoteEvent, {
+      trigger: "inbox", result, error, durationMs, release: releaseMeta, autoUploadCrm, useModel: request.useModel,
+    });
+    return durationMs;
   };
+
+  try {
+    signal?.throwIfAborted();
+    if (prepareRemoteFlow) {
+      let decision;
+      try {
+        decision = await prepareRemoteFlow({ requireWrite: false });
+      } catch (error) {
+        decision = { message: error?.message };
+      }
+      if (decision?.allowed !== true) {
+        const denied = { ok: false, code: "remote_denied", error: decision?.message || "远程规则未允许本次采集。" };
+        const durationMs = decision?.code === "verify_fail"
+          ? Math.max(0, Date.now() - startedAt)
+          : reportRun({ result: denied });
+        return { ...denied, durationMs };
+      }
+      releaseMeta = decision;
+      const applied = applyXhsRemotePayload({ criteria }, decision.payload, decision.paramsCap);
+      criteria.maxNotes = applied.config.maxNotes;
+      selectors = applied.selectorsOverride ?? undefined;
+    }
+
+    const needsCrmPrefs = request.categoryTags === undefined
+      || request.autoTagKeywords === undefined || request.autoUploadCrm === undefined;
+    const [settings, marketingGoal, savedPrefs, flowReleaseStatus, tab] = await Promise.all([
+      deps.settings ?? loadSettings(),
+      request.marketingGoal ?? loadGoal(storage),
+      needsCrmPrefs ? loadCrmPrefs(storage) : null,
+      getFlowReleaseStatus ? getFlowReleaseStatus() : null,
+      getTab(request.tabId),
+    ]);
+    const prefs = normalizeXhsCrmPrefs(savedPrefs);
+    const categoryTags = request.categoryTags ?? prefs.categoryTags;
+    const autoTagKeywords = request.autoTagKeywords ?? prefs.autoTagKeywords;
+    autoUploadCrm = request.autoUploadCrm ?? prefs.autoUploadCrm;
+    signal?.throwIfAborted();
+    const result = await discoverLeads({
+      tab, keywords: request.keywords, sort: request.sort, marketingGoal, pacing: request.pacing,
+      useModel: request.useModel, criteria, categoryTags, autoTagKeywords, autoUploadCrm,
+      crm: {
+        baseUrl: request.crmBaseUrl, flowReleaseStatus, settings, fetchImpl,
+        requestPermission: requestCrmPermission, resolveIdentity: true, uploadFn: uploadToCrm,
+      },
+      storage, settings, signal, tabs, scripting, requireHost, pacer, selectors,
+    });
+    return {
+      ok: result.ok !== false,
+      platform: "xiaohongshu",
+      collectedAt: result.collectedAt,
+      keywords: result.keywords || [],
+      categoryTags: result.categoryTags || [],
+      appliedTags: result.appliedTags || [],
+      autoTagKeywords: result.autoTagKeywords !== false,
+      autoUploadCrm,
+      scannedNotes: result.scannedNotes ?? 0,
+      qualifiedNotes: result.qualifiedNotes ?? 0,
+      summary: result.summary || {},
+      crmUpload: result.crmUpload || null,
+      riskSignal: result.riskSignal || null,
+      warnings: result.warnings || [],
+      ...(result.error ? { error: result.error } : {}),
+      durationMs: reportRun({ result }),
+    };
+  } catch (error) {
+    reportRun({ result: error?.partialReport, error });
+    throw error;
+  }
 }

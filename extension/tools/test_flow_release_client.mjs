@@ -789,3 +789,37 @@ test("allow plus a top-level forceUpgrade still refuses the shell as too old", a
   assert.equal(result.shellUpdate.required, true);
   assert.equal(calls.some((call) => routeOf(call.url) === "payload"), false);
 });
+
+test("a slow pending reportFlowEvent does not block prepareFlowExecution", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let finishReport;
+  let markReportStarted;
+  const reportStarted = new Promise((resolve) => { markReportStarted = resolve; });
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => {
+      if (route === "report") {
+        markReportStarted();
+        return new Promise((done) => { finishReport = () => done({ ok: true }); });
+      }
+      if (route === "resolve") return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack)] };
+      if (route === "payload") return { ok: true, payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  const pendingReport = client.reportFlowEvent("run_ok", { flowId: FLOW_ID, detail: { kind: "collection" } });
+  await reportStarted;
+
+  let prepareSettled = false;
+  const prepared = await client.prepareFlowExecution(FLOW_ID);
+  prepareSettled = true;
+
+  assert.equal(prepareSettled, true);
+  assert.equal(prepared.allowed, true);
+  assert.equal(typeof finishReport, "function");
+  finishReport();
+  const reportResult = await pendingReport;
+  assert.equal(reportResult.ok, true);
+});

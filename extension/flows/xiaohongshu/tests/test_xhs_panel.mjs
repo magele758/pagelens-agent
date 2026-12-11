@@ -1250,3 +1250,291 @@ test("renders up to 3 classification .xhs-tag-badge pills per lead row with tags
   assert.deepEqual(pillTexts(rows[2]), ["#效率神器"]);
   assert.deepEqual(pillTexts(rows[3]), []);
 });
+
+const panelRelease = {
+  allowed: true,
+  releaseId: "rel-panel-1",
+  contentSha256: "a".repeat(64),
+  version: "2026.12.11",
+  release: { id: "rel-panel-1", contentSha256: "a".repeat(64), version: "2026.12.11" },
+  payload: null,
+  paramsCap: null,
+};
+
+function assertNoLeadPii(payload) {
+  const blob = JSON.stringify(payload);
+  for (const secret of ["小乐", "阿晨", "读者三", "同行号", "请问哪里买？想了解价格", "commentExcerpt", "nickname"]) {
+    assert.equal(blob.includes(secret), false, secret);
+  }
+}
+
+test("collection with auto CRM upload reports one sanitized run_ok", async t => {
+  const { byId, change } = mount(t);
+  const reports = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    ensureCrmPermission: async () => ({ ok: true }),
+    prepareRemoteFlow: async () => panelRelease,
+    reportRemoteEvent(event, info) { reports.push({ event, info }); },
+    discoverLeads: async () => cloneReport({
+      ok: true,
+      scannedNotes: 4,
+      qualifiedNotes: 2,
+      keywords: ["AI工具"],
+      warnings: [],
+      leads: crmLeads.map((lead, index) => index === 0
+        ? { ...lead, commentExcerpt: "请问哪里买？想了解价格" }
+        : lead),
+    }),
+    uploadToCrm: async () => ({
+      ok: true,
+      created: 2,
+      updated: 0,
+      skipped: 0,
+      syncedIndices: [0, 1],
+      items: [
+        { index: 0, crmLeadId: "crm-auto-0", action: "created" },
+        { index: 1, crmLeadId: "crm-auto-1", action: "created" },
+      ],
+      baseUrl: "http://127.0.0.1:8811",
+      crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+    }),
+  });
+  await open();
+  change("auto-upload-crm", true);
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(reports.length, 1));
+  const [call] = reports;
+  assert.equal(call.event, "run_ok");
+  assert.deepEqual(Object.keys(call.info).sort(), ["contentSha256", "detail", "releaseId"]);
+  assert.equal(call.info.releaseId, "rel-panel-1");
+  assert.equal(call.info.contentSha256, "a".repeat(64));
+  assert.equal(call.info.detail.trigger, "panel");
+  assert.equal(call.info.detail.kind, "collection");
+  assert.equal(call.info.detail.autoUploadCrm, true);
+  assert.equal(call.info.detail.useModel, true);
+  assert.equal(call.info.detail.crmUpload.ok, true);
+  assert.equal(call.info.detail.crmUpload.created, 2);
+  assertNoLeadPii(call.info);
+  assert.match(byId("status").textContent, /已上传 2 位用户到 CRM/u);
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+});
+
+test("auto-upload CRM failure reports run_fail with requestId and shows it once in the status bar", async t => {
+  const { byId, change } = mount(t);
+  const reports = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    ensureCrmPermission: async () => ({ ok: true }),
+    prepareRemoteFlow: async () => ({ ...panelRelease, releaseId: "rel-fail-1", contentSha256: "b".repeat(64) }),
+    reportRemoteEvent(event, info) { reports.push({ event, ...info }); },
+    discoverLeads: async () => cloneReport({
+      ok: true,
+      scannedNotes: 4,
+      qualifiedNotes: 2,
+      leads: crmLeads,
+      warnings: [],
+    }),
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "http_error",
+      status: 500,
+      requestId: "req-auto-42",
+      message: "CRM 上传失败。",
+      baseUrl: "http://127.0.0.1:8811",
+      crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+    }),
+  });
+  await open();
+  change("auto-upload-crm", true);
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(reports.length, 1));
+  assert.equal(reports[0].event, "run_fail");
+  assert.equal(reports[0].releaseId, "rel-fail-1");
+  assert.equal(reports[0].contentSha256, "b".repeat(64));
+  assert.equal(reports[0].detail.trigger, "panel");
+  assert.equal(reports[0].detail.kind, "collection");
+  assert.equal(reports[0].detail.autoUploadCrm, true);
+  assert.equal(reports[0].detail.crmUpload.ok, false);
+  assert.equal(reports[0].detail.crmUpload.requestId, "req-auto-42");
+  assert.equal(reports[0].detail.crmUpload.code, "http_error");
+  assertNoLeadPii(reports[0]);
+  await t.waitFor(() => assert.match(byId("status").textContent, /请求号 req-auto-42/u));
+  assert.equal(byId("status").textContent.split("req-auto-42").length, 2);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+  assert.match(byId("lead-list").textContent, /小乐/u);
+});
+
+test("manual CRM upload failure reports run_fail with requestId, shows it, and ignores telemetry rejection", async t => {
+  const { byId } = mount(t);
+  const reports = [];
+  const { open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    reportRemoteEvent(event, info) {
+      reports.push({ event, ...info });
+      return Promise.reject(new Error("telemetry down"));
+    },
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "http_error",
+      status: 502,
+      requestId: "req-manual-9",
+      message: "CRM 上传失败（HTTP 502）。",
+      baseUrl: "http://127.0.0.1:8811",
+      crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+    }),
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(reports.length, 1));
+  assert.equal(reports[0].event, "run_fail");
+  assert.equal(reports[0].detail.trigger, "panel");
+  assert.equal(reports[0].detail.kind, "crm_upload");
+  assert.equal(reports[0].detail.autoUploadCrm, false);
+  assert.equal(reports[0].detail.useModel, false);
+  assert.equal(reports[0].detail.crmUpload.ok, false);
+  assert.equal(reports[0].detail.crmUpload.requestId, "req-manual-9");
+  assert.equal(reports[0].detail.crmUpload.status, 502);
+  assertNoLeadPii(reports[0]);
+  await t.waitFor(() => assert.match(byId("status").textContent, /请求号 req-manual-9/u));
+  assert.equal(byId("status").textContent.split("req-manual-9").length, 2);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+  await t.waitFor(() => assert.equal(byId("upload-crm").disabled, false));
+  assert.match(byId("status").textContent, /CRM 上传失败（HTTP 502）/u);
+});
+
+test("does not duplicate a requestId the uploader already wrote into the CRM error", async t => {
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async () => ({
+      ok: false,
+      code: "http_error",
+      requestId: "req-already",
+      message: "网关拒绝（请求号 req-already）",
+    }),
+  });
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /请求号 req-already/u));
+  assert.equal(byId("status").textContent.split("req-already").length, 2);
+  assert.equal(byId("status").textContent.includes("（请求号 req-already）（请求号 req-already）"), false);
+});
+
+test("pre-flight remote denial does not emit duplicate run_fail reports", async t => {
+  const { byId } = mount(t);
+  const reports = [];
+  let discovered = 0;
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => report,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    prepareRemoteFlow: async () => ({ allowed: false, code: "verify_fail", message: "远程规则校验失败，已停止本次操作。" }),
+    reportRemoteEvent(event, info) { reports.push({ event, ...info }); },
+    discoverLeads: async () => { discovered += 1; return report; },
+  });
+  await open();
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /远程规则校验失败/u));
+  assert.equal(discovered, 0);
+
+  byId("lead-select-0").click();
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /远程规则校验失败/u));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reports.length, 0);
+});
+
+test("a thrown collection emits one run_fail and an abort emits one run_ok", async t => {
+  const { byId } = mount(t);
+  const reports = [];
+  let mode = "throw";
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    reportRemoteEvent(event, info) { reports.push({ event, ...info }); },
+    discoverLeads: async () => {
+      if (mode === "throw") throw Object.assign(new Error("discovery crashed"), { code: "discovery_crashed" });
+      const error = new DOMException("Stopped", "AbortError");
+      error.partialReport = { scannedNotes: 2, leads: [], crmUpload: { ok: false, code: "aborted", requestId: "req-abort" } };
+      throw error;
+    },
+  });
+  await open();
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(reports.length, 1));
+  assert.equal(reports[0].event, "run_fail");
+  assert.equal(reports[0].detail.kind, "collection");
+  assert.equal(reports[0].detail.trigger, "panel");
+  assert.equal(reports[0].detail.errorCode, "discovery_crashed");
+  assert.match(byId("status").textContent, /discovery crashed/u);
+  assert.equal(byId("collect").disabled, false);
+
+  mode = "abort";
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(reports.length, 2));
+  assert.equal(reports[1].event, "run_ok");
+  assert.equal(reports[1].detail.aborted, true);
+  assert.equal(reports[1].detail.scannedNotes, 2);
+  assert.equal(reports[1].detail.crmUpload.requestId, "req-abort");
+  assert.equal(reports.length, 2);
+});
+
+test("closing the panel dialog while collection or CRM upload finishes still emits telemetry once", async t => {
+  const { byId } = mount(t);
+  const reports = [];
+  let finishCollect;
+  let finishUpload;
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => cloneReport(report),
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    reportRemoteEvent(event, info) { reports.push({ event, ...info }); },
+    discoverLeads: () => new Promise(resolve => { finishCollect = resolve; }),
+    uploadToCrm: () => new Promise(resolve => { finishUpload = resolve; }),
+  });
+
+  await open();
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(typeof finishCollect, "function"));
+  byId("close").click();
+  finishCollect(cloneReport({ ok: true, scannedNotes: 3, qualifiedNotes: 1, leads: [crmLeads[0]], warnings: [] }));
+  await t.waitFor(() => assert.equal(reports.length, 1));
+  assert.equal(reports[0].event, "run_ok");
+  assert.equal(reports[0].detail.kind, "collection");
+  assert.equal(reports[0].detail.scannedNotes, 3);
+
+  await open();
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(typeof finishUpload, "function"));
+  byId("close").click();
+  finishUpload({
+    ok: false,
+    code: "http_error",
+    status: 502,
+    requestId: "req-closed-dialog",
+    message: "网关超时",
+  });
+  await t.waitFor(() => assert.equal(reports.length, 2));
+  assert.equal(reports[1].event, "run_fail");
+  assert.equal(reports[1].detail.kind, "crm_upload");
+  assert.equal(reports[1].detail.crmUpload.requestId, "req-closed-dialog");
+});

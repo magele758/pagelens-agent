@@ -49,10 +49,10 @@ function report(leads, extra = {}) {
   };
 }
 
-function jsonResponse(body, status = 200) {
+function jsonResponse(body, status = 200, extraHeaders) {
   return new Response(JSON.stringify(body), {
     status,
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...extraHeaders },
   });
 }
 
@@ -843,6 +843,349 @@ describe("uploadXhsLeadsToCrm", () => {
     });
     assert.equal(result.ok, true);
     assert.equal(result.identity, null);
+  });
+
+  test("returns X-Request-Id from a successful import", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        ok: true,
+        requestId: "from-body",
+        data: {
+          batchId: "b-req",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "c-req", action: "created" }],
+        },
+      }, 200, { "X-Request-Id": "  req-success  " }),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.batchId, "b-req");
+    assert.equal(result.requestId, "req-success");
+    assert.equal(result.items[0].crmLeadId, "c-req");
+  });
+
+  test("falls back to json requestId or request_id, trims, and caps at 64 characters", async () => {
+    const fromBody = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "b-body",
+        requestId: "  body-id  ",
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        items: [{ userId: "u1", crmLeadId: "c-body", action: "created" }],
+      }),
+    });
+    assert.equal(fromBody.ok, true);
+    assert.equal(fromBody.requestId, "body-id");
+
+    const fromSnake = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "b-snake",
+        request_id: "snake-id",
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        items: [{ userId: "u1", crmLeadId: "c-snake", action: "created" }],
+      }, 200, { "X-Request-Id": "   " }),
+    });
+    assert.equal(fromSnake.requestId, "snake-id");
+
+    const longId = "r".repeat(80);
+    const capped = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "b-long",
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        items: [{ userId: "u1", crmLeadId: "c-long", action: "created" }],
+      }, 200, { "X-Request-Id": longId }),
+    });
+    assert.equal(capped.requestId, "r".repeat(64));
+    assert.equal(capped.requestId.length, 64);
+  });
+
+  test("appends X-Request-Id to 401, 500, 503, and non-JSON failure messages", async () => {
+    const auth = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<html>请登录公司网关</html>", {
+        status: 401,
+        headers: { "Content-Type": "text/html", "X-Request-Id": "req-401" },
+      }),
+    });
+    assert.equal(auth.ok, false);
+    assert.equal(auth.code, "auth_required");
+    assert.equal(auth.status, 401);
+    assert.equal(auth.requestId, "req-401");
+    assert.equal(auth.message, "请先登录 ai-agent-node，再上传到 CRM。（请求号 req-401）");
+
+    const server = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ message: "服务器内部错误" }, 500, { "X-Request-Id": "req-500" }),
+    });
+    assert.equal(server.code, "http_error");
+    assert.equal(server.status, 500);
+    assert.equal(server.requestId, "req-500");
+    assert.equal(server.message, "服务器内部错误（请求号 req-500）");
+
+    const cloud = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ code: "CLOUD_ONLY", message: "本地版不提供 CRM" }, 503, { "X-Request-Id": "req-cloud" }),
+    });
+    assert.equal(cloud.code, "cloud_only");
+    assert.equal(cloud.requestId, "req-cloud");
+    assert.equal(cloud.message, "本地版不提供 CRM（请求号 req-cloud）");
+
+    const busy = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ message: "网关繁忙" }, 503, { "X-Request-Id": "req-503" }),
+    });
+    assert.equal(busy.code, "http_error");
+    assert.equal(busy.status, 503);
+    assert.equal(busy.requestId, "req-503");
+    assert.equal(busy.message, "网关繁忙（请求号 req-503）");
+
+    const html = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<!doctype html><html><body>SSO Login</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html", "X-Request-Id": "req-html" },
+      }),
+    });
+    assert.equal(html.code, "http_error");
+    assert.equal(html.requestId, "req-html");
+    assert.equal(html.message, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。（请求号 req-html）");
+
+    const envelope = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ ok: false, message: "批次拒绝 env-dup" }, 200, { "X-Request-Id": "env-dup" }),
+    });
+    assert.equal(envelope.code, "http_error");
+    assert.equal(envelope.requestId, "env-dup");
+    assert.equal(envelope.message, "批次拒绝 env-dup");
+  });
+
+  test("omits requestId and keeps failure messages unchanged when X-Request-Id is absent", async () => {
+    const auth = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<html>请登录公司网关</html>", {
+        status: 401,
+        headers: { "Content-Type": "text/html" },
+      }),
+    });
+    assert.equal(auth.code, "auth_required");
+    assert.equal(auth.message, "请先登录 ai-agent-node，再上传到 CRM。");
+    assert.equal(Object.hasOwn(auth, "requestId"), false);
+
+    const rejected = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ message: "线索字段不完整" }, 400),
+    });
+    assert.equal(rejected.code, "http_error");
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.message, "线索字段不完整");
+    assert.equal(Object.hasOwn(rejected, "requestId"), false);
+
+    const cloud = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ code: "CLOUD_ONLY", message: "本地版不提供 CRM" }, 503),
+    });
+    assert.equal(cloud.code, "cloud_only");
+    assert.equal(cloud.message, "本地版不提供 CRM");
+    assert.equal(Object.hasOwn(cloud, "requestId"), false);
+
+    const html = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<!doctype html><html><body>SSO Login</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html" },
+      }),
+    });
+    assert.equal(html.message, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。");
+    assert.equal(Object.hasOwn(html, "requestId"), false);
+
+    const ok = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "plain",
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        items: [{ userId: "u1", crmLeadId: "c-plain", action: "created" }],
+      }),
+    });
+    assert.equal(ok.ok, true);
+    assert.equal(ok.batchId, "plain");
+    assert.equal(Object.hasOwn(ok, "requestId"), false);
+  });
+
+  test("keeps the failing batch request id on a multi-batch partial failure", async () => {
+    const count = MAX_CRM_IMPORT_BATCH + 1;
+    const leads = Array.from({ length: count }, (_, index) => lead(`u${index}`, { tier: "high", intentScore: 80 }));
+
+    let failingCalls = 0;
+    const failing = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        failingCalls += 1;
+        const body = JSON.parse(init.body);
+        if (failingCalls === 1) {
+          return jsonResponse({
+            batchId: "batch-ok",
+            created: body.leads.length,
+            updated: 0,
+            skipped: 0,
+            items: body.leads.map((item, idx) => ({ index: idx, dedupeKey: `uid:${item.userId}`, leadId: `crm-${idx}`, action: "created" })),
+          }, 200, { "X-Request-Id": "req-earlier" });
+        }
+        return jsonResponse({ message: "网关超时" }, 502, { "X-Request-Id": "req-fail" });
+      },
+    });
+    assert.equal(failing.ok, false);
+    assert.equal(failing.code, "http_error");
+    assert.equal(failing.requestId, "req-fail");
+    assert.equal(failing.message, "网关超时（请求号 req-fail）");
+    assert.equal(failing.batchId, "batch-ok");
+    assert.equal(failing.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
+    assert.equal(failing.items[0].crmLeadId, "crm-0");
+
+    let preservedCalls = 0;
+    const preserved = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        preservedCalls += 1;
+        const body = JSON.parse(init.body);
+        if (preservedCalls === 1) {
+          return jsonResponse({
+            batchId: "batch-ok",
+            created: body.leads.length,
+            updated: 0,
+            skipped: 0,
+            items: body.leads.map((item, idx) => ({ index: idx, userId: item.userId, crmLeadId: `crm-${idx}`, action: "created" })),
+          }, 200, { "X-Request-Id": "req-earlier" });
+        }
+        return jsonResponse({ message: "网关超时" }, 502);
+      },
+    });
+    assert.equal(preserved.ok, false);
+    assert.equal(Object.hasOwn(preserved, "requestId"), false);
+    assert.equal(preserved.batchId, "batch-ok");
+    assert.equal(preserved.message, "网关超时");
+    assert.equal(preserved.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
+
+    let joinedCalls = 0;
+    const joined = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        joinedCalls += 1;
+        const body = JSON.parse(init.body);
+        return jsonResponse({
+          batchId: joinedCalls === 1 ? "batch-a" : "batch-b",
+          created: body.leads.length,
+          updated: 0,
+          skipped: 0,
+          items: body.leads.map(item => ({ userId: item.userId, crmLeadId: `crm-${item.userId}`, action: "created" })),
+        }, 200, { "X-Request-Id": joinedCalls === 1 ? "req-a" : "req-b" });
+      },
+    });
+    assert.equal(joined.ok, true);
+    assert.equal(joined.batchId, "batch-a,batch-b");
+    assert.equal(joined.requestId, "req-a,req-b");
+
+    let duplicateCalls = 0;
+    const duplicate = await uploadXhsLeadsToCrm({
+      report: report(leads),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        duplicateCalls += 1;
+        const body = JSON.parse(init.body);
+        return jsonResponse({
+          batchId: duplicateCalls === 1 ? "batch-a" : "batch-b",
+          created: body.leads.length,
+          updated: 0,
+          skipped: 0,
+          items: body.leads.map(item => ({ userId: item.userId, crmLeadId: `crm-${item.userId}`, action: "created" })),
+        }, 200, { "X-Request-Id": "req-same" });
+      },
+    });
+    assert.equal(duplicate.ok, true);
+    assert.equal(duplicate.requestId, "req-same");
+  });
+
+  test("ignores non-string or unsafe requestId values without throwing", async () => {
+    const throwingObj = Object.create(null);
+    const malformed = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => ({
+        ok: false,
+        status: 500,
+        headers: { get() { throw new Error("header access failed"); } },
+        async text() { return "{\"message\":\"服务异常\",\"requestId\":{}}"; },
+      }),
+    });
+    assert.equal(malformed.ok, false);
+    assert.equal(malformed.code, "http_error");
+    assert.equal(malformed.status, 500);
+    assert.equal(Object.hasOwn(malformed, "requestId"), false);
+    assert.equal(malformed.message, "服务异常");
+
+    const unsafe = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        message: "拒绝",
+        requestId: "bad id <script>",
+        request_id: "also bad\nline",
+      }, 400, { "X-Request-Id": "space not allowed" }),
+    });
+    assert.equal(unsafe.ok, false);
+    assert.equal(Object.hasOwn(unsafe, "requestId"), false);
+    assert.equal(unsafe.message, "拒绝");
+    assert.equal(typeof throwingObj, "object");
   });
 
   test("does not fetch the identity by default", async () => {
