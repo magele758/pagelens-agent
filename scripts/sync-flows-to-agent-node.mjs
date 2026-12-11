@@ -34,6 +34,7 @@ const ALLOWED_TOP_LEVEL_KEYS = new Set([
 const BANNED_KEYS = new Set(["script", "code", "eval", "function", "js", "wasm"]);
 const BANNED_SNIPPETS = ["javascript:", "<script", "new function(", "eval("];
 const DAILY_FLOW_ID = "daily-operations";
+const WEB_PAGE_COLLECTOR_FLOW_ID = "web-page-collector";
 const DAILY_TITLE = "每日运营数据";
 const DAILY_DESCRIPTION = "汇总多平台店铺每日核心运营指标并生成日报。";
 const DEFAULT_VERSION = "1.0.0";
@@ -269,7 +270,11 @@ export function buildDeclarativePayload(flow, options = {}) {
       platforms,
     },
     featureFlags: { managedRemote: true },
-    limits: flow.flowId === "xhs-lead-discovery" ? { maxNotes: 8 } : { maxItems: 100 },
+    limits: flow.flowId === "xhs-lead-discovery"
+      ? { maxNotes: 8 }
+      : flow.flowId === WEB_PAGE_COLLECTOR_FLOW_ID
+        ? { maxChars: 20000, maxWaitMs: 15000 }
+        : { maxItems: 100 },
     meta: {
       version,
       managedBy: "ai-agent-node",
@@ -510,7 +515,7 @@ function selectFlows(all, { onlyFlows, excludeFlows = [], crossBorderOnly = fals
   }
   if (crossBorderOnly) {
     for (const flow of all) {
-      if (flow.platform === "xiaohongshu") excluded.add(flow.flowId);
+      if (flow.platform === "xiaohongshu" || flow.platform === "general") excluded.add(flow.flowId);
     }
   }
   return selected.filter((flow) => !excluded.has(flow.flowId));
@@ -985,14 +990,14 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
 
 export const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-url <url> (--token <x-internal-token> | --cookie <cookie>) [选项]
 
-把 catalog.js 中的全部工作流（含 daily-operations，共 19 个）幂等同步到 ai-agent-node。
+把 catalog.js 中的全部工作流（含 daily-operations 与 web-page-collector，共 20 个）幂等同步到 ai-agent-node。
 
 选项:
   --industry-code <code:6>     行业码，写入 x-industry-code（1-8 位数字）
   --insecure                   跳过自签 TLS 证书校验
   --only-flows a,b             只同步列出的 flowId
   --exclude-flows a,b          排除指定 flowId（例如 --exclude-flows xhs-lead-discovery）
-  --cross-border-only          仅同步 18 个跨境相关工作流，自动排除小红书（xhs-lead-discovery）
+  --cross-border-only          仅同步 18 个跨境相关工作流，自动排除小红书（platform=xiaohongshu）和通用网页（platform=general）
   --shell-only                 仅上传并登记 ZIP 壳，不同步任何工作流
   --version 1.0.0              声明式版本，默认 1.0.0
   --shell-min-version 0.12.0   声明式发布要求的最低壳版本，默认 0.12.0

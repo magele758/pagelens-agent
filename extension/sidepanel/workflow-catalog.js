@@ -19,6 +19,7 @@ const DIRECT_HANDLERS = Object.freeze({
   "product-capture": "openProductCapture",
   "tiktok-mx-draft": "openTiktokDraft",
   "xhs-lead-discovery": "openXiaohongshuLeadDiscovery",
+  "web-page-collector": "openWebPageCollector",
 });
 
 const SHOPEE_MARKETING_IDS = new Set([
@@ -157,6 +158,22 @@ function appendRemoteBadges(button, feature) {
   button.append(badges);
 }
 
+const bundledWebCollectorOpeners = new WeakMap();
+
+async function openBundledWebPageCollector() {
+  const root = globalThis.document;
+  if (!root?.body) throw new Error(CATALOG_GATE_MESSAGES.unopenable);
+  let opener = bundledWebCollectorOpeners.get(root);
+  if (!opener) {
+    const { bindWebPageCollector } = await import("../flows/web-collector/panel.js");
+    opener = bindWebPageCollector({
+      onBack: () => root.getElementById("btn-ptc-flow")?.click(),
+    });
+    bundledWebCollectorOpeners.set(root, opener);
+  }
+  return opener();
+}
+
 export async function launchWorkflowFeature(feature, platform, handlers) {
   if (feature?.upgradeRequired || feature?._remoteDecision?.upgradeRequired) {
     throw new Error(CATALOG_GATE_MESSAGES.upgradeShell);
@@ -168,7 +185,8 @@ export async function launchWorkflowFeature(feature, platform, handlers) {
   let opened;
   if (Object.hasOwn(DIRECT_HANDLERS, id)) {
     const handler = handlers?.[DIRECT_HANDLERS[id]];
-    opened = typeof handler === "function" ? await handler(feature, platform) : undefined;
+    if (typeof handler === "function") opened = await handler(feature, platform);
+    else if (id === "web-page-collector") opened = await openBundledWebPageCollector();
   } else if (SHOPEE_MARKETING_IDS.has(id)) {
     const handler = handlers?.openMarketing;
     opened = typeof handler === "function" ? await handler({ mode: id, force: true }) : undefined;
@@ -299,11 +317,15 @@ export function bindWorkflowCatalog(handlers) {
       button.type = "button";
       button.className = "workflow-platform-chip";
       button.dataset.platform = item.id;
-      const icon = document.createElement("img");
-      icon.src = `../flows/icons/${item.icon}`;
-      icon.alt = "";
-      icon.width = icon.height = 16;
-      button.append(icon, item.name);
+      const iconName = String(item.icon || "").trim();
+      if (iconName && !iconName.includes("..") && !/[\\/]/.test(iconName)) {
+        const icon = document.createElement("img");
+        icon.src = `../flows/icons/${iconName}`;
+        icon.alt = "";
+        icon.width = icon.height = 16;
+        button.append(icon);
+      }
+      button.append(item.name);
       button.addEventListener("click", () => {
         const next = visiblePlatforms().find(candidate => candidate.id === item.id);
         if (!next) return;

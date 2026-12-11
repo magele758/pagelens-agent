@@ -1,10 +1,13 @@
 import { chromeLocalStorageAdapter } from "./cache.js";
 import { createFlowReleaseClient } from "./client.js";
 import { FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
+import { detectBrowserProfileHint, detectBrowserVendor, FLOW_TASK_STORAGE_KEYS, normalizeDeviceName } from "./task-contract.js";
 
 export { gatewayOriginPattern };
 export const XHS_PILOT_FLOW_ID = "xhs-lead-discovery";
 export const FLOW_RELEASE_DEVICE_ID_KEY = "pagelens.flowRelease.deviceId.v1";
+export const FLOW_RELEASE_DEVICE_NAME_KEY = FLOW_TASK_STORAGE_KEYS.deviceName;
+export const FLOW_RELEASE_TASK_POLLING_KEY = FLOW_TASK_STORAGE_KEYS.taskPollingEnabled;
 const CATALOG_UNAVAILABLE = "暂时无法读取远程工作流目录，请检查网关连接后重试。";
 const CONFIG_CHANGED = "远程工作流配置已变更，请重新打开 PageLens 侧栏。";
 const INVALID_URL = "请输入有效的公司网关地址（https://...）。";
@@ -13,8 +16,10 @@ const PERMISSION_REQUIRED = "尚未授权访问公司网关，请点击「授权
 const AUTH_CONNECT = "未登录公司网关，请先点击「打开管理台 / 登录」登录后再点连接。";
 const LOCKED = "当前企业发行包已锁定网关配置。";
 const NO_SIGNING_KEYS = "未能从公司网关获取可用的签名公钥，请确认网关已配置活跃公钥后再连接。";
-const CONFIG_FIELDS = Object.freeze(["enabled", "baseUrl", "deviceId", "accountSlot", "trustedPublicKeys", "allowUnverifiedDev"]);
-const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot"]);
+const CONFIG_FIELDS = Object.freeze([
+  "enabled", "baseUrl", "deviceId", "accountSlot", "deviceName", "taskPollingEnabled", "trustedPublicKeys", "allowUnverifiedDev",
+]);
+const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot", "deviceName", "taskPollingEnabled"]);
 const FORBIDDEN_KEY_IDS = new Set(["__proto__", "prototype", "constructor"]);
 
 function createDeviceId() {
@@ -33,6 +38,70 @@ function shellUpgradeMessage(update) {
 
 function rawObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+
+/**
+ * 发行包锁定后仍允许每个浏览器 / 指纹环境保存自己的 deviceId、accountSlot、deviceName
+ * 和 taskPollingEnabled。allowUnverifiedDev 永远不能被本地存储打开。
+ */
+export function mergeFlowReleaseSettings({
+  packaged,
+  saved,
+  storedDeviceId = "",
+  storedDeviceName = "",
+  storedPolling,
+} = {}) {
+  const packagedObj = rawObject(packaged);
+  const savedObj = rawObject(saved);
+  const locked = Boolean(normalizeFlowReleaseConfig(packagedObj).enabled && packagedObj.locked !== false);
+  const deviceName = normalizeDeviceName(
+    typeof savedObj.deviceName === "string"
+      ? savedObj.deviceName
+      : (typeof storedDeviceName === "string" ? storedDeviceName : ""),
+  );
+  const merged = locked
+    ? {
+        ...packagedObj,
+        ...(typeof savedObj.deviceId === "string" && savedObj.deviceId.trim() ? { deviceId: savedObj.deviceId.trim() } : {}),
+        ...(typeof savedObj.accountSlot === "string" && savedObj.accountSlot.trim() ? { accountSlot: savedObj.accountSlot.trim() } : {}),
+        deviceName,
+        trustedPublicKeys: { ...rawObject(packagedObj.trustedPublicKeys) },
+        allowUnverifiedDev: false,
+      }
+    : {
+        ...packagedObj,
+        ...savedObj,
+        deviceName,
+        trustedPublicKeys: {
+          ...rawObject(packagedObj.trustedPublicKeys),
+          ...rawObject(savedObj.trustedPublicKeys),
+        },
+        allowUnverifiedDev: false,
+      };
+  if (!String(merged.deviceId || "").trim()) {
+    const stored = typeof storedDeviceId === "string" ? storedDeviceId.trim() : "";
+    if (stored) merged.deviceId = stored;
+  }
+  const normalized = normalizeFlowReleaseConfig(merged);
+  const pollingSource = Object.hasOwn(savedObj, "taskPollingEnabled") ? savedObj.taskPollingEnabled : storedPolling;
+  return {
+    ...merged,
+    ...normalized,
+    deviceName,
+    taskPollingEnabled: normalized.enabled ? pollingSource !== false : false,
+    lockedByPackagedDefaults: locked,
+  };
+}
+
+function notifyFlowTaskConfigChanged() {
+  try {
+    const send = globalThis.chrome?.runtime?.sendMessage;
+    if (typeof send !== "function") return;
+    const result = send({ type: "pl.flowTasks.configChanged" });
+    if (result && typeof result.catch === "function") result.catch(() => {});
+  } catch {
+    // 侧栏通知 SW 失败时，下一轮 alarm 仍会读到已保存的配置。
+  }
 }
 
 function canonicalBase(raw) {
@@ -145,30 +214,21 @@ export async function createSidepanelFlowRelease() {
   let lastIdentity = null;
 
   async function readConfig() {
-    const [packagedRaw, savedRaw, storedDeviceId] = await Promise.all([
+    const [packagedRaw, savedRaw, storedDeviceId, storedDeviceName, storedPolling] = await Promise.all([
       defaults,
       storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
       storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
+      storage.get(FLOW_RELEASE_DEVICE_NAME_KEY),
+      storage.get(FLOW_RELEASE_TASK_POLLING_KEY),
     ]);
-    const packaged = rawObject(packagedRaw);
-    const saved = rawObject(savedRaw);
-    const locked = Boolean(normalizeFlowReleaseConfig(packaged).enabled && packaged.locked !== false);
-    const merged = locked
-      ? {
-          ...packaged,
-          ...(typeof saved.deviceId === "string" && saved.deviceId.trim() ? { deviceId: saved.deviceId.trim() } : {}),
-          ...(typeof saved.accountSlot === "string" && saved.accountSlot.trim() ? { accountSlot: saved.accountSlot.trim() } : {}),
-          trustedPublicKeys: { ...rawObject(packaged.trustedPublicKeys) },
-          allowUnverifiedDev: false,
-        }
-      : {
-          ...packaged,
-          ...saved,
-          trustedPublicKeys: { ...rawObject(packaged.trustedPublicKeys), ...rawObject(saved.trustedPublicKeys) },
-          allowUnverifiedDev: false,
-        };
-    const normalized = normalizeFlowReleaseConfig(merged);
-    if (normalized.enabled && !normalized.deviceId) {
+    const merged = mergeFlowReleaseSettings({
+      packaged: packagedRaw,
+      saved: savedRaw,
+      storedDeviceId,
+      storedDeviceName,
+      storedPolling,
+    });
+    if (merged.enabled && !merged.deviceId) {
       let deviceId = typeof storedDeviceId === "string" ? storedDeviceId.trim() : "";
       if (!deviceId) {
         deviceId = createDeviceId();
@@ -229,7 +289,8 @@ export async function createSidepanelFlowRelease() {
   async function statusOf() {
     const raw = rawObject(await defaults);
     const packaged = normalizeFlowReleaseConfig(raw);
-    const config = normalizeFlowReleaseConfig(await readConfig());
+    const merged = await readConfig();
+    const config = normalizeFlowReleaseConfig(merged);
     liveEnabled = config.enabled;
     const manifestVersion = typeof runtime.getManifest === "function" ? String(runtime.getManifest()?.version || "").trim() : "";
     return {
@@ -239,6 +300,10 @@ export async function createSidepanelFlowRelease() {
       baseUrl: config.baseUrl,
       deviceId: config.deviceId,
       accountSlot: config.accountSlot,
+      deviceName: merged.deviceName || "",
+      taskPollingEnabled: merged.taskPollingEnabled === true,
+      browserVendor: detectBrowserVendor(),
+      browserProfileHint: detectBrowserProfileHint(),
       identity: config.enabled ? lastIdentity : null,
       trustedKeyIds: Object.keys(config.trustedPublicKeys).sort(),
       hasHostPermission: await hostPermissionGranted(config.baseUrl),
@@ -249,12 +314,22 @@ export async function createSidepanelFlowRelease() {
   async function persistConfig(patch) {
     const current = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
     const base = rawObject(current);
-    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...base, ...patch });
-    if (Object.hasOwn(patch, "deviceId")) {
-      const deviceId = String(patch.deviceId || "").trim();
+    const next = { ...patch };
+    if (Object.hasOwn(next, "deviceName")) {
+      next.deviceName = normalizeDeviceName(next.deviceName);
+      await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, next.deviceName);
+    }
+    if (Object.hasOwn(next, "taskPollingEnabled")) {
+      next.taskPollingEnabled = next.taskPollingEnabled !== false;
+      await storage.set(FLOW_RELEASE_TASK_POLLING_KEY, next.taskPollingEnabled);
+    }
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...base, ...next });
+    if (Object.hasOwn(next, "deviceId")) {
+      const deviceId = String(next.deviceId || "").trim();
       if (deviceId) await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
     }
-    const normalized = normalizeFlowReleaseConfig(await readConfig());
+    const merged = await readConfig();
+    const normalized = normalizeFlowReleaseConfig(merged);
     liveEnabled = normalized.enabled;
     return normalized;
   }
@@ -317,7 +392,11 @@ export async function createSidepanelFlowRelease() {
       if (locked && !UNLOCKED_WHEN_PACKAGED.has(key)) continue;
       next[key] = source[key];
     }
-    if (Object.keys(next).length) return persistConfig(next);
+    if (Object.keys(next).length) {
+      const saved = await persistConfig(next);
+      notifyFlowTaskConfigChanged();
+      return saved;
+    }
     const normalized = normalizeFlowReleaseConfig(await readConfig());
     liveEnabled = normalized.enabled;
     return normalized;
@@ -373,10 +452,12 @@ export async function createSidepanelFlowRelease() {
       }
       if (await isLockedByPackagedDefaults()) {
         liveEnabled = true;
+        notifyFlowTaskConfigChanged();
         return { ok: true, status: await statusOf() };
       }
       await persistConfig({ enabled: true, baseUrl: target, trustedPublicKeys });
       liveEnabled = true;
+      notifyFlowTaskConfigChanged();
       return { ok: true, status: await statusOf() };
     },
     async disconnectGateway() {
@@ -384,6 +465,7 @@ export async function createSidepanelFlowRelease() {
       await persistConfig({ enabled: false });
       liveEnabled = false;
       lastIdentity = null;
+      notifyFlowTaskConfigChanged();
       return { ok: true, status: await statusOf() };
     },
     async refreshSigningKeys() {

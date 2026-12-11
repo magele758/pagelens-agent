@@ -100,7 +100,7 @@ test("selects a platform and opens the requested workflow without running it", a
   assert.equal(document.querySelector(".workflow-feature-upgrade"), null);
   assert.equal(byId("workflow-catalog-status").textContent, "");
   assert.deepEqual([...picker.querySelectorAll("button")].map(button => button.dataset.platform), [
-    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu",
+    "shopee", "temu", "shein", "amazon", "tiktok-shop", "zhfulfill", "xiaohongshu", "general",
   ]);
   assert.deepEqual(selected(document), ["shopee"]);
   choosePlatform("temu");

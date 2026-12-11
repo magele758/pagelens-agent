@@ -1,0 +1,402 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+import { JSDOM } from "jsdom";
+import { workflowPlatforms } from "../../catalog.js";
+import { FLOW_TASK_DEFAULTS } from "../../../lib/flow-release/task-contract.js";
+import { bindWorkflowCatalog, launchWorkflowFeature } from "../../../sidepanel/workflow-catalog.js";
+import { bindWebPageCollector } from "../panel.js";
+import {
+  extractPageSnapshot,
+  normalizeCollectorParams,
+  runWebPageCollector,
+  validateCollectorUrl,
+} from "../runtime.js";
+
+const PUBLIC = "https://example.com/article";
+
+function denied(url, cap) {
+  const result = validateCollectorUrl(url, cap);
+  assert.equal(result.ok, false, url);
+  return result;
+}
+
+test("blocks private hosts, loopback, credentials, and non-http protocols", () => {
+  for (const url of [
+    "http://localhost/",
+    "http://LOCALHOST/admin",
+    "http://app.localhost/",
+    "http://localhost.localdomain/",
+    "http://127.0.0.1/",
+    "http://127.1/",
+    "http://127.255.255.255/",
+    "http://2130706433/",
+    "http://0x7f000001/",
+    "http://0177.0.0.1/",
+    "http://10.1.2.3/",
+    "http://10.255.0.1/",
+    "http://172.16.0.1/",
+    "http://172.31.255.255/",
+    "http://192.168.1.20/",
+    "http://169.254.169.254/latest/meta-data",
+    "http://0.0.0.0/",
+    "http://0.1.2.3/",
+    "http://[::1]/",
+    "http://[::]/",
+    "http://[fc00::1]/",
+    "http://[fd12:3456::1]/",
+    "http://[fe80::1]/",
+    "http://[febf::1]/",
+    "http://[::ffff:127.0.0.1]/",
+    "http://[::ffff:10.1.2.3]/",
+    "http://printer.local/",
+    "http://db.internal/status",
+    "http://foo.local./",
+  ]) {
+    assert.equal(denied(url).code, "blocked_host", url);
+  }
+  assert.equal(denied("http://user:pass@example.com/a").code, "blocked_credentials");
+  assert.equal(denied("https://:secret@example.com/").code, "blocked_credentials");
+  for (const url of ["file:///etc/passwd", "javascript:alert(1)", "data:text/html,hi", "chrome://settings", "ftp://example.com/"]) {
+    assert.equal(denied(url).code, "blocked_protocol", url);
+  }
+  assert.equal(denied("not a url").code, "invalid_url");
+  assert.equal(validateCollectorUrl(PUBLIC).ok, true);
+  assert.equal(validateCollectorUrl("https://172.15.0.1/").ok, true);
+  assert.equal(validateCollectorUrl("https://172.32.0.1/").ok, true);
+  assert.equal(validateCollectorUrl("https://192.169.1.1/").ok, true);
+  assert.equal(validateCollectorUrl("https://example.com./path").ok, true);
+  assert.equal(validateCollectorUrl("https://[2606:4700:4700::1111]/").ok, true);
+});
+
+test("allowPrivateHosts is an explicit opt-in and still rejects other protocols", () => {
+  const cap = { allowPrivateHosts: true };
+  assert.equal(validateCollectorUrl("http://127.0.0.1/admin", cap).ok, true);
+  assert.equal(validateCollectorUrl("http://10.0.0.5/", cap).ok, true);
+  assert.equal(validateCollectorUrl("http://user:pass@192.168.0.8/x", cap).ok, true);
+  assert.equal(validateCollectorUrl("file:///etc/passwd", cap).code, "blocked_protocol");
+  assert.equal(validateCollectorUrl("javascript:alert(1)", cap).code, "blocked_protocol");
+});
+
+test("allowedUrlPatterns accepts origin prefixes and star globs without regex", () => {
+  const cap = { allowedUrlPatterns: ["https://example.com", "https://*.cdn.example/*"] };
+  assert.equal(validateCollectorUrl("https://example.com/a/b?q=1", cap).ok, true);
+  assert.equal(validateCollectorUrl("https://example.com", cap).ok, true);
+  assert.equal(validateCollectorUrl("https://a.cdn.example/file", cap).ok, true);
+  assert.equal(denied("https://evil.example/a", cap).code, "not_allowlisted");
+  assert.equal(denied("https://example.com.evil.com/", cap).code, "not_allowlisted");
+  assert.equal(denied("https://example.com/docs-evil", { allowedUrlPatterns: ["https://example.com/docs"] }).code, "not_allowlisted");
+  assert.equal(validateCollectorUrl("https://example.com/docs/a", { allowedUrlPatterns: ["https://example.com/docs"] }).ok, true);
+  assert.equal(validateCollectorUrl("https://example.com/anywhere", { allowedUrlPatterns: [] }).ok, true);
+  const hostile = `(a+)+$${`${"a".repeat(20)}`}`;
+  const started = Date.now();
+  assert.equal(validateCollectorUrl(`${PUBLIC}${"a".repeat(40)}`, { allowedUrlPatterns: [hostile, `${"*".repeat(40)}a`] }).ok, false);
+  assert.ok(Date.now() - started < 200);
+});
+
+test("normalizeCollectorParams clamps caps and merges remote defaults", () => {
+  const normalized = normalizeCollectorParams(
+    {
+      url: "https://example.com/item",
+      extractMode: "selectors",
+      selectors: { price: " .price " },
+      waitMs: 999999,
+      maxChars: 999999,
+      reuseOpenTab: true,
+    },
+    { maxWaitMs: 1000, maxChars: 5000 },
+    {
+      selectors: { title: "h1", price: ".old" },
+      limits: { defaultWaitMs: 10, maxWaitMs: 800, defaultMaxChars: 3000, maxCharsCap: 8000, maxLinks: 20 },
+    },
+  );
+  assert.equal(normalized.extractMode, "selectors");
+  assert.equal(normalized.waitMs, 800);
+  assert.equal(normalized.maxChars, 5000);
+  assert.deepEqual(normalized.selectors, { title: "h1", price: ".price" });
+  assert.equal(normalized.closeTab, false);
+  assert.equal(normalized.maxLinks, 20);
+  assert.equal(normalizeCollectorParams({ url: PUBLIC, extractMode: "nope", waitMs: -5, maxChars: 1 }).extractMode, "text");
+  assert.equal(normalizeCollectorParams({ url: PUBLIC, waitMs: 0, maxChars: 1 }).waitMs, 0);
+  assert.equal(normalizeCollectorParams({ url: PUBLIC, maxChars: 1 }).maxChars, 100);
+  assert.equal(normalizeCollectorParams({ url: PUBLIC }).closeTab, true);
+  assert.throws(() => normalizeCollectorParams({ url: PUBLIC, closeTab: "yes" }), /closeTab/);
+  const evil = JSON.parse('{"__proto__":{"polluted":true},"title":"h1"}');
+  assert.throws(() => normalizeCollectorParams({ url: PUBLIC, extractMode: "selectors", selectors: evil }), /非法字段名/);
+  assert.equal({}.polluted, undefined);
+  const tooMany = Object.fromEntries(Array.from({ length: 33 }, (_, index) => [`field${index}`, "h1"]));
+  assert.throws(() => normalizeCollectorParams({ url: PUBLIC, extractMode: "selectors", selectors: tooMany }), /最多/);
+  assert.throws(() => normalizeCollectorParams({ url: PUBLIC, extractMode: "selectors" }), /至少一个选择器/);
+});
+
+const PAGE_HTML = `<!doctype html><html><head><title>示例标题</title></head><body>
+  <main><p>正文内容 需要保留</p></main>
+  <a href="https://example.com/a">链接甲</a>
+  <a href="javascript:alert(1)">坏链接</a>
+  <table><tr><th>列</th><td>值</td></tr><tr><td>1</td><td>2</td></tr></table>
+  <h1 id="headline">标题甲</h1>
+</body></html>`;
+
+function installPage(t, html = PAGE_HTML, url = "https://example.com/article") {
+  const dom = new JSDOM(html, { url });
+  const previous = { document: globalThis.document, location: globalThis.location, window: globalThis.window };
+  globalThis.document = dom.window.document;
+  globalThis.location = dom.window.location;
+  globalThis.window = dom.window;
+  t.after(() => {
+    globalThis.document = previous.document;
+    globalThis.location = previous.location;
+    globalThis.window = previous.window;
+    dom.window.close();
+  });
+  return dom;
+}
+
+test("extractPageSnapshot covers text, links, table, and selectors", t => {
+  installPage(t);
+  const text = extractPageSnapshot({ extractMode: "text", maxChars: 100, selectors: {}, maxLinks: 10, maxTableRows: 10 });
+  assert.match(text.data, /正文内容/);
+  assert.equal(text.title, "示例标题");
+  assert.equal(text.finalUrl, "https://example.com/article");
+  const links = extractPageSnapshot({ extractMode: "links", maxChars: 100, maxLinks: 10, maxTableRows: 10, selectors: {} });
+  assert.deepEqual(links.data.map(item => item.href), ["https://example.com/a"]);
+  const table = extractPageSnapshot({ extractMode: "table", maxChars: 100, maxLinks: 10, maxTableRows: 10, selectors: {} });
+  assert.deepEqual(table.data, [["列", "值"], ["1", "2"]]);
+  const picked = extractPageSnapshot({
+    extractMode: "selectors",
+    maxChars: 100,
+    maxLinks: 10,
+    maxTableRows: 10,
+    selectors: { headline: "#headline", missing: "#nope" },
+  });
+  assert.equal(picked.data.headline, "标题甲");
+  assert.equal(picked.data.missing, null);
+  assert.equal(extractPageSnapshot.toString().includes("eval("), false);
+  assert.equal(extractPageSnapshot.toString().includes("new Function"), false);
+});
+
+function collectorDeps(t, { pageUrl = "https://example.com/article", script } = {}) {
+  installPage(t, PAGE_HTML, pageUrl);
+  const removed = [];
+  const created = [];
+  const requests = [];
+  const scripts = [];
+  const tabs = {
+    async create(input) {
+      const tab = { id: 41, status: "complete", url: input.url, active: input.active };
+      created.push(input);
+      return tab;
+    },
+    async get(id) {
+      return { id, status: "complete", url: pageUrl, title: "示例标题" };
+    },
+    async remove(id) { removed.push(id); },
+    async query() { return []; },
+  };
+  const scripting = {
+    async executeScript(spec) {
+      scripts.push(spec);
+      if (script) return script(spec);
+      return [{ result: spec.func(spec.args[0]) }];
+    },
+  };
+  const permissions = {
+    async contains() { return true; },
+    async request(query) { requests.push(query); return true; },
+  };
+  return {
+    removed, created, requests, scripts, tabs, scripting, permissions,
+    opts: { tabs, scripting, permissions, headless: true, wait: async () => {} },
+  };
+}
+
+test("runWebPageCollector returns all four modes from the packaged function and closes the new tab", async t => {
+  const harness = collectorDeps(t);
+  for (const mode of ["text", "links", "table", "selectors"]) {
+    const result = await runWebPageCollector({
+      url: PUBLIC,
+      extractMode: mode,
+      waitMs: 0,
+      ...(mode === "selectors" ? { selectors: { headline: "#headline" } } : {}),
+    }, harness.opts);
+    assert.equal(result.ok, true);
+    assert.equal(result.flowId, "web-page-collector");
+    assert.equal(result.extractMode, mode);
+    assert.equal(result.url, "https://example.com/article");
+    assert.equal(result.finalUrl, "https://example.com/article");
+    assert.equal(typeof result.collectedAt, "string");
+    if (mode === "text") assert.match(result.data, /正文内容/);
+    if (mode === "links") assert.equal(result.data[0].href, "https://example.com/a");
+    if (mode === "table") assert.equal(result.data[0][0], "列");
+    if (mode === "selectors") assert.equal(result.data.headline, "标题甲");
+  }
+  assert.equal(harness.scripts.every(spec => spec.func === extractPageSnapshot), true);
+  assert.equal(harness.scripts.every(spec => typeof spec.func === "function"), true);
+  assert.deepEqual(harness.created.map(input => input.active), [false, false, false, false]);
+  assert.deepEqual(harness.removed, [41, 41, 41, 41]);
+  assert.equal(harness.requests.length, 0);
+});
+
+test("paramsCap clamps wait and chars before the packaged extraction runs", async t => {
+  const harness = collectorDeps(t);
+  const waits = [];
+  const result = await runWebPageCollector({
+    url: PUBLIC,
+    waitMs: 99999,
+    maxChars: 999999,
+  }, {
+    ...harness.opts,
+    paramsCap: { maxWaitMs: 25, maxChars: 120 },
+    wait: async ms => { waits.push(ms); },
+  });
+  assert.deepEqual(waits, [25]);
+  assert.equal(harness.scripts[0].args[0].maxChars, 120);
+  assert.equal(result.truncated, false);
+});
+
+test("headless mode fails closed when host permission is missing and never prompts", async () => {
+  let created = 0;
+  let requested = 0;
+  await assert.rejects(() => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+    headless: true,
+    wait: async () => {},
+    permissions: {
+      async contains() { return false; },
+      async request() { requested += 1; return true; },
+    },
+    tabs: { async create() { created += 1; return { id: 1, status: "complete" }; } },
+    scripting: { async executeScript() { throw new Error("不应执行脚本"); } },
+  }), /无头模式缺少目标网站访问权限/);
+  assert.equal(requested, 0);
+  assert.equal(created, 0);
+});
+
+test("interactive mode can request permission, and errors still close the new tab", async t => {
+  const harness = collectorDeps(t);
+  let contains = false;
+  harness.permissions.contains = async () => contains;
+  harness.permissions.request = async query => {
+    harness.requests.push(query);
+    contains = true;
+    return true;
+  };
+  const ok = await runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: false });
+  assert.equal(ok.ok, true);
+  assert.equal(harness.requests.length, 1);
+  assert.deepEqual(harness.removed, [41]);
+
+  harness.scripting.executeScript = async () => { throw new Error("注入失败"); };
+  await assert.rejects(() => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, harness.opts), /注入失败/);
+  assert.deepEqual(harness.removed, [41, 41]);
+
+  harness.scripting.executeScript = async () => [{ result: { title: "x", finalUrl: "http://127.0.0.1/secret", data: "secret" } }];
+  await assert.rejects(() => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, harness.opts), /最终地址被拒绝/);
+  assert.deepEqual(harness.removed, [41, 41, 41]);
+});
+
+test("truncates oversized text to maxChars and the result byte budget", async t => {
+  const harness = collectorDeps(t, {
+    script: async () => [{
+      result: {
+        title: "大页面",
+        finalUrl: "https://example.com/article",
+        data: "测".repeat(200_000),
+        truncated: false,
+      },
+    }],
+  });
+  const result = await runWebPageCollector({ url: PUBLIC, waitMs: 0, maxChars: 100 }, harness.opts);
+  assert.equal(result.truncated, true);
+  assert.equal(result.data.length, 100);
+  assert.ok(new TextEncoder().encode(JSON.stringify(result)).byteLength <= FLOW_TASK_DEFAULTS.maxResultBytes);
+  assert.deepEqual(harness.removed, [41]);
+});
+
+test("reuses an open tab and does not close it unless closeTab is set", async t => {
+  const harness = collectorDeps(t);
+  harness.tabs.query = async () => [{ id: 9, url: "https://example.com/article", status: "complete" }];
+  const result = await runWebPageCollector({ url: PUBLIC, waitMs: 0, reuseOpenTab: true }, harness.opts);
+  assert.equal(result.ok, true);
+  assert.equal(harness.created.length, 0);
+  assert.deepEqual(harness.removed, []);
+});
+
+test("panel previews a manual run and returns to the catalog", async t => {
+  const dom = new JSDOM("<!doctype html><head></head><body></body>", { url: "https://fixture.invalid/" });
+  const previous = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = dom.window.document;
+  globalThis.window = dom.window;
+  dom.window.HTMLDialogElement.prototype.showModal = function showModal() { this.open = true; };
+  dom.window.HTMLDialogElement.prototype.close = function close() { this.open = false; };
+  t.after(() => {
+    globalThis.document = previous.document;
+    globalThis.window = previous.window;
+    dom.window.close();
+  });
+  let back = 0;
+  const seen = [];
+  const open = bindWebPageCollector({
+    onBack: () => { back += 1; },
+    run: async params => {
+      seen.push(params);
+      return { ok: true, flowId: "web-page-collector", url: params.url, extractMode: params.extractMode, data: "hi", truncated: false };
+    },
+  });
+  assert.equal(await open(), true);
+  const dialog = document.getElementById("web-collector-dialog");
+  assert.equal(dialog.open, true);
+  document.getElementById("web-collector-url").value = PUBLIC;
+  document.getElementById("web-collector-mode").value = "links";
+  document.getElementById("web-collector-run").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen[0].extractMode, "links");
+  assert.match(document.getElementById("web-collector-result").textContent, /example.com/);
+  document.getElementById("web-collector-selectors").value = "{";
+  document.getElementById("web-collector-run").click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(seen.length, 1);
+  assert.match(document.getElementById("web-collector-status").textContent, /JSON/);
+  document.getElementById("web-collector-back").click();
+  assert.equal(dialog.open, false);
+  assert.equal(back, 1);
+});
+
+test("catalog registers the collector and renders a missing icon without an image", async t => {
+  const platform = workflowPlatforms.find(item => item.id === "general");
+  assert.equal(platform.icon, "");
+  assert.equal(platform.features[0].id, "web-page-collector");
+  const html = await readFile(new URL("../../../sidepanel/index.html", import.meta.url), "utf8");
+  const dom = new JSDOM(html, { url: "https://fixture.invalid/" });
+  const previous = { document: globalThis.document, window: globalThis.window };
+  globalThis.document = dom.window.document;
+  globalThis.window = dom.window;
+  dom.window.HTMLDialogElement.prototype.showModal = function showModal() { this.open = true; };
+  dom.window.HTMLDialogElement.prototype.close = function close() { this.open = false; };
+  t.after(() => {
+    globalThis.document = previous.document;
+    globalThis.window = previous.window;
+    dom.window.close();
+  });
+  let opened = null;
+  const openCatalog = bindWorkflowCatalog({
+    openWebPageCollector: (feature, id) => {
+      opened = { feature, id };
+      return true;
+    },
+  });
+  openCatalog();
+  const chip = document.querySelector('#workflow-platform [data-platform="general"]');
+  assert.ok(chip);
+  assert.equal(chip.querySelector("img"), null);
+  assert.match(chip.textContent, /通用网页/);
+  chip.click();
+  const feature = document.querySelector('#workflow-feature-list [data-workflow="web-page-collector"]');
+  assert.match(feature.textContent, /网页自动化采集/);
+  feature.click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(opened.feature.id, "web-page-collector");
+  assert.equal(opened.id, "general");
+  assert.equal(await launchWorkflowFeature({ id: "web-page-collector" }, "general", {
+    openWebPageCollector: () => true,
+  }), undefined);
+});

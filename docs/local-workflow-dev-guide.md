@@ -112,3 +112,5 @@ node scripts/sync-flows-to-agent-node.mjs \
 | 看不到 dev 版本 | 账号 `maxChannel` 为 `prod` | 重推时带 `--max-channel dev` |
 | 验签失败 | 公钥未拉取或密钥已轮换 | 点「授权并连接」或重打包 `--fetch-keys` |
 | 发布后异常 | 新版有缺陷 | 按第 5 节回退；回退后重新联调 |
+| Bot 派单报多浏览器歧义（`ambiguous_device`） | 同一账号有多个浏览器/指纹环境在线且未指定目标 | 先在设置页给每个浏览器起不同名称，派单时传 `deviceName`、`targetDeviceId`、`accountSlot` 或显式 `routing="any_online"` |
+| 指纹浏览器克隆后设备重名/重叠 | 克隆 Profile 复制了 `chrome.storage.local` 里的 `deviceId` | 保持两个环境同时在线轮询一次，服务端检测到 `instanceId` 冲突后插件会自动重生成新 `deviceId` |

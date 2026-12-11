@@ -24,6 +24,8 @@ import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openO
 import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
 import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flows/daily-operations/runtime.js";
 import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
+import { installFlowTaskPoller } from "./lib/flow-release/task-poller.js";
+import { FLOW_TASK_POLL_ALARM } from "./lib/flow-release/task-contract.js";
 
 applyOptionalLocalSettings().catch(() => {});
 const delegateManager = installDelegate();
@@ -48,6 +50,11 @@ installInboxConfirm();
 wireAgentInboxAlarm();
 chrome.alarms.onAlarm.addListener(onDailyAlarm);
 chrome.alarms.onAlarm.addListener(onHostedAlarm);
+const flowTasks = installFlowTaskPoller();
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm?.name !== FLOW_TASK_POLL_ALARM) return;
+  flowTasks.onAlarm(alarm).catch(() => {});
+});
 chrome.tabs.onUpdated.addListener(onHostedTabUpdated);
 restoreDailyOperations().catch(() => {});
 restoreHosted().catch(() => {});
@@ -63,6 +70,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   syncAgentInboxAlarm().catch(() => {});
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
+  flowTasks.kick().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -88,6 +96,7 @@ chrome.runtime.onStartup.addListener(() => {
   syncAgentInboxAlarm().catch(() => {});
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
+  flowTasks.kick().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
@@ -146,6 +155,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
       : { op: "fs", action: "readProductSizeChartChunk", root, folder, expectedPath, offset, revision, asset };
     nativeSend(request, { interactive: false })
       .then(sendResponse)
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
+  if (msg?.type === "pl.flowTasks.status" || msg?.type === "pl.flowTasks.pollNow" || msg?.type === "pl.flowTasks.configChanged") {
+    if (!isExtensionPanelSender(_sender)) return false;
+    flowTasks.handleMessage(msg)
+      .then(value => sendResponse({ ok: true, value }))
       .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }

@@ -1135,6 +1135,10 @@ function wire(flowRelease) {
   bindFlowReleasePanel($("block-flow-release"), {
     flowRelease,
     onCatalogRefresh: () => (typeof openCatalog?.refresh === "function" ? openCatalog.refresh() : flowRelease.fetchCatalog()),
+    flowTasks: {
+      status: () => chrome.runtime.sendMessage({ type: "pl.flowTasks.status" }),
+      pollNow: () => chrome.runtime.sendMessage({ type: "pl.flowTasks.pollNow" }),
+    },
   });
   createAgentGatewayPanel({
     root: $("view-settings"),

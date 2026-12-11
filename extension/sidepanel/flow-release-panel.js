@@ -92,7 +92,37 @@ function keyLabel(current) {
   return ids.length ? `已信任公钥：${ids.join("、")}` : "连接后自动拉取签名公钥";
 }
 
-export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {}) {
+const POLLER_STATE_LABELS = {
+  idle: "空闲",
+  disabled: "未开启",
+  backoff: "退避等待",
+  auth_required: "需要登录",
+  running: "执行中",
+};
+
+function formatWhen(ms) {
+  const value = Number(ms);
+  if (!Number.isFinite(value) || value <= 0) return "—";
+  try {
+    return new Date(value).toLocaleString("zh-CN", { hour12: false });
+  } catch {
+    return new Date(value).toISOString();
+  }
+}
+
+function formatPollerStatus(status) {
+  if (!status || typeof status !== "object" || !status.state) return "轮询状态暂不可用";
+  const state = POLLER_STATE_LABELS[status.state] || String(status.state);
+  const vendor = String(status.browserVendor || "").trim() || "—";
+  const next = formatWhen(status.nextPollAt);
+  const task = status.lastTask && typeof status.lastTask === "object" ? status.lastTask : null;
+  const last = task?.flowId
+    ? `${task.flowId}${task.status ? `/${task.status}` : ""}`
+    : "—";
+  return `轮询 ${state} · 浏览器 ${vendor} · 下次 ${next} · 最近任务 ${last}`;
+}
+
+export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flowTasks } = {}) {
   if (!root || !flowRelease) return;
   const version = root.querySelector("[data-flow-release=version]");
   const mode = root.querySelector("[data-flow-release=mode]");
@@ -113,6 +143,12 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
   const connectButton = root.querySelector("#btn-flow-release-connect");
   const disconnectButton = root.querySelector("#btn-flow-release-disconnect");
   const keys = root.querySelector("[data-flow-release=keys]");
+  const deviceNameInput = root.querySelector("#flow-release-device-name");
+  const accountSlotInput = root.querySelector("#flow-release-account-slot");
+  const saveDeviceButton = root.querySelector("#btn-flow-release-save-device");
+  const pollingInput = root.querySelector("#flow-release-task-polling");
+  const pollerLine = root.querySelector("[data-flow-release=poller]");
+  const pollNowButton = root.querySelector("#btn-flow-release-poll-now");
   let busy = false;
   let knownVersion = "";
   let unlocked = false;
@@ -189,10 +225,39 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     renderUpdateBox(result?.shellUpdate, result?.shellVersion || knownVersion);
   }
 
+  function renderDeviceIdentity(current) {
+    if (deviceNameInput && document.activeElement !== deviceNameInput) {
+      deviceNameInput.value = current?.deviceName || "";
+    }
+    if (accountSlotInput && document.activeElement !== accountSlotInput) {
+      accountSlotInput.value = current?.accountSlot || "";
+    }
+    if (pollingInput && document.activeElement !== pollingInput) {
+      pollingInput.checked = current?.taskPollingEnabled === true;
+    }
+  }
+
+  async function sendFlowTask(type) {
+    try {
+      if (type === "pl.flowTasks.pollNow" && typeof flowTasks?.pollNow === "function") return await flowTasks.pollNow();
+      if (type === "pl.flowTasks.status" && typeof flowTasks?.status === "function") return await flowTasks.status();
+      const send = globalThis.chrome?.runtime?.sendMessage;
+      if (typeof send !== "function") return null;
+      return await send({ type });
+    } catch {
+      return null;
+    }
+  }
+
+  async function refreshPoller() {
+    text(pollerLine, formatPollerStatus(await sendFlowTask("pl.flowTasks.status")));
+  }
+
   function renderConnection(current) {
     const enabled = Boolean(current?.enabled);
     unlocked = current?.lockedByPackagedDefaults !== true;
     knownVersion = current?.shellVersion || knownVersion;
+    renderDeviceIdentity(current);
     text(version, knownVersion ? `当前插件 ${versionLabel(knownVersion)}` : "当前插件版本：—");
     text(mode, enabled ? "远程受控" : (unlocked ? "待连接网关" : "本地模式"));
     text(base, `网关地址：${current?.baseUrl || "—"}`);
@@ -231,10 +296,12 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
       text(mode, "待连接网关");
       if (localGuide) localGuide.hidden = typeof flowRelease.connectGateway === "function";
       if (devForm) devForm.hidden = typeof flowRelease.connectGateway !== "function";
+      await refreshPoller();
       return;
     }
     const current = await flowRelease.getStatus();
     renderConnection({ ...current, shellVersion: current?.shellVersion || manifestVersion });
+    await refreshPoller();
     const snapshot = getActiveRemoteCatalogSnapshot();
     if (snapshot?.mode === "remote") {
       if (keepStatus) {
@@ -306,6 +373,48 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh } = {
     } finally {
       busy = false;
       if (connectButton) connectButton.disabled = false;
+    }
+  });
+  saveDeviceButton?.addEventListener("click", async () => {
+    if (saveDeviceButton.disabled) return;
+    if (typeof flowRelease.saveConfig !== "function") {
+      setStatus("设备标识保存尚未就绪，请稍后重试。", "alert");
+      return;
+    }
+    saveDeviceButton.disabled = true;
+    setStatus("正在保存设备标识…");
+    try {
+      await flowRelease.saveConfig({
+        deviceName: deviceNameInput?.value || "",
+        accountSlot: String(accountSlotInput?.value || "").trim(),
+        taskPollingEnabled: pollingInput?.checked === true,
+      });
+      setStatus("已保存设备标识。");
+      await showStatus({ keepStatus: true });
+    } catch (error) {
+      setStatus(error?.message || "保存设备标识失败", "alert");
+    } finally {
+      saveDeviceButton.disabled = false;
+    }
+  });
+  pollingInput?.addEventListener("change", async () => {
+    if (typeof flowRelease.saveConfig !== "function") return;
+    try {
+      await flowRelease.saveConfig({ taskPollingEnabled: pollingInput.checked === true });
+      await refreshPoller();
+    } catch (error) {
+      setStatus(error?.message || "无法更新任务轮询开关", "alert");
+    }
+  });
+  pollNowButton?.addEventListener("click", async () => {
+    if (pollNowButton.disabled) return;
+    pollNowButton.disabled = true;
+    text(pollerLine, "正在检查远程任务…");
+    try {
+      await sendFlowTask("pl.flowTasks.pollNow");
+      await refreshPoller();
+    } finally {
+      pollNowButton.disabled = false;
     }
   });
   disconnectButton?.addEventListener("click", async () => {
