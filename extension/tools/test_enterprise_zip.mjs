@@ -861,7 +861,7 @@ test("确定性 DEFLATE 压缩后的 ZIP 可解压，且两次构建 SHA-256 一
   }
 });
 
-test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt」与「PageLens-Extension/」的可分发 ZIP", async () => {
+test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt」与「跨境助手/」的可分发 ZIP", async () => {
   const root = writeFixture();
   const out = mkdtempSync(join(tmpdir(), "pagelens-merchant-bundle-"));
   try {
@@ -877,30 +877,33 @@ test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt�
     });
     assert.equal(built.uiProfile, "merchant");
     assert.ok(built.merchantBundlePath);
-    assert.equal(built.merchantBundleFileName, "pagelens-cross-border-prod-0.14.0.zip");
+    assert.equal(built.merchantBundleFileName, "cross-border-helper-prod-0.14.0.zip");
 
     const flatEntries = readZip(readFileSync(built.zipPath));
     const uiProfile = JSON.parse(entry(flatEntries, "ui-profile.json").data.toString("utf8"));
     assert.equal(uiProfile.profile, "merchant");
     assert.equal(uiProfile.gatewayBaseUrl, "https://allinone.uban360.com/aipaas-cgw/ai-agent-node");
     const manifest = JSON.parse(entry(flatEntries, "manifest.json").data.toString("utf8"));
-    assert.equal(manifest.name, "PageLens 跨境助手");
+    assert.equal(manifest.name, "跨境助手");
 
     const bundleBytes = readFileSync(built.merchantBundlePath);
     const bundleEntries = readZip(bundleBytes);
     const readme = entry(bundleEntries, "安装说明.txt").data.toString("utf8");
     assert.match(readme, /chrome:\/\/extensions\//);
-    assert.match(readme, /PageLens-Extension/);
+    assert.match(readme, /跨境助手/);
     assert.match(readme, /开发者模式/);
-    const nestedManifest = JSON.parse(entry(bundleEntries, "PageLens-Extension/manifest.json").data.toString("utf8"));
-    assert.equal(nestedManifest.name, "PageLens 跨境助手");
-    const nestedProfile = JSON.parse(entry(bundleEntries, "PageLens-Extension/ui-profile.json").data.toString("utf8"));
+    assert.equal(readme.includes("跨境工作台地址"), false);
+    assert.equal(readme.includes("常见问题"), false);
+    assert.equal(readme.includes("PageLens"), false);
+    const nestedManifest = JSON.parse(entry(bundleEntries, "跨境助手/manifest.json").data.toString("utf8"));
+    assert.equal(nestedManifest.name, "跨境助手");
+    const nestedProfile = JSON.parse(entry(bundleEntries, "跨境助手/ui-profile.json").data.toString("utf8"));
     assert.equal(nestedProfile.profile, "merchant");
     execFileSync("unzip", ["-tqq", built.merchantBundlePath], { stdio: "pipe" });
 
     assert.ok(built.merchantBundleMetaPath);
     const merchantMeta = JSON.parse(readFileSync(built.merchantBundleMetaPath, "utf8"));
-    assert.equal(merchantMeta.fileName, "pagelens-cross-border-prod-0.14.0.zip");
+    assert.equal(merchantMeta.fileName, "cross-border-helper-prod-0.14.0.zip");
     assert.equal(merchantMeta.zipSha256, built.merchantBundleSha256);
     assert.equal(merchantMeta.sizeBytes, bundleBytes.length);
     assert.equal(merchantMeta.extensionId, built.extensionId);

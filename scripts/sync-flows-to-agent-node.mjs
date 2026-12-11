@@ -541,8 +541,12 @@ async function createClient(options) {
   if (!options.token && !options.cookie) fail("需要 --token 或 --cookie");
   let dispatcher;
   if (options.insecure) {
-    const undici = await import("undici");
-    dispatcher = new undici.Agent({ connect: { rejectUnauthorized: false } });
+    try {
+      const undici = await import("undici");
+      dispatcher = new undici.Agent({ connect: { rejectUnauthorized: false } });
+    } catch {
+      process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0";
+    }
   }
   const fetchImpl = options.fetchImpl || globalThis.fetch;
   return {
