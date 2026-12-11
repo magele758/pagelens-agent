@@ -58,6 +58,13 @@ import {
 import { hasAnyBusySession, subscribeSessionStore } from "./session-store.js";
 import { initSessionTabs } from "./session-tabs.js";
 import { initOriginPacerBar } from "./origin-pacer-bar.js";
+import {
+  applyMerchantDefaultModel,
+  loadUiProfile,
+  readMerchantSupportUnlocked,
+  resolveMerchantWorkbenchUrl,
+  writeMerchantSupportUnlocked,
+} from "../lib/ui-profile.js";
 import { renderMultimodalFields, renderSettingsForm, stageCustomMultimodal } from "./settings-form.js";
 import { createSettingsPage, settingsFormPatch } from "./settings-page.js";
 import { initSideChat } from "./sidechat-ui.js";
@@ -1201,6 +1208,78 @@ setTimeout(() => {
   line.textContent = "侧栏脚本未启动。请在侧栏空白处右键→检查，看 [pagelens] 日志（不要看 chrome://extensions 的 Service Worker）。";
 }, 3000);
 
+async function initMerchantProfile(uiProfile, flowRelease) {
+  if (!uiProfile?.isMerchant) return;
+  const docEl = document.documentElement;
+  docEl.dataset.uiProfile = "merchant";
+  if (readMerchantSupportUnlocked()) docEl.dataset.merchantUnlocked = "1";
+  const brandEl = document.querySelector(".brand-name");
+  if (brandEl && uiProfile.brandName) brandEl.textContent = uiProfile.brandName;
+
+  // 5-click on brand toggles engineer diagnostics view for remote support.
+  const brandBox = document.querySelector(".brand");
+  if (brandBox) {
+    let clicks = 0;
+    let timer = null;
+    brandBox.addEventListener("click", (event) => {
+      if (event.target?.closest?.("a")) return;
+      clicks += 1;
+      if (timer) clearTimeout(timer);
+      timer = setTimeout(() => { clicks = 0; }, 2500);
+      if (clicks >= 5) {
+        clicks = 0;
+        const nextUnlocked = docEl.dataset.merchantUnlocked !== "1";
+        if (nextUnlocked) docEl.dataset.merchantUnlocked = "1";
+        else delete docEl.dataset.merchantUnlocked;
+        writeMerchantSupportUnlocked(nextUnlocked);
+        flashStatus(nextUnlocked ? "已开启工程师诊断视图（再点 5 次恢复精简版）" : "已恢复客户精简版界面", true);
+      }
+    });
+  }
+
+  const updateConnectionUi = async () => {
+    try {
+      const data = await chrome.storage.local.get(["pl.crossBorderWorker.connection", "pl.crossBorderWorker.status"]);
+      const conn = data?.["pl.crossBorderWorker.connection"];
+      const st = data?.["pl.crossBorderWorker.status"];
+      const connected = Boolean(conn?.token && (st?.connected !== false));
+      const workbenchHref = resolveMerchantWorkbenchUrl({
+        profileWorkbenchUrl: uiProfile.workbenchUrl,
+        workerWorkbenchUrl: conn?.workbenchUrl,
+        gatewayBaseUrl: uiProfile.gatewayBaseUrl || flowRelease?.baseUrl,
+      });
+      const badge = $("merchant-conn-badge");
+      if (badge) {
+        badge.dataset.state = connected ? "online" : "offline";
+        badge.textContent = connected ? "已连接工作台" : "待连接工作台";
+        badge.href = workbenchHref;
+      }
+      const statusTitle = $("merchant-status-title");
+      const statusDesc = $("merchant-status-desc");
+      const openLink = $("merchant-open-workbench");
+      if (statusTitle) statusTitle.textContent = connected ? "已连接跨境工作台" : "尚未连接跨境工作台";
+      if (statusDesc) {
+        statusDesc.textContent = connected
+          ? "已自动完成账号配对，可直接新建对话或在跨境工作台发起任务。"
+          : "打开并登录跨境工作台页面后会自动配对连接，无需任何手动配置。";
+      }
+      if (openLink) openLink.href = workbenchHref;
+    } catch {
+      // Ignore storage read errors in non-extension contexts
+    }
+  };
+
+  await updateConnectionUi();
+  if (chrome?.storage?.onChanged?.addListener) {
+    chrome.storage.onChanged.addListener((changes, area) => {
+      if (area !== "local") return;
+      if (changes["pl.crossBorderWorker.connection"] || changes["pl.crossBorderWorker.status"]) {
+        void updateConnectionUi();
+      }
+    });
+  }
+}
+
 async function boot() {
   console.info("[pagelens] boot");
   try {
@@ -1227,6 +1306,12 @@ async function boot() {
         console.warn("[pagelens] bindWindowMail", err);
       }
     }
+    let uiProfile = null;
+    try {
+      uiProfile = await loadUiProfile();
+    } catch {
+      uiProfile = null;
+    }
     try {
       state.settings = (await applyOptionalLocalSettings()) || (await loadSettings());
       applyUiFont(state.settings.uiFont);
@@ -1236,12 +1321,33 @@ async function boot() {
     }
     applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
     state.histSort = readHistorySortMode();
-    wire(await createSidepanelFlowRelease());
+    const flowRelease = await createSidepanelFlowRelease();
+    if (uiProfile?.isMerchant) {
+      let workerBase = "";
+      try {
+        const stored = await chrome.storage.local.get("pl.crossBorderWorker.connection");
+        workerBase = stored?.["pl.crossBorderWorker.connection"]?.base || "";
+      } catch {
+        // ignore
+      }
+      state.settings = applyMerchantDefaultModel(state.settings, {
+        isModelReadyFn: isModelReady,
+        resolveModelFn: resolveModel,
+        gatewayBaseUrl: uiProfile.gatewayBaseUrl,
+        workerBase,
+        flowReleaseBaseUrl: flowRelease?.baseUrl,
+      });
+      await initMerchantProfile(uiProfile, flowRelease);
+    }
+    wire(flowRelease);
     syncHistSortControls(state.histSort);
     markWired();
     renderComposerChip();
     syncComposerHints();
     renderModelLine();
+    if (uiProfile?.isMerchant && document.documentElement.dataset.merchantUnlocked !== "1") {
+      setModelLineMeta("工作台智能模型 · 已就绪");
+    }
     updateHitlBadge();
     renderSkills();
     renderMessages();
