@@ -405,13 +405,15 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function reportTask(config, task, fields) {
     const who = provenance(config);
+    const rawCode = fields.errorCode != null ? String(fields.errorCode).trim() : "";
+    const rawMsg = fields.errorMessage != null ? String(fields.errorMessage).trim() : "";
     const body = {
       deviceId: config.deviceId,
       leaseToken: task.leaseToken || "",
       status: fields.status,
       result: fields.result === undefined ? null : fields.result,
-      errorCode: fields.errorCode || "",
-      errorMessage: fields.errorMessage || "",
+      errorCode: rawCode ? rawCode.slice(0, 120) : null,
+      errorMessage: rawMsg ? rawMsg.slice(0, 1000) : null,
       deviceName: who.deviceName,
       accountSlot: who.accountSlot,
       extensionId: who.extensionId,

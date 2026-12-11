@@ -698,3 +698,51 @@ test("config changes stop a pending active timer, and the service worker wires t
   assert.match(source, /pl\.flowTasks\.configChanged/);
   assert.match(source, /flowTasks\.onAlarm\(alarm\)/);
 });
+
+test("reportTask clamps oversized errorCode and errorMessage and uses null error fields on success", async () => {
+  let step = 0;
+  const h = await createHarness({
+    onFetch: call => {
+      if (call.url.endsWith("/api/pagelens/flows/tasks/poll")) {
+        step += 1;
+        return jsonResponse({
+          nextPollAfterMs: 15_000,
+          task: {
+            taskId: `plt_err_${step}`,
+            flowId: "web-page-collector",
+            params: { url: "https://example.com" },
+            leaseToken: `lease_${step}`,
+          },
+        });
+      }
+      return jsonResponse({ ok: true });
+    },
+    flowReleaseClient: {
+      async prepareFlowExecution() {
+        return { allowed: true, mode: "remote", paramsCap: {}, payload: {} };
+      },
+    },
+    executors: {
+      "web-page-collector": async () => {
+        if (step === 1) {
+          const err = new Error("错".repeat(1500));
+          err.code = "E".repeat(200);
+          throw err;
+        }
+        return { ok: true, data: "clean" };
+      },
+    },
+  });
+  await seed(h);
+  await h.poller.poll();
+  const failReport = h.reports()[0].body;
+  assert.equal(failReport.status, "failed");
+  assert.equal(failReport.errorCode.length, 120);
+  assert.equal(failReport.errorMessage.length, 1000);
+
+  await h.poller.pollNow();
+  const okReport = h.reports()[1].body;
+  assert.equal(okReport.status, "succeeded");
+  assert.equal(okReport.errorCode, null);
+  assert.equal(okReport.errorMessage, null);
+});

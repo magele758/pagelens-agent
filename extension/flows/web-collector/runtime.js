@@ -603,8 +603,21 @@ export async function runWebPageCollector(params, opts = {}) {
     }
     const tab = await waitForComplete(tabs, tabId, { wait, signal });
     throwIfAborted(signal);
+    if (tab?.url) {
+      const preCheck = validateCollectorUrl(tab.url, paramsCap);
+      if (!preCheck.ok) {
+        throw new WebCollectorError(`页面跳转目标被拒绝：${preCheck.error}`, { code: preCheck.code });
+      }
+    }
     if (normalized.waitMs > 0) await wait(normalized.waitMs, signal);
     throwIfAborted(signal);
+    const readyTab = await readTab(tabs, tabId);
+    if (readyTab?.url) {
+      const readyCheck = validateCollectorUrl(readyTab.url, paramsCap);
+      if (!readyCheck.ok) {
+        throw new WebCollectorError(`页面跳转目标被拒绝：${readyCheck.error}`, { code: readyCheck.code });
+      }
+    }
     const injected = await scripting.executeScript({
       target: { tabId },
       func: extractPageSnapshot,

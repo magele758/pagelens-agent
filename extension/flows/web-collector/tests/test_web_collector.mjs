@@ -400,3 +400,16 @@ test("catalog registers the collector and renders a missing icon without an imag
     openWebPageCollector: () => true,
   }), undefined);
 });
+
+test("blocks redirect to private host before executeScript runs and still closes the tab", async t => {
+  const harness = collectorDeps(t);
+  harness.tabs.get = async id => ({ id, status: "complete", url: "http://127.0.0.1:8080/internal" });
+  let injected = 0;
+  harness.scripting.executeScript = async () => {
+    injected += 1;
+    return [{ result: { title: "should-not-run", finalUrl: "http://127.0.0.1:8080/internal", data: "leak" } }];
+  };
+  await assert.rejects(() => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, harness.opts), /页面跳转目标被拒绝/);
+  assert.equal(injected, 0);
+  assert.deepEqual(harness.removed, [41]);
+});
