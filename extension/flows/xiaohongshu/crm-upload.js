@@ -6,9 +6,19 @@
 import { gatewayOriginPattern } from "../../lib/flow-release/contract.js";
 
 export const XHS_CRM_BASE_URL_KEY = "pagelens.xhs.crmBaseUrl.v1";
+export const XHS_CRM_PREFS_KEY = "pagelens.xhs.crmPrefs.v1";
 export const CRM_IMPORT_PATH = "/api/crm/leads/import";
 export const CRM_WEB_PATH = "/ai-agent-web/crm";
 export const MAX_CRM_IMPORT_BATCH = 200;
+export const MAX_CRM_TAGS = 20;
+export const MAX_CRM_TAG_LENGTH = 64;
+export const DEFAULT_XHS_CRM_PREFS = Object.freeze({
+  categoryTags: [],
+  autoTagKeywords: true,
+  autoUploadCrm: false,
+});
+
+const TAG_SEPARATORS = /[,，、\n\r;；]+/;
 
 const MODEL_PROXY_SUFFIX = /\/api\/model-proxy(?:\/v1)?$/i;
 
@@ -127,6 +137,114 @@ export async function saveCrmBaseUrl(baseUrl, storage) {
   } catch {
     return "";
   }
+}
+
+function collectTagPieces(raw, out) {
+  if (typeof raw === "string") {
+    for (const part of raw.split(TAG_SEPARATORS)) out.push(part);
+    return;
+  }
+  if (typeof raw === "number") {
+    if (Number.isFinite(raw)) out.push(String(raw));
+    return;
+  }
+  if (Array.isArray(raw)) {
+    for (const item of raw) collectTagPieces(item, out);
+  }
+}
+
+function cleanTagPiece(raw) {
+  let value = String(raw).replace(/^#+|#+$/g, "");
+  value = value.replace(/\s+/g, " ").trim().replace(/^#+|#+$/g, "").trim();
+  if (value.length > MAX_CRM_TAG_LENGTH) {
+    value = value.slice(0, MAX_CRM_TAG_LENGTH).trim().replace(/#+$/g, "").trim();
+  }
+  return value;
+}
+
+export function parseCategoryTags(raw) {
+  const pieces = [];
+  collectTagPieces(raw, pieces);
+  const seen = new Set();
+  const tags = [];
+  for (const piece of pieces) {
+    const tag = cleanTagPiece(piece);
+    if (!tag) continue;
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    tags.push(tag);
+    if (tags.length >= MAX_CRM_TAGS) break;
+  }
+  return tags;
+}
+
+export function normalizeXhsCrmPrefs(raw) {
+  return {
+    categoryTags: parseCategoryTags(raw?.categoryTags),
+    autoTagKeywords: raw?.autoTagKeywords !== false,
+    autoUploadCrm: raw?.autoUploadCrm === true,
+  };
+}
+
+function defaultXhsCrmPrefs() {
+  return normalizeXhsCrmPrefs(DEFAULT_XHS_CRM_PREFS);
+}
+
+export async function loadXhsCrmPrefs(storage) {
+  const store = storageStore(storage);
+  if (!store) return defaultXhsCrmPrefs();
+  try {
+    const result = await callStorage(store.get.bind(store), [XHS_CRM_PREFS_KEY]);
+    const raw = unwrapStored(result, XHS_CRM_PREFS_KEY);
+    if (raw == null || typeof raw !== "object" || Array.isArray(raw)) return defaultXhsCrmPrefs();
+    return normalizeXhsCrmPrefs(raw);
+  } catch {
+    return defaultXhsCrmPrefs();
+  }
+}
+
+export async function saveXhsCrmPrefs(prefs, storage) {
+  const clean = normalizeXhsCrmPrefs(prefs);
+  const store = storageStore(storage);
+  if (!store || typeof store.set !== "function") return defaultXhsCrmPrefs();
+  try {
+    await writeStored(store, XHS_CRM_PREFS_KEY, clean);
+    return clean;
+  } catch {
+    return defaultXhsCrmPrefs();
+  }
+}
+
+export function resolveXhsBatchTags({ report, categoryTags, autoTagKeywords } = {}) {
+  const effectiveAutoTag = autoTagKeywords ?? (report?.autoTagKeywords !== false);
+  const combined = [categoryTags !== undefined ? categoryTags : report?.categoryTags];
+  if (effectiveAutoTag) combined.push(report?.keywords);
+  return parseCategoryTags(combined);
+}
+
+export function resolveXhsLeadTags({ report, lead, categoryTags, autoTagKeywords } = {}) {
+  const effectiveAutoTag = autoTagKeywords ?? (report?.autoTagKeywords !== false);
+  const superseded = new Set();
+  if (categoryTags !== undefined) {
+    for (const tag of parseCategoryTags([report?.categoryTags, report?.appliedTags])) {
+      superseded.add(tag.toLowerCase());
+    }
+  }
+  if (autoTagKeywords !== undefined && !effectiveAutoTag && Array.isArray(report?.appliedTags)) {
+    for (const tag of parseCategoryTags([report?.keywords, lead?.searchKeyword, lead?.matchedTopic])) {
+      superseded.add(tag.toLowerCase());
+    }
+  }
+  const retainedLeadTags = superseded.size
+    ? parseCategoryTags(lead?.tags).filter(tag => !superseded.has(tag.toLowerCase()))
+    : parseCategoryTags(lead?.tags);
+  const combined = [
+    resolveXhsBatchTags({ report, categoryTags, autoTagKeywords: effectiveAutoTag }),
+    retainedLeadTags,
+  ];
+  if (effectiveAutoTag) combined.push(lead?.searchKeyword, lead?.matchedTopic);
+  return parseCategoryTags(combined);
 }
 
 function packagedLock(flowReleaseStatus) {
@@ -331,20 +449,32 @@ function leadRecord(lead, ledger) {
   };
 }
 
-export function buildCrmImportPayload({ report, leads = [], ledger = null, deviceId = "" } = {}) {
+export function buildCrmImportPayload({
+  report,
+  leads = [],
+  ledger = null,
+  deviceId = "",
+  categoryTags,
+  autoTagKeywords,
+} = {}) {
   const id = String(deviceId || "").trim();
   const marketSummary = report?.marketSummary && typeof report.marketSummary === "object" && !Array.isArray(report.marketSummary)
     ? cloneData(report.marketSummary, {})
     : {};
+  const tags = resolveXhsBatchTags({ report, categoryTags, autoTagKeywords });
   return {
     source: "pagelens_xhs",
     ...(id ? { deviceId: id } : {}),
     marketingGoal: typeof report?.marketingGoal === "string" ? report.marketingGoal.trim() : "",
     keywords: keywordList(report?.keywords),
+    tags,
     marketSummary,
     leads: (Array.isArray(leads) ? leads : [])
       .filter(lead => lead && typeof lead === "object")
-      .map(lead => leadRecord(lead, ledger)),
+      .map(lead => ({
+        ...leadRecord(lead, ledger),
+        tags: resolveXhsLeadTags({ report, lead, categoryTags, autoTagKeywords }),
+      })),
   };
 }
 
@@ -392,6 +522,12 @@ async function ensureHostPermission(baseUrl, requestPermission) {
   } catch {
     return { ok: false, pattern };
   }
+}
+
+export async function ensureCrmHostPermission(baseUrl, requestPermission) {
+  const clean = normalizeCrmBaseUrl(baseUrl);
+  if (!clean) return { ok: false, pattern: "" };
+  return ensureHostPermission(clean, requestPermission);
 }
 
 async function readBody(response) {
@@ -498,8 +634,9 @@ function hasExplicitIndex(item) {
   return item?.index !== undefined && item?.index !== null && item?.index !== "";
 }
 
-function alignItems(serverItems, leads, indices) {
+function alignItems(serverItems, leads, indices, payloadLeads = []) {
   const items = Array.isArray(serverItems) ? serverItems : [];
+  const sentLeads = Array.isArray(payloadLeads) ? payloadLeads : [];
   const used = new Set();
   const byChunkIndex = new Map();
   for (let slot = 0; slot < items.length; slot += 1) {
@@ -541,6 +678,11 @@ function alignItems(serverItems, leads, indices) {
     const skipped = server.skipped === true || actionRaw === "skipped" || actionRaw === "skip" || !confirmed;
     const action = confirmed ? actionRaw : (actionRaw || "unconfirmed");
     const crmLeadId = String(server.crmLeadId || server.crm_lead_id || server.leadId || server.id || "").trim();
+    const serverTags = Array.isArray(server.crmTags) ? server.crmTags : Array.isArray(server.tags) ? server.tags : null;
+    const sentTags = Array.isArray(sentLeads[offset]?.tags) ? sentLeads[offset].tags : null;
+    const resolvedTags = serverTags !== null
+      ? parseCategoryTags(serverTags)
+      : (confirmed && sentTags !== null ? parseCategoryTags(sentTags) : null);
     return {
       ...server,
       index: indices[offset],
@@ -548,6 +690,7 @@ function alignItems(serverItems, leads, indices) {
       crmLeadId,
       action,
       skipped,
+      ...(resolvedTags !== null ? { crmTags: resolvedTags } : {}),
       ...(confirmed ? {} : { unconfirmed: action === "unconfirmed" }),
     };
   });
@@ -573,6 +716,8 @@ export async function uploadXhsLeadsToCrm({
   signal,
   deviceId,
   resolveIdentity = false,
+  categoryTags,
+  autoTagKeywords,
 } = {}) {
   if (signal?.aborted) return aborted();
   const explicit = normalizeCrmBaseUrl(baseUrl);
@@ -607,7 +752,8 @@ export async function uploadXhsLeadsToCrm({
     return fail("network", "网络异常，无法连接 CRM。", { baseUrl: cleanBase, crmUrl });
   }
   const identity = resolveIdentity ? await fetchCrmIdentity({ baseUrl: cleanBase, fetchFn }) : null;
-  const meta = { crmUrl, baseUrl: cleanBase, ...selection, identity };
+  const appliedTags = resolveXhsBatchTags({ report, categoryTags, autoTagKeywords });
+  const meta = { crmUrl, baseUrl: cleanBase, ...selection, identity, appliedTags };
   const resolvedDeviceId = String(deviceId || flowReleaseStatus?.deviceId || "").trim();
   const pairs = selection.leads.map((lead, index) => ({ lead, index: selection.indices[index] }));
   const batches = slicePairs(pairs, MAX_CRM_IMPORT_BATCH);
@@ -620,6 +766,8 @@ export async function uploadXhsLeadsToCrm({
       leads: batch.map(item => item.lead),
       ledger,
       deviceId: resolvedDeviceId,
+      categoryTags,
+      autoTagKeywords,
     });
     let response;
     try {
@@ -691,7 +839,7 @@ export async function uploadXhsLeadsToCrm({
     }
     const body = responsePayload(json);
     const serverItems = Array.isArray(body.items) ? body.items : Array.isArray(body.leads) ? body.leads : [];
-    const items = alignItems(serverItems, batch.map(item => item.lead), batch.map(item => item.index));
+    const items = alignItems(serverItems, batch.map(item => item.lead), batch.map(item => item.index), payload.leads);
     parts.push({
       batchId: String(body.batchId || body.batch_id || "").trim(),
       created: countOf(body, "created", items.filter(item => item.action === "created").length),
@@ -708,6 +856,7 @@ export async function uploadXhsLeadsToCrm({
     mode: selection.mode,
     skippedIrrelevant: selection.skippedIrrelevant,
     identity,
+    appliedTags,
   });
 }
 
@@ -745,5 +894,6 @@ function mergeReceipt(parts, meta) {
     mode: meta.mode,
     skippedIrrelevant: meta.skippedIrrelevant,
     identity: meta.identity,
+    appliedTags: Array.isArray(meta.appliedTags) ? meta.appliedTags.slice() : [],
   };
 }

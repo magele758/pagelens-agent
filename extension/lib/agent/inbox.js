@@ -11,6 +11,8 @@ import { inject, injectMain, restrictedUrl } from "../chrome.js";
 import { pasteIntoPage } from "./page-fns.js";
 import { cosePublish } from "./companions.js";
 import { loadSettings } from "../storage.js";
+import { createSidepanelFlowRelease, XHS_PILOT_FLOW_ID } from "../flow-release/index.js";
+import { XHS_COLLECT_INBOX_ACTION, runXhsCollectAutomation } from "../../flows/xiaohongshu/automation.js";
 import { japaneseSourceId, runNativeDraft } from "../../skills/tiktok-mx-draft/tiktok-mx-native.mjs";
 import { inspectDraftJob } from "../../skills/tiktok-mx-draft/tiktok-mx-inspect.mjs";
 import { runMxDraftJob, runMxDraftRead } from "../../skills/tiktok-mx-draft/tiktok-mx-editor.mjs";
@@ -693,6 +695,7 @@ export async function executeJob(
     auditLog = getAuditLog(),
     approvals = null,
     directed = false,
+    runXhsCollect = runInboxXhsCollect,
   } = {},
 ) {
   const action = String(job?.action || "").trim();
@@ -717,6 +720,9 @@ export async function executeJob(
     return { ok: true, result: await run(job, bridge) };
   }
   if (action === "clipboard_write") return runClipboardWrite(job);
+  if (action === XHS_COLLECT_INBOX_ACTION) {
+    return runXhsCollect(job, { settings: settings || (await loadSettings()) });
+  }
   if (needsConfirmation(action)) {
     const s = settings || (await loadSettings());
     const { tab, content } = await preparePageAction(action, job, auth ? auth.origins : s.agentBridgeOrigins);
@@ -808,6 +814,7 @@ export async function executeJob(
 const FOLLOW_UP_ACTIONS = new Set([
   "bridge_call", "fill_mx_draft", "read_mx_draft", "refresh_mx_draft_list",
   "dev_status", "ptc_create_mx_draft", "ptc_inspect_mx_draft", "ptc_repair_mx_draft", "ptc_mx_seller_action",
+  XHS_COLLECT_INBOX_ACTION,
 ]);
 
 let polling = false;
@@ -937,6 +944,15 @@ function parallelDraftSource(job, directed) {
   return null;
 }
 
+async function runInboxXhsCollect(job, deps) {
+  const release = await createSidepanelFlowRelease();
+  return runXhsCollectAutomation(job, {
+    ...deps,
+    getFlowReleaseStatus: release.getStatus,
+    prepareRemoteFlow: options => release.prepareWorkflow(XHS_PILOT_FLOW_ID, options),
+  });
+}
+
 async function runInboxJob(job, { directed, queued, settings, deps }) {
   const startedAt = Date.now();
   markJobStarted();
@@ -945,7 +961,7 @@ async function runInboxJob(job, { directed, queued, settings, deps }) {
   try {
     result = development
       ? { ok: true, result: await developmentInboxJob(job, { directed, queued }) }
-      : await executeJob(job, { ...deps, settings, directed });
+      : await executeJob(job, { runXhsCollect: runInboxXhsCollect, ...deps, settings, directed });
   } catch (err) {
     result = { ok: false, error: err?.message || String(err) };
     if (development && err?.code === "DEVELOPMENT_BUSY") result.errorCode = err.code;
@@ -1049,7 +1065,9 @@ export async function pollAgentInboxOnce(deps = {}) {
         if (outcome) results.push(outcome);
         continue;
       }
-      if (!directed && ["ptc_create_mx_draft", "ptc_inspect_mx_draft"].includes(job?.action)) {
+      const needsClaim = ["ptc_create_mx_draft", "ptc_inspect_mx_draft"].includes(job?.action)
+        || String(job?.action || "").trim() === XHS_COLLECT_INBOX_ACTION;
+      if (!directed && needsClaim) {
         claimedRel = await claimInboxFile(root, name);
         if (!claimedRel) continue;
       }

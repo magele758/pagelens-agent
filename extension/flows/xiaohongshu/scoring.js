@@ -21,7 +21,7 @@ const COMMERCIAL_BONUS = /多少钱|怎么买|求链接|哪里买|有同款|求�
 const CSV_COLUMNS = Object.freeze([
   "用户ID", "昵称", "角色", "意向等级", "意向分", "匹配话题", "命中意向词",
   "评论/内容摘要", "IP属地", "来源笔记标题", "来源笔记链接", "用户主页链接", "建议触达渠道",
-  "评分来源", "需求阶段", "核心痛点", "AI匹配理由", "建议切入点",
+  "评分来源", "需求阶段", "核心痛点", "AI匹配理由", "建议切入点", "分类标签",
 ]);
 
 function clamp(value, min, max) {
@@ -432,6 +432,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
         appearances: 1,
         intentKeywords: uniqueTexts(partial.intentKeywords),
         matchedTopics: uniqueTexts(partial.matchedTopics),
+        searchKeyword: cleanText(partial.searchKeyword),
       });
       return;
     }
@@ -450,6 +451,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
       intentKeywords,
       matchedTopics,
       matchedTopic: cleanText((preferIncoming ? partial.matchedTopic : previous.matchedTopic) || base.matchedTopic),
+      searchKeyword: cleanText((preferIncoming ? partial.searchKeyword : previous.searchKeyword) || partial.searchKeyword || previous.searchKeyword),
       ipLocation: cleanText(base.ipLocation || partial.ipLocation || previous.ipLocation),
       commentTime: cleanText(base.commentTime || partial.commentTime || previous.commentTime),
       commentExcerpt: cleanText(base.commentExcerpt || partial.commentExcerpt || previous.commentExcerpt),
@@ -462,7 +464,9 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
     if (!note) continue;
     const score = scoreNote(note, criteria);
     if (!score.qualified) continue;
+    const searchKeyword = cleanText(note.searchKeyword || "");
     const topics = uniqueTexts([
+      searchKeyword,
       ...(Array.isArray(note.hashtags) ? note.hashtags : []),
       ...(Array.isArray(note.topics) ? note.topics : []),
       note.matchedTopic,
@@ -488,6 +492,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
         intentKeywords: intent.hits,
         matchedTopics: topics,
         matchedTopic,
+        searchKeyword,
         sourceNoteTitle: note.title,
         sourceNoteUrl: note.url,
         sourceNoteId: note.noteId,
@@ -522,6 +527,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
         intentKeywords: intent.hits,
         matchedTopics: topics,
         matchedTopic,
+        searchKeyword,
         sourceNoteTitle: note.title,
         sourceNoteUrl: note.url,
         sourceNoteId: note.noteId,
@@ -621,6 +627,7 @@ export function xhsLeadsToCsv(report) {
       核心痛点: lead?.painPoint || "",
       AI匹配理由: lead?.matchReason || "",
       建议切入点: lead?.suggestedAngle || "",
+      分类标签: uniqueTexts([...(lead?.tags || []), ...(lead?.crmTags || [])]).join("、"),
     };
     lines.push(CSV_COLUMNS.map(column => csvCell(row[column])).join(","));
   }

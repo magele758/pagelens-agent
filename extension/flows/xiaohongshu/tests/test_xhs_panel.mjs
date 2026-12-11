@@ -4,7 +4,7 @@ import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { DEFAULT_MESSAGE_TEMPLATES, recordOutreachAttempt, createEmptyLedger, XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
 import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
-import { XHS_CRM_BASE_URL_KEY } from "../crm-upload.js";
+import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -151,7 +151,7 @@ test("restores the last report and the default dry run calls the real planner wi
         requestedReport = true;
         return { [key]: report };
       }
-      if (key === XHS_MARKETING_GOAL_KEY || key === XHS_CRM_BASE_URL_KEY) return {};
+      if (key === XHS_MARKETING_GOAL_KEY || key === XHS_CRM_BASE_URL_KEY || key === XHS_CRM_PREFS_KEY) return {};
       assert.equal(key, XHS_OUTREACH_LEDGER_KEY);
       return { [key]: createEmptyLedger() };
     },
@@ -900,4 +900,353 @@ test("user-aborted CRM upload with partial sync does not set data-error", async 
   await t.waitFor(() => assert.match(byId("status").textContent, /已停止，已同步前 1 位/u));
   assert.equal(byId("status").hasAttribute("data-error"), false);
   assert.equal(source.leads[0].crmLeadId, "crm-aborted-0");
+});
+
+test("persists and restores CRM classification tags, checkbox prefs, and falls back to saved report tags", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage({
+    [XHS_CRM_PREFS_KEY]: {
+      categoryTags: ["AI工具", "独立开发"],
+      autoTagKeywords: false,
+      autoUploadCrm: true,
+    },
+  });
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => cloneReport({ ...report, categoryTags: ["旧标签"] }),
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+  });
+  await open();
+  assert.equal(byId("category-tags").value, "AI工具, 独立开发");
+  assert.equal(byId("auto-tag-keywords").checked, false);
+  assert.equal(byId("auto-upload-crm").checked, true);
+
+  change("category-tags", "#热点选题，增长黑客, AI工具", "input");
+  byId("category-tags").dispatchEvent(new (byId("category-tags").ownerDocument.defaultView.Event)("blur"));
+  await t.waitFor(() => assert.deepEqual(storage.data[XHS_CRM_PREFS_KEY], {
+    categoryTags: ["热点选题", "增长黑客", "AI工具"],
+    autoTagKeywords: false,
+    autoUploadCrm: true,
+  }));
+
+  change("auto-tag-keywords", true);
+  await t.waitFor(() => assert.equal(storage.data[XHS_CRM_PREFS_KEY].autoTagKeywords, true));
+  change("auto-upload-crm", false);
+  await t.waitFor(() => assert.equal(storage.data[XHS_CRM_PREFS_KEY].autoUploadCrm, false));
+
+  byId("close").click();
+  await open();
+  assert.equal(byId("category-tags").value, "热点选题, 增长黑客, AI工具");
+  assert.equal(byId("auto-tag-keywords").checked, true);
+  assert.equal(byId("auto-upload-crm").checked, false);
+
+  // Empty stored categoryTags falls back to savedReport.categoryTags and keeps defaults.
+  byId("close").click();
+  storage.data[XHS_CRM_PREFS_KEY] = { categoryTags: [], autoTagKeywords: true, autoUploadCrm: false };
+  await open();
+  assert.equal(byId("category-tags").value, "旧标签");
+  assert.equal(byId("auto-tag-keywords").checked, true);
+  assert.equal(byId("auto-upload-crm").checked, false);
+});
+
+test("fills classification tags from keywords, deduplicates, persists prefs, and focuses the input", async t => {
+  const { document, byId, change } = mount(t);
+  const storage = memoryStorage();
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+  });
+  await open();
+  assert.equal(byId("auto-tag-keywords").checked, true);
+  assert.equal(byId("auto-upload-crm").checked, false);
+
+  change("category-tags", "已有标签, AI工具", "input");
+  change("keywords", "#AI工具\n独立开发，效率神器", "input");
+  byId("tags-from-keywords").click();
+
+  assert.equal(byId("category-tags").value, "已有标签, AI工具, 独立开发, 效率神器");
+  assert.equal(document.activeElement, byId("category-tags"));
+  await t.waitFor(() => assert.deepEqual(storage.data[XHS_CRM_PREFS_KEY], {
+    categoryTags: ["已有标签", "AI工具", "独立开发", "效率神器"],
+    autoTagKeywords: true,
+    autoUploadCrm: false,
+  }));
+});
+
+test("manual CRM upload passes categoryTags and autoTagKeywords, persists prefs, and formats applied tags", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const uploads = [];
+  const { open } = bindCrmPanel({
+    storage,
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    uploadToCrm: async request => {
+      uploads.push(request);
+      return {
+        ok: true,
+        created: 2,
+        updated: 0,
+        syncedIndices: [0, 1],
+        items: [
+          { index: 0, crmLeadId: "crm-0", action: "created" },
+          { index: 1, crmLeadId: "crm-1", action: "created" },
+        ],
+        appliedTags: uploads.length === 1
+          ? ["AI工具", "独立开发"]
+          : ["标签1", "标签2", "标签3", "标签4", "标签5", "标签6"],
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+        baseUrl: "http://127.0.0.1:8811",
+      };
+    },
+  });
+  await open();
+  change("category-tags", "AI工具，独立开发", "input");
+  change("auto-tag-keywords", false);
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(uploads.length, 1));
+  assert.deepEqual(uploads[0].categoryTags, ["AI工具", "独立开发"]);
+  assert.equal(uploads[0].autoTagKeywords, false);
+  await t.waitFor(() => assert.match(byId("status").textContent, /已上传 2 位用户到 CRM（新增 2 · 更新 0），标签：AI工具、独立开发/u));
+  assert.deepEqual(storage.data[XHS_CRM_PREFS_KEY], {
+    categoryTags: ["AI工具", "独立开发"],
+    autoTagKeywords: false,
+    autoUploadCrm: false,
+  });
+
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.equal(uploads.length, 2));
+  await t.waitFor(() => assert.match(byId("status").textContent, /标签：标签1、标签2、标签3、标签4 \+2/u));
+});
+
+test("auto-upload toggle prechecks permission, persists state, runs end-to-end collection + CRM upload, and stamps badges", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const events = [];
+  const discoveryRequests = [];
+  const uploadRequests = [];
+  const settings = { textProviders: [] };
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    getSettings: () => settings,
+    storage,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    getCrmGatewayStatus: async () => ({ baseUrl: "http://127.0.0.1:8811", locked: false }),
+    ensureCrmPermission: async baseUrl => {
+      events.push(`perm:${baseUrl}`);
+      return { ok: true };
+    },
+    discoverLeads: async request => {
+      events.push("discover");
+      discoveryRequests.push(request);
+      assert.equal(byId("category-tags").disabled, true);
+      assert.equal(byId("tags-from-keywords").disabled, true);
+      assert.equal(byId("auto-tag-keywords").disabled, true);
+      assert.equal(byId("auto-upload-crm").disabled, true);
+      return cloneReport({ ok: true, scannedNotes: 5, qualifiedNotes: 2, leads: crmLeads, warnings: [] });
+    },
+    uploadToCrm: async request => {
+      events.push("upload");
+      uploadRequests.push(request);
+      return {
+        ok: true,
+        created: 2,
+        updated: 0,
+        skippedIrrelevant: 1,
+        syncedIndices: [0, 1],
+        items: [
+          { index: 0, userId: "high1234", crmLeadId: "crm-auto-0", action: "created" },
+          { index: 1, userId: "mid12345", crmLeadId: "crm-auto-1", action: "created" },
+        ],
+        appliedTags: ["AI工具", "热点选题"],
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+        baseUrl: "http://127.0.0.1:8811",
+      };
+    },
+  });
+  await open();
+  change("category-tags", "AI工具, 热点选题", "input");
+  change("auto-upload-crm", true);
+  await t.waitFor(() => assert.equal(storage.data[XHS_CRM_PREFS_KEY]?.autoUploadCrm, true));
+  assert.deepEqual(events, ["perm:http://127.0.0.1:8811"]);
+
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 2));
+  assert.deepEqual(events, ["perm:http://127.0.0.1:8811", "perm:http://127.0.0.1:8811", "discover", "upload"]);
+  assert.equal(discoveryRequests.length, 1);
+  assert.deepEqual(discoveryRequests[0].categoryTags, ["AI工具", "热点选题"]);
+  assert.equal(discoveryRequests[0].autoTagKeywords, true);
+  assert.equal(discoveryRequests[0].autoUploadCrm, true);
+  assert.equal(discoveryRequests[0].crm.baseUrl, "http://127.0.0.1:8811");
+  assert.equal(discoveryRequests[0].crm.resolveIdentity, true);
+  assert.equal(typeof discoveryRequests[0].crm.uploadFn, "function");
+
+  assert.equal(uploadRequests.length, 1);
+  assert.deepEqual(uploadRequests[0].categoryTags, ["AI工具", "热点选题"]);
+  assert.equal(uploadRequests[0].autoTagKeywords, true);
+  assert.equal(uploadRequests[0].baseUrl, "http://127.0.0.1:8811");
+  assert.equal(uploadRequests[0].resolveIdentity, true);
+  assert.match(byId("status").textContent, /采集完成，识别 3 位潜在用户。.*已上传 2 位用户到 CRM（新增 2 · 更新 0）.*标签：AI工具、热点选题/u);
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(storage.data[XHS_LAST_REPORT_KEY].leads[0].crmLeadId, "crm-auto-0");
+  assert.equal(storage.data[XHS_LAST_REPORT_KEY].crmUpload.ok, true);
+  assert.equal(byId("category-tags").disabled, false);
+  assert.equal(byId("auto-upload-crm").disabled, false);
+});
+
+test("auto-upload does not duplicate CRM upload when runtime already attached crmUpload", async t => {
+  const { byId, change } = mount(t);
+  let fallbackUploads = 0;
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    ensureCrmPermission: async () => ({ ok: true }),
+    discoverLeads: async () => ({
+      ok: true,
+      scannedNotes: 3,
+      qualifiedNotes: 1,
+      warnings: [],
+      leads: [
+        {
+          userId: "high1234", nickname: "小乐", role: "commenter", tier: "high", intentScore: 88,
+          tags: ["AI工具", "SaaS"], crmSyncedAt: "2026-12-11T00:00:00.000Z", crmLeadId: "crm-runtime-0",
+        },
+      ],
+      crmUpload: {
+        ok: true,
+        created: 1,
+        updated: 0,
+        syncedIndices: [0],
+        appliedTags: ["AI工具", "SaaS"],
+        baseUrl: "http://127.0.0.1:8811",
+        crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
+      },
+    }),
+    uploadToCrm: async () => {
+      fallbackUploads += 1;
+      return { ok: true };
+    },
+  });
+  await open();
+  change("auto-upload-crm", true);
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成，识别 1 位潜在用户。.*已上传 1 位用户到 CRM/u));
+  assert.equal(fallbackUploads, 0);
+  assert.equal(byId("lead-list").querySelectorAll(".xhs-crm-badge").length, 1);
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(byId("open-crm").href, "http://127.0.0.1:8811/ai-agent-web/crm");
+});
+
+test("auto-upload failure preserves collected leads and marks error status while no_valuable_leads stays non-error", async t => {
+  const { byId, change } = mount(t);
+  let mode = "error";
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
+    ensureCrmPermission: async () => ({ ok: true }),
+    discoverLeads: async () => cloneReport({ ok: true, scannedNotes: 4, qualifiedNotes: 2, leads: crmLeads, warnings: [] }),
+    uploadToCrm: async () => (mode === "error"
+      ? { ok: false, code: "auth_required", message: "请先登录 ai-agent-node，再上传到 CRM。", baseUrl: "http://127.0.0.1:8811", crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm" }
+      : { ok: false, code: "no_valuable_leads", message: "没有可上传的有价值用户。", baseUrl: "http://127.0.0.1:8811", crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm" }),
+  });
+  await open();
+  change("auto-upload-crm", true);
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
+  assert.match(byId("status").textContent, /采集完成，识别 3 位潜在用户。.*请先登录 ai-agent-node/u);
+  assert.equal(byId("lead-list").children.length, 3);
+  assert.match(byId("lead-list").textContent, /小乐/u);
+  assert.equal(byId("lead-list").querySelector(".xhs-crm-badge"), null);
+
+  mode = "empty";
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /没有可上传的有价值用户/u));
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+  assert.equal(byId("lead-list").children.length, 3);
+});
+
+test("missing CRM URL reveals CRM config both on auto-upload toggle and on collection completion", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    storage,
+    loadReport: async () => null,
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    discoverLeads: async () => cloneReport({ ok: true, scannedNotes: 2, qualifiedNotes: 1, leads: [crmLeads[0]], warnings: [] }),
+  });
+  await open();
+  assert.equal(byId("crm-config").hidden, true);
+  change("auto-upload-crm", true);
+  assert.equal(byId("crm-config").hidden, false);
+  assert.equal(byId("crm-config-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(byId("status").textContent, "已开启采集后自动上传 CRM，请先填写并保存 ai-agent-node 地址。");
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+
+  // Collapse config again, then collect without saving URL: auto-upload returns missing_base_url and reveals config.
+  byId("crm-config-toggle").click();
+  assert.equal(byId("crm-config").hidden, true);
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(byId("crm-config").hidden, false));
+  assert.equal(byId("crm-config-toggle").getAttribute("aria-expanded"), "true");
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+  assert.match(byId("status").textContent, /采集完成，识别 1 位潜在用户。.*未自动上传 CRM/u);
+  assert.match(byId("lead-list").textContent, /小乐/u);
+});
+
+test("renders up to 3 classification .xhs-tag-badge pills per lead row with tags -> crmTags -> matchedTopic fallback", async t => {
+  const { byId } = mount(t);
+  const taggedLeads = [
+    {
+      userId: "u1", nickname: "标签满载", role: "commenter", tier: "high", intentScore: 92,
+      tags: ["#AI工具", "独立开发", "ai工具", "热点选题", "第四个标签"],
+      crmTags: ["不该覆盖"],
+      matchedTopic: "不该回退",
+    },
+    {
+      userId: "u2", nickname: "CRM标签", role: "author", tier: "medium", intentScore: 60,
+      tags: [],
+      crmTags: ["B2B", "获客"],
+      matchedTopic: "话题兜底",
+    },
+    {
+      userId: "u3", nickname: "话题回退", role: "commenter", tier: "watch", intentScore: 20,
+      matchedTopic: "效率神器",
+    },
+    {
+      userId: "u4", nickname: "无标签", role: "commenter", tier: "watch", intentScore: 10,
+    },
+  ];
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => ({ ok: true, scannedNotes: 4, qualifiedNotes: 2, leads: taggedLeads, warnings: [] }),
+    loadLedger: async () => createEmptyLedger(),
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+  });
+  await open();
+  const rows = [...byId("lead-list").children];
+  assert.equal(rows.length, 4);
+  const pillTexts = row => [...row.querySelectorAll(".xhs-badge.xhs-tag-badge")].map(node => node.textContent);
+  assert.deepEqual(pillTexts(rows[0]), ["#AI工具", "#独立开发", "#热点选题"]);
+  assert.deepEqual(pillTexts(rows[1]), ["#B2B", "#获客"]);
+  assert.deepEqual(pillTexts(rows[2]), ["#效率神器"]);
+  assert.deepEqual(pillTexts(rows[3]), []);
 });

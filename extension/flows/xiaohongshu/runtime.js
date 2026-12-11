@@ -19,6 +19,12 @@ import {
   scoreNote,
 } from "./scoring.js";
 import {
+  parseCategoryTags,
+  resolveXhsBatchTags,
+  resolveXhsLeadTags,
+  uploadXhsLeadsToCrm,
+} from "./crm-upload.js";
+import {
   executeXhsOutreachAction,
   inspectXhsPageStatus,
   readXhsNoteDetailAndComments,
@@ -421,6 +427,7 @@ function compactStoredDetail(entry, maxComments) {
     commentCount: Number.isFinite(commentCount) ? commentCount : comments.length,
     commentsKnown: note.commentsKnown === true || entry?.commentsKnown === true || comments.length > 0,
     matchedTopic: String(entry?.matchedTopic || ""),
+    searchKeyword: String(entry?.searchKeyword || note.searchKeyword || ""),
     aiScreening: entry?.aiScreening || null,
     comments,
   };
@@ -436,6 +443,80 @@ function preservedNoteUrl(card, detail) {
 
 export async function suggestXhsKeywords(options = {}) {
   return suggestXhsSearchKeywords(options);
+}
+
+function applyDiscoveryTags(report, categoryTags, autoTagKeywords) {
+  const parsedCategoryTags = parseCategoryTags(categoryTags);
+  const effectiveAutoTag = autoTagKeywords !== false;
+  report.categoryTags = parsedCategoryTags;
+  report.autoTagKeywords = effectiveAutoTag;
+  report.appliedTags = resolveXhsBatchTags({
+    report,
+    categoryTags: parsedCategoryTags,
+    autoTagKeywords: effectiveAutoTag,
+  });
+  report.leads = (Array.isArray(report.leads) ? report.leads : []).map(lead => ({
+    ...lead,
+    tags: resolveXhsLeadTags({
+      report,
+      lead,
+      categoryTags: parsedCategoryTags,
+      autoTagKeywords: effectiveAutoTag,
+    }),
+  }));
+  return report;
+}
+
+function crmLeadIndex(value) {
+  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
+  if (typeof value === "string" && /^(0|[1-9]\d*)$/.test(value)) return Number(value);
+  return null;
+}
+
+function stampCrmLeads(report, receipt) {
+  const leads = report?.leads;
+  if (!Array.isArray(leads) || !receipt || typeof receipt !== "object") return;
+  const stampedAt = new Date().toISOString();
+  const items = Array.isArray(receipt.items) ? receipt.items : [];
+  const itemByIndex = new Map();
+  for (const item of items) {
+    const index = crmLeadIndex(item?.index);
+    if (index == null) continue;
+    itemByIndex.set(index, item);
+  }
+  const indices = Array.isArray(receipt.syncedIndices) ? receipt.syncedIndices : [];
+  for (const raw of indices) {
+    const index = crmLeadIndex(raw);
+    const lead = index == null ? null : leads[index];
+    const item = index == null ? null : itemByIndex.get(index);
+    if (!lead || typeof lead !== "object" || item?.skipped) continue;
+    const crmLeadId = String(item?.crmLeadId || item?.crm_lead_id || item?.leadId || item?.id || "").trim();
+    const explicitTags = Array.isArray(item?.crmTags) ? item.crmTags : Array.isArray(item?.tags) ? item.tags : null;
+    const crmTags = explicitTags !== null
+      ? parseCategoryTags(explicitTags)
+      : (Array.isArray(receipt.appliedTags)
+          ? parseCategoryTags(receipt.appliedTags)
+          : (Array.isArray(lead.tags) ? lead.tags.slice() : []));
+    const next = { ...lead, crmSyncedAt: item?.crmSyncedAt || stampedAt, crmTags };
+    if (crmLeadId) next.crmLeadId = crmLeadId;
+    leads[index] = next;
+  }
+}
+
+function crmAutoUploadWarning(receipt) {
+  if (receipt?.code === "no_valuable_leads") return "没有可自动上传到 CRM 的有价值用户。";
+  return `自动上传 CRM 失败：${receipt?.message || receipt?.code || "未知错误"}`;
+}
+
+function crmAutoUploadSummary(receipt) {
+  if (receipt?.ok) {
+    const created = Math.max(0, Number(receipt.created) || 0);
+    const updated = Math.max(0, Number(receipt.updated) || 0);
+    const synced = Array.isArray(receipt.syncedIndices) ? receipt.syncedIndices.length : 0;
+    const uploaded = created + updated || synced;
+    return `已自动上传 ${uploaded} 位有价值用户到 CRM`;
+  }
+  return crmAutoUploadWarning(receipt);
 }
 
 export async function reanalyzeXhsReport({
@@ -476,6 +557,7 @@ export async function reanalyzeXhsReport({
     summary: { ...(report.summary || {}), ...summarizeLeadTiers(aiRes.leads, aiRes.analysisStatus) },
   };
   if (aiRes.analysisStatus?.warning) pushWarning(next.warnings = Array.isArray(next.warnings) ? [...next.warnings] : [], aiRes.analysisStatus.warning);
+  applyDiscoveryTags(next, next.categoryTags, next.autoTagKeywords);
   if (storage) await saveLastXhsReport(next, storage);
   return next;
 }
@@ -484,9 +566,13 @@ export async function runXhsLeadDiscovery({
   tab, keywords, sort = "general", criteria = {}, signal, onProgress, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random,
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
+  categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
   return withXhsLock(signal, async () => {
+    const effectiveAutoTag = autoTagKeywords !== false;
+    const parsedCategoryTags = parseCategoryTags(categoryTags);
+    const shouldAutoUpload = autoUploadCrm === true;
     const rules = { ...DEFAULT_COLLECTION_CRITERIA, ...(criteria && typeof criteria === "object" ? criteria : {}) };
     const maxScrollRounds = clampInt(rules.maxScrollRounds, 0, MAX_SCROLL_ROUNDS, DEFAULT_COLLECTION_CRITERIA.maxScrollRounds);
     const noteLimit = noteLimitOf(rules);
@@ -648,13 +734,15 @@ export async function runXhsLeadDiscovery({
         }
       }
       const url = preservedNoteUrl(card, detail);
+      const searchKeyword = noteKeyword.get(noteId) || keyword || "";
       details.push({
         ...card,
         noteId,
         url,
-        matchedTopic: noteKeyword.get(noteId) || keyword || "",
+        matchedTopic: searchKeyword,
+        searchKeyword,
         aiScreening: card.aiScreening || null,
-        note: { ...detail.note, url },
+        note: { ...detail.note, url, searchKeyword },
         comments: detail.comments || [],
       });
       topicLists.push(detail.hotTopics);
@@ -808,6 +896,7 @@ export async function runXhsLeadDiscovery({
       report.browsingMode = "in_page_click";
       report.pacing = rhythm.profile.id;
       report.marketingGoal = goal;
+      applyDiscoveryTags(report, parsedCategoryTags, effectiveAutoTag);
       if (!details.length && !report.summary.fallback && !report.summary.halted) pushWarning(warnings, "没有符合条件的笔记。");
       if (persist) {
         try {
@@ -828,6 +917,7 @@ export async function runXhsLeadDiscovery({
       return report;
     }
 
+    let finalized = false;
     try {
       if (!keywordList.length) {
         emit("hot-topics", "未指定关键词，读取发现页热点话题…");
@@ -868,9 +958,63 @@ export async function runXhsLeadDiscovery({
       }
       report.keywords = keywordList;
       await finalize({}, { runAi: true });
+      finalized = true;
       leadsCount = report.leads.length;
       syncQualified();
-      emit("done", `采集完成：${report.qualifiedNotes} 篇高质量笔记，${report.leads.length} 位潜在用户`);
+      if (shouldAutoUpload) {
+        if (signal?.aborted) {
+          const abortedErr = new Error("已停止。");
+          abortedErr.name = "AbortError";
+          abortedErr.partialReport = report;
+          throw abortedErr;
+        }
+        emit("crm_upload", "采集完成，正在自动上传有价值用户到 CRM…");
+        const ledger = await loadOutreachLedger(storage).catch(() => null);
+        const uploadFn = typeof crm?.uploadFn === "function" ? crm.uploadFn : uploadXhsLeadsToCrm;
+        let receipt;
+        try {
+          const effectiveSettings = crm?.settings ?? (typeof getSettings === "function" ? getSettings() : settings);
+          receipt = await uploadFn({
+            report,
+            ledger,
+            categoryTags: parsedCategoryTags,
+            autoTagKeywords: effectiveAutoTag,
+            baseUrl: crm?.baseUrl,
+            flowReleaseStatus: crm?.flowReleaseStatus,
+            settings: effectiveSettings,
+            storage,
+            fetchImpl: crm?.fetchImpl,
+            requestPermission: crm?.requestPermission,
+            deviceId: crm?.deviceId,
+            resolveIdentity: crm?.resolveIdentity ?? true,
+            signal,
+          });
+        } catch (error) {
+          if (error?.name === "AbortError" || signal?.aborted) {
+            if (error && typeof error === "object" && !error.partialReport) error.partialReport = report;
+            throw error;
+          }
+          receipt = { ok: false, code: "upload_error", message: errorMessage(error) };
+        }
+        stampCrmLeads(report, receipt);
+        report.crmUpload = receipt;
+        const uploadAborted = receipt?.code === "aborted" || signal?.aborted;
+        if (!receipt?.ok && !uploadAborted) pushWarning(warnings, crmAutoUploadWarning(receipt));
+        try {
+          await saveLastXhsReport(report, storage);
+        } catch (error) {
+          pushWarning(warnings, `报告未能持久化：${errorMessage(error)}`);
+        }
+        if (uploadAborted) {
+          const abortedErr = new Error("已停止。");
+          abortedErr.name = "AbortError";
+          abortedErr.partialReport = report;
+          throw abortedErr;
+        }
+      }
+      const doneLeadCount = report.leads.length;
+      const doneBase = `采集完成：${report.qualifiedNotes} 篇高质量笔记，${doneLeadCount} 位潜在用户`;
+      emit("done", shouldAutoUpload ? `${doneBase}。${crmAutoUploadSummary(report.crmUpload)}` : doneBase);
       return report;
     } catch (error) {
       if (error instanceof XhsHalt) {
@@ -884,7 +1028,11 @@ export async function runXhsLeadDiscovery({
         return report;
       }
       if (error && typeof error === "object" && (error.name === "AbortError" || signal?.aborted)) {
-        error.partialReport = { ...report, notes: report.notes, leads: extractAndRankLeads(details, rules).leads };
+        if (!error.partialReport) {
+          error.partialReport = finalized
+            ? report
+            : { ...report, notes: report.notes, leads: extractAndRankLeads(details, rules).leads };
+        }
       }
       throw error;
     }

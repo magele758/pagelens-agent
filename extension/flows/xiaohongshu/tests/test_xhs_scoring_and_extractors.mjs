@@ -1450,7 +1450,7 @@ test("xhsLeadsToCsv appends AI columns and keeps formula neutralization", () => 
     ],
   });
   const header = csv.replace(/^\ufeff/, "").split("\r\n")[0];
-  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","建议触达渠道","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点"$/);
+  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","建议触达渠道","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点","分类标签"$/);
   assert.match(csv, /"无关\/排除"/);
   assert.match(csv, /"暂不触达"/);
   assert.match(csv, /"AI分析"/);
@@ -1464,4 +1464,80 @@ test("xhsLeadsToCsv appends AI columns and keeps formula neutralization", () => 
   assert.match(csv, /"先问使用场景"/);
   assert.match(csv, /"私信"/);
   assert.equal(csv.split("\r\n").length, 3);
+});
+
+test("extractAndRankLeads keeps searchKeyword and uses it as the primary matchedTopic", () => {
+  const ranked = extractAndRankLeads([
+    {
+      noteId: "note-kw-low",
+      title: "日常分享",
+      content: "随手记",
+      searchKeyword: " 敏感肌 ",
+      hashtags: ["防晒"],
+      likes: 80,
+      commentCount: 3,
+      commentsKnown: true,
+      authorId: "author-kw",
+      authorName: "作者甲",
+      authorProfileUrl: "https://www.xiaohongshu.com/user/profile/author-kw",
+      comments: [
+        { userId: "buyer-kw", nickname: "路人乙", profileUrl: "https://www.xiaohongshu.com/user/profile/buyer-kw", text: "好用吗", ipLocation: "上海", time: "昨天" },
+      ],
+    },
+    {
+      noteId: "note-kw-high",
+      title: "通勤包",
+      content: "分享",
+      searchKeyword: "",
+      hashtags: ["通勤"],
+      likes: 500,
+      commentCount: 3,
+      commentsKnown: true,
+      comments: [
+        { userId: "buyer-kw", nickname: "路人乙", text: "请问这个怎么买？求链接", ipLocation: "浙江", time: "今天" },
+      ],
+    },
+  ], { minLikes: 50, minComments: 3, includeAuthors: true });
+  const buyer = ranked.leads.find(lead => lead.userId === "buyer-kw");
+  assert.equal(buyer.searchKeyword, "敏感肌");
+  assert.equal(buyer.matchedTopic, "通勤");
+  assert.deepEqual(buyer.matchedTopics, ["敏感肌", "防晒", "通勤"]);
+  assert.equal(buyer.intentScore, 100);
+  const author = ranked.leads.find(lead => lead.userId === "author-kw");
+  assert.equal(author.searchKeyword, "敏感肌");
+  assert.equal(author.matchedTopic, "敏感肌");
+
+  const plain = extractAndRankLeads([{
+    noteId: "note-plain",
+    title: "无搜索词",
+    hashtags: ["防晒"],
+    likes: 200,
+    commentCount: 3,
+    commentsKnown: true,
+    comments: [{ userId: "plain-user", nickname: "小明", text: "求链接" }],
+  }], { minLikes: 50, minComments: 3, includeAuthors: false });
+  const plainLead = plain.leads.find(lead => lead.userId === "plain-user");
+  assert.equal(plainLead.searchKeyword, "");
+  assert.equal(plainLead.matchedTopic, "防晒");
+  assert.deepEqual(plainLead.matchedTopics, ["防晒"]);
+});
+
+test("xhsLeadsToCsv appends 分类标签 from tags and crmTags", () => {
+  const csv = xhsLeadsToCsv({
+    leads: [{
+      userId: "user1001",
+      nickname: "路人乙",
+      role: "commenter",
+      tier: "high",
+      intentScore: 90,
+      tags: ["防晒", "敏感肌"],
+      crmTags: ["敏感肌", "高意向"],
+      recommendedChannel: "comment_reply",
+    }],
+  });
+  const header = csv.replace(/^\ufeff/, "").split("\r\n")[0];
+  assert.match(header, /"建议切入点","分类标签"$/);
+  assert.match(csv, /"防晒、敏感肌、高意向"/);
+  const cells = csv.replace(/^\ufeff/, "").split("\r\n")[1].split(",");
+  assert.equal(cells.at(-1), '"防晒、敏感肌、高意向"');
 });

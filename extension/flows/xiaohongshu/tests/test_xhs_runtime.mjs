@@ -973,4 +973,315 @@ await test("runXhsLeadDiscovery: 搜索阶段熔断不再请求模型", async ()
   assert.equal(calls, 0);
 });
 
+await test("runXhsLeadDiscovery: 写入分类标签、搜索词，并给线索打标", async () => {
+  const { opts } = harness(GOOD_WORLD());
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤"],
+    categoryTags: " #防晒 , 敏感肌 ",
+    autoTagKeywords: true,
+    useModel: false,
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.deepEqual(report.categoryTags, ["防晒", "敏感肌"]);
+  assert.equal(report.autoTagKeywords, true);
+  assert.deepEqual(report.appliedTags, ["防晒", "敏感肌", "护肤"]);
+  const lead = report.leads.find(item => item.userId === "userAAAA1");
+  assert.equal(lead.searchKeyword, "护肤");
+  assert.equal(lead.matchedTopic, "护肤");
+  assert.deepEqual(lead.tags, ["防晒", "敏感肌", "护肤"]);
+  assert.equal(report.details[0].searchKeyword, "护肤");
+  assert.equal(report.crmUpload, undefined);
+
+  const manual = harness(GOOD_WORLD());
+  const tagged = await runXhsLeadDiscovery({
+    ...manual.opts,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤"],
+    categoryTags: ["仅手动"],
+    autoTagKeywords: false,
+    useModel: false,
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(tagged.autoTagKeywords, false);
+  assert.deepEqual(tagged.appliedTags, ["仅手动"]);
+  assert.ok(tagged.leads.length > 0);
+  assert.ok(tagged.leads.every(item => item.tags.length === 1 && item.tags[0] === "仅手动"));
+  assert.equal(tagged.leads.find(item => item.userId === "userAAAA1").searchKeyword, "护肤");
+});
+
+await test("runXhsLeadDiscovery: autoUploadCrm 上传带标签线索并回写同步标记", async () => {
+  const { opts } = harness(GOOD_WORLD());
+  const storage = chromeStorage();
+  const progress = [];
+  const calls = [];
+  const settings = { provider: "test-settings" };
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    pacer: spyPacer(),
+    storage,
+    keywords: ["护肤"],
+    categoryTags: ["企业客户"],
+    autoUploadCrm: true,
+    useModel: false,
+    getSettings: () => settings,
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    onProgress: (event) => progress.push(event),
+    crm: {
+      baseUrl: "http://127.0.0.1:8811",
+      deviceId: "dev-1",
+      resolveIdentity: false,
+      uploadFn: async (input) => {
+        calls.push(input);
+        const index = input.report.leads.findIndex(lead => lead.userId === "userAAAA1");
+        return {
+          ok: true,
+          created: 1,
+          updated: 0,
+          syncedIndices: [index],
+          items: [{ index, userId: "userAAAA1", crmLeadId: "crm-1", action: "created" }],
+        };
+      },
+    },
+  });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].categoryTags, ["企业客户"]);
+  assert.equal(calls[0].autoTagKeywords, true);
+  assert.equal(calls[0].baseUrl, "http://127.0.0.1:8811");
+  assert.equal(calls[0].deviceId, "dev-1");
+  assert.equal(calls[0].resolveIdentity, false);
+  assert.equal(calls[0].settings, settings);
+  assert.ok(calls[0].ledger);
+  const uploaded = calls[0].report.leads.find(lead => lead.userId === "userAAAA1");
+  assert.ok(uploaded.tags.includes("企业客户"));
+  assert.ok(uploaded.tags.includes("护肤"));
+  const lead = report.leads.find(item => item.userId === "userAAAA1");
+  assert.equal(lead.crmLeadId, "crm-1");
+  assert.ok(Date.parse(lead.crmSyncedAt) > 0);
+  assert.ok(lead.crmTags.includes("企业客户"));
+  assert.equal(report.ok, true);
+  assert.equal(report.crmUpload.ok, true);
+  assert.equal(report.leads.find(item => item.userId === "userBBBB2").crmSyncedAt, undefined);
+  const saved = await loadLastXhsReport(storage);
+  assert.equal(saved.leads.find(item => item.userId === "userAAAA1").crmLeadId, "crm-1");
+  assert.equal(saved.crmUpload.ok, true);
+  assert.equal(progress.some(item => item.stage === "crm_upload" && item.message.includes("正在自动上传")), true);
+  assert.match(progress.at(-1).message, /已自动上传 1 位有价值用户到 CRM/);
+});
+
+await test("runXhsLeadDiscovery: autoUploadCrm 失败仍保留采集结果", async () => {
+  const failed = harness(GOOD_WORLD());
+  const storage = chromeStorage();
+  const progress = [];
+  const report = await runXhsLeadDiscovery({
+    ...failed.opts,
+    pacer: spyPacer(),
+    storage,
+    keywords: ["护肤"],
+    categoryTags: ["企业客户"],
+    autoUploadCrm: true,
+    useModel: false,
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    onProgress: (event) => progress.push(event),
+    crm: {
+      uploadFn: async () => ({
+        ok: false,
+        code: "http_error",
+        message: "后半失败",
+        syncedIndices: [0],
+        items: [{ index: 0, crmLeadId: "crm-partial", action: "created" }],
+      }),
+    },
+  });
+  assert.equal(report.ok, true);
+  assert.ok(report.leads.length > 0);
+  assert.equal(report.leads[0].crmLeadId, "crm-partial");
+  assert.ok(report.leads[0].crmSyncedAt);
+  assert.equal(report.crmUpload.code, "http_error");
+  assert.ok(report.warnings.some(warning => warning === "自动上传 CRM 失败：后半失败"));
+  assert.equal((await loadLastXhsReport(storage)).crmUpload.code, "http_error");
+  assert.match(progress.at(-1).message, /自动上传 CRM 失败：后半失败/);
+
+  const empty = harness(GOOD_WORLD());
+  const none = await runXhsLeadDiscovery({
+    ...empty.opts,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤"],
+    autoUploadCrm: true,
+    useModel: false,
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    crm: {
+      uploadFn: async () => ({ ok: false, code: "no_valuable_leads", message: "没有可上传的有价值用户。" }),
+    },
+  });
+  assert.equal(none.ok, true);
+  assert.ok(none.leads.length > 0);
+  assert.equal(none.leads[0].crmSyncedAt, undefined);
+  assert.equal(none.crmUpload.code, "no_valuable_leads");
+  assert.ok(none.warnings.some(warning => warning === "没有可自动上传到 CRM 的有价值用户。"));
+
+  const thrown = harness(GOOD_WORLD());
+  const crashed = await runXhsLeadDiscovery({
+    ...thrown.opts,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤"],
+    autoUploadCrm: true,
+    useModel: false,
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    crm: { uploadFn: async () => { throw new Error("网关超时"); } },
+  });
+  assert.equal(crashed.ok, true);
+  assert.ok(crashed.leads.length > 0);
+  assert.equal(crashed.crmUpload.code, "upload_error");
+  assert.ok(crashed.warnings.some(warning => warning.includes("网关超时")));
+});
+
+await test("runXhsLeadDiscovery: XhsHalt 不触发自动上传", async () => {
+  const world = GOOD_WORLD();
+  world.search.护肤.risk = CAPTCHA;
+  const { opts } = harness(world);
+  const progress = [];
+  let uploads = 0;
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤"],
+    categoryTags: ["企业客户"],
+    autoUploadCrm: true,
+    useModel: false,
+    onProgress: (event) => progress.push(event),
+    crm: {
+      uploadFn: async () => {
+        uploads += 1;
+        return { ok: true, created: 1, syncedIndices: [0], items: [{ index: 0, crmLeadId: "crm-halt", action: "created" }] };
+      },
+    },
+  });
+  assert.equal(report.ok, false);
+  assert.equal(report.summary.halted, true);
+  assert.equal(report.riskSignal.kind, "captcha");
+  assert.equal(uploads, 0);
+  assert.equal(report.crmUpload, undefined);
+  assert.equal(progress.some(item => item.stage === "crm_upload"), false);
+  assert.equal(progress.some(item => item.stage === "done"), false);
+});
+
+await test("reanalyzeXhsReport 保留分类标签并重算线索标签", async () => {
+  const storage = chromeStorage();
+  const next = await reanalyzeXhsReport({
+    report: {
+      platform: "xiaohongshu",
+      keywords: ["护肤"],
+      categoryTags: ["防晒"],
+      autoTagKeywords: true,
+      appliedTags: ["旧标签"],
+      leads: [{
+        userId: "userAAAA1",
+        nickname: "小王",
+        role: "commenter",
+        intentScore: 40,
+        tier: "medium",
+        sourceNoteId: "n1",
+        commentExcerpt: "多少钱",
+        searchKeyword: "敏感肌",
+        matchedTopic: "防晒",
+      }],
+      details: [{
+        noteId: "n1",
+        title: "防晒",
+        content: "正文",
+        searchKeyword: "敏感肌",
+        url: `${XHS_ORIGIN}/explore/n1?xsec_token=TOK`,
+        comments: [{ text: "多少钱", userId: "userAAAA1", nickname: "小王" }],
+      }],
+      summary: { totalLeads: 1 },
+      warnings: [],
+    },
+    marketingGoal: "找防晒购买意向",
+    storage,
+    complete: async () => JSON.stringify({
+      noteInsights: [{ noteId: "n1", relevanceScore: 77, category: "需求", summary: "有询价", worthReading: true }],
+      leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", recommendedChannel: "comment_reply", suggestedAngle: "对比" }],
+      marketInsight: { overview: "价格敏感", topPainPoints: ["价格"], recommendedKeywords: ["平价防晒"] },
+    }),
+  });
+  assert.deepEqual(next.categoryTags, ["防晒"]);
+  assert.equal(next.autoTagKeywords, true);
+  assert.deepEqual(next.appliedTags, ["防晒", "护肤"]);
+  assert.equal(next.leads[0].searchKeyword, "敏感肌");
+  assert.ok(next.leads[0].tags.includes("防晒"));
+  assert.ok(next.leads[0].tags.includes("护肤"));
+  assert.ok(next.leads[0].tags.includes("敏感肌"));
+  assert.equal(next.leads[0].tier, "high");
+  assert.deepEqual((await loadLastXhsReport(storage)).appliedTags, ["防晒", "护肤"]);
+});
+
+await test("runXhsLeadDiscovery 在 autoUploadCrm 被中断时抛出 AbortError 并保留已分析线索与部分同步状态", async () => {
+  for (const mode of ["return_aborted", "throw_abort"]) {
+    const controller = new AbortController();
+    const { opts } = harness(GOOD_WORLD());
+    const storage = chromeStorage();
+    const progress = [];
+    let err;
+    try {
+      await runXhsLeadDiscovery({
+        ...opts,
+        signal: controller.signal,
+        pacer: spyPacer(),
+        storage,
+        keywords: ["护肤"],
+        categoryTags: ["企业客户"],
+        autoUploadCrm: true,
+        useModel: true,
+        criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+        complete: async () => JSON.stringify({
+          noteInsights: [{ noteId: "n1", relevanceScore: 88, category: "痛点", summary: "有购买意向", worthReading: true }],
+          leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 93, tier: "high", buyerStage: "决策", painPoint: "敏感肌", matchReason: "询价", recommendedChannel: "comment_reply", suggestedAngle: "推荐" }],
+          marketInsight: { overview: "需求明确", topPainPoints: ["敏感肌"], recommendedKeywords: ["敏感肌"] },
+        }),
+        onProgress: (event) => progress.push(event),
+        crm: {
+          uploadFn: async (input) => {
+            const index = input.report.leads.findIndex(lead => lead.userId === "userAAAA1");
+            controller.abort();
+            if (mode === "throw_abort") {
+              const abortErr = new Error("aborted");
+              abortErr.name = "AbortError";
+              throw abortErr;
+            }
+            return {
+              ok: false,
+              code: "aborted",
+              message: "上传已取消。",
+              syncedIndices: [index],
+              items: [{ index, userId: "userAAAA1", crmLeadId: "crm-partial-1", action: "created", crmTags: ["企业客户", "护肤"] }],
+            };
+          },
+        },
+      });
+    } catch (caught) {
+      err = caught;
+    }
+    assert.equal(err?.name, "AbortError", `${mode} should reject with AbortError`);
+    assert.ok(err.partialReport, `${mode} should attach partialReport`);
+    const targetLead = err.partialReport.leads.find(lead => lead.userId === "userAAAA1");
+    assert.ok(targetLead, `${mode} should keep userAAAA1 in partialReport.leads`);
+    assert.equal(targetLead.tier, "high", `${mode} should preserve AI-analyzed tier`);
+    assert.equal(targetLead.painPoint, "敏感肌", `${mode} should preserve AI-analyzed painPoint`);
+    assert.deepEqual(err.partialReport.appliedTags, ["企业客户", "护肤"]);
+    assert.equal(progress.some(item => item.stage === "done"), false);
+    if (mode === "return_aborted") {
+      assert.equal(err.partialReport.crmUpload?.code, "aborted");
+      assert.equal(targetLead.crmLeadId, "crm-partial-1");
+      assert.equal(err.partialReport.warnings.some(w => w.includes("自动上传 CRM 失败")), false);
+    }
+  }
+});
+
 console.log(`\n${passed} tests passed`);
