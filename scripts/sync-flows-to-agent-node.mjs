@@ -340,6 +340,16 @@ export function parseSyncCli(argv) {
         options.onlyFlows = takeArg(argv, i + 1, arg).split(",").map((item) => item.trim()).filter(Boolean);
         i += 1;
         break;
+      case "--exclude-flows":
+        options.excludeFlows = takeArg(argv, i + 1, arg).split(",").map((item) => item.trim()).filter(Boolean);
+        i += 1;
+        break;
+      case "--cross-border-only":
+        options.crossBorderOnly = true;
+        break;
+      case "--shell-only":
+        options.shellOnly = true;
+        break;
       case "--version":
         options.version = takeArg(argv, i + 1, arg);
         i += 1;
@@ -425,6 +435,13 @@ function normalizeOptions(options = {}) {
     : (Array.isArray(options.onlyFlows) ? options.onlyFlows : String(options.onlyFlows).split(","))
       .map((item) => String(item).trim())
       .filter(Boolean);
+  const excludeFlows = options.excludeFlows == null
+    ? []
+    : (Array.isArray(options.excludeFlows) ? options.excludeFlows : String(options.excludeFlows).split(","))
+      .map((item) => String(item).trim())
+      .filter(Boolean);
+  const crossBorderOnly = Boolean(options.crossBorderOnly);
+  const shellOnly = Boolean(options.shellOnly);
   const grantScopes = (options.grantScopes || []).map((scope) => (
     typeof scope === "string" ? parseGrantScope(scope) : scope
   ));
@@ -456,6 +473,9 @@ function normalizeOptions(options = {}) {
     industryCode,
     xhsParamsCap,
     onlyFlows,
+    excludeFlows,
+    crossBorderOnly,
+    shellOnly,
     grantScopes,
     dryRun: Boolean(options.dryRun),
     insecure: Boolean(options.insecure),
@@ -467,19 +487,33 @@ function normalizeOptions(options = {}) {
   };
 }
 
-function selectFlows(all, onlyFlows) {
-  if (!onlyFlows || onlyFlows.length === 0) return all;
+function selectFlows(all, { onlyFlows, excludeFlows = [], crossBorderOnly = false, shellOnly = false } = {}) {
+  if (shellOnly) return [];
   const byId = new Map(all.map((flow) => [flow.flowId, flow]));
-  const selected = [];
-  const seen = new Set();
-  for (const flowId of onlyFlows) {
-    if (seen.has(flowId)) continue;
-    seen.add(flowId);
-    const flow = byId.get(flowId);
-    if (!flow) fail(`未知工作流: ${flowId}`);
-    selected.push(flow);
+  let selected;
+  if (!onlyFlows || onlyFlows.length === 0) {
+    selected = all.slice();
+  } else {
+    selected = [];
+    const seen = new Set();
+    for (const flowId of onlyFlows) {
+      if (seen.has(flowId)) continue;
+      seen.add(flowId);
+      const flow = byId.get(flowId);
+      if (!flow) fail(`未知工作流: ${flowId}`);
+      selected.push(flow);
+    }
   }
-  return selected;
+  const excluded = new Set(excludeFlows);
+  for (const flowId of excluded) {
+    if (!byId.has(flowId)) fail(`未知排除工作流: ${flowId}`);
+  }
+  if (crossBorderOnly) {
+    for (const flow of all) {
+      if (flow.platform === "xiaohongshu") excluded.add(flow.flowId);
+    }
+  }
+  return selected.filter((flow) => !excluded.has(flow.flowId));
 }
 
 function isCgwEnvelopeFailure(json) {
@@ -783,7 +817,12 @@ function plannedEntry(flow, version) {
 export async function syncFlowsToAgentNode(rawOptions = {}) {
   const options = normalizeOptions(rawOptions);
   const all = collectAllPagelensFlows();
-  const selected = selectFlows(all, options.onlyFlows);
+  const selected = selectFlows(all, {
+    onlyFlows: options.onlyFlows,
+    excludeFlows: options.excludeFlows,
+    crossBorderOnly: options.crossBorderOnly,
+    shellOnly: options.shellOnly,
+  });
   if (options.dryRun) {
     const shellMeta = await loadShellMeta(options.registerShell);
     return {
@@ -802,7 +841,7 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
   const client = await createClient(options);
   try {
     const shellMeta = await loadShellMeta(options.registerShell);
-    const existingRows = await client.request("GET", "/api/ops/pagelens-flows");
+    const existingRows = selected.length ? await client.request("GET", "/api/ops/pagelens-flows") : [];
     const existing = new Map();
     for (const row of existingRows || []) {
       const flowId = String(row?.flowId || row?.flow_id || "").trim();
@@ -948,6 +987,9 @@ export const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-ur
   --industry-code <code:6>     行业码，写入 x-industry-code（1-8 位数字）
   --insecure                   跳过自签 TLS 证书校验
   --only-flows a,b             只同步列出的 flowId
+  --exclude-flows a,b          排除指定 flowId（例如 --exclude-flows xhs-lead-discovery）
+  --cross-border-only          仅同步 18 个跨境相关工作流，自动排除小红书（xhs-lead-discovery）
+  --shell-only                 仅上传并登记 ZIP 壳，不同步任何工作流
   --version 1.0.0              声明式版本，默认 1.0.0
   --shell-min-version 0.12.0   声明式发布要求的最低壳版本，默认 0.12.0
   --min-required-version <semver>

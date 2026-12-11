@@ -778,3 +778,72 @@ test("CGW -702 登录失效时立即报错", async (t) => {
   );
   assert.equal(mock.state.counts.createFlow, 0);
 });
+
+test("--cross-border-only 排除小红书工作流且 --exclude-flows 支持按 ID 排除", async (t) => {
+  const mock = await startOpsMock();
+  t.after(() => mock.close());
+
+  const cbSummary = await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    crossBorderOnly: true,
+    dryRun: true,
+  });
+  const cbFlowIds = cbSummary.synced.map((item) => item.flowId);
+  assert.equal(cbFlowIds.includes("xhs-lead-discovery"), false);
+  assert.equal(cbFlowIds.includes("temu-product-listing"), true);
+  assert.equal(cbFlowIds.includes("daily-operations"), true);
+  assert.equal(cbFlowIds.length, cbSummary.totalFlows - 1);
+
+  const exSummary = await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    crossBorderOnly: true,
+    excludeFlows: ["tiktok-mx-draft", "shein-product-listing"],
+    dryRun: true,
+  });
+  const exFlowIds = exSummary.synced.map((item) => item.flowId);
+  assert.equal(exFlowIds.includes("xhs-lead-discovery"), false);
+  assert.equal(exFlowIds.includes("tiktok-mx-draft"), false);
+  assert.equal(exFlowIds.includes("shein-product-listing"), false);
+  assert.equal(exFlowIds.length, cbFlowIds.length - 2);
+});
+
+test("--shell-only 仅上传并登记插件壳，不触发任何工作流创建或发布", async (t) => {
+  const mock = await startOpsMock();
+  t.after(() => mock.close());
+
+  const tmpDir = await mkdtemp(join(tmpdir(), "pagelens-shell-only-"));
+  t.after(() => rm(tmpDir, { recursive: true, force: true }));
+  const bytes = Buffer.from("PK\x03\x04shell-only-merchant-zip", "utf8");
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  const zipPath = join(tmpDir, "pagelens-cross-border-prod-0.14.0.zip");
+  const metaPath = join(tmpDir, "release-meta-merchant.json");
+  await writeFile(zipPath, bytes);
+  await writeFile(metaPath, JSON.stringify({
+    channel: "prod",
+    extensionId: "eefdmdhlmahmofbofopmkaagpjmilafj",
+    shellVersion: "0.14.0",
+    minRequiredVersion: "0.12.0",
+    zipSha256: sha256,
+    sizeBytes: bytes.length,
+  }));
+
+  const summary = await syncFlowsToAgentNode({
+    baseUrl: mock.url,
+    token: "tok",
+    shellOnly: true,
+    uploadZip: zipPath,
+    registerShell: metaPath,
+  });
+  assert.equal(summary.synced.length, 0);
+  assert.equal(mock.state.counts.createFlow, 0);
+  assert.equal(mock.state.counts.createRelease, 0);
+  assert.equal(mock.state.counts.upload, 1);
+  assert.equal(mock.state.counts.shell, 1);
+  assert.equal(summary.shell.registered, true);
+  assert.equal(summary.shell.uploaded, true);
+  assert.equal(summary.shell.extensionId, "eefdmdhlmahmofbofopmkaagpjmilafj");
+  assert.equal(summary.shell.version, "0.14.0");
+  assert.equal(summary.shell.downloadUrl, `/api/pagelens/flows/shells/${sha256}.zip`);
+});

@@ -728,11 +728,23 @@ export async function buildEnterpriseZip({
       ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       const bundleBytes = zipStore(bundleEntries);
       const bundlePath = join(output, bundleFileName);
+      const bundleSha256 = createHash("sha256").update(bundleBytes).digest("hex");
+      const bundleMetaPath = join(output, "release-meta-merchant.json");
+      const bundleMeta = releaseMetaDocument({
+        channel: packChannel,
+        extensionId,
+        fileName: bundleFileName,
+        version,
+        zipSha256: bundleSha256,
+        sizeBytes: bundleBytes.length,
+      });
       writeFileSync(bundlePath, bundleBytes);
+      writeFileSync(bundleMetaPath, stableStringify(bundleMeta));
       merchantBundleInfo = {
         merchantBundlePath: bundlePath,
+        merchantBundleMetaPath: bundleMetaPath,
         merchantBundleFileName: bundleFileName,
-        merchantBundleSha256: createHash("sha256").update(bundleBytes).digest("hex"),
+        merchantBundleSha256: bundleSha256,
         merchantBundleSizeBytes: bundleBytes.length,
       };
     }
@@ -851,6 +863,7 @@ async function main() {
   console.log(`${result.zipPath}`);
   if (result.merchantBundlePath) {
     console.log(`merchantBundle=${result.merchantBundlePath}`);
+    console.log(`merchantBundleMeta=${result.merchantBundleMetaPath}`);
     console.log(`merchantBundleSha256=${result.merchantBundleSha256}`);
     console.log(`merchantBundleSizeBytes=${result.merchantBundleSizeBytes}`);
   }

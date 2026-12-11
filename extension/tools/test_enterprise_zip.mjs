@@ -897,6 +897,15 @@ test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt�
     const nestedProfile = JSON.parse(entry(bundleEntries, "PageLens-Extension/ui-profile.json").data.toString("utf8"));
     assert.equal(nestedProfile.profile, "merchant");
     execFileSync("unzip", ["-tqq", built.merchantBundlePath], { stdio: "pipe" });
+
+    assert.ok(built.merchantBundleMetaPath);
+    const merchantMeta = JSON.parse(readFileSync(built.merchantBundleMetaPath, "utf8"));
+    assert.equal(merchantMeta.fileName, "pagelens-cross-border-prod-0.14.0.zip");
+    assert.equal(merchantMeta.zipSha256, built.merchantBundleSha256);
+    assert.equal(merchantMeta.sizeBytes, bundleBytes.length);
+    assert.equal(merchantMeta.extensionId, built.extensionId);
+    assert.equal(merchantMeta.shellVersion, "0.14.0");
+    assert.equal(merchantMeta.channel, "prod");
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
