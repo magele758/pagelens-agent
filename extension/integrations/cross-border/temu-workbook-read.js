@@ -4,6 +4,7 @@ import {
 } from '../../flows/temu/hosted/pricing/online.js';
 
 const maxReceiptBytes = 144 * 1024;
+const maxEmbeddedImageReceiptBytes = 512 * 1024;
 const maxRawBytes = 2 * 1024 * 1024;
 const limits = { sheets: 100, cells: 3_000_000, textUnits: maxRawBytes };
 const sourceIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
@@ -12,12 +13,12 @@ const sheetName = value => typeof value === 'string' && value.trim() && value.le
   !/[\u0000-\u001f\u007f]/u.test(value);
 const needsReview = message => ({ status: 'needs_review', message });
 const encoder = new TextEncoder();
-const withinReceiptLimit = result => encoder.encode(JSON.stringify(result)).byteLength <= maxReceiptBytes;
+const withinReceiptLimit = (result, limit = maxReceiptBytes) => encoder.encode(JSON.stringify(result)).byteLength <= limit;
 
-async function compressedWorkbook(bytes) {
+async function compressedWorkbook(bytes, limit = maxReceiptBytes) {
   const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('gzip'));
   const compressed = new Uint8Array(await new Response(stream).arrayBuffer());
-  if (compressed.byteLength > Math.floor(maxReceiptBytes * 3 / 4)) return null;
+  if (compressed.byteLength > Math.floor(limit * 3 / 4)) return null;
   let binary = '';
   for (let offset = 0; offset < compressed.length; offset += 32_768)
     binary += String.fromCharCode(...compressed.subarray(offset, offset + 32_768));
@@ -42,6 +43,10 @@ function safeImageUrl(value) {
   } catch { return undefined; }
 }
 
+const safeDataImageUrl = value =>
+  typeof value === 'string' && value.length <= 60_000 &&
+  /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]{16,}$/u.test(value) ? value : undefined;
+
 function observedImageCells(rows, formulas, images) {
   const result = {};
   for (const [position, formula] of Object.entries(formulas ?? {})) {
@@ -58,12 +63,15 @@ function observedImageCells(rows, formulas, images) {
     if (!/^\d{1,7},\d{1,5}$/u.test(position) || !entry || typeof entry !== 'object') continue;
     const [row, col] = position.split(',').map(Number);
     const url = safeImageUrl(entry.url);
-    if (!url) continue;
+    const dataUrl = safeDataImageUrl(entry.dataUrl);
+    if (!url && !dataUrl) continue;
     const addr = cellAddress(row, col);
     const prev = result[addr];
     const identifier = typeof entry.identifier === 'string' && /^[A-Za-z0-9_-]{1,120}$/u.test(entry.identifier)
       ? entry.identifier : prev?.identifier;
-    result[addr] = { kind: prev?.kind || 'link', url, ...(identifier && { identifier }) };
+    result[addr] = url
+      ? { kind: prev?.kind || 'link', url, ...(identifier && { identifier }) }
+      : { kind: 'embedded', dataUrl, ...(identifier && { identifier }) };
   }
   return result;
 }
@@ -114,13 +122,15 @@ export async function executeTemuWorkbookRead(input, { approved, signal, reportP
   if (sheet !== undefined && (sheets.length !== 1 || sheets[0].name !== sheet)) return needsReview(tencentSheetUnavailableError);
   const scope = { platform, shopId, sourceId, capturedAt: new Date(now()).toISOString(), source: { kind: isFeishu ? 'feishu' : 'tencent', url } };
   const completed = { status: 'completed', message: `已读取 ${sheets.length} 张${isFeishu ? '飞书' : '腾讯'}工作表。` };
+  const hasEmbeddedData = sheets.some(s => Object.values(s.imageCells || {}).some(img => Boolean(img?.dataUrl)));
+  const receiptLimit = hasEmbeddedData ? maxEmbeddedImageReceiptBytes : maxReceiptBytes;
   const bytes = encoder.encode(JSON.stringify(sheets));
   if (bytes.byteLength > maxRawBytes) return needsReview(tencentSheetLimitError);
   const result = { ...completed, data: { ...scope, sheets } };
-  if (withinReceiptLimit(result)) return result;
-  const compressedSheets = await compressedWorkbook(bytes).catch(() => null);
+  if (withinReceiptLimit(result, maxReceiptBytes)) return result;
+  const compressedSheets = await compressedWorkbook(bytes, receiptLimit).catch(() => null);
   signal?.throwIfAborted();
   if (!compressedSheets) return needsReview(tencentSheetLimitError);
   const packed = { ...completed, data: { ...scope, compression: 'gzip-base64', compressedSheets } };
-  return withinReceiptLimit(packed) ? packed : needsReview(tencentSheetLimitError);
+  return withinReceiptLimit(packed, receiptLimit) ? packed : needsReview(tencentSheetLimitError);
 }

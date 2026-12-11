@@ -4,7 +4,7 @@ export const tencentSheetLimitError = "工作簿超出在线读取范围，请�
 export const tencentSheetUnavailableError = "未在当前在线表格中找到唯一匹配的工作表，请核对原始页签名称。";
 export class TencentWorkbookReadError extends Error {}
 const tencentSheetUrl = /^https:\/\/docs\.qq\.com\/sheet\/[A-Za-z0-9_-]{8,96}(?:\?tab=[A-Za-z0-9_-]{1,64})?$/u;
-const feishuSheetUrl = /^https:\/\/[a-z0-9-]+\.feishu\.cn\/sheets\/[A-Za-z0-9_-]{8,96}(?:\?sheet=[A-Za-z0-9_-]{1,64})?$/u;
+const feishuSheetUrl = /^https:\/\/[a-z0-9-]+\.feishu\.cn\/sheets\/[A-Za-z0-9_-]{8,96}(?:\?[^\s#]{1,256})?$/u;
 export const isTencentSheetUrl = input => typeof input === "string" && input === input.trim() && tencentSheetUrl.test(input);
 export const isFeishuSheetUrl = input => typeof input === "string" && input === input.trim() && feishuSheetUrl.test(input);
 export const isOnlineSheetUrl = input => isTencentSheetUrl(input) || isFeishuSheetUrl(input);
@@ -252,11 +252,11 @@ async function openWorkbookWindow(api, url, signal) {
   return { id: tab.id, close: () => api.tabs.remove(tab.id) };
 }
 
-async function workbookStage(signal, message, operation) {
+async function workbookStage(signal, message, operation, timeoutMs = 45_000) {
   signal?.throwIfAborted();
   const timeout = new AbortController();
   const stageSignal = signal ? AbortSignal.any([signal, timeout.signal]) : timeout.signal;
-  const timer = setTimeout(() => timeout.abort(new TencentWorkbookReadError(message)), 45_000);
+  const timer = setTimeout(() => timeout.abort(new TencentWorkbookReadError(message)), timeoutMs);
   let onAbort;
   const stop = new Promise((_, reject) => {
     onAbort = () => reject(stageSignal.reason);
@@ -344,7 +344,9 @@ async function readWorkbookByWorksheet(url, { api, key, signal, sheet, limits, r
 
 // Executed in the Feishu Sheets tab. Reads all sheets via same-origin export XLSX or v2/v3 sheet APIs.
 async function readRenderedFeishuWorkbook(token, limits, requestedSheet) {
-  const csrf = document.cookie.match(/(?:^|;\s*)_csrf_token=([^;]+)/)?.[1] || "";
+  const rawCsrf = document.cookie.match(/(?:^|;\s*)_csrf_token=([^;]+)/)?.[1] || "";
+  let csrf = rawCsrf;
+  try { csrf = decodeURIComponent(rawCsrf); } catch { /* keep raw */ }
   const headers = { ...(csrf && { "x-csrftoken": csrf }) };
   const safeUrl = candidate => {
     if (typeof candidate !== "string") return "";
@@ -382,19 +384,54 @@ async function readRenderedFeishuWorkbook(token, limits, requestedSheet) {
       entries.set(name, { method, compSize, localOffset });
       p += 46 + nameLen + extraLen + commentLen;
     }
-    const readEntryText = async name => {
+    const readEntryBytes = async name => {
       const e = entries.get(name);
-      if (!e) return "";
+      if (!e) return null;
       const lNameLen = view.getUint16(e.localOffset + 26, true);
       const lExtraLen = view.getUint16(e.localOffset + 28, true);
       const start = e.localOffset + 30 + lNameLen + lExtraLen;
       const slice = bytes.subarray(start, start + e.compSize);
-      if (e.method === 0) return dec.decode(slice);
+      if (e.method === 0) return slice;
       if (e.method === 8 && typeof DecompressionStream === "function") {
         const inflated = await new Response(new Blob([slice]).stream().pipeThrough(new DecompressionStream("deflate-raw"))).arrayBuffer();
-        return dec.decode(inflated);
+        return new Uint8Array(inflated);
       }
-      return "";
+      return null;
+    };
+    const readEntryText = async name => {
+      const raw = await readEntryBytes(name);
+      return raw ? dec.decode(raw) : "";
+    };
+    const mediaThumbCache = new Map();
+    const compressMediaToDataUrl = async mediaPath => {
+      if (mediaThumbCache.has(mediaPath)) return mediaThumbCache.get(mediaPath);
+      if (mediaThumbCache.size >= 24) return "";
+      let out = "";
+      try {
+        const raw = await readEntryBytes(mediaPath);
+        if (raw && raw.byteLength > 0 && raw.byteLength <= 8 * 1024 * 1024 && typeof createImageBitmap === "function") {
+          const mime = /\.png$/iu.test(mediaPath) ? "image/png" : /\.webp$/iu.test(mediaPath) ? "image/webp" : "image/jpeg";
+          const bmp = await createImageBitmap(new Blob([raw], { type: mime }));
+          const maxDim = 360;
+          const scale = Math.min(1, maxDim / Math.max(bmp.width || 1, bmp.height || 1));
+          const w = Math.max(1, Math.round((bmp.width || 1) * scale));
+          const h = Math.max(1, Math.round((bmp.height || 1) * scale));
+          const canvas = document.createElement("canvas");
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext("2d");
+          if (ctx) {
+            ctx.fillStyle = "#ffffff";
+            ctx.fillRect(0, 0, w, h);
+            ctx.drawImage(bmp, 0, 0, w, h);
+            const candidate = canvas.toDataURL("image/jpeg", 0.72);
+            if (candidate.startsWith("data:image/jpeg;base64,") && candidate.length <= 45_000) out = candidate;
+          }
+          bmp.close?.();
+        }
+      } catch { /* keep empty on decode error */ }
+      mediaThumbCache.set(mediaPath, out);
+      return out;
     };
     const parser = new DOMParser();
     const sharedStrings = [];
@@ -436,6 +473,7 @@ async function readRenderedFeishuWorkbook(token, limits, requestedSheet) {
       const doc = parser.parseFromString(xml, "application/xml");
       const rows = [];
       const formulas = {};
+      const images = {};
       for (const rowEl of doc.getElementsByTagName("row")) {
         const rNum = Number(rowEl.getAttribute("r")) - 1;
         if (!Number.isInteger(rNum) || rNum < 0) continue;
@@ -462,47 +500,128 @@ async function readRenderedFeishuWorkbook(token, limits, requestedSheet) {
         }
         if (arr.length) rows[rNum] = Array.from(arr, v => v ?? null);
       }
-      outSheets.push({ name, rows: Array.from(rows, row => row || []), formulas, formats: {} });
+      // Also record embedded drawing image anchors (xl/drawings/drawing*.xml) so image cells are detected.
+      try {
+        const sheetDir = target.includes("/") ? target.slice(0, target.lastIndexOf("/") + 1) : "";
+        const sheetBase = target.includes("/") ? target.slice(target.lastIndexOf("/") + 1) : target;
+        const sheetRelsXml = await readEntryText(`${sheetDir}_rels/${sheetBase}.rels`);
+        if (sheetRelsXml) {
+          const srDoc = parser.parseFromString(sheetRelsXml, "application/xml");
+          for (const rel of srDoc.getElementsByTagName("Relationship")) {
+            const relType = rel.getAttribute("Type") || "";
+            const relTarget = rel.getAttribute("Target") || "";
+            if (!/\/drawing$/iu.test(relType) || !relTarget) continue;
+            const drawPath = relTarget.startsWith("/") ? relTarget.slice(1)
+              : relTarget.startsWith("../") ? "xl/" + relTarget.replace(/^(?:\.\.\/)+/, "")
+              : (sheetDir + relTarget);
+            const drawXml = await readEntryText(drawPath);
+            if (!drawXml) continue;
+            const drawDir = drawPath.includes("/") ? drawPath.slice(0, drawPath.lastIndexOf("/") + 1) : "";
+            const drawBase = drawPath.includes("/") ? drawPath.slice(drawPath.lastIndexOf("/") + 1) : drawPath;
+            const drawRelsXml = await readEntryText(`${drawDir}_rels/${drawBase}.rels`);
+            const mediaByRid = new Map();
+            if (drawRelsXml) {
+              const drDoc = parser.parseFromString(drawRelsXml, "application/xml");
+              for (const drel of drDoc.getElementsByTagName("Relationship")) {
+                const did = drel.getAttribute("Id");
+                const dt = drel.getAttribute("Target") || "";
+                if (did && dt) {
+                  const fullMediaPath = dt.startsWith("/") ? dt.slice(1)
+                    : dt.startsWith("../") ? "xl/" + dt.replace(/^(?:\.\.\/)+/, "")
+                    : (drawDir + dt);
+                  mediaByRid.set(did, {
+                    tag: dt.replace(/^.*\//, "").replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 80),
+                    path: fullMediaPath,
+                  });
+                }
+              }
+            }
+            const dDoc = parser.parseFromString(drawXml, "application/xml");
+            const anchors = [
+              ...dDoc.getElementsByTagNameNS("*", "twoCellAnchor"),
+              ...dDoc.getElementsByTagNameNS("*", "oneCellAnchor"),
+            ];
+            for (const anchor of anchors) {
+              const fromEl = anchor.getElementsByTagNameNS("*", "from")[0];
+              const rowEl = fromEl?.getElementsByTagNameNS("*", "row")[0];
+              const colEl = fromEl?.getElementsByTagNameNS("*", "col")[0];
+              const blipEl = anchor.getElementsByTagNameNS("*", "blip")[0];
+              const embedId = blipEl?.getAttribute("r:embed") || blipEl?.getAttributeNS("http://schemas.openxmlformats.org/officeDocument/2006/relationships", "embed") || "";
+              const rIdx = Number(rowEl?.textContent);
+              const cIdx = Number(colEl?.textContent);
+              const mediaInfo = mediaByRid.get(embedId);
+              const mediaTag = mediaInfo?.tag || embedId.replace(/[^A-Za-z0-9_-]/g, "_");
+              if (Number.isInteger(rIdx) && rIdx >= 0 && Number.isInteger(cIdx) && cIdx >= 0 && mediaTag) {
+                const addrKey = rIdx + "," + cIdx;
+                const dataUrl = mediaInfo?.path ? await compressMediaToDataUrl(mediaInfo.path) : "";
+                if (dataUrl) {
+                  images[addrKey] = { identifier: mediaTag, dataUrl };
+                } else if (!formulas[addrKey]) {
+                  formulas[addrKey] = `=DISPIMG("${mediaTag}",1)`;
+                }
+                if (!rows[rIdx]) rows[rIdx] = [];
+                if (rows[rIdx].length <= cIdx) {
+                  for (let k = rows[rIdx].length; k <= cIdx; k++) rows[rIdx][k] = null;
+                }
+              }
+            }
+          }
+        }
+      } catch { /* Drawing anchor extraction is best-effort. */ }
+      outSheets.push({ name, rows: Array.from(rows, row => row || []), formulas, formats: {}, ...(Object.keys(images).length ? { images } : {}) });
     }
     return outSheets.length ? { sheets: outSheets } : null;
   }
 
   // Strategy 1: Feishu same-origin XLSX export API (complete multi-sheet fidelity).
   try {
-    const createRes = await fetch("/space/api/export/create", {
-      method: "POST",
-      credentials: "same-origin",
-      headers: { "content-type": "application/json", ...headers },
-      body: JSON.stringify({ token, type: "sheet", file_extension: "xlsx", need_comment: false }),
-    });
-    if (createRes.ok) {
-      const created = await createRes.json();
-      const ticket = created?.data?.ticket;
-      if (ticket) {
-        let fileToken = "";
-        for (let attempt = 0; attempt < 30; attempt++) {
-          await new Promise(r => setTimeout(r, 700));
-          const pollRes = await fetch(`/space/api/export/result/${encodeURIComponent(ticket)}?token=${encodeURIComponent(token)}&type=sheet`, {
-            credentials: "same-origin", headers,
-          });
-          if (!pollRes.ok) break;
-          const polled = await pollRes.json();
-          const st = polled?.data?.result?.job_status;
-          if (st === 0 && polled?.data?.result?.file_token) {
-            fileToken = polled.data.result.file_token;
-            break;
-          }
-          if (st !== undefined && st !== 1 && st !== 2) break;
+    let ticket = "";
+    for (const payload of [
+      { token, type: "sheet", file_extension: "xlsx", event_source: 1 },
+      { token, type: "sheet", file_extension: "xlsx" },
+    ]) {
+      const createRes = await fetch("/space/api/export/create", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "content-type": "application/json", ...headers },
+        body: JSON.stringify(payload),
+      });
+      if (!createRes.ok) continue;
+      const created = await createRes.json().catch(() => null);
+      if (created?.data?.ticket) {
+        ticket = created.data.ticket;
+        break;
+      }
+    }
+    if (ticket) {
+      let fileToken = "";
+      for (let attempt = 0; attempt < 45; attempt++) {
+        await new Promise(r => setTimeout(r, 700));
+        const pollRes = await fetch(`/space/api/export/result/${encodeURIComponent(ticket)}?token=${encodeURIComponent(token)}&type=sheet`, {
+          credentials: "same-origin", headers,
+        });
+        if (!pollRes.ok) break;
+        const polled = await pollRes.json().catch(() => null);
+        const st = polled?.data?.result?.job_status;
+        if (st === 0 && polled?.data?.result?.file_token) {
+          fileToken = polled.data.result.file_token;
+          break;
         }
-        if (fileToken) {
-          const dlRes = await fetch(`/space/api/box/stream/download/all/${encodeURIComponent(fileToken)}`, {
-            credentials: "same-origin", headers,
-          });
-          if (dlRes.ok) {
-            const buf = await dlRes.arrayBuffer();
-            const parsed = await parseXlsxBytes(buf);
-            if (parsed?.sheets?.length) return parsed;
-          }
+        if (st !== undefined && st !== 1 && st !== 2) break;
+      }
+      if (fileToken) {
+        let dlRes = await fetch(`/space/api/box/stream/download/all/${encodeURIComponent(fileToken)}`, {
+          credentials: "same-origin", headers,
+        }).catch(() => null);
+        if (!dlRes || !dlRes.ok) {
+          dlRes = await fetch(`https://internal-api-drive-stream.feishu.cn/space/api/box/stream/download/all/${encodeURIComponent(fileToken)}/`, {
+            credentials: "include", headers,
+          }).catch(() => null);
+        }
+        if (dlRes && dlRes.ok) {
+          const buf = await dlRes.arrayBuffer();
+          const parsed = await parseXlsxBytes(buf);
+          if (parsed?.sheets?.length) return parsed;
         }
       }
     }
@@ -612,7 +731,7 @@ async function readFeishuWorkbook(url, { api, signal, sheet, limits, reportProgr
         func: readRenderedFeishuWorkbook,
         args: [token, limits ?? null, sheet ?? null],
       });
-    });
+    }, 120_000);
     signal?.throwIfAborted();
     const sheets = read?.result?.sheets;
     if (!Array.isArray(sheets) || !sheets.length) {
