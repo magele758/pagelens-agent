@@ -3,7 +3,7 @@ import { isTencentWorksheetName } from '../../flows/temu/hosted/pricing/online.j
 export const PLATFORM_ACCOUNT_MESSAGE = 'pl.crossBorder.platform-accounts';
 const PLATFORM_SCOPE_MESSAGE = 'pl.crossBorder.platform-account-scope';
 const WORKBENCH_PATH = '/ai-shop-cross-country';
-const WORKBENCH_ORIGIN = 'https://allinone.uban360.com';
+const WORKBENCH_ORIGINS = new Set(['https://allinone.uban360.com', 'https://10.2.31.12:21006']);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 const EDITION = '0-6';
 
@@ -50,7 +50,7 @@ function isLocalPage(page) {
 export function isWorkbenchPage(page) {
   return page && !page.username && !page.password &&
     [WORKBENCH_PATH, WORKBENCH_PATH + '/'].includes(page.pathname) &&
-    (page.origin === WORKBENCH_ORIGIN || isLocalPage(page));
+    (WORKBENCH_ORIGINS.has(page.origin) || isLocalPage(page));
 }
 
 function readWorkbenchSender(sender) {

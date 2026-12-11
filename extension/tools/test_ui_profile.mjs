@@ -23,7 +23,7 @@ test("normalizeUiProfile defaults to full and recognizes merchant", () => {
   assert.equal(merchant.profile, "merchant");
   assert.equal(merchant.isMerchant, true);
   assert.equal(merchant.gatewayBaseUrl, "https://allinone.uban360.com/aipaas-cgw/ai-agent-node");
-  assert.equal(merchant.brandName, "PageLens 跨境助手");
+  assert.equal(merchant.brandName, "跨境助手");
 });
 
 test("loadUiProfile returns full when ui-profile.json is missing and merchant when present", async () => {

@@ -55,12 +55,11 @@ html[data-ui-profile="merchant"] .merchant-conn-badge {
 }
 
 html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
-  /* Header: keep brand, connection pill, New Chat, History, Settings */
+  /* Header: keep brand, connection pill, New Chat, History, Flows, Settings */
   #btn-sidechat-header,
   #btn-debug-export,
   #btn-review,
   #btn-obsidian,
-  #btn-ptc-flow,
   #btn-open-tab,
   #window-mail,
   #btn-allow-current-site,
@@ -69,10 +68,9 @@ html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
     display: none !important;
   }
 
-  /* Chat view: hide internal developer/agent-hub/sidechat chrome */
+  /* Chat view: hide internal developer/agent-hub/sidechat chrome (keep workflow shortcuts visible) */
   #trust-bar,
   #recall-banner,
-  #workflow-shortcuts,
   #hub-online-bar,
   #hub-followup-strip,
   #delegate-tasks,
@@ -93,7 +91,6 @@ html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
   #settings-group-shortcuts,
   #flow-release-dev-form,
   #flow-release-ops-link,
-  [data-flow-release="count"],
   [data-flow-release="base"],
   [data-flow-release="device"],
   [data-flow-release="local-guide"] {

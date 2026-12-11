@@ -29,8 +29,8 @@ const EXCLUDED_FILES = new Set([
 ]);
 const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UI_PROFILES = new Set(["full", "merchant"]);
-const MERCHANT_FOLDER_NAME = "PageLens-Extension";
-const MERCHANT_BRAND_NAME = "PageLens 跨境助手";
+const MERCHANT_FOLDER_NAME = "跨境助手";
+const MERCHANT_BRAND_NAME = "跨境助手";
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DOS_TIME = 0;
 const DOS_DATE = (1 << 5) | 1;
@@ -90,7 +90,7 @@ function assertUiProfile(raw) {
   return profile;
 }
 
-function buildMerchantInstallReadme({ folderName = MERCHANT_FOLDER_NAME, version = "", workbenchUrl = "" } = {}) {
+function buildMerchantInstallReadme({ folderName = MERCHANT_FOLDER_NAME, version = "" } = {}) {
   const lines = [
     `${MERCHANT_BRAND_NAME}（v${version || "latest"}）Chrome 插件安装说明`,
     "",
@@ -101,11 +101,6 @@ function buildMerchantInstallReadme({ folderName = MERCHANT_FOLDER_NAME, version
     "   打开页面右上角的「开发者模式」开关。",
     `3. 将解压后的「${folderName}」文件夹直接拖入谷歌浏览器扩展页面即可完成安装。`,
     "4. 回到跨境工作台刷新页面，插件会自动连接，随后即可直接对话或执行自动选品/上架/核价任务。",
-    ...(workbenchUrl ? ["", `跨境工作台地址：${workbenchUrl}`] : []),
-    "",
-    "常见问题：",
-    "- 首次使用时如浏览器弹出权限提示，点击「允许」即可。",
-    `- 后续更新版本时，下载新版压缩包覆盖解压到同一个「${folderName}」文件夹，在 chrome://extensions/ 点击刷新图标即可升级。`,
     "",
   ];
   return lines.join("\r\n");
@@ -716,11 +711,10 @@ export async function buildEnterpriseZip({
     if (unpackedPath) writeUnpacked(packedFiles, unpackedPath);
     let merchantBundleInfo = {};
     if (merchantBundle) {
-      const bundleFileName = `pagelens-cross-border-${packChannel}-${version}.zip`;
+      const bundleFileName = `cross-border-helper-${packChannel}-${version}.zip`;
       const readmeText = buildMerchantInstallReadme({
         folderName: MERCHANT_FOLDER_NAME,
         version,
-        workbenchUrl: resolvedWorkbenchUrl,
       });
       const bundleEntries = [
         { name: "安装说明.txt", data: Buffer.from(readmeText, "utf8") },
@@ -823,7 +817,7 @@ function printHelp() {
   --unpacked-dir <dir>      输出与 ZIP 内容一致的解包目录
   --ui-profile <profile>    界面形态：full（默认完整版）或 merchant（客户精简版，仅保留新对话与历史）
   --workbench-url <url>     写入客户版 ui-profile.json 与安装说明的工作台地址
-  --merchant-bundle         额外打包可直接发给客户的 ZIP（含「PageLens跨境助手/」和「安装说明.txt」）
+  --merchant-bundle         额外打包可直接发给客户的 ZIP（含「跨境助手/」和「安装说明.txt」）
   --signing-key <kid=b64>   内置验签公钥，可重复；可补充 --fetch-keys 的结果
   --signing-keys <file>     公钥表 JSON
   --manifest-key <base64>   公司扩展公钥；未传时读取环境变量 PAGELENS_MANIFEST_KEY

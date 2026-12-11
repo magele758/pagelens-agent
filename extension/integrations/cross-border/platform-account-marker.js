@@ -3,6 +3,7 @@
   const workbenchPath = '/ai-shop-cross-country';
   const { origin, pathname, protocol, hostname, port } = location;
   const allowed = origin === 'https://allinone.uban360.com' ||
+    origin === 'https://10.2.31.12:21006' ||
     (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012');
   if (!allowed || ![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
 
