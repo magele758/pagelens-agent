@@ -236,6 +236,24 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   assert.equal(results.reduce((count, result) => count + result.processed, 0), 1);
   assert.equal(native.calls.filter(call => call.action === "writeText" && call.root === inbox.OUTBOX_ROOT).length, 1);
   assert.deepEqual(native.files, {}, "a finalized claim is removed from processing");
+
+  const xhsJob = { id: "xhs-shared", action: "xhs_collect_leads", keywords: ["咖啡"], autoUploadCrm: true };
+  native.files[`${xhsJob.id}.json`] = JSON.stringify(xhsJob);
+  native.calls.length = 0;
+  let collections = 0;
+  const deps = {
+    runXhsCollect: async job => {
+      assert.deepEqual(job, xhsJob);
+      collections += 1;
+      return { ok: true, platform: "xiaohongshu", crmUpload: { ok: true } };
+    },
+  };
+  const outcomes = await Promise.all([inbox.pollAgentInboxOnce(deps), competitor.pollAgentInboxOnce(deps)]);
+  assert.equal(outcomes.every(result => result.ok), true);
+  assert.equal(outcomes.reduce((count, result) => count + result.processed, 0), 1);
+  assert.equal(collections, 1, "only one worker can start a shared XHS collection");
+  assert.equal(native.calls.filter(call => call.action === "writeText" && call.root === inbox.OUTBOX_ROOT).length, 1);
+  assert.deepEqual(native.files, {});
 }
 
 {
@@ -318,6 +336,91 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
 
   const fileJob = await inbox.executeJob({ action: "wechat_fill_draft", title: "T", html: "<p>x</p>", tabUrlIncludes: "bank" }, { confirm: approve, settings }).catch((e) => e);
   assert.match(String(fileJob?.message), /不在白名单/);
+}
+
+{
+  const job = { id: "xhs-job", action: "xhs_collect_leads", request: { keywords: ["咖啡"], autoUploadCrm: false } };
+  const receipt = { ok: true, platform: "xiaohongshu", scannedNotes: 2, qualifiedNotes: 1, crmUpload: null };
+  const settings = normalizeSettings({ ...store.settings, cdpInput: true });
+  const calls = [];
+  const runXhsCollect = async (request, deps) => {
+    calls.push({ request, deps });
+    return receipt;
+  };
+  const confirm = async () => assert.fail("XHS collection should run without a page confirmation");
+
+  assert.equal(await inbox.executeJob(job, { settings, confirm, runXhsCollect }), receipt);
+  assert.equal(await inbox.executeJob(job, { confirm, runXhsCollect }), receipt);
+  assert.deepEqual(calls, [
+    { request: job, deps: { settings } },
+    { request: job, deps: { settings: normalizeSettings(store.settings) } },
+  ]);
+}
+
+{
+  const previousChrome = globalThis.chrome;
+  const previousFetch = globalThis.fetch;
+  const gateway = "https://gateway.example";
+  const state = {};
+  const resolved = [];
+  let tabQueries = 0;
+  let permissionRequests = 0;
+  globalThis.chrome = {
+    ...previousChrome,
+    runtime: { ...previousChrome.runtime, getURL: path => `chrome-extension://test-ext/${path}` },
+    storage: {
+      ...previousChrome.storage,
+      local: {
+        async get(key) { return key === "settings" ? { settings: store.settings } : { [key]: state[key] }; },
+        async set(values) { Object.assign(state, values); },
+        async remove(key) { delete state[key]; },
+      },
+    },
+    permissions: {
+      contains: async () => true,
+      request: async () => { permissionRequests += 1; return true; },
+    },
+    tabs: { ...previousChrome.tabs, query: async () => { tabQueries += 1; return TABS; } },
+  };
+  globalThis.fetch = async (url, init) => {
+    if (url.endsWith("/flow-release-defaults.json")) {
+      return Response.json({ enabled: true, baseUrl: gateway, deviceId: "managed-device" });
+    }
+    assert.equal(url, `${gateway}/api/pagelens/flows/resolve`);
+    resolved.push(JSON.parse(init.body));
+    return Response.json({
+      flows: [{ flow_id: "xhs-lead-discovery", decision: "deny_acl", reason: "当前设备未获准采集" }],
+    });
+  };
+  try {
+    native.files["xhs-denied.json"] = JSON.stringify({
+      id: "xhs-denied", action: "xhs_collect_leads", keywords: ["咖啡"], autoUploadCrm: true,
+    });
+    const result = await inbox.pollAgentInboxOnce();
+    assert.equal(result.processed, 1);
+    assert.equal(result.results[0].ok, false);
+    assert.equal(result.results[0].code, "remote_denied");
+    assert.equal(result.results[0].error, "当前设备未获准采集");
+    assert.deepEqual(resolved.map(request => request.flows), [[{ flow_id: "xhs-lead-discovery" }]]);
+    assert.equal(tabQueries, 0);
+    assert.equal(permissionRequests, 0);
+
+    // 直接调用导出的 executeJob（不覆盖 runXhsCollect）也必须走远端发布门禁
+    const directDenied = await inbox.executeJob({
+      id: "xhs-direct-denied",
+      action: "xhs_collect_leads",
+      keywords: ["咖啡"],
+      autoUploadCrm: true,
+    });
+    assert.equal(directDenied.ok, false);
+    assert.equal(directDenied.code, "remote_denied");
+    assert.equal(directDenied.error, "当前设备未获准采集");
+    assert.equal(tabQueries, 0);
+    assert.equal(permissionRequests, 0);
+  } finally {
+    globalThis.chrome = previousChrome;
+    globalThis.fetch = previousFetch;
+  }
 }
 
 {

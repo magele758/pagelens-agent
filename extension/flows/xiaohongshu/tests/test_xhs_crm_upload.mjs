@@ -2,15 +2,26 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import {
   CRM_IMPORT_PATH,
+  DEFAULT_XHS_CRM_PREFS,
   MAX_CRM_IMPORT_BATCH,
+  MAX_CRM_TAG_LENGTH,
+  MAX_CRM_TAGS,
   XHS_CRM_BASE_URL_KEY,
+  XHS_CRM_PREFS_KEY,
   buildCrmImportPayload,
   buildCrmPageUrl,
   deriveBaseUrlFromSettings,
+  ensureCrmHostPermission,
   loadSavedCrmBaseUrl,
+  loadXhsCrmPrefs,
   normalizeCrmBaseUrl,
+  normalizeXhsCrmPrefs,
+  parseCategoryTags,
   resolveCrmBaseUrl,
+  resolveXhsBatchTags,
+  resolveXhsLeadTags,
   saveCrmBaseUrl,
+  saveXhsCrmPrefs,
   selectValuableLeads,
   uploadXhsLeadsToCrm,
 } from "../crm-upload.js";
@@ -854,5 +865,429 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(result.ok, true);
     assert.deepEqual(urls, [`https://gw.example/node${CRM_IMPORT_PATH}`]);
     assert.equal(result.identity, null);
+  });
+});
+
+describe("parseCategoryTags", () => {
+  test("splits nested lists and every supported separator, then strips hashes and collapses whitespace", () => {
+    assert.deepEqual(
+      parseCategoryTags(["  #护肤#  ", ["护肤", 12, "敏感肌、防晒"], " #A# ，B、\nC;\r\nD；E  ", { skip: true }, null, Number.NaN, Infinity, true]),
+      ["护肤", "12", "敏感肌", "防晒", "A", "B", "C", "D", "E"],
+    );
+    assert.deepEqual(parseCategoryTags("  夏日   防晒  "), ["夏日 防晒"]);
+    assert.deepEqual(parseCategoryTags("C#锐"), ["C#锐"]);
+    assert.deepEqual(parseCategoryTags(["#", "###", "   ", "", ",，、"]), []);
+    assert.deepEqual(parseCategoryTags(null), []);
+    assert.deepEqual(parseCategoryTags(undefined), []);
+  });
+
+  test("keeps the first spelling, clips each tag, and stops at 20 unique tags", () => {
+    const clipped = "晒".repeat(MAX_CRM_TAG_LENGTH + 8);
+    const parsed = parseCategoryTags([`###${clipped}###`, "foo", "FOO", "Foo"]);
+    assert.equal(parsed[0], "晒".repeat(MAX_CRM_TAG_LENGTH));
+    assert.equal(parsed[0].length, MAX_CRM_TAG_LENGTH);
+    assert.deepEqual(parsed.slice(1), ["foo"]);
+
+    const source = ["A", "a", ...Array.from({ length: 19 }, (_, index) => `N${index}`), "overflow"];
+    const capped = parseCategoryTags(source);
+    assert.equal(capped.length, MAX_CRM_TAGS);
+    assert.equal(capped[0], "A");
+    assert.equal(capped.at(-1), "N18");
+    assert.equal(capped.includes("overflow"), false);
+  });
+});
+
+describe("XHS CRM prefs", () => {
+  test("normalizes missing flags to the frozen defaults", () => {
+    assert.equal(Object.isFrozen(DEFAULT_XHS_CRM_PREFS), true);
+    assert.deepEqual(DEFAULT_XHS_CRM_PREFS, {
+      categoryTags: [],
+      autoTagKeywords: true,
+      autoUploadCrm: false,
+    });
+    assert.equal(XHS_CRM_PREFS_KEY, "pagelens.xhs.crmPrefs.v1");
+    assert.deepEqual(normalizeXhsCrmPrefs(undefined), {
+      categoryTags: [],
+      autoTagKeywords: true,
+      autoUploadCrm: false,
+    });
+    assert.deepEqual(normalizeXhsCrmPrefs({
+      categoryTags: " #防晒 , 敏感肌 ",
+      autoTagKeywords: false,
+      autoUploadCrm: "true",
+    }), {
+      categoryTags: ["防晒", "敏感肌"],
+      autoTagKeywords: false,
+      autoUploadCrm: false,
+    });
+    assert.equal(normalizeXhsCrmPrefs({ autoUploadCrm: true, autoTagKeywords: 0 }).autoUploadCrm, true);
+    assert.equal(normalizeXhsCrmPrefs({ autoUploadCrm: true, autoTagKeywords: 0 }).autoTagKeywords, true);
+    const copy = normalizeXhsCrmPrefs(DEFAULT_XHS_CRM_PREFS);
+    copy.categoryTags.push("污染");
+    assert.deepEqual([...DEFAULT_XHS_CRM_PREFS.categoryTags], []);
+  });
+
+  test("round-trips through a Chrome storage area, a Map, and a key-value adapter", async () => {
+    const area = chromeArea();
+    const saved = await saveXhsCrmPrefs({
+      categoryTags: [" #护肤 ", "护肤", `${"甲".repeat(80)}`],
+      autoTagKeywords: false,
+      autoUploadCrm: true,
+    }, area);
+    const expected = {
+      categoryTags: ["护肤", "甲".repeat(MAX_CRM_TAG_LENGTH)],
+      autoTagKeywords: false,
+      autoUploadCrm: true,
+    };
+    assert.deepEqual(saved, expected);
+    assert.deepEqual(area.calls[0], { [XHS_CRM_PREFS_KEY]: expected });
+    assert.deepEqual(await loadXhsCrmPrefs({ local: area }), expected);
+
+    const map = new Map();
+    assert.deepEqual(await saveXhsCrmPrefs({ categoryTags: "A，a", autoUploadCrm: 1 }, map), {
+      categoryTags: ["A"],
+      autoTagKeywords: true,
+      autoUploadCrm: false,
+    });
+    assert.deepEqual(await loadXhsCrmPrefs(map), {
+      categoryTags: ["A"],
+      autoTagKeywords: true,
+      autoUploadCrm: false,
+    });
+
+    const bag = new Map();
+    const adapter = {
+      async get(key) { return bag.get(key); },
+      async set(key, value) { bag.set(key, value); },
+    };
+    await saveXhsCrmPrefs({ categoryTags: ["企业"], autoTagKeywords: false, autoUploadCrm: true }, adapter);
+    assert.deepEqual(await loadXhsCrmPrefs(adapter), {
+      categoryTags: ["企业"],
+      autoTagKeywords: false,
+      autoUploadCrm: true,
+    });
+  });
+
+  test("falls back when prefs are missing, corrupt, or the store fails", async () => {
+    const defaults = { categoryTags: [], autoTagKeywords: true, autoUploadCrm: false };
+    assert.deepEqual(await loadXhsCrmPrefs(null), defaults);
+    assert.deepEqual(await saveXhsCrmPrefs({ categoryTags: ["不会写入"], autoUploadCrm: true }, null), defaults);
+
+    const area = chromeArea({
+      [XHS_CRM_PREFS_KEY]: "oops",
+    });
+    assert.deepEqual(await loadXhsCrmPrefs(area), defaults);
+    area.bag[XHS_CRM_PREFS_KEY] = ["not-an-object"];
+    assert.deepEqual(await loadXhsCrmPrefs(area), defaults);
+    delete area.bag[XHS_CRM_PREFS_KEY];
+    assert.deepEqual(await loadXhsCrmPrefs(area), defaults);
+
+    const broken = {
+      async get() { throw new Error("boom"); },
+      async set() { throw new Error("boom"); },
+    };
+    assert.deepEqual(await loadXhsCrmPrefs(broken), defaults);
+    assert.deepEqual(await saveXhsCrmPrefs({ autoUploadCrm: true, categoryTags: ["X"] }, broken), defaults);
+  });
+});
+
+describe("resolveXhsBatchTags / resolveXhsLeadTags", () => {
+  const source = report([], {
+    categoryTags: ["报告分类", "防晒"],
+    keywords: ["防晒", "敏感肌"],
+  });
+
+  test("manual category tags come first and searched keywords are appended once", () => {
+    assert.deepEqual(resolveXhsBatchTags({
+      report: source,
+      categoryTags: [" 手动 ", "防晒", "手动"],
+    }), ["手动", "防晒", "敏感肌"]);
+    assert.deepEqual(resolveXhsBatchTags({ report: source }), ["报告分类", "防晒", "敏感肌"]);
+    assert.deepEqual(resolveXhsBatchTags({
+      report: { ...source, autoTagKeywords: false },
+    }), ["报告分类", "防晒"]);
+    assert.deepEqual(resolveXhsBatchTags({
+      report: { ...source, autoTagKeywords: false },
+      autoTagKeywords: true,
+    }), ["报告分类", "防晒", "敏感肌"]);
+    assert.deepEqual(resolveXhsBatchTags({
+      report: source,
+      categoryTags: [],
+      autoTagKeywords: false,
+    }), []);
+  });
+
+  test("lead tags add explicit labels, the search keyword, and the matched topic", () => {
+    const item = lead("u1", {
+      tags: ["评论意向", "手动"],
+      searchKeyword: "敏感肌",
+      matchedTopic: " #夏日防晒# ",
+    });
+    assert.deepEqual(resolveXhsLeadTags({
+      report: source,
+      lead: item,
+      categoryTags: ["手动", "防晒"],
+    }), ["手动", "防晒", "敏感肌", "评论意向", "夏日防晒"]);
+    assert.deepEqual(resolveXhsLeadTags({
+      report: source,
+      lead: item,
+      categoryTags: ["手动"],
+      autoTagKeywords: false,
+    }), ["手动", "评论意向"]);
+    assert.deepEqual(resolveXhsLeadTags({
+      report: { ...source, autoTagKeywords: false },
+      lead: item,
+    }), ["报告分类", "防晒", "评论意向", "手动"]);
+  });
+
+  test("does not let lead-only tags push the batch past 20", () => {
+    const categoryTags = Array.from({ length: MAX_CRM_TAGS }, (_, index) => `批${index}`);
+    const item = lead("u1", { tags: ["线索"], searchKeyword: "词", matchedTopic: "题" });
+    assert.deepEqual(resolveXhsLeadTags({
+      report: source,
+      lead: item,
+      categoryTags,
+      autoTagKeywords: true,
+    }), categoryTags);
+  });
+});
+
+describe("ensureCrmHostPermission", () => {
+  test("rejects an empty or invalid base URL before asking for permission", async () => {
+    let asked = false;
+    const deny = () => { asked = true; return true; };
+    for (const raw of ["", "   ", "ftp://files.example/crm", "not a url"]) {
+      assert.deepEqual(await ensureCrmHostPermission(raw, deny), { ok: false, pattern: "" });
+    }
+    assert.equal(asked, false);
+  });
+
+  test("normalizes the origin and delegates the host permission check", async () => {
+    const calls = [];
+    const granted = await ensureCrmHostPermission("http://127.0.0.1:8811/", (pattern, baseUrl) => {
+      calls.push({ pattern, baseUrl });
+      return { granted: true };
+    });
+    assert.deepEqual(granted, { ok: true, pattern: "http://127.0.0.1/*" });
+    assert.deepEqual(calls, [{ pattern: "http://127.0.0.1/*", baseUrl: "http://127.0.0.1:8811" }]);
+
+    const denied = await ensureCrmHostPermission("https://crm.example/node/", () => false);
+    assert.deepEqual(denied, { ok: false, pattern: "https://crm.example/*" });
+
+    const thrown = await ensureCrmHostPermission("https://crm.example/node/", () => {
+      throw new Error("prompt failed");
+    });
+    assert.deepEqual(thrown, { ok: false, pattern: "https://crm.example/*" });
+  });
+});
+
+describe("classification tags on the CRM import", () => {
+  test("puts manual and automatic keyword or topic tags on the batch and each lead", () => {
+    const source = report([
+      lead("u1", {
+        tier: "high",
+        intentScore: 91,
+        painPoint: "晒黑",
+        commentTime: " 昨天 12:30 ",
+        tags: ["评论意向", "#手动"],
+        searchKeyword: "敏感肌",
+        matchedTopic: "夏日防晒",
+      }),
+      lead("u2", { tier: "medium", intentScore: 60, tags: "到店，防晒" }),
+    ], { categoryTags: ["报告分类"] });
+    const payload = buildCrmImportPayload({
+      report: source,
+      leads: source.leads,
+      deviceId: " device-7 ",
+      categoryTags: [" #手动 ", "防晒"],
+      ledger: {
+        reachedUsers: {
+          u1: { lastStatus: "sent", lastChannel: "comment_reply", lastMode: "live_send", lastAt: 1712345678901 },
+        },
+      },
+    });
+    assert.equal(payload.source, "pagelens_xhs");
+    assert.equal(payload.deviceId, "device-7");
+    assert.equal(payload.marketingGoal, source.marketingGoal);
+    assert.deepEqual(payload.keywords, ["防晒", "敏感肌"]);
+    assert.equal(payload.marketSummary.overview, "夏天防晒需求集中");
+    assert.deepEqual(payload.tags, ["手动", "防晒", "敏感肌"]);
+    assert.equal(payload.leads[0].userId, "u1");
+    assert.equal(payload.leads[0].painPoint, "晒黑");
+    assert.equal(payload.leads[0].commentTime, "昨天 12:30");
+    assert.deepEqual(payload.leads[0].outreach, {
+      status: "sent",
+      channel: "comment_reply",
+      mode: "live_send",
+      lastAt: 1712345678901,
+    });
+    assert.deepEqual(payload.leads[0].tags, ["手动", "防晒", "敏感肌", "评论意向", "夏日防晒"]);
+    assert.deepEqual(payload.leads[1].tags, ["手动", "防晒", "敏感肌", "到店"]);
+    assert.equal(payload.leads[1].outreach, null);
+
+    const manualOnly = buildCrmImportPayload({
+      report: source,
+      leads: source.leads,
+      categoryTags: ["手动"],
+      autoTagKeywords: false,
+    });
+    assert.deepEqual(manualOnly.tags, ["手动"]);
+    assert.deepEqual(manualOnly.keywords, ["防晒", "敏感肌"]);
+    assert.deepEqual(manualOnly.leads[0].tags, ["手动", "评论意向"]);
+    assert.deepEqual(manualOnly.leads[1].tags, ["手动", "到店", "防晒"]);
+  });
+
+  test("sends tags in the JSON body and returns them on the full receipt", async () => {
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u1", {
+          tier: "high",
+          tags: ["评论意向"],
+          searchKeyword: "防晒",
+          matchedTopic: "夏日防晒",
+        }),
+      ], { categoryTags: ["报告分类"] }),
+      categoryTags: ["#手动"],
+      autoTagKeywords: true,
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        return jsonResponse({
+          batchId: "tagged",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "crm-tag", action: "created" }],
+        });
+      },
+    });
+    assert.deepEqual(calls[0].tags, ["手动", "防晒", "敏感肌"]);
+    assert.deepEqual(calls[0].leads[0].tags, ["手动", "防晒", "敏感肌", "评论意向", "夏日防晒"]);
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.appliedTags, ["手动", "防晒", "敏感肌"]);
+  });
+
+  test("omits keyword and topic tags when auto tagging is off, including on a partial receipt", async () => {
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      report: report([
+        lead("u1", { tier: "high", tags: ["评论意向"], searchKeyword: "防晒", matchedTopic: "夏日防晒" }),
+      ]),
+      categoryTags: "手动，护肤",
+      autoTagKeywords: false,
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        calls.push(JSON.parse(init.body));
+        return jsonResponse({
+          batchId: "manual",
+          created: 1,
+          updated: 0,
+          skipped: 0,
+          items: [{ userId: "u1", crmLeadId: "crm-manual", action: "created" }],
+        });
+      },
+    });
+    assert.deepEqual(calls[0].tags, ["手动", "护肤"]);
+    assert.deepEqual(calls[0].keywords, ["防晒", "敏感肌"]);
+    assert.deepEqual(calls[0].leads[0].tags, ["手动", "护肤", "评论意向"]);
+    assert.deepEqual(result.appliedTags, ["手动", "护肤"]);
+
+    const count = MAX_CRM_IMPORT_BATCH + 1;
+    const leads = Array.from({ length: count }, (_, index) => lead(`p${index}`, {
+      tier: "high",
+      tags: index === 0 ? ["首条"] : [],
+      searchKeyword: "不应出现",
+      matchedTopic: "也不应出现",
+    }));
+    let attempt = 0;
+    const partial = await uploadXhsLeadsToCrm({
+      report: report(leads, { keywords: ["热点"] }),
+      categoryTags: ["批次"],
+      autoTagKeywords: false,
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        attempt += 1;
+        const body = JSON.parse(init.body);
+        if (attempt === 1) {
+          assert.deepEqual(body.tags, ["批次"]);
+          assert.deepEqual(body.leads[0].tags, ["批次", "首条"]);
+          return jsonResponse({
+            batchId: "partial-tags",
+            created: body.leads.length,
+            updated: 0,
+            skipped: 0,
+            items: body.leads.map(item => ({ userId: item.userId, crmLeadId: item.userId, action: "created" })),
+          });
+        }
+        return jsonResponse({ message: "第二批失败" }, 502);
+      },
+    });
+    assert.equal(partial.ok, false);
+    assert.equal(partial.code, "http_error");
+    assert.deepEqual(partial.appliedTags, ["批次"]);
+    assert.equal(partial.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
+  });
+
+  test("trims trailing whitespace and hash after truncation and honors manual tag overrides on discovery-stamped reports", async () => {
+    const boundarySpace = `${"a".repeat(MAX_CRM_TAG_LENGTH - 1)} trailing`;
+    const boundaryHash = `${"b".repeat(MAX_CRM_TAG_LENGTH - 2)}##trailing`;
+    assert.deepEqual(parseCategoryTags([boundarySpace, boundaryHash]), [
+      "a".repeat(MAX_CRM_TAG_LENGTH - 1),
+      "b".repeat(MAX_CRM_TAG_LENGTH - 2),
+    ]);
+
+    const discoveryReport = report([
+      lead("u1", {
+        tier: "high",
+        searchKeyword: "防晒",
+        matchedTopic: "夏日防晒",
+        tags: ["旧活动", "防晒", "夏日防晒", "自定义VIP"],
+      }),
+    ], {
+      keywords: ["防晒"],
+      categoryTags: ["旧活动"],
+      autoTagKeywords: true,
+      appliedTags: ["旧活动", "防晒"],
+    });
+
+    const replaced = buildCrmImportPayload({
+      report: discoveryReport,
+      leads: discoveryReport.leads,
+      categoryTags: ["新活动"],
+      autoTagKeywords: true,
+    });
+    assert.deepEqual(replaced.tags, ["新活动", "防晒"]);
+    assert.deepEqual(replaced.leads[0].tags, ["新活动", "防晒", "夏日防晒", "自定义VIP"]);
+
+    const manualCleared = buildCrmImportPayload({
+      report: discoveryReport,
+      leads: discoveryReport.leads,
+      categoryTags: [],
+      autoTagKeywords: false,
+    });
+    assert.deepEqual(manualCleared.tags, []);
+    assert.deepEqual(manualCleared.leads[0].tags, ["自定义VIP"]);
+
+    const uploaded = await uploadXhsLeadsToCrm({
+      report: discoveryReport,
+      categoryTags: ["新活动"],
+      autoTagKeywords: false,
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "override-1",
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        items: [{ userId: "u1", crmLeadId: "crm-override-1", action: "created" }],
+      }),
+    });
+    assert.equal(uploaded.ok, true);
+    assert.deepEqual(uploaded.appliedTags, ["新活动"]);
+    assert.deepEqual(uploaded.items[0].crmTags, ["新活动", "自定义VIP"]);
   });
 });

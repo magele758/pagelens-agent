@@ -8,6 +8,7 @@
  *
  *   node tools/agent-inbox.mjs enqueue --action clipboard_write --text 'hi'
  *   node tools/agent-inbox.mjs enqueue --action wechat_fill_draft --title '...' --html-file ./body.html
+ *   node tools/agent-inbox.mjs enqueue --action xhs_collect_leads --keywords '猫咪饮水,宠物饮水机' --tags '宠物用品' --max-notes 4 --auto-upload-crm
  *   node tools/agent-inbox.mjs enqueue --action agent_prompt --prompt-file ./task.txt [--tab-url-includes localhost:8080] [--timeout-ms 300000]
  *                 [--runtime auto|panel|headless] [--capsule-json '{"actions":["publish"],"platforms":["zhihu"]}'] [--max-steps 20]
  *   node tools/agent-inbox.mjs cancel [<promptId>] [--all]   # stop running agent_prompt / drop queued ones
@@ -22,6 +23,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
+import { parseCategoryTags } from "../extension/flows/xiaohongshu/crm-upload.js";
+import { parseKeywordList } from "../extension/flows/xiaohongshu/scoring.js";
 import { japaneseSourceId, repairDraftRequest } from "../extension/skills/tiktok-mx-draft/tiktok-mx-native.mjs";
 import { mxSellerRequest } from "../extension/skills/tiktok-mx-draft/tiktok-mx-seller-request.mjs";
 
@@ -44,7 +47,7 @@ function parseArgs(argv) {
     if (a.startsWith("--")) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith("--")) out[key] = true;
+      if (next === undefined || next.startsWith("--")) out[key] = true;
       else {
         out[key] = next;
         i++;
@@ -73,6 +76,40 @@ function readIdFile() {
   }
 }
 
+function booleanOption(value, flag) {
+  if (value === true || value === "true") return true;
+  if (value === "false") return false;
+  throw new Error(`--${flag} expects true or false`);
+}
+
+function applyXhsCollectOptions(job, opts) {
+  if (typeof opts.keywords === "string") job.keywords = parseKeywordList(opts.keywords);
+  if (typeof opts.tags === "string") job.categoryTags = parseCategoryTags(opts.tags);
+  for (const [flag, field] of [
+    ["goal", "marketingGoal"], ["crm-base-url", "crmBaseUrl"], ["sort", "sort"], ["pacing", "pacing"],
+  ]) {
+    if (typeof opts[flag] === "string") job[field] = opts[flag];
+  }
+  for (const [flag, field] of [
+    ["auto-upload-crm", "autoUploadCrm"], ["auto-tag-keywords", "autoTagKeywords"], ["use-model", "useModel"],
+  ]) {
+    if (opts[flag] !== undefined) job[field] = booleanOption(opts[flag], flag);
+  }
+  if (opts["no-auto-tag-keywords"] !== undefined) job.autoTagKeywords = false;
+  const criteria = {};
+  for (const [flag, field] of [
+    ["max-notes", "maxNotes"], ["min-likes", "minLikes"], ["min-comments", "minComments"],
+  ]) {
+    const value = opts[flag];
+    if (value === undefined) continue;
+    if (typeof value !== "string" || !value.trim() || !Number.isFinite(Number(value))) {
+      throw new Error(`--${flag} expects a number`);
+    }
+    criteria[field] = Number(value);
+  }
+  if (Object.keys(criteria).length) job.criteria = criteria;
+}
+
 function enqueue(opts) {
   const id = jobId(opts.id || crypto.randomUUID());
   const action = String(opts.action || "").trim();
@@ -93,6 +130,8 @@ function enqueue(opts) {
     createdAt: new Date().toISOString(),
     action,
   };
+
+  if (action === "xhs_collect_leads") applyXhsCollectOptions(job, opts);
 
   if (sellerAction) {
     if (typeof opts["request-json"] !== "string") throw new Error("ptc_mx_seller_action requires --request-json");

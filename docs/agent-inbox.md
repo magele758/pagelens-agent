@@ -4,7 +4,7 @@ Zero-new-daemon bridge: drop a JSON job under `~/.pagelens/agent-inbox/`, PageLe
 
 Synchronous jobs can target an installed unpacked extension with `--extension-id <id>` on both `enqueue` and `wait`. The CLI puts the job in `agent-inbox/<id>/` and verifies the extension ID in the receipt. Existing clients may keep using the shared inbox. `agent_prompt` and `agent_cancel` also accept that directory, from `--extension-id`, `PAGELENS_EXTENSION_ID`, or a trimmed `agent-inbox-extension-id` (32 lowercase a–p). With none of those, prompts stay in the shared inbox. `wait` and `status` do not read the id file; `wait --extension-id` requires `consumerExtensionId` on the receipt.
 
-Directed jobs and TikTok PTC jobs require the matching Native Host. The directed inbox can run up to three local TikTok MX draft creates for distinct source IDs in the same poll. Enqueue all source jobs before waiting. Each job owns its Chrome tab group and returns a separate receipt. Check the overlap of the native stage timestamps to confirm parallel execution. Other inbox actions wait for the running creates to finish. The host claims a file in `processing/` before browser work. If the worker stops before writing a receipt, the claim stays on disk for reconciliation. Check the retained editor and draft list before submitting a replacement.
+Directed jobs, TikTok PTC jobs and Xiaohongshu collection jobs require the matching Native Host. The directed inbox can run up to three local TikTok MX draft creates for distinct source IDs in the same poll. Enqueue all source jobs before waiting. Each job owns its Chrome tab group and returns a separate receipt. Check the overlap of the native stage timestamps to confirm parallel execution. Other inbox actions wait for the running creates to finish. The host claims a file in `processing/` before browser work. If the worker stops before writing a receipt, the claim stays on disk for reconciliation. For a draft create, check the retained editor and draft list before submitting a replacement.
 
 ```bash
 node tools/agent-inbox.mjs enqueue --extension-id "$PAGELENS_EXTENSION_ID" \
@@ -83,7 +83,7 @@ Add `--source-id SOURCE_ID --draft-id DRAFT_ID` to run a read-only inbox and PTC
 {
   "id": "uuid",
   "createdAt": "2026-10-01T00:00:00.000Z",
-  "action": "paste_html | clipboard_write | cose_publish | wechat_fill_draft | bridge_call | agent_prompt | agent_cancel",
+  "action": "paste_html | clipboard_write | cose_publish | wechat_fill_draft | bridge_call | agent_prompt | agent_cancel | xhs_collect_leads",
   "tabUrlIncludes": "mp.weixin.qq.com",
   "title": "...",
   "html": "...",
@@ -105,6 +105,32 @@ Add `--source-id SOURCE_ID --draft-id DRAFT_ID` to run a read-only inbox and PTC
 - **`cose_publish`** — `companions.cosePublish` in MAIN world on an allowlisted https tab where `$cose` exists.
 
 - **`agent_prompt`** — 把自然语言任务交给 PageLens 的 LLM Agent，跑完把回复写回 outbox。侧栏开着时走侧栏会话（与用户手动输入同一条 `sendPrompt` 路径）；**侧栏没开时自动改在后台（Service Worker）运行，不需要有人点图标**（见下文 `runtime`）。**不依赖** `agentBridgeEnabled`，也不需要 remote-debugging / 9222。需要先打开「启用文件 inbox」（默认关），否则服务工作线程不会轮询。
+- **`xhs_collect_leads`** — 在后台运行小红书线索采集，可选上传 ai-agent-node CRM。
+
+## 小红书线索采集（xhs_collect_leads）
+
+启用文件 inbox 并保持 Chrome 运行即可投递。动作范围为读取小红书笔记与评论、分析线索及按设置上传 CRM。指定的 `--tab-id` 用于选取标签页，省略时由采集流程选择或打开小红书标签页。
+
+```sh
+node tools/agent-inbox.mjs enqueue --action xhs_collect_leads \
+  --keywords '猫咪饮水,宠物饮水机' --goal '寻找有猫咪饮水痛点的买家' \
+  --tags '宠物用品,饮水需求' --sort latest --max-notes 4 --auto-upload-crm false
+node tools/agent-inbox.mjs wait JOB_ID --timeout 300000
+```
+
+| CLI 参数 | Job 字段与默认行为 |
+| --- | --- |
+| `--keywords` | `keywords`，逗号或换行分隔。留空时读取发现页热点。 |
+| `--goal`、`--tags` | `marketingGoal`、`categoryTags`。标签用逗号或换行分隔。省略时沿用本机已保存设置。 |
+| `--auto-tag-keywords`、`--no-auto-tag-keywords` | `autoTagKeywords`。可用 `--auto-tag-keywords false` 关闭。省略时使用保存的设置，初始开启。 |
+| `--auto-upload-crm`、`--crm-base-url` | `autoUploadCrm`、`crmBaseUrl`。裸开关或 `true` 开启，`false` 关闭。省略开关时使用保存的设置，初始关闭。 |
+| `--sort`、`--pacing` | `sort` 为 `general`（默认）、`hot` 或 `latest`。`pacing` 为 `standard`（默认）、`relaxed` 或 `fast`。 |
+| `--max-notes`、`--min-likes`、`--min-comments` | `criteria.maxNotes`、`criteria.minLikes`、`criteria.minComments`。 |
+| `--use-model` | `useModel`，默认开启，可显式传 `false`。 |
+
+直接写入任务 JSON 时可将字段放在顶层或 `request`，同名字段以 `request` 为准。自动上传使用已登录的 CRM 账号。请先在侧栏授予 CRM 网关站点访问权限，后台任务只检查已有授权。企业锁定包使用绑定的 CRM 网关。启用远程工作流管理时，任务会先取得执行许可并遵守下发的采集条数上限。
+
+Outbox 顶层字段包含 `platform`、`scannedNotes`、`qualifiedNotes`、`appliedTags`、`summary` 和 `warnings`。用 `crmUpload.ok` 核对入库结果，`crmUpload: null` 表示未执行上传。采集因登录墙、验证码或限流中止时返回 `ok: false` 和 `riskSignal`。远程管理拒绝执行时返回 `code: "remote_denied"`。
 
 ## agent_prompt（外部总控 → PageLens Agent）
 
