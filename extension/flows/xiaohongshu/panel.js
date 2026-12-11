@@ -1,5 +1,6 @@
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
+import { emitXhsRunReport } from "./telemetry.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
 const PACING_LABELS = {
@@ -21,6 +22,13 @@ const OUTREACH_LABELS = {
   skipped_stranger_limit: "陌生人未回复",
   skipped_quota: "已达配额",
 };
+
+function withPanelRequestId(message, requestId) {
+  const text = String(message ?? "");
+  const id = String(requestId ?? "").trim();
+  if (!id || text.includes(id)) return text;
+  return `${text}（请求号 ${id}）`;
+}
 
 function element(tag, text, className) {
   const node = document.createElement(tag);
@@ -331,7 +339,7 @@ function connectPanel(deps, policy, scoring) {
     collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
     suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
-    loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, crm } = deps;
+    loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, reportRemoteEvent = null, crm } = deps;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags } = crm;
   const { panel: p, dialog } = panelMarkup(policy, scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
@@ -360,6 +368,7 @@ function connectPanel(deps, policy, scoring) {
   let remoteGate = false;
   let prechecking = false;
   let remoteRuleLabel = "";
+  let lastRemoteRelease = null;
   let gatewayStatus = null;
   let crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
   const missingCrmUrlMessage = "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811 或公司网关地址。";
@@ -623,15 +632,15 @@ function connectPanel(deps, policy, scoring) {
     const partialPrefix = hasSynced ? `已同步前 ${result.syncedIndices.length} 位，` : "";
     if (result?.code === "missing_base_url") {
       revealCrmConfig();
-      status(result.message || missingCrmUrlMessage, true);
+      status(withPanelRequestId(result.message || missingCrmUrlMessage, result.requestId), true);
       p["crm-base-url"].focus();
       return;
     }
     if (result?.code === "auth_required") {
-      status(`${partialPrefix}${result?.message || "请先登录 ai-agent-node，再上传到 CRM。"}`, true);
+      status(withPanelRequestId(`${partialPrefix}${result?.message || "请先登录 ai-agent-node，再上传到 CRM。"}`, result.requestId), true);
       return;
     }
-    status(`${partialPrefix}${result?.message || "上传到 CRM 失败。"}`, true);
+    status(withPanelRequestId(`${partialPrefix}${result?.message || "上传到 CRM 失败。"}`, result.requestId), true);
   }
 
   function startCrmUpload() {
@@ -643,6 +652,21 @@ function connectPanel(deps, policy, scoring) {
     const settings = currentSettings();
     const prefs = readCrmPrefs();
     const { categoryTags, autoTagKeywords } = prefs;
+    const startedAt = Date.now();
+    let reported = false;
+    const reportCrmUpload = (extra) => {
+      if (reported) return;
+      reported = true;
+      void emitXhsRunReport(reportRemoteEvent, {
+        ...extra,
+        trigger: "panel",
+        kind: "crm_upload",
+        durationMs: Date.now() - startedAt,
+        release: lastRemoteRelease,
+        autoUploadCrm: false,
+        useModel: false,
+      });
+    };
     void run({
       kind: "crm_upload",
       needsPage: false,
@@ -663,12 +687,22 @@ function connectPanel(deps, policy, scoring) {
           signal,
         });
       },
+      onComplete(result) {
+        reportCrmUpload({ result: target, crmUpload: result });
+      },
       async onResult(result) {
         try {
           await finishCrmUpload(result, target, current);
         } catch (error) {
           if (stillOpen(current)) status(error?.message || "上传到 CRM 失败。", true);
         }
+      },
+      onError(error) {
+        reportCrmUpload({
+          result: error?.partialReport ?? target,
+          crmUpload: error?.partialReport?.crmUpload ?? null,
+          error,
+        });
       },
     });
   }
@@ -831,7 +865,7 @@ function connectPanel(deps, policy, scoring) {
     renderLeads();
   }
 
-  async function run({ kind, message, needsPage = true, action, onResult, onPartial }) {
+  async function run({ kind, message, needsPage = true, action, onComplete, onResult, onPartial, onError }) {
     if (working || restoring || !dialog.open) return;
     if (needsPage && isAgentBusy?.()) {
       const busyMessage = "当前聊天正在使用网页，请等操作结束后重试。";
@@ -861,12 +895,18 @@ function connectPanel(deps, policy, scoring) {
       const tab = needsPage ? await getTargetTab?.() : undefined;
       signal.throwIfAborted();
       const result = await action({ tab, signal, onProgress });
+      if (typeof onComplete === "function") {
+        try { onComplete(result); } catch { /* 遥测失败不影响面板 */ }
+      }
       if (!stillOpen(current)) return;
       await onResult(result);
       if (signal.aborted && stillOpen(current) && !(kind === "crm_upload" && result?.syncedIndices?.length)) {
         status("已停止。");
       }
     } catch (error) {
+      if (typeof onError === "function") {
+        try { onError(error); } catch { /* 遥测失败不影响面板 */ }
+      }
       if (!stillOpen(current)) return;
       if (signal.aborted) onPartial?.(error);
       const message = signal.aborted ? "已停止。" : error?.message || "小红书工作流执行失败。";
@@ -934,7 +974,7 @@ function connectPanel(deps, policy, scoring) {
 
   async function consultRemote({ requireWrite }) {
     if (remoteGate || working || restoring || !dialog.open) return { proceed: false };
-    if (typeof prepareRemoteFlow !== "function") return { proceed: true, applied: null };
+    if (typeof prepareRemoteFlow !== "function") return { proceed: true, applied: null, decision: null };
     remoteGate = true;
     renderControls();
     try {
@@ -945,10 +985,11 @@ function connectPanel(deps, policy, scoring) {
         status(decision?.message || "远程规则未允许本次操作。", true);
         return { proceed: false };
       }
+      lastRemoteRelease = decision;
       const applied = applyXhsRemotePayload(readLocalConfig(), decision.payload ?? null, decision.paramsCap ?? null);
       paintRemoteApplied(applied);
       remoteRuleLabel = formatXhsRemoteRuleLabel(decision.release?.version || applied.appliedVersion);
-      return { proceed: true, applied };
+      return { proceed: true, applied, decision };
     } catch (error) {
       remoteRuleLabel = "";
       status(error?.message || "远程规则暂时无法确认，已停止本次操作。", true);
@@ -1103,6 +1144,21 @@ function connectPanel(deps, policy, scoring) {
         },
       };
       if (gate.applied?.selectorsOverride) request.selectors = gate.applied.selectorsOverride;
+      const startedAt = Date.now();
+      let reported = false;
+      const reportCollection = (extra) => {
+        if (reported) return;
+        reported = true;
+        void emitXhsRunReport(reportRemoteEvent, {
+          ...extra,
+          trigger: "panel",
+          kind: "collection",
+          durationMs: Date.now() - startedAt,
+          release: gate.decision ?? lastRemoteRelease,
+          autoUploadCrm,
+          useModel: request.useModel,
+        });
+      };
       void run({
         kind: "collection",
         message: "正在搜索话题与笔记…",
@@ -1146,6 +1202,9 @@ function connectPanel(deps, policy, scoring) {
           }
           return result;
         },
+        onComplete(result) {
+          reportCollection({ result, crmUpload: result?.crmUpload ?? null });
+        },
         onResult(result) {
           if (result && (result.ok !== false || result.riskSignal || result.leads?.length)) showReport(result);
           if (result?.crmUpload) rememberCrmResult(result.crmUpload);
@@ -1163,7 +1222,7 @@ function connectPanel(deps, policy, scoring) {
           }
           if (crmResult.code === "missing_base_url") {
             revealCrmConfig();
-            status(`${base} 未自动上传 CRM：${crmResult.message || missingCrmUrlMessage}`, true);
+            status(withPanelRequestId(`${base} 未自动上传 CRM：${crmResult.message || missingCrmUrlMessage}`, crmResult.requestId), true);
             return;
           }
           if (crmResult.code === "no_valuable_leads") {
@@ -1177,7 +1236,14 @@ function connectPanel(deps, policy, scoring) {
           }
           const syncedCount = Array.isArray(crmResult.syncedIndices) ? crmResult.syncedIndices.length : 0;
           const partial = syncedCount ? `已同步前 ${syncedCount} 位，` : "";
-          status(`${base} 自动上传 CRM 失败：${partial}${crmResult.message || "上传到 CRM 失败。"}`, true);
+          status(withPanelRequestId(`${base} 自动上传 CRM 失败：${partial}${crmResult.message || "上传到 CRM 失败。"}`, crmResult.requestId), true);
+        },
+        onError(error) {
+          reportCollection({
+            result: error?.partialReport ?? null,
+            crmUpload: error?.partialReport?.crmUpload ?? null,
+            error,
+          });
         },
         onPartial: error => { if (error?.partialReport) showReport(error.partialReport); },
       });
@@ -1327,6 +1393,7 @@ function connectPanel(deps, policy, scoring) {
     const current = ++generation;
     resetLive();
     remoteRuleLabel = "";
+    lastRemoteRelease = null;
     checkTemplates();
     restoring = true;
     ledger = undefined;
@@ -1382,6 +1449,7 @@ export function bindXiaohongshuLeadPanel({
   loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
   saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
   prepareRemoteFlow = null,
+  reportRemoteEvent = null,
   getCrmGatewayStatus = async () => null,
   uploadToCrm = request => import("./crm-upload.js").then(module => module.uploadXhsLeadsToCrm(request)),
   saveReport = (report, storage) => import("./runtime.js").then(module => module.saveLastXhsReport(report, storage)),
@@ -1401,7 +1469,7 @@ export function bindXiaohongshuLeadPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads, runOutreach,
         loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
         suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
-        prepareRemoteFlow, getCrmGatewayStatus, uploadToCrm, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
+        prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, crm,
       }, policy, scoring);
     }

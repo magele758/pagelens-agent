@@ -950,6 +950,9 @@ async function runInboxXhsCollect(job, deps) {
     ...deps,
     getFlowReleaseStatus: release.getStatus,
     prepareRemoteFlow: options => release.prepareWorkflow(XHS_PILOT_FLOW_ID, options),
+    reportRemoteEvent: typeof release?.reportFlowEvent === "function"
+      ? (event, info) => release.reportFlowEvent(event, { flowId: XHS_PILOT_FLOW_ID, ...info })
+      : null,
   });
 }
 

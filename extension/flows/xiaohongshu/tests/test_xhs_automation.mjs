@@ -3,6 +3,7 @@ import { XHS_COLLECT_INBOX_ACTION, normalizeXhsCollectJob, runXhsCollectAutomati
 import { XHS_CRM_PREFS_KEY, ensureCrmHostPermission } from "../crm-upload.js";
 import { XHS_EXPLORE_URL, XHS_ORIGIN } from "../routes.js";
 import { XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { buildXhsRunReportEvent } from "../telemetry.js";
 
 let passed = 0;
 async function test(name, fn) {
@@ -10,6 +11,126 @@ async function test(name, fn) {
   passed += 1;
   console.log(`ok - ${name}`);
 }
+
+function assertDuration(durationMs) {
+  assert.ok(Number.isInteger(durationMs) && durationMs >= 0);
+}
+
+await test("builds an allowlisted telemetry payload with bounded tags and CRM diagnostics", () => {
+  const tagNames = Array.from({ length: 12 }, (_, index) => `分类${index}`);
+  const report = buildXhsRunReportEvent({
+    durationMs: 42.9,
+    release: {
+      release: { id: " release-1 ", version: "1.2.3", contentSha256: " digest-1 " },
+      payload: { secret: "private release payload" },
+    },
+    autoUploadCrm: true,
+    result: {
+      keywords: ["private keyword"],
+      appliedTags: [" ", ...tagNames.map(tag => ` ${tag} `)],
+      scannedNotes: 5,
+      qualifiedNotes: 2,
+      leads: [{ nickname: "private nickname", profileUrl: "https://www.xiaohongshu.com/user/profile/123" }],
+      notes: [{ comments: [{ text: "private comment" }] }],
+      warnings: ["private warning"],
+      aiAnalysis: { status: "partial", warning: "private model diagnostic" },
+      crmUpload: {
+        ok: true,
+        code: "ok",
+        status: "201",
+        requestId: " request-1 ",
+        batchId: " batch-1 ",
+        created: "2",
+        updated: 1,
+        skipped: 3,
+        syncedIndices: [1, 4, 5],
+        cookie: "private cookie",
+        response: { token: "private token" },
+      },
+    },
+  });
+  assert.deepEqual(report, {
+    event: "run_ok",
+    releaseId: "release-1",
+    contentSha256: "digest-1",
+    detail: {
+      trigger: "panel",
+      kind: "collection",
+      durationMs: 42,
+      version: "1.2.3",
+      contentSha256: "digest-1",
+      aborted: false,
+      keywordCount: 1,
+      appliedTags: tagNames.slice(0, 10),
+      autoUploadCrm: true,
+      useModel: true,
+      scannedNotes: 5,
+      qualifiedNotes: 2,
+      leadsCount: 1,
+      warningCount: 1,
+      riskSignal: null,
+      aiStatus: "degraded",
+      crmUpload: {
+        ok: true, code: "ok", status: 201, requestId: "request-1",
+        created: 2, updated: 1, skipped: 3, syncedCount: 3, batchId: "batch-1",
+      },
+      errorCode: null,
+      error: null,
+    },
+  });
+});
+
+await test("classifies collection, halt, and CRM upload outcomes", () => {
+  const failedUpload = { ok: false, code: "network" };
+  const abortedUpload = { ok: false, code: "aborted" };
+  const noLeads = { ok: false, code: "no_valuable_leads" };
+  const scenarios = [
+    { params: {}, event: "run_ok" },
+    { params: { result: { ok: false } }, event: "run_fail" },
+    { params: { result: { ok: true, riskSignal: { kind: "captcha" } } }, event: "run_fail", riskSignal: "captcha" },
+    { params: { result: { crmUpload: failedUpload } }, event: "run_ok" },
+    { params: { result: { crmUpload: failedUpload }, autoUploadCrm: true }, event: "run_fail" },
+    { params: { kind: "crm_upload", crmUpload: failedUpload }, event: "run_fail" },
+    { params: { kind: "crm_upload", crmUpload: noLeads }, event: "run_ok" },
+    { params: { result: { crmUpload: noLeads }, autoUploadCrm: true }, event: "run_ok" },
+    { params: { kind: "crm_upload", crmUpload: abortedUpload }, event: "run_ok", aborted: true },
+    {
+      params: { kind: "crm_upload", crmUpload: noLeads, result: { crmUpload: failedUpload } },
+      event: "run_ok",
+    },
+    { params: { error: new Error("unexpected discovery failure") }, event: "run_fail" },
+    { params: { error: new DOMException("Stopped", "AbortError") }, event: "run_ok", aborted: true },
+  ];
+  for (const { params, event, aborted = false, riskSignal = null } of scenarios) {
+    const report = buildXhsRunReportEvent(params);
+    assert.equal(report.event, event);
+    assert.equal(report.detail.aborted, aborted);
+    assert.equal(report.detail.riskSignal, riskSignal);
+    assert.equal(report.detail.crmUpload?.code ?? null, (params.crmUpload ?? params.result?.crmUpload)?.code ?? null);
+  }
+});
+
+await test("redacts credentials, URL queries, and profile URLs from thrown errors", () => {
+  const error = Object.assign(new Error(
+    "Failed https://crm.example.test/import?foo=private-query&next=hidden-query "
+    + "https://www.xiaohongshu.com/user/profile/private-profile "
+    + "Bearer private-bearer baas-authLink-Token=private-auth-link sk-private-api-key\n"
+    + "Cookie: sid=private-cookie\n"
+    + "x".repeat(300),
+  ), { code: "upload_error" });
+  const { event, detail } = buildXhsRunReportEvent({ error, durationMs: -20 });
+  assert.equal(event, "run_fail");
+  assert.equal(detail.durationMs, 0);
+  assert.equal(detail.errorCode, "upload_error");
+  assert.match(detail.error, /^Failed /);
+  for (const privateValue of [
+    "?foo=", "private-query", "hidden-query", "private-profile",
+    "private-bearer", "private-auth-link", "private-api-key", "private-cookie",
+  ]) {
+    assert.ok(!detail.error.includes(privateValue), `Telemetry must omit ${privateValue}`);
+  }
+  assert.ok(detail.error.length <= 200);
+});
 
 await test("normalizes request overrides and excludes outreach parameters", () => {
   assert.equal(XHS_COLLECT_INBOX_ACTION, "xhs_collect_leads");
@@ -98,6 +219,7 @@ await test("forwards collection and CRM options and returns a compact receipt", 
   const uploadToCrm = async () => ({ ok: true, imported: 1 });
   const requestCrmPermission = async () => true;
   const collectedAt = "2026-12-11T08:00:00.000Z";
+  const reports = [];
 
   const receipt = await runXhsCollectAutomation({
     keywords: ["防晒"],
@@ -113,6 +235,7 @@ await test("forwards collection and CRM options and returns a compact receipt", 
     outreach: { send: true },
   }, {
     storage, signal, tabs, scripting, requireHost, pacer, fetchImpl, uploadToCrm, requestCrmPermission,
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
     loadSettings: async () => settings,
     async getTab(tabId) {
       assert.equal(tabId, tab.id);
@@ -161,7 +284,9 @@ await test("forwards collection and CRM options and returns a compact receipt", 
       };
     },
   });
-  assert.deepEqual(receipt, {
+  const { durationMs, ...result } = receipt;
+  assertDuration(durationMs);
+  assert.deepEqual(result, {
     ok: true,
     platform: "xiaohongshu",
     collectedAt,
@@ -177,6 +302,13 @@ await test("forwards collection and CRM options and returns a compact receipt", 
     riskSignal: null,
     warnings: [],
   });
+  assert.deepEqual(reports.map(report => report.event), ["run_ok"]);
+  assert.equal(reports[0].detail.trigger, "inbox");
+  assert.equal(reports[0].detail.kind, "collection");
+  assert.equal(reports[0].detail.durationMs, durationMs);
+  assert.equal(reports[0].detail.autoUploadCrm, true);
+  assert.equal(reports[0].detail.useModel, false);
+  assert.equal(reports[0].detail.aiStatus, "disabled");
 });
 
 await test("loads omitted fields from storage and honors explicit empty and false values", async () => {
@@ -207,14 +339,19 @@ await test("loads omitted fields from storage and honors explicit empty and fals
 
 await test("consults the read-only release gate and forwards clamped criteria and selectors", async () => {
   const calls = [];
+  const reports = [];
   const receipt = await runXhsCollectAutomation({ criteria: { maxNotes: 11, minLikes: 9 } }, {
     settings: {},
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
     async prepareRemoteFlow(options) {
       calls.push("gate");
       assert.deepEqual(options, { requireWrite: false });
       return {
         allowed: true,
         payload: { limits: { maxNotes: 3 }, selectors: { noteCard: ".custom-note", arbitrary: ".ignored" } },
+        releaseId: "release-2",
+        contentSha256: "digest-2",
+        version: "1.2.4",
       };
     },
     async discoverLeads({ criteria, selectors }) {
@@ -226,18 +363,29 @@ await test("consults the read-only release gate and forwards clamped criteria an
   });
   assert.equal(receipt.ok, true);
   assert.deepEqual(calls, ["gate", "discovery"]);
+  assert.deepEqual(reports.map(report => report.event), ["run_ok"]);
+  assert.equal(reports[0].releaseId, "release-2");
+  assert.equal(reports[0].contentSha256, "digest-2");
+  assert.equal(reports[0].detail.version, "1.2.4");
 });
 
 await test("returns remote_denied without invoking discovery when the gate denies collection", async () => {
+  const reports = [];
   const receipt = await runXhsCollectAutomation({}, {
     settings: {},
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
     async prepareRemoteFlow(options) {
       assert.deepEqual(options, { requireWrite: false });
       return { allowed: false, message: "暂未启用采集" };
     },
     async discoverLeads() { assert.fail("Discovery must not run for a denied release"); },
   });
-  assert.deepEqual(receipt, { ok: false, code: "remote_denied", error: "暂未启用采集" });
+  const { durationMs, ...result } = receipt;
+  assertDuration(durationMs);
+  assert.deepEqual(result, { ok: false, code: "remote_denied", error: "暂未启用采集" });
+  assert.deepEqual(reports.map(report => report.event), ["run_fail"]);
+  assert.equal(reports[0].detail.errorCode, "remote_denied");
+  assert.equal(reports[0].detail.durationMs, durationMs);
 });
 
 await test("selects an explicit tab, active XHS tab, existing background XHS tab, or no tab", async () => {
@@ -330,8 +478,10 @@ await test("keeps the XHS host check noninteractive when access is missing", asy
 await test("preserves the discovery halt, risk signal, and warnings in the receipt", async () => {
   const riskSignal = { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现人机校验" };
   const warnings = ["采集已暂停，请完成验证"];
+  const reports = [];
   const receipt = await runXhsCollectAutomation({}, {
     settings: {},
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
     async discoverLeads() {
       return { ok: false, riskSignal, warnings, error: warnings[0], summary: { halted: true } };
     },
@@ -344,6 +494,114 @@ await test("preserves the discovery halt, risk signal, and warnings in the recei
   assert.equal(receipt.scannedNotes, 0);
   assert.equal(receipt.qualifiedNotes, 0);
   assert.equal(receipt.crmUpload, null);
+  assert.deepEqual(reports.map(report => report.event), ["run_fail"]);
+  assert.equal(reports[0].detail.riskSignal, "captcha");
+  assert.equal(reports[0].detail.warningCount, 1);
+});
+
+await test("reports automatic CRM upload failures with the request ID", async () => {
+  const reports = [];
+  const crmUpload = { ok: false, code: "http_error", status: 502, requestId: "request-2" };
+  const receipt = await runXhsCollectAutomation({ autoUploadCrm: true }, {
+    settings: {},
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
+    async discoverLeads() { return { ok: true, crmUpload }; },
+  });
+  assert.equal(receipt.ok, true);
+  assert.equal(receipt.crmUpload, crmUpload);
+  assert.deepEqual(reports.map(report => report.event), ["run_fail"]);
+  assert.equal(reports[0].detail.crmUpload.code, "http_error");
+  assert.equal(reports[0].detail.crmUpload.requestId, "request-2");
+  assert.equal(reports[0].detail.crmUpload.status, 502);
+});
+
+await test("reports thrown discovery errors and cancellations before propagating them", async () => {
+  const cancellation = Object.assign(new DOMException("Stopped", "AbortError"), {
+    partialReport: { scannedNotes: 2, crmUpload: { ok: false, code: "aborted", requestId: "request-3" } },
+  });
+  for (const error of [new Error("discovery crashed"), cancellation]) {
+    const reports = [];
+    await assert.rejects(runXhsCollectAutomation({}, {
+      settings: {},
+      reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
+      async discoverLeads() { throw error; },
+    }), thrown => thrown === error);
+    const aborted = error.name === "AbortError";
+    assert.deepEqual(reports.map(report => report.event), [aborted ? "run_ok" : "run_fail"]);
+    assert.equal(reports[0].detail.aborted, aborted);
+    if (aborted) {
+      assert.equal(reports[0].detail.scannedNotes, 2);
+      assert.equal(reports[0].detail.crmUpload.requestId, "request-3");
+    }
+  }
+});
+
+await test("completes collection while telemetry is pending and survives delivery rejection", async () => {
+  let rejectReport;
+  let receipt;
+  const collect = runXhsCollectAutomation({}, {
+    settings: {},
+    async discoverLeads() { return { ok: true }; },
+    reportRemoteEvent() {
+      return new Promise((resolve, reject) => {
+        rejectReport = reject;
+      });
+    },
+  }).then(result => { receipt = result; });
+  await new Promise(setImmediate);
+  const completedWhilePending = receipt?.ok;
+  assert.equal(typeof rejectReport, "function");
+  rejectReport(new Error("telemetry delivery failed"));
+  await collect;
+  await new Promise(setImmediate);
+  assert.equal(completedWhilePending, true);
+});
+
+await test("skips duplicate run_fail report when remote gate already emitted verify_fail", async () => {
+  const reports = [];
+  const receipt = await runXhsCollectAutomation({}, {
+    settings: {},
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
+    async prepareRemoteFlow() {
+      return { allowed: false, code: "verify_fail", message: "远程规则校验失败" };
+    },
+    async discoverLeads() { assert.fail("Discovery must not run on verify_fail"); },
+  });
+  assert.equal(receipt.ok, false);
+  assert.equal(receipt.code, "remote_denied");
+  assert.equal(reports.length, 0);
+});
+
+await test("rejects token prefixes in correlation ids and error codes and redacts JWT/PageLens tokens", async () => {
+  const reports = [];
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTYifQ.secretSig";
+  await runXhsCollectAutomation({ autoUploadCrm: true }, {
+    settings: {},
+    reportRemoteEvent: (event, info) => reports.push({ event, ...info }),
+    async discoverLeads() {
+      return {
+        ok: false,
+        errorCode: "pl_live_secret123456",
+        error: `上传失败 pl_live_secret123456 ${jwt}`,
+        crmUpload: {
+          ok: false,
+          code: "sk_live_secret999",
+          status: 500,
+          requestId: "pl_token_abcdef123",
+          batchId: jwt,
+        },
+      };
+    },
+  });
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].event, "run_fail");
+  assert.equal(reports[0].detail.errorCode, null);
+  assert.equal(reports[0].detail.crmUpload.code, null);
+  assert.equal(reports[0].detail.crmUpload.requestId, null);
+  assert.equal(reports[0].detail.crmUpload.batchId, null);
+  assert.equal(reports[0].detail.error.includes("pl_live_secret123456"), false);
+  assert.equal(reports[0].detail.error.includes("secretSig"), false);
+  assert.match(reports[0].detail.error, /\[REDACTED_TOKEN\]/);
 });
 
 console.log(`${passed} XHS automation tests passed`);
