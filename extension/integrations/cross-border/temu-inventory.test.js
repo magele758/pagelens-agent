@@ -207,3 +207,26 @@ test('stop after the first inventory page closes owned browser work and skips ca
   }, deps), stopped);
   assert.deepEqual(released, [21, 'seller']);
 });
+
+test('heap recycling tolerates transient spikes and caps sustained pressure and small heaps', async () => {
+  const { inventoryHeapPressure } = await import('../../flows/temu/hosted/campaigns/inventory.js');
+  assert.equal(inventoryHeapPressure({ peakHeapMiB: 1100, endHeapMiB: 650 }), 0);
+  assert.equal(inventoryHeapPressure({ peakHeapMiB: 1100, endHeapMiB: 900 }), 1);
+  assert.equal(inventoryHeapPressure({ peakHeapMiB: 1100, endHeapMiB: 900 }, 1), 2);
+  assert.equal(inventoryHeapPressure({ peakHeapMiB: 1550, endHeapMiB: 800 }), 2);
+  assert.equal(inventoryHeapPressure({ peakHeapMiB: 1050, heapLimitMiB: 2048 }), 2);
+});
+
+test('unknown operating region keeps the product snapshot but does not collect global traffic', async () => {
+  const { deps } = fixture([snapshot]);
+  let uploads = 0;
+  const result = await executeTemuInventory(params, {
+    uploadInventory: async () => ({ snapshotId: 'fixture-snapshot' }),
+    resolveInventoryRegion: async () => null,
+    uploadOpsData: async () => { uploads++; },
+  }, deps);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.data.catalogSnapshotId, 'fixture-snapshot');
+  assert.match(result.data.issues[0], /未核实账号经营区域/u);
+  assert.equal(uploads, 0);
+});

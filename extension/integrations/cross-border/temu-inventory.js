@@ -96,9 +96,9 @@ export async function executeTemuInventory(params, context = {}, {
   function reportScan({ page, tabId, total, pageSize, pageDone, stats }) {
     if (pageDone && stats && pageMetrics.size < 250) {
       const { pageMs, navMs, scanMs, parseMs, expandMs, loadingMs, skcs, skus,
-        peakHeapMiB, steps, expandedClicks, backtracks, recycled, fallback, gapPass } = stats;
+        peakHeapMiB, endHeapMiB, heapLimitMiB, steps, expandedClicks, backtracks, recycled, fallback, gapPass } = stats;
       pageMetrics.set(page, { page, pageMs, navMs, scanMs, parseMs, expandMs, loadingMs, skcs, skus,
-        peakHeapMiB, steps, expandedClicks, backtracks, recycled, fallback, gapPass });
+        peakHeapMiB, endHeapMiB, heapLimitMiB, steps, expandedClicks, backtracks, recycled, fallback, gapPass });
     }
     const expectedPages = Math.min(inventoryMaxPages || Infinity, Math.max(1, Math.ceil(total / (pageSize || 1))));
     lastProgressAt = now();
@@ -232,7 +232,11 @@ export async function executeTemuInventory(params, context = {}, {
     signal.throwIfAborted();
     let opsSummary = null;
     if (fullCloudScan && uploadOpsData && !inventoryMaxPages) {
-      opsSummary = await enrichTemuShopOperations({
+      const orderRegion = context.resolveInventoryRegion
+        ? await Promise.resolve().then(() => context.resolveInventoryRegion(account)).catch(() => null) ?? null
+        : undefined;
+      opsSummary = orderRegion === null ? { error: '未核实账号经营区域，未同步经营数据' } : await enrichTemuShopOperations({
+        orderRegion,
         api,
         windowId: seller?.tab?.windowId,
         shopName: account,
@@ -246,8 +250,11 @@ export async function executeTemuInventory(params, context = {}, {
         },
         uploadOpsData,
       }).catch(() => null);
+      signal.throwIfAborted();
+      if (!opsSummary) opsSummary = { error: '未能读取店铺经营数据' };
+      if (opsSummary.error) resultIssues.unshift(inventoryIssue(opsSummary.error) || '未能核实本轮经营数据');
     }
-    const opsNote = opsSummary?.error ? " 部分经营数据未核实，已保留上次数据。" : opsSummary
+    const opsNote = opsSummary?.error ? " 部分经营数据未核实，请查看同步详情。" : opsSummary
       ? ` 已同步订单 ${opsSummary.orderCount} 条、活动 ${opsSummary.activityCount} 条、商品流量 ${opsSummary.performanceCount} 条。`
       : '';
     const summary = `已读取 ${pages} 页，核对 ${skcCount} 个 SKC${sampled ? '（测速样本）' : ''}。${opsNote}`;

@@ -249,6 +249,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
           uploadInventory: (fields, { signal = controller.signal } = {}) =>
             post(config, 'inventory-snapshot', { ...fields, ...leaseBody }, { signal }),
+          ...(temuLogin?.operationRegion && { resolveInventoryRegion: name => temuLogin.operationRegion(config, name) }),
           uploadOpsData: (fields, { signal = controller.signal } = {}) =>
             post(config, 'shop-ops-sync', { ...fields, ...leaseBody }, { signal }),
         }),

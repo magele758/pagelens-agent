@@ -1,7 +1,7 @@
 // Executed in the seller tab. Keep this function independent of extension state.
 export function operateTemuSellerData({
   expectedUrl, kind, action = "read", expectedPageKey, inventoryAccount, inventoryScope = "all", scrollTop, pageSizeChoice = 500, targetPage,
-  inventoryDiagnostics = false, expandVariants = false, sweepBudgetMs = 15_000, resumeTop = null, completedSkcIds = null,
+  inventoryDiagnostics = false, groupedSweep = false, expandVariants = false, sweepBudgetMs = 15_000, resumeTop = null, completedSkcIds = null,
 } = {}) {
   const inventory = Boolean(inventoryAccount);
   const scrollOnly = inventory && kind === "products" && action === "inventory-scroll";
@@ -1124,7 +1124,9 @@ export function operateTemuSellerData({
           const start = performance.now();
           const snap = scanViewportOnce();
           stats.parseMs += performance.now() - start;
-          stats.peakHeapMiB = Math.max(stats.peakHeapMiB, heap());
+          stats.endHeapMiB = heap();
+          stats.heapLimitMiB = Math.round((performance.memory?.jsHeapSizeLimit || 0) / 1048576);
+          stats.peakHeapMiB = Math.max(stats.peakHeapMiB, stats.endHeapMiB);
           return snap;
         };
         const processStop = async () => {
@@ -1172,8 +1174,9 @@ export function operateTemuSellerData({
           if (typeof viewport.scrollTo === "function") viewport.scrollTo({ top: clamped, behavior: "instant" });
           else viewport.scrollTop = clamped;
           steps++;
-          await waitDomUpdate(productBody, 36);
-          await waitFrame(16);
+          // A settled mutation already includes a frame of quiet time. Only
+          // wait for another frame when the virtual list has not responded.
+          if (!await waitDomUpdate(productBody, 36)) await waitFrame(16);
         };
 
         if (viewport) {
@@ -1359,7 +1362,8 @@ export function operateTemuSellerData({
         return { ok: false, code: "pager-changed", error: "调整可视区域前未能核实商品列表的页码和筛选范围。" };
       if (expectedSkcs != null && mountedSkcs >= expectedSkcs) return { ok: true, applied: false, reason: "already-complete" };
       if (!scrollOwner || !expectedSkcs) return { ok: true, applied: false, reason: "unavailable" };
-      const height = Math.min(size === 500 ? 6000 : 14_000, scrollOwner.scrollHeight + 40);
+      const limit = groupedSweep ? Math.min(1900, scrollOwner.height * 3) : size === 500 ? 6000 : 14_000;
+      const height = Math.min(limit, scrollOwner.scrollHeight + 40);
       const state = window[viewportStateKey];
       const style = viewport.style;
       const stillApplied = state?.account === inventoryAccount && state.node === viewport &&

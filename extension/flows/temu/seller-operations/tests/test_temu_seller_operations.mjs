@@ -216,6 +216,7 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
   assert.equal(width.style.minHeight, "");
   assert.deepEqual(resize(), { ok: true, applied: false, reason: "unchanged" });
   Object.defineProperty(viewport, "scrollHeight", { value: 20_000, configurable: true });
+  assert.equal(resize({ groupedSweep: true }).height, 300);
   assert.equal(resize().height, 14_000);
   assert.equal(restore({ inventoryAccount: "另一家店" }).code, "shop-changed");
   document.querySelector("main").insertAdjacentHTML("beforeend", '<aside role="dialog">页面当前弹窗</aside>');
