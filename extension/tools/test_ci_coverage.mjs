@@ -102,9 +102,10 @@ function parseNeeds(lines) {
     const rest = match[1].trim();
     if (!rest) {
       for (let cursor = index + 1; cursor < lines.length; cursor++) {
-        const item = lines[cursor].match(/^      -\s+(.+)$/);
-        if (!item) break;
-        needs.push(unquote(item[1]));
+        if (lines[cursor].trim() === '') continue;
+        const item = lines[cursor].match(/^(\s+)-\s+(.+)$/);
+        if (!item || item[1].length < 4) break;
+        needs.push(unquote(item[2]));
       }
     } else if (rest.startsWith('[')) {
       needs.push(...rest.replace(/^\[|\]$/g, '').split(',').map(value => unquote(value.trim())).filter(Boolean));
@@ -146,16 +147,68 @@ function parseWorkflowJobs(workflow) {
   return jobs;
 }
 
-function jobRunsOnPullRequests(job, jobsByName, seen = new Set()) {
-  if (!job || job.if != null || seen.has(job.name)) return false;
-  seen.add(job.name);
-  return job.needs.every(name => jobRunsOnPullRequests(jobsByName.get(name), jobsByName, seen));
+function jobRunsOnPullRequests(job, jobsByName, visiting = new Set(), memo = new Map()) {
+  if (!job) return false;
+  if (memo.has(job.name)) return memo.get(job.name);
+  if (job.if != null || visiting.has(job.name)) {
+    memo.set(job.name, false);
+    return false;
+  }
+
+  visiting.add(job.name);
+  const runs = job.needs.every(name => jobRunsOnPullRequests(jobsByName.get(name), jobsByName, visiting, memo));
+  visiting.delete(job.name);
+  memo.set(job.name, runs);
+  return runs;
 }
 
 function pullRequestJobs(workflow) {
   const jobs = parseWorkflowJobs(workflow);
   const jobsByName = new Map(jobs.map(job => [job.name, job]));
-  return jobs.filter(job => jobRunsOnPullRequests(job, jobsByName));
+  const memo = new Map();
+  return jobs.filter(job => jobRunsOnPullRequests(job, jobsByName, new Set(), memo));
+}
+
+function parsePullRequestTypes(workflow) {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.findIndex(line => line === '  pull_request:');
+  if (start < 0) return null;
+
+  const types = [];
+  let inTypes = false;
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index];
+    if (line.trim() === '') continue;
+    if (/^  \S/.test(line) || /^[^ \t]/.test(line)) break;
+
+    const inline = line.match(/^    types:\s*(.*)$/);
+    if (inline) {
+      const rest = inline[1].trim();
+      if (!rest) {
+        inTypes = true;
+        continue;
+      }
+      if (rest.startsWith('[')) {
+        return rest.replace(/^\[|\]$/g, '').split(',').map(value => unquote(value.trim())).filter(Boolean);
+      }
+      return [unquote(rest)];
+    }
+    if (inTypes) {
+      const item = line.match(/^(\s+)-\s+(.+)$/);
+      if (!item || item[1].length < 4) break;
+      types.push(unquote(item[2]));
+    }
+  }
+  return inTypes ? types : undefined;
+}
+
+function assertPullRequestRunsOnUpdates(workflow, name) {
+  const types = parsePullRequestTypes(workflow);
+  assert.notEqual(types, null, `${name} must run on pull_request`);
+  if (types === undefined) return;
+  for (const type of ['opened', 'synchronize', 'reopened']) {
+    assert.ok(types.includes(type), `${name} pull_request types must include ${type}`);
+  }
 }
 
 function splitNpmScriptCommands(script) {
@@ -261,6 +314,7 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
     assert.equal(scripts?.[script], nodeCommand, `package.json must run the full ${suite} suite`);
   }
   assert.match(workflow, /^  pull_request:/m, 'test.yml must run on pull_request');
+  assertPullRequestRunsOnUpdates(workflow, 'test.yml');
   assert.match(workflow, /^  workflow_dispatch:/m, 'test.yml must support workflow_dispatch');
   assert.equal(jobHasCondition(workflow, 'unit-tests'), false, 'unit-tests must run on pull requests');
 });
@@ -269,6 +323,7 @@ for (const name of ['test.yml', 'bombadil.yml']) {
   test(`${name} declares workflow concurrency and avoids deprecated actions`, () => {
     const workflow = readWorkflow(name);
     assert.match(workflow, /^  pull_request:/m, `${name} must run on pull_request`);
+    assertPullRequestRunsOnUpdates(workflow, name);
     assert.match(workflow, /^concurrency:/m, `${name} must declare workflow concurrency`);
     assert.match(
       workflow,
