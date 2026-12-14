@@ -80,7 +80,7 @@ function localCredential(input) {
 }
 
 function knownOfficialApproval(entry) {
-  return entry.approvedOfficialLogin === true;
+  return entry.approvedOfficialLogin !== false;
 }
 
 export function createTemuLoginAccounts(api, {
