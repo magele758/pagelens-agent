@@ -3,6 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import { buildReleaseSignatureMessage, gatewayOriginPattern } from "../lib/flow-release/contract.js";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
+import { createSidepanelFlowRelease } from "../lib/flow-release/index.js";
 import {
   createFlowReleaseClient,
   fetchGatewayIdentity,
@@ -1102,4 +1103,70 @@ test("fetchGatewayIdentity throws auth_required on HTTP 401/403 and HTTP 200 cod
     assert.equal(denied.payload, null);
     assert.equal(resolveHits, 0);
   }
+});
+
+test("XHS pilot permits only an explicitly granted, online single DM draft and never live sending", async t => {
+  const signer = await makeSigner("pilot");
+  const pack = await signedRelease(signer, flowBody(), { notAfter: new Date(Date.now() + 3600_000).toISOString() });
+  const memory = {};
+  const previous = globalThis.chrome;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.chrome;
+    else globalThis.chrome = previous;
+  });
+  globalThis.chrome = {
+    runtime: { getURL: path => "chrome-extension://fixture/" + path, getManifest: () => ({ version: "0.12.1" }) },
+    storage: { local: {
+      async get(key) { return { [key]: memory[key] }; },
+      async set(values) { Object.assign(memory, values); },
+      async remove(key) { delete memory[key]; },
+    } },
+  };
+  let online = true;
+  const flow = allowFlow(pack, {
+    params_cap: { allowPrefill: true, allowLiveSend: true, maxPerRun: 5, tier: "conservative" },
+    offline_policy: "cache_ttl", ttl_sec: 600,
+  });
+  t.mock.method(globalThis, "fetch", async url => {
+    switch (routeOf(url)) {
+      case "flow-release-defaults.json": return jsonResponse(enabledConfig(signer));
+      case "identity": return jsonResponse({ tenantId: "acme", userId: "1", identify: "1", edition: "0" });
+      case "resolve":
+        if (!online) throw new Error("offline");
+        return jsonResponse({ flows: [flow] });
+      case "payload": return jsonResponse({ payload: pack.payload });
+      case "report": return jsonResponse({ ok: true });
+      default: throw new Error("unexpected request");
+    }
+  });
+  const pilot = await createSidepanelFlowRelease();
+  const draft = () => pilot.prepareWorkflow(FLOW_ID, { requireWrite: true, xhsDmDraft: true });
+  for (const options of [{}, { requireWrite: true }, { xhsDmDraft: true }]) {
+    const result = await pilot.prepareWorkflow(FLOW_ID, options);
+    assert.deepEqual(result.paramsCap, { allowPrefill: false, allowLiveSend: false, maxPerRun: 5, tier: "conservative" });
+  }
+  flow.unchanged = true;
+  const fresh = await draft();
+  assert.equal(fresh.fromCache, true); // Cached content, fresh online grant.
+  assert.deepEqual(fresh.paramsCap, { allowPrefill: true, allowLiveSend: false, maxPerRun: 1, tier: "conservative" });
+
+  for (const cap of [null, {}, { allowPrefill: false }, { allowPrefill: "true" },
+    { allowPrefill: true, allow_prefill: false }, { allowPrefill: false, allow_prefill: true },
+    { allowPrefill: true, maxPerRun: 0 }, { allowPrefill: true, max_per_run: -1 }]) {
+    flow.params_cap = cap;
+    const result = await draft();
+    assert.equal(result.paramsCap.allowPrefill, false);
+    assert.equal(result.paramsCap.allowLiveSend, false);
+    assert.equal(result.paramsCap.allow_prefill, undefined);
+  }
+  flow.params_cap = { allow_prefill: true, allow_live_send: true, max_per_run: 3 };
+  assert.deepEqual((await draft()).paramsCap, { allowPrefill: true, allowLiveSend: false, maxPerRun: 1 });
+  online = false;
+  assert.equal((await draft()).decision, "offline");
+  const cached = await pilot.prepareWorkflow(FLOW_ID);
+  assert.equal(cached.degradedOffline, true);
+  assert.equal(cached.paramsCap.allowPrefill, false);
+  online = true;
+  flow.release = (await signedRelease(signer, pack.payload, { notAfter: new Date(Date.now() - 60_000).toISOString() })).envelope;
+  assert.equal((await draft()).decision, "expired");
 });

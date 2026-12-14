@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { DEFAULT_MESSAGE_TEMPLATES, recordOutreachAttempt, createEmptyLedger, XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
-import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY, runXhsOutreach } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
@@ -1674,4 +1674,120 @@ test("a denied remote decision replaces a stale draft next to the outreach contr
   await t.waitFor(() => assert.equal(byId("outreach-preview").textContent, "请重新登录网关。"));
   assert.equal(byId("outreach-preview").hidden, false);
   assert.equal(runOutreach.mock.callCount(), 0);
+});
+
+async function draftPanel(t, prepareRemoteFlow) {
+  const { byId, change } = mount(t);
+  const getTargetTab = t.mock.fn(async () => tab);
+  const drafts = [];
+  const open = bindXiaohongshuLeadPanel({
+    prepareRemoteFlow, getTargetTab, loadReport: async () => outcomeReport(),
+    loadLedger: async () => createEmptyLedger(),
+    runOutreach: async request => {
+      if (!request.confirmedDmDraft) return runXhsOutreach(request);
+      drafts.push(request);
+      return {
+        ok: true, mode: "prefill_only", summary: { prefilled: 1, sent: 0 },
+        results: [{ ...request.confirmedDmDraft, status: "prefilled", unchanged: true }],
+      };
+    },
+  });
+  await open();
+  change("channel", "dm");
+  byId("lead-select-0").click();
+  change("templates", "你好 {nickname}，方便交流一下{topic}吗？", "input");
+  const plan = async () => {
+    byId("run-outreach").click();
+    await Promise.resolve(); // 让本地模式的 consultRemote 进入本次演练，避免命中上次回执。
+    await t.waitFor(() => {
+      assert.match(byId("outreach-preview").textContent, /演练计划/u);
+      assert.equal(byId("run-outreach").disabled, false);
+    });
+    return byId("fill-dm-draft");
+  };
+  return { byId, change, open, plan, drafts, getTargetTab };
+}
+
+test("single DM preview confirms one exact draft, never enables send or a CRM callback", async t => {
+  const gate = t.mock.fn(async () => ({ allowed: true, mode: "local" }));
+  const { plan, byId, drafts, getTargetTab } = await draftPanel(t, gate);
+  const button = await plan();
+  assert.equal(button.textContent, "打开私信并填入草稿");
+  assert.equal(getTargetTab.mock.callCount(), 0);
+  button.click();
+  button.click();
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /保留原文.*未发送/u));
+  assert.deepEqual(gate.mock.calls.map(c => c.arguments[0]), [{ requireWrite: false }, { requireWrite: true, xhsDmDraft: true }]);
+  assert.equal(byId("real-send-toggle").checked, false);
+  assert.equal(byId("fill-dm-draft"), null);
+  assert.equal(drafts.length, 1);
+  const [req] = drafts;
+  assert.deepEqual(req.confirmedDmDraft, { nickname: "小乐", userId: "high1234", message: "你好 小乐，方便交流一下AI工具吗？" });
+  assert.equal(req.config.executionMode, "dry_run");
+  assert.equal(req.config.realSendEnabled, false);
+  assert.equal(req.confirmLiveSend, undefined);
+  assert.equal(req.onVerifiedSend, undefined);
+});
+
+test("draft action is invalidated on changes, never offered for comments or multiple leads", async t => {
+  const { plan, byId, change, open, getTargetTab } = await draftPanel(t);
+  const old = await plan();
+  byId("lead-select-1").click();
+  assert.equal(byId("fill-dm-draft"), null);
+  assert.equal(await plan(), null);
+  byId("lead-select-0").click();
+  assert.ok(await plan());
+  change("templates", "请问目前遇到了什么问题？", "input");
+  assert.equal(byId("fill-dm-draft"), null);
+  assert.ok(await plan());
+  change("policy-tier", "pro");
+  assert.equal(byId("fill-dm-draft"), null);
+  change("channel", "comment_reply");
+  assert.equal(await plan(), null);
+  change("channel", "dm");
+  const next = await plan();
+  byId("close").click();
+  await open();
+  old.click();
+  next.click();
+  assert.equal(byId("fill-dm-draft"), null);
+  assert.equal(getTargetTab.mock.callCount(), 0);
+});
+
+const dmRelease = {
+  mode: "remote", allowed: true, releaseId: 4, scopeRevision: 2, contentSha256: "a".repeat(64),
+  paramsCap: { allowLiveSend: false, allowPrefill: true, maxPerRun: 1 },
+};
+
+test("draft rechecks a fresh online write grant and unchanged rules before accessing a tab", async t => {
+  let grant;
+  const { plan, byId, getTargetTab, drafts } = await draftPanel(t, async options =>
+    options.xhsDmDraft ? grant : { ...dmRelease, paramsCap: { allowPrefill: false } });
+  for (const changed of [
+    { allowed: false }, { mode: "local" }, { degradedOffline: true }, { paramsCap: {} }, { scopeRevision: 3 },
+    { paramsCap: { allowPrefill: false } }, { contentSha256: "b".repeat(64) }, { releaseId: 5 },
+    { payload: { copy: { templates: ["新话术，需要重新核对。"] } } },
+  ]) {
+    grant = { ...dmRelease, ...changed };
+    (await plan()).click();
+    await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
+    assert.match(byId("outreach-preview").textContent, /未获准|未授权|重新演练/u);
+    assert.equal(getTargetTab.mock.callCount(), 0);
+  }
+  grant = dmRelease;
+  (await plan()).click();
+  await t.waitFor(() => assert.equal(drafts.length, 1));
+  assert.equal(drafts[0].config.maxPerRun, 1);
+  assert.equal(drafts[0].config.realSendEnabled, false);
+});
+
+test("stopping during grant verification cannot open a DM or write a stale draft", async t => {
+  const pending = Promise.withResolvers();
+  const { byId, plan, getTargetTab } = await draftPanel(t, async options => options.requireWrite ? pending.promise : dmRelease);
+  (await plan()).click();
+  assert.equal(byId("stop-outreach").hidden, false);
+  byId("stop-outreach").click();
+  pending.resolve(dmRelease);
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /已停止/u));
+  assert.equal(getTargetTab.mock.callCount(), 0);
 });
