@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  waitForFluxTableReady,
   parseActivityTableRows,
   parseFluxPerformanceRows,
   parseOrderTableRows,
@@ -126,6 +127,17 @@ test('resolveShopOrderRegion reads saved region from local Temu account state', 
   };
   assert.equal(await resolveShopOrderRegion(api, 'Zolva one'), 'eu');
   assert.equal(await resolveShopOrderRegion(api, 'US Store'), 'us');
-  assert.equal(await resolveShopOrderRegion(api, 'Unknown'), 'eu'); // falls back to verifiedId
+  assert.equal(await resolveShopOrderRegion(api, 'Unknown'), 'global');
   assert.equal(await resolveShopOrderRegion(api, 'Zolva one', 'global'), 'global');
+});
+
+test('detail table waits for the actual period and two stable samples', async () => {
+  const row = { ok: true, items: [{}], range: '近1日', periods: ['近1日'], signature: 'new' };
+  const queue = [{ ...row, periods: ['近7日'] }, { ...row, loading: true }, row, row];
+  const api = { scripting: { executeScript: async () => [{ result: queue.shift() }] } };
+  const opts = { label: '近1日', pause: async () => {} };
+  assert.equal(await waitForFluxTableReady(api, 1, undefined, opts), row);
+  assert.equal(queue.length, 0);
+  queue.push({ ...row, networkError: true, confirmedEmpty: true });
+  await assert.rejects(waitForFluxTableReady(api, 1, undefined, opts), /网络错误/);
 });

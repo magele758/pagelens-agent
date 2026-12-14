@@ -53,7 +53,8 @@ export function temuShopInventoryProducts(inventory, candidates = []) {
   }
   return [...items.values()].map(({ skuIds, sellerCodes, sites, thumbnailUrl, ...item }) => {
     const suggestion = suggestions.get(item.skcId);
-    const ids = [...skuIds].sort();
+    // Keep the seller's variant order. Each seller code must stay paired with its own SKU.
+    const ids = [...skuIds];
     const sellerSkus = ids.map(id => sellerCodes.get(id) ?? null);
     return { ...item, skuIds: ids, ...(sellerSkus.some(Boolean) && { sellerSkus }),
       sites: [...sites].sort(), ...(thumbnailUrl && { thumbnailUrl }),
@@ -72,20 +73,14 @@ export async function syncTemuShopInventory(inventory, { upload, candidates, rep
     observedAt: inventory.scannedAt, productCount: count });
   if (!snapshotId) throw Error('服务端尚未准备好保存商品清单。');
   const pages = Math.ceil(count / chunkSize);
-  const uploadConcurrency = Math.min(3, Math.max(1, pages));
-  let nextPage = 1;
-  let completed = 0;
-  async function worker() {
-    while (nextPage <= pages) {
-      const page = nextPage++;
-      const offset = (page - 1) * chunkSize;
-      signal?.throwIfAborted();
-      await upload({ phase: 'page', snapshotId, page, products: products.slice(offset, offset + chunkSize) });
-      completed++;
-      await reportProgress?.({ step: '同步完整在售商品', detail: `第 ${completed} / ${pages} 页`, current: completed, total: pages });
-    }
+  // Non-streaming fallback. Announce each part before sending so Stop prevents the next write.
+  for (let page = 1; page <= pages; page++) {
+    const offset = (page - 1) * chunkSize;
+    signal?.throwIfAborted();
+    await reportProgress?.({ step: '同步完整在售商品', detail: `第 ${page} / ${pages} 页`, current: page, total: pages });
+    signal?.throwIfAborted();
+    await upload({ phase: 'page', snapshotId, page, products: products.slice(offset, offset + chunkSize) });
   }
-  if (pages > 0) await Promise.all(Array.from({ length: uploadConcurrency }, worker));
   signal?.throwIfAborted();
   const result = await upload({ phase: 'commit', snapshotId });
   return { snapshotId, count, ...result };

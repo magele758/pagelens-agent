@@ -208,7 +208,7 @@ export function createTemuLoginAccounts(api, {
 
   async function accountBackup(value, native = false) {
     const accounts = await Promise.all(value.accounts.map(async entry => {
-      const approval = knownOfficialApproval(entry) ? { approvedOfficialLogin: true } : {};
+      const approval = { approvedOfficialLogin: knownOfficialApproval(entry) };
       if (entry.kind === 'platform') return {
         id: entry.id, kind: entry.kind, label: safeAccountLabel(entry.label),
         region: normalizeRegion(entry.region),

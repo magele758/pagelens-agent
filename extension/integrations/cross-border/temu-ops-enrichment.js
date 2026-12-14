@@ -18,38 +18,22 @@ export async function resolveShopOrderRegion(api, shopName, explicitRegion) {
     const accounts = Array.isArray(state?.accounts) ? state.accounts : [];
     if (!accounts.length) return null;
     const targetName = String(shopName || '').trim().toLowerCase();
-    const byShop = targetName && accounts.find(acc =>
-      Array.isArray(acc?.shops) && acc.shops.some(s => String(s?.shopName || '').trim().toLowerCase() === targetName)
-    );
-    const byVerified = !byShop && state?.verifiedId
-      ? accounts.find(acc => acc?.id === state.verifiedId)
-      : null;
-    const byVerifiedShop = !byShop && !byVerified && targetName && String(state?.verifiedShop || '').trim().toLowerCase() === targetName && state?.selectedId
-      ? accounts.find(acc => acc?.id === state.selectedId)
-      : null;
-    const bySelected = !byShop && !byVerified && !byVerifiedShop && state?.selectedId
-      ? accounts.find(acc => acc?.id === state.selectedId)
-      : null;
-    const matched = byShop || byVerified || byVerifiedShop || bySelected;
+    const matches = accounts.filter(acc => targetName && Array.isArray(acc?.shops)
+      && acc.shops.some(s => String(s?.shopName || '').trim().toLowerCase() === targetName));
+    const matched = matches.length === 1 ? matches[0] : null;
     return matched?.region && Object.hasOwn(TEMU_REGION_ORIGINS, matched.region) ? matched.region : null;
   };
   try {
     // 1. Live session store (primary store used by temu-login-accounts.js)
     const sessionStored = await api?.storage?.session?.get?.(TEMU_ACCOUNTS_KEY);
-    const fromSession = pickFromState(sessionStored?.[TEMU_ACCOUNTS_KEY]);
-    if (fromSession) return fromSession;
+    const state = sessionStored?.[TEMU_ACCOUNTS_KEY];
+    if (state) return pickFromState(state) || 'global';
   } catch { /* continue */ }
   try {
-    // 2. Owner-scoped local backups ("pl.temuLogin.accounts:<owner>" or legacy "pl.temuLogin.accounts")
-    const allLocal = await api?.storage?.local?.get?.(null) || {};
-    const direct = pickFromState(allLocal[TEMU_ACCOUNTS_KEY]);
-    if (direct) return direct;
-    for (const [k, v] of Object.entries(allLocal)) {
-      if (k.startsWith(TEMU_ACCOUNTS_KEY + ':') && !k.includes(':binding:') && !k.includes(':native:')) {
-        const hit = pickFromState(v);
-        if (hit) return hit;
-      }
-    }
+    // Legacy key only. Never enumerate another owner's backups (or the full product cache).
+    const legacy = await api?.storage?.local?.get?.(TEMU_ACCOUNTS_KEY);
+    const hit = pickFromState(legacy?.[TEMU_ACCOUNTS_KEY]);
+    if (hit) return hit;
   } catch { /* fallback to global */ }
   return 'global';
 }
@@ -82,7 +66,7 @@ const parseCurrency = text => {
   if (/GBP|£/iu.test(s)) return 'GBP';
   if (/EUR|€/iu.test(s)) return 'EUR';
   if (/USD|\$/iu.test(s)) return 'USD';
-  return 'CNY';
+  return 'UNKNOWN';
 };
 const parseTimestampMs = text => {
   const s = compact(text);
@@ -110,7 +94,7 @@ export function parseActivityTableRows(rawRows) {
     const site = compact(row?.生效站点 || row?.站点 || row?.经营站点 || '').replace(/站点?$/u, '').slice(0, 40);
     const period = compact(row?.场次信息 || row?.活动时间 || row?.生效时间 || '');
     const range = /(\d{4}-\d{2}-\d{2})\s*[~～至—–-]\s*(\d{4}-\d{2}-\d{2})/u.exec(period);
-    const status = compact(row?.状态 || row?.活动状态 || row?.报名状态 || '已报名').slice(0, 32);
+    const status = compact(row?.状态 || row?.活动状态 || row?.报名状态 || '未核实').slice(0, 32);
     const priceField = row?.活动申报价 || row?.活动价 || row?.申报价 || row?.促销价 || '';
     const activityPriceCny = parseMoneySafe(priceField);
     const key = [spuId, skcId, skuId, site, activityName, range?.[1] || ''].join('|');
@@ -212,7 +196,7 @@ export function parseOrderTableRows(rawRows, watermarkMs = 0) {
     const qtyRaw = findVal(/数量|件数|购买数量|商品数量/u);
     const subQtyMatch = /(?:^|\s)[x×]\s*(\d{1,4})(?=\s|子订单号|SKU|$)/iu.exec(subOrderInfo);
     const quantity = Math.max(1, parseIntSafe(qtyRaw) || (subQtyMatch ? Number(subQtyMatch[1]) : 1) || 1);
-    const moneyRaw = findVal(/实付|订单金额|商品金额|申报价|总价|金额/u);
+    const moneyRaw = findVal(/实付|订单金额|商品金额|总价/u);
     const amountCny = parseMoneySafe(moneyRaw);
     const currency = parseCurrency(moneyRaw);
     const siteFromInfo = /(?:站点名|站点)\s*[:：]\s*([^\s|]+)/u.exec(orderInfo || joined)?.[1]
@@ -403,17 +387,17 @@ function extractTemuHomeMetrics() {
   return { ok: true, href: location.href, metrics, loading };
 }
 
-function extractFluxAnalysisRows() {
+export function extractFluxAnalysisRows() {
   const compactText = node => String(node?.innerText ?? node?.textContent ?? '').normalize('NFKC').replace(/\s+/gu, ' ').trim();
   const visible = node => node && node.isConnected && node.getClientRects().length > 0 &&
     !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility !== 'hidden';
   const parseMetricNum = (cellText) => {
     const s = compactText(cellText).split(/较前/u)[0].trim();
-    if (!s || s === '-' || s === '--') return 0;
+    if (!s || s === '-' || s === '--') return null;
     const m = s.match(/(\d[\d,]*(?:\.\d+)?)/u);
-    if (!m) return 0;
+    if (!m) return null;
     const n = Number(m[1].replaceAll(',', ''));
-    return Number.isFinite(n) ? n : 0;
+    return Number.isFinite(n) ? n : null;
   };
   const parsePct = (cellText) => {
     const s = compactText(cellText).split(/较前/u)[0].trim();
@@ -518,23 +502,31 @@ function extractFluxAnalysisRows() {
   const activePage = Number(pagerEl?.querySelector('[class*="active" i],[aria-current="page"]')?.innerText?.trim() || 1);
   const loading = Boolean([...document.querySelectorAll("[aria-busy='true'],[data-testid='beast-core-loading'],[class*='SPN_spinning_'],[class*='SPN_mask']")].find(visible));
   const firstSpu = items[0]?.spuId || '';
-  return { ok: true, items, totalCount, activePage, hasNext: Boolean(nextBtn), firstSpu, loading };
+  const detail = [...document.querySelectorAll('[class*="flux-analysis_dividerCnt"]')].find(visible);
+  const range = compactText(detail?.querySelector('[class*="TAB_tabItem_"][class*="TAB_active_"],[role="tab"][aria-selected="true"]'));
+  const networkError = /network\s*error|网络异常|网络错误|加载失败/iu.test(document.body.innerText);
+  const pageSize = Number(pagerEl?.querySelector('input')?.value || 0);
+  const confirmedEmpty = !items.length && !networkError && !loading &&
+    (/共有?\s*0\s*条/u.test(pagerText) || tables.some(t => /暂无数据|暂无商品/u.test(compactText(t))));
+  const periods = [...new Set(bodyRows.flatMap(tr =>
+    [...compactText(tr).matchAll(/较前\s*([17])\s*日/gu)].map(m => '近' + m[1] + '日')))];
+  const signature = JSON.stringify([periods, totalCount, items.map(i => [i.spuId, i.skcId, i.impressions, i.clicks])]);
+  return { ok: true, items, totalCount, activePage, hasNext: Boolean(nextBtn), firstSpu, loading,
+    periods, range, pageSize, networkError, confirmedEmpty, signature };
 }
 
-function clickFluxTimeRange(labelText) {
+export function clickFluxTimeRange(labelText) {
   const compactText = node => String(node?.innerText ?? node?.textContent ?? '').normalize('NFKC').replace(/\s+/gu, ' ').trim();
   const visible = node => node && node.isConnected && node.getClientRects().length > 0 &&
     !node.closest('[hidden],[inert],[aria-hidden="true"]') && getComputedStyle(node).visibility !== 'hidden';
-  // Click ALL matching capsule tabs (summary + product table) so both switch cleanly
-  const tabs = [...document.querySelectorAll('[class*="TAB_tabItem_"], [role="tab"]')].filter(el => visible(el) && compactText(el) === labelText);
-  let clicked = 0;
-  for (const tab of tabs) {
-    if (!/active/iu.test(String(tab.className || ''))) {
-      tab.click();
-      clicked += 1;
-    }
-  }
-  return { found: tabs.length, clicked };
+  // The summary and detail use independent tabs. Never fan out one click to both.
+  const tabs = [...document.querySelectorAll('[class*="flux-analysis_dividerCnt"] [class*="TAB_tabItem_"],[class*="flux-analysis_dividerCnt"] [role="tab"]')]
+    .filter(el => visible(el) && compactText(el) === labelText);
+  if (tabs.length !== 1) return { found: tabs.length, clicked: 0 };
+  const tab = tabs[0];
+  const selected = /TAB_active_/u.test(tab.className) || tab.getAttribute('aria-selected') === 'true';
+  if (!selected) tab.click();
+  return { found: 1, clicked: Number(!selected) };
 }
 
 function openFluxPageSizeDropdown() {
@@ -611,70 +603,65 @@ function clickFluxNextPageBtn(targetPageNum) {
   return true;
 }
 
-async function waitForFluxTableReady(api, tabId, signal, { maxWaitMs = 10_000, prevFirstSpu = null, prevPage = null } = {}) {
-  const deadline = Date.now() + maxWaitMs;
-  let last = { items: [], hasNext: false, activePage: 1, totalCount: 0 };
-  while (Date.now() < deadline) {
-    signal?.throwIfAborted();
-    await wait(700);
-    const [reply] = await api.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      func: extractFluxAnalysisRows,
-    }).catch(() => []);
-    if (reply?.result?.ok) {
-      last = reply.result;
-      const pageChanged = prevPage == null || reply.result.activePage !== prevPage || (prevFirstSpu != null && reply.result.firstSpu !== prevFirstSpu);
-      if (!reply.result.loading && pageChanged && (reply.result.items.length > 0 || Date.now() > deadline - 3000)) {
-        return reply.result;
-      }
-    }
-  }
-  return last;
+async function fluxAction(api, tabId, signal, func, ...args) {
+  signal?.throwIfAborted();
+  const [frame] = await api.scripting.executeScript({ target: { tabId, frameIds: [0] }, func, args });
+  return frame?.result;
 }
 
-async function collectFluxWindow(api, tabId, labelText, signal, maxPages = 10) {
-  await api.scripting.executeScript({
-    target: { tabId, frameIds: [0] },
-    func: clickFluxTimeRange,
-    args: [labelText],
-  }).catch(() => []);
-  await wait(1100);
-  // Ensure page size = 100
-  const [sizeOpen] = await api.scripting.executeScript({
-    target: { tabId, frameIds: [0] },
-    func: openFluxPageSizeDropdown,
-  }).catch(() => []);
-  if (sizeOpen?.result?.found && !sizeOpen?.result?.already100) {
-    await wait(450);
-    await api.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      func: pickVisibleListboxOption,
-      args: ['100'],
-    }).catch(() => []);
-    await wait(1200);
+export async function waitForFluxTableReady(api, tabId, signal, {
+  maxWaitMs = 20000, label, page, prior, size, pause = wait,
+} = {}) {
+  const deadline = Date.now() + maxWaitMs;
+  let stable, sawLoading = false;
+  while (Date.now() < deadline) {
+    await pause(750);
+    const data = await fluxAction(api, tabId, signal, extractFluxAnalysisRows);
+    if (data?.networkError) throw Error('商品明细网络错误');
+    if (data?.loading) sawLoading = true;
+    if (!data?.ok || data.loading || data.periods?.some(period => period !== data.range) || !data.range || (label && data.range !== label) ||
+        (page && data.activePage !== page) || (size && data.pageSize !== size) ||
+        (!data.items.length && !data.confirmedEmpty) ||
+        (prior && prior.signature === data.signature && (!sawLoading || page > 1 || prior.range !== data.range) && !data.confirmedEmpty)) {
+      stable = undefined;
+      continue;
+    }
+    const key = JSON.stringify([data.range, data.activePage, data.pageSize, data.signature]);
+    if (stable === key) return data;
+    stable = key;
   }
-  const bySpu = new Map();
-  let pageData = await waitForFluxTableReady(api, tabId, signal, { maxWaitMs: 9000 });
-  for (const item of pageData.items || []) bySpu.set(item.spuId || item.skcId, item);
-  let pageCount = 1;
-  while (pageCount < maxPages && (pageData.hasNext || (pageData.totalCount > 0 && bySpu.size < Math.min(pageData.totalCount, maxPages * 100)))) {
-    signal?.throwIfAborted();
-    const prevFirst = pageData.firstSpu;
-    const prevPage = pageData.activePage;
-    const [moved] = await api.scripting.executeScript({
-      target: { tabId, frameIds: [0] },
-      func: clickFluxNextPageBtn,
-      args: [prevPage + 1],
-    }).catch(() => []);
-    if (!moved?.result) break;
-    await wait(900);
-    pageData = await waitForFluxTableReady(api, tabId, signal, { maxWaitMs: 8500, prevFirstSpu: prevFirst, prevPage });
-    const beforeSize = bySpu.size;
-    for (const item of pageData.items || []) bySpu.set(item.spuId || item.skcId, item);
-    if (bySpu.size === beforeSize && pageData.activePage === prevPage) break;
-    pageCount += 1;
+  throw Error('未核实商品明细的日期或分页数据');
+}
+
+async function collectFluxWindow(api, tabId, label, signal, maxPages, onPage) {
+  const act = (fn, ...args) => fluxAction(api, tabId, signal, fn, ...args);
+  const ready = opts => waitForFluxTableReady(api, tabId, signal, opts);
+  const prior = await ready({});
+  const change = await act(clickFluxTimeRange, label);
+  if (change?.found !== 1) throw Error('未找到商品明细日期');
+  let data = change.clicked ? await ready({ label, page: 1, prior }) : prior;
+  if (data.range !== label || data.activePage !== 1) throw Error('商品明细日期或起始页不符');
+  if (data.confirmedEmpty) return [];
+  if (data.pageSize !== 100 && data.totalCount > data.items.length) {
+    const sizeOpen = await act(openFluxPageSizeDropdown);
+    if (sizeOpen?.found && !sizeOpen.already100) {
+      await wait(650);
+      if (!await act(pickVisibleListboxOption, '100')) throw Error('未核实商品明细分页选项');
+      data = await ready({ label, page: 1, size: 100, prior: data });
+    }
   }
-  return [...bySpu.values()];
+  const result = new Map();
+  for (let index = 1; index <= maxPages; index++) {
+    for (const item of data.items) result.set(item.skcId || item.spuId, item);
+    await onPage?.(index, result.size);
+    if (!data.hasNext && data.totalCount <= result.size) break;
+    if (index === maxPages) throw Error('商品明细未读完');
+    await wait(650);
+    if (!await act(clickFluxNextPageBtn, index + 1)) throw Error('商品明细翻页失败');
+    data = await ready({ label, page: index + 1, prior: data });
+    if (!data.items.length) throw Error('商品明细翻页未返回新数据');
+  }
+  return [...result.values()];
 }
 
 export async function enrichTemuShopOperations({
@@ -695,7 +682,8 @@ export async function enrichTemuShopOperations({
   const orderOrigin = temuRegionOrigin(orderRegion);
   const hasOrderOriginPermission = orderOrigin === origin ||
     await api.permissions.contains({ origins: [orderOrigin + '/*'] }).catch(() => false);
-  const effectiveOrderOrigin = hasOrderOriginPermission ? orderOrigin : origin;
+  if (!hasOrderOriginPermission) return { error: '未获得对应区域的访问权限' };
+  const effectiveOrderOrigin = orderOrigin;
   const regionLabel = { global: '全球', us: '美国', eu: '欧区' }[orderRegion] || '全球';
 
   const storageKey = WATERMARK_PREFIX + encodeURIComponent(shopName.toLowerCase());
@@ -718,23 +706,29 @@ export async function enrichTemuShopOperations({
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `读取${regionLabel}首页经营概览`, tabId: tab.id });
     const ensureRegionalAccess = async (targetUrl, targetPath) => {
       await api.tabs.update(tab.id, { url: targetUrl });
-      const deadline = Date.now() + 10_000;
+      const target = new URL(targetUrl);
+      let attemptedLogin = false;
+      let deadline = Date.now() + 15_000;
       while (Date.now() < deadline) {
         signal?.throwIfAborted();
         await wait(700);
         const t = await api.tabs.get(tab.id).catch(() => null);
         if (!t || t.status !== 'complete') continue;
         if (/\/auth\/|login/iu.test(t.url || '')) {
+          if (attemptedLogin) continue;
+          attemptedLogin = true;
           await loginTemuFromSource(tab, { ssoOnly: true }, { api, region: orderRegion, targetPath, signal, approvedOfficialLogin: true }).catch(() => null);
           await api.tabs.update(tab.id, { url: targetUrl });
-          await wait(1200);
+          deadline = Date.now() + 15_000;
+          continue;
         }
-        return true;
+        const actual = new URL(t.url || 'about:blank');
+        if (actual.origin === target.origin && (targetPath === '/' || actual.pathname === target.pathname)) return true;
       }
       return false;
     };
 
-    await ensureRegionalAccess(effectiveOrderOrigin + '/', '/');
+    if (!await ensureRegionalAccess(effectiveOrderOrigin + '/', '/')) throw Error('店铺区域尚未就绪');
     let homeMetrics = [];
     const homeDeadline = Date.now() + 10_000;
     while (Date.now() < homeDeadline) {
@@ -791,14 +785,29 @@ export async function enrichTemuShopOperations({
     const actData = await readPageRows(api, tab.id, origin + '/activity/marketing-activity/log', signal, 11_000).catch(() => ({ rows: [] }));
     const activities = parseActivityTableRows(actData.rows);
 
-    // 4. Regional Traffic Analysis: 100/page, up to 10 pages, 近1日 + 近7日 + ordered product ID lookup
+    // 4. Regional Traffic Analysis: prefer 100/page, verify all pages, 近1日 + 近7日 + ordered product ID lookup
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `读取${regionLabel}近1日商品流量（每页100条）`, tabId: tab.id });
-    await ensureRegionalAccess(effectiveOrderOrigin + '/main/flux-analysis', '/main/flux-analysis');
-    await wait(1200);
-    const traffic1d = await collectFluxWindow(api, tab.id, '近1日', signal, 10).catch(() => []);
-
-    await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `读取${regionLabel}近7日商品流量（每页100条）`, tabId: tab.id });
-    const traffic7d = await collectFluxWindow(api, tab.id, '近7日', signal, 10).catch(() => []);
+    const trafficIssues = [];
+    async function readWindow(label, reset) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        signal?.throwIfAborted();
+        try {
+          if (attempt) await wait(4000 * attempt);
+          if ((reset || attempt) && !await ensureRegionalAccess(effectiveOrderOrigin + '/main/flux-analysis', '/main/flux-analysis'))
+            throw Error('流量分析区域尚未就绪');
+          return await collectFluxWindow(api, tab.id, label, signal, 200, (page, count) =>
+            reportProgress?.({ step: '读取商品明细', detail: label + '第' + page + '页，已读取' + count + '条', tabId: tab.id }));
+        } catch {
+          signal?.throwIfAborted();
+          if (attempt === 2) trafficIssues.push(label);
+          else await reportProgress?.({ step: '等待商品明细恢复', detail: label + '数据未就绪，稍后重新读取', tabId: tab.id });
+        }
+      }
+      return [];
+    }
+    const traffic1d = await readWindow('近1日', true);
+    await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: '读取近7日商品流量', tabId: tab.id });
+    const traffic7d = await readWindow('近7日', trafficIssues.length > 0);
 
     // 5. Targeted lookup in 商品ID查询 for recently ordered SKCs (or SPUs) across 近7日 & 近1日
     const orderedTraffic = [];
@@ -806,14 +815,16 @@ export async function enrichTemuShopOperations({
     const mergedOrderedSpus = [...new Set([...orderedSpus, ...trafficOrderedSpus])].slice(0, 20);
     const lookupIds = orderedSkcs.length ? orderedSkcs : mergedOrderedSpus;
     const lookupType = orderedSkcs.length ? 'SKC' : 'SPU';
-    if (lookupIds.length) {
+    if (lookupIds.length && traffic7d.length) {
+      try {
       await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `定向检索 ${lookupIds.length} 个近期出单商品流量`, tabId: tab.id });
       const [idOpen] = await api.scripting.executeScript({
         target: { tabId: tab.id, frameIds: [0] },
         func: openFluxIdTypeDropdown,
         args: [lookupType],
       }).catch(() => []);
-      if (idOpen?.result?.found && !idOpen?.result?.alreadyMatched) {
+      if (!idOpen?.result?.found) throw Error('商品查询方式未就绪');
+      if (!idOpen.result.alreadyMatched) {
         await wait(450);
         await api.scripting.executeScript({
           target: { tabId: tab.id, frameIds: [0] },
@@ -822,14 +833,21 @@ export async function enrichTemuShopOperations({
         }).catch(() => []);
         await wait(400);
       }
+      const beforeLookup = await waitForFluxTableReady(api, tab.id, signal, { label: '近7日' });
       const [queried] = await api.scripting.executeScript({
         target: { tabId: tab.id, frameIds: [0] },
         func: fillAndQueryFluxIds,
         args: [lookupIds.join(',')],
       }).catch(() => []);
-      if (queried?.result?.ok) {
+      if (!queried?.result?.ok) throw Error('商品查询未执行');
+      const verifyIds = data => {
+        if (data.items.some(item => !lookupIds.includes(lookupType === 'SKC' ? item.skcId : item.spuId)))
+          throw Error('查询结果与指定商品不符');
+      };
+      {
         await wait(1300);
-        const ord7d = await waitForFluxTableReady(api, tab.id, signal, { maxWaitMs: 7000 });
+        const ord7d = await waitForFluxTableReady(api, tab.id, signal, { label: '近7日', page: 1, prior: beforeLookup });
+        verifyIds(ord7d);
         for (const item of ord7d.items || []) orderedTraffic.push({ ...item, window: '7d', isOrderedLookup: true });
         await api.scripting.executeScript({
           target: { tabId: tab.id, frameIds: [0] },
@@ -837,37 +855,28 @@ export async function enrichTemuShopOperations({
           args: ['近1日'],
         }).catch(() => []);
         await wait(1200);
-        const ord1d = await waitForFluxTableReady(api, tab.id, signal, { maxWaitMs: 7000 });
+        const ord1d = await waitForFluxTableReady(api, tab.id, signal, { label: '近1日', page: 1, prior: ord7d });
+        verifyIds(ord1d);
         for (const item of ord1d.items || []) orderedTraffic.push({ ...item, window: '1d', isOrderedLookup: true });
+      }
+      } catch {
+        signal?.throwIfAborted();
+        trafficIssues.push('定向检索');
       }
     }
 
-    // Backwards-compatible summary performance rows derived from 7d traffic
-    const performance = traffic7d.map(row => ({
-      spuId: row.spuId,
-      ...(row.skcId && { skcId: row.skcId }),
-      ...(row.skuId && { skuId: row.skuId }),
-      impressions30d: row.impressions,
-      clicks30d: row.clicks,
-      paidUnits30d: row.paidUnits,
-      revenueCny: 0,
-    }));
-
+    // A seven-day sample is never evidence of thirty days of inactivity.
     const observedAt = Date.now();
-    await uploadOpsData({
-      shopName,
-      origin: effectiveOrderOrigin,
-      orderRegion,
-      incremental: cacheMode !== 'full',
-      observedAt,
-      orders,
-      activities,
-      performance,
-      traffic1d,
-      traffic7d,
-      orderedTraffic,
-      dailyMetrics: homeMetrics,
-    }, { signal });
+    const header = { shopName, origin: effectiveOrderOrigin, orderRegion, observedAt, incremental: cacheMode !== 'full' };
+    // Keep each period well below the 2 MiB worker request limit.
+    for (const [key, rows] of Object.entries({ traffic1d, traffic7d })) {
+      for (let offset = 0; offset < rows.length; offset += 400) {
+        signal?.throwIfAborted();
+        await uploadOpsData({ ...header, [key]: rows.slice(offset, offset + 400), moreParts: true }, { signal });
+      }
+    }
+    await uploadOpsData({ ...header, orders, activities, performance: [], orderedTraffic,
+      dailyMetrics: homeMetrics, finishTraffic: Boolean(traffic1d.length || traffic7d.length) }, { signal });
 
     if (api.storage?.local?.set) {
       await api.storage.local.set({
@@ -885,6 +894,7 @@ export async function enrichTemuShopOperations({
       orderRegion,
       orderCount: orders.length,
       activityCount: activities.length,
+      ...(trafficIssues.length && { error: trafficIssues.join("、") + "流量未核实" }),
       performanceCount: traffic7d.length,
       traffic1dCount: traffic1d.length,
       traffic7dCount: traffic7d.length,

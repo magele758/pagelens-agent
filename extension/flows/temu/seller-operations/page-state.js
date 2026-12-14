@@ -792,7 +792,21 @@ export function operateTemuSellerData({
 
       const thumbCache = new WeakMap();
       const infoTextCache = new WeakMap();
-      const completedRowNodes = new WeakSet();
+      // Virtual tables can reuse TR and TD nodes for a different product.
+      const completedRowNodes = new WeakMap();
+      const invalidateRows = mutations => {
+        for (const { target } of mutations) {
+          const el = target.nodeType === 1 ? target : target.parentElement;
+          const row = el?.closest("tr,[role='row']");
+          const cell = el?.closest("td,[role='cell']");
+          if (row) completedRowNodes.delete(row);
+          if (cell) { infoTextCache.delete(cell); thumbCache.delete(cell); }
+        }
+      };
+      const observer = typeof MutationObserver === "function" ? new MutationObserver(invalidateRows) : null;
+      const stats = { parseMs: 0, expandMs: 0, loadingMs: 0, backtracks: 0, peakHeapMiB: 0 };
+      const heap = () => Math.round((performance.memory?.usedJSHeapSize || 0) / 1048576);
+      const gaps = new Map();
       const collectedRecords = new Map();
       const collectedBySku = new Map();
       const seenSkcs = new Set(Array.isArray(completedSkcIds) ? completedSkcIds : []);
@@ -802,7 +816,11 @@ export function operateTemuSellerData({
 
       function scanViewportOnce() {
         const allBodyRows = readLiveBodyRows().slice(0, rowLimit);
-        const readRows = allBodyRows.filter(row => !completedRowNodes.has(row));
+        if (observer) invalidateRows(observer.takeRecords());
+        const readRows = allBodyRows.filter(row => {
+          const group = completedRowNodes.get(row);
+          return !group || !group.every(node => node.isConnected && completedRowNodes.has(node));
+        });
         if (!readRows.length) {
           return { rows: [], expandable: [], hiddenVariantRows: 0, variantCoverage: [], unresolvedVariantDisclosures: 0, completedGroups: [] };
         }
@@ -1063,7 +1081,7 @@ export function operateTemuSellerData({
         }
         for (const group of snap.completedGroups || []) {
           if (completeSkcs.has(group.skcId)) {
-            for (const rowNode of group.rowNodes) completedRowNodes.add(rowNode);
+            for (const rowNode of group.rowNodes) completedRowNodes.set(rowNode, group.rowNodes);
           }
         }
         return { orphan: false, added };
@@ -1079,7 +1097,10 @@ export function operateTemuSellerData({
       const sweepStart = performance.now();
 
       return (async () => {
+        observer?.observe(productBody, { subtree: true, childList: true, characterData: true, attributes: true,
+          attributeFilter: ["src", "rowspan", "colspan", "aria-expanded", "data-row-key"] });
         const waitIfLoading = async () => {
+          const start = performance.now();
           let inv = checkInvariants();
           if (!inv) return null;
           if (inv.code !== "loading") return inv;
@@ -1095,11 +1116,19 @@ export function operateTemuSellerData({
             await waitMs(220);
             inv = checkInvariants();
           }
+          stats.loadingMs += performance.now() - start;
           return inv;
         };
 
+        const scan = () => {
+          const start = performance.now();
+          const snap = scanViewportOnce();
+          stats.parseMs += performance.now() - start;
+          stats.peakHeapMiB = Math.max(stats.peakHeapMiB, heap());
+          return snap;
+        };
         const processStop = async () => {
-          let snap = scanViewportOnce();
+          let snap = scan();
           for (let round = 0; expandVariants && snap.expandable.length > 0 && round < 8; round++) {
             const clicked = [];
             for (const control of snap.expandable) {
@@ -1111,17 +1140,23 @@ export function operateTemuSellerData({
             }
             if (!clicked.length) break;
             expandedClicks += clicked.length;
+            const expandStart = performance.now();
             await waitDomUpdate(productBody, 2500, () =>
               clicked.every(c => !c.isConnected || !remainingVariants(fastText(c) || compact(c.getAttribute("aria-label")))));
             await waitFrame(16);
             const inv = await waitIfLoading();
             if (inv) return { fatal: inv };
-            snap = scanViewportOnce();
+            stats.expandMs += performance.now() - expandStart;
+            snap = scan();
           }
           for (const cov of snap.variantCoverage) {
             skcMinimums.set(cov.skcId, Math.max(cov.minimum, skcMinimums.get(cov.skcId) || 0));
           }
           const merged = mergeViewport(snap);
+          for (const cov of snap.variantCoverage) {
+            if (completeSkcs.has(cov.skcId)) gaps.delete(cov.skcId);
+            else if (viewport) gaps.set(cov.skcId, viewport.scrollTop);
+          }
           if (!merged.orphan) {
             maxHidden = Math.max(maxHidden, snap.hiddenVariantRows);
             maxUnresolved = Math.max(maxUnresolved, snap.unresolvedVariantDisclosures);
@@ -1137,7 +1172,7 @@ export function operateTemuSellerData({
           if (typeof viewport.scrollTo === "function") viewport.scrollTo({ top: clamped, behavior: "instant" });
           else viewport.scrollTop = clamped;
           steps++;
-          await waitDomUpdate(productBody, 70);
+          await waitDomUpdate(productBody, 36);
           await waitFrame(16);
         };
 
@@ -1156,7 +1191,7 @@ export function operateTemuSellerData({
         if (stop.fatal) return stop.fatal;
         if (stop.orphan) incompleteSweep = true;
 
-        let stride = 0.78;
+        let stride = 0.90, stableStops = 0;
         let partialSweep = false;
         let lastTop = viewport ? readScrollPos().top : 0;
 
@@ -1168,6 +1203,20 @@ export function operateTemuSellerData({
           const sc = readScrollPos();
           if (sc.top >= sc.end - 2) {
             if (sweepExpectedSkcs != null && !pageSatisfied()) {
+              // A known split group is cheaper to revisit than an entire page.
+              if (!didGapPass && gaps.size && gaps.size <= 8 && seenSkcs.size === sweepExpectedSkcs) {
+                didGapPass = true;
+                maxHidden = maxUnresolved = 0;
+                for (const top of new Set(gaps.values())) {
+                  await scrollAndWait(Math.max(0, top - sc.height * 0.35));
+                  inv = await waitIfLoading();
+                  if (inv) return inv;
+                  stop = await processStop();
+                  if (stop.fatal) return stop.fatal;
+                  if (pageSatisfied()) break;
+                }
+                break;
+              }
               const prevEnd = sc.end;
               await waitDomUpdate(productBody, 1200, () => Math.max(0, viewport.scrollHeight - viewport.clientHeight) > prevEnd + 2);
               const afterWait = readScrollPos();
@@ -1190,7 +1239,7 @@ export function operateTemuSellerData({
           let stepStride = stride;
           const tailCov = stop.snap?.variantCoverage?.at(-1);
           if (tailCov && !tailCov.complete && !completeSkcs.has(tailCov.skcId) && stepStride > 0.55) {
-            stepStride = 0.55;
+            stepStride = 0.68;
           }
           const prevTop = sc.top;
           const nextTop = Math.min(sc.end, prevTop + Math.max(2, Math.floor(sc.height * stepStride)));
@@ -1200,6 +1249,9 @@ export function operateTemuSellerData({
           stop = await processStop();
           if (stop.fatal) return stop.fatal;
           if (stop.orphan) {
+            stats.backtracks++;
+            stride = Math.min(stride, 0.7);
+            stableStops = 0;
             let recovered = false;
             const distance = readScrollPos().top - prevTop;
             for (const frac of [0.5, 0.25]) {
@@ -1217,6 +1269,7 @@ export function operateTemuSellerData({
               break;
             }
           }
+          if (!didGapPass && stop.added && ++stableStops >= 3) stride = Math.min(0.98, stride + 0.04);
           const curTop = readScrollPos().top;
           if (curTop <= lastTop + 1 && curTop < readScrollPos().end - 2) {
             incompleteSweep = true;
@@ -1250,9 +1303,9 @@ export function operateTemuSellerData({
           })),
           unresolvedVariantDisclosures: maxUnresolved,
           visibility: document.visibilityState,
-          sweepStats: { steps, expandedClicks, elapsedMs: Math.round(performance.now() - sweepStart), didGapPass },
+          sweepStats: { ...stats, steps, expandedClicks, elapsedMs: Math.round(performance.now() - sweepStart), didGapPass },
         };
-      })();
+      })().finally(() => observer?.disconnect());
     }
     const productRows = records.filter(({ fields }) => {
       const sku = Object.keys(fields).find(key => /^SKU\s*ID$/iu.test(key));

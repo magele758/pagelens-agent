@@ -1,0 +1,30 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { accountStore } from './temu-account-store.mjs';
+
+test('native account backup is sealed, owner-bound and revision checked', t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'pl-vault-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const owner = 'a'.repeat(64);
+  const call = fields => accountStore({ owner, action: 'read', ...fields }, home);
+  const state = { owner, accounts: [{ credential: { password: 'test-secret' } }] };
+  const write = { state, revision: null, action: 'write' };
+  assert.equal(call().state, null);
+  const saved = call(write);
+  assert.ok(saved.revision);
+  const file = path.join(home, '.pagelens-private', owner + '.vault');
+  assert.equal(fs.readFileSync(file).includes('test-secret'), false);
+  assert.equal(call(write).code, 'conflict');
+  assert.deepEqual(call().state, state);
+  assert.equal(call({ owner: 'b'.repeat(64) }).state, null);
+  assert.equal(call({ scope: 'agent' }).ok, false);
+  assert.equal(call({ owner: '../x' }).ok, false);
+  const bytes = fs.readFileSync(file);
+  bytes[0] ^= 1;
+  fs.writeFileSync(file, bytes);
+  assert.equal(call().ok, false);
+  assert.equal(call({ ...write, revision: saved.revision }).ok, false);
+});
