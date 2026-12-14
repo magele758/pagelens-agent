@@ -68,3 +68,12 @@ test('a partially read viewport can only fill missing images on exact cached ide
   assert.equal(result.products[2].thumbnailUrl, undefined);
   assert.equal(enrichTemuInventoryThumbnails(cached, { ...observations, account: 'Other Shop' }), null);
 });
+
+test('preserves the first visible SKU and the corresponding seller code', () => {
+  const inventory = fixture(1);
+  const first = inventory.products[0];
+  inventory.products = [{ ...first, skuId: '9000', sourceSku: 'CCL-S' }, { ...first, sourceSku: 'CCL-M' }];
+  const [item] = temuShopInventoryProducts(inventory);
+  assert.deepEqual(item.skuIds, ['9000', '3000']);
+  assert.deepEqual(item.sellerSkus, ['CCL-S', 'CCL-M']);
+});

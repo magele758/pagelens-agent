@@ -25,7 +25,7 @@ export async function executeTemuInventory(params, context = {}, {
   recordServerSnapshot = recordTemuInventoryServerSnapshot, now = Date.now,
 } = {}) {
   const { signal: callerSignal, reportProgress, uploadInventory, uploadOpsData, workerBase } = context;
-  const { platform, shopName, inventoryScope = 'active', inventoryTabs = 2, inventoryPageSize = 100,
+  const { platform, shopName, inventoryScope = 'active', inventoryTabs = 1, inventoryPageSize = 200,
     inventoryMaxPages, cacheMode = 'auto', inventoryWorkerMode = 'windows' } = params || {};
   if (platform !== 'temu' || !['active', 'all'].includes(inventoryScope) || !['auto', 'full'].includes(cacheMode) ||
       !sizes.has(inventoryPageSize) || !['tabs', 'windows'].includes(inventoryWorkerMode) ||
@@ -57,6 +57,7 @@ export async function executeTemuInventory(params, context = {}, {
   let readPosition = {};
   const verifiedSkcs = new Set();
   const pageIssues = new Set();
+  const pageMetrics = new Map();
   const fullCloudScan = inventoryScope === 'active' && !inventoryMaxPages && Boolean(uploadInventory);
   let acknowledgedBatches = 0;
   const upload = async fields => {
@@ -92,12 +93,21 @@ export async function executeTemuInventory(params, context = {}, {
       data: { ...base, ...(safeScope() && { shopName: account }), complete: false, unavailable: true, issues,
         ...(inventoryMaxPages && { sampled: true }), stopReason, ...partial } };
   }
-  function reportScan({ page, tabId, total, pageSize, pageDone }) {
+  function reportScan({ page, tabId, total, pageSize, pageDone, stats }) {
+    if (pageDone && stats && pageMetrics.size < 250) {
+      const { pageMs, navMs, scanMs, parseMs, expandMs, loadingMs, skcs, skus,
+        peakHeapMiB, steps, expandedClicks, backtracks, recycled, fallback, gapPass } = stats;
+      pageMetrics.set(page, { page, pageMs, navMs, scanMs, parseMs, expandMs, loadingMs, skcs, skus,
+        peakHeapMiB, steps, expandedClicks, backtracks, recycled, fallback, gapPass });
+    }
     const expectedPages = Math.min(inventoryMaxPages || Infinity, Math.max(1, Math.ceil(total / (pageSize || 1))));
     lastProgressAt = now();
     reportedSkcCount = verifiedSkcs.size;
     return reportProgress?.({ step: '读取 Temu 商品分页',
-      detail: `第 ${page} 页${pageDone ? '' : '读取中'} · 已核对 ${verifiedSkcs.size} 个不同 SKC`,
+      detail: `第 ${page} 页${pageDone ? '' : '读取中'} · 已核对 ${verifiedSkcs.size} 个不同 SKC` +
+        (pageDone && stats ? ` · 本页 ${stats.skcs}款/${stats.skus}行 · ${stats.pageMs}ms（扫描${stats.scanMs}ms，翻页${stats.navMs}ms）` +
+          ` · JS堆${stats.peakHeapMiB || "—"}MiB · ${stats.steps}步/展开${stats.expandedClicks}/回退${stats.backtracks}` +
+          (stats.recycled ? " 重建" : "") + (stats.fallback ? " 补扫" : "") + (stats.gapPass ? " 查漏" : "") : ""),
       tabId, current: completedPages, total: Math.max(completedPages, expectedPages), verifiedSkcCount: verifiedSkcs.size });
   }
   restartIdleTimer();
@@ -117,17 +127,11 @@ export async function executeTemuInventory(params, context = {}, {
       signal.throwIfAborted();
       const attemptSkcs = new Set();
       completedPages = 0;
+      pageMetrics.clear();
       readPosition = {};
       restartIdleTimer();
-      const deferPersist = Boolean(workerBase && fullCloudScan);
       stream = allowStream && fullCloudScan && [100, 200, 500].includes(preferPageSize) && strictPageSize
-        ? createTemuInventoryStream(account, {
-          upload, signal, deferPersist,
-          onPersistProgress: ({ current, total }) => reportProgress?.({
-            step: '本机已缓存，正在同步至云端', detail: `已同步 ${current} / ${total} 批`,
-            current, total,
-          }),
-        }) : undefined;
+        ? createTemuInventoryStream(account, { upload, signal }) : undefined;
       const result = await scan({ tabId: workerTab.id, expectedAccount: account,
         signal, activeOnly: inventoryScope === 'active', preferPageSize, strictPageSize, concurrency: inventoryTabs,
         maxPages: inventoryMaxPages, cacheMode, accelerateViewport: true, expandVariants: fullCloudScan,
@@ -235,11 +239,15 @@ export async function executeTemuInventory(params, context = {}, {
         sellerUrl: seller?.tab?.url,
         cacheMode,
         signal,
-        reportProgress,
+        reportProgress: progress => {
+          signal.throwIfAborted();
+          restartIdleTimer();
+          return reportProgress?.(progress);
+        },
         uploadOpsData,
       }).catch(() => null);
     }
-    const opsNote = opsSummary
+    const opsNote = opsSummary?.error ? " 部分经营数据未核实，已保留上次数据。" : opsSummary
       ? ` 已同步订单 ${opsSummary.orderCount} 条、活动 ${opsSummary.activityCount} 条、商品流量 ${opsSummary.performanceCount} 条。`
       : '';
     const summary = `已读取 ${pages} 页，核对 ${skcCount} 个 SKC${sampled ? '（测速样本）' : ''}。${opsNote}`;
@@ -250,6 +258,7 @@ export async function executeTemuInventory(params, context = {}, {
         productCount, skuCount, skcCount, total, pages, pageSize, elapsedMs, concurrency, cached, fresh, order,
         ...(incremental && { incremental: true, addedCount: incremental.added }),
         hiddenVariantRows, workerMode, visibleWorkers, issues: resultIssues,
+        ...(pageMetrics.size && { pageMetrics: [...pageMetrics.values()].sort((a, b) => a.page - b.page), acknowledgedBatches }),
         ...(uploadIssue && { unavailable: true, stopReason: 'snapshot-write-failed' }),
         ...(catalog && { catalogSnapshotId: catalog.snapshotId }),
         ...(opsSummary && { opsSummary }) } };

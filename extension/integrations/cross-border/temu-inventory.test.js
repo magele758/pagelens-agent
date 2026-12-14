@@ -25,14 +25,14 @@ function fixture(results, saved = null) {
 
 test('prefers 500 and tries exactly 100 once before returning a fresh successful result', async () => {
   const { options, deps } = fixture([incomplete, snapshot]);
-  const receipt = await executeTemuInventory(params, {}, deps);
+  const receipt = await executeTemuInventory({ ...params, inventoryPageSize: 'auto' }, {}, deps);
   assert.deepEqual(options.map(x => [x.preferPageSize, x.strictPageSize]), [[500, true], [100, true]]);
   assert.equal(receipt.status, 'completed');
   assert.equal(receipt.data.cachedFallback, undefined);
   assert.equal(receipt.data.pageSize, 100);
 });
 
-test('starts at 100 for a full cloud scan and publishes only a completed snapshot', async () => {
+test('starts at 200 for a full cloud scan and publishes only a completed snapshot', async () => {
   const { options, deps } = fixture([snapshot]);
   const phases = [];
   const receipt = await executeTemuInventory(params, {
@@ -41,14 +41,14 @@ test('starts at 100 for a full cloud scan and publishes only a completed snapsho
       return { snapshotId: 'fixture-snapshot' };
     },
   }, deps);
-  assert.deepEqual(options.map(x => [x.preferPageSize, x.strictPageSize, x.expandVariants]), [[100, true, true]]);
+  assert.deepEqual(options.map(x => [x.preferPageSize, x.strictPageSize, x.expandVariants]), [[200, true, true]]);
   assert.deepEqual(phases, ['begin', 'page', 'commit']);
   assert.equal(receipt.data.catalogSnapshotId, 'fixture-snapshot');
 });
 
 test('shows the exact same-shop complete cache and timestamp after both reads fail', async () => {
   const { options, deps } = fixture([incomplete, incomplete], snapshot);
-  const receipt = await executeTemuInventory(params, {}, deps);
+  const receipt = await executeTemuInventory({ ...params, inventoryPageSize: 'auto' }, {}, deps);
   assert.equal(options.length, 2);
   assert.deepEqual(receipt.data, { platform: 'temu', inventoryScope: 'active', shopName: account, complete: true,
     cached: true, cachedFallback: true, observedAt: snapshot.scannedAt, productCount: 1, skcCount: 1, skuCount: 1, total: 1,
@@ -125,7 +125,7 @@ test('viewport telemetry is throttled and does not count repeated SKCs when page
     await onVerifiedSkcs({ ...viewport, skcs: new Set(['4']) });
     return snapshot;
   };
-  await executeTemuInventory(params, { reportProgress: frame => {
+  await executeTemuInventory({ ...params, inventoryPageSize: 'auto' }, { reportProgress: frame => {
     if ('verifiedSkcCount' in frame) counts.push(frame.verifiedSkcCount);
   } }, deps);
   assert.deepEqual(counts, [2, 3, 4]);
@@ -151,7 +151,7 @@ test('a progressing fallback may take over ten minutes to overtake the failed at
     }
     return snapshot;
   };
-  const receipt = await executeTemuInventory(params, { reportProgress: frame => {
+  const receipt = await executeTemuInventory({ ...params, inventoryPageSize: 'auto' }, { reportProgress: frame => {
     if ('verifiedSkcCount' in frame) counts.push(frame.verifiedSkcCount);
   } }, deps);
   assert.equal(receipt.status, 'completed');

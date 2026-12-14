@@ -4,6 +4,7 @@
  * Protocol: 4-byte native-endian length + UTF-8 JSON. Logs go to stderr only.
  */
 
+import { accountStore } from "./temu-account-store.mjs";
 import { draftPort } from "./mx-draft-port.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
@@ -199,7 +200,7 @@ export function safeJoinRoot(root, rel) {
   return abs;
 }
 
-const AGENT_DENY_SEG = new Set([".ssh", ".aws", ".gnupg", ".kube", ".netrc"]);
+const AGENT_DENY_SEG = new Set([".pagelens-private", ".ssh", ".aws", ".gnupg", ".kube", ".netrc"]);
 
 export function agentFsRoots(extra = []) {
   const home = os.homedir();
@@ -685,6 +686,16 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory,
   }
   if (op === "fs") {
     return handleFs(req);
+  }
+  if (op === "temuAccountStore") return accountStore(req);
+  if (op === "marketOutputDirectory") {
+    if (req.scope || !["default", "choose"].includes(req.mode)) return { ok: false, error: "选品目录请求无效。" };
+    const dir = req.mode === "choose" ? await pickDirectory() : path.join(os.homedir(), "PageLens", "Temu");
+    if (dir === null) return { ok: true, cancelled: true };
+    if (typeof dir !== "string" || !path.isAbsolute(dir) || /[\0\r\n]/u.test(dir))
+      return { ok: false, error: "目录路径无效。" };
+    if (req.mode === "default") fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    return fs.statSync(dir).isDirectory() ? { ok: true, path: dir } : { ok: false, error: "请指定文件夹。" };
   }
   if (op === "chooseProductDirectory") {
     if (req.scope === "agent") return { ok: false, error: "请在 PageLens 中手动选择商品目录。" };

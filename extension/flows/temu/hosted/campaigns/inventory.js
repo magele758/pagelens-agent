@@ -1,3 +1,4 @@
+import { idbSet, idbGet, idbDel, idbListKeys } from "../../../../lib/idb-kv.js";
 import { operateTemuSellerData } from "../../seller-operations/page-state.js";
 import { waitForTemu } from "../../workflow-tab.js";
 import { isVerifiedTemuShop, normalizeShopName } from "../../../../integrations/cross-border/temu-shop.js";
@@ -581,9 +582,9 @@ async function readTemuInventoryTab({
     if (initialEndpoint && current.page !== initialEndpoint) await seekPage(initialEndpoint);
     let number = nextTarget ? nextTarget() : 1;
     let hiddenVariantRows = 0;
-    let pagesSinceRecycle = 0;
-    const recycleEvery = fastSweep && recoverPages && typeof api.tabs.create === "function"
-      ? (pageSize >= 500 ? 2 : pageSize >= 200 ? 4 : 8) : Infinity;
+    let slowPages = 0;
+    let highHeap = false;
+    const canRecycle = fastSweep && recoverPages && typeof api.tabs.create === "function";
 
     async function recycleWorkerTab() {
       signal?.throwIfAborted();
@@ -612,12 +613,16 @@ async function readTemuInventoryTab({
         if (!selected) throw inventoryReadError(`重建标签页后未能核实每页 ${pageSize} 条。`, "inventory-wait-timeout");
       }
       verifySnapshot(current);
-      pagesSinceRecycle = 0;
+      slowPages = 0; highHeap = false;
       return true;
     }
 
     while (number != null) {
-      if (pagesSinceRecycle >= recycleEvery) {
+      const pageStart = now();
+      const stats = { recycled: false, steps: 0, expandedClicks: 0, backtracks: 0, parseMs: 0, expandMs: 0,
+        loadingMs: 0, peakHeapMiB: 0, fallback: false };
+      if (canRecycle && (highHeap || slowPages >= 2)) {
+        stats.recycled = true;
         await recycleWorkerTab();
         if (initialEndpoint && number !== 1 && Math.abs(initialEndpoint - number) < Math.abs(1 - number)) {
           await seekPage(initialEndpoint);
@@ -626,6 +631,7 @@ async function readTemuInventoryTab({
       requestedPage = number;
       if (number !== 1 || current.page != null && current.page !== 1) await seekPage(number);
       stage = "scan";
+      const scanStart = now();
       verifySnapshot(current);
       pages++;
       context.view.clear();
@@ -896,6 +902,11 @@ async function readTemuInventoryTab({
             continue;
           }
           if (!swept?.ok || swept.swept !== true) break;
+          const measured = swept.sweepStats || {};
+          for (const key of ["steps", "expandedClicks", "backtracks", "parseMs", "expandMs", "loadingMs"])
+            stats[key] += Math.round(measured[key] || 0);
+          stats.peakHeapMiB = Math.max(stats.peakHeapMiB, measured.peakHeapMiB || 0);
+          stats.gapPass ||= measured.didGapPass;
           verifySnapshot(swept);
           if (!onExpectedPage(swept)) throw Error("采集期间商品列表页码发生变化。");
           observeVariantProof(swept);
@@ -927,6 +938,7 @@ async function readTemuInventoryTab({
         }
       }
       if (!sweptComplete) {
+      stats.fallback = useInPageSweep;
       if (useInPageSweep && current.scroll?.top > 2) {
         current = await scrollTo(0);
         verifySnapshot(current);
@@ -1084,9 +1096,14 @@ async function readTemuInventoryTab({
       hiddenVariantRows += pageHidden;
       pageObservations.push({ page: number, skcCount: context.view.size, variantRows,
         repeatedRows: variantRows - (context.byKey.size - previouslyVerified) });
+      stats.scanMs = now() - scanStart;
+      stats.navMs = scanStart - pageStart;
+      stats.skus = variantRows;
+      stats.skcs = context.view.size;
       const stop = await onPage?.({ page: number, rows: [...context.viewRows.values()], total, pageSize, liveCount,
         more: current.more, order: current.order, hiddenVariantRows: pageHidden });
-      await onPageProgress?.({ page: number, tabId: inventoryTab, visible: current.visibility === "visible" });
+      stats.pageMs = now() - pageStart;
+      await onPageProgress?.({ stats, page: number, tabId: inventoryTab, visible: current.visibility === "visible" });
       await onProgress?.({ pages, total, pageSize, productCount: context.spus.size, skcCount: context.skcs.size });
       if (streamPages) {
         // Keep this viewport for the next navigation proof and release older SKU rows.
@@ -1096,7 +1113,9 @@ async function readTemuInventoryTab({
         context.skcs.clear();
       }
       if (stop || pages >= maxPages) break;
-      pagesSinceRecycle++;
+      highHeap = stats.peakHeapMiB >= 768;
+      slowPages = stats.steps >= 20 && (stats.scanMs - stats.loadingMs - stats.expandMs) / stats.steps > 280
+        ? slowPages + 1 : 0;
       if (current.more && pageSize && number >= Math.ceil(total / pageSize)) throw Error("平台页数与商品总数不一致。");
       number = nextTarget ? nextTarget() : current.more ? number + 1 : null;
     }
@@ -1283,6 +1302,14 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
     [100, 200, 500].includes(nativePageSize) && options.strictPageSize && options.expandVariants && cached?.order !== "created-desc";
   const findings = new Map();
   const pageRowsCache = new Map();
+  const spoolPrefix = "temu.scan.tmp.";
+  const spoolKey = globalThis.indexedDB && streamPages && cacheStreamed
+    ? spoolPrefix + Date.now() + "." + crypto.randomUUID() + "." : null;
+  if (spoolKey) {
+    const stale = (await idbListKeys(spoolPrefix)).filter(key =>
+      Number(key.slice(spoolPrefix.length).split(".")[0]) < Date.now() - 86400000);
+    if (stale.length) await idbDel(stale);
+  }
   const visibleWorkers = new Set();
   const spus = new Set(), skcs = new Set();
   const skuIds = streamPages ? new Set() : null;
@@ -1373,13 +1400,23 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
       if (reasons.length)
         throw inventoryReadError(`第 ${page.page} 页未暂存（${reasons.join("，")}）。`, "inventory-page-coverage");
       if (asyncStream && firstStreamConfirmed) {
+        while (inFlightUploads.size + uploadQueue.length >= 3) {
+          await Promise.race(inFlightUploads);
+          signal?.throwIfAborted();
+        }
         uploadQueue.push({ page: page.page, result });
         pumpUploadQueue();
       } else {
         await sendStreamPage(result);
         firstStreamConfirmed = true;
       }
-      if (cacheStreamed && page.total <= 50_000) pageRowsCache.set(page.page, { page: page.page, rows, hiddenVariantRows: page.hiddenVariantRows || 0 });
+      if (cacheStreamed && page.total <= 50_000) {
+        const fragment = { page: page.page, rows, hiddenVariantRows: 0 };
+        if (spoolKey) {
+          const key = spoolKey + page.page;
+          if (await idbSet(key, fragment)) pageRowsCache.set(page.page, key);
+        } else pageRowsCache.set(page.page, fragment);
+      }
     }
     findings.set(page.page, streamPages ? page : result);
     for (const row of rows) {
@@ -1388,10 +1425,10 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
       skuIds?.add(row.skuId);
     }
   };
-  const report = async ({ page, tabId: workingTabId, visible }) => {
+  const report = async ({ page, stats, tabId: workingTabId, visible }) => {
     if (visible) visibleWorkers.add(workingTabId);
     const current = findings.get(page);
-    if (current) await onProgress?.({ pages: findings.size, page, tabId: workingTabId, total: current.total,
+    if (current) await onProgress?.({ pages: findings.size, stats, page, tabId: workingTabId, total: current.total,
       pageSize: current.pageSize, productCount: spus.size, skcCount: skcs.size, sampled: maxPages !== undefined });
   };
   const calcWorkerCount = targetPages => Math.min(concurrency,
@@ -1616,7 +1653,13 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
     let streamCachePayload;
     if (streamPages && cacheStreamed && complete && maxPages === undefined && pageRowsCache.size === totalPages) {
       try {
-        const assembled = combineInventoryPages(pageRowsCache, initial.total, initial.liveCount, activeOnly);
+        const fragments = new Map();
+        for (const [page, key] of pageRowsCache) {
+          const fragment = spoolKey ? await idbGet(key) : key;
+          if (!fragment || fragment.page !== page) throw Error("本机缓存分片不可用");
+          fragments.set(page, fragment);
+        }
+        const assembled = combineInventoryPages(fragments, initial.total, initial.liveCount, activeOnly);
         if (assembled.complete) {
           order = confirmedCreationOrder(assembled.products, assembled.unit) ? "created-desc" : undefined;
           streamCachePayload = {
@@ -1651,6 +1694,7 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
       concurrency: spawned.length + 1, workerMode, visibleWorkers: visibleWorkers.size, elapsedMs: now() - startedAt };
   } finally {
     if (preSpawnPromise) await preSpawnPromise.catch(() => {});
+    if (spoolKey) await idbDel([...pageRowsCache.values()]);
     await Promise.allSettled(spawned.map(async id => api.tabs.remove(id)));
   }
 }
