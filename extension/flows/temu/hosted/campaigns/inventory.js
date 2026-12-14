@@ -583,7 +583,7 @@ async function readTemuInventoryTab({
     let number = nextTarget ? nextTarget() : 1;
     let hiddenVariantRows = 0;
     let slowPages = 0;
-    let highHeap = false;
+    let heapPressure = 0;
     const canRecycle = fastSweep && recoverPages && typeof api.tabs.create === "function";
 
     async function recycleWorkerTab() {
@@ -613,7 +613,7 @@ async function readTemuInventoryTab({
         if (!selected) throw inventoryReadError(`重建标签页后未能核实每页 ${pageSize} 条。`, "inventory-wait-timeout");
       }
       verifySnapshot(current);
-      slowPages = 0; highHeap = false;
+      slowPages = 0; heapPressure = 0;
       return true;
     }
 
@@ -621,7 +621,7 @@ async function readTemuInventoryTab({
       const pageStart = now();
       const stats = { recycled: false, steps: 0, expandedClicks: 0, backtracks: 0, parseMs: 0, expandMs: 0,
         loadingMs: 0, peakHeapMiB: 0, fallback: false };
-      if (canRecycle && (highHeap || slowPages >= 2)) {
+      if (canRecycle && (heapPressure >= 2 || slowPages >= 2)) {
         stats.recycled = true;
         await recycleWorkerTab();
         if (initialEndpoint && number !== 1 && Math.abs(initialEndpoint - number) < Math.abs(1 - number)) {
@@ -641,10 +641,14 @@ async function readTemuInventoryTab({
         !page.more && page.total <= page.size;
       if (current.page !== number && (current.more || number > 1)) throw Error("无法通过页码核实本页覆盖。");
       const useInPageSweep = fastSweep && current.tableFound && (current.scroll || current.hiddenVariantRows > 0 || !current.fullyRendered);
-      if (accelerateViewport && !useInPageSweep && expansionFallbackPage !== number && (pageSize !== 500 || streamPages && recoverPages) &&
+      // Group more variant controls into each DOM pass, with a bounded
+      // viewport on the owned worker instead of mounting the entire catalog.
+      const groupedSweep = useInPageSweep && streamPages && recoverPages && [100, 200].includes(pageSize);
+      if (accelerateViewport && (!useInPageSweep || groupedSweep) && expansionFallbackPage !== number && (pageSize !== 500 || streamPages && recoverPages) &&
           current.scroll && !current.fullyRendered && current.expectedSkcs >= 20) {
         const before = current;
-        const resized = await inspect("inventory-viewport", before.pageKey);
+        const resized = await inspect("inventory-viewport", before.pageKey, undefined, undefined, undefined,
+          groupedSweep ? { groupedSweep: true } : undefined);
         if (resized.ok && resized.applied) {
           expandedViewport = true;
           nativeViewportHeight = before.scroll.height;
@@ -906,6 +910,8 @@ async function readTemuInventoryTab({
           for (const key of ["steps", "expandedClicks", "backtracks", "parseMs", "expandMs", "loadingMs"])
             stats[key] += Math.round(measured[key] || 0);
           stats.peakHeapMiB = Math.max(stats.peakHeapMiB, measured.peakHeapMiB || 0);
+          stats.endHeapMiB = measured.endHeapMiB || 0;
+          stats.heapLimitMiB = measured.heapLimitMiB || 0;
           stats.gapPass ||= measured.didGapPass;
           verifySnapshot(swept);
           if (!onExpectedPage(swept)) throw Error("采集期间商品列表页码发生变化。");
@@ -1113,7 +1119,7 @@ async function readTemuInventoryTab({
         context.skcs.clear();
       }
       if (stop || pages >= maxPages) break;
-      highHeap = stats.peakHeapMiB >= 768;
+      heapPressure = inventoryHeapPressure(stats, heapPressure);
       slowPages = stats.steps >= 20 && (stats.scanMs - stats.loadingMs - stats.expandMs) / stats.steps > 280
         ? slowPages + 1 : 0;
       if (current.more && pageSize && number >= Math.ceil(total / pageSize)) throw Error("平台页数与商品总数不一致。");
@@ -1274,6 +1280,15 @@ function matchesCachedPrefix(cached, page, scope, account) {
     }
   }
   return true;
+}
+
+// A single high-water mark may already have been reclaimed by GC. Keep a
+// hard ceiling for small heaps and recycle on sustained end-of-page pressure.
+export function inventoryHeapPressure(stats, previous = 0) {
+  const hard = Math.min(1536, stats.heapLimitMiB ? stats.heapLimitMiB * 0.50 : Infinity);
+  if (stats.peakHeapMiB >= hard) return 2;
+  const end = stats.endHeapMiB || stats.peakHeapMiB;
+  return end >= Math.min(768, hard * 0.75) ? previous + 1 : 0;
 }
 
 export async function readTemuInventory(options = {}, dependencies = {}) {

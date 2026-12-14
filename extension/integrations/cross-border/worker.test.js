@@ -88,7 +88,7 @@ test('account management rejects an identity mismatch and keeps credentials off 
   browserScope = scope;
   assert.deepEqual(await worker.managePlatformAccounts(payload, sender), { accounts: [] });
   assert.equal(calls[0][1].password, 'local-only-fixture');
-  assert.equal(calls[0][1].agreementRevision, payload.agreementRevision);
+  assert.equal(Object.hasOwn(calls[0][1], 'agreementRevision'), false);
   assert.deepEqual(calls[0][3], scope);
 });
 
@@ -658,7 +658,7 @@ test('business preflight receives only authorized Temu recovery and leaves other
     await worker.tick();
     assert.equal(state[statusKey].status, 'completed');
   }
-  assert.deepEqual(recoveries, [{ requireAuthorization: true, sourceTabId: 21 }]);
+  assert.deepEqual(recoveries, [{ savedAccountOnly: true, sourceTabId: 21 }]);
 });
 
 test('disconnect cancels an idle request and its retries but preserves the running-task guard', async () => {

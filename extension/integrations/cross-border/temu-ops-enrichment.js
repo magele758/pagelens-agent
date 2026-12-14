@@ -1,4 +1,4 @@
-import { TEMU_REGION_ORIGINS, temuRegionOrigin } from '../../flows/temu/hosted/sessions.js';
+import { inspectHostedSellerPage, TEMU_REGION_ORIGINS, temuRegionOrigin } from '../../flows/temu/hosted/sessions.js';
 import { loginTemuFromSource } from './temu-login-popup.js';
 
 const WATERMARK_PREFIX = 'pagelens.temuOps.watermark.v2.';
@@ -18,6 +18,10 @@ export async function resolveShopOrderRegion(api, shopName, explicitRegion) {
     const accounts = Array.isArray(state?.accounts) ? state.accounts : [];
     if (!accounts.length) return null;
     const targetName = String(shopName || '').trim().toLowerCase();
+    const verified = accounts.find(acc => acc.id && acc.id === state.verifiedId);
+    if (verified && !state.pendingId && targetName && (!state.selectedId || state.selectedId === verified.id) &&
+        String(state.verifiedShop || '').trim().toLowerCase() === targetName &&
+        Object.hasOwn(TEMU_REGION_ORIGINS, verified.region)) return verified.region;
     const matches = accounts.filter(acc => targetName && Array.isArray(acc?.shops)
       && acc.shops.some(s => String(s?.shopName || '').trim().toLowerCase() === targetName));
     const matched = matches.length === 1 ? matches[0] : null;
@@ -633,16 +637,30 @@ export async function waitForFluxTableReady(api, tabId, signal, {
   throw Error('未核实商品明细的日期或分页数据');
 }
 
+export async function verifyOperationsShop(api, tabId, origin, shopName, signal) {
+  signal?.throwIfAborted();
+  const tab = await api.tabs.get(tabId);
+  if (tab.status !== 'complete' || tab.pendingUrl || new URL(tab.url).origin !== origin)
+    throw Error('经营数据区域发生变化，已停止同步');
+  const result = await fluxAction(api, tabId, signal, inspectHostedSellerPage, 'temu',
+    { identityOnly: true, preferSellerHeader: true, expectedUrl: tab.url });
+  const key = name => String(name || '').normalize('NFKC').trim().replace(/\s+/gu, ' ');
+  if (result?.status !== 'ready' || !shopName || key(result.name) !== key(shopName))
+    throw Error('经营数据店铺未核实，已停止同步');
+}
+
 async function collectFluxWindow(api, tabId, label, signal, maxPages, onPage) {
   const act = (fn, ...args) => fluxAction(api, tabId, signal, fn, ...args);
   const ready = opts => waitForFluxTableReady(api, tabId, signal, opts);
   const prior = await ready({});
-  const change = await act(clickFluxTimeRange, label);
+  if (prior.range !== label) await wait(1200);
+  const change = prior.range === label ? { found: 1, clicked: false } : await act(clickFluxTimeRange, label);
   if (change?.found !== 1) throw Error('未找到商品明细日期');
   let data = change.clicked ? await ready({ label, page: 1, prior }) : prior;
   if (data.range !== label || data.activePage !== 1) throw Error('商品明细日期或起始页不符');
   if (data.confirmedEmpty) return [];
   if (data.pageSize !== 100 && data.totalCount > data.items.length) {
+    await wait(1000);
     const sizeOpen = await act(openFluxPageSizeDropdown);
     if (sizeOpen?.found && !sizeOpen.already100) {
       await wait(650);
@@ -652,7 +670,10 @@ async function collectFluxWindow(api, tabId, label, signal, maxPages, onPage) {
   }
   const result = new Map();
   for (let index = 1; index <= maxPages; index++) {
-    for (const item of data.items) result.set(item.skcId || item.spuId, item);
+    for (const item of data.items) {
+      const key = JSON.stringify([item.site, item.spuId, item.skcId, item.skuId]);
+      result.set(key, item);
+    }
     await onPage?.(index, result.size);
     if (!data.hasNext && data.totalCount <= result.size) break;
     if (index === maxPages) throw Error('商品明细未读完');
@@ -662,6 +683,26 @@ async function collectFluxWindow(api, tabId, label, signal, maxPages, onPage) {
     if (!data.items.length) throw Error('商品明细翻页未返回新数据');
   }
   return [...result.values()];
+}
+
+export async function uploadTrafficWindows({ header, traffic1d, traffic7d, uploadOpsData, signal }) {
+  const saved = {};
+  // Keep each period well below the 2 MiB worker request limit.
+  for (const [key, rows] of Object.entries({ traffic1d, traffic7d })) {
+    if (!rows.length) continue;
+    const field = key === 'traffic1d' ? 'savedTraffic1d' : 'savedTraffic7d';
+    let written = 0;
+    for (let offset = 0; offset < rows.length; offset += 400) {
+      signal?.throwIfAborted();
+      const part = rows.slice(offset, offset + 400);
+      const reply = await uploadOpsData({ ...header, [key]: part, moreParts: true }, { signal });
+      if (!reply?.saved || reply.shopName !== header.shopName || !Number.isSafeInteger(reply[field]) ||
+          reply[field] < 0 || reply[field] > part.length) throw Error('流量写入回执未核实');
+      written += reply[field];
+    }
+    saved[field] = written;
+  }
+  return saved;
 }
 
 export async function enrichTemuShopOperations({
@@ -678,6 +719,8 @@ export async function enrichTemuShopOperations({
   if (!shopName || !uploadOpsData) return null;
   const origin = resolveTemuSellerOrigin(sellerUrl);
   if (!await api.permissions.contains({ origins: [origin + '/*'] }).catch(() => false)) return null;
+  if (explicitOrderRegion !== undefined && !Object.hasOwn(TEMU_REGION_ORIGINS, explicitOrderRegion))
+    return { error: '未核实账号经营区域' };
   const orderRegion = await resolveShopOrderRegion(api, shopName, explicitOrderRegion);
   const orderOrigin = temuRegionOrigin(orderRegion);
   const hasOrderOriginPermission = orderOrigin === origin ||
@@ -686,7 +729,7 @@ export async function enrichTemuShopOperations({
   const effectiveOrderOrigin = orderOrigin;
   const regionLabel = { global: '全球', us: '美国', eu: '欧区' }[orderRegion] || '全球';
 
-  const storageKey = WATERMARK_PREFIX + encodeURIComponent(shopName.toLowerCase());
+  const storageKey = WATERMARK_PREFIX + orderRegion + '.' + encodeURIComponent(shopName.toLowerCase());
   const storedRaw = await api.storage?.local?.get?.(storageKey).catch(() => ({})) || {};
   const storedState = storedRaw?.[storageKey] || {};
   const watermarkMs = cacheMode === 'full' ? 0 : Number(storedState.lastOrderMs || 0);
@@ -729,6 +772,7 @@ export async function enrichTemuShopOperations({
     };
 
     if (!await ensureRegionalAccess(effectiveOrderOrigin + '/', '/')) throw Error('店铺区域尚未就绪');
+    const verifyRegion = () => verifyOperationsShop(api, tab.id, effectiveOrderOrigin, shopName, signal);
     let homeMetrics = [];
     const homeDeadline = Date.now() + 10_000;
     while (Date.now() < homeDeadline) {
@@ -745,6 +789,7 @@ export async function enrichTemuShopOperations({
       }
     }
 
+    await verifyRegion();
     // 2. Regional Orders FIRST (so we know which SKCs/SPUs have recent orders for targeted traffic lookup)
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `${cacheMode === 'full' ? '全量' : '增量'}读取${regionLabel}订单（全部）`, tabId: tab.id });
     const ordersPageUrl = effectiveOrderOrigin + '/mmsos/orders.html?queryType=0&sortType=1';
@@ -776,6 +821,7 @@ export async function enrichTemuShopOperations({
       orderRaw = nextReply.result;
       pageCount += 1;
     }
+    await verifyRegion();
     const { orders, maxOrderMs } = parseOrderTableRows(allOrderRows, watermarkMs);
     const orderedSkcs = [...new Set([...orders.map(o => o.skcId).filter(Boolean), ...previousOrderedSkcs])].slice(0, 20);
     const orderedSpus = [...new Set([...orders.map(o => o.spuId).filter(Boolean), ...previousOrderedSpus])].slice(0, 20);
@@ -783,6 +829,7 @@ export async function enrichTemuShopOperations({
     // 3. Marketing Activity Log (global origin where campaigns live)
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: '读取商品活动报名记录', tabId: tab.id });
     const actData = await readPageRows(api, tab.id, origin + '/activity/marketing-activity/log', signal, 11_000).catch(() => ({ rows: [] }));
+    if (actData.rows?.length) await verifyOperationsShop(api, tab.id, origin, shopName, signal);
     const activities = parseActivityTableRows(actData.rows);
 
     // 4. Regional Traffic Analysis: prefer 100/page, verify all pages, 近1日 + 近7日 + ordered product ID lookup
@@ -795,8 +842,12 @@ export async function enrichTemuShopOperations({
           if (attempt) await wait(4000 * attempt);
           if ((reset || attempt) && !await ensureRegionalAccess(effectiveOrderOrigin + '/main/flux-analysis', '/main/flux-analysis'))
             throw Error('流量分析区域尚未就绪');
-          return await collectFluxWindow(api, tab.id, label, signal, 200, (page, count) =>
-            reportProgress?.({ step: '读取商品明细', detail: label + '第' + page + '页，已读取' + count + '条', tabId: tab.id }));
+          const rows = await collectFluxWindow(api, tab.id, label, signal, 200, async (page, count) => {
+            await verifyRegion();
+            await reportProgress?.({ step: '读取商品明细', detail: label + '第' + page + '页，已读取' + count + '条', tabId: tab.id });
+          });
+          if (!rows.length && !attempt) throw Error('正在复核空的商品明细');
+          return rows;
         } catch {
           signal?.throwIfAborted();
           if (attempt === 2) trafficIssues.push(label);
@@ -865,16 +916,13 @@ export async function enrichTemuShopOperations({
       }
     }
 
+    await verifyRegion();
     // A seven-day sample is never evidence of thirty days of inactivity.
     const observedAt = Date.now();
     const header = { shopName, origin: effectiveOrderOrigin, orderRegion, observedAt, incremental: cacheMode !== 'full' };
-    // Keep each period well below the 2 MiB worker request limit.
-    for (const [key, rows] of Object.entries({ traffic1d, traffic7d })) {
-      for (let offset = 0; offset < rows.length; offset += 400) {
-        signal?.throwIfAborted();
-        await uploadOpsData({ ...header, [key]: rows.slice(offset, offset + 400), moreParts: true }, { signal });
-      }
-    }
+    const saved = await uploadTrafficWindows({ header, traffic1d, traffic7d, uploadOpsData, signal });
+    if (traffic1d.length && saved.savedTraffic1d !== traffic1d.length) trafficIssues.push('近1日写入数');
+    if (traffic7d.length && saved.savedTraffic7d !== traffic7d.length) trafficIssues.push('近7日写入数');
     await uploadOpsData({ ...header, orders, activities, performance: [], orderedTraffic,
       dailyMetrics: homeMetrics, finishTraffic: Boolean(traffic1d.length || traffic7d.length) }, { signal });
 
@@ -896,8 +944,9 @@ export async function enrichTemuShopOperations({
       activityCount: activities.length,
       ...(trafficIssues.length && { error: trafficIssues.join("、") + "流量未核实" }),
       performanceCount: traffic7d.length,
-      traffic1dCount: traffic1d.length,
-      traffic7dCount: traffic7d.length,
+      ...saved,
+      ...(!trafficIssues.includes('近1日') && { traffic1dCount: traffic1d.length }),
+      ...(!trafficIssues.includes('近7日') && { traffic7dCount: traffic7d.length }),
       orderedTrafficCount: orderedTraffic.length,
       metricCount: homeMetrics.length,
       observedAt,

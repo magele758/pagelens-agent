@@ -260,3 +260,60 @@ test('saved credentials support both direct login and Bot recovery without addit
   assert.equal(renamed.accounts[0].hasPassword, true);
   assert.equal(renamed.accounts[0].identifierMasked, '•••• 1234');
 });
+
+for (const partial of [false, true]) test(`local account follows native shops and rejects stale switches (partial IDs: ${partial})`, async () => {
+  const api = apiFor();
+  const tab = { id: 42, windowId: 7 };
+  const names = ['One', 'Two', 'Three'];
+  let current = '', clicks = 0;
+  const manager = createTemuLoginAccounts(api, {
+    session: async () => {
+      if (!current) throw Object.assign(Error(), { code: 'login-required' });
+      return { tab, name: current };
+    },
+    recover: async (_, options) => {
+      options.onCredentialLogin();
+      current = names[0];
+      return tab;
+    },
+    readAccountShops: async () => {
+      const shopId = String(100 + names.indexOf(current));
+      return partial ? { shopId, shops: [{ shopId, shopName: current }] } : null;
+    },
+    readSite: async () => '英国站',
+    readShopMenu: async (_api, seller, _signal, target, expected) => {
+      assert.equal(seller.name, current);
+      if (target) {
+        assert.deepEqual(expected, names);
+        clicks++;
+        current = target;
+      }
+      return names.includes(seller.name) ? names : [seller.name];
+    },
+  });
+  const call = (action, fields = {}) => manager.managePlatformAccounts(action, fields, config);
+  const [{ id }] = (await call('save', { ...credential, region: 'eu' })).accounts;
+  await call('login', { platformId, id });
+  while (manager.isSwitching()) await new Promise(setImmediate);
+  const first = await call('list');
+  assert.deepEqual(first.accounts[0].shops.map(row => row.shopName), names);
+  assert.equal(first.accounts[0].shops[2].shopId, undefined);
+  assert.equal(await manager.operationRegion(config, 'One'), 'eu');
+  const input = { id, platformId, fromShopName: 'One', shopName: 'Two' };
+  assert.throws(() => platformAccountRequest({ ...input, action: 'switch-shop', url: 'bad' }));
+  const switched = await call('switch-shop', platformAccountRequest({ ...input, action: 'switch-shop' }).payload);
+  assert.equal(switched.current.accountId, id);
+  assert.equal(switched.current.shopName, 'Two');
+  if (partial) assert.deepEqual(switched.accounts[0].shops.map(row => row.shopId), ['100', '101', undefined]);
+  await assert.rejects(call('switch-shop', input), { code: 'platform-account-shop-switch' });
+  assert.equal(clicks, 1);
+  current = 'Three';
+  assert.equal((await call('observe')).current.accountId, id);
+  await manager.validateBotSession(config, { shopName: 'Three' });
+  assert.equal(await manager.operationRegion(config, 'Three'), 'eu');
+  assert.equal(await manager.operationRegion(config, 'One'), null);
+  current = 'Other';
+  assert.equal((await call('refresh')).current.accountId, '');
+  await assert.rejects(manager.validateBotSession(config, { shopName: 'Other', inventoryTab: tab }));
+  assert.equal(await manager.operationRegion(config, 'Other'), null);
+});

@@ -16,6 +16,7 @@ const failures = {
   'platform-account-invalid': '请核对平台与账号信息后重试。',
   'platform-account-busy': '浏览器正在处理任务，请稍后再操作平台账号。',
   'platform-account-unsupported': '此平台暂未接入浏览器登录。',
+  'platform-account-shop-switch': '未核实店铺切换结果，请刷新状态。',
   'platform-account-missing': '此账号已移除，请刷新账号列表。',
   'platform-account-local-storage': '暂时无法访问本机 Temu 账号目录，请检查 PageLens 本机助手后重试。',
   'platform-account-credentials': '请检查账号和密码后重试。',
@@ -375,6 +376,13 @@ export function platformAccountRequest(input) {
     case 'delete':
       return { action, payload: { id: field(input, 'id', 128, true),
         platformId: field(input, 'platformId', 128, true) } };
+    case 'observe':
+      exactFields(input, ['action']);
+      return { action, payload: {} };
+    case 'switch-shop':
+      exactFields(input, ['action', 'id', 'platformId', 'shopName', 'fromShopName']);
+      return { action, payload: { id: field(input, 'id', 128, true), platformId: field(input, 'platformId', 128, true),
+        shopName: field(input, 'shopName', 120, true), fromShopName: field(input, 'fromShopName', 120, true) } };
     case 'login': {
       const account = { id: field(input, 'id', 128, true), platformId: field(input, 'platformId', 128, true) };
       const details = ['identifier', 'countryCode', 'password'];

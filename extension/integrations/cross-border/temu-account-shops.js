@@ -36,8 +36,10 @@ export async function fetchSellerAccountShops(expectedUrl, shopName) {
     const info = body.result ?? body.data?.result ?? body.data ?? body;
     const direct = info.mallList ?? body.mallList;
     const companies = info.companyList ?? body.companyList;
-    const rows = Array.isArray(direct) && direct.length ? direct : Array.isArray(companies)
-      ? companies.flatMap(company => company?.malInfoList ?? company?.mallInfoList ?? []) : [];
+    const rows = [
+      ...(Array.isArray(direct) ? direct : []),
+      ...(Array.isArray(companies) ? companies.flatMap(company => company?.malInfoList ?? company?.mallInfoList ?? []) : []),
+    ];
     const shops = new Map();
     for (const row of rows) {
       const shopId = numId(row?.mallId);
@@ -66,7 +68,7 @@ export async function readTemuAccountShops(api, seller, signal) {
     signal?.throwIfAborted();
     return reply?.frameId === 0 ? reply : null;
   };
-  const identity = ['temu', { identityOnly: true }];
+  const identity = ['temu', { identityOnly: true, preferSellerHeader: true }];
   const matches = reply => reply?.result?.status === 'ready' && normalizeShopName(reply.result.name) === name;
   const before = await execute(inspectHostedSellerPage, identity);
   if (!before?.documentId || !matches(before)) return null;
@@ -77,4 +79,63 @@ export async function readTemuAccountShops(api, seller, signal) {
   signal?.throwIfAborted();
   return after?.documentId === before.documentId && matches(after) &&
     catalogTab(live) && live.url === url && live.windowId === windowId ? data.result : null;
+}
+
+// Serialized into the top frame. The menu only establishes names. Never use a
+// row index or a display name as a mall ID, or interact with confirmation dialogs.
+export async function inspectShopMenu(expectedUrl, current, target, expectedNames) {
+  if (location.href !== expectedUrl || location.origin !== 'https://agentseller.temu.com' ||
+      !/^\/goods\/list\/?$/u.test(location.pathname)) return null;
+  const visible = el => el?.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
+  const unique = (root, part) => {
+    const items = [...root.querySelectorAll('[class*="account-info_' + part + '__"]')].filter(visible);
+    return items.length === 1 ? items[0] : null;
+  };
+  const label = el => (el?.textContent || '').normalize('NFKC').trim().replace(/\s+/gu, ' ');
+  const button = unique(document, 'accountInfo');
+  if (!button || label(unique(button, 'mallInfo')) !== current) return null;
+  const menu = () => unique(document, 'accountUserInfo');
+  const opened = !menu();
+  let switching = false;
+  if (opened) button.click();
+  try {
+    for (let i = 0; i < 20; i++) {
+      const root = menu();
+      const list = root && unique(root, 'changeMallList');
+      const rows = [...(list?.querySelectorAll('[class*="account-info_renderMallList__"] [class*="account-info_mallSection__"]') || [])].filter(visible);
+      if (!rows.length) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+        continue;
+      }
+      const nodes = rows.map(row => unique(row, 'mallName'));
+      const names = nodes.map(label);
+      const active = rows.filter(row => row.innerText.split(/\n/u).some(line => line.trim() === '当前登录'));
+      if (location.href !== expectedUrl || label(unique(button, 'mallInfo')) !== current ||
+          active.length !== 1 || names[rows.indexOf(active[0])] !== current ||
+          names.length > 100 || names.some(x => !x || x.length > 120 || /\p{Cc}/u.test(x)) ||
+          new Set(names).size !== names.length) return null;
+      if (target) {
+        if (target === current || !names.includes(target) || expectedNames?.length !== names.length ||
+            !names.every(name => expectedNames.includes(name))) return null;
+        switching = true;
+        nodes[names.indexOf(target)].click();
+      }
+      return names;
+    }
+    return null;
+  } finally {
+    if (opened && !switching && visible(button) && menu()) button.click();
+  }
+}
+
+export async function readTemuShopMenu(api, seller, signal, target = '', expectedNames = []) {
+  const tab = seller?.tab;
+  if (!catalogTab(tab) || new URL(tab.url).origin !== 'https://agentseller.temu.com') return null;
+  signal?.throwIfAborted();
+  const [reply] = await api.scripting.executeScript({
+    target: { tabId: tab.id, frameIds: [0] }, world: 'ISOLATED', func: inspectShopMenu,
+    args: [tab.url, normalizeShopName(seller.name), target, expectedNames],
+  });
+  signal?.throwIfAborted();
+  return reply?.frameId === 0 && Array.isArray(reply.result) ? reply.result : null;
 }

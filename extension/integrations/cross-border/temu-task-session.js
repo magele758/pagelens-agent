@@ -22,6 +22,7 @@ export async function openTemuTaskSession(session, options, context = {}) {
   }
   if (seller && validateTemuSession) {
     try { await validateTemuSession({ shopName: seller.name, ...(pricingShop && { pricingShop }),
+      ...(context.resolveInventoryRegion && !pricingShop && { inventoryTab: seller.tab, signal }),
       ...(pricingShop?.browserRegistered === true && { sellerTab: seller.tab, signal }) }); }
     catch (error) {
       await seller.release?.().catch(() => {});

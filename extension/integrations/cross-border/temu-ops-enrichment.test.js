@@ -141,3 +141,34 @@ test('detail table waits for the actual period and two stable samples', async ()
   queue.push({ ...row, networkError: true, confirmedEmpty: true });
   await assert.rejects(waitForFluxTableReady(api, 1, undefined, opts), /网络错误/);
 });
+
+test('verified EU account without cached shop IDs uses EU, not the catalog host', async () => {
+  const session = { get: async key => ({ [key]: { verifiedId: 'acc', selectedId: 'acc', verifiedShop: 'Shop',
+    accounts: [{ id: 'acc', region: 'eu', shops: [] }] } }) };
+  assert.equal(await resolveShopOrderRegion({ storage: { session } }, 'Shop'), 'eu');
+});
+
+test('regional data rejects a changed shop or a redirect to the global catalog', async () => {
+  const { verifyOperationsShop } = await import('./temu-ops-enrichment.js');
+  const origin = 'https://agentseller-eu.temu.com';
+  const api = { tabs: { get: async () => ({ status: 'complete', url: origin + '/main/flux-analysis' }) },
+    scripting: { executeScript: async () => [{ result: { status: 'ready', name: 'One' } }] } };
+  await verifyOperationsShop(api, 1, origin, 'One');
+  await assert.rejects(verifyOperationsShop(api, 1, origin, 'Two'), /店铺/);
+  await assert.rejects(verifyOperationsShop(api, 1, 'https://agentseller.temu.com', 'One'), /区域/);
+});
+
+test('traffic counts only acknowledged rows in the correct period and shop', async () => {
+  const { uploadTrafficWindows } = await import('./temu-ops-enrichment.js');
+  const counts = [];
+  const input = { header: { shopName: 'One' }, traffic1d: Array(401).fill({}), traffic7d: [{}] };
+  const saved = await uploadTrafficWindows({ ...input, uploadOpsData: async part => {
+    assert.equal(part.moreParts, true);
+    counts.push((part.traffic1d || part.traffic7d).length);
+    return { saved: true, shopName: 'One', savedTraffic1d: part.traffic1d?.length, savedTraffic7d: 1 };
+  } });
+  assert.deepEqual(counts, [400, 1, 1]);
+  assert.deepEqual(saved, { savedTraffic1d: 401, savedTraffic7d: 1 });
+  await assert.rejects(uploadTrafficWindows({ ...input, uploadOpsData: async () =>
+    ({ saved: true, shopName: 'Two', savedTraffic1d: 400 }) }), /写入回执/);
+});
