@@ -36,6 +36,33 @@ function readWorkflow(name) {
   return readFileSync(resolve(repoRoot, '.github/workflows', name), 'utf8');
 }
 
+function splitNpmScriptCommands(script) {
+  return String(script ?? '')
+    .split(/\s*(?:&&|;)\s*/)
+    .map(command => command.trim())
+    .filter(Boolean);
+}
+
+function isFullExtensionSuiteCommand(command) {
+  const tokens = command.split(/\s+/);
+  if (tokens[0] !== 'node' || tokens[1] !== 'scripts/run-tests.mjs') return false;
+
+  for (let index = 2; index < tokens.length; index++) {
+    const arg = tokens[index];
+    if (arg === '--jobs' || arg === '-j') {
+      index += 1;
+      continue;
+    }
+    if (arg.startsWith('--jobs=')) continue;
+    return false;
+  }
+  return true;
+}
+
+function scriptRunsFullExtensionSuite(script) {
+  return splitNpmScriptCommands(script).some(isFullExtensionSuiteCommand);
+}
+
 test('every repository test file is discovered by a CI test runner', () => {
   const covered = new Set([
     ...discoverExtensionTests(extensionDir).map(repoPath),
@@ -61,6 +88,14 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
   }
 
   const { scripts } = JSON.parse(readFileSync(resolve(repoRoot, 'package.json'), 'utf8'));
+  const extensionNodeCommand = 'node scripts/run-tests.mjs';
+  if (!commands.has(extensionNodeCommand)) {
+    assert.ok(commands.has('npm test'), 'test.yml must run npm test or node scripts/run-tests.mjs');
+    assert.ok(
+      scriptRunsFullExtensionSuite(scripts?.test),
+      'package.json must run the full extension suite via node scripts/run-tests.mjs',
+    );
+  }
   for (const suite of ['tools', 'native']) {
     const script = `test:${suite}`;
     const nodeCommand = `node scripts/run-repo-tests.mjs --suite ${suite}`;
