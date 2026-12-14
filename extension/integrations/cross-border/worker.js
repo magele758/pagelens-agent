@@ -6,6 +6,7 @@ import { requestRichImageCatalog, RICH_IMAGE_CATALOG_MESSAGE } from "./rich-imag
 import { createTemuLoginAccounts } from './temu-login-accounts.js';
 import { readCurrentTemuPricingShop } from './temu-pricing-shop.js';
 import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
+import { preferredWorkbench, workbenchOrigins } from './workbench-recovery.js';
 import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
   platformAccountFailure, platformAccountRequest, platformAccountSender, platformAccountContentSender,
   readPlatformAccountScope, validPlatformAccountScope } from './platform-account-bridge.js';
@@ -421,11 +422,32 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       ? { ...overview, loginPermissionPending: true } : overview;
   }
 
-  async function connectWorkbench(sender) {
+  // Multiple restored tabs can announce readiness before the first pair completes.
+  // Share only the in-flight operation. Every caller rechecks its own document/scope.
+  let recovering;
+  async function recoverConnection(sender, preferredOrigin) {
+    const { origin } = sender.page;
+    if (preferredOrigin && !(await current())[CONFIG] && await preferredOrigin() !== origin)
+      throw platformAccountError('platform-account-pairing');
+    if (recovering) {
+      if (recovering.origin !== origin) throw platformAccountError('platform-account-pairing');
+      return recovering.promise;
+    }
+    const promise = connectWorkbench(sender, true).then(() => undefined).finally(() => { recovering = undefined; });
+    recovering = { origin, promise };
+    return promise;
+  }
+
+  async function connectWorkbench(sender, automatic = false) {
     if (!contentWorkbench) throw platformAccountError('platform-account-unavailable');
     const browserScope = await requireWorkbenchScope(sender);
-    const previous = (await current())[CONFIG];
+    const state = await current();
+    const previous = state[CONFIG];
     if (previous) {
+      if (automatic) {
+        checkPlatformAccountPairing(previous, sender.page);
+        if (previous.workbenchTransport !== 'content-script') return;
+      }
       let previousScope;
       try {
         checkPlatformAccountPairing(previous, sender.page);
@@ -433,12 +455,16 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       } catch (error) {
         if (error?.code !== 'platform-account-pairing') throw error;
       }
+      if (automatic && previousScope && !matchesPlatformAccountScope(previousScope, browserScope))
+        throw platformAccountError('platform-account-identity');
       if (matchesPlatformAccountScope(previousScope, browserScope)) {
+        if (automatic) { void tick(); return; }
         if (previous.workbenchTransport === 'content-script') await contentWorkbench.register(sender);
         await requireWorkbenchScope(sender, browserScope);
         return accountOverview(await requireConnection(previous), sender, browserScope);
       }
     }
+    if (automatic && state[JOURNAL]) throw platformAccountError('platform-account-busy');
     if (pairing || running && !receiving || temuLogin.isSwitching())
       throw platformAccountError('platform-account-busy');
     pairing = true;
@@ -618,7 +644,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
   }
 
   const resumeTemuLogin = (payload, sender, expectedConfig) => managePlatformAccounts({ ...payload, action: 'login' }, sender, expectedConfig);
-  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, tick, async start() {
+  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, recoverConnection, tick, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();
@@ -643,11 +669,17 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
   });
   api.alarms.onAlarm.addListener(alarm => { if (alarm.name === WORKER_ALARM) void worker.tick(); });
   api.runtime.onStartup?.addListener(() => { worker.start().catch(() => {}); });
+  const restore = async source => {
+    const origins = await workbenchOrigins();
+    if (!origins.has(source.page.origin)) throw platformAccountError('platform-account-pairing');
+    await worker.recoverConnection(source, () => preferredWorkbench(api, origins));
+  };
   api.runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.type === 'pl.crossBorder.workbench-ready') {
       const source = platformAccountContentSender(sender, api.runtime.id);
       if (!source) return false;
-      void contentWorkbench.register(source).then(() => respond(true), () => respond(false));
+      void contentWorkbench.register(source).then(() => restore(source))
+        .then(() => respond(true), () => respond(false));
       return true;
     }
     if (!message?.type?.startsWith?.('pl.crossBorder.') || sender?.id !== api.runtime.id ||
@@ -664,8 +696,14 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
         .then(respond, error => respond(platformAccountFailure(error)));
       return true;
     }
-    void worker.managePlatformAccounts(message.payload, trustedSender)
-      .then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
+    // A logged-out page can become signed in after document_idle without navigating.
+    const readAccount = ['list', 'observe'].includes(message.payload?.action);
+    const request = () => worker.managePlatformAccounts(message.payload, trustedSender);
+    void request().catch(async error => {
+      if (!readAccount || error.code !== 'platform-account-pairing') throw error;
+      await restore(trustedSender);
+      return request();
+    }).then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
     return true;
   });
   worker.start().catch(() => {});

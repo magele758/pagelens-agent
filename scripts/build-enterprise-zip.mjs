@@ -100,7 +100,7 @@ function buildMerchantInstallReadme({ folderName = MERCHANT_FOLDER_NAME, version
     "2. 用谷歌浏览器（Chrome）在地址栏输入并打开：chrome://extensions/",
     "   打开页面右上角的「开发者模式」开关。",
     `3. 将解压后的「${folderName}」文件夹直接拖入谷歌浏览器扩展页面即可完成安装。`,
-    "4. 回到跨境工作台刷新页面，插件会自动连接，随后即可直接对话或执行自动选品/上架/核价任务。",
+    "安装或更新后，插件会自动连接已登录的对应工作台。",
     "",
   ];
   return lines.join("\r\n");
@@ -254,7 +254,15 @@ export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl,
   }
   ensureEnterpriseCsp(manifest);
   mergeGatewayHostPermission(manifest, baseUrl);
-  if (uiProfile === "merchant") mergeGatewayWorkbenchPattern(manifest, baseUrl);
+  if (uiProfile === "merchant") {
+    mergeGatewayWorkbenchPattern(manifest, baseUrl);
+    // Static content scripts cover future navigations only. Reattaching to
+    // an existing workbench on update also needs a matching host permission.
+    const matches = manifest.externally_connectable?.matches || [];
+    for (const origin of ["http://127.0.0.1", "http://localhost", "https://allinone.uban360.com"]) {
+      if (matches.includes(origin + "/ai-shop-cross-country*")) mergeGatewayHostPermission(manifest, origin);
+    }
+  }
   return {
     manifest,
     extensionId: chromeExtensionIdFromSha256(createHash("sha256").update(key.der).digest()),

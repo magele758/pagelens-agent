@@ -1,3 +1,4 @@
+import { shopRegion } from './temu-shop-region.js';
 import { inspectHostedSellerPage, TEMU_REGION_ORIGINS, temuRegionOrigin } from '../../flows/temu/hosted/sessions.js';
 import { loginTemuFromSource } from './temu-login-popup.js';
 
@@ -20,12 +21,14 @@ export async function resolveShopOrderRegion(api, shopName, explicitRegion) {
     const targetName = String(shopName || '').trim().toLowerCase();
     const verified = accounts.find(acc => acc.id && acc.id === state.verifiedId);
     if (verified && !state.pendingId && targetName && (!state.selectedId || state.selectedId === verified.id) &&
-        String(state.verifiedShop || '').trim().toLowerCase() === targetName &&
-        Object.hasOwn(TEMU_REGION_ORIGINS, verified.region)) return verified.region;
+        String(state.verifiedShop || '').trim().toLowerCase() === targetName)
+      return shopRegion(verified, state.verifiedShop, state.currentView?.accountId === verified.id &&
+        state.currentView?.shopName === state.verifiedShop ? state.currentView.shopId : undefined).orderRegion;
     const matches = accounts.filter(acc => targetName && Array.isArray(acc?.shops)
       && acc.shops.some(s => String(s?.shopName || '').trim().toLowerCase() === targetName));
     const matched = matches.length === 1 ? matches[0] : null;
-    return matched?.region && Object.hasOwn(TEMU_REGION_ORIGINS, matched.region) ? matched.region : null;
+    const shops = matched?.shops.filter(s => String(s?.shopName || '').trim().toLowerCase() === targetName);
+    return shops?.length === 1 ? shopRegion(matched, shops[0].shopName, shops[0].shopId).orderRegion : null;
   };
   try {
     // 1. Live session store (primary store used by temu-login-accounts.js)

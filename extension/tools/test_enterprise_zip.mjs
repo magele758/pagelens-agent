@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { crc32, inflateRawSync } from "node:zlib";
 import {
   buildEnterpriseZip,
+  buildEnterpriseManifest,
   chromeExtensionIdFromSha256,
   extensionIdFromManifestKey,
   isExcludedExtensionPath,
@@ -912,5 +913,21 @@ test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt�
   } finally {
     rmSync(root, { recursive: true, force: true });
     rmSync(out, { recursive: true, force: true });
+  }
+});
+
+test('merchant updates can reattach only on supported workbench hosts without a wildcard host grant', () => {
+  const source = JSON.parse(readFileSync(new URL('extension/manifest.json', repoRoot), 'utf8'));
+  for (const baseUrl of [GATEWAY_BASE_URL, 'https://allinone.uban360.com/aipaas-cgw/ai-agent-node']) {
+    const { manifest } = buildEnterpriseManifest(source, { manifestKey: MANIFEST_KEY,
+      version: '0.12.15', baseUrl, uiProfile: 'merchant' });
+    const hosts = ['http://127.0.0.1', 'http://localhost', 'https://allinone.uban360.com'];
+    if (baseUrl === GATEWAY_BASE_URL) hosts.push('https://10.2.31.12');
+    assert.deepEqual(new Set(manifest.host_permissions), new Set([...source.host_permissions, ...hosts.map(h => h + '/*')]));
+    for (const host of hosts) {
+      const pattern = host + '/ai-shop-cross-country*';
+      assert.ok(manifest.externally_connectable.matches.includes(pattern));
+      assert.ok(manifest.content_scripts.some(script => script.matches.includes(pattern)));
+    }
   }
 });

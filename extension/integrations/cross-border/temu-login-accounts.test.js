@@ -299,11 +299,33 @@ for (const partial of [false, true]) test(`local account follows native shops an
   assert.deepEqual(first.accounts[0].shops.map(row => row.shopName), names);
   assert.equal(first.accounts[0].shops[2].shopId, undefined);
   assert.equal(await manager.operationRegion(config, 'One'), 'eu');
+  const setRegion = (shopName, region, shopId) => {
+    const request = platformAccountRequest({ action: 'set-shop-region', id, platformId, shopName, region,
+      ...(shopId && { shopId }) });
+    return call(request.action, request.payload);
+  };
+  assert.equal(first.platforms[0].shopOrderRegions, true);
+  await assert.rejects(setRegion('Foreign', 'us'), { code: 'platform-account-invalid' });
+  await assert.rejects(setRegion('Two', 'us', '991'), { code: 'platform-account-invalid' });
+  assert.throws(() => setRegion('Two', 'invalid'), { code: 'platform-account-invalid' });
+  const updated = await setRegion('Two', 'us');
+  assert.deepEqual(updated.accounts[0].shops.map(row => row.orderRegion), ['eu', 'us', 'eu']);
+  assert.equal(await manager.operationRegion(config, 'One'), 'eu');
+  assert.equal(clicks, 0);
   const input = { id, platformId, fromShopName: 'One', shopName: 'Two' };
   assert.throws(() => platformAccountRequest({ ...input, action: 'switch-shop', url: 'bad' }));
   const switched = await call('switch-shop', platformAccountRequest({ ...input, action: 'switch-shop' }).payload);
   assert.equal(switched.current.accountId, id);
   assert.equal(switched.current.shopName, 'Two');
+  assert.equal(switched.current.orderRegion, 'us');
+  assert.equal(await manager.operationRegion(config, 'Two'), 'us');
+  const saved = api.storage.local.values['pl.temuLogin.accounts:' + config.deviceId];
+  assert.deepEqual(saved.accounts[0].orderRegions, [{ shopName: 'Two', region: 'us', ...(partial && { shopId: '101' }) }]);
+  const restarted = createTemuLoginAccounts({ ...api, storage: { ...api.storage, session: memory() } });
+  assert.equal(await restarted.operationRegion(config, 'Two'), 'us');
+  await setRegion('Two', 'inherit', partial ? '101' : undefined);
+  assert.equal(await manager.operationRegion(config, 'Two'), 'eu');
+  assert.equal((await call('list')).accounts[0].shops[1].customOrderRegion, false);
   if (partial) assert.deepEqual(switched.accounts[0].shops.map(row => row.shopId), ['100', '101', undefined]);
   await assert.rejects(call('switch-shop', input), { code: 'platform-account-shop-switch' });
   assert.equal(clicks, 1);
