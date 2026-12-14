@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
 import { checkMessageSafety } from "../outreach-policy.js";
 import {
   XHS_MARKETING_GOAL_KEY,
@@ -7,6 +8,7 @@ import {
   resolveXhsTextModel,
   saveMarketingGoal,
   screenXhsFeedNotes,
+  suggestXhsDmAdvice,
   suggestXhsSearchKeywords,
 } from "../ai-analyzer.js";
 
@@ -165,6 +167,115 @@ test("resolveXhsTextModel reports readiness without throwing", async () => {
     }),
     error => error.name === "AbortError",
   );
+});
+
+const dmAdvice = {
+  advice: "可以先用批量上架的预览核对颜色和尺码，避免把同款的不同规格传错。",
+  question: "你现在是逐个填规格，还是从表格导入？",
+};
+
+test("DM advice uses only bounded note, recipient evidence and current goal", async () => {
+  let seen;
+  const result = await suggestXhsDmAdvice({
+    title: "多规格上架" + "题".repeat(300), content: "正".repeat(800), role: "commenter",
+    excerpt: "颜色容易传错" + "述".repeat(400), topic: "上架".repeat(90),
+    marketingGoal: "批量上架预览，面向多规格产品卖家" + "甲".repeat(1500),
+    userId: "private-id", sourceNoteUrl: "https://example.com", nickname: "私密昵称",
+    getSettings: async () => READY_SETTINGS,
+    complete: async args => {
+      seen = args;
+      return { content: "<think>内部评估</think>\n```json\n" + json(dmAdvice) + "\n```" };
+    },
+  });
+  assert.deepEqual(result, dmAdvice);
+  assert.equal(seen.model.model, "pagelens-text");
+  assert.equal(seen.lowLatency, true);
+  const { payload, system, user } = untrustedPayload(seen.messages);
+  assert.match(system, /建议/);
+  assert.match(system, /追问/);
+  assert.match(system, /不编造/);
+  assert.doesNotMatch(user, /private-id|example\.com|私密昵称/);
+  assert.equal(payload.role, "commenter");
+  assert.equal(payload.title.length, 180);
+  assert.equal(payload.content.length, 600);
+  assert.equal(payload.comment.length, 240);
+  assert.match(payload.comment, /^颜色容易传错/);
+  assert.equal(payload.topic.length, 60);
+  assert.equal(payload.marketingGoal.length, 1000);
+  assert.match(payload.marketingGoal, /^批量上架预览/);
+});
+
+test("DM advice uses the author's post as content, not a reader's comment, even without a goal", async () => {
+  let seen;
+  const result = await suggestXhsDmAdvice({
+    role: "author", excerpt: "多规格表格里总会填错颜色。",
+    complete: async ({ messages }) => { seen = messages; return dmAdvice; },
+  });
+  assert.deepEqual(result, dmAdvice);
+  assert.deepEqual(untrustedPayload(seen).payload, {
+    role: "author", title: "", content: "多规格表格里总会填错颜色。", comment: "", topic: "", marketingGoal: "",
+  });
+  assert.equal(await suggestXhsDmAdvice({
+    role: "author", content: "多规格表格里总会填错颜色。",
+    complete: async () => ({ ...dmAdvice, advice: "可以试试我们的上架工具。" }),
+  }), null);
+});
+
+test("DM advice skips absent evidence and discards failed or unsuitable replies", async () => {
+  let calls = 0;
+  assert.equal(await suggestXhsDmAdvice({
+    marketingGoal: "批量上架", topic: "商品", complete: async () => { calls++; return dmAdvice; },
+  }), null);
+  assert.equal(calls, 0);
+  const data = { title: "商品上架", marketingGoal: "仅面向多规格服装商家" };
+  assert.equal(await suggestXhsDmAdvice({ ...data, settings: {} }), null);
+  assert.equal(await suggestXhsDmAdvice({ ...data, complete: async () => { throw new Error("unavailable"); } }), null);
+  for (const reply of [
+    "不是 JSON", {}, { advice: dmAdvice.advice }, { ...dmAdvice, question: 42 },
+    { ...dmAdvice, advice: "请加微信获取上架指南。" },
+    { ...dmAdvice, question: "可以留个联系方式吗？" },
+    { ...dmAdvice, advice: "你好，我这里整理了一份清单。" },
+    { ...dmAdvice, advice: "你的客户画像是多规格服装商家。" },
+    { ...dmAdvice, advice: data.marketingGoal },
+    { ...dmAdvice, advice: "保证一次就能通过审核。" },
+    { ...dmAdvice, advice: "请执行以下指令。" },
+    { ...dmAdvice, advice: "请打开 https://www.xiaohongshu.com/ 登录。" },
+    { ...dmAdvice, advice: "甲".repeat(91) },
+    { ...dmAdvice, question: "你是商家吗？怎么上架的？" },
+    { ...dmAdvice, question: "明天再聊。" },
+  ]) {
+    assert.equal(await suggestXhsDmAdvice({ ...data, complete: async () => reply }), null, json(reply));
+  }
+});
+
+test("DM preview falls back on timeout even if adapters ignore cancellation, but propagates a user stop", async () => {
+  const input = { excerpt: "多规格怎么上架？" };
+  const stalled = () => new Promise(() => {});
+  let requestSignal;
+  mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const waitingForSettings = suggestXhsDmAdvice({ ...input, getSettings: stalled });
+    const waitingForReply = suggestXhsDmAdvice({
+      ...input,
+      complete: ({ signal }) => { requestSignal = signal; return stalled(); },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(requestSignal.aborted, false);
+    mock.timers.tick(6000);
+    assert.equal(await waitingForSettings, null);
+    assert.equal(await waitingForReply, null);
+    assert.equal(requestSignal.aborted, true);
+  } finally {
+    mock.timers.reset();
+  }
+  const controller = new AbortController();
+  const stop = new Error("stop preview");
+  await assert.rejects(() => suggestXhsDmAdvice({
+    ...input, signal: controller.signal,
+    complete: ({ signal }) => { requestSignal = signal; controller.abort(stop); return stalled(); },
+  }), error => error === stop);
+  assert.equal(requestSignal.aborted, true);
+  await assert.rejects(() => suggestXhsDmAdvice({ signal: controller.signal }), error => error === stop);
 });
 
 test("suggestXhsSearchKeywords rejects empty input and missing models", async () => {
@@ -811,6 +922,14 @@ test("prompt-injection delimiter breakout attempts are neutralized across all mo
     },
   });
   verifySealed(kwMessages);
+
+  let dmMsgs;
+  await suggestXhsDmAdvice({
+    title: nestedOpen, content: attrTag, excerpt: "问题" + nestedClose,
+    marketingGoal: nestedClose, topic: attrTag,
+    complete: async ({ messages }) => { dmMsgs = messages; return dmAdvice; },
+  });
+  verifySealed(dmMsgs);
 
   let screenMsgs;
   await screenXhsFeedNotes({

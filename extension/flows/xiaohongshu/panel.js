@@ -1,5 +1,6 @@
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
+import { buildDmPreview } from "./dm-copy.js";
 import { emitXhsRunReport } from "./telemetry.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
@@ -62,6 +63,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
         <label class="xhs-field">市场获客目标与目标客户画像
           <textarea id="xhs-marketing-goal" rows="3" maxlength="1000" placeholder="例如：我们卖什么产品或服务；目标买家是谁、有哪些痛点；需要排除的人群（同行、代运营、广告号）" aria-label="市场获客目标与目标客户画像"></textarea>
         </label>
+        <p class="xhs-muted">单人私信会参考原帖和留言。填写产品、适用人群和能解决的问题后，模型可据此推荐。留空也能起草。</p>
         <label class="xhs-field">关键词或话题
           <textarea id="xhs-keywords" rows="2" placeholder="AI工具, 独立开发, 效率神器" aria-label="关键词或话题" aria-describedby="xhs-keywords-hint"></textarea>
         </label>
@@ -100,7 +102,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
         </label>
         <p id="xhs-pacing-hint" class="xhs-muted">当前页模拟点击打开笔记，并按拟人阅读节奏停留、滚动（避免批量直跳链接触发风控）。</p>
         <label class="xhs-check">
-          <input id="xhs-use-model" type="checkbox" aria-label="启用模型精准分析（按获客目标筛选笔记与潜在客户）">启用模型精准分析（按获客目标筛选笔记与潜在客户）
+          <input id="xhs-use-model" type="checkbox" aria-label="启用模型分析和单人私信建议">启用模型分析和单人私信建议
         </label>
         <label class="xhs-field">分类标签（用于 CRM 关联搜索）
           <input id="xhs-category-tags" type="text" placeholder="例如：AI工具, 独立开发, 热点选题（逗号分隔）" aria-label="分类标签（用于 CRM 关联搜索）" autocomplete="off">
@@ -196,6 +198,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
         <label class="xhs-field">话术模板（每行一条）
           <textarea id="xhs-templates" rows="4" aria-label="话术模板（每行一条）" aria-describedby="xhs-safety-check"></textarea>
         </label>
+        <p class="xhs-muted">单人私信演练会根据原帖改写默认开场，保留自定义模板。请核对下方实际草稿。</p>
         <p id="xhs-safety-check" role="status" aria-label="敏感词检测"></p>
         <div class="xhs-row">
           <button id="xhs-run-outreach" class="xhs-primary" type="button"></button>
@@ -305,7 +308,24 @@ function leadRow(index, lead, checked, cooldown, onSelect) {
   return row;
 }
 
-function showReceipt(target, receipt) {
+function showDmContext(row, copy) {
+  const source = element(isXiaohongshuNoteUrl(copy.sourceNoteUrl) ? "a" : "span", copy.title || "查看来源笔记");
+  if (source.tagName === "A") {
+    source.href = copy.sourceNoteUrl;
+    source.target = "_blank";
+    source.rel = "noopener";
+  }
+  if (copy.title || source.href) {
+    const line = element("div", "原帖　");
+    line.append(source);
+    row.append(line);
+  }
+  if (copy.excerpt) row.append(element("div", (copy.role === "author" ? "正文　" : "留言　") + copy.excerpt));
+  if (copy.reason) row.append(element("div", "联系理由　" + copy.reason, "xhs-muted"));
+  row.append(element("div", copy.label, "xhs-muted"));
+}
+
+function showReceipt(target, receipt, dmCopy) {
   const { mode, results = [], summary = {}, plan, warnings = [] } = receipt;
   const titles = { dry_run: "演练计划", prefill_only: "预填回执", live_send: "发送回执" };
   const counts = mode === "dry_run" ? `可触达 ${summary.dryRunReady ?? 0} 条 · 跳过 ${summary.skipped ?? 0} 条`
@@ -320,7 +340,11 @@ function showReceipt(target, receipt) {
         ? "预计等待 0 秒（首条）"
         : "";
     row.append(element("strong", [nickname, OUTREACH_LABELS[item.status] || item.status, delay].filter(Boolean).join(" · ")));
-    if (item.message) row.append(element("p", item.message));
+    if (dmCopy) showDmContext(row, dmCopy);
+    if (item.message) {
+      if (dmCopy) row.append(element("strong", "私信草稿"));
+      row.append(element("p", item.message, dmCopy ? "xhs-dm-text" : ""));
+    }
     if (item.status === "prefilled" && item.unchanged) row.append(element("p", "输入框已有相同草稿，已保留原文。", "xhs-muted"));
     for (const detail of [item.error, ...(item.reasons || []), ...(item.warnings || [])].filter(Boolean)) {
       row.append(element("p", detail, "xhs-muted"));
@@ -338,7 +362,7 @@ function showReceipt(target, receipt) {
 function connectPanel(deps, policy, scoring) {
   const { getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings,
     collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
-    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
+    suggestKeywords, suggestDmAdvice, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
     loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, reportRemoteEvent = null, crm } = deps;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
@@ -919,7 +943,12 @@ function connectPanel(deps, policy, scoring) {
     return { ...next, maxPerRun: 1 };
   }
 
-  function offerDmDraft(receipt, lead, config, decision, current) {
+  // 复核原远程规则后，只复用演练时生成的这一条文案，预填时不再次调用模型。
+  function withDmCopy(config, copy) {
+    return copy?.message ? { ...config, templates: [copy.message] } : config;
+  }
+
+  function offerDmDraft(receipt, lead, config, decision, current, copy, goal, useModel) {
     const item = receipt.results?.[0];
     if (receipt.ok !== true || receipt.mode !== "dry_run" || receipt.results?.length !== 1 ||
         item?.status !== "dry_run_ready" || item.channel !== "dm" || !item.message ||
@@ -929,6 +958,7 @@ function connectPanel(deps, policy, scoring) {
       return stillOpen(current) && selected.size === 1 && selectedLead?.userId === lead.userId &&
         selectedLead.nickname === lead.nickname && selectedLead.profileUrl === lead.profileUrl &&
         !toggle.checked && p.channel.value === "dm" && tier().id === config.tier &&
+        goal === p["marketing-goal"].value.trim() && useModel === p["use-model"].checked &&
         JSON.stringify(templates()) === JSON.stringify(config.templates);
     };
     if (!samePreview()) return;
@@ -954,10 +984,10 @@ function connectPanel(deps, policy, scoring) {
         },
         action(request) {
           checkPreview();
-          return runOutreach({ ...request, leads: [lead], config: draftConfig, storage, confirmedDmDraft });
+          return runOutreach({ ...request, leads: [lead], config: withDmCopy(draftConfig, copy), storage, confirmedDmDraft });
         },
         onResult(result) {
-          showReceipt(preview, result);
+          showReceipt(preview, result, copy);
           const done = result.ok && result.results?.[0]?.status === "prefilled";
           const detail = done ? "草稿已预填至小红书私信，未发送。"
             : result.error || result.blockedAllReason || result.results?.[0]?.error || "私信草稿未完成，请检查会话。";
@@ -967,7 +997,7 @@ function connectPanel(deps, policy, scoring) {
         },
       });
     });
-    preview.append(element("p", "只将上方文案填入这位用户的私信框，不发送，不覆盖其他草稿。", "xhs-muted"), button);
+    preview.append(element("p", "只填入私信草稿，不包含分析内容，不发送，不覆盖其他草稿。", "xhs-muted"), button);
     preview.scrollIntoView?.({ block: "nearest" });
   }
 
@@ -1162,6 +1192,8 @@ function connectPanel(deps, policy, scoring) {
     }
   }
 
+  p["marketing-goal"].addEventListener("input", clearDraftPreview);
+  p["use-model"].addEventListener("change", clearDraftPreview);
   p["marketing-goal"].addEventListener("blur", () => void persistGoal(p["marketing-goal"].value.trim()));
   p["category-tags"].addEventListener("blur", () => void persistCrmPrefs());
   p["tags-from-keywords"].addEventListener("click", () => {
@@ -1519,11 +1551,23 @@ function connectPanel(deps, policy, scoring) {
         executionMode: realSendEnabled ? executionMode.value : "dry_run", templates: templates(),
       };
       const effectiveReal = config.realSendEnabled === true && config.executionMode !== "dry_run";
+      const singleDm = !realSendEnabled && config.channel === "dm" && chosen.length === 1;
+      const goal = p["marketing-goal"].value.trim();
+      const useModel = p["use-model"].checked;
+      let copy;
       void run({
         kind: "outreach", needsPage: effectiveReal,
         message: effectiveReal ? "正在按频控执行触达…" : "正在生成演练计划…",
+        async beforePage(signal) {
+          if (!singleDm) return;
+          copy = await buildDmPreview({
+            lead: chosen[0], report: target, templates: config.templates, marketingGoal: goal,
+            useModel, getSettings, suggest: suggestDmAdvice, signal,
+          });
+          if (copy.insufficient) throw new Error(copy.reason + "，" + copy.label + "。");
+        },
         action: request => runOutreach({
-          ...request, leads: chosen, config, storage,
+          ...request, leads: chosen, config: withDmCopy(config, copy), storage,
           confirmLiveSend: effectiveReal && confirmLiveSend,
           ...(effectiveReal && confirmLiveSend && config.executionMode === "live_send" && {
             onVerifiedSend: async ({ lead, channel, at }) => {
@@ -1535,9 +1579,9 @@ function connectPanel(deps, policy, scoring) {
           ...(gate.applied?.selectorsOverride ? { selectors: gate.applied.selectorsOverride } : {}),
         }),
         onResult(receipt) {
-          showReceipt(preview, receipt);
-          if (!realSendEnabled && config.channel === "dm" && chosen.length === 1) {
-            offerDmDraft(receipt, chosen[0], config, gate.decision, current);
+          showReceipt(preview, receipt, copy);
+          if (singleDm) {
+            offerDmDraft(receipt, chosen[0], config, gate.decision, current, copy, goal, useModel);
           }
           status(receipt.error || receipt.blockedAllReason || (effectiveReal ? "触达结束，请查看回执。" : "演练完成。"),
             receipt.ok === false);
@@ -1605,6 +1649,7 @@ export function bindXiaohongshuLeadPanel({
   loadReport = storage => import("./runtime.js").then(module => module.loadLastXhsReport(storage)),
   loadLedger,
   getSettings,
+  suggestDmAdvice = request => import("./ai-analyzer.js").then(module => module.suggestXhsDmAdvice(request)),
   suggestKeywords = request => import("./runtime.js").then(module => module.suggestXhsKeywords(request)),
   reanalyzeReport = request => import("./runtime.js").then(module => module.reanalyzeXhsReport(request)),
   loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
@@ -1631,7 +1676,7 @@ export function bindXiaohongshuLeadPanel({
       open ??= connectPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads, runOutreach,
         loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
-        suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
+        suggestKeywords, suggestDmAdvice, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, crm,
       }, policy, scoring);
