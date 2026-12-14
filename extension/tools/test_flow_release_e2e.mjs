@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { browserFixture } from "../../scripts/bombadil/browser-fixture.mjs";
 import { XHS_LAST_REPORT_KEY } from "../flows/xiaohongshu/runtime.js";
+import { XHS_OUTREACH_LEDGER_KEY } from "../flows/xiaohongshu/outreach-policy.js";
 import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
 import { createSidepanelFlowRelease, FLOW_RELEASE_DEVICE_ID_KEY } from "../lib/flow-release/index.js";
 import { hashPayload } from "../lib/flow-release/verify.js";
@@ -13,8 +14,8 @@ const FLOW_ID = "xhs-lead-discovery";
 const GATEWAY = "https://release.fixture.invalid";
 const html = await browserFixture("panel");
 
-async function until(check, label) {
-  for (let attempt = 0; attempt < 150; attempt++) {
+async function until(check, label, attempts = 150) {
+  for (let attempt = 0; attempt < attempts; attempt++) {
     if (check()) return;
     await delay(10);
   }
@@ -154,6 +155,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
       baseUrl: GATEWAY, enabled: true, channel: "prod",
       trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
     },
+    identity: { tenantId: "acme", userId: "9001", identify: "1", clientType: "0" },
     async request(route, body) {
       calls.push({ route, body });
       if (route === "catalog") {
@@ -865,4 +867,172 @@ test("locked enterprise card saves device identity and reads the bot task poller
   await until(() => poller.textContent.includes("adspower") && poller.textContent.includes("web-page-collector"), "poller status");
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.status"), true);
+});
+
+test("XHS dry run accepts the new enterprise user's first decision and retains the previous user's replay guard", async t => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const first = "90071992547409931";
+  let userId = first;
+  let pack = await signedPack(privateKey, "1.1.0", 42, 2);
+  const requests = [];
+  let downloads = 0;
+  const { ready, byId, catalog, selectPlatform } = mount(t, {
+    defaults: {
+      baseUrl: GATEWAY, enabled: true, channel: "prod",
+      trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
+    },
+    identity: () => Response.json({ tenantId: "acme", userId, identify: 1, clientType: 0 }),
+    request(route, body) {
+      const flow = { flow_id: FLOW_ID, decision: "allow", version: "1.1.0" };
+      if (route === "catalog") return Response.json({ flows: [flow] });
+      if (route === "resolve") {
+        requests.push(body);
+        return Response.json({ flows: [{
+          ...flow, release: pack.envelope, offline_policy: "fail_closed",
+          unchanged: body.flows[0].have_sha256 === pack.envelope.contentSha256,
+        }] });
+      }
+      if (route === "payload") {
+        downloads++;
+        return Response.json({ payload: pack.payload });
+      }
+      assert.equal(route, "report");
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "enterprise startup");
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open && catalog.querySelector('[data-workflow="xhs-lead-discovery"]'), "XHS catalog");
+  selectPlatform("xiaohongshu");
+  catalog.querySelector('[data-workflow="xhs-lead-discovery"]').click();
+  await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-collect").disabled, "first user opens the flow");
+  userId = "90071992547409932";
+  pack = await signedPack(privateKey, "1.1.0", 1, 2);
+  byId("xhs-lead-select-0").click();
+  byId("xhs-run-outreach").click();
+  const preview = byId("xhs-outreach-preview");
+  await until(() => preview.textContent.includes("演练") && !byId("xhs-collect").disabled, "new user dry run");
+  assert.match(preview.textContent, /你好，想进一步交流你的经验。/);
+  assert.equal(byId("xhs-real-send-toggle").checked, false);
+  assert.equal(downloads, 2);
+  assert.equal(requests[1].flows[0].have_sha256, undefined);
+  userId = first;
+  byId("xhs-run-outreach").click();
+  await until(() => byId("xhs-status").textContent.includes("旧决定被重放"), "first user still rejects serial 1");
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].flows[0].have_sha256, pack.envelope.contentSha256);
+  assert.ok(requests.every(r => r.account_slot === "fixture-slot" && r.device_id === "fixture-device"));
+});
+
+test("XHS single DM draft rechecks the grant and fills the chat editor without sending or updating CRM", async t => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pack = await signedPack(privateKey, "1.1.0", 1, 2);
+  let allowPrefill = true;
+  let userId = "9001";
+  let resolves = 0;
+  const { ready, byId, catalog, selectPlatform } = mount(t, {
+    defaults: {
+      baseUrl: GATEWAY, enabled: true, channel: "prod",
+      trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
+    },
+    identity: () => Response.json({ tenantId: "acme", userId, identify: "1", clientType: "0" }),
+    request(route, body) {
+      const flow = { flow_id: FLOW_ID, decision: "allow", version: pack.envelope.version };
+      if (route === "catalog") return Response.json({ flows: [flow] });
+      if (route === "resolve") {
+        resolves++;
+        return Response.json({ flows: [{
+          ...flow, release: pack.envelope, params_cap: { allowPrefill, allowLiveSend: false },
+          unchanged: body.flows[0].have_sha256 === pack.envelope.contentSha256,
+        }] });
+      }
+      if (route === "payload") return Response.json({ payload: pack.payload });
+      assert.equal(route, "report");
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "enterprise startup");
+  const view = catalog.ownerDocument.defaultView;
+  const { tabs, scripting, storage } = view.chrome;
+  const lead = {
+    userId: "5de000000000000001234567", nickname: "样例用户", tier: "high", crmSyncedAt: Date.now(),
+    crmLeadId: "ab558d5c-58db-4e29-8124-497c4432e901", crmBaseUrl: GATEWAY,
+  };
+  await storage.local.set({ [XHS_LAST_REPORT_KEY]: { leads: [lead] } });
+  const otherRequests = [];
+  view.fetch = async url => { otherRequests.push(String(url)); throw new Error("Offline fixture"); };
+
+  // Use a separate document so executeScript cannot borrow helpers or DOM nodes from the sidepanel.
+  const url = `https://www.xiaohongshu.com/chat?openUid=${lead.userId}`;
+  const chat = new JSDOM(`
+    <div class="xhs-im-chat-window__header-name">${lead.nickname}</div>
+    <div class="xhs-im-input-bar-editor" contenteditable="true"></div><button>发送</button>
+  `, { url, runScripts: "outside-only", pretendToBeVisual: true });
+  t.after(() => chat.window.close());
+  const doc = chat.window.document;
+  const editor = doc.querySelector(".xhs-im-input-bar-editor");
+  const events = [];
+  for (const type of ["input", "keydown", "click", "submit"]) doc.addEventListener(type, () => events.push(type));
+  let active = { id: 17, windowId: 1, url: "https://www.xiaohongshu.com/explore", status: "complete", active: true };
+  tabs.get = async id => id === active.id ? active : null;
+  tabs.query = async () => [active];
+  tabs.create = t.mock.fn(async options => (active = { id: 42, status: "complete", ...options }));
+  scripting.executeScript = t.mock.fn(async ({ target, func, args }) => {
+    assert.equal(target.tabId, 42);
+    const run = chat.window.eval(`(${func.toString()})`);
+    return [{ result: await run(...args) }];
+  });
+
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open && catalog.querySelector('[data-workflow="xhs-lead-discovery"]'), "XHS catalog");
+  selectPlatform("xiaohongshu");
+  catalog.querySelector('[data-workflow="xhs-lead-discovery"]').click();
+  await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-collect").disabled, "XHS flow ready");
+  byId("xhs-lead-select-0").click();
+  byId("xhs-channel").value = "dm";
+  byId("xhs-channel").dispatchEvent(new view.Event("change"));
+  const preview = byId("xhs-outreach-preview");
+  const draft = () => byId("xhs-fill-dm-draft");
+  const rehearse = async () => {
+    byId("xhs-run-outreach").click();
+    await until(() => draft() && !draft().disabled && !draft().hidden, "single DM preview");
+    assert.equal(preview.querySelector("li p").textContent, pack.payload.copy.templates[0]);
+    assert.equal(byId("xhs-real-send-toggle").checked, false);
+  };
+  await rehearse();
+  const before = resolves;
+  allowPrefill = false;
+  draft().click();
+  await until(() => byId("xhs-status").hasAttribute("data-error") && !byId("xhs-collect").disabled, "grant revoked");
+  assert.equal(resolves, before + 1);
+  assert.equal(tabs.create.mock.callCount(), 0);
+  assert.equal(scripting.executeScript.mock.callCount(), 0);
+  assert.equal(editor.textContent, "");
+
+  allowPrefill = true;
+  await rehearse();
+  userId = "9002";
+  draft().click();
+  await until(() => byId("xhs-status").hasAttribute("data-error") && !byId("xhs-collect").disabled, "account changed");
+  assert.equal(tabs.create.mock.callCount(), 0);
+  assert.equal(scripting.executeScript.mock.callCount(), 0);
+  await rehearse();
+  const message = preview.querySelector("li p").textContent;
+  const beforeWrite = resolves;
+  draft().click();
+  await until(() => !byId("xhs-collect").disabled, "draft completed", 600);
+  assert.equal(resolves, beforeWrite + 1);
+  assert.match(preview.textContent, /已发送 0 条 · 已预填 1 条/);
+  assert.match(preview.textContent, /未发送/);
+  assert.equal(tabs.create.mock.callCount(), 1);
+  assert.equal(active.windowId, 1);
+  assert.equal(active.active, true);
+  assert.equal(active.url, url);
+  assert.equal(editor.textContent, message);
+  assert.deepEqual(events, ["input"]);
+  assert.equal(byId("xhs-real-send-toggle").checked, false);
+  const saved = await storage.local.get([XHS_LAST_REPORT_KEY, XHS_OUTREACH_LEDGER_KEY]);
+  assert.equal(saved[XHS_OUTREACH_LEDGER_KEY], undefined);
+  assert.deepEqual(structuredClone(saved[XHS_LAST_REPORT_KEY].leads), [lead]);
+  assert.equal(otherRequests.some(path => path.includes("/api/crm/")), false);
 });

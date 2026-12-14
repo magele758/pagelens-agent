@@ -388,6 +388,11 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
     if (url.endsWith("/flow-release-defaults.json")) {
       return Response.json({ enabled: true, baseUrl: gateway, deviceId: "managed-device" });
     }
+    if (url === `${gateway}/api/identity`) {
+      assert.equal(init.method, "GET");
+      assert.equal(init.credentials, "include");
+      return Response.json({ tenantId: "acme", userId: "9001", identify: "1", clientType: "0" });
+    }
     if (url === `${gateway}/api/pagelens/flows/report`) {
       reports.push({ method: init.method, body: JSON.parse(init.body) });
       if (reports.length === 2) reportsReceived.resolve();

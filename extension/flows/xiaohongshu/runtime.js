@@ -8,6 +8,8 @@ import {
   normalizeNoteUrl,
   normalizeUserProfileUrl,
   openXhsWorkflowTab,
+  openXhsDraftTab,
+  xhsChatUrl,
   waitWithAbort,
 } from "./routes.js";
 import {
@@ -39,6 +41,7 @@ import {
   recordOutreachAttempt,
   saveOutreachLedger,
 } from "./outreach-policy.js";
+import { prefillXhsChatDraft } from "./dm-draft.js";
 import { createBrowsingRhythm, XHS_PACING_PROFILES } from "./human-pacing.js";
 import {
   XHS_MARKETING_GOAL_KEY,
@@ -1042,13 +1045,45 @@ function baseResult(item, extra = {}) {
   };
 }
 
+// 草稿执行器没有发送模式。先只读等待站点渲染，再在写入前复查标签、页面和取消信号。
+async function fillDmDraft(ctx, item) {
+  const href = xhsChatUrl(item.lead);
+  const targetNickname = String(item.lead.nickname ?? "").trim();
+  if (!targetNickname) throw new Error("缺少用户昵称，无法核对私信会话。");
+  const windowId = ctx.tab?.windowId;
+  const tabs = ctx.tabs || globalThis.chrome?.tabs;
+  ctx.tab = await guarded(ctx, () => openXhsDraftTab({ tab: ctx.tab, href, signal: ctx.signal, tabs }));
+  const args = { targetUserId: item.userId, targetNickname, message: item.message };
+  const probe = await guarded(ctx, () => runInTab(ctx, prefillXhsChatDraft, { ...args, probeOnly: true }));
+  if (probe.riskSignal) await haltOn(ctx, probe.riskSignal);
+  if (!probe.ok || !probe.ready) throw new Error(probe.error || "无法确认私信编辑框。");
+  const result = await guarded(ctx, async () => {
+    const current = await tabs.get(ctx.tab.id);
+    if (current?.id !== ctx.tab.id || current.windowId !== windowId || !current.active
+      || current.url !== href || current.pendingUrl || current.status === "loading") {
+      throw new Error("私信页已切换或正在跳转，未写入草稿。");
+    }
+    return runInTab(ctx, prefillXhsChatDraft, { ...args, timeoutMs: 0 }, { keepReceipt: true });
+  });
+  if (result.riskSignal) await haltOn(ctx, result.riskSignal);
+  if (!result.ok || result.prefilled !== true || result.sent !== false) {
+    throw new Error(result.error || "无法核实私信草稿，请查看原页面。");
+  }
+  return baseResult(item, { status: "prefilled", url: href, unchanged: result.unchanged === true });
+}
+
 export async function runXhsOutreach({
-  tab, leads = [], config = {}, confirmLiveSend = false, signal, onProgress, onVerifiedSend, pacer, storage,
+  tab, leads = [], config = {}, confirmLiveSend = false, confirmedDmDraft, signal, onProgress, onVerifiedSend, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random, now = () => Date.now(),
 } = {}) {
   const normalized = normalizeOutreachConfig(config);
-  const dryRun = !normalized.realSendEnabled || normalized.executionMode === "dry_run";
-  if (!dryRun && confirmLiveSend !== true) {
+  const draft = confirmedDmDraft !== undefined;
+  if (draft && (!confirmedDmDraft || leads.length !== 1 || normalized.channel !== "dm"
+    || normalized.realSendEnabled || (config.executionMode ?? "dry_run") !== "dry_run" || confirmLiveSend)) {
+    throw new Error("仅可在关闭真实发送时确认一位用户的私信草稿。");
+  }
+  const dryRun = !draft && normalized.executionMode === "dry_run";
+  if (!dryRun && !draft && confirmLiveSend !== true) {
     throw new Error("真实触达已开启但缺少二次确认（confirmLiveSend），已拒绝执行以防误发送。");
   }
   signal?.throwIfAborted();
@@ -1065,7 +1100,7 @@ export async function runXhsOutreach({
     const receipt = {
       ok: true,
       platform: "xiaohongshu",
-      mode: dryRun ? "dry_run" : normalized.executionMode,
+      mode: draft ? "prefill_only" : normalized.executionMode,
       channel: normalized.channel,
       realSendEnabled: normalized.realSendEnabled,
       executed: false,
@@ -1098,6 +1133,13 @@ export async function runXhsOutreach({
       return receipt;
     }
 
+    if (draft) {
+      const [item] = plan.items;
+      if (!item || item.userId !== confirmedDmDraft.userId || item.lead.nickname !== confirmedDmDraft.nickname
+        || item.message !== confirmedDmDraft.message) {
+        throw new Error("目标用户或话术已变化，请重新演练。");
+      }
+    }
     const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
     const denied = await checkPermission(ctx);
     if (denied) {
@@ -1139,6 +1181,19 @@ export async function runXhsOutreach({
           continue;
         }
         emit({ stage: "outreach", message: `触达 ${done + 1}/${scheduled.length}：${item.lead?.nickname || item.userId}`, current: done + 1, total: scheduled.length });
+        if (channel === "dm" && actionMode === "prefill_only") {
+          try {
+            receipt.results.push(await fillDmDraft(ctx, item));
+          } catch (error) {
+            if (error instanceof XhsHalt || signal?.aborted || error?.name === "AbortError") throw error;
+            receipt.ok = false;
+            receipt.error = error.message || "私信预填失败，请查看原页面。";
+            receipt.results.push(baseResult(item, { status: "failed", error: receipt.error }));
+            haltRisk = { kind: "error", reason: receipt.error };
+          }
+          done += 1;
+          continue;
+        }
         await navigate(ctx, target);
         const status = await guarded(ctx, () => runInTab(ctx, inspectXhsPageStatus, { expectedUrl: target }));
         if (status.riskSignal) await haltOn(ctx, status.riskSignal);

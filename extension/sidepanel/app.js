@@ -656,12 +656,8 @@ function wire(flowRelease) {
   const openDailyOperations = bindDailyOperations({ getTargetTab: pickTargetTab, onBack });
   const openTemuPod = bindTemuPod({ getSettings: loadSettings, onBack });
   const openTemuHosted = bindTemuHosted({ getTargetTab: pickTargetTab, onBack });
-  const prepareXhs = flowRelease.enabled ? (options) => {
-    if (!flowRelease.enabled || typeof flowRelease.prepareWorkflow !== "function") {
-      return { mode: "local", allowed: true, payload: null, paramsCap: null };
-    }
-    return flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options);
-  } : null;
+  // The gateway can be connected or revoked after this panel was mounted.
+  const prepareXhs = options => flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options);
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
     getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
     prepareRemoteFlow: prepareXhs,
@@ -671,13 +667,13 @@ function wire(flowRelease) {
         : null)
       : null,
     getCrmGatewayStatus: () => flowRelease.getStatus(),
-    collectTopics: prepareXhs ? async request => {
+    collectTopics: async request => {
       const decision = await prepareXhs({ requireWrite: false });
       if (!decision.allowed) throw new Error(decision.message);
       request.signal.throwIfAborted();
       const { collectXhsHotTopics } = await import("../flows/xiaohongshu/runtime.js");
       return collectXhsHotTopics(request);
-    } : undefined,
+    },
   });
   const workflowHandlers = {
     openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations,

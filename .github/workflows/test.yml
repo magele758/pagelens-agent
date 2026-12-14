@@ -4,39 +4,30 @@ on:
     branches: [main]
   pull_request:
     branches: [main, "codex/pagelens-*"]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   unit-tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 22
+          cache: npm
       - run: npm ci
+      - name: CI coverage guard
+        run: node extension/tools/test_ci_coverage.mjs
       - run: npm test
       - name: Bundle is up to date
         run: git diff --exit-code extension/vendor/agent-loop-mini.mjs
-      - name: TikTok MX draft and PTC tests
-        run: |
-          node tools/test-tiktok-mx-commerce.mjs
-          node tools/test-tiktok-mx-ptc.mjs
-          node tools/test-pagelens-directed-ptc.mjs
-          node tools/test-pagelens-draft-repair-routing.mjs
-          node tools/test-pagelens-mx-seller-routing.mjs
-          node tools/test-tiktok-mx-reprice.mjs
-          node tools/test-tiktok-mx-orders.mjs
-          node tools/test-tiktok-mx-seller.mjs
-          node tools/test-tiktok-mx-seller-delist.mjs
-          node tools/test-pagelens-mx-listing-skill.mjs
-      - name: Native host tests
-        run: node native/test_host.mjs
-      - name: Native gateway (socket broker + MCP shim) tests
-        run: node native/test_gateway.mjs
-      - name: Native Hub adapter, core & E2E tests
-        run: |
-          node native/test_hub_adapters.mjs
-          node native/test_hub_core.mjs
-          node native/test_hub_e2e.mjs
+      - name: Repository tools tests
+        run: npm run test:tools
+      - name: Native host, gateway, and Hub tests
+        run: npm run test:native
       - run: npm audit --audit-level=high

@@ -3,8 +3,10 @@ import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
 import { buildReleaseSignatureMessage, gatewayOriginPattern } from "../lib/flow-release/contract.js";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
+import { createSidepanelFlowRelease } from "../lib/flow-release/index.js";
 import {
   createFlowReleaseClient,
+  fetchGatewayIdentity,
   getDefaultFlowReleaseClient,
   loadFlowReleaseConfig,
   saveFlowReleaseConfig,
@@ -101,7 +103,7 @@ function allowFlow(pack, extra = {}) {
   };
 }
 
-function createHarness({ config, now = () => NOW, routes }) {
+function createHarness({ config, now = () => NOW, routes, getIdentity }) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     const body = init?.body ? JSON.parse(init.body) : null;
@@ -120,6 +122,7 @@ function createHarness({ config, now = () => NOW, routes }) {
     fetchImpl,
     storage,
     now,
+    getIdentity,
     getConfig: async () => config,
     getShellVersion: async () => "0.12.1",
     headers: { "X-PageLens-Test": "1" },
@@ -209,6 +212,95 @@ test("resolve then payload is cached and the next unchanged resolve does not dow
   assert.equal(payloadHits, 1);
   assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, 1);
   assert.equal(calls.at(-1).body.flows[0].have_sha256, pack.hashed.sha256);
+});
+
+const accountA = { tenantId: "tenant-a", userId: "user-a", identify: "1", edition: "0" };
+const accountB = { ...accountA, userId: "user-b" };
+
+async function accountHarness() {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  // ai-agent-node 选版序号按账号分配，两个账号可共用完全相同的已签名版本。
+  const { serial, rollbackEpoch, ...release } = pack.envelope;
+  const state = { identity: accountA, serial, online: true, switchDuring: null };
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    getIdentity: async baseUrl => {
+      assert.equal(baseUrl, BASE);
+      return state.identity;
+    },
+    routes: ({ route, body }) => {
+      if (!state.online) throw new Error("network down");
+      if (route === state.switchDuring) state.identity = accountB;
+      if (route === "resolve") {
+        const unchanged = body.flows[0].have_sha256 === pack.hashed.sha256;
+        return { ok: true, serverTime: SERVER_TIME, flows: [
+          allowFlow(pack, { release, serial: state.serial, rollbackEpoch, unchanged, offline_policy: "cache_ttl", ttl_sec: 600 }),
+        ] };
+      }
+      if (route === "payload") return { ok: true, payload: pack.payload, release };
+      return { ok: true };
+    },
+  });
+  return { state, calls, prepare: () => client.prepareFlowExecution(FLOW_ID) };
+}
+
+test("workflow serials follow the gateway account without changing Bot routing", async () => {
+  const { state, calls, prepare } = await accountHarness();
+  state.serial = 90;
+  assert.equal((await prepare()).allowed, true);
+  for (const identity of [accountB, { ...accountA, tenantId: "tenant-b" },
+    { ...accountA, identify: "0" }, { ...accountA, edition: "1" }]) {
+    state.identity = identity;
+    state.online = false;
+    assert.equal((await prepare()).allowed, false, "the previous account's offline read must stay private");
+    state.online = true;
+    state.serial = 1;
+    const switched = await prepare();
+    assert.equal(switched.allowed, true, switched.reason);
+    assert.equal(switched.fromCache, false);
+    assert.equal((await prepare()).fromCache, true);
+  }
+  state.identity = accountA;
+  state.serial = 89;
+  const older = await prepare();
+  assert.equal(older.allowed, false);
+  assert.equal(older.decision, "replay");
+  for (const { body } of calls) {
+    assert.equal(body.account_slot, "slot-a");
+    assert.equal(body.device_id, "device-1");
+  }
+});
+
+test("missing or incomplete identity never enables a warm offline read", async () => {
+  const { state, prepare } = await accountHarness();
+  assert.equal((await prepare()).allowed, true);
+  state.online = false;
+  for (const identity of [null, { ...accountA, userId: "" }]) {
+    state.identity = identity;
+    const denied = await prepare();
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.decision, "identity_unavailable");
+    assert.equal(denied.degradedOffline, false);
+    assert.equal(denied.payload, null);
+  }
+});
+
+test("switching accounts during download or an unchanged resolve cannot advance the original serial", async () => {
+  for (const route of ["payload", "resolve"]) {
+    const { state, prepare } = await accountHarness();
+    if (route === "resolve") assert.equal((await prepare()).allowed, true);
+    state.serial = 90;
+    state.switchDuring = route;
+    const denied = await prepare();
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.decision, "identity_changed");
+    assert.equal(denied.payload, null);
+    state.identity = accountA;
+    state.switchDuring = null;
+    state.serial = 4;
+    assert.equal((await prepare()).allowed, true);
+  }
 });
 
 test("a one-byte payload change fails verification and reports verify_fail", async () => {
@@ -854,4 +946,227 @@ test("a slow pending reportFlowEvent does not block prepareFlowExecution", async
   finishReport();
   const reportResult = await pendingReport;
   assert.equal(reportResult.ok, true);
+});
+
+test("fetchGatewayIdentity normalizes trailing slashes, returns null on empty baseUrl, and guards AbortSignal.timeout", async () => {
+  const seen = [];
+  const fetchStub = async (url, init) => {
+    seen.push({ url: String(url), init });
+    return jsonResponse({ code: 0, data: { tenantId: "tenant-a", userId: "90071992547409931", identify: 1, clientType: 0 } });
+  };
+
+  for (const blank of ["", "   ", "/", "///", null, undefined]) {
+    assert.equal(await fetchGatewayIdentity(blank, fetchStub), null);
+  }
+  assert.equal(seen.length, 0);
+
+  for (const input of [`${BASE}/`, `  ${BASE}///  `, BASE]) {
+    const identity = await fetchGatewayIdentity(input, fetchStub);
+    assert.deepEqual(identity, {
+      tenantId: "tenant-a",
+      userId: "90071992547409931",
+      identify: "1",
+      edition: "0",
+      scope: "tenant-a:90071992547409931:1:0",
+    });
+    const call = seen.at(-1);
+    assert.equal(call.url, `${BASE}/api/identity`);
+    assert.equal(call.init.method, "GET");
+    assert.equal(call.init.credentials, "include");
+    assert.equal(call.init.cache, "no-store");
+    assert.equal(call.init.redirect, "error");
+    assert.equal(call.init.headers.Accept, "application/json");
+    assert.ok(call.init.signal instanceof AbortSignal);
+  }
+
+  const originalTimeout = AbortSignal.timeout;
+  AbortSignal.timeout = undefined;
+  try {
+    const withoutTimeout = await fetchGatewayIdentity(`${BASE}/`, fetchStub);
+    assert.equal(withoutTimeout.scope, "tenant-a:90071992547409931:1:0");
+    assert.equal(Object.hasOwn(seen.at(-1).init, "signal"), false);
+  } finally {
+    AbortSignal.timeout = originalTimeout;
+  }
+
+  const originalAbortSignal = globalThis.AbortSignal;
+  globalThis.AbortSignal = undefined;
+  try {
+    const withoutAbortSignal = await fetchGatewayIdentity(`${BASE}/`, fetchStub);
+    assert.equal(withoutAbortSignal.scope, "tenant-a:90071992547409931:1:0");
+    assert.equal(Object.hasOwn(seen.at(-1).init, "signal"), false);
+  } finally {
+    globalThis.AbortSignal = originalAbortSignal;
+  }
+});
+
+test("fetchGatewayIdentity returns null on HTTP 200 HTML/non-JSON responses and prepareFlowExecution fails closed", async () => {
+  const htmlInterstitial = () => new Response("<!doctype html><html><body>SSO Login</body></html>", {
+    status: 200,
+    headers: { "Content-Type": "text/html; charset=utf-8" },
+  });
+  const nonIdentityResponses = [
+    htmlInterstitial,
+    () => new Response(JSON.stringify(accountA), { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }),
+    () => new Response("", { status: 200 }),
+    () => new Response("{broken", { status: 200, headers: { "Content-Type": "application/json" } }),
+    () => jsonResponse(["tenant-a"]),
+    () => jsonResponse("ok"),
+    () => jsonResponse(null),
+    () => new Response("server error", { status: 500 }),
+    () => jsonResponse({ ok: false, tenantId: "tenant-a", userId: "user-a", identify: "1", edition: "0" }),
+  ];
+
+  for (const makeResponse of nonIdentityResponses) {
+    const result = await fetchGatewayIdentity(BASE, async () => makeResponse());
+    assert.equal(result, null);
+  }
+
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  let identityResponse = () => jsonResponse(accountA);
+  let resolveHits = 0;
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    getIdentity: baseUrl => fetchGatewayIdentity(baseUrl, async url => {
+      assert.equal(url, `${BASE}/api/identity`);
+      return identityResponse();
+    }),
+    routes: ({ route }) => {
+      if (route === "resolve") {
+        resolveHits += 1;
+        return {
+          ok: true,
+          server_time: SERVER_TIME,
+          flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })],
+        };
+      }
+      if (route === "payload") return { ok: true, payload: pack.payload, release: pack.envelope };
+      return { ok: true };
+    },
+  });
+
+  const primed = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(primed.allowed, true);
+  assert.equal(resolveHits, 1);
+
+  identityResponse = htmlInterstitial;
+  const denied = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.decision, "identity_unavailable");
+  assert.equal(denied.degradedOffline, false);
+  assert.equal(denied.payload, null);
+  assert.equal(resolveHits, 1);
+});
+
+test("fetchGatewayIdentity throws auth_required on HTTP 401/403 and HTTP 200 code -702", async () => {
+  const cases = [
+    [401, () => authWall(401, "html")],
+    [401, () => authWall(401, "json")],
+    [403, () => authWall(403, "html")],
+    [403, () => authWall(403, "json")],
+    [200, () => jsonResponse({ code: -702, msg: "session expired" })],
+    [200, () => jsonResponse({ code: "-702" })],
+    [200, () => jsonResponse({ data: { code: -702 } })],
+    [200, () => jsonResponse({ data: { code: "-702" } })],
+    [400, () => jsonResponse({ code: -702, msg: "token expired" }, 400)],
+    [500, () => jsonResponse({ data: { code: "-702" } }, 500)],
+  ];
+
+  for (const [expectedStatus, makeResponse] of cases) {
+    await assert.rejects(
+      () => fetchGatewayIdentity(BASE, async () => makeResponse()),
+      error => {
+        assert.equal(error?.code, "auth_required");
+        assert.equal(error?.status, expectedStatus);
+        assert.equal(error?.message, AUTH_LOGIN_MESSAGE);
+        return true;
+      },
+    );
+  }
+
+  const root = await makeSigner("k1");
+  for (const makeResponse of [() => authWall(401, "html"), () => jsonResponse({ code: -702 })]) {
+    let resolveHits = 0;
+    const { client } = createHarness({
+      config: enabledConfig(root),
+      getIdentity: baseUrl => fetchGatewayIdentity(baseUrl, async () => makeResponse()),
+      routes: ({ route }) => {
+        if (route === "resolve") resolveHits += 1;
+        return { ok: true };
+      },
+    });
+    const denied = await client.prepareFlowExecution(FLOW_ID);
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.decision, "auth_required");
+    assert.equal(denied.message, AUTH_LOGIN_MESSAGE);
+    assert.equal(denied.payload, null);
+    assert.equal(resolveHits, 0);
+  }
+});
+
+test("XHS pilot permits only an explicitly granted, online single DM draft and never live sending", async t => {
+  const signer = await makeSigner("pilot");
+  const pack = await signedRelease(signer, flowBody(), { notAfter: new Date(Date.now() + 3600_000).toISOString() });
+  const memory = {};
+  const previous = globalThis.chrome;
+  t.after(() => {
+    if (previous === undefined) delete globalThis.chrome;
+    else globalThis.chrome = previous;
+  });
+  globalThis.chrome = {
+    runtime: { getURL: path => "chrome-extension://fixture/" + path, getManifest: () => ({ version: "0.12.1" }) },
+    storage: { local: {
+      async get(key) { return { [key]: memory[key] }; },
+      async set(values) { Object.assign(memory, values); },
+      async remove(key) { delete memory[key]; },
+    } },
+  };
+  let online = true;
+  const flow = allowFlow(pack, {
+    params_cap: { allowPrefill: true, allowLiveSend: true, maxPerRun: 5, tier: "conservative" },
+    offline_policy: "cache_ttl", ttl_sec: 600,
+  });
+  t.mock.method(globalThis, "fetch", async url => {
+    switch (routeOf(url)) {
+      case "flow-release-defaults.json": return jsonResponse(enabledConfig(signer));
+      case "identity": return jsonResponse({ tenantId: "acme", userId: "1", identify: "1", edition: "0" });
+      case "resolve":
+        if (!online) throw new Error("offline");
+        return jsonResponse({ flows: [flow] });
+      case "payload": return jsonResponse({ payload: pack.payload });
+      case "report": return jsonResponse({ ok: true });
+      default: throw new Error("unexpected request");
+    }
+  });
+  const pilot = await createSidepanelFlowRelease();
+  const draft = () => pilot.prepareWorkflow(FLOW_ID, { requireWrite: true, xhsDmDraft: true });
+  for (const options of [{}, { requireWrite: true }, { xhsDmDraft: true }]) {
+    const result = await pilot.prepareWorkflow(FLOW_ID, options);
+    assert.deepEqual(result.paramsCap, { allowPrefill: false, allowLiveSend: false, maxPerRun: 5, tier: "conservative" });
+  }
+  flow.unchanged = true;
+  const fresh = await draft();
+  assert.equal(fresh.fromCache, true); // Cached content, fresh online grant.
+  assert.deepEqual(fresh.paramsCap, { allowPrefill: true, allowLiveSend: false, maxPerRun: 1, tier: "conservative" });
+
+  for (const cap of [null, {}, { allowPrefill: false }, { allowPrefill: "true" },
+    { allowPrefill: true, allow_prefill: false }, { allowPrefill: false, allow_prefill: true },
+    { allowPrefill: true, maxPerRun: 0 }, { allowPrefill: true, max_per_run: -1 }]) {
+    flow.params_cap = cap;
+    const result = await draft();
+    assert.equal(result.paramsCap.allowPrefill, false);
+    assert.equal(result.paramsCap.allowLiveSend, false);
+    assert.equal(result.paramsCap.allow_prefill, undefined);
+  }
+  flow.params_cap = { allow_prefill: true, allow_live_send: true, max_per_run: 3 };
+  assert.deepEqual((await draft()).paramsCap, { allowPrefill: true, allowLiveSend: false, maxPerRun: 1 });
+  online = false;
+  assert.equal((await draft()).decision, "offline");
+  const cached = await pilot.prepareWorkflow(FLOW_ID);
+  assert.equal(cached.degradedOffline, true);
+  assert.equal(cached.paramsCap.allowPrefill, false);
+  online = true;
+  flow.release = (await signedRelease(signer, pack.payload, { notAfter: new Date(Date.now() - 60_000).toISOString() })).envelope;
+  assert.equal((await draft()).decision, "expired");
 });

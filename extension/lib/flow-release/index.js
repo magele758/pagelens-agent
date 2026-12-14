@@ -1,5 +1,5 @@
 import { chromeLocalStorageAdapter } from "./cache.js";
-import { createFlowReleaseClient } from "./client.js";
+import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
 import { FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
 import { detectBrowserProfileHint, detectBrowserVendor, FLOW_TASK_STORAGE_KEYS, normalizeDeviceName } from "./task-contract.js";
 
@@ -21,6 +21,25 @@ const CONFIG_FIELDS = Object.freeze([
 ]);
 const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot", "deviceName", "taskPollingEnabled"]);
 const FORBIDDEN_KEY_IDS = new Set(["__proto__", "prototype", "constructor"]);
+
+// 仅侧栏用户确认的单人私信草稿可申请预填。普通批量入口和离线只读缓存保持演练。
+function xhsPilotCap(result, options) {
+  const cap = { ...rawObject(result.paramsCap) };
+  const grants = ["allowPrefill", "allow_prefill"].filter(key => Object.hasOwn(cap, key));
+  const allowPrefill = options?.requireWrite === true && options.xhsDmDraft === true
+    && result.degradedOffline === false
+    && grants.length > 0 && grants.every(key => cap[key] === true)
+    && ["maxPerRun", "max_per_run"].every(key => !Object.hasOwn(cap, key)
+      || (Number.isSafeInteger(cap[key]) && cap[key] >= 1));
+  // 统一别名，防止下游从另一种拼写读到更宽的权限。
+  delete cap.allow_live_send;
+  delete cap.allow_prefill;
+  if (allowPrefill) {
+    delete cap.max_per_run;
+    cap.maxPerRun = 1;
+  }
+  return { ...cap, allowPrefill, allowLiveSend: false };
+}
 
 function createDeviceId() {
   const uuid = globalThis.crypto?.randomUUID?.();
@@ -257,33 +276,10 @@ export async function createSidepanelFlowRelease() {
     }
   }
 
-  async function fetchCurrentIdentity(cleanBase) {
-    if (!cleanBase) return null;
-    try {
-      const init = {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        headers: { Accept: "application/json" },
-      };
-      if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(5_000);
-      const response = await fetchImpl(`${cleanBase}/api/identity`, init);
-      if (!response.ok) return null;
-      const json = await response.json().catch(() => null);
-      if (!json || typeof json !== "object" || Array.isArray(json)) return null;
-      const tenantId = String(json.tenantId ?? "").trim();
-      const userId = String(json.userId ?? "").trim();
-      const identify = String(json.identify ?? "").trim();
-      const edition = String(json.clientType ?? json.edition ?? json.clientTypeBucket ?? "").trim();
-      if (!tenantId && !userId) return null;
-      const scope = tenantId && userId && (identify === "0" || identify === "1") && edition
-        ? `${tenantId}:${userId}:${identify}:${edition}`
-        : "";
-      return { tenantId, userId, identify, edition, scope };
-    } catch {
-      return null;
-    }
+  async function fetchCurrentIdentity(baseUrl) {
+    lastIdentity = null;
+    lastIdentity = await fetchGatewayIdentity(baseUrl, fetchImpl);
+    return lastIdentity;
   }
 
   async function statusOf() {
@@ -379,6 +375,7 @@ export async function createSidepanelFlowRelease() {
   const client = createFlowReleaseClient({
     storage,
     getConfig: readConfig,
+    getIdentity: fetchCurrentIdentity,
     getShellVersion: () => runtime.getManifest().version,
     fetchImpl: (url, init) => fetchImpl(url, { ...init, signal: AbortSignal.timeout(10_000) }),
   });
@@ -524,8 +521,7 @@ export async function createSidepanelFlowRelease() {
         }
         return { ...result, flows: [], message: CATALOG_UNAVAILABLE };
       }
-      const identity = await fetchCurrentIdentity(config.baseUrl);
-      lastIdentity = identity;
+      const identity = await fetchCurrentIdentity(config.baseUrl).catch(() => null);
       const enriched = identity ? { ...result, identity } : result;
       if (!enriched.shellUpdate?.required) return enriched;
       return {
@@ -560,7 +556,7 @@ export async function createSidepanelFlowRelease() {
       if (!result.allowed || flowId !== XHS_PILOT_FLOW_ID) return result;
       return {
         ...result,
-        paramsCap: { ...result.paramsCap, allowPrefill: false, allowLiveSend: false },
+        paramsCap: xhsPilotCap(result, options),
       };
     },
   };

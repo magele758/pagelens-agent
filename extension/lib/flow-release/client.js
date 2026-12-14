@@ -12,7 +12,7 @@ import {
   FLOW_SCHEMA_VERSION_MAX,
   normalizeFlowReleaseConfig,
 } from "./contract.js";
-import { chromeLocalStorageAdapter, createFlowReleaseCache, createMemoryStorage } from "./cache.js";
+import { chromeLocalStorageAdapter, createFlowReleaseCache, createMemoryStorage, scopeKeyOf } from "./cache.js";
 import { blocksCacheFallback, mergeTrustedKeys, verifyKeySet } from "./verify.js";
 
 const ROUTES = Object.freeze({
@@ -39,6 +39,8 @@ const DECISION_MESSAGES = Object.freeze({
   revoked: "该版本已被撤回。",
   offline: "网络不可用，本次操作已停止。",
   missing_scope: "缺少设备或账号槽位。",
+  identity_unavailable: "无法确认当前企业账号，请检查网关登录状态并同步最新工作流。",
+  identity_changed: "执行期间企业账号已切换，请同步最新工作流后重试。",
 });
 
 let fallbackStorage = null;
@@ -295,8 +297,40 @@ function normalizeCatalogFlow(flow) {
   };
 }
 
-function scopeKey(scope) {
-  return `${scope.accountSlot}\u001f${scope.deviceId}`;
+// 服务端按租户、用户、身份类型、原始版本分配序号。长用户 ID 不经 Number 转换。
+function normalizeIdentity(raw) {
+  const fieldText = value => typeof value === "string" || Number.isSafeInteger(value) ? String(value).trim() : "";
+  const tenantId = fieldText(raw?.tenantId);
+  const userId = fieldText(raw?.userId);
+  const identify = fieldText(raw?.identify);
+  const edition = fieldText(raw?.edition ?? raw?.clientType);
+  if (!tenantId || !userId || !["0", "1"].includes(identify) || !edition) return null;
+  return { tenantId, userId, identify, edition, scope: [tenantId, userId, identify, edition].join(":") };
+}
+
+export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch) {
+  const cleanBase = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!cleanBase || typeof fetchImpl !== "function") return null;
+  const init = {
+    method: "GET",
+    credentials: "include",
+    cache: "no-store",
+    redirect: "error",
+    headers: { Accept: "application/json" },
+  };
+  if (typeof globalThis.AbortSignal?.timeout === "function") init.signal = globalThis.AbortSignal.timeout(5_000);
+  const response = await fetchImpl(`${cleanBase}/api/identity`, init);
+  if (!response) return null;
+  if (response.status === 401 || response.status === 403) throw authRequiredError(response.status);
+  const contentType = typeof response.headers?.get === "function" ? String(response.headers.get("content-type") || "") : "";
+  if (contentType && /text\/html/i.test(contentType)) return null;
+  const json = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+  const data = unwrapBody(json);
+  if ([json, data].some(item => textOf(item?.code) === "-702")) throw authRequiredError(response.status);
+  if (!response.ok) return null;
+  if (gatewayRejected(json) || gatewayRejected(data)) return null;
+  return normalizeIdentity(data);
 }
 
 export async function loadFlowReleaseConfig(storage = sharedStorage()) {
@@ -352,6 +386,23 @@ export function createFlowReleaseClient(options = {}) {
       accountSlot: textOf(accountSlot === undefined ? config.accountSlot : accountSlot),
       deviceId: textOf(config.deviceId),
     };
+  }
+
+  // 只扩展本地存储键，保留 Bot 派单与网关使用的原始设备 ID 和槽位。
+  async function checkIdentity(config, scope) {
+    if (!options.getIdentity) return null;
+    let identity;
+    try {
+      identity = normalizeIdentity(await options.getIdentity(config.baseUrl));
+    } catch (error) {
+      if (error?.code === "auth_required") return denial(error.code, AUTH_REQUIRED_MESSAGE);
+    }
+    if (!identity) return denial("identity_unavailable");
+    const { tenantId, userId, identify, edition } = identity;
+    const key = JSON.stringify([config.baseUrl, tenantId, userId, identify, edition]);
+    if (scope.identityKey && scope.identityKey !== key) return denial("identity_changed");
+    scope.identityKey = key;
+    return null;
   }
 
   async function post(config, route, body) {
@@ -511,8 +562,17 @@ export function createFlowReleaseClient(options = {}) {
     });
   }
 
-  function admission({ payload, paramsCap, release, releaseId, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
+  // 跨两次执行核对同一账号和槽位。只向面板传内存序号，不把身份写进回执。
+  let previousScope;
+  let scopeRevision = 0;
+  function admission(scope, { payload, paramsCap, release, releaseId, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
+    const key = scopeKeyOf(scope);
+    if (key !== previousScope) {
+      previousScope = key;
+      scopeRevision++;
+    }
     return {
+      scopeRevision,
       mode: "remote",
       allowed: true,
       payload,
@@ -554,7 +614,7 @@ export function createFlowReleaseClient(options = {}) {
       });
       if (cached.ok) {
         const paramsCap = await recallCap(scope, channel, flowId, cached.contentSha256);
-        return admission({
+        return admission(scope, {
           payload: cached.payload,
           paramsCap,
           release: {
@@ -639,6 +699,8 @@ export function createFlowReleaseClient(options = {}) {
     const scope = scopeOf(config, optionsIn.accountSlot);
     if (!scope.accountSlot && !scope.deviceId) return denial("missing_scope", DECISION_MESSAGES.missing_scope);
 
+    const unavailable = await checkIdentity(config, scope);
+    if (unavailable) return unavailable;
     const observedAt = clock();
     try {
       const known = await currentHave(config, scope, requestedFlow);
@@ -655,6 +717,8 @@ export function createFlowReleaseClient(options = {}) {
       });
       const serverTime = field(json, "serverTime", "server_time") ?? null;
       const shellUpdate = normalizeShellUpdate(field(json, "shellUpdate", "shell_update"), shell, config.baseUrl);
+      const changed = await checkIdentity(config, scope);
+      if (changed) return changed;
       const flow = selectFlow(json, requestedFlow);
       const revokedSha256 = await rememberRevocations(json, flow);
       const decision = textOf(field(flow, "decision"));
@@ -708,7 +772,7 @@ export function createFlowReleaseClient(options = {}) {
           if (!verdict.ok) return refuseVerified(requestedFlow, verdict, release.id);
           const parsed = JSON.parse(verdict.payloadText);
           await rememberCap(scope, channel, requestedFlow, verdict.contentSha256, paramsCap);
-          return admission({
+          return admission(scope, {
             payload: parsed,
             paramsCap,
             release: verdict.envelope,
@@ -729,6 +793,8 @@ export function createFlowReleaseClient(options = {}) {
         account_slot: scope.accountSlot,
         shell_version: shell,
       });
+      const switched = await checkIdentity(config, scope);
+      if (switched) return switched;
       const material = payloadMaterial(downloaded);
       if (material == null) return denial("missing_payload", "服务端没有返回载荷", { contentSha256: sha, shellUpdate });
       const downloadedRelease = releaseOf(downloaded);
@@ -756,7 +822,7 @@ export function createFlowReleaseClient(options = {}) {
       if (!verdict.ok) return refuseVerified(requestedFlow, verdict, envelope.id);
       const parsed = JSON.parse(verdict.payloadText);
       await rememberCap(scope, verdict.envelope.channel || channel, requestedFlow, verdict.contentSha256, paramsCap);
-      return admission({
+      return admission(scope, {
         payload: parsed,
         paramsCap,
         release: verdict.envelope,
@@ -768,7 +834,10 @@ export function createFlowReleaseClient(options = {}) {
         expiresAt: verdict.expiresAt,
       });
     } catch (error) {
-      if (isTransportFailure(error)) return degradeOffline(config, scope, requestedFlow, requireWrite);
+      if (isTransportFailure(error)) {
+        const changed = await checkIdentity(config, scope);
+        return changed || degradeOffline(config, scope, requestedFlow, requireWrite);
+      }
       return denial(error.code || "transport", error.message || "远程规则暂时无法确认");
     }
   }
@@ -832,7 +901,7 @@ export function createFlowReleaseClient(options = {}) {
 }
 
 function capStorageKey(scope, channel, flowId) {
-  return `${FLOW_RELEASE_STORAGE_KEYS.cache}:cap:${scopeKey(scope)}\u0000${channel}\u0000${flowId}`;
+  return `${FLOW_RELEASE_STORAGE_KEYS.cache}:cap:${scopeKeyOf(scope)}\u0000${channel}\u0000${flowId}`;
 }
 
 export function getDefaultFlowReleaseClient() {
@@ -841,6 +910,7 @@ export function getDefaultFlowReleaseClient() {
     defaultClient = createFlowReleaseClient({
       storage,
       getConfig: () => loadFlowReleaseConfig(storage),
+      getIdentity: fetchGatewayIdentity,
       getShellVersion: () => textOf(globalThis.chrome?.runtime?.getManifest?.()?.version),
     });
   }
