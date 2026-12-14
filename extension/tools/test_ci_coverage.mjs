@@ -10,9 +10,14 @@ const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = resolve(repoRoot, 'extension');
 const extensionVendorDir = resolve(extensionDir, 'vendor');
 const prCancelInProgress = "cancel-in-progress: ${{ github.event_name == 'pull_request' }}";
+const prConcurrencyGroup = 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}';
 const requiredNode24Actions = {
   'test.yml': ['actions/checkout@v7', 'actions/setup-node@v7'],
   'bombadil.yml': ['actions/checkout@v7', 'actions/setup-node@v7', 'actions/upload-artifact@v7'],
+};
+const workflowJobs = {
+  'test.yml': 'unit-tests',
+  'bombadil.yml': 'explore',
 };
 
 function repoPath(file) {
@@ -102,9 +107,28 @@ function isFullExtensionSuiteCommand(command) {
 }
 
 function scriptRunsFullExtensionSuite(script) {
+  const text = String(script ?? '');
+  if (text.includes('||')) return false;
+  if (/(?:^|[\s;|&])(?:if|then|elif|else|fi|case|esac)\b/.test(text)) return false;
+  if (/\$(?:\{)?CI(?:\})?/.test(text) || /(?:^|[\s;|&])CI=/.test(text)) return false;
+
   for (const command of splitNpmScriptCommands(script)) {
     if (isShellExit(command)) return false;
     if (isFullExtensionSuiteCommand(command)) return true;
+  }
+  return false;
+}
+
+function jobHasCondition(workflow, jobName) {
+  const lines = workflow.split(/\r?\n/);
+  const start = lines.findIndex(line => line === `  ${jobName}:`);
+  if (start < 0) return true;
+
+  for (let index = start + 1; index < lines.length; index++) {
+    const line = lines[index];
+    if (line.trim() === '') continue;
+    if (/^  \S/.test(line)) break;
+    if (/^    if:/.test(line)) return true;
   }
   return false;
 }
@@ -159,19 +183,28 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
     assertUnconditionalCommand(steps, npmCommand);
     assert.equal(scripts?.[script], nodeCommand, `package.json must run the full ${suite} suite`);
   }
+  assert.match(workflow, /^  pull_request:/m, 'test.yml must run on pull_request');
   assert.match(workflow, /^  workflow_dispatch:/m, 'test.yml must support workflow_dispatch');
-  assert.doesNotMatch(workflow, /^  unit-tests:\n(?:    .*\n)*?    if:/m, 'unit-tests must run on pull requests');
+  assert.equal(jobHasCondition(workflow, 'unit-tests'), false, 'unit-tests must run on pull requests');
 });
 
 for (const name of ['test.yml', 'bombadil.yml']) {
   test(`${name} declares workflow concurrency and avoids deprecated actions`, () => {
     const workflow = readWorkflow(name);
+    assert.match(workflow, /^  pull_request:/m, `${name} must run on pull_request`);
     assert.match(workflow, /^concurrency:/m, `${name} must declare workflow concurrency`);
+    assert.match(
+      workflow,
+      new RegExp(`^[ \\t]+${prConcurrencyGroup.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),
+      `${name} must group superseded pull request runs together`,
+    );
+    assert.doesNotMatch(workflow, /github\.run_id|github\.run_number/, `${name} must not isolate concurrency by run id`);
     assert.match(
       workflow,
       new RegExp(`^[ \\t]+${prCancelInProgress.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),
       `${name} must cancel superseded pull request runs`,
     );
+    assert.equal(jobHasCondition(workflow, workflowJobs[name]), false, `${name} jobs must run on pull requests`);
     for (const action of requiredNode24Actions[name]) {
       assert.match(
         workflow,
