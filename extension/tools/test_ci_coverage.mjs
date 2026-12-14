@@ -221,10 +221,18 @@ function assertPullRequestTargetsRequiredBranches(workflow, name) {
   const ignored = parseYamlStringList(block, 'branches-ignore');
   assert.equal(ignored, undefined, `${name} must not ignore pull request target branches`);
   const branches = parseYamlStringList(block, 'branches');
-  if (branches === undefined) return;
-  for (const branch of ['main', 'codex/pagelens-*']) {
-    assert.ok(branches.includes(branch), `${name} pull_request branches must include ${branch}`);
+  if (branches !== undefined) {
+    assert.equal(
+      branches.some(branch => branch.startsWith('!')),
+      false,
+      `${name} pull_request branches must not exclude required targets`,
+    );
+    for (const branch of ['main', 'codex/pagelens-*']) {
+      assert.ok(branches.includes(branch), `${name} pull_request branches must include ${branch}`);
+    }
   }
+  assert.equal(parseYamlStringList(block, 'paths'), undefined, `${name} must run for tools and native pull requests`);
+  assert.equal(parseYamlStringList(block, 'paths-ignore'), undefined, `${name} must not ignore pull request paths`);
 }
 
 function assertPullRequestRunsOnUpdates(workflow, name) {
@@ -234,13 +242,6 @@ function assertPullRequestRunsOnUpdates(workflow, name) {
   for (const type of ['opened', 'synchronize', 'reopened']) {
     assert.ok(types.includes(type), `${name} pull_request types must include ${type}`);
   }
-}
-
-function splitNpmScriptCommands(script) {
-  return String(script ?? '')
-    .split(/\r?\n|;|&&/)
-    .map(command => command.trim())
-    .filter(Boolean);
 }
 
 function isShellExit(command) {
@@ -253,6 +254,19 @@ function isFullExtensionSuiteCommand(command) {
   return parseRunnerArgs(tokens.slice(2), {}).filters.length === 0;
 }
 
+function isAlwaysSuccessfulPrefix(command) {
+  return command === 'node scripts/bundle-agent-loop.mjs';
+}
+
+function statementRunsFullExtensionSuite(statement) {
+  for (const command of statement.split('&&').map(part => part.trim()).filter(Boolean)) {
+    if (isShellExit(command)) return false;
+    if (isFullExtensionSuiteCommand(command)) return true;
+    if (!isAlwaysSuccessfulPrefix(command)) return false;
+  }
+  return false;
+}
+
 function scriptRunsFullExtensionSuite(script) {
   const text = String(script ?? '');
   if (text.includes('||') || text.includes('$')) return false;
@@ -260,11 +274,11 @@ function scriptRunsFullExtensionSuite(script) {
   if (/(?:^|[\s;|&])(?:\[|test)\b/.test(text)) return false;
   if (/\bGITHUB_ACTIONS\b|\bCI\b/.test(text)) return false;
 
-  for (const command of splitNpmScriptCommands(script)) {
-    if (isShellExit(command)) return false;
-    if (isFullExtensionSuiteCommand(command)) return true;
-  }
-  return false;
+  return String(script ?? '')
+    .split(/\r?\n|;/)
+    .map(statement => statement.trim())
+    .filter(Boolean)
+    .some(statementRunsFullExtensionSuite);
 }
 
 function assertBundleCheckAfterExtensionTests(jobs) {
