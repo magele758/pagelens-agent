@@ -41,7 +41,6 @@ const DEFAULT_VERSION = "1.0.0";
 const DEFAULT_SHELL_MIN_VERSION = "0.12.0";
 const DEFAULT_XHS_PARAMS_CAP = Object.freeze({
   maxPerRun: 5,
-  allowPrefill: false,
   allowLiveSend: false,
 });
 

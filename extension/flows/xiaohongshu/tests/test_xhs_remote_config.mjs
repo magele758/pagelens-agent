@@ -56,7 +56,7 @@ test("remote maxPerRun can lower the local cap but cannot raise the client ceili
   assert.equal(afterTier.maxPerRun, 5);
 });
 
-test("allowLiveSend false blocks live send and allowPrefill false blocks prefill", () => {
+test("managed outreach disables both bulk write modes when live send is unavailable", () => {
   const blocked = clampOutreachConfigWithRemoteCap(liveConfig, { allowLiveSend: false });
   assert.equal(blocked.realSendEnabled, false);
   assert.equal(blocked.executionMode, "dry_run");
@@ -74,12 +74,12 @@ test("allowLiveSend false blocks live send and allowPrefill false blocks prefill
   assert.equal(untouched.maxPerRun, 4);
 
   const prefill = { realSendEnabled: true, executionMode: "prefill_only", tier: "standard", maxPerRun: 5 };
-  const deniedPrefill = clampOutreachConfigWithRemoteCap(prefill, { allowPrefill: false, allowLiveSend: true });
-  assert.equal(deniedPrefill.executionMode, "dry_run");
-  assert.equal(deniedPrefill.realSendEnabled, false);
-  const keptPrefill = clampOutreachConfigWithRemoteCap(prefill, { allowLiveSend: false });
-  assert.equal(keptPrefill.executionMode, "prefill_only");
-  assert.equal(keptPrefill.realSendEnabled, true);
+  for (const cap of [{}, { allowLiveSend: false }, { allowPrefill: true, allowLiveSend: false }]) {
+    const batch = clampOutreachConfigWithRemoteCap(prefill, cap);
+    assert.equal(batch.executionMode, "dry_run");
+    assert.equal(batch.realSendEnabled, false);
+  }
+  assert.equal(clampOutreachConfigWithRemoteCap(prefill, null).executionMode, "prefill_only");
 });
 
 test("declarative selectors, templates, and maxNotes apply without widening local limits", () => {

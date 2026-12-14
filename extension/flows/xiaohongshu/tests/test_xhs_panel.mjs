@@ -1717,7 +1717,7 @@ test("single DM preview confirms one exact draft, never enables send or a CRM ca
   button.click();
   button.click();
   await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /保留原文.*未发送/u));
-  assert.deepEqual(gate.mock.calls.map(c => c.arguments[0]), [{ requireWrite: false }, { requireWrite: true, xhsDmDraft: true }]);
+  assert.deepEqual(gate.mock.calls.map(c => c.arguments[0]), [{ requireWrite: false }, { requireWrite: true }]);
   assert.equal(byId("real-send-toggle").checked, false);
   assert.equal(byId("fill-dm-draft"), null);
   assert.equal(drafts.length, 1);
@@ -1756,22 +1756,23 @@ test("draft action is invalidated on changes, never offered for comments or mult
 
 const dmRelease = {
   mode: "remote", allowed: true, releaseId: 4, scopeRevision: 2, contentSha256: "a".repeat(64),
-  paramsCap: { allowLiveSend: false, allowPrefill: true, maxPerRun: 1 },
+  degradedOffline: false, paramsCap: { allowLiveSend: false, maxPerRun: 5 },
 };
 
 test("draft rechecks a fresh online write grant and unchanged rules before accessing a tab", async t => {
   let grant;
   const { plan, byId, getTargetTab, drafts } = await draftPanel(t, async options =>
-    options.xhsDmDraft ? grant : { ...dmRelease, paramsCap: { allowPrefill: false } });
+    options.requireWrite ? grant : dmRelease);
   for (const changed of [
-    { allowed: false }, { mode: "local" }, { degradedOffline: true }, { paramsCap: {} }, { scopeRevision: 3 },
-    { paramsCap: { allowPrefill: false } }, { contentSha256: "b".repeat(64) }, { releaseId: 5 },
+    { allowed: false }, { mode: "local" }, { degradedOffline: true }, { scopeRevision: 3 },
+    { paramsCap: { maxPerRun: 0 } }, { paramsCap: { maxPerRun: 3, max_per_run: -1 } },
+    { paramsCap: { maxPerRun: "1" } }, { contentSha256: "b".repeat(64) }, { releaseId: 5 },
     { payload: { copy: { templates: ["新话术，需要重新核对。"] } } },
   ]) {
     grant = { ...dmRelease, ...changed };
     (await plan()).click();
     await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
-    assert.match(byId("outreach-preview").textContent, /未获准|未授权|重新演练/u);
+    assert.match(byId("outreach-preview").textContent, /未获准|单次额度无效|重新演练/u);
     assert.equal(getTargetTab.mock.callCount(), 0);
   }
   grant = dmRelease;
