@@ -435,7 +435,7 @@ export async function loginTemuFromSource(source, credential, {
         } else if (!filled) {
           await assist('请在 Temu 官方窗口核对表单并完成登录', popup);
         } else if (!view.agreed) {
-          if ((view.ssoOnly || approvedOfficialLogin === true) && view.matchesApproval && !automaticApprovalDocument) {
+          if ((view.ssoOnly || approvedOfficialLogin !== false) && view.matchesApproval && !automaticApprovalDocument) {
             automaticApprovalDocument = view.documentId;
             const result = await perform('approve', fields, view.documentId, true);
             if (result?.state === 'agreement-review')
@@ -453,7 +453,9 @@ export async function loginTemuFromSource(source, credential, {
           // An interrupted script may already have clicked before the popup navigated.
           submitted = !result || result.state === 'submitted';
           submittedSavedCredentials ||= result?.state === 'submitted';
-          if (result?.state === 'submitted' && requestedOfficialApproval === view.documentId && view.matchesApproval)
+          if (result?.state === 'submitted' &&
+              (requestedOfficialApproval === view.documentId || automaticApprovalDocument === view.documentId) &&
+              view.matchesApproval)
             onOfficialApproval?.();
           if (result?.state === 'manual-submit') filled = false;
           if (result?.state === 'agreement-review') await assist('请在 Temu 官方窗口完成页面提示', popup);

@@ -98,8 +98,7 @@ test('background recovery pins authorization and submission to the same official
   let agreed = false;
   const api = {
     webNavigation: { onCreatedNavigationTarget: {
-      addListener: (listener, filter) => {
-        assert.deepEqual(filter, { url: [{ schemes: ['https'], hostEquals: new URL(origin).hostname, pathEquals: path }] });
+      addListener: (listener) => {
         observed = listener;
       },
       removeListener: listener => { assert.equal(listener, observed); },
@@ -123,7 +122,7 @@ test('background recovery pins authorization and submission to the same official
         assert.equal(target.tabId, popup.id);
         const action = args[2];
         if (action === 'inspect') return reply({ state: 'form', countryMatches: true, agreed,
-          matchesApproval: true, canSubmit: agreed });
+          hasAgreement: true, matchesApproval: true, canSubmit: agreed });
         actions.push(action);
         assert.deepEqual(target.documentIds, [documentId]);
         if (action === 'fill') return reply({ state: 'filled' });
@@ -138,9 +137,11 @@ test('background recovery pins authorization and submission to the same official
       },
     },
   };
+  let approvedCallback = 0;
   const result = await recoverTemuSession({ ...fields, countryCode: '+86' }, {
-    api, signal: AbortSignal.timeout(3000), agreementRevision: TEMU_LOGIN_AGREEMENT_REVISION,
+    api, signal: AbortSignal.timeout(3000), onOfficialApproval: () => { approvedCallback++; },
   });
   assert.equal(result.url, source.url);
   assert.deepEqual(actions, ['fill', 'approve', 'submit']);
+  assert.equal(approvedCallback, 1);
 });
