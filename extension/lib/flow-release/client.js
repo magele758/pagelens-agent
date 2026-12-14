@@ -309,13 +309,22 @@ function normalizeIdentity(raw) {
 }
 
 export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch) {
-  const response = await fetchImpl(`${baseUrl}/api/identity`, {
-    method: "GET", credentials: "include", cache: "no-store", redirect: "error",
-    headers: { Accept: "application/json" }, signal: AbortSignal.timeout(5_000),
-  });
+  const cleanBase = String(baseUrl || "").trim().replace(/\/+$/, "");
+  if (!cleanBase || typeof fetchImpl !== "function") return null;
+  const init = {
+    method: "GET",
+    credentials: "include",
+    cache: "no-store",
+    redirect: "error",
+    headers: { Accept: "application/json" },
+  };
+  if (typeof globalThis.AbortSignal?.timeout === "function") init.signal = globalThis.AbortSignal.timeout(5_000);
+  const response = await fetchImpl(`${cleanBase}/api/identity`, init);
+  if (!response) return null;
   if (response.status === 401 || response.status === 403) throw authRequiredError(response.status);
   if (!response.ok) return null;
-  const json = await response.json();
+  const json = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
   const data = unwrapBody(json);
   if ([json, data].some(item => textOf(item?.code) === "-702")) throw authRequiredError(response.status);
   if (gatewayRejected(json) || gatewayRejected(data)) return null;
