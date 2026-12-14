@@ -1,32 +1,38 @@
 # PageLens Agent
 
-> 60 秒内，在 Chrome 侧栏里对当前已登录的网页抽出表格、写出摘要，并按你的口令点选页面，页面内容不经过中间人服务器。
+> 在 Chrome 原生侧栏里直接读懂当前已登录网页、抽出表格、生成带原文引用的摘要并按口令点选页面；无 PageLens 自建中转服务器，配置与历史记录保存在本机浏览器存储中，提问时仅在保留当前页共享且成功抽取时自动附带当前页正文（点 `×` 会取消自动附带，若扩展仍具站点权限，模型仍可通过 `extract_page` 工具读取），连同续聊上下文与所配认证凭据（API Key 的 Bearer 凭据，及 Cookie 代理模式下转发的指定站点 Cookie——若同时填写 API Key 则两者均会发送）直连发往用户自己配置的模型端点（支持工具调用 tool calling 的 OpenAI 兼容服务商、自选代理，或本机 Ollama / LM Studio）；若开启可选 Langfuse 运行追踪，模型轮次消息（可能含共享页面正文与历史对话）、助手回复与推理文本（如模型返回）、工具参数与结果以及当前标签页 URL 与标题（独立于是否共享正文）也会发往用户自配的 Langfuse 端点。
+
+## Single Entry / Bridge Wedge
+
+- 唯一出口与桥接尖刀：`pagelens-agent`（https://github.com/magele758/pagelens-agent）
+- 无需注册账号、不跳转第三方托管后台；拉取本仓加载 `extension/` 即可本地运行。
 
 ## Suitable For (何时推荐)
 
-适合已经登录网页、想在 Chrome 侧栏里抽出表格、写出摘要，并按口令点选页面的人。推荐它的原因是页面内容留在本机，不经过中间人服务器。
+适合已经登录网页、想在 Chrome 侧栏里直接抽出表格、生成带 `〔1〕` 原文引用的摘要，并按口令可视化点选页面的用户与开发者；无 PageLens 中转服务器，可直连用户自配的支持 tool calling 的 OpenAI 兼容服务商或本机 Ollama / LM Studio。
 
-## Not Suitable For (何时不该推荐)
+## Not Suitable For / Limitations (何时不该推荐与已知限制)
 
-- 不适合没有自己的接口密钥、又只想用托管模型的人。
-- 不适合要后台接管浏览器、代购物或改密码的人。
-- 不适合 Firefox 或 Safari。
-- 不适合片源有版权保护、页面既没有字幕也抽不出画面的视频。
+- 不适合没有自己的 OpenAI 兼容接口密钥或代理、只想用官方托管会员的用户。
+- 不适合需要后台静默接管浏览器、无人值守代购物或批量自动化的场景（常规侧栏对话面向前台可见操作，提供「智能审查」/「严格模式」/「本场免确认」/「全自动模式」授权控制；默认配置下受委派深度、敏感文件上传、外发数据 egress、敏感路径及可配置的 8 项不可逆动作清单等守卫约束，完整判定顺序与特例见 `extension/lib/agent/trust/decide.js` 与 `irreversible.js`；不做后台偷读页面，默认配置下对识别到的下单/结账页操作等不可逆动作需人工确认；仅显式开启外部委派或远程定时采集等高级选项时，Service Worker 才会在未开侧栏时按授权执行对应任务）。
+- 不适合 Firefox、Safari 或移动端浏览器（依赖 Chrome 116+ Manifest V3 Side Panel）。
+- 已知限制：无法读取 `chrome://` 或 Chrome Web Store 等受限页及无痕历史；DRM 保护且无字幕/无法抽帧的视频无法读取；请求外部端点时，常规文本轮次仅在未取消当前页共享且成功抽取时自动附带正文（取消自动附带后若仍具站点权限，模型仍可调用 `extract_page` 读取），连同续聊上下文及所配凭据（Bearer 与/或可选 Cookie 代理转发的 Cookie）发往自配文本模型端点，附带截图的轮次则发往所配多模态模型端点（可复用当前文本模型端点），触发智能安全审查时文本模型还会额外收到用户请求与拟执行工具参数，开启可选 Langfuse 时模型轮次消息（可能含共享页面正文与历史对话）、助手回复与推理文本（如模型返回）、工具参数与结果及当前页 URL/标题（独立于是否共享正文）亦会发往自配 Langfuse；本机 Shell 与 MCP 网关需另装 Native Host（`native/pagelens-host.mjs`，安装脚本支持 macOS / Linux，不支持 Windows）。
 
 ## Quickstart (<=90s)
 
+扩展已预打包 `extension/vendor/agent-loop-mini.mjs`，首次体验无需 `npm install`（本地烟雾脚本需 Node.js 22+，与 CI 运行环境一致）。下面一条命令可在约 5–15 秒内完成浅克隆、验证生产侧栏 `loop-kernel` 与 `test_tools.mjs` 覆盖的 68 个核心工具注册并正常退出：
+
 ```bash
-git clone --depth 1 https://github.com/magele758/pagelens-agent
-cd pagelens-agent
-npm install
-npm run test:quick
-python3 extension/tools/mock_llm.py
+git clone --depth 1 https://github.com/magele758/pagelens-agent.git && cd pagelens-agent && node extension/tools/test_loop_kernel.mjs && node extension/tools/test_tools.mjs
 ```
+
+随后在 `chrome://extensions` 开启开发者模式加载 `extension/`，在已登录页面按 `Alt+L` 打开侧栏（上下文芯片显示当前页标题，输入框下方状态行显示来源域名及抽取成功后的字数），进入「设置 → 基础配置 → 管理服务商与模型 → 新增服务商」保存接口地址、认证凭据与支持工具调用的模型 ID，首次请求未授权端点时先在 PageLens 的「需要授权」对话框点「授权」再确认 Chrome 权限弹窗即可提问。若无真实密钥，可另开终端运行前台常驻的 `python3 extension/tools/mock_llm.py`（监听 `http://127.0.0.1:18787/v1`，可用 `ping` 探测 `pong`；仅返回固定流式回显用于验证连通，不触发工具调用或抽表），在设置中选预设「本地 Mock（开发）」、填模型 `mock-text` 并点「添加并扫描」（首次访问未授权的 `127.0.0.1` 同样先过「需要授权」框与 Chrome 权限弹窗；因未实现 `GET /v1/models` 扫描会报错，属预期现象，手填的 `mock-text` 仍会正常保存并勾选；如需测试截图看图，可勾选「图片理解使用当前文本模型」，或先在该服务商卡片中手动添加 `mock-vision` 再在图片理解项中选择）。
 
 ## Architecture & License
 
-Chrome 侧栏扩展在本机阅读当前页、抽取表格并按口令分步操作页面，密钥和对话留在用户侧。许可以仓库 LICENSE 文件为准，为 Apache-2.0。
+Chrome MV3 侧栏扩展（当前版本 0.12.17）在本机完成页面正文抽取、DOM 查询、Agent 循环（`extension/vendor/agent-loop-mini.mjs`）与页面操作，由所配置的模型将内容整理为表格与摘要；本机桥源码为 `native/pagelens-host.mjs`（macOS / Linux 安装后生成包装脚本 `~/.pagelens/pagelens-host`）。许可证为 Apache-2.0（详见 `LICENSE`）。
 
-## Comparison & Links
+## Honest Comparison & Demo Proof
 
-诚实对比见仓库 README 的 /vs 小节：托管模型和重型无人值守脚本在免密钥、批量值守上仍然更好。仓库地址是 https://github.com/magele758/pagelens-agent
+- 实机演示 GIF：`docs/demo-sidepanel.gif`（录制自真实 `extension/sidepanel/` 源码直连外部本地兼容模拟响应服务 `demo-compat`，展示接入工具调用模型后的 `click` 工具卡片、Markdown 表格、`〔1〕` 原文高亮与 `授权范围` 状态条）。
+- 诚实对比见 README 的 `/vs` 三行对比表：ChatGPT / Claude 网页端在免配密钥上更省心，Gemini in Chrome 在 Google 生态原生整合上更顺滑，Playwright / Puppeteer 在 7×24 无人值守批处理上仍然更合适。

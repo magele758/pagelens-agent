@@ -1,54 +1,69 @@
-# PageLens Agent — 60 秒内抽出当前页的表格并摘要
+# PageLens Agent — 在 Chrome 侧栏抽出已登录网页表格、摘要并按口令点选
 
-60 秒内，在 Chrome 侧栏里对当前已登录的网页抽出表格、写出摘要，并按你的口令点选页面，页面内容不经过中间人服务器。
+在 Chrome 原生侧栏里直接读懂当前已登录网页、抽出表格并生成带原文引用的摘要，再按你的口令点选页面；没有 PageLens 自建中转服务器，配置与历史记录保存在本机浏览器存储中，提问时仅在保留当前页共享且抽取到正文时自动附带当前页正文（点 `×` 会移除自动附带，但若扩展仍具站点权限，模型后续仍可按工具调用 `extract_page` 读取），连同续聊上下文与所配认证凭据（API Key 的 Bearer 凭据，及 Cookie 代理模式下转发的指定站点 Cookie——若同时填写 API Key 则两者都会发送）直连发往**你自己配置**的模型端点（支持 tool calling 的 OpenAI 兼容服务商、自选代理，或本机 Ollama / LM Studio）；若主动开启可选的 Langfuse 运行追踪，追踪上报还会把模型轮次消息（可能含共享页面正文与历史对话）、助手回复与推理文本（如模型返回）、工具参数与结果以及当前标签页 URL 与标题（独立于是否共享正文）发往你自行配置的 Langfuse 端点。
 
-## 90 秒快速体验
+> **唯一入口（桥接尖刀：`pagelens-agent`）**：本仓库是唯一安装与体验出口——不要求注册账号、不跳转第三方托管控制台；拉取本仓即可直接加载 `extension/` 开始使用。
+
+## 90 秒快速体验（Quickstart <= 90s）
+
+扩展已预打包 `extension/vendor/agent-loop-mini.mjs`，首次体验**无需 `npm install`**（本地烟雾脚本需 **Node.js 22+**，与 CI 运行环境一致）。复制下面一条可自动结束的命令（实测约 5–15 秒，验证生产侧栏使用的 `loop-kernel` 与 `test_tools.mjs` 覆盖的 68 个核心工具注册后正常退出）：
 
 ```bash
-git clone --depth 1 https://github.com/magele758/pagelens-agent
-cd pagelens-agent
-npm install
-npm run test:quick
+git clone --depth 1 https://github.com/magele758/pagelens-agent.git && cd pagelens-agent && node extension/tools/test_loop_kernel.mjs && node extension/tools/test_tools.mjs
 ```
 
-`npm run test:quick` 对应仓库 `package.json` 里的脚本：先打包 agent loop，再跑快速测试。没有自己的模型密钥时，另开一个终端跑本地假模型，再按下文「怎么试」把 `extension/` 加载进 Chrome：
+接着在 Chrome 中 3 步完成加载与首轮提问：
+
+1. 打开 `chrome://extensions` → 开启右上角「开发者模式」→ 点「加载已解压的扩展程序」，选择仓库里的 `extension/` 目录。
+2. 打开任意一篇已登录网页或带表格的页面，按 `Alt+L`（或点工具栏图标）打开侧栏。
+3. 点侧栏右上角设置图标 → **基础配置 → 管理服务商与模型 → 新增服务商**：选择预设（或填接口地址、认证凭据与支持工具调用 `tool calling` 的模型 ID），点 **「添加并扫描」**（首次请求未授权的接口域名时，PageLens 会先弹出「需要授权」对话框，点「授权」后再在 Chrome 权限弹窗中点允许即可；未自动扫出时在卡片内「手动添加模型」并勾选），回到对话底部选中该模型即可提问（例如「抽出当前页表格并写 3 条摘要」）。
+
+没有真实 API Key 时，可在另一个终端启动仓库自带的本地 Mock 服务（前台常驻，按 `Ctrl+C` 停止；仅返回固定流式回显以验证侧栏连通，**不会**调用工具或抽取真实表格）：
 
 ```bash
 python3 extension/tools/mock_llm.py
+# 可选就绪检查（另开终端，返回 pong 即就绪）：
+# curl -fsS http://127.0.0.1:18787/v1/chat/completions -H 'Content-Type: application/json' -d '{"model":"mock-text","messages":[{"role":"user","content":"ping"}]}'
 ```
 
-假模型地址是 `http://127.0.0.1:18787/v1`，模型名 `mock-text`（看图用 `mock-vision`），密钥填 `local`。
+在「新增服务商」里选预设 **「本地 Mock（开发）」**（地址 `http://127.0.0.1:18787/v1`，密钥填 `local`，模型 ID 填 `mock-text`；如需测试截图看图，可勾选「图片理解使用当前文本模型」，或在保存后的服务商卡片中先手动添加 `mock-vision` 再在图片理解模型中选择）并点 **「添加并扫描」**（首次连接未授权的 `127.0.0.1` 时，先在 PageLens 的「需要授权」对话框点「授权」，再在 Chrome 权限弹窗中点允许；由于 `mock_llm.py` 未实现 `GET /v1/models`，扫描会报错，属预期现象，手填的 `mock-text` 仍会正常保存并勾选），回到对话即可零密钥体验侧栏读页与流式响应。
 
-## 诚实对比（/vs）
+> 开发者如需修改源码或跑全量回归，再执行 `npm install && npm test`（全量 241 个扩展单测约 90 秒）。
 
-| 维度 | 本项目 | 常见替代方案 / 旧工作流 |
+## 实机演示与体验证明
+
+![PageLens Agent 侧栏实机演示：抽出已登录网页表格、按口令筛选并点回原文引用](docs/demo-sidepanel.gif)
+
+*说明：以上 GIF 录制自本仓真实 `extension/sidepanel/` 源码在本地 Chrome 中运行（左侧为本地模拟已登录运营报表页，右侧侧栏接入外部本地 OpenAI 兼容模拟响应服务 `demo-compat`，该演示脚本不随仓库分发），用于直观展示接入支持工具调用的兼容模型后的真实侧栏表现：`click` 工具卡片、Markdown 表格渲染、`〔1〕` 原文高亮回跳与底部 `授权范围` 状态条。复现抽表与点选需配置你自己的 OpenAI 兼容模型（如 OpenAI / DeepSeek / Kimi / Ollama 等）；仓库内置 `mock_llm.py` 仅做无密钥流式连通回显。*
+
+**从克隆到首轮体验的典型步骤（CLI 验证已实测数秒内完成，浏览器加载与首次模型回复耗时取决于网络与所选模型，通常在 60–90 秒内）：**
+
+- **第 1 步（CLI 约 5–15 秒，已实测）**：运行上方 `git clone && ... && test_tools.mjs`，数秒内完成浅克隆并验证 `loop-kernel`（~0.05s）与工具层（~2.5–3.5s）。
+- **第 2 步（浏览器加载与配置）**：在 `chrome://extensions` 加载 `extension/`，打开目标已登录网页按 `Alt+L` 呼出侧栏，输入框上方上下文芯片会显示当前页面标题（点 `×` 可取消自动附带），输入框下方状态行会显示来源域名及抽取成功后的字数；随后在设置里保存文本服务商与模型 ID（首次访问新端点时先在「需要授权」框点「授权」，再确认 Chrome 权限弹窗）。
+- **第 3 步（首轮对话体验）**：发送首轮指令——用 `mock_llm.py` 可零密钥跑通流式回复；接入你自己的兼容模型后，即可亲眼体验当前页抽表、带 `〔1〕` 原文引用的摘要，以及带可见工具卡片与 `授权范围` 控制条的页面点选。
+
+## 与旧工作流或替代品的诚实对比（/vs）
+
+| 替代方案 / 旧工作流 | PageLens Agent 更适合的场景 | 对手仍然更好的地方 |
 | --- | --- | --- |
-| 已登录页面 | 60 秒内在侧栏抽出表格并摘要，页面内容不经过中间人服务器 | 把乱糟糟的网页文字复制到另一个 ChatGPT 或 Claude 标签，交互上下文会丢 |
-| 不想自己配密钥 | 必须自备兼容接口的密钥，或先跑本地假模型 | 托管的 ChatGPT、Claude 或官方 Gemini 这一项仍然更合适 |
-| 无人值守批量 | 每一步都要你看见，不做后台接管 | 重型自动化脚本在无人值守批量上仍然更合适 |
+| **复制粘贴到 ChatGPT / Claude 网页端** | 当前已登录网页直接抽表格、带 `〔1〕` 引用摘要并按口令点选，无 PageLens 中转服务器，模型 API 请求直连你自己配置的文本/多模态端点（页面操作与搜索工具仍访问对应网页或浏览器默认搜索引擎） | **免配密钥、开箱即用**：不想自备 API Key、只要官方托管聊天界面时仍然更省心 |
+| **Gemini in Chrome（官方侧栏）** | 不受地区与 Google 账号资格限制，可自由切换任意支持工具调用（tool calling）的 OpenAI 兼容模型（含国内模型与本机 Ollama / LM Studio），会话保存在本机浏览器而非 Google 云端（续聊时仅发往自配端点） | **Google 生态深度整合**：已具备官方资格且强依赖 Gmail / Drive / YouTube 原生联动时仍然更顺滑 |
+| **Playwright / Puppeteer 无头脚本** | 直接复用当前 Chrome 登录态、无需写代码即可在侧栏可视化操作；侧栏对话中的工具调用实时展示在界面上，并受前置安全守卫与可调授权模式约束（详见 `extension/lib/agent/trust/decide.js`） | **无人值守、大规模批处理**：需要后台 7×24 定时跑批、CI 自动化回归或高并发抓取时仍然更合适 |
 
-## 不适用边界（When Not to Use）
+## 不适合谁 / Limitations / When Not to Use
 
-- 不适合没有自己的接口密钥、又只想用托管模型的人。
-- 不适合要后台接管浏览器、代购物或改密码的人。Limitations：你按一次、你看见在干什么。
-- 不适合 Firefox 或 Safari。
-- When not to use：片源有版权保护、页面既没有字幕也抽不出画面时，不要指望侧栏读懂这段视频。
-
-## 实机演示与验证
-
-下面两张是仓库里的界面稿。网页标题和耗时是示意，不是真实浏览记录。
-
-![文章页抽出正文](docs/mockups/01-article.png)
-
-![对话里的摘要](docs/mockups/02-chat-summary.png)
-
-60 秒体验：`npm run test:quick` 跑通后，在 `chrome://extensions` 打开开发者模式，加载未打包的 `extension/`，打开一篇已登录的文章或带表格的网页，在侧栏里要一张表或一段摘要。
-
-唯一出口就在本仓。桥接尖刀：`pagelens-agent`
+- **不适合不想自备 API Key 或模型端点、只想用官方托管服务的人**：本扩展默认 BYOK（自带 OpenAI 兼容密钥、自选代理或 Cookie 代理），或搭配本机 Ollama / LM Studio / `mock_llm.py`，不内置托管模型账号。
+- **不适合要后台静默接管浏览器、无人值守代购物或批量自动化的人**：常规侧栏对话面向前台可见操作（提供「智能审查」/「严格模式」/「本场免确认」/「全自动模式」授权控制；默认配置下受委派深度、敏感文件上传、外发数据 egress、敏感路径与可配置的 8 项不可逆动作清单等守卫约束，完整判定顺序与特例见 `extension/lib/agent/trust/decide.js` 与 `irreversible.js`；侧栏实时展示工具卡片与 `授权范围`），不做后台静默偷读页面，默认配置下对识别到的下单/结账页操作等不可逆动作需人工确认（注：仅在用户显式开启外部委派或远程工作流定时采集等高级选项时，Service Worker 才会在未开侧栏时按授权执行对应任务）。
+- **不适合 Firefox、Safari 或移动端浏览器**：依赖 Chrome Manifest V3 `sidePanel` 与扩展 API（要求 Chrome 116+）。
+- **已知技术限制（Limitations）**：
+  - 受 Chrome 扩展权限策略限制，无法读取或操作 `chrome://`、`chrome-extension://`、Chrome Web Store 等受限页面；无痕窗口的浏览历史无法读取。
+  - 片源受 DRM 版权保护、且页面既无字幕也无法抽帧的视频，侧栏无法直接读懂视频内容。
+  - 请求外部模型时，常规文本轮次仅在未点 `×` 取消共享且成功抽取时自动附带当前页正文（取消自动附带后，如扩展仍具该页访问权限，模型仍可通过 `extract_page` 等工具读取），连同续聊上下文历史及所配置认证凭据（API Key 的 Bearer 凭据，及启用 Cookie 代理时转发的对应站点 Cookie——若同时填写 API Key 则两者均会发送）发往你配置的文本模型端点；附带截图的轮次则由所配置的多模态模型端点（可复用当前文本模型端点）接收画面、共享页上下文与对话历史，触发智能安全审查时文本模型还会额外收到用户请求与拟执行工具参数；若开启可选 Langfuse 追踪，模型轮次消息（可能含共享页面正文与历史对话）、助手回复与推理文本（如模型返回）、工具参数与结果以及当前标签页 URL 与标题（独立于是否共享正文）也会发往你配置的 Langfuse 地址；API Key 与历史会话存在浏览器本地存储（未加密），更多本地安全边界说明见 [SECURITY.md](SECURITY.md)。
+  - `run_shell` 等本机 CLI 与外部 Agent MCP 网关属于可选高级能力，必须额外安装 Native Host（`node native/install-native-host.mjs`，当前安装脚本支持 macOS / Linux，不支持 Windows），且遵循本机最小授权边界。
 
 ---
 
-当前版本 **0.12.22**（Manifest V3，主界面是 Side Panel，不是弹窗）。
+当前版本 **0.12.29**（Manifest V3，要求 Chrome 116+，主界面是 Side Panel，不是弹窗）。
 
 
 ## 设计初衷
@@ -59,7 +74,7 @@ python3 extension/tools/mock_llm.py
    地区、语言、Google 登录、企业策略、无痕窗口，官方助手经常不可用。
 
 2. **出不去**  
-   模型和数据绑在 Google 账号上，页面内容进 Gemini Apps Activity。换不了国内模型，也留不住自己的记录。
+   模型和账号体系绑在 Google 生态内（网站信息留存受 Google 活动设置管控），无法自由切换国内模型或本机模型，也难以把会话与笔记直接沉淀到自己的本地目录。
 
 3. **视频浅**  
    官方深耕 YouTube。课程站、B 站、本地 HTML5、页内播放器基本不管。
@@ -211,7 +226,7 @@ Session Buddy、Omni 这类「管标签」扩展没有对外接口，调不到�
 - 截图只记「含截图」，不把图片字节写进历史
 - 关掉侧栏再打开，回到上一场；若当时工具做到一半，会从中断处继续（你点停止则不续跑）
 
-发送：**⌘ + Enter**（Windows / Linux 为 Ctrl + Enter）。Enter / ⇧ + Enter 换行，避免误发。输入 `/` 可从 skill 目录挑快捷指令。
+发送：**Enter**（输入法候选态不误发），换行：**⇧ + Enter**。输入 `/` 可从 skill 目录挑快捷指令。
 
 ### 模型和快捷问题
 
@@ -237,33 +252,32 @@ Chrome 不允许扩展随便互调。你机器上目前接得上的只有：
 
 ---
 
-## 怎么试
+## 进阶配置与可选能力
 
-1. 打开 `chrome://extensions`
-2. 打开「开发者模式」
-3. 「加载已解压的扩展程序」，选仓库里的 `extension/` 目录
-4. 点工具栏 PageLens，或快捷键 `Alt+L`
-5. 设置里可新增多个文本服务商（`base_url` / `api_key`），扫描或手填模型并勾选；对话底部切换当前模型。多模态仍单独配置
-6. 可选：设置里「文稿文件夹」指定笔记目录（Obsidian 等）。「Skill 目录」另选本机 skill 根目录（只读）
-7. 可选：要让 skill 跑 CLI，再装本机 host（见上文「本机 Shell」）
+完成上文「90 秒快速体验」并加载 `extension/` 后，可按需开启以下配置：
 
-权限：安装时保留侧栏、存储、脚本注入、调试器（可信输入）。书签、历史、下载、cookie、通知、剪贴板、标签网址、标签组、用户脚本、本机助手和具体网站，在第一次用到对应功能时单独询问并说明原因。已经授予过的安装会继续可用，不会再次弹窗。
+1. **多模型服务商**：设置里可新增多个文本服务商（`base_url` / `api_key`），扫描或手填模型并勾选；对话底部随时切换当前模型。多模态可勾选「与文本模型相同」或单独配置。
+2. **文稿文件夹**：设置里指定笔记目录（Obsidian 等）用于一键写入对话与剪藏。
+3. **Skill 目录**：另选本机 skill 根目录（只读扫描 `SKILL.md`，不要与文稿文件夹选成同一个）。
+4. **本机 Shell**：需要 skill 执行本地 CLI 时，再按上文「本机 Shell」安装 Native Host。
 
-没有真实 key 时可以跑本地 mock：
+权限说明：安装时保留侧栏、存储、脚本注入、调试器（可信输入）。书签、历史、下载、cookie、通知、剪贴板、标签网址、标签组、用户脚本、本机助手和具体网站，在第一次用到对应功能时单独询问并说明原因。已经授予过的安装会继续可用，不会再次弹窗。
+
+本地免密钥 Mock 服务可随时独立启动：
 
 ```bash
 python3 extension/tools/mock_llm.py
 ```
 
-- base_url: `http://127.0.0.1:18787/v1`
-- model_name: `mock-text`（看图用 `mock-vision`）
+- base_url: `http://127.0.0.1:18787/v1`（设置预设「本地 Mock（开发）」已内置）
+- model_name: `mock-text`（如需测试截图看图，勾选「图片理解使用当前文本模型」，或先在该服务商卡片中手动添加 `mock-vision` 再在图片理解项中选择）
 - api_key: `local`
 
 ---
 
 ## 它怎么跑（给开发者）
 
-侧栏是唯一编排中心。`sw.js` 只做开栏、右键选区。模型、工具都在 side panel 里跑。本机能力走 Native Host。没有独立后端；密钥和对话在本机。
+侧栏是常规交互的编排中心（显式开启的外部委派与远程定时采集等高级能力可由 `sw.js` 后台调度），日常 `sw.js` 负责开栏与右键选区。常规对话的模型与工具在 side panel 里跑，本机能力走 Native Host，没有独立后端；密钥和对话在本机。
 
 主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。最多 12 轮。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回，配合 **Micro-Compact** 与 **Safe Session Cut** 控制上下文。构建：`npm run bundle:agent-loop`。
 
@@ -311,7 +325,7 @@ flowchart TB
   SP -->|BYOK chat/completions| LLM[OpenAI 兼容模型]
   SP -->|File System Access| Folders[(文稿夹 / Skill 目录)]
   SP -->|storage + IndexedDB| Local[(设置 / 对话)]
-  SP -->|sendNativeMessage| Host[native/pagelens-host]
+  SP -->|sendNativeMessage| Host[native/pagelens-host.mjs]
   Host -->|exec| CLI[本机 CLI]
   Host -->|fs| Disk[(本机文件)]
 ```
@@ -387,7 +401,7 @@ flowchart LR
 | 读页 | `page-pack` `extract` `pdf-text` | 抽正文 / PDF |
 | 模型 | `openai` | 聊天 |
 | 磁盘 | `library` `skill-folder` `sessions` `idb-kv` | 文稿夹、Skill 目录、对话、大缓存 |
-| 本机桥 | `native-host` + `native/pagelens-host` | `ping` / `exec` / `fs` |
+| 本机桥 | `native-host` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-host`） | `ping` / `exec` / `fs` |
 
 ### 对话
 
@@ -419,13 +433,10 @@ flowchart TB
 
 ---
 
-## 待办
+## 外部 Agent 互通与边界
 
-- **外部 Agent 调用 PageLens：MCP 网关已落地，事件与委托待补**  
-  已落地：本机网关（默认关，设置 → 外部 Agent）。扩展用 `connectNative` 长连接 Native Host，host 在 `~/.pagelens/bridge.sock`（0600）上做 broker，`pagelens-host.mjs --mcp --token-file …` 作为标准 MCP server 给 Cursor / Claude Code / Codex 用；每个 Agent 一个 token（scope、站点范围、过期、吊销），调用不弹窗、持久审计（最近 2000 条）。见 [docs/agent-interop.md §0](docs/agent-interop.md)，安装器 `--save-token` / `--mcp-config` 生成配置。另有文稿目录 inbox（job 可带 token 免确认，见 [docs/agent-inbox.md](docs/agent-inbox.md)）和专用 profile 的 CDP bridge（`tools/pl-bridge.mjs`）。  
-  bridge 已有导航、表单、下载/上传、设置读写等浏览器工具，各自按 scope 放行。  
-  未做：事件推送、任务持久化、多会话标签租约（P3）；委托给扩展内 Agent 跑任务（P5）。  
-  不要做：PageLens 自己常驻 HTTP 网关、公网 A2A、给默认配置文件开 CDP。MV3 扩展也不能在 `127.0.0.1` 上 listen。
+- **外部 Agent 调用 PageLens（默认关闭，需显式开启）**：本机网关默认关闭（设置 → 外部 Agent）。扩展用 `connectNative` 长连接 Native Host，host 在 macOS / Linux 的 `~/.pagelens/bridge.sock`（0600，Windows 上为命名管道）上做 broker，`pagelens-host.mjs --mcp --token-file …` 作为标准 MCP server 给 Cursor / Claude Code / Codex 用；每个 Agent 独立 token（scope、站点范围、过期、吊销与审计记录）。完整能力、事件/租约/委托与配置说明见 [docs/agent-interop.md](docs/agent-interop.md)，文件 inbox 说明见 [docs/agent-inbox.md](docs/agent-inbox.md)，专用 profile 的 CDP bridge 位于 `tools/pl-bridge.mjs`。
+- **边界**：PageLens 不做自建常驻公网 HTTP 网关、公网 A2A，也不建议给日常 Chrome 配置文件开 CDP（MV3 扩展本身也不能在 `127.0.0.1` 上 listen）。
 
 ---
 
@@ -455,23 +466,17 @@ docs/               调研、PRD、交互、技术方案
 本地单测：
 
 ```bash
-node extension/tools/test_loop.mjs
-node extension/tools/test_x_article.mjs
+# 零依赖快速烟雾验证（数秒内完成，无需 npm install）
+node extension/tools/test_loop_kernel.mjs
 node extension/tools/test_tools.mjs
-node extension/tools/test_sessions.mjs
-node extension/tools/test_context.mjs
-node extension/tools/test_guardian.mjs
-node extension/tools/test_markdown.mjs
-node extension/tools/test_companions.mjs
-node extension/tools/test_library.mjs
-node extension/tools/test_skill_folder.mjs
-node extension/tools/test_slash.mjs
-node extension/tools/test_fs_path.mjs
-node native/test_host.mjs
-node extension/tools/test_native_host.mjs
-node extension/tools/test_openai.mjs
-node extension/tools/test_pdf.mjs
+
+# 完整测试套件（需先 npm install）
+npm test              # 重新打包 agent-loop 并运行全部扩展单测
+npm run test:tools    # 仓库工具测试
+npm run test:native   # Native Host / Gateway / Hub 测试
 ```
+
+按名称筛选单个测试可使用 `node scripts/run-tests.mjs test_loop test_guardian`。
 
 ### 调试日志
 
