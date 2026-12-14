@@ -21,6 +21,8 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: CI coverage guard
+        run: node extension/tools/test_ci_coverage.mjs
       - run: npm test
       - name: Bundle is up to date
         run: git diff --exit-code extension/vendor/agent-loop-mini.mjs

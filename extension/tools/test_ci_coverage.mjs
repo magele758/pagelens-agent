@@ -4,7 +4,7 @@ import { relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { discoverRepoSuiteTests, isTestFileName } from '../../scripts/run-repo-tests.mjs';
-import { discoverExtensionTests } from '../../scripts/run-tests.mjs';
+import { discoverExtensionTests, parseRunnerArgs } from '../../scripts/run-tests.mjs';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = resolve(repoRoot, 'extension');
@@ -46,17 +46,7 @@ function splitNpmScriptCommands(script) {
 function isFullExtensionSuiteCommand(command) {
   const tokens = command.split(/\s+/);
   if (tokens[0] !== 'node' || tokens[1] !== 'scripts/run-tests.mjs') return false;
-
-  for (let index = 2; index < tokens.length; index++) {
-    const arg = tokens[index];
-    if (arg === '--jobs' || arg === '-j') {
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith('--jobs=')) continue;
-    return false;
-  }
-  return true;
+  return parseRunnerArgs(tokens.slice(2), {}).filters.length === 0;
 }
 
 function scriptRunsFullExtensionSuite(script) {
@@ -80,6 +70,7 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
     ([, command]) => command.replace(/[ \t]+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2'),
   ));
   for (const command of [
+    'node extension/tools/test_ci_coverage.mjs',
     'npm test',
     'git diff --exit-code extension/vendor/agent-loop-mini.mjs',
     'npm audit --audit-level=high',
