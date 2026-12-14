@@ -182,10 +182,10 @@ function panelMarkup(policy, scoring, pacingProfiles) {
           </label>
         </div>
         <label class="xhs-check">
-          <input id="xhs-real-send-toggle" type="checkbox" autocomplete="off" aria-label="允许真实发送运营消息（默认关闭，开启前仅演练不发送）">
-          允许真实发送运营消息（默认关闭，开启前仅演练不发送）
+          <input id="xhs-real-send-toggle" type="checkbox" autocomplete="off">
+          允许真实发送运营消息（默认关闭，填写私信草稿无需开启）
         </label>
-        <p id="xhs-dry-run-hint" class="xhs-caption">当前为演练模式（防封号保护）：不会向小红书发送任何真实消息</p>
+        <p id="xhs-dry-run-hint" class="xhs-caption">演练不会向小红书发送任何真实消息。只选 1 位用户并选择「私信触达」，演练后可确认填入站内草稿。</p>
         <div id="xhs-live-warning" class="xhs-warning" hidden>
           <p>已开启真实触达。选择自动发送会直接发出评论或私信，请核对话术、所选用户与执行方式。</p>
           <label class="xhs-check">
@@ -201,7 +201,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
           <button id="xhs-run-outreach" class="xhs-primary" type="button"></button>
           <button id="xhs-stop-outreach" type="button" aria-label="停止触达" hidden>停止触达</button>
         </div>
-        <div id="xhs-outreach-preview" class="xhs-preview" role="region" aria-label="触达计划与回执" hidden></div>
+        <div id="xhs-outreach-preview" class="xhs-preview" role="region" aria-label="触达计划与回执" aria-live="polite" hidden></div>
       </section>
     </div>`;
   document.body.append(dialog);
@@ -321,6 +321,7 @@ function showReceipt(target, receipt) {
         : "";
     row.append(element("strong", [nickname, OUTREACH_LABELS[item.status] || item.status, delay].filter(Boolean).join(" · ")));
     if (item.message) row.append(element("p", item.message));
+    if (item.status === "prefilled" && item.unchanged) row.append(element("p", "输入框已有相同草稿，已保留原文。", "xhs-muted"));
     for (const detail of [item.error, ...(item.reasons || []), ...(item.warnings || [])].filter(Boolean)) {
       row.append(element("p", detail, "xhs-muted"));
     }
@@ -677,7 +678,7 @@ function connectPanel(deps, policy, scoring) {
     for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
       p["include-authors"], p["intent-keywords"], p["policy-tier"], p.channel, toggle, p.templates,
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
-      input.disabled = busy;
+      input.disabled = busy || remoteGate;
     }
     for (const button of p["lead-list"].querySelectorAll("button")) button.disabled = unavailable;
     p["crm-base-url"].disabled = p["crm-save-url"].disabled = p["crm-config-toggle"].disabled = unavailable;
@@ -685,11 +686,13 @@ function connectPanel(deps, policy, scoring) {
     filter.disabled = busy;
     p["marketing-goal"].disabled = unavailable;
     const hasVisible = visibleIndices().length > 0;
-    p["select-all"].disabled = p["invert-selection"].disabled = busy || !hasVisible;
+    p["select-all"].disabled = p["invert-selection"].disabled = busy || remoteGate || !hasVisible;
     p["export-json"].disabled = p["export-csv"].disabled = !report || !downloadText;
     p["dry-run-hint"].hidden = toggle.checked;
     p["live-warning"].hidden = !toggle.checked;
-    confirm.disabled = executionMode.disabled = busy || !toggle.checked;
+    confirm.disabled = executionMode.disabled = busy || remoteGate || !toggle.checked;
+    const fillDraft = preview.querySelector("#xhs-fill-dm-draft");
+    if (fillDraft) fillDraft.disabled = unavailable;
     outreach.disabled = unavailable || !selected.size || Boolean(templateErrors.length) || (toggle.checked && !confirm.checked);
     outreach.textContent = toggle.checked ? "按频控执行触达" : "演练生成安全发送计划";
     outreach.setAttribute("aria-label", outreach.textContent);
@@ -796,6 +799,7 @@ function connectPanel(deps, policy, scoring) {
       const row = leadRow(index, lead, selected.has(index), cooldown, (id, checked) => {
         if (checked) selected.add(id);
         else selected.delete(id);
+        clearDraftPreview();
         confirm.checked = false;
         renderSummary();
         renderControls();
@@ -866,6 +870,7 @@ function connectPanel(deps, policy, scoring) {
   }
 
   function showReport(value) {
+    clearDraftPreview();
     report = value;
     selected.clear();
     confirm.checked = false;
@@ -880,6 +885,85 @@ function connectPanel(deps, policy, scoring) {
 
   function templates() {
     return p.templates.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
+  }
+
+  function clearDraftPreview() {
+    if (!preview.querySelector("#xhs-fill-dm-draft")) return;
+    preview.replaceChildren();
+    preview.hidden = true;
+  }
+
+  // 演练的只读决定不能当作写入许可。授权只针对用户刚刚核对的单条私信。
+  async function prepareDmDraft(previous, config) {
+    if (!prepareRemoteFlow) return config;
+    const decision = await prepareRemoteFlow({ requireWrite: true, xhsDmDraft: true });
+    if (decision?.allowed !== true) throw new Error(decision?.message || "当前未获准填写私信草稿。");
+    if (previous?.mode === "local" && decision.mode === "local") return config;
+    if (previous?.mode !== "remote" || decision.mode !== "remote" || decision.degradedOffline ||
+        decision.paramsCap?.allowPrefill !== true || decision.paramsCap.allow_prefill === false) {
+      throw new Error("企业网关未授权本次私信草稿预填。请核对在线状态和预填权限。");
+    }
+    const applied = applyXhsRemotePayload(config, decision.payload, decision.paramsCap);
+    const next = applied.config;
+    if (previous.scopeRevision !== decision.scopeRevision) throw new Error("当前账号已变化，请重新演练。");
+    if (previous.degradedOffline || !decision.contentSha256 || previous.contentSha256 !== decision.contentSha256 ||
+        previous.releaseId !== decision.releaseId || previous.release?.version !== decision.release?.version ||
+        next.tier !== config.tier || JSON.stringify(next.templates) !== JSON.stringify(config.templates)) {
+      throw new Error("远程规则已变化，请重新演练并核对私信文案。");
+    }
+    return next;
+  }
+
+  function offerDmDraft(receipt, lead, config, decision, current) {
+    const item = receipt.results?.[0];
+    if (receipt.ok !== true || receipt.mode !== "dry_run" || receipt.results?.length !== 1 ||
+        item?.status !== "dry_run_ready" || item.channel !== "dm" || !item.message ||
+        !lead.userId || item.userId !== lead.userId || !lead.nickname?.trim()) return;
+    const samePreview = () => {
+      const selectedLead = leads()[selected.values().next().value];
+      return stillOpen(current) && selected.size === 1 && selectedLead?.userId === lead.userId &&
+        selectedLead.nickname === lead.nickname && selectedLead.profileUrl === lead.profileUrl &&
+        !toggle.checked && p.channel.value === "dm" && tier().id === config.tier &&
+        JSON.stringify(templates()) === JSON.stringify(config.templates);
+    };
+    if (!samePreview()) return;
+    const confirmedDmDraft = { userId: lead.userId, nickname: lead.nickname, message: item.message };
+    const button = element("button", "打开私信并填入草稿", "xhs-primary");
+    button.type = "button";
+    button.id = "xhs-fill-dm-draft";
+    button.addEventListener("click", () => {
+      if (!preview.contains(button) || button.disabled || working || remoteGate || prechecking || restoring) return;
+      button.disabled = true;
+      const checkPreview = () => {
+        if (!samePreview()) throw new Error("目标或话术已变化，请重新演练。");
+      };
+      let draftConfig;
+      void run({
+        kind: "outreach",
+        message: "正在核对私信草稿权限…",
+        async beforePage(signal) {
+          checkPreview();
+          draftConfig = await prepareDmDraft(decision, config);
+          signal.throwIfAborted();
+          checkPreview();
+        },
+        action(request) {
+          checkPreview();
+          return runOutreach({ ...request, leads: [lead], config: draftConfig, storage, confirmedDmDraft });
+        },
+        onResult(result) {
+          showReceipt(preview, result);
+          const done = result.ok && result.results?.[0]?.status === "prefilled";
+          const detail = done ? "草稿已预填至小红书私信，未发送。"
+            : result.error || result.blockedAllReason || result.results?.[0]?.error || "私信草稿未完成，请检查会话。";
+          status(detail, !done);
+          if (done) preview.append(element("p", detail));
+          preview.scrollIntoView?.({ block: "nearest" });
+        },
+      });
+    });
+    preview.append(element("p", "只将上方文案填入这位用户的私信框，不发送，不覆盖其他草稿。", "xhs-muted"), button);
+    preview.scrollIntoView?.({ block: "nearest" });
   }
 
   function checkTemplates() {
@@ -902,7 +986,7 @@ function connectPanel(deps, policy, scoring) {
     renderLeads();
   }
 
-  async function run({ kind, message, needsPage = true, action, onComplete, onResult, onPartial, onError }) {
+  async function run({ kind, message, needsPage = true, beforePage, action, onComplete, onResult, onPartial, onError }) {
     if (working || restoring || !dialog.open) return;
     if (needsPage && isAgentBusy?.()) {
       const busyMessage = "当前聊天正在使用网页，请等操作结束后重试。";
@@ -929,6 +1013,10 @@ function connectPanel(deps, policy, scoring) {
       if (kind === "outreach") preview.textContent = update;
     };
     try {
+      if (beforePage) {
+        await beforePage(signal);
+        signal.throwIfAborted();
+      }
       const tab = needsPage ? await getTargetTab?.() : undefined;
       signal.throwIfAborted();
       const result = await action({ tab, signal, onProgress });
@@ -971,6 +1059,7 @@ function connectPanel(deps, policy, scoring) {
 
   function dismiss() {
     stop();
+    clearDraftPreview();
     resetLive();
     remoteRuleLabel = "";
     generation += 1;
@@ -1012,15 +1101,21 @@ function connectPanel(deps, policy, scoring) {
   async function consultRemote({ requireWrite }) {
     if (remoteGate || working || restoring || !dialog.open) return { proceed: false };
     if (typeof prepareRemoteFlow !== "function") return { proceed: true, applied: null, decision: null };
+    const current = generation;
     remoteGate = true;
     renderControls();
     try {
       const decision = await prepareRemoteFlow({ requireWrite: requireWrite === true });
-      if (!dialog.open) return { proceed: false };
+      if (!stillOpen(current)) return { proceed: false };
       if (!decision || decision.allowed !== true) {
         remoteRuleLabel = "";
         status(decision?.message || "远程规则未允许本次操作。", true);
         return { proceed: false };
+      }
+      if (decision.mode === "local") {
+        lastRemoteRelease = null;
+        remoteRuleLabel = "";
+        return { proceed: true, applied: null, decision };
       }
       lastRemoteRelease = decision;
       const applied = applyXhsRemotePayload(readLocalConfig(), decision.payload ?? null, decision.paramsCap ?? null);
@@ -1028,6 +1123,7 @@ function connectPanel(deps, policy, scoring) {
       remoteRuleLabel = formatXhsRemoteRuleLabel(decision.release?.version || applied.appliedVersion);
       return { proceed: true, applied, decision };
     } catch (error) {
+      if (!stillOpen(current)) return { proceed: false };
       remoteRuleLabel = "";
       status(error?.message || "远程规则暂时无法确认，已停止本次操作。", true);
       return { proceed: false };
@@ -1293,6 +1389,7 @@ function connectPanel(deps, policy, scoring) {
         if (invert && selected.has(index)) selected.delete(index);
         else selected.add(index);
       }
+      clearDraftPreview();
       confirm.checked = false;
       renderLeads();
     });
@@ -1356,6 +1453,7 @@ function connectPanel(deps, policy, scoring) {
   });
   for (const control of [p["policy-tier"], p.channel, executionMode, toggle]) {
     control.addEventListener("change", () => {
+      clearDraftPreview();
       confirm.checked = false;
       if (!toggle.checked) executionMode.value = "prefill_only";
       renderPolicy();
@@ -1364,11 +1462,15 @@ function connectPanel(deps, policy, scoring) {
   }
   confirm.addEventListener("change", renderControls);
   p.templates.addEventListener("input", () => {
+    clearDraftPreview();
     confirm.checked = false;
     checkTemplates();
     renderControls();
   });
   outreach.addEventListener("click", () => {
+    if (working || remoteGate || restoring || prechecking || !dialog.open) return;
+    clearDraftPreview();
+    const current = generation;
     checkTemplates();
     const realSendEnabled = toggle.checked === true;
     const confirmLiveSend = realSendEnabled && confirm.checked === true;
@@ -1387,6 +1489,7 @@ function connectPanel(deps, policy, scoring) {
     }));
     void (async () => {
       const gate = await consultRemote({ requireWrite: realSendEnabled });
+      if (!stillOpen(current)) return;
       if (!gate.proceed) {
         preview.hidden = false;
         preview.textContent = p.status.textContent;
@@ -1428,6 +1531,9 @@ function connectPanel(deps, policy, scoring) {
         }),
         onResult(receipt) {
           showReceipt(preview, receipt);
+          if (!realSendEnabled && config.channel === "dm" && chosen.length === 1) {
+            offerDmDraft(receipt, chosen[0], config, gate.decision, current);
+          }
           status(receipt.error || receipt.blockedAllReason || (effectiveReal ? "触达结束，请查看回执。" : "演练完成。"),
             receipt.ok === false);
         },

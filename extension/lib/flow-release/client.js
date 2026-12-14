@@ -562,8 +562,17 @@ export function createFlowReleaseClient(options = {}) {
     });
   }
 
-  function admission({ payload, paramsCap, release, releaseId, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
+  // 跨两次执行核对同一账号和槽位。只向面板传内存序号，不把身份写进回执。
+  let previousScope;
+  let scopeRevision = 0;
+  function admission(scope, { payload, paramsCap, release, releaseId, contentSha256, offlinePolicy, degradedOffline, fromCache, expiresAt }) {
+    const key = scopeKeyOf(scope);
+    if (key !== previousScope) {
+      previousScope = key;
+      scopeRevision++;
+    }
     return {
+      scopeRevision,
       mode: "remote",
       allowed: true,
       payload,
@@ -605,7 +614,7 @@ export function createFlowReleaseClient(options = {}) {
       });
       if (cached.ok) {
         const paramsCap = await recallCap(scope, channel, flowId, cached.contentSha256);
-        return admission({
+        return admission(scope, {
           payload: cached.payload,
           paramsCap,
           release: {
@@ -763,7 +772,7 @@ export function createFlowReleaseClient(options = {}) {
           if (!verdict.ok) return refuseVerified(requestedFlow, verdict, release.id);
           const parsed = JSON.parse(verdict.payloadText);
           await rememberCap(scope, channel, requestedFlow, verdict.contentSha256, paramsCap);
-          return admission({
+          return admission(scope, {
             payload: parsed,
             paramsCap,
             release: verdict.envelope,
@@ -813,7 +822,7 @@ export function createFlowReleaseClient(options = {}) {
       if (!verdict.ok) return refuseVerified(requestedFlow, verdict, envelope.id);
       const parsed = JSON.parse(verdict.payloadText);
       await rememberCap(scope, verdict.envelope.channel || channel, requestedFlow, verdict.contentSha256, paramsCap);
-      return admission({
+      return admission(scope, {
         payload: parsed,
         paramsCap,
         release: verdict.envelope,
