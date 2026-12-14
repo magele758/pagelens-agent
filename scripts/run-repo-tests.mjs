@@ -12,7 +12,7 @@
  * Tools tests default to min(4, available parallelism). Per-file timeout is
  * 90s unless PAGELENS_REPO_TEST_TIMEOUT_MS is set.
  */
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdirSync, realpathSync } from 'node:fs';
 import { availableParallelism } from 'node:os';
 import { dirname, join, relative, resolve, sep } from 'node:path';
@@ -37,25 +37,26 @@ function defaultRepoRoot() {
   return resolve(dirname(fileURLToPath(import.meta.url)), '..');
 }
 
-function readDir(dir) {
+function readDir(dir, required = false) {
   try {
     return readdirSync(dir, { withFileTypes: true });
   } catch (err) {
-    if (err.code === 'ENOENT' || err.code === 'ENOTDIR' || err.code === 'EACCES') return [];
+    if (!required && err.code === 'ENOENT') return [];
     throw err;
   }
 }
 
 function collectSuite(root, suiteDir) {
   const found = [];
-  const stack = [join(root, suiteDir)];
+  const suiteRoot = join(root, suiteDir);
+  const stack = [{ dir: suiteRoot, required: true }];
   while (stack.length) {
-    const dir = stack.pop();
-    for (const entry of readDir(dir)) {
+    const { dir, required } = stack.pop();
+    for (const entry of readDir(dir, required)) {
       if (entry.name === 'node_modules') continue;
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
-        stack.push(full);
+        stack.push({ dir: full, required: false });
         continue;
       }
       if (entry.isFile() && isTestFileName(entry.name)) {
@@ -134,50 +135,134 @@ export function parseRepoTestArgs(argv) {
   return { suite, list, jobs, filters };
 }
 
+function killProcessTree(child, signal) {
+  if (!child || child.pid == null) return;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (err) {
+      if (err?.code === 'ESRCH') return;
+    }
+  }
+  try {
+    child.kill(signal);
+  } catch {
+    /* ignore */
+  }
+}
+
+function appendBounded(current, chunk, maxBytes) {
+  const next = current + chunk;
+  if (next.length <= maxBytes) return next;
+  return next.slice(-maxBytes);
+}
+
 function runFile(file, cwd, timeoutMs) {
   return new Promise(resolveResult => {
-    execFile(process.execPath, [file], {
+    const child = spawn(process.execPath, [file], {
       cwd,
-      timeout: timeoutMs,
-      maxBuffer: REPO_TEST_MAX_BUFFER,
-      encoding: 'utf8',
-    }, (err, stdout, stderr) => {
-      const out = typeof stdout === 'string' ? stdout : '';
-      const errorOutput = typeof stderr === 'string' ? stderr : '';
-      if (!err) {
-        resolveResult({
-          ok: true,
-          code: 0,
-          stdout: out,
-          stderr: errorOutput,
-          signal: '',
-          message: '',
-          timedOut: false,
-        });
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let exited = false;
+    let exitCode = null;
+    let exitSignal = '';
+    let spawnMessage = '';
+    let killTimer = null;
+    let forceCloseTimer = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (forceCloseTimer) clearTimeout(forceCloseTimer);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      const ok = !timedOut && !spawnMessage && exitCode === 0 && !exitSignal;
+      resolveResult({
+        ok,
+        code: ok ? 0 : (typeof exitCode === 'number' && exitCode !== 0 ? exitCode : 1),
+        stdout,
+        stderr,
+        signal: exitSignal,
+        message: spawnMessage,
+        timedOut,
+      });
+    };
+
+    child.stdout?.on('data', chunk => {
+      stdout = appendBounded(stdout, chunk.toString('utf8'), REPO_TEST_MAX_BUFFER);
+    });
+    child.stderr?.on('data', chunk => {
+      stderr = appendBounded(stderr, chunk.toString('utf8'), REPO_TEST_MAX_BUFFER);
+    });
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL');
+        finish();
+      }, 500);
+      killTimer.unref?.();
+    }, timeoutMs);
+    deadlineTimer.unref?.();
+
+    child.once('error', err => {
+      spawnMessage = err instanceof Error ? err.message : String(err);
+      finish();
+    });
+
+    child.once('exit', (code, signal) => {
+      exited = true;
+      exitCode = code;
+      exitSignal = signal || '';
+      if (timedOut) {
+        killProcessTree(child, 'SIGKILL');
+        finish();
         return;
       }
-      resolveResult({
-        ok: false,
-        code: typeof err.code === 'number' ? err.code : 1,
-        stdout: out || (typeof err.stdout === 'string' ? err.stdout : ''),
-        stderr: errorOutput || (typeof err.stderr === 'string' ? err.stderr : ''),
-        signal: err.signal || '',
-        message: err.message || '',
-        timedOut: Boolean(err.killed && err.signal === 'SIGTERM'),
-      });
+      // If a grandchild kept inherited pipes open past child exit, reap the group promptly.
+      forceCloseTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL');
+        finish();
+      }, 250);
+      forceCloseTimer.unref?.();
+    });
+
+    child.once('close', (code, signal) => {
+      if (!exited) {
+        exitCode = code;
+        exitSignal = signal || '';
+      }
+      finish();
     });
   });
 }
 
 function diagnosticLines(result, timeoutMs) {
-  const lines = `${result.stdout}\n${result.stderr}`
-    .split(/\r?\n/)
-    .filter(line => line.trim() !== '');
-  if (result.timedOut) lines.push(`TIMEOUT after ${timeoutMs}ms`);
-  else if (result.signal) lines.push(`Terminated: ${result.signal}`);
-  else if (!lines.length && result.message) lines.push(result.message.split('\n')[0]);
-  if (lines.length > REPO_TEST_FAILURE_LINES) return lines.slice(-REPO_TEST_FAILURE_LINES);
-  return lines;
+  const stderrLines = String(result.stderr || '').split(/\r?\n/).filter(line => line.trim() !== '');
+  const stdoutLines = String(result.stdout || '').split(/\r?\n/).filter(line => line.trim() !== '');
+  const statusLines = [];
+  if (result.timedOut) statusLines.push(`TIMEOUT after ${timeoutMs}ms`);
+  else if (result.signal) statusLines.push(`Terminated: ${result.signal}`);
+  else if (!stderrLines.length && !stdoutLines.length && result.message) statusLines.push(result.message.split('\n')[0]);
+
+  const combined = [...stdoutLines, ...stderrLines, ...statusLines];
+  if (combined.length <= REPO_TEST_FAILURE_LINES) return combined;
+
+  // Always preserve status lines and root-cause stderr before tailing verbose stdout.
+  const reserved = [...stderrLines.slice(-Math.max(1, REPO_TEST_FAILURE_LINES - statusLines.length)), ...statusLines];
+  const remaining = Math.max(0, REPO_TEST_FAILURE_LINES - reserved.length);
+  return [...stdoutLines.slice(-remaining), ...reserved];
 }
 
 function createWriter(stream) {

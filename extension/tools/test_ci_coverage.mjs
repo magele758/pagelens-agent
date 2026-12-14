@@ -10,7 +10,7 @@ const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = resolve(repoRoot, 'extension');
 const extensionVendorDir = resolve(extensionDir, 'vendor');
 const prCancelInProgress = "cancel-in-progress: ${{ github.event_name == 'pull_request' }}";
-const prConcurrencyGroup = 'group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}';
+const prConcurrencyGroup = "group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}";
 const requiredNode24Actions = {
   'test.yml': ['actions/checkout@v7', 'actions/setup-node@v7'],
   'bombadil.yml': ['actions/checkout@v7', 'actions/setup-node@v7', 'actions/upload-artifact@v7'],
@@ -408,9 +408,8 @@ for (const name of ['test.yml', 'bombadil.yml']) {
     assert.match(
       workflow,
       new RegExp(`^[ \\t]+${prConcurrencyGroup.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),
-      `${name} must group superseded pull request runs together`,
+      `${name} must group superseded pull request runs together without cancelling main pushes`,
     );
-    assert.doesNotMatch(workflow, /github\.run_id|github\.run_number/, `${name} must not isolate concurrency by run id`);
     assert.match(
       workflow,
       new RegExp(`^[ \\t]+${prCancelInProgress.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),

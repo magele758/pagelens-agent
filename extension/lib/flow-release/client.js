@@ -322,11 +322,13 @@ export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch
   const response = await fetchImpl(`${cleanBase}/api/identity`, init);
   if (!response) return null;
   if (response.status === 401 || response.status === 403) throw authRequiredError(response.status);
-  if (!response.ok) return null;
+  const contentType = typeof response.headers?.get === "function" ? String(response.headers.get("content-type") || "") : "";
+  if (contentType && /text\/html/i.test(contentType)) return null;
   const json = typeof response.json === "function" ? await response.json().catch(() => null) : null;
   if (!json || typeof json !== "object" || Array.isArray(json)) return null;
   const data = unwrapBody(json);
   if ([json, data].some(item => textOf(item?.code) === "-702")) throw authRequiredError(response.status);
+  if (!response.ok) return null;
   if (gatewayRejected(json) || gatewayRejected(data)) return null;
   return normalizeIdentity(data);
 }

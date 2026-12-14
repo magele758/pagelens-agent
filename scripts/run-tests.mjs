@@ -8,7 +8,7 @@
  *   node scripts/run-tests.mjs test_agent_inbox
  *   node scripts/run-tests.mjs shopee/campaign-data
  */
-import { execFile } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { readdirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import { basename, relative, resolve, sep } from 'node:path';
@@ -86,56 +86,159 @@ export function parseRunnerArgs(args = process.argv.slice(2), env = process.env)
   return { jobs: Math.max(1, jobs), filters, timeoutMs: testTimeout(env.PAGELENS_TEST_TIMEOUT_MS) };
 }
 
-function limitFailureOutput(output) {
-  if (output.length <= maxFailureChars) return output;
-
-  const omitted = '\n… output truncated …\n';
-  const keep = maxFailureChars - omitted.length;
-  const head = Math.ceil(keep / 2);
-  return output.slice(0, head) + omitted + output.slice(-(keep - head));
+function limitLine(line, maxChars = 400) {
+  return line.length <= maxChars ? line : `${line.slice(0, maxChars - 1)}…`;
 }
 
 export function formatFailureLines(output) {
-  const lines = limitFailureOutput(output).split(/\r?\n/).filter(line => line.trim());
-  if (lines.length <= maxFailureLines) return lines;
+  const lines = String(output ?? '').split(/\r?\n/).filter(line => line.trim());
+  if (!lines.length) return [];
 
-  // Keep failure headlines and source locations even when a test prints many routine lines.
-  const diagnostic = /^\s*(?:not ok\b|location:|✖|test at\b)|\.[cm]?[jt]s:\d+(?::\d+)?\b/;
-  const selected = new Set([0, lines.length - 1]);
-  for (let index = 0; index < lines.length && selected.size < maxFailureLines; index++) {
-    if (diagnostic.test(lines[index])) selected.add(index);
+  let chosen = lines;
+  if (lines.length > maxFailureLines) {
+    // Select failure headlines, error markers, and source locations BEFORE clipping output length.
+    const diagnostic = /^\s*(?:not ok\b|location:|✖|test at\b|Error\b|AssertionError\b|TypeError\b|ReferenceError\b|SyntaxError\b|Timeout after\b|Terminated:|Exit code:)|\.[cm]?[jt]s:\d+(?::\d+)?\b/;
+    const selected = new Set([0, lines.length - 1]);
+    for (let index = 0; index < lines.length && selected.size < maxFailureLines; index++) {
+      if (diagnostic.test(lines[index])) selected.add(index);
+    }
+    for (let offset = 1; selected.size < maxFailureLines; offset++) {
+      selected.add(offset);
+      if (selected.size < maxFailureLines) selected.add(lines.length - 1 - offset);
+    }
+    chosen = lines.filter((_, index) => selected.has(index));
   }
-  for (let offset = 1; selected.size < maxFailureLines; offset++) {
-    selected.add(offset);
-    if (selected.size < maxFailureLines) selected.add(lines.length - 1 - offset);
+
+  const out = [];
+  let chars = 0;
+  for (const rawLine of chosen) {
+    const line = limitLine(rawLine);
+    const nextChars = chars + (out.length ? 1 : 0) + line.length;
+    if (nextChars > maxFailureChars) break;
+    out.push(line);
+    chars = nextChars;
   }
-  return lines.filter((_, index) => selected.has(index));
+  return out;
 }
 
-function failureOutput(error, stdout, stderr, timeoutMs) {
-  let reason = error.message;
-  if (error.signal) {
-    reason = [error.killed && `Timeout after ${timeoutMs} ms`, `Terminated: ${error.signal}`].filter(Boolean).join('\n');
-  } else if (typeof error.code === 'number') {
-    reason = `Exit code: ${error.code}`;
+function killProcessTree(child, signal) {
+  if (!child || child.pid == null) return;
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(-child.pid, signal);
+      return;
+    } catch (err) {
+      if (err?.code === 'ESRCH') return;
+    }
   }
-  return limitFailureOutput([stdout, stderr, reason].filter(Boolean).join('\n'));
+  try {
+    child.kill(signal);
+  } catch {
+    /* ignore */
+  }
+}
+
+function failureOutput({ timedOut, exitCode, signal, spawnError }, stdout, stderr, timeoutMs) {
+  let reason = '';
+  if (timedOut) {
+    reason = [`Timeout after ${timeoutMs} ms`, signal ? `Terminated: ${signal}` : 'Terminated: SIGKILL'].join('\n');
+  } else if (spawnError) {
+    reason = spawnError;
+  } else if (signal) {
+    reason = `Terminated: ${signal}`;
+  } else if (typeof exitCode === 'number') {
+    reason = `Exit code: ${exitCode}`;
+  }
+  // Keep stderr after stdout and clip only huge single streams so diagnostic lines survive intact.
+  const clippedStdout = stdout.length > 64_000 ? `${stdout.slice(0, 32_000)}\n… stdout truncated …\n${stdout.slice(-32_000)}` : stdout;
+  const clippedStderr = stderr.length > 64_000 ? `${stderr.slice(0, 32_000)}\n… stderr truncated …\n${stderr.slice(-32_000)}` : stderr;
+  return [clippedStdout, clippedStderr, reason].filter(Boolean).join('\n');
 }
 
 function runTest(file, timeoutMs) {
   const start = performance.now();
   return new Promise(finish => {
-    const child = execFile(process.execPath, [file], {
-      timeout: timeoutMs,
-      killSignal: 'SIGKILL',
-      maxBuffer: 10 * 1024 * 1024,
-    }, (error, stdout, stderr) => {
+    const child = spawn(process.execPath, [file], {
+      detached: process.platform !== 'win32',
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    let timedOut = false;
+    let exited = false;
+    let exitCode = null;
+    let signal = '';
+    let spawnError = '';
+    let killTimer = null;
+    let forceCloseTimer = null;
+    const maxCapture = 10 * 1024 * 1024;
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(deadlineTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (forceCloseTimer) clearTimeout(forceCloseTimer);
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+      const ok = !timedOut && !spawnError && exitCode === 0 && !signal;
       finish({
         elapsedMs: performance.now() - start,
-        output: error ? failureOutput(error, stdout, stderr, timeoutMs) : null,
+        output: ok ? null : failureOutput({ timedOut, exitCode, signal, spawnError }, stdout, stderr, timeoutMs),
       });
+    };
+
+    child.stdout?.on('data', chunk => {
+      stdout += chunk.toString('utf8');
+      if (stdout.length > maxCapture) stdout = stdout.slice(-maxCapture);
     });
-    child.stdin?.end();
+    child.stderr?.on('data', chunk => {
+      stderr += chunk.toString('utf8');
+      if (stderr.length > maxCapture) stderr = stderr.slice(-maxCapture);
+    });
+    child.stdout?.on('error', () => {});
+    child.stderr?.on('error', () => {});
+
+    const deadlineTimer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child, 'SIGTERM');
+      killTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL');
+        done();
+      }, 500);
+      killTimer.unref?.();
+    }, timeoutMs);
+    deadlineTimer.unref?.();
+
+    child.once('error', err => {
+      spawnError = err instanceof Error ? err.message : String(err);
+      done();
+    });
+
+    child.once('exit', (code, sig) => {
+      exited = true;
+      exitCode = code;
+      signal = sig || '';
+      if (timedOut) {
+        killProcessTree(child, 'SIGKILL');
+        done();
+        return;
+      }
+      forceCloseTimer = setTimeout(() => {
+        killProcessTree(child, 'SIGKILL');
+        done();
+      }, 250);
+      forceCloseTimer.unref?.();
+    });
+
+    child.once('close', (code, sig) => {
+      if (!exited) {
+        exitCode = code;
+        signal = sig || '';
+      }
+      done();
+    });
   });
 }
 

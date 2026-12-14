@@ -1006,6 +1006,7 @@ test("fetchGatewayIdentity returns null on HTTP 200 HTML/non-JSON responses and 
   });
   const nonIdentityResponses = [
     htmlInterstitial,
+    () => new Response(JSON.stringify(accountA), { status: 200, headers: { "Content-Type": "text/html; charset=utf-8" } }),
     () => new Response("", { status: 200 }),
     () => new Response("{broken", { status: 200, headers: { "Content-Type": "application/json" } }),
     () => jsonResponse(["tenant-a"]),
@@ -1067,6 +1068,8 @@ test("fetchGatewayIdentity throws auth_required on HTTP 401/403 and HTTP 200 cod
     [200, () => jsonResponse({ code: "-702" })],
     [200, () => jsonResponse({ data: { code: -702 } })],
     [200, () => jsonResponse({ data: { code: "-702" } })],
+    [400, () => jsonResponse({ code: -702, msg: "token expired" }, 400)],
+    [500, () => jsonResponse({ data: { code: "-702" } }, 500)],
   ];
 
   for (const [expectedStatus, makeResponse] of cases) {

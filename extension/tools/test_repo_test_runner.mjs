@@ -236,6 +236,40 @@ test("temp-dir discovery skips node_modules and runs pass and fail files", async
     assert.equal(empty.ok, false);
     assert.equal(empty.code, 1);
     assert.match(emptyOut.text, /no matching tests/);
+
+    write(dir, "tools/test-sigterm-zero.mjs", "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 5000);\n");
+    const trappedOut = capture();
+    const trapped = await runSuiteTests({
+      repoRoot: dir,
+      suite: "tools",
+      filters: ["test-sigterm-zero"],
+      jobs: 1,
+      timeoutMs: 200,
+      stdout: trappedOut,
+    });
+    assert.equal(trapped.ok, false);
+    assert.equal(trapped.code, 1);
+    assert.ok(trapped.failures[0].lines.some(line => line === "TIMEOUT after 200ms"));
+
+    const noisyLines = Array.from({ length: 50 }, (_, i) => `console.log('NOISE_${i + 1}');`);
+    write(dir, "tools/test-stderr-kept.mjs", `console.error('ROOT_CAUSE_STDERR_MARKER');\n${noisyLines.join("\n")}\nprocess.exit(1);\n`);
+    const stderrOut = capture();
+    const stderrRes = await runSuiteTests({
+      repoRoot: dir,
+      suite: "tools",
+      filters: ["test-stderr-kept"],
+      jobs: 1,
+      stdout: stderrOut,
+    });
+    assert.equal(stderrRes.code, 1);
+    assert.ok(stderrRes.failures[0].lines.includes("ROOT_CAUSE_STDERR_MARKER"));
+
+    const missingDir = mkdtempSync(join(tmpdir(), "pagelens-missing-suite-"));
+    try {
+      assert.throws(() => discoverRepoSuiteTests(missingDir, "native"), /ENOENT/);
+    } finally {
+      rmSync(missingDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -377,14 +377,21 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
       spawnError: null,
       settled: false,
     };
+    let resolveExited;
     entry.exited = new Promise((resolve) => {
-      child.once("exit", (code, signal) => {
-        entry.settled = true;
-        entry.exitCode = code;
-        entry.signal = signal;
-        resolve({ code, signal });
-      });
+      resolveExited = resolve;
     });
+    const settleExit = (code, signal) => {
+      if (entry.settled) return;
+      entry.settled = true;
+      entry.exitCode = code;
+      entry.signal = signal;
+      resolveExited({ code, signal });
+    };
+    child.once("exit", (code, signal) => settleExit(code, signal));
+    child.stdin.on("error", () => {});
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     child.stderr.on("data", (chunk) => {
       entry.stderr = (entry.stderr + chunk.toString("utf8")).slice(-8_000);
     });
@@ -434,6 +441,7 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
     child.once("exit", () => fireDisconnect());
     child.once("error", (err) => {
       entry.spawnError = err?.message || String(err);
+      settleExit(null, null);
       fireDisconnect();
     });
 
@@ -490,6 +498,17 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
     }
   }
 
+  function waitWithTimeout(promise, ms) {
+    let timer;
+    return Promise.race([
+      promise,
+      new Promise((resolve) => {
+        timer = setTimeout(() => resolve(null), ms);
+        timer.unref?.();
+      }),
+    ]).finally(() => clearTimeout(timer));
+  }
+
   async function stopChild(entry) {
     const child = entry.child;
     if (!childHasExited(entry)) {
@@ -498,25 +517,25 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
       } catch {
         /* ignore */
       }
-      const graceful = await Promise.race([entry.exited, sleep(1_500).then(() => null)]);
+      const graceful = await waitWithTimeout(entry.exited, 1_500);
       if (!graceful && !childHasExited(entry)) {
         try {
           child.kill("SIGTERM");
         } catch {
           /* ignore */
         }
-        const termed = await Promise.race([entry.exited, sleep(500).then(() => null)]);
+        const termed = await waitWithTimeout(entry.exited, 500);
         if (!termed && !childHasExited(entry)) {
           try {
             child.kill("SIGKILL");
           } catch {
             /* ignore */
           }
-          await Promise.race([entry.exited, sleep(1_500).then(() => null)]);
+          await waitWithTimeout(entry.exited, 3_000);
         }
       }
     } else {
-      await Promise.race([entry.exited, sleep(500).then(() => null)]);
+      await waitWithTimeout(entry.exited, 500);
     }
     destroyChildStdio(child);
   }
@@ -747,7 +766,12 @@ try {
 
   // Simulate Chrome SW unload / Native Host stdin EOF mid-task!
   firstChild.child.stdin.end();
-  const exitInfo = await waitFor(() => firstChild.child.exitCode !== null, "first host process exits cleanly");
+  const exitInfo = await waitFor(
+    () => firstChild.settled || firstChild.child.exitCode !== null || firstChild.child.signalCode !== null,
+    "first host process exits cleanly",
+    WAIT_TIMEOUT_MS,
+    hubDiagnostics,
+  );
   assert.equal(exitInfo, true);
   assert.equal((await firstChild.exited).code, 0, "host exits cleanly with code 0 on stdin EOF");
 
