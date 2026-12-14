@@ -52,14 +52,62 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function waitFor(pred, label, timeoutMs = 8_000) {
+// Polling returns as soon as the predicate is true, so a longer CI budget
+// does not slow down a healthy run. Loaded Linux runners previously timed
+// out the 8s default while spawning pagelens-host and reconciling.
+const WAIT_TIMEOUT_MS = process.env.CI ? 20_000 : 10_000;
+const STDERR_TAIL_CHARS = 1_500;
+
+function stderrTail(text) {
+  const raw = String(text || "").trim();
+  if (!raw) return "(empty)";
+  return raw.length > STDERR_TAIL_CHARS ? raw.slice(-STDERR_TAIL_CHARS) : raw;
+}
+
+function formatHubWaitDiagnostics(portHandle, children) {
+  let statusText;
+  try {
+    statusText = JSON.stringify(portHandle?.status?.() ?? null);
+  } catch (err) {
+    statusText = `threw ${err?.message || err}`;
+  }
+  const lines = [`portHandle.status()=${statusText}`];
+  if (!children?.length) {
+    lines.push("spawned children: (none)");
+    return lines.join("\n");
+  }
+  for (let i = 0; i < children.length; i += 1) {
+    const entry = children[i];
+    const code = entry.exitCode ?? entry.child?.exitCode ?? null;
+    const signal = entry.signal ?? entry.child?.signalCode ?? null;
+    const spawnError = entry.spawnError ? ` spawnError=${entry.spawnError}` : "";
+    lines.push(`child[${i}] pid=${entry.child?.pid ?? "?"} exitCode=${code} signal=${signal}${spawnError}`);
+    lines.push(`stderr tail:\n${stderrTail(entry.stderr)}`);
+  }
+  return lines.join("\n");
+}
+
+async function waitFor(pred, label, timeoutMs = WAIT_TIMEOUT_MS, diagnostics) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const val = await pred();
     if (val) return val;
     await sleep(20);
   }
-  throw new Error(`Timed out waiting for: ${label}`);
+  const last = await pred();
+  if (last) return last;
+  let detail = "";
+  if (typeof diagnostics === "function") {
+    try {
+      const info = await diagnostics();
+      if (info != null && info !== "") {
+        detail = `\n${typeof info === "string" ? info : JSON.stringify(info)}`;
+      }
+    } catch (err) {
+      detail = `\ndiagnostics failed: ${err?.message || err}`;
+    }
+  }
+  throw new Error(`Timed out waiting for: ${label} (${timeoutMs}ms)${detail}`);
 }
 
 function createMemoryStorageArea(initial = {}) {
@@ -285,7 +333,22 @@ async function startMockAgentHomeServer() {
       Object.assign(t, patch, { updatedAt: Date.now() });
       return t;
     },
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          resolve();
+        };
+        const timer = setTimeout(done, 1_500);
+        server.close(() => {
+          clearTimeout(timer);
+          done();
+        });
+        // Drop keep-alive sockets so close() finishes even if a client is mid-request.
+        if (typeof server.closeAllConnections === "function") server.closeAllConnections();
+      }),
   };
 }
 
@@ -305,12 +368,25 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
         NODE_ENV: "test",
       },
     });
-    const entry = { child, exited: null, stderr: "" };
+    const entry = {
+      child,
+      exited: null,
+      stderr: "",
+      exitCode: null,
+      signal: null,
+      spawnError: null,
+      settled: false,
+    };
     entry.exited = new Promise((resolve) => {
-      child.once("exit", (code, signal) => resolve({ code, signal }));
+      child.once("exit", (code, signal) => {
+        entry.settled = true;
+        entry.exitCode = code;
+        entry.signal = signal;
+        resolve({ code, signal });
+      });
     });
     child.stderr.on("data", (chunk) => {
-      entry.stderr += chunk.toString("utf8");
+      entry.stderr = (entry.stderr + chunk.toString("utf8")).slice(-8_000);
     });
     children.push(entry);
 
@@ -356,7 +432,10 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
     });
 
     child.once("exit", () => fireDisconnect());
-    child.once("error", () => fireDisconnect());
+    child.once("error", (err) => {
+      entry.spawnError = err?.message || String(err);
+      fireDisconnect();
+    });
 
     const port = {
       _entry: entry,
@@ -395,24 +474,55 @@ function createSpawnedNativePortFactory({ isolatedHome, frameStats }) {
     return port;
   }
 
-  async function shutdownAll() {
-    for (const c of children) {
-      if (!c.child.killed && c.child.exitCode === null) {
+  function childHasExited(entry) {
+    return entry.settled || entry.child.exitCode !== null || entry.child.signalCode != null;
+  }
+
+  function destroyChildStdio(child) {
+    for (const stream of [child.stdin, child.stdout, child.stderr]) {
+      if (!stream) continue;
+      stream.on("error", () => {});
+      try {
+        stream.destroy();
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  async function stopChild(entry) {
+    const child = entry.child;
+    if (!childHasExited(entry)) {
+      try {
+        if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+      } catch {
+        /* ignore */
+      }
+      const graceful = await Promise.race([entry.exited, sleep(1_500).then(() => null)]);
+      if (!graceful && !childHasExited(entry)) {
         try {
-          c.child.stdin.end();
+          child.kill("SIGTERM");
         } catch {
           /* ignore */
         }
-        const exited = await Promise.race([c.exited, sleep(1500).then(() => null)]);
-        if (!exited) {
+        const termed = await Promise.race([entry.exited, sleep(500).then(() => null)]);
+        if (!termed && !childHasExited(entry)) {
           try {
-            c.child.kill("SIGKILL");
+            child.kill("SIGKILL");
           } catch {
             /* ignore */
           }
+          await Promise.race([entry.exited, sleep(1_500).then(() => null)]);
         }
       }
+    } else {
+      await Promise.race([entry.exited, sleep(500).then(() => null)]);
     }
+    destroyChildStdio(child);
+  }
+
+  async function shutdownAll() {
+    await Promise.all(children.map((entry) => stopChild(entry)));
   }
 
   return { connect, children, shutdownAll };
@@ -448,6 +558,8 @@ const frameStats = { outboundBytes: [], inboundBytes: [], errors: [] };
 const mockServer = await startMockAgentHomeServer();
 const portFactory = createSpawnedNativePortFactory({ isolatedHome, frameStats });
 let hubService = null;
+let testError = null;
+const teardownErrors = [];
 
 try {
   const storageLocal = createMemoryStorageArea({
@@ -521,7 +633,13 @@ try {
   // =========================================================================
   // 1. Full 5-layer real pipeline: stdio host <-> port <-> client <-> security <-> registry + AgentHomeAdapter
   // =========================================================================
-  await waitFor(() => portHandle.isConnected() && portHandle.status().reconciled === true, "hub port connected & reconciled");
+  const hubDiagnostics = () => formatHubWaitDiagnostics(portHandle, portFactory.children);
+  await waitFor(
+    () => portHandle.isConnected() && portHandle.status().reconciled === true,
+    "hub port connected & reconciled",
+    WAIT_TIMEOUT_MS,
+    hubDiagnostics,
+  );
 
   const statusRes = await runtime.sendMessage({ type: "pl.hub.status" });
   assert.equal(statusRes.ok, true);
@@ -654,6 +772,8 @@ try {
       portHandle.status().reconciled === true &&
       hubService.getTasks().some((t) => t.pagelensTaskId === d1.task.pagelensTaskId && t.status === "completed"),
     "fresh host reconnects & reconcile delivers missed completion",
+    WAIT_TIMEOUT_MS,
+    hubDiagnostics,
   );
 
   const reconciledTask1 = hubService.getTasks().find((t) => t.pagelensTaskId === d1.task.pagelensTaskId);
@@ -955,9 +1075,32 @@ try {
   assert.ok(maxIn < MAX_NATIVE_FRAME_BYTES, `max inbound frame ${maxIn} < 1 MiB`);
 
   console.log(`PASS native-hub-e2e (5/5 scenarios; maxOut=${maxOut}B, maxIn=${maxIn}B)`);
+} catch (err) {
+  testError = err;
 } finally {
-  hubService?.stop?.();
-  await portFactory.shutdownAll();
-  await mockServer.close();
-  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  // Each step is isolated so an early assertion/timeout still kills children
+  // and closes the mock HTTP server.
+  const runTeardown = async (label, fn) => {
+    try {
+      await fn();
+    } catch (err) {
+      teardownErrors.push(`${label}: ${err?.message || err}`);
+    }
+  };
+  await runTeardown("hubService.stop", async () => {
+    hubService?.stop?.();
+  });
+  await runTeardown("portFactory.shutdownAll", () => portFactory.shutdownAll());
+  await runTeardown("mockServer.close", () => mockServer.close());
+  await runTeardown("tmpRoot", async () => {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+  if (teardownErrors.length) {
+    console.error(`teardown incomplete:\n${teardownErrors.join("\n")}`);
+  }
+}
+
+if (testError) throw testError;
+if (teardownErrors.length) {
+  throw new Error(`teardown incomplete: ${teardownErrors.join("; ")}`);
 }
