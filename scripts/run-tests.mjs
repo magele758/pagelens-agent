@@ -146,6 +146,11 @@ export async function runTests(files, {
   write = console.log,
 } = {}) {
   const start = performance.now();
+  if (!files.length) {
+    const elapsedMs = performance.now() - start;
+    write('  no matching tests');
+    return { passed: 0, failed: 0, failures: [], elapsedMs, exitCode: 1 };
+  }
   const tests = files.map(file => ({
     file,
     name: basename(file).replace(/\.(?:mjs|js)$/, ''),

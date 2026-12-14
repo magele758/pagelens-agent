@@ -243,9 +243,9 @@ export async function runSuiteTests(options = {}) {
   }
 
   if (!files.length) {
-    await writer.write('no matching tests\n');
+    await writer.write(`no matching tests for suite "${suite}"\n`);
     await writer.flush();
-    return { ok: true, code: 0, files, passed: 0, failed: 0, failures: [], timeoutMs };
+    return { ok: false, code: 1, files, passed: 0, failed: 0, failures: [], timeoutMs };
   }
 
   const started = Date.now();

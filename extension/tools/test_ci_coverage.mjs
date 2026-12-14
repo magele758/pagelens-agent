@@ -274,11 +274,16 @@ function scriptRunsFullExtensionSuite(script) {
   if (/(?:^|[\s;|&])(?:\[|test)\b/.test(text)) return false;
   if (/\bGITHUB_ACTIONS\b|\bCI\b/.test(text)) return false;
 
-  return String(script ?? '')
+  const statements = text
     .split(/\r?\n|;/)
     .map(statement => statement.trim())
-    .filter(Boolean)
-    .some(statementRunsFullExtensionSuite);
+    .filter(Boolean);
+  for (const statement of statements) {
+    const commands = statement.split('&&').map(part => part.trim()).filter(Boolean);
+    if (commands.some(isShellExit)) return false;
+    if (statementRunsFullExtensionSuite(statement)) return true;
+  }
+  return false;
 }
 
 function assertBundleCheckAfterExtensionTests(jobs) {
@@ -325,11 +330,31 @@ test('every repository test file is discovered by a CI test runner', () => {
   }
   assert.equal(isTestFileName('temu-account-store.test.mjs'), true, 'runner matcher must keep .test.mjs files');
   assert.equal(isCoverageTestFileName('temu-account-store.test.mjs'), true);
+  assert.equal(scriptRunsFullExtensionSuite('exit 0; node scripts/run-tests.mjs'), false);
+  assert.equal(scriptRunsFullExtensionSuite('node scripts/bundle-agent-loop.mjs && node scripts/run-tests.mjs'), true);
 
-  const covered = new Set([
-    ...discoverExtensionTests(extensionDir).map(repoPath),
-    ...discoverRepoSuiteTests(repoRoot, 'all'),
-  ]);
+  const extensionCovered = discoverExtensionTests(extensionDir).map(repoPath);
+  const toolsCovered = discoverRepoSuiteTests(repoRoot, 'tools');
+  const nativeCovered = discoverRepoSuiteTests(repoRoot, 'native');
+  const allRepoCovered = discoverRepoSuiteTests(repoRoot, 'all');
+
+  assert.ok(extensionCovered.length > 0, 'extension test discovery must not be empty');
+  assert.ok(toolsCovered.length > 0, 'tools suite discovery must not be empty');
+  assert.ok(nativeCovered.length > 0, 'native suite discovery must not be empty');
+  assert.deepEqual(
+    allRepoCovered,
+    [...toolsCovered, ...nativeCovered].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)),
+    'all suite discovery must equal sorted tools + native suites',
+  );
+
+  const toolsSet = new Set(toolsCovered);
+  const nativeSet = new Set(nativeCovered);
+  const uncoveredTools = inventory.filter(file => file.startsWith('tools/') && !toolsSet.has(file));
+  const uncoveredNative = inventory.filter(file => file.startsWith('native/') && !nativeSet.has(file));
+  assert.equal(uncoveredTools.length, 0, `Tools test files missing from --suite tools:\n${uncoveredTools.join('\n')}`);
+  assert.equal(uncoveredNative.length, 0, `Native test files missing from --suite native:\n${uncoveredNative.join('\n')}`);
+
+  const covered = new Set([...extensionCovered, ...toolsCovered, ...nativeCovered]);
   const uncovered = inventory.filter(file => !covered.has(file)).sort();
 
   assert.equal(uncovered.length, 0, `Test files missing from CI:\n${uncovered.join('\n')}`);

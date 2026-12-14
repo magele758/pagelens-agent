@@ -225,6 +225,17 @@ test("temp-dir discovery skips node_modules and runs pass and fail files", async
     assert.equal(listed.code, 0);
     assert.deepEqual(listOut.text.trim().split("\n"), listed.files);
     assert.equal(listOut.text.includes("FAIL"), false);
+
+    const emptyOut = capture();
+    const empty = await runSuiteTests({
+      repoRoot: dir,
+      suite: "native",
+      filters: ["does-not-exist"],
+      stdout: emptyOut,
+    });
+    assert.equal(empty.ok, false);
+    assert.equal(empty.code, 1);
+    assert.match(emptyOut.text, /no matching tests/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

@@ -182,3 +182,12 @@ test('CLI filters on extension-relative paths and exits nonzero for failures', (
   assert.match(output, /1 passed, 1 failed/);
   assert.doesNotMatch(output, /test_unselected/);
 });
+
+test('runTests fails closed when no tests match', async () => {
+  const lines = [];
+  const result = await runTests([], { write: (line) => lines.push(line) });
+  assert.equal(result.exitCode, 1);
+  assert.equal(result.passed, 0);
+  assert.equal(result.failed, 0);
+  assert.match(lines.join('\n'), /no matching tests/);
+});
