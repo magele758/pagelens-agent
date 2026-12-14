@@ -9,6 +9,11 @@ import { discoverExtensionTests, parseRunnerArgs } from '../../scripts/run-tests
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const extensionDir = resolve(repoRoot, 'extension');
 const extensionVendorDir = resolve(extensionDir, 'vendor');
+const prCancelInProgress = "cancel-in-progress: ${{ github.event_name == 'pull_request' }}";
+const requiredNode24Actions = {
+  'test.yml': ['actions/checkout@v7', 'actions/setup-node@v7'],
+  'bombadil.yml': ['actions/checkout@v7', 'actions/setup-node@v7', 'actions/upload-artifact@v7'],
+};
 
 function repoPath(file) {
   return relative(repoRoot, file).split(sep).join('/');
@@ -36,11 +41,58 @@ function readWorkflow(name) {
   return readFileSync(resolve(repoRoot, '.github/workflows', name), 'utf8');
 }
 
+function unquote(value) {
+  return value.replace(/[ \t]+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2');
+}
+
+function parseWorkflowSteps(workflow) {
+  const lines = workflow.split(/\r?\n/);
+  const steps = [];
+
+  for (let index = 0; index < lines.length; index++) {
+    const start = lines[index].match(/^(\s+)-\s+/);
+    if (!start) continue;
+
+    const indent = start[1].length;
+    const block = [lines[index]];
+    let cursor = index + 1;
+    while (cursor < lines.length) {
+      const next = lines[cursor];
+      if (next.trim() === '') {
+        block.push(next);
+        cursor++;
+        continue;
+      }
+      const nextIndent = next.match(/^(\s*)/)[1].length;
+      if (nextIndent <= indent) break;
+      block.push(next);
+      cursor++;
+    }
+
+    const text = block.join('\n');
+    if (!/(?:^|\n)[ \t]*(?:-[ \t]+)?(?:run|uses|if|name):/m.test(text)) continue;
+
+    const run = text.match(/^[ \t]+(?:-[ \t]+)?run:[ \t]+([^\r\n]+)$/m);
+    const condition = text.match(/^[ \t]+(?:-[ \t]+)?if:[ \t]+([^\r\n]+)$/m);
+    steps.push({
+      run: run ? unquote(run[1]) : null,
+      if: condition ? unquote(condition[1]) : null,
+    });
+    index = cursor - 1;
+  }
+
+  return steps;
+}
+
 function splitNpmScriptCommands(script) {
   return String(script ?? '')
-    .split(/\s*(?:&&|;)\s*/)
+    .split(/\r?\n|;|&&/)
     .map(command => command.trim())
     .filter(Boolean);
+}
+
+function isShellExit(command) {
+  return /^(?:exit|return)(?:\s|$)/.test(command);
 }
 
 function isFullExtensionSuiteCommand(command) {
@@ -50,7 +102,20 @@ function isFullExtensionSuiteCommand(command) {
 }
 
 function scriptRunsFullExtensionSuite(script) {
-  return splitNpmScriptCommands(script).some(isFullExtensionSuiteCommand);
+  for (const command of splitNpmScriptCommands(script)) {
+    if (isShellExit(command)) return false;
+    if (isFullExtensionSuiteCommand(command)) return true;
+  }
+  return false;
+}
+
+function assertUnconditionalCommand(steps, command) {
+  const matches = steps.filter(step => step.run === command);
+  assert.ok(matches.length > 0, `test.yml must run ${command}`);
+  assert.ok(
+    matches.some(step => step.if == null),
+    `test.yml must run ${command} on every event, including pull requests`,
+  );
 }
 
 test('every repository test file is discovered by a CI test runner', () => {
@@ -65,23 +130,21 @@ test('every repository test file is discovered by a CI test runner', () => {
 
 test('the test workflow runs all suites, checks the bundle and audit, and can run on demand', () => {
   const workflow = readWorkflow('test.yml');
-  const commands = new Set(Array.from(
-    workflow.matchAll(/^[ \t]+(?:-[ \t]+)?run:[ \t]+([^\r\n]+)$/gm),
-    ([, command]) => command.replace(/[ \t]+#.*$/, '').trim().replace(/^(['"])(.*)\1$/, '$2'),
-  ));
+  const steps = parseWorkflowSteps(workflow);
   for (const command of [
     'node extension/tools/test_ci_coverage.mjs',
     'npm test',
     'git diff --exit-code extension/vendor/agent-loop-mini.mjs',
     'npm audit --audit-level=high',
   ]) {
-    assert.ok(commands.has(command), `test.yml must run ${command}`);
+    assertUnconditionalCommand(steps, command);
   }
 
   const { scripts } = JSON.parse(readFileSync(resolve(repoRoot, 'package.json'), 'utf8'));
   const extensionNodeCommand = 'node scripts/run-tests.mjs';
-  if (!commands.has(extensionNodeCommand)) {
-    assert.ok(commands.has('npm test'), 'test.yml must run npm test or node scripts/run-tests.mjs');
+  const runsExtensionNode = steps.some(step => step.run === extensionNodeCommand && step.if == null);
+  if (!runsExtensionNode) {
+    assertUnconditionalCommand(steps, 'npm test');
     assert.ok(
       scriptRunsFullExtensionSuite(scripts?.test),
       'package.json must run the full extension suite via node scripts/run-tests.mjs',
@@ -90,21 +153,34 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
   for (const suite of ['tools', 'native']) {
     const script = `test:${suite}`;
     const nodeCommand = `node scripts/run-repo-tests.mjs --suite ${suite}`;
-    if (commands.has(nodeCommand)) continue;
+    if (steps.some(step => step.run === nodeCommand && step.if == null)) continue;
 
     const npmCommand = `npm run ${script}`;
-    assert.ok(commands.has(npmCommand), `test.yml must run ${npmCommand} or ${nodeCommand}`);
+    assertUnconditionalCommand(steps, npmCommand);
     assert.equal(scripts?.[script], nodeCommand, `package.json must run the full ${suite} suite`);
   }
   assert.match(workflow, /^  workflow_dispatch:/m, 'test.yml must support workflow_dispatch');
+  assert.doesNotMatch(workflow, /^  unit-tests:\n(?:    .*\n)*?    if:/m, 'unit-tests must run on pull requests');
 });
 
 for (const name of ['test.yml', 'bombadil.yml']) {
   test(`${name} declares workflow concurrency and avoids deprecated actions`, () => {
     const workflow = readWorkflow(name);
     assert.match(workflow, /^concurrency:/m, `${name} must declare workflow concurrency`);
+    assert.match(
+      workflow,
+      new RegExp(`^[ \\t]+${prCancelInProgress.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'm'),
+      `${name} must cancel superseded pull request runs`,
+    );
+    for (const action of requiredNode24Actions[name]) {
+      assert.match(
+        workflow,
+        new RegExp(`^[ \\t]+(?:-[ \\t]+)?uses:[ \\t]+['"]?${action.replace('/', '\\/')}\\b`, 'm'),
+        `${name} must use ${action}`,
+      );
+    }
     assert.doesNotMatch(workflow,
-      /^[ \t]+(?:-[ \t]+)?uses:[ \t]+['"]?actions\/(?:checkout|setup-node|upload-artifact)@v4\b/m,
-      `${name} must avoid deprecated checkout, setup-node, and upload-artifact v4 actions`);
+      /^[ \t]+(?:-[ \t]+)?uses:[ \t]+['"]?actions\/(?:checkout|setup-node|upload-artifact)@(?!v7\b)\S+/m,
+      `${name} must use Node 24 checkout, setup-node, and upload-artifact actions`);
   });
 }
