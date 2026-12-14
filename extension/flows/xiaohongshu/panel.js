@@ -893,25 +893,30 @@ function connectPanel(deps, policy, scoring) {
     preview.hidden = true;
   }
 
-  // 演练的只读决定不能当作写入许可。授权只针对用户刚刚核对的单条私信。
+  // 单人草稿沿用工作流权限，写入前仍需在线复核账号、版本和额度。
   async function prepareDmDraft(previous, config) {
     if (!prepareRemoteFlow) return config;
-    const decision = await prepareRemoteFlow({ requireWrite: true, xhsDmDraft: true });
+    const decision = await prepareRemoteFlow({ requireWrite: true });
     if (decision?.allowed !== true) throw new Error(decision?.message || "当前未获准填写私信草稿。");
     if (previous?.mode === "local" && decision.mode === "local") return config;
-    if (previous?.mode !== "remote" || decision.mode !== "remote" || decision.degradedOffline ||
-        decision.paramsCap?.allowPrefill !== true || decision.paramsCap.allow_prefill === false) {
-      throw new Error("企业网关未授权本次私信草稿预填。请核对在线状态和预填权限。");
+    if (previous?.mode !== "remote" || decision.mode !== "remote" || previous.degradedOffline || decision.degradedOffline !== false) {
+      throw new Error("请联网后重新演练，再填写私信草稿。");
+    }
+    const cap = decision.paramsCap ?? {};
+    for (const key of ["maxPerRun", "max_per_run"]) {
+      if (Object.hasOwn(cap, key) && (!Number.isSafeInteger(cap[key]) || cap[key] < 1)) {
+        throw new Error("工作流单次额度无效，无法填写私信草稿。");
+      }
     }
     const applied = applyXhsRemotePayload(config, decision.payload, decision.paramsCap);
     const next = applied.config;
     if (previous.scopeRevision !== decision.scopeRevision) throw new Error("当前账号已变化，请重新演练。");
-    if (previous.degradedOffline || !decision.contentSha256 || previous.contentSha256 !== decision.contentSha256 ||
+    if (!decision.contentSha256 || previous.contentSha256 !== decision.contentSha256 ||
         previous.releaseId !== decision.releaseId || previous.release?.version !== decision.release?.version ||
         next.tier !== config.tier || JSON.stringify(next.templates) !== JSON.stringify(config.templates)) {
       throw new Error("远程规则已变化，请重新演练并核对私信文案。");
     }
-    return next;
+    return { ...next, maxPerRun: 1 };
   }
 
   function offerDmDraft(receipt, lead, config, decision, current) {
@@ -940,7 +945,7 @@ function connectPanel(deps, policy, scoring) {
       let draftConfig;
       void run({
         kind: "outreach",
-        message: "正在核对私信草稿权限…",
+        message: "正在核对工作流和私信草稿…",
         async beforePage(signal) {
           checkPreview();
           draftConfig = await prepareDmDraft(decision, config);

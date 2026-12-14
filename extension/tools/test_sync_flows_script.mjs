@@ -418,7 +418,7 @@ test("首次同步登记 20 个工作流，重复运行不重复建版", async (
   assert.equal(xhs.limits.maxNotes, 8);
   assert.equal(xhs.entitlements, undefined);
   const xhsGrant = mock.state.entitlements.find((row) => row.flowId === "xhs-lead-discovery");
-  assert.deepEqual(xhsGrant.paramsCap, { maxPerRun: 5, allowPrefill: false, allowLiveSend: false });
+  assert.deepEqual(xhsGrant.paramsCap, { maxPerRun: 5, allowLiveSend: false });
   assert.equal(mock.state.shells[0].channel, "prod");
   assert.equal(mock.state.shells[0].version, "0.12.1");
   assert.equal(mock.state.shells[0].minRequiredVersion, "0.12.0");

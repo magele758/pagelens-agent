@@ -171,7 +171,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
           release: activePack.envelope,
           unchanged: flow.have_sha256 === activePack.envelope.contentSha256,
           offline_policy: "fail_closed",
-          params_cap: { allowPrefill: true, allowLiveSend: true },
+          params_cap: { allowLiveSend: true },
         }] });
       }
       if (route === "payload") {
@@ -240,12 +240,15 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(called("payload").length, 1);
 
   byId("xhs-lead-select-0").click();
+  byId("xhs-channel").value = "dm";
+  byId("xhs-channel").dispatchEvent(new catalog.ownerDocument.defaultView.Event("change"));
   byId("xhs-real-send-toggle").click();
   byId("xhs-live-confirm").click();
   byId("xhs-run-outreach").click();
   await until(() => byId("xhs-outreach-preview").textContent.includes("演练"),
     "the ZIP pilot limits outreach to dry run even when the remote cap permits writes");
   assert.equal(byId("xhs-real-send-toggle").checked, false);
+  assert.equal(byId("xhs-fill-dm-draft"), null);
   assert.equal(called("resolve").length, 3);
   assert.equal(called("payload").length, 1);
 
@@ -924,10 +927,12 @@ test("XHS dry run accepts the new enterprise user's first decision and retains t
   assert.ok(requests.every(r => r.account_slot === "fixture-slot" && r.device_id === "fixture-device"));
 });
 
-test("XHS single DM draft rechecks the grant and fills the chat editor without sending or updating CRM", async t => {
+test("XHS single DM draft rechecks the workflow and fills the editor without a separate grant, sending or CRM updates", async t => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const pack = await signedPack(privateKey, "1.1.0", 1, 2);
-  let allowPrefill = true;
+  let paramsCap = { maxPerRun: 5, allowLiveSend: false };
+  let revoked = false;
+  let offline = false;
   let userId = "9001";
   let resolves = 0;
   const { ready, byId, catalog, selectPlatform } = mount(t, {
@@ -941,8 +946,10 @@ test("XHS single DM draft rechecks the grant and fills the chat editor without s
       if (route === "catalog") return Response.json({ flows: [flow] });
       if (route === "resolve") {
         resolves++;
+        if (offline) throw new Error("gateway disconnected");
+        if (revoked) return Response.json({ flows: [{ flow_id: FLOW_ID, decision: "deny_entitlement" }] });
         return Response.json({ flows: [{
-          ...flow, release: pack.envelope, params_cap: { allowPrefill, allowLiveSend: false },
+          ...flow, release: pack.envelope, params_cap: paramsCap, offline_policy: "cache_ttl", ttl_sec: 600,
           unchanged: body.flows[0].have_sha256 === pack.envelope.contentSha256,
         }] });
       }
@@ -999,38 +1006,49 @@ test("XHS single DM draft rechecks the grant and fills the chat editor without s
     assert.equal(preview.querySelector("li p").textContent, pack.payload.copy.templates[0]);
     assert.equal(byId("xhs-real-send-toggle").checked, false);
   };
+  const expectBlocked = async reason => {
+    const before = resolves;
+    draft().click();
+    await until(() => byId("xhs-status").hasAttribute("data-error") && !byId("xhs-collect").disabled, "draft blocked");
+    assert.match(preview.textContent, reason);
+    assert.equal(resolves, before + 1);
+    assert.equal(tabs.create.mock.callCount(), 0);
+    assert.equal(scripting.executeScript.mock.callCount(), 0);
+    assert.equal(editor.textContent, "");
+  };
   await rehearse();
-  const before = resolves;
-  allowPrefill = false;
-  draft().click();
-  await until(() => byId("xhs-status").hasAttribute("data-error") && !byId("xhs-collect").disabled, "grant revoked");
-  assert.equal(resolves, before + 1);
-  assert.equal(tabs.create.mock.callCount(), 0);
-  assert.equal(scripting.executeScript.mock.callCount(), 0);
-  assert.equal(editor.textContent, "");
-
-  allowPrefill = true;
+  offline = true;
+  await expectBlocked(/网络不可用/);
+  offline = false;
+  await rehearse();
+  revoked = true;
+  await expectBlocked(/未开通此工作流/);
+  revoked = false;
   await rehearse();
   userId = "9002";
-  draft().click();
-  await until(() => byId("xhs-status").hasAttribute("data-error") && !byId("xhs-collect").disabled, "account changed");
-  assert.equal(tabs.create.mock.callCount(), 0);
-  assert.equal(scripting.executeScript.mock.callCount(), 0);
-  await rehearse();
-  const message = preview.querySelector("li p").textContent;
-  const beforeWrite = resolves;
-  draft().click();
-  await until(() => !byId("xhs-collect").disabled, "draft completed", 600);
-  assert.equal(resolves, beforeWrite + 1);
-  assert.match(preview.textContent, /已发送 0 条 · 已预填 1 条/);
-  assert.match(preview.textContent, /未发送/);
-  assert.equal(tabs.create.mock.callCount(), 1);
-  assert.equal(active.windowId, 1);
-  assert.equal(active.active, true);
-  assert.equal(active.url, url);
-  assert.equal(editor.textContent, message);
-  assert.deepEqual(events, ["input"]);
-  assert.equal(byId("xhs-real-send-toggle").checked, false);
+  await expectBlocked(/账号已变化/);
+
+  // Reuse the same signed workflow with both current and legacy enterprise settings.
+  for (const cap of [paramsCap, { ...paramsCap, allowPrefill: false }]) {
+    paramsCap = cap;
+    editor.textContent = "";
+    events.length = 0;
+    await rehearse();
+    const message = preview.querySelector("li p").textContent;
+    const beforeWrite = resolves;
+    draft().click();
+    await until(() => !byId("xhs-collect").disabled, "draft completed", 600);
+    assert.equal(resolves, beforeWrite + 1);
+    assert.match(preview.textContent, /已发送 0 条 · 已预填 1 条/);
+    assert.match(preview.textContent, /未发送/);
+    assert.equal(tabs.create.mock.callCount(), 1);
+    assert.equal(active.windowId, 1);
+    assert.equal(active.active, true);
+    assert.equal(active.url, url);
+    assert.equal(editor.textContent, message);
+    assert.deepEqual(events, ["input"]);
+    assert.equal(byId("xhs-real-send-toggle").checked, false);
+  }
   const saved = await storage.local.get([XHS_LAST_REPORT_KEY, XHS_OUTREACH_LEDGER_KEY]);
   assert.equal(saved[XHS_OUTREACH_LEDGER_KEY], undefined);
   assert.deepEqual(structuredClone(saved[XHS_LAST_REPORT_KEY].leads), [lead]);
