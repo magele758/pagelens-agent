@@ -729,16 +729,8 @@ function remoteFlagTrue(cap, camel, snake) {
   return false;
 }
 
-function remoteFlagFalse(cap, camel, snake) {
-  if (camel in cap) return cap[camel] === false;
-  if (snake in cap) return cap[snake] === false;
-  return false;
-}
-
 /**
- * 用服务端 paramsCap 收窄触达配置。没有 cap 时与 normalizeOutreachConfig 相同。
- * allowLiveSend 不是严格 true 时禁止 live_send。
- * prefill_only 只在 allowPrefill === false 时关闭，避免归一化把仍被允许的预填收成演练。
+ * 远程配置可收紧档位、额度和真实触达开关。单人确认草稿不使用真实触达开关。
  */
 export function clampOutreachConfigWithRemoteCap(config = {}, paramsCap = null) {
   const base = normalizeOutreachConfig(config);
@@ -755,13 +747,7 @@ export function clampOutreachConfigWithRemoteCap(config = {}, paramsCap = null) 
   if (serverMax != null && serverMax < next.maxPerRun) next = { ...next, maxPerRun: serverMax };
 
   const liveAllowed = remoteFlagTrue(cap, "allowLiveSend", "allow_live_send");
-  if (!liveAllowed && next.executionMode === "live_send") {
-    next = { ...next, realSendEnabled: false, executionMode: "dry_run" };
-  } else if (!liveAllowed && next.realSendEnabled && next.executionMode !== "prefill_only") {
-    next = { ...next, realSendEnabled: false, executionMode: "dry_run" };
-  }
-
-  if (remoteFlagFalse(cap, "allowPrefill", "allow_prefill") && next.executionMode === "prefill_only") {
+  if (!liveAllowed && next.realSendEnabled) {
     next = { ...next, realSendEnabled: false, executionMode: "dry_run" };
   }
   return next;

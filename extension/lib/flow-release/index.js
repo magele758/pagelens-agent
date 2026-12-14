@@ -22,23 +22,14 @@ const CONFIG_FIELDS = Object.freeze([
 const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot", "deviceName", "taskPollingEnabled"]);
 const FORBIDDEN_KEY_IDS = new Set(["__proto__", "prototype", "constructor"]);
 
-// 仅侧栏用户确认的单人私信草稿可申请预填。普通批量入口和离线只读缓存保持演练。
-function xhsPilotCap(result, options) {
-  const cap = { ...rawObject(result.paramsCap) };
-  const grants = ["allowPrefill", "allow_prefill"].filter(key => Object.hasOwn(cap, key));
-  const allowPrefill = options?.requireWrite === true && options.xhsDmDraft === true
-    && result.degradedOffline === false
-    && grants.length > 0 && grants.every(key => cap[key] === true)
-    && ["maxPerRun", "max_per_run"].every(key => !Object.hasOwn(cap, key)
-      || (Number.isSafeInteger(cap[key]) && cap[key] >= 1));
-  // 统一别名，防止下游从另一种拼写读到更宽的权限。
-  delete cap.allow_live_send;
+// 企业版仅允许从单人演练确认草稿，批量入口不能开启真实触达。
+function xhsPilotCap(paramsCap) {
+  const cap = { ...rawObject(paramsCap) };
+  // 兼容旧版下发的字段，不再把独立的草稿开关传给工作流。
+  delete cap.allowPrefill;
   delete cap.allow_prefill;
-  if (allowPrefill) {
-    delete cap.max_per_run;
-    cap.maxPerRun = 1;
-  }
-  return { ...cap, allowPrefill, allowLiveSend: false };
+  delete cap.allow_live_send;
+  return { ...cap, allowLiveSend: false };
 }
 
 function createDeviceId() {
@@ -556,7 +547,7 @@ export async function createSidepanelFlowRelease() {
       if (!result.allowed || flowId !== XHS_PILOT_FLOW_ID) return result;
       return {
         ...result,
-        paramsCap: xhsPilotCap(result, options),
+        paramsCap: xhsPilotCap(result.paramsCap),
       };
     },
   };
