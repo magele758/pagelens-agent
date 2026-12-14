@@ -57,8 +57,10 @@ export function inspectHostedSellerPage(platform, { identityOnly = false, prefer
   if (loginForm) return { status: "login" };
   if (!document.body || document.readyState === "loading") return { status: "loading" };
   const isTemu = platform === "temu";
+  // The open switcher repeats the header classes for every other shop.
   const identities = shown(isTemu ? '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]' :
-    'header [class*="shopName" i],header [class*="shop-name" i],[class*="header" i] [class*="shop-name" i],[class*="header" i] [class*="sellerName" i]');
+    'header [class*="shopName" i],header [class*="shop-name" i],[class*="header" i] [class*="shop-name" i],[class*="header" i] [class*="sellerName" i]')
+    .filter(node => !isTemu || !node.closest('[class*="account-info_accountUserInfo__"]'));
   const realName = label => label.length <= 80 && /[\p{L}\p{N}]/u.test(label) &&
     !/^(?:n\/a|undefined|null|正在加载|加载中|loading)(?:[.…\s]*)$/iu.test(label);
   const names = identities.map(text).filter(realName);

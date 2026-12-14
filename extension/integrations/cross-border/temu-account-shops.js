@@ -108,7 +108,13 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
         continue;
       }
       const nodes = rows.map(row => unique(row, 'mallName'));
-      const names = nodes.map(label);
+      // Temu nests the semi-managed badge inside mallName. Strip only the
+      // badge on a detached copy, never a substring of a real shop name.
+      const names = nodes.map(node => {
+        const copy = node?.cloneNode(true);
+        copy?.querySelectorAll('[class*="account-info_semiTag__"]').forEach(tag => tag.remove());
+        return label(copy);
+      });
       const active = rows.filter(row => row.innerText.split(/\n/u).some(line => line.trim() === '当前登录'));
       if (location.href !== expectedUrl || label(unique(button, 'mallInfo')) !== current ||
           active.length !== 1 || names[rows.indexOf(active[0])] !== current ||

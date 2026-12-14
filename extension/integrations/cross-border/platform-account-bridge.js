@@ -379,6 +379,15 @@ export function platformAccountRequest(input) {
     case 'observe':
       exactFields(input, ['action']);
       return { action, payload: {} };
+    case 'set-shop-region': {
+      exactFields(input, ['action', 'id', 'platformId', 'shopName', 'region', ...(Object.hasOwn(input, 'shopId') ? ['shopId'] : [])]);
+      const region = field(input, 'region', 16, true);
+      const shopId = field(input, 'shopId', 32);
+      if (input.platformId !== 'temu' || !['global', 'us', 'eu', 'inherit'].includes(region) ||
+          (shopId !== undefined && !/^[1-9]\d{0,31}$/u.test(shopId))) throw platformAccountError('platform-account-invalid');
+      return { action, payload: { id: field(input, 'id', 128, true), platformId: 'temu',
+        shopName: field(input, 'shopName', 120, true), ...(shopId && { shopId }), region } };
+    }
     case 'switch-shop':
       exactFields(input, ['action', 'id', 'platformId', 'shopName', 'fromShopName']);
       return { action, payload: { id: field(input, 'id', 128, true), platformId: field(input, 'platformId', 128, true),

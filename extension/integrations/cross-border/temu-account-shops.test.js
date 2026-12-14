@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
+import { inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
 import { inspectShopMenu, fetchSellerAccountShops } from './temu-account-shops.js';
 
 const url = 'https://agentseller.temu.com/goods/list';
@@ -59,5 +60,49 @@ test('verified shop identities combine direct and company rows and reject confli
     assert.equal(result.shopId, '11');
     rows.push({ mallId: 22, mallName: 'Three' });
     assert.equal(await read(url, 'One'), null);
+  } finally { window.close(); }
+});
+
+test('an open semi-managed menu keeps the header identity and strips only the nested badge', async () => {
+  const shops = ['One', 'Two', 'Three 半托管'];
+  const { window } = new JSDOM(`
+    <div class="account-info_accountInfo__a"><div class="account-info_mallInfo__b"><div>One</div></div></div>
+    <div class="account-info_accountUserInfo__c">
+      <div class="account-info_changeMallList__d">切换店铺
+        <div class="account-info_renderMallList__e">
+          ${shops.map((name, i) => `<div class="account-info_mallSection__f">
+            <div class="account-info_mallInfo__b"><div class="outerWrapper account-info_mallName__g">
+              <span>${name}</span><div class="account-info_semiTag__h">半托管</div>
+            </div></div>
+            ${i === 0 ? '<div class="account-info_currentMallTag__i">当前登录</div>' : ''}
+          </div>`).join('')}
+        </div>
+      </div>
+    </div>`, { url, runScripts: 'outside-only' });
+  try {
+    const doc = window.document;
+    window.HTMLElement.prototype.getClientRects = () => [{}];
+    const rows = [...doc.querySelectorAll('[class*="mallSection"]')];
+    const clicks = [];
+    rows.forEach((row, i) => {
+      Object.defineProperty(row, 'innerText', { get: () => [...row.children].map(n => n.textContent).join('\n') });
+      row.onclick = () => clicks.push(i);
+    });
+    const inspect = window.eval('(' + inspectShopMenu.toString() + ')');
+    const identity = window.eval('(' + inspectHostedSellerPage.toString() + ')');
+    const read = () => identity('temu', { identityOnly: true, preferSellerHeader: true });
+    const original = doc.body.innerHTML;
+    assert.deepEqual([...(await inspect(url, 'One') || [])], shops);
+    assert.equal(read().name, 'One');
+    assert.equal(doc.body.innerHTML, original);
+    assert.equal(await inspect(url, 'One', 'Two半托管', shops), null);
+    assert.deepEqual(clicks, []);
+    await inspect(url, 'One', 'Two', shops);
+    assert.deepEqual(clicks, [1]);
+    rows[2].querySelector('span').textContent = 'Two';
+    assert.equal(await inspect(url, 'One', 'Two', shops), null);
+    assert.deepEqual(clicks, [1]);
+    doc.body.firstElementChild.remove();
+    assert.equal(read().status, 'loading');
   } finally { window.close(); }
 });

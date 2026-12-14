@@ -172,3 +172,14 @@ test('traffic counts only acknowledged rows in the correct period and shop', asy
   await assert.rejects(uploadTrafficWindows({ ...input, uploadOpsData: async () =>
     ({ saved: true, shopName: 'Two', savedTraffic1d: 400 }) }), /写入回执/);
 });
+
+test('shop-specific choices follow verified mall IDs and cannot move to another shop with the same name', async () => {
+  const entry = { id: 'a', region: 'eu',
+    shops: [{ shopId: '123', shopName: 'Renamed' }, { shopId: '456', shopName: 'Old' }],
+    orderRegions: [{ shopId: '123', shopName: 'Old', region: 'us' }] };
+  const state = { accounts: [entry], verifiedId: 'a', verifiedShop: 'Renamed' };
+  const api = { storage: { session: { get: async key => ({ [key]: state }) } } };
+  assert.equal(await resolveShopOrderRegion(api, 'Renamed'), 'us');
+  assert.equal(await resolveShopOrderRegion(api, 'Old'), 'eu');
+  assert.equal(await resolveShopOrderRegion(api, 'Renamed', 'global'), 'global');
+});

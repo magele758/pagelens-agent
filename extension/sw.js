@@ -17,6 +17,7 @@ import { installResearchWindowService } from "./lib/agent/research-window-sw.js"
 import { getCdp } from "./lib/cdp.js";
 import { installAgentGateway } from "./lib/bridge/gateway.js";
 import { installHubService } from "./lib/hub/client.js";
+import { recoverWorkbenches } from "./integrations/cross-border/workbench-recovery.js";
 import { installCrossBorderWorker } from "./integrations/cross-border/worker.js";
 import { executeCrossBorderTask } from "./integrations/cross-border/task.js";
 import { chooseNativeProductDirectory, nativeSend } from "./lib/native-host.js";
@@ -65,6 +66,7 @@ setTimeout(() => {
 }, 1500);
 
 chrome.runtime.onInstalled.addListener((details) => {
+  recoverWorkbenches(chrome, details.reason).catch(() => {});
   confirmDevelopmentUpdate(details).catch(() => {});
   applyOptionalLocalSettings().catch(() => {});
   syncAgentInboxAlarm().catch(() => {});

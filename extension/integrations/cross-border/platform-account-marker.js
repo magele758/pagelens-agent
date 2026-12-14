@@ -7,6 +7,9 @@
     (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012');
   if (!allowed || ![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
 
+  // Install recovery can race the static document_idle script.
+  if (globalThis.__plWorkbenchRuntime === chrome.runtime) return;
+  globalThis.__plWorkbenchRuntime = chrome.runtime;
   const currentDocument = document;
   const current = () => document === currentDocument && location.origin === origin && location.pathname === pathname;
   const workerRoutes = ['workbench-pair', 'pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'shop-ops-sync', 'device-scope'];
@@ -171,6 +174,9 @@
   marker.content = chrome.runtime.id;
   marker.dataset.workbenchConnect = '1';
   marker.dataset.existingAccountLogin = '1';
+  for (const stale of document.head.querySelectorAll?.('meta[name="pagelens-cross-border-extension"]') || []) {
+    if (stale.content === chrome.runtime.id) stale.remove();
+  }
   document.head.append(marker);
   void chrome.runtime.sendMessage({ type: 'pl.crossBorder.workbench-ready' }).catch(() => {});
 })();

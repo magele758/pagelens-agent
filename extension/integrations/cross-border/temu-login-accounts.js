@@ -1,3 +1,4 @@
+import { shopKey, validRegions, normalizeRegion, shopRegion, withShopRegion, bindShopRegions } from './temu-shop-region.js';
 import { hostedSession, isHostedLoginUrl } from '../../flows/temu/hosted/sessions.js';
 import { waitForTemu } from '../../flows/temu/workflow-tab.js';
 import { loginTemuFromSource, recoverTemuSession } from './temu-login-popup.js';
@@ -11,7 +12,6 @@ import { createNativeTemuAccountStore, temuAccountOwner } from './temu-native-ac
 const stateKey = 'pl.temuLogin.accounts';
 const usableLogin = new Set(['hosted-login', 'login-required']);
 const emptyState = () => ({ accounts: [], selectedId: '', verifiedId: '', verifiedShop: '', pendingId: '' });
-const shopKey = value => String(value || '').trim().normalize('NFKC').replace(/\s+/gu, ' ');
 const loginError = message => Object.assign(Error(message), { code: 'temu-login-account' });
 const temuPlatform = {
   id: 'temu',
@@ -19,14 +19,13 @@ const temuPlatform = {
   canLogin: true,
   managed: false,
   countryCodes: ['+86', '+852'],
+  shopOrderRegions: true,
   regions: [
     { value: 'global', label: '全球' },
     { value: 'us', label: '美国' },
     { value: 'eu', label: '欧区' },
   ],
 };
-const validRegions = new Set(['global', 'us', 'eu']);
-const normalizeRegion = value => validRegions.has(value) ? value : 'global';
 const platformIdOf = entry => entry.platformId || 'temu';
 const accountError = (code, message) => Object.assign(Error(message), { code: 'platform-account-' + code });
 const invalid = () => accountError('invalid', '请核对平台或账号资料。');
@@ -208,7 +207,8 @@ export function createTemuLoginAccounts(api, {
 
   async function accountBackup(value, native = false) {
     const accounts = await Promise.all(value.accounts.map(async entry => {
-      const approval = { approvedOfficialLogin: knownOfficialApproval(entry) };
+      const approval = { approvedOfficialLogin: knownOfficialApproval(entry),
+        ...(entry.orderRegions?.length && { orderRegions: entry.orderRegions }) };
       if (entry.kind === 'platform') return {
         id: entry.id, kind: entry.kind, label: safeAccountLabel(entry.label),
         region: normalizeRegion(entry.region),
@@ -238,6 +238,7 @@ export function createTemuLoginAccounts(api, {
       await storage.set({ [stateKey]: value });
       return value;
     }
+    value = { ...value, accounts: value.accounts.map(bindShopRegions) };
     if (value.native?.seen && !value.native.available) throw storageError();
     const usingNative = value.native?.available === true;
     if (usingNative) {
@@ -329,7 +330,7 @@ export function createTemuLoginAccounts(api, {
 
   async function finishLogin(current, entry, config, options = {}) {
     const { signal } = options;
-    // Temu product catalog (/goods/list) only works under Global; entry.region configures the order sync region.
+    // Temu product catalog (/goods/list) only works under Global; the order region is selected independently per shop.
     const region = normalizeRegion(options.region ?? 'global');
     const value = options.credential === undefined ? await credentials(entry, config, signal) : options.credential;
     let approvedOfficialLogin = knownOfficialApproval(entry);
@@ -367,14 +368,18 @@ export function createTemuLoginAccounts(api, {
     const active = current.currentView || { status: 'unknown' };
     const accounts = current.accounts.map(entry => safeEntry(entry, config.workbenchUrl));
     const account = accounts.find(row => row.id === active.accountId);
-    for (const row of accounts) {
+    for (const [index, row] of accounts.entries()) {
+      if (row.platformId !== 'temu') continue;
+      const entry = current.accounts[index];
       const names = row === account ? active.menuNames : current.shopMenus?.[row.id];
-      if (row.kind !== 'local' || !names?.length) continue;
       const rows = row.shops;
-      row.shops = names.map(shopName => {
-        const matches = rows.filter(shop => shopKey(shop.shopName) === shopName);
-        return { ...(matches.length === 1 ? matches[0] : {}), shopName, fromMenu: true };
-      });
+      if (row.kind === 'local' && names?.length) {
+        row.shops = names.map(shopName => {
+          const matches = rows.filter(shop => shopKey(shop.shopName) === shopName);
+          return { ...(matches.length === 1 ? matches[0] : {}), shopName, fromMenu: true };
+        });
+      }
+      row.shops = row.shops.map(shop => ({ ...shop, ...shopRegion(entry, shop.shopName, shop.shopId) }));
     }
     return {
       platforms: platformsFor(current),
@@ -383,6 +388,7 @@ export function createTemuLoginAccounts(api, {
         platformId: 'temu', status: active.status, accountId: account?.id || '',
         identifierMasked: account?.identifierMasked || '', shopName: safeAccountLabel(active.shopName),
         ...(active.shopId && { shopId: active.shopId }),
+        ...(account && active.shopName && shopRegion(current.accounts.find(row => row.id === account.id), active.shopName, active.shopId)),
         site: safeAccountLabel(active.site), message: boundedLabel(active.message),
         canOpenLoginWindow: active.status === 'requires-action' && Number.isInteger(active.tabId),
       },
@@ -501,6 +507,24 @@ export function createTemuLoginAccounts(api, {
     const entry = current.accounts.find(row => row.id === input.id && platformIdOf(row) === input.platformId);
     if (input.id && !entry || action !== 'save' && !entry)
       throw accountError('missing', '找不到该账号，请刷新后重试。');
+    if (action === 'set-shop-region') {
+      requireTemu(input.platformId);
+      if (current.pendingId || switching || !(validRegions.has(input.region) || input.region === 'inherit')) throw invalid();
+      const view = viewOf(current, config);
+      const visible = view.accounts.find(row => row.id === entry.id).shops;
+      const name = shopKey(input.shopName);
+      const matches = visible.filter(shop => shopKey(shop.shopName) === name);
+      if (view.current.accountId === entry.id && shopKey(view.current.shopName) === name) {
+        if (!matches.length) matches.push(view.current);
+        else if (matches.length === 1 && !matches[0].shopId && view.current.shopId) matches[0] = view.current;
+      }
+      const target = input.shopId ? matches.find(shop => shop.shopId === input.shopId) : matches.length === 1 && matches[0];
+      if (!name || !target || (!input.shopId && target.shopId)) throw invalid();
+      const updated = withShopRegion(entry, target, input.region);
+      if (updated.orderRegions.length > 100) throw invalid();
+      await save({ ...current, accounts: current.accounts.map(row => row === entry ? updated : row) }, true);
+      return result();
+    }
     if (action === 'switch-shop') {
       requireTemu(input.platformId);
       const { menuNames, accountId, shopName } = current.currentView || {};
@@ -706,7 +730,7 @@ export function createTemuLoginAccounts(api, {
           !shopName || shopKey(current.verifiedShop) !== shopKey(shopName) ||
           (current.currentView && (current.currentView.accountId !== entry.id ||
             shopKey(current.currentView.shopName) !== shopKey(shopName)))) return null;
-      return normalizeRegion(entry.region);
+      return shopRegion(entry, shopName, current.currentView?.shopId).orderRegion;
     },
     async validateBotSession(config, { shopName, inventoryTab, signal } = {}) {
       const current = await state(config);

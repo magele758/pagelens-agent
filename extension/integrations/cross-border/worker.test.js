@@ -931,3 +931,74 @@ test('supports an older queue and backs off temporary connection failures until 
   assert.deepEqual(requests.at(-1), { waitMs: 18000 });
   assert.equal(instance.timer.delay, 500);
 });
+
+test('restored workbenches share a single verified pairing and reuse the device on later loads', async () => {
+  const routes = [];
+  const { worker, state } = fixture({
+    readWorkbenchScope: async () => browserIdentity, temuLogin: accountStore,
+    contentWorkbench: {
+      async register() {},
+      async request(url) {
+        const route = url.split('/').at(-1);
+        routes.push(route);
+        if (route === 'next') return json({ task: null });
+        if (route === 'workbench-pair') return json({ code: 'test-pair-01' });
+        if (route === 'pair') return json({ deviceId: 'merchant', token });
+        assert.equal(route, 'device-scope');
+        return json({ scope: browserIdentity });
+      },
+    },
+  });
+  delete state[configKey];
+  await Promise.all([worker.recoverConnection(actualSource), worker.recoverConnection(actualSource)]);
+  await worker.recoverConnection(actualSource);
+  assert.equal(state[configKey].deviceId, 'merchant');
+  assert.equal(routes.filter(route => route === 'workbench-pair').length, 1);
+  assert.equal(routes.filter(route => route === 'pair').length, 1);
+});
+
+test('automatic recovery never replaces a different owner, another gateway, or an unacknowledged task', async () => {
+  const { worker, state } = fixture({
+    readWorkbenchScope: async () => browserIdentity, temuLogin: accountStore,
+    contentWorkbench: {
+      async register() { assert.fail('unexpected new device'); },
+      async request(url) {
+        assert.ok(url.endsWith('/device-scope'));
+        return json({ scope: { ...browserIdentity, tenantId: '45' } });
+      },
+    },
+  });
+  state[configKey] = { ...state[configKey], workbenchTransport: 'content-script', base: localGateway, workbenchUrl: localWorkbench };
+  const original = structuredClone(state[configKey]);
+  await assert.rejects(worker.recoverConnection(actualSource), { code: 'platform-account-identity' });
+  await assert.rejects(worker.recoverConnection({ ...actualSource, page: new URL('https://allinone.uban360.com/ai-shop-cross-country/') }),
+    { code: 'platform-account-pairing' });
+  assert.deepEqual(state[configKey], original);
+  delete state[configKey];
+  state[journalKey] = { id: 'pending' };
+  await assert.rejects(worker.recoverConnection(actualSource), { code: 'platform-account-busy' });
+  assert.equal(state[journalKey].id, 'pending');
+});
+
+test('an unpaired background workbench cannot claim the queue and an update keeps the paired origin', async () => {
+  const { worker, state } = fixture({
+    readWorkbenchScope: async () => browserIdentity, temuLogin: accountStore,
+    contentWorkbench: {
+      async register() { assert.fail('unexpected pairing'); },
+      async request(url) {
+        assert.equal(new URL(url).origin, actualSource.page.origin);
+        if (url.endsWith('/next')) return json({ task: null });
+        assert.ok(url.endsWith('/device-scope'));
+        return json({ scope: browserIdentity });
+      },
+    },
+  });
+  const config = state[configKey];
+  delete state[configKey];
+  const preferred = async () => 'https://allinone.uban360.com';
+  await assert.rejects(worker.recoverConnection(actualSource, preferred), { code: 'platform-account-pairing' });
+  assert.equal(state[configKey], undefined);
+  state[configKey] = { ...config, workbenchTransport: 'content-script', base: localGateway, workbenchUrl: localWorkbench };
+  await worker.recoverConnection(actualSource, preferred);
+  assert.equal(state[configKey].deviceId, config.deviceId);
+});
