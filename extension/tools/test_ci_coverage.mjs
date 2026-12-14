@@ -24,6 +24,10 @@ function repoPath(file) {
   return relative(repoRoot, file).split(sep).join('/');
 }
 
+function isCoverageTestFileName(name) {
+  return /^test[_-].*\.(?:mjs|js)$/.test(name) || /\.test\.(?:mjs|js)$/.test(name);
+}
+
 function findRepositoryTests(directory) {
   const files = [];
 
@@ -34,7 +38,7 @@ function findRepositoryTests(directory) {
 
     if (entry.isDirectory()) {
       files.push(...findRepositoryTests(path));
-    } else if (entry.isFile() && isTestFileName(entry.name)) {
+    } else if (entry.isFile() && isCoverageTestFileName(entry.name)) {
       files.push(repoPath(path));
     }
   }
@@ -89,6 +93,38 @@ function parseWorkflowSteps(workflow) {
   return steps;
 }
 
+function parseWorkflowJobs(workflow) {
+  const lines = workflow.split(/\r?\n/);
+  const jobsIndex = lines.findIndex(line => line === 'jobs:');
+  if (jobsIndex < 0) return [];
+
+  const jobs = [];
+  let current = null;
+  for (let index = jobsIndex + 1; index < lines.length; index++) {
+    const line = lines[index];
+    const jobStart = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
+    if (jobStart) {
+      if (current) jobs.push(current);
+      current = { name: jobStart[1], if: null, lines: [line] };
+      continue;
+    }
+    if (!current) continue;
+    if (/^[^ \t]/.test(line) && line.trim() !== '') break;
+    current.lines.push(line);
+    if (current.if == null && /^    if:/.test(line)) {
+      current.if = unquote(line.replace(/^    if:\s*/, ''));
+    }
+  }
+  if (current) jobs.push(current);
+
+  for (const job of jobs) job.steps = parseWorkflowSteps(job.lines.join('\n'));
+  return jobs;
+}
+
+function pullRequestJobs(workflow) {
+  return parseWorkflowJobs(workflow).filter(job => job.if == null);
+}
+
 function splitNpmScriptCommands(script) {
   return String(script ?? '')
     .split(/\r?\n|;|&&/)
@@ -133,9 +169,9 @@ function jobHasCondition(workflow, jobName) {
   return false;
 }
 
-function assertUnconditionalCommand(steps, command) {
-  const matches = steps.filter(step => step.run === command);
-  assert.ok(matches.length > 0, `test.yml must run ${command}`);
+function assertUnconditionalCommand(jobs, command) {
+  const matches = jobs.flatMap(job => job.steps.filter(step => step.run === command));
+  assert.ok(matches.length > 0, `test.yml must run ${command} in a pull request job`);
   assert.ok(
     matches.some(step => step.if == null),
     `test.yml must run ${command} on every event, including pull requests`,
@@ -143,32 +179,40 @@ function assertUnconditionalCommand(steps, command) {
 }
 
 test('every repository test file is discovered by a CI test runner', () => {
+  const inventory = findRepositoryTests(repoRoot);
+  for (const file of inventory) {
+    const name = file.split('/').pop();
+    assert.equal(isTestFileName(name), true, `runner matcher must include ${file}`);
+  }
+  assert.equal(isTestFileName('temu-account-store.test.mjs'), true, 'runner matcher must keep .test.mjs files');
+  assert.equal(isCoverageTestFileName('temu-account-store.test.mjs'), true);
+
   const covered = new Set([
     ...discoverExtensionTests(extensionDir).map(repoPath),
     ...discoverRepoSuiteTests(repoRoot, 'all'),
   ]);
-  const uncovered = findRepositoryTests(repoRoot).filter(file => !covered.has(file)).sort();
+  const uncovered = inventory.filter(file => !covered.has(file)).sort();
 
   assert.equal(uncovered.length, 0, `Test files missing from CI:\n${uncovered.join('\n')}`);
 });
 
 test('the test workflow runs all suites, checks the bundle and audit, and can run on demand', () => {
   const workflow = readWorkflow('test.yml');
-  const steps = parseWorkflowSteps(workflow);
+  const jobs = pullRequestJobs(workflow);
   for (const command of [
     'node extension/tools/test_ci_coverage.mjs',
     'npm test',
     'git diff --exit-code extension/vendor/agent-loop-mini.mjs',
     'npm audit --audit-level=high',
   ]) {
-    assertUnconditionalCommand(steps, command);
+    assertUnconditionalCommand(jobs, command);
   }
 
   const { scripts } = JSON.parse(readFileSync(resolve(repoRoot, 'package.json'), 'utf8'));
   const extensionNodeCommand = 'node scripts/run-tests.mjs';
-  const runsExtensionNode = steps.some(step => step.run === extensionNodeCommand && step.if == null);
+  const runsExtensionNode = jobs.some(job => job.steps.some(step => step.run === extensionNodeCommand && step.if == null));
   if (!runsExtensionNode) {
-    assertUnconditionalCommand(steps, 'npm test');
+    assertUnconditionalCommand(jobs, 'npm test');
     assert.ok(
       scriptRunsFullExtensionSuite(scripts?.test),
       'package.json must run the full extension suite via node scripts/run-tests.mjs',
@@ -177,10 +221,10 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
   for (const suite of ['tools', 'native']) {
     const script = `test:${suite}`;
     const nodeCommand = `node scripts/run-repo-tests.mjs --suite ${suite}`;
-    if (steps.some(step => step.run === nodeCommand && step.if == null)) continue;
+    if (jobs.some(job => job.steps.some(step => step.run === nodeCommand && step.if == null))) continue;
 
     const npmCommand = `npm run ${script}`;
-    assertUnconditionalCommand(steps, npmCommand);
+    assertUnconditionalCommand(jobs, npmCommand);
     assert.equal(scripts?.[script], nodeCommand, `package.json must run the full ${suite} suite`);
   }
   assert.match(workflow, /^  pull_request:/m, 'test.yml must run on pull_request');
