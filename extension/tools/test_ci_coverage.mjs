@@ -169,23 +169,30 @@ function pullRequestJobs(workflow) {
   return jobs.filter(job => jobRunsOnPullRequests(job, jobsByName, new Set(), memo));
 }
 
-function parsePullRequestTypes(workflow) {
+function parsePullRequestBlock(workflow) {
   const lines = workflow.split(/\r?\n/);
   const start = lines.findIndex(line => line === '  pull_request:');
   if (start < 0) return null;
 
-  const types = [];
-  let inTypes = false;
+  const block = [];
   for (let index = start + 1; index < lines.length; index++) {
     const line = lines[index];
     if (line.trim() === '') continue;
     if (/^  \S/.test(line) || /^[^ \t]/.test(line)) break;
+    block.push(line);
+  }
+  return block;
+}
 
-    const inline = line.match(/^    types:\s*(.*)$/);
+function parseYamlStringList(block, key) {
+  const values = [];
+  let inList = false;
+  for (const line of block) {
+    const inline = line.match(new RegExp(`^    ${key}:\\s*(.*)$`));
     if (inline) {
       const rest = inline[1].trim();
       if (!rest) {
-        inTypes = true;
+        inList = true;
         continue;
       }
       if (rest.startsWith('[')) {
@@ -193,13 +200,31 @@ function parsePullRequestTypes(workflow) {
       }
       return [unquote(rest)];
     }
-    if (inTypes) {
+    if (inList) {
       const item = line.match(/^(\s+)-\s+(.+)$/);
       if (!item || item[1].length < 4) break;
-      types.push(unquote(item[2]));
+      values.push(unquote(item[2]));
     }
   }
-  return inTypes ? types : undefined;
+  return inList ? values : undefined;
+}
+
+function parsePullRequestTypes(workflow) {
+  const block = parsePullRequestBlock(workflow);
+  if (block == null) return null;
+  return parseYamlStringList(block, 'types');
+}
+
+function assertPullRequestTargetsRequiredBranches(workflow, name) {
+  const block = parsePullRequestBlock(workflow);
+  assert.notEqual(block, null, `${name} must run on pull_request`);
+  const ignored = parseYamlStringList(block, 'branches-ignore');
+  assert.equal(ignored, undefined, `${name} must not ignore pull request target branches`);
+  const branches = parseYamlStringList(block, 'branches');
+  if (branches === undefined) return;
+  for (const branch of ['main', 'codex/pagelens-*']) {
+    assert.ok(branches.includes(branch), `${name} pull_request branches must include ${branch}`);
+  }
 }
 
 function assertPullRequestRunsOnUpdates(workflow, name) {
@@ -230,15 +255,29 @@ function isFullExtensionSuiteCommand(command) {
 
 function scriptRunsFullExtensionSuite(script) {
   const text = String(script ?? '');
-  if (text.includes('||')) return false;
-  if (/(?:^|[\s;|&])(?:if|then|elif|else|fi|case|esac)\b/.test(text)) return false;
-  if (/\$(?:\{)?CI(?:\})?/.test(text) || /(?:^|[\s;|&])CI=/.test(text)) return false;
+  if (text.includes('||') || text.includes('$')) return false;
+  if (/(?:^|[\s;|&])(?:if|then|elif|else|fi|case|esac|exec|set)\b/.test(text)) return false;
+  if (/(?:^|[\s;|&])(?:\[|test)\b/.test(text)) return false;
+  if (/\bGITHUB_ACTIONS\b|\bCI\b/.test(text)) return false;
 
   for (const command of splitNpmScriptCommands(script)) {
     if (isShellExit(command)) return false;
     if (isFullExtensionSuiteCommand(command)) return true;
   }
   return false;
+}
+
+function assertBundleCheckAfterExtensionTests(jobs) {
+  const bundleCommand = 'git diff --exit-code extension/vendor/agent-loop-mini.mjs';
+  for (const job of jobs) {
+    const bundleAt = job.steps.findIndex(step => step.run === bundleCommand && step.if == null);
+    if (bundleAt < 0) continue;
+    const testAt = job.steps.findIndex(step => step.run === 'npm test' && step.if == null);
+    assert.ok(
+      testAt >= 0 && testAt < bundleAt,
+      'bundle check must run after npm test regenerates the bundle',
+    );
+  }
 }
 
 function jobHasCondition(workflow, jobName) {
@@ -313,8 +352,10 @@ test('the test workflow runs all suites, checks the bundle and audit, and can ru
     assertUnconditionalCommand(jobs, npmCommand);
     assert.equal(scripts?.[script], nodeCommand, `package.json must run the full ${suite} suite`);
   }
+  assertBundleCheckAfterExtensionTests(jobs);
   assert.match(workflow, /^  pull_request:/m, 'test.yml must run on pull_request');
   assertPullRequestRunsOnUpdates(workflow, 'test.yml');
+  assertPullRequestTargetsRequiredBranches(workflow, 'test.yml');
   assert.match(workflow, /^  workflow_dispatch:/m, 'test.yml must support workflow_dispatch');
   assert.equal(jobHasCondition(workflow, 'unit-tests'), false, 'unit-tests must run on pull requests');
 });
