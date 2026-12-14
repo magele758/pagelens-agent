@@ -241,7 +241,7 @@ function createWorld(world = {}) {
         } else if (func.name === "readXhsNoteDetailAndComments") {
           result = detailPayload(arg);
         } else if (func.name === "executeXhsOutreachAction") {
-          result = world.outreach ? world.outreach(arg, state) : { ok: true, sent: arg.mode === "send", prefilled: true, riskSignal: null, warnings: [] };
+          result = world.outreach ? world.outreach(arg, state) : { ok: true, sent: arg.mode === "send", verified: arg.mode === "send", prefilled: true, riskSignal: null, warnings: [] };
         } else {
           throw new Error(`unexpected func ${func.name}`);
         }
@@ -661,6 +661,78 @@ await test("runXhsOutreach: live_send 发送成功后持久化台账并扣减配
   assert.equal(again.blocked, true);
   assert.equal(again.results.every(r => r.status === "skipped_cooldown"), true);
   assert.equal(state.scripts.length, scriptsBefore);
+});
+
+await test("runXhsOutreach: 只回写已核实的发送，CRM 失败不覆盖回执且排队批次不重发", async () => {
+  const { opts, state } = harness({});
+  const storage = chromeStorage();
+  const calls = [];
+  const run = (config) => runXhsOutreach({
+    ...opts, storage, leads: [LEADS[0]], config, confirmLiveSend: true, now: () => NOON,
+    onVerifiedSend: async (data) => {
+      await Promise.resolve();
+      calls.push(data);
+      throw new Error("CRM offline");
+    },
+  });
+  await run({ ...LIVE, executionMode: "dry_run" });
+  await run({ ...LIVE, executionMode: "prefill_only" });
+  assert.equal(calls.length, 0);
+  const dm = { ...LIVE, channel: "dm" };
+  const [sent, retry] = await Promise.all([run(dm), run(dm)]);
+  assert.deepEqual(calls, [{ lead: LEADS[0], channel: "dm", at: NOON }]);
+  assert.equal(sent.summary.sent, 1);
+  assert.equal(sent.ok, true);
+  assert.match(sent.warnings[0], /CRM/);
+  assert.equal(retry.blocked, true);
+  const actions = state.scripts.filter(s => s.name === "executeXhsOutreachAction" && s.arg.mode === "send");
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].arg.targetUserId, LEADS[0].userId);
+  assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY].entries.length, 1);
+});
+
+await test("runXhsOutreach: 只有点击、无回读或丢失回执时停批、冷却，不记成功或触发 CRM", async () => {
+  for (const outreach of [
+    () => ({ ok: true, sent: true }),
+    () => ({ ok: false, sent: false, pending: true }),
+    () => ({ ok: false, sent: false, pending: true, riskSignal: { kind: "throttle" } }),
+    () => { throw new Error("document closed"); },
+  ]) {
+    const { opts, state } = harness({ outreach });
+    const storage = chromeStorage();
+    let calls = 0;
+    const request = {
+      ...opts, storage, leads: LEADS, config: LIVE, confirmLiveSend: true, now: () => NOON,
+      onVerifiedSend: () => { calls += 1; },
+    };
+    const result = await runXhsOutreach(request);
+    assert.equal(result.ok, false);
+    assert.equal(result.summary.sent, 0);
+    assert.equal(result.summary.halted, 2);
+    assert.match(result.error, /待核实/);
+    assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY].entries[0].status, "pending");
+    const again = await runXhsOutreach({ ...request, leads: [LEADS[0]] });
+    assert.equal(again.quotaBefore.daily.used, 0);
+    assert.equal(again.results[0].status, "skipped_cooldown");
+    assert.equal(calls, 0);
+    assert.equal(state.scripts.filter(s => s.name === "executeXhsOutreachAction").length, 1);
+  }
+});
+
+await test("runXhsOutreach: 实发已核实后即使台账写入失败也保留发送结果且只通知一次", async () => {
+  const { opts } = harness({});
+  const storage = chromeStorage();
+  storage.set = async () => { throw new Error("storage full"); };
+  const calls = [];
+  const result = await runXhsOutreach({
+    ...opts, storage, leads: LEADS, config: LIVE, confirmLiveSend: true, now: () => NOON,
+    onVerifiedSend: (event) => calls.push(event),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.summary.sent, 1);
+  assert.equal(result.summary.halted, 1);
+  assert.match(result.warnings[0], /台账/);
+  assert.deepEqual(calls, [{ lead: LEADS[0], channel: "comment_reply", at: NOON }]);
 });
 
 await test("runXhsOutreach: 风控信号立即熔断停机，后续条目不执行", async () => {

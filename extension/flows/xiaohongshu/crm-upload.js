@@ -291,6 +291,44 @@ function coerceIndex(value) {
   return null;
 }
 
+/** 手动和自动导入共用。只绑定有回执的线索，重试记录不能跨线索或网关复用。 */
+export function stampCrmLeads(target, receipt) {
+  const leads = target?.leads;
+  if (!Array.isArray(leads) || !receipt) return;
+  const byIndex = new Map();
+  for (const item of Array.isArray(receipt.items) ? receipt.items : []) {
+    const index = coerceIndex(item?.index);
+    if (index != null) byIndex.set(index, item);
+  }
+  const indices = Array.isArray(receipt.syncedIndices) ? receipt.syncedIndices : byIndex.keys();
+  const crmBaseUrl = normalizeCrmBaseUrl(receipt.baseUrl);
+  const stampedAt = new Date().toISOString();
+  for (const raw of indices) {
+    const index = coerceIndex(raw);
+    const lead = index == null ? null : leads[index];
+    const item = byIndex.get(index);
+    if (!lead || item?.skipped || item?.unconfirmed) continue;
+    if (item?.action && !["created", "updated", "upserted"].includes(item.action)) continue;
+    const userId = String(lead.userId ?? "").trim();
+    const receiptUser = itemUserId(item);
+    if (userId && receiptUser && userId !== receiptUser) continue;
+    const crmLeadId = String(item?.crmLeadId || item?.crm_lead_id || item?.leadId || item?.id || "").trim();
+    const crmTags = [item?.crmTags, item?.tags, receipt.appliedTags, lead.tags].find(Array.isArray);
+    const next = {
+      ...lead, crmBaseUrl, crmSyncedAt: item?.crmSyncedAt || stampedAt,
+      crmTags: parseCategoryTags(crmTags),
+    };
+    if (crmBaseUrl !== normalizeCrmBaseUrl(lead.crmBaseUrl) || (crmLeadId && crmLeadId !== lead.crmLeadId)) {
+      delete next.crmLeadId;
+      delete next.crmPendingOutcomes;
+      delete next.crmLastSentAt;
+      delete next.crmContactProvidedAt;
+    }
+    if (crmLeadId) next.crmLeadId = crmLeadId;
+    leads[index] = next;
+  }
+}
+
 function requestedIndices(selectedIndices) {
   const values = selectedIndices instanceof Set
     ? [...selectedIndices]
@@ -424,9 +462,12 @@ function outreachFor(lead, ledger) {
     return lastAt == null ? null : { status: "sent", channel: null, mode: "live_send", lastAt };
   }
   if (typeof record !== "object" || Array.isArray(record)) return null;
-  const status = cleanShortString(record.status ?? record.lastStatus);
-  const channel = cleanShortString(record.channel ?? record.lastChannel);
-  const mode = cleanShortString(record.mode ?? record.lastMode);
+  // 待核实的发送会保留上次台账的旧字段，不能用旧 sent 和新时间拼出一条实发。
+  if (record.pending || [record.lastStatus, record.status].some(value => cleanShortString(value)?.toLowerCase() === "pending")) return null;
+  const status = cleanShortString(record.lastStatus ?? record.status);
+  const channel = cleanShortString(record.lastChannel ?? record.channel);
+  const mode = cleanShortString(record.lastMode ?? record.mode);
+  if (status?.toLowerCase() === "sent" && ((mode && mode !== "live_send") || record.realTouch === false || record.verified === false)) return null;
   const lastAt = normalizeOutreachLastAt(record.lastAt ?? record.at);
   if (!status && !channel && !mode && lastAt == null) return null;
   return { status, channel, mode, lastAt };
@@ -436,6 +477,10 @@ function leadRecord(lead, ledger) {
   const base = cloneData(lead, {});
   const record = base && typeof base === "object" && !Array.isArray(base) ? base : {};
   delete record.outreach;
+  // 避免重复导入把旧网关地址、线索 ID、待同步事件等本地信息带入请求。
+  for (const key of Object.keys(record)) {
+    if (key.startsWith("crm")) delete record[key];
+  }
   const userId = String(lead?.userId ?? record.userId ?? "").trim();
   if (typeof record.commentTime === "string") {
     const trimmed = record.commentTime.trim();
@@ -826,8 +871,10 @@ export async function uploadXhsLeadsToCrm({
     if (signal?.aborted) return aborted(partialReceipt(parts, meta));
     const requestId = extractRequestId(response, json);
     const requestIdField = requestId ? { requestId } : {};
-    if (status === 401 || status === 403) {
-      return fail("auth_required", withRequestId(textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。"), requestId), {
+    if (status === 401 || status === 403 || Number(json?.code) === -702) {
+      const message = Number(json?.code) === -702 ? "网关登录已失效，请重新登录 ai-agent-node。"
+        : textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。");
+      return fail("auth_required", withRequestId(message, requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,

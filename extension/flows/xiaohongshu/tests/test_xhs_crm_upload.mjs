@@ -23,6 +23,7 @@ import {
   saveCrmBaseUrl,
   saveXhsCrmPrefs,
   selectValuableLeads,
+  stampCrmLeads,
   uploadXhsLeadsToCrm,
 } from "../crm-upload.js";
 
@@ -282,6 +283,64 @@ describe("selectValuableLeads", () => {
     assert.deepEqual(picked.indices, [1]);
     assert.equal(picked.skippedIrrelevant, 1);
     assert.equal(picked.totalCandidates, 3);
+  });
+});
+
+describe("stampCrmLeads", () => {
+  const baseUrl = "https://crm.example/team";
+  const previous = {
+    crmBaseUrl: baseUrl, crmLeadId: "crm-a", crmLastSentAt: 111, crmContactProvidedAt: 222,
+    crmPendingOutcomes: [{ type: "sent", channel: "dm", at: 333 }],
+  };
+
+  test("binds only the confirmed items in a partial receipt and remembers the normalized gateway", () => {
+    const source = report([lead("a"), lead("b"), lead("c"), lead("d")]);
+    stampCrmLeads(source, {
+      ok: false, baseUrl: baseUrl + "/?q=test#hash", syncedIndices: ["0", 1, 2], appliedTags: ["批次"],
+      items: [
+        { index: 1, skipped: true }, { index: 0, leadId: "crm-a", action: "created", tags: ["#已保存"] },
+        { index: 2, crmLeadId: "crm-c", userId: "wrong" }, { index: 3, crmLeadId: "crm-d" },
+      ],
+    });
+    assert.equal(source.leads[0].crmBaseUrl, baseUrl);
+    assert.equal(source.leads[0].crmLeadId, "crm-a");
+    assert.deepEqual(source.leads[0].crmTags, ["已保存"]);
+    assert.ok(Date.parse(source.leads[0].crmSyncedAt));
+    for (const other of source.leads.slice(1)) assert.equal(other.crmSyncedAt, undefined);
+  });
+
+  test("keeps pending outcomes on the same binding, clears them when the lead or gateway changes", () => {
+    const source = report([lead("a", previous)]);
+    stampCrmLeads(source, {
+      baseUrl: baseUrl + "/", appliedTags: ["#批次"],
+      items: [{ index: "0", userId: "a", crm_lead_id: "crm-a", action: "updated" }],
+    });
+    assert.deepEqual(source.leads[0].crmTags, ["批次"]);
+    for (const key of Object.keys(previous)) assert.deepEqual(source.leads[0][key], previous[key]);
+    for (const [gateway, id] of [[baseUrl, "crm-b"], [baseUrl + "2", "crm-a"], [baseUrl + "2", undefined]]) {
+      const changed = report([lead("a", previous)]);
+      stampCrmLeads(changed, { baseUrl: gateway, items: [{ index: 0, crmLeadId: id, action: "created" }] });
+      assert.equal(changed.leads[0].crmBaseUrl, gateway);
+      assert.equal(changed.leads[0].crmLeadId, id);
+      for (const key of ["crmPendingOutcomes", "crmLastSentAt", "crmContactProvidedAt"]) {
+        assert.equal(changed.leads[0][key], undefined);
+      }
+    }
+  });
+
+  test("reimport never sends internal CRM state or a stale sent status for an uncertain or draft action", () => {
+    const leads = ["a", "b", "c", "d"].map(userId => lead(userId, { ...previous, crmTags: ["旧标签"], outreach: { status: "sent" } }));
+    const ledger = { reachedUsers: {
+      a: { status: "sent", lastStatus: "pending", lastAt: 222, lastMode: "live_send" },
+      b: { lastStatus: "sent", lastMode: "dry_run" },
+      c: { status: "sent", mode: "prefill_only" },
+      d: { lastStatus: "sent", lastMode: "live_send", lastChannel: "comment_reply", lastAt: 333 },
+    } };
+    const payload = buildCrmImportPayload({ leads, ledger });
+    for (const item of payload.leads) assert.equal(Object.keys(item).some(key => key.startsWith("crm")), false);
+    for (const item of payload.leads.slice(0, 3)) assert.equal(item.outreach, null);
+    assert.deepEqual(payload.leads[3].outreach, { status: "sent", mode: "live_send", channel: "comment_reply", lastAt: 333 });
+    assert.deepEqual(leads[0].crmPendingOutcomes, previous.crmPendingOutcomes);
   });
 });
 
@@ -574,6 +633,19 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(result.syncedIndices[0], 0);
     assert.equal(result.syncedIndices[count - 1], MAX_CRM_IMPORT_BATCH);
     assert.equal(result.mode, "valuable");
+  });
+
+  test("an HTTP 200 gateway login failure never counts as an upload", async () => {
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => Response.json({ code: -702, msg: "原始登录信息" }),
+    });
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "auth_required");
+    assert.doesNotMatch(result.message, /原始登录信息/);
+    assert.equal(result.syncedIndices?.length || 0, 0);
   });
 
   test("maps 401 and 403 to auth_required and includes the CRM page", async () => {
