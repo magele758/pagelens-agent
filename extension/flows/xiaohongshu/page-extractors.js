@@ -1014,7 +1014,10 @@ export function readXhsNoteDetailAndComments({ expectedUrl, expectedNoteId = "",
   };
 }
 
-export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply", mode = "prefill_only", message = "", targetNickname = "", targetCommentText = "" } = {}) {
+export async function executeXhsOutreachAction({
+  expectedUrl, channel = "comment_reply", mode = "prefill_only", message = "",
+  targetUserId = "", targetRole = "", targetNickname = "", targetCommentText = "",
+} = {}) {
   const preview = String(message ?? "").trim();
   if (!preview) return { ok: false, sent: false, prefilled: false, error: "消息为空，已拒绝写入" };
   if (mode !== "prefill_only" && mode !== "send") {
@@ -1043,10 +1046,12 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
   const textOf = (el) => (el?.textContent || "").replace(/\s+/g, " ").trim();
   const detectRisk = () => {
     const gateNodes = [...document.querySelectorAll(".toast, .red-toast, [role='alert'], [role='dialog'], .login-container, .login-modal, .login-modal-container, .captcha-container, .captcha-modal, .verify, .mask, .risk-tip")].filter(isVisible);
-    const shortTexts = [...document.querySelectorAll("body *")]
-      .filter(el => isVisible(el) && !el.closest(".note-item, .comment-item, .parent-comment, #detail-title, #detail-desc, .note-content, .like-wrapper, .collect-wrapper, .chat-wrapper"))
-      .map(ownText)
-      .filter(text => text && text.length <= 48);
+    const shortTexts = [];
+    for (const el of document.querySelectorAll("body *")) {
+      const text = ownText(el);
+      if (!text || text.length > 48 || el.closest(".note-item, .comment-item, .parent-comment, #detail-title, #detail-desc, .note-content, .like-wrapper, .collect-wrapper, .chat-wrapper")) continue;
+      if (isVisible(el)) shortTexts.push(text);
+    }
     const gateBlob = gateNodes.map(el => (el.textContent || "").replace(/\s+/g, " ").trim()).join("\n");
     const blob = `${shortTexts.join("\n")}\n${gateBlob}`;
     const captchaNode = [...document.querySelectorAll("iframe, .captcha-container, .captcha-modal, #captcha, [class*='captcha']")].find(el => {
@@ -1082,8 +1087,8 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
         if (left && right && left !== right) return false;
         return true;
       }
-      const id = noteIdFromHref(target.href);
-      return Boolean(id && id === noteIdFromHref(actual.href));
+      const id = noteIdFromHref(target.pathname);
+      return Boolean(id && id === noteIdFromHref(actual.pathname));
     } catch {
       return false;
     }
@@ -1092,39 +1097,109 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
   if (!samePage(expectedUrl, url)) {
     return { ok: false, sent: false, prefilled: false, error: "当前页面与预期地址不一致，已拒绝操作", mode, channel: normalizedChannel, url, riskSignal: detectRisk(), messagePreview: preview };
   }
-  const existingRisk = detectRisk();
-  if (existingRisk) {
-    return { ok: false, sent: false, prefilled: false, error: existingRisk.reason, mode, channel: normalizedChannel, url, riskSignal: existingRisk, messagePreview: preview };
-  }
-  const warnings = [];
-  let replyClicked = false;
-  if (normalizedChannel === "comment_reply" && (targetNickname || targetCommentText)) {
-    const items = [...document.querySelectorAll(".comment-item, .parent-comment")];
-    const hit = items.find(el => {
-      const blob = el.textContent || "";
-      if (targetNickname && !blob.includes(targetNickname)) return false;
-      if (targetCommentText && !blob.includes(targetCommentText)) return false;
-      return true;
-    });
-    const reply = hit && [...hit.querySelectorAll("button, [role='button'], .reply, [class*='reply']")].find(el => (el.textContent || "").includes("回复"));
-    if (reply) {
-      reply.click();
-      replyClicked = true;
-    } else warnings.push("未定位到目标评论的回复按钮，已写入默认评论框");
-  }
-  const findBox = (selectors) => {
-    for (const selector of selectors) {
-      const found = [...document.querySelectorAll(selector)].find(isVisible);
-      if (found) return found;
-    }
-    return null;
+  const receipt = {
+    ok: false, mode, channel: normalizedChannel, url, messagePreview: preview,
+    sent: false, prefilled: false, riskSignal: null, warnings: [], replyClicked: false,
   };
-  const input = normalizedChannel === "dm"
-    ? findBox([".chat-input textarea", ".chat-input [contenteditable='true']", ".message-input textarea", ".message-input [contenteditable='true']", ".dm-input textarea", ".dm-input [contenteditable='true']", "textarea[placeholder*='消息']", "textarea[placeholder*='私信']", "textarea", "[contenteditable='true']"])
-    : findBox(["#content-textarea", "textarea[placeholder*='评论']", ".comment-input textarea", ".comment-input [contenteditable='true']", ".comment-input", ".input-box [contenteditable='true']", "[contenteditable='true']"]);
-  if (!input) {
-    return { ok: false, sent: false, prefilled: false, error: normalizedChannel === "dm" ? "未找到私信输入框" : "未找到评论输入框", mode, channel: normalizedChannel, url, riskSignal: null, messagePreview: preview, warnings, replyClicked };
+  const fail = (error, riskSignal = null) => ({ ...receipt, error, riskSignal });
+  const existingRisk = detectRisk();
+  if (existingRisk) return fail(existingRisk.reason, existingRisk);
+  const dm = normalizedChannel === "dm";
+  const profileId = (href) => {
+    if (!href) return "";
+    const profile = new URL(href, url);
+    return profile.origin === view.location.origin ? profile.pathname.match(/^\/user\/profile\/([a-zA-Z0-9]+)\/?$/u)?.[1] || "" : "";
+  };
+  const userOf = (el) => profileId(el?.querySelector("a[href*='/user/profile/']")?.href);
+  const current = () => samePage(expectedUrl || url, pageUrl());
+  const isReply = !dm && (targetRole === "commenter" || targetNickname || targetCommentText);
+  let replyTarget;
+  if (isReply) {
+    const matches = [...document.querySelectorAll(".comment-item")].filter(item =>
+      (!targetUserId || userOf(item) === targetUserId)
+      && (!targetNickname || textOf(item.querySelector(".author .name, a.name, .name, .username")) === targetNickname)
+      && (!targetCommentText || textOf(item.querySelector(".content, .comment-text, .note-text")).includes(targetCommentText))
+      && isVisible(item));
+    if (matches.length !== 1) return fail("未唯一定位目标评论，已停止写入");
+    replyTarget = matches[0];
+    const reply = [...replyTarget.querySelectorAll("button, [role='button'], .reply, [class*='reply']")]
+      .find(el => isVisible(el) && !el.disabled && /^回复(?:\s*\d+)?$/u.test(textOf(el)));
+    if (!reply) return fail("未定位到目标评论的回复按钮，已停止写入");
+    reply.click();
+    await Promise.resolve();
+    receipt.replyClicked = true;
+  } else if (!dm && targetUserId && userOf(document.querySelector(".author-container, .author-wrapper")) !== targetUserId) {
+    return fail("笔记作者与目标用户不一致，已停止写入");
   }
+
+  // 不回退到任意可编辑区域，尤其不能把私信写到公开评论框。
+  const selectors = dm
+    ? ".chat-input textarea, .chat-input [contenteditable='true'], .message-input textarea, .message-input [contenteditable='true'], .dm-input textarea, .dm-input [contenteditable='true'], textarea[placeholder*='消息'], textarea[placeholder*='私信']"
+    : "#content-textarea, textarea[placeholder*='评论'], .comment-input textarea, .comment-input [contenteditable='true'], .input-box [contenteditable='true']";
+  const pause = (ms) => new Promise(resolve => view.setTimeout(resolve, ms));
+  const chatScope = "[data-peer-id], .chat-panel, .chat-container, .chat-window, .message-panel";
+  const findBoxes = () => [...document.querySelectorAll(selectors)].filter(el => isVisible(el) && !el.disabled && !el.readOnly
+    && el.matches("textarea, [contenteditable='true']"));
+  let boxes = findBoxes();
+  if (dm && mode === "prefill_only" && !boxes.length) {
+    // 只在已核对的目标主页打开一次会话。已有会话即使输入框尚未加载也不可切换。
+    const activeChat = [...document.querySelectorAll(chatScope + ", .chat-input, .message-input, .dm-input, " + selectors)].some(isVisible);
+    if (activeChat || !targetUserId || profileId(expectedUrl) !== targetUserId || profileId(url) !== targetUserId
+      || !["https://www.xiaohongshu.com", "https://xiaohongshu.com"].includes(view.location.origin)) {
+      return fail("已有会话或无法确认目标主页，未打开私信");
+    }
+    const header = ".profile-header, .user-header, .user-page .user-info, .user-page > .user";
+    const openers = [...document.querySelectorAll("button")].filter(el =>
+      el.closest(header) && !el.closest("a, form, [inert], .note-item, .comment-item, [role='dialog'], [aria-disabled='true']")
+      && !el.form && !el.hasAttribute("form") && !el.matches(":disabled, [type='submit'], [type='reset']")
+      && isVisible(el) && textOf(el) === "私信" && (!el.hasAttribute("aria-label") || el.getAttribute("aria-label") === "私信"));
+    if (openers.length !== 1) return fail("未找到唯一可用的主页私信按钮");
+    const opener = openers[0];
+    const owner = opener.closest("[data-user-id], [data-profile-id]")?.dataset;
+    const links = [...opener.closest(header).querySelectorAll("a[href*='/user/profile/']")];
+    if ([owner?.userId, owner?.profileId, ...links.map(a => profileId(a.href))].some(id => id && id !== targetUserId)) {
+      return fail("主页用户与目标不一致");
+    }
+    opener.click();
+    let previous;
+    for (let attempt = 0; attempt < 10; attempt += 1) {
+      await pause(150);
+      if (!current()) return fail("私信打开后页面发生变化，已停止写入");
+      const risk = detectRisk();
+      if (risk) return fail(risk.reason, risk);
+      const next = findBoxes();
+      if (next.length > 1) return fail("有多个私信输入框，已停止写入");
+      if (next.length && next[0] === previous) {
+        boxes = next;
+        break;
+      }
+      previous = next[0];
+    }
+  }
+  if (boxes.length !== 1) return fail(dm ? "未找到唯一可用的私信输入框" : "未找到唯一可用的评论输入框");
+  const input = boxes[0];
+  const scope = dm ? input.closest(chatScope)
+    : input.closest("#noteContainer, .note-container") || document;
+  const idOf = (row) => row.getAttribute(dm ? "data-message-id" : "data-comment-id") || row.id;
+  const matchesTarget = ({ afterClick = false } = {}) => {
+    if (!current() || !input.isConnected || !isVisible(input)) return false;
+    if (replyTarget) {
+      if (!replyTarget.isConnected || (targetUserId && userOf(replyTarget) !== targetUserId)) return false;
+      if (afterClick) return true;
+      // 回复按钮可能失效或只打开更多评论，不能把定向回复写进默认编辑框。
+      const replyId = input.closest("[data-reply-to-id]")?.getAttribute("data-reply-to-id");
+      if (replyId) return replyId === idOf(replyTarget);
+      const hint = input.getAttribute("placeholder") || input.getAttribute("data-placeholder") || "";
+      return Boolean(targetNickname && hint.startsWith("回复") && hint.replace(/^回复\s*@?/u, "").replace(/[：:… .]+$/u, "") === targetNickname);
+    }
+    if (!dm) return true;
+    const peer = profileId(pageUrl());
+    const identifiers = [scope?.getAttribute("data-peer-id"), userOf(scope?.querySelector(".chat-header, .message-header"))].filter(Boolean);
+    return Boolean(peer && (!targetUserId || peer === targetUserId) && identifiers.length && identifiers.every(id => id === peer));
+  };
+  const readBox = () => (input.value ?? input.textContent ?? "").trim();
+  if (!matchesTarget()) return fail("无法确认当前会话或页面与目标用户一致，已停止写入");
+  if (readBox() && readBox() !== preview) return fail("输入框已有其他草稿，已保留原文");
   const writeBox = (el, value) => {
     el.focus?.();
     const editable = Boolean(el.isContentEditable || el.getAttribute?.("contenteditable") === "true");
@@ -1145,21 +1220,56 @@ export function executeXhsOutreachAction({ expectedUrl, channel = "comment_reply
     try { el.dispatchEvent(new view.Event("change", { bubbles: true })); } catch { /* ignore */ }
   };
   writeBox(input, preview);
-  if (mode === "prefill_only") {
-    return { ok: true, mode: "prefill_only", sent: false, prefilled: true, messagePreview: preview, channel: normalizedChannel, url, riskSignal: null, warnings, replyClicked };
+  if (mode === "prefill_only") await pause(100);
+  const writeRisk = detectRisk();
+  if (writeRisk) return fail(writeRisk.reason, writeRisk);
+  if (!matchesTarget() || readBox() !== preview) return fail("预填后目标或内容不一致，已停止");
+  receipt.prefilled = true;
+  if (mode === "prefill_only") return { ...receipt, ok: true };
+
+  const root = input.closest(".chat-input, .message-input, .dm-input, .input-box, .comment-input, .engage-bar, form");
+  const buttons = [...(root?.querySelectorAll("button, [role='button'], .submit, .send-btn") || [])]
+    .filter(el => isVisible(el) && !el.disabled && el.getAttribute("aria-disabled") !== "true"
+      && /^(发送|发表|send)$/iu.test((textOf(el) || el.getAttribute("aria-label") || "").replace(/\s+/g, "")));
+  if (buttons.length !== 1) return fail("未找到发送按钮或有多个可用按钮");
+
+  // 同一会话内必须新增有独立 ID 的本方消息，并连续两次读到相同证据。
+  // 不把点击、输入框清空、已有同文或对方的消息单独当成成功。
+  const self = [...document.querySelectorAll(".side-bar a[href*='/user/profile/'], .header-container a[href*='/user/profile/']")]
+    .find(a => /^(我|我的)$/u.test(textOf(a)));
+  const selfId = profileId(self?.href);
+  const rows = () => [...scope.querySelectorAll(dm ? "[data-message-id]" : ".comment-item")];
+  const prior = new Set(rows().map(idOf));
+  const evidence = (row) => {
+    if (!idOf(row) || prior.has(idOf(row)) || !isVisible(row)) return false;
+    const body = row.querySelector(dm ? ".message-content, .message-text, .content" : ".content, .comment-text, .note-text");
+    if (!isVisible(body) || textOf(body) !== preview.replace(/\s+/g, " ")) return false;
+    const invalid = ".failed, .sending, .pending, .send-failed, [aria-busy='true'], [data-status='failed'], [data-status='pending'], [data-status='sending']";
+    if (row.matches(invalid) || row.querySelector(invalid) || /发送失败|发送中|重新发送/u.test(textOf(row))) return false;
+    const state = row.getAttribute("data-status");
+    if (state && !/^(sent|delivered|read|success|published)$/iu.test(state)) return false;
+    if (!row.matches(".self, .is-self, .outgoing, [data-self='true']") && !(selfId && selfId === userOf(row))) return false;
+    if (replyTarget) {
+      const replyId = idOf(replyTarget);
+      const thread = replyTarget.closest(".parent-comment");
+      const recipient = row.getAttribute("data-reply-to-id");
+      if (recipient ? recipient !== replyId : !thread?.contains(row)) return false;
+    }
+    return true;
+  };
+  buttons[0].click();
+  const immediateRisk = detectRisk();
+  if (immediateRisk) return { ...fail(immediateRisk.reason, immediateRisk), pending: true };
+  let seen = "";
+  for (let attempt = 0; attempt < 12; attempt += 1) {
+    await pause(250);
+    const risk = detectRisk();
+    if (risk) return { ...fail(risk.reason, risk), pending: true };
+    if (!matchesTarget({ afterClick: true })) break;
+    const match = !readBox() && rows().find(evidence);
+    const id = match && idOf(match);
+    if (id && id === seen) return { ...receipt, ok: true, sent: true, verified: true };
+    seen = id;
   }
-  const root = input.closest?.(".chat-input, .input-box, .comment-input, .engage-bar, .interactions, form") || document;
-  let sendButton = [...root.querySelectorAll("button, [role='button'], .submit, .send-btn")].find(el => isVisible(el) && /^(发送|发表|send)$/iu.test(textOf(el).replace(/\s+/g, "") || (el.getAttribute("aria-label") || "").replace(/\s+/g, "")));
-  if (!sendButton) {
-    sendButton = [...document.querySelectorAll("button, [role='button'], .submit, .send-btn")].find(el => isVisible(el) && /^(发送|发表|send)$/iu.test(textOf(el).replace(/\s+/g, "") || (el.getAttribute("aria-label") || "")));
-  }
-  if (!sendButton) {
-    return { ok: false, mode: "send", sent: false, prefilled: true, error: "未找到发送按钮", messagePreview: preview, channel: normalizedChannel, url, riskSignal: null, warnings, replyClicked };
-  }
-  sendButton.click();
-  const riskSignal = detectRisk();
-  if (riskSignal) {
-    return { ok: false, mode: "send", sent: false, prefilled: true, riskSignal, messagePreview: preview, channel: normalizedChannel, url, error: riskSignal.reason, warnings, replyClicked };
-  }
-  return { ok: true, mode: "send", sent: true, prefilled: true, riskSignal: null, messagePreview: preview, channel: normalizedChannel, url, warnings, replyClicked };
+  return { ...fail("发送结果待核实，请先查看原会话，勿重复发送"), pending: true };
 }

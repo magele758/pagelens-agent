@@ -34,6 +34,8 @@ const DECISION_MESSAGES = Object.freeze({
   deny_shell_too_new: "当前 ZIP 壳版本过新，没有匹配的工作流。",
   deny_flow_disabled: "此工作流已停用。",
   none: "没有可用的工作流版本。",
+  gateway_error: "公司网关未能确认工作流权限，请稍后重试。",
+  missing_decision: "网关未返回当前工作流的执行决定，请同步最新工作流后重试。",
   revoked: "该版本已被撤回。",
   offline: "网络不可用，本次操作已停止。",
   missing_scope: "缺少设备或账号槽位。",
@@ -253,6 +255,10 @@ function isTransportFailure(error) {
   return Number(error.status) >= 500;
 }
 
+function gatewayRejected(body) {
+  return body?.ok === false || body?.success === false || Boolean(body?.error) || /^-\d+$/.test(textOf(body?.code));
+}
+
 function payloadMaterial(json) {
   if (typeof json.payload_canonical_json === "string") return json.payload_canonical_json;
   if (typeof json.payloadCanonicalJson === "string") return json.payloadCanonicalJson;
@@ -265,7 +271,9 @@ function selectFlow(json, flowId) {
   if (Array.isArray(json.flows)) {
     return json.flows.find((item) => flowIdOf(item) === flowId) || null;
   }
-  if (json.decision || json.release || flowIdOf(json)) return json;
+  const returnedId = flowIdOf(json);
+  if (returnedId && returnedId !== flowId) return null;
+  if (json.decision || json.release || returnedId) return json;
   return null;
 }
 
@@ -379,6 +387,10 @@ export function createFlowReleaseClient(options = {}) {
       }
     }
     const payload = parsed ? unwrapBody(json) : null;
+    // 公司网关也可能用 HTTP 200 表示登录失效，不可按断网复用缓存。
+    if (AUTH_GATE_ROUTES.has(route) && response.ok && [json, payload].some(body => textOf(body?.code) === "-702")) {
+      throw authRequiredError(response.status);
+    }
     if (AUTH_GATE_ROUTES.has(route) && (response.status === 401 || response.status === 403)) {
       if (!parsed || !isBusinessDecisionDenial(payload)) throw authRequiredError(response.status);
     }
@@ -393,6 +405,8 @@ export function createFlowReleaseClient(options = {}) {
         status,
       });
     }
+    // 外层错误不能被 data 中的成功标记覆盖。保留服务端明确拒绝、撤回和升级信息。
+    if (route === ROUTES.resolve && gatewayRejected(json)) return { ...payload, ok: false };
     return payload;
   }
 
@@ -643,9 +657,12 @@ export function createFlowReleaseClient(options = {}) {
       const shellUpdate = normalizeShellUpdate(field(json, "shellUpdate", "shell_update"), shell, config.baseUrl);
       const flow = selectFlow(json, requestedFlow);
       const revokedSha256 = await rememberRevocations(json, flow);
-      if (!flow) return denial("none", DECISION_MESSAGES.none, { shellUpdate, upgradeRequired: upgradeRequiredFor("none", shellUpdate) });
-
-      const decision = textOf(field(flow, "decision")) || "none";
+      const decision = textOf(field(flow, "decision"));
+      const gatewayError = gatewayRejected(json);
+      if (!decision || (gatewayError && decision === "allow")) {
+        const code = gatewayError ? "gateway_error" : "missing_decision";
+        return denial(code, DECISION_MESSAGES[code], { shellUpdate, upgradeRequired: upgradeRequiredFor(code, shellUpdate) });
+      }
       const release = releaseOf(flow);
       const channel = textOf(field(release, "channel") || known.channel || config.channel) || "prod";
       if (shellUpdate?.required === true && decision === "allow") {

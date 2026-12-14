@@ -22,6 +22,7 @@ import {
   parseCategoryTags,
   resolveXhsBatchTags,
   resolveXhsLeadTags,
+  stampCrmLeads,
   uploadXhsLeadsToCrm,
 } from "./crm-upload.js";
 import {
@@ -31,6 +32,7 @@ import {
   readXhsSearchAndTopics,
 } from "./page-extractors.js";
 import {
+  XHS_OUTREACH_TIERS,
   loadOutreachLedger,
   normalizeOutreachConfig,
   planOutreachBatch,
@@ -198,7 +200,7 @@ async function guarded(ctx, fn) {
   }
 }
 
-async function runInTab(ctx, func, args) {
+async function runInTab(ctx, func, args, { keepReceipt = false } = {}) {
   ctx.signal?.throwIfAborted();
   const api = ctx.scripting || globalThis.chrome?.scripting;
   const tabId = ctx.tab?.id;
@@ -206,7 +208,7 @@ async function runInTab(ctx, func, args) {
     throw new Error("无法读取小红书页面：缺少标签页或脚本注入能力。");
   }
   const out = await api.executeScript({ target: { tabId }, func, args: [args] });
-  ctx.signal?.throwIfAborted();
+  if (!keepReceipt) ctx.signal?.throwIfAborted();
   const result = Array.isArray(out) ? out[0]?.result : out?.result;
   if (!result || typeof result !== "object") throw new Error("小红书页面没有返回数据，请刷新页面后重试。");
   return result;
@@ -465,42 +467,6 @@ function applyDiscoveryTags(report, categoryTags, autoTagKeywords) {
     }),
   }));
   return report;
-}
-
-function crmLeadIndex(value) {
-  if (typeof value === "number" && Number.isInteger(value) && value >= 0) return value;
-  if (typeof value === "string" && /^(0|[1-9]\d*)$/.test(value)) return Number(value);
-  return null;
-}
-
-function stampCrmLeads(report, receipt) {
-  const leads = report?.leads;
-  if (!Array.isArray(leads) || !receipt || typeof receipt !== "object") return;
-  const stampedAt = new Date().toISOString();
-  const items = Array.isArray(receipt.items) ? receipt.items : [];
-  const itemByIndex = new Map();
-  for (const item of items) {
-    const index = crmLeadIndex(item?.index);
-    if (index == null) continue;
-    itemByIndex.set(index, item);
-  }
-  const indices = Array.isArray(receipt.syncedIndices) ? receipt.syncedIndices : [];
-  for (const raw of indices) {
-    const index = crmLeadIndex(raw);
-    const lead = index == null ? null : leads[index];
-    const item = index == null ? null : itemByIndex.get(index);
-    if (!lead || typeof lead !== "object" || item?.skipped) continue;
-    const crmLeadId = String(item?.crmLeadId || item?.crm_lead_id || item?.leadId || item?.id || "").trim();
-    const explicitTags = Array.isArray(item?.crmTags) ? item.crmTags : Array.isArray(item?.tags) ? item.tags : null;
-    const crmTags = explicitTags !== null
-      ? parseCategoryTags(explicitTags)
-      : (Array.isArray(receipt.appliedTags)
-          ? parseCategoryTags(receipt.appliedTags)
-          : (Array.isArray(lead.tags) ? lead.tags.slice() : []));
-    const next = { ...lead, crmSyncedAt: item?.crmSyncedAt || stampedAt, crmTags };
-    if (crmLeadId) next.crmLeadId = crmLeadId;
-    leads[index] = next;
-  }
 }
 
 function crmAutoUploadWarning(receipt) {
@@ -1077,7 +1043,7 @@ function baseResult(item, extra = {}) {
 }
 
 export async function runXhsOutreach({
-  tab, leads = [], config = {}, confirmLiveSend = false, signal, onProgress, pacer, storage,
+  tab, leads = [], config = {}, confirmLiveSend = false, signal, onProgress, onVerifiedSend, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random, now = () => Date.now(),
 } = {}) {
   const normalized = normalizeOutreachConfig(config);
@@ -1089,47 +1055,50 @@ export async function runXhsOutreach({
   const emit = (payload) => {
     try { onProgress?.(payload); } catch { /* ignore */ }
   };
-  const ledger = await loadOutreachLedger(storage);
-  const plan = planOutreachBatch({ leads, config: normalized, ledger, now: now(), random });
+  // 先进入串行区再读取台账，避免排队的批次使用上一次发送前的配额和冷却信息。
+  return dryRun ? execute() : withXhsLock(signal, execute);
 
-  const receipt = {
-    ok: true,
-    platform: "xiaohongshu",
-    mode: dryRun ? "dry_run" : normalized.executionMode,
-    channel: normalized.channel,
-    realSendEnabled: normalized.realSendEnabled,
-    executed: false,
-    blockedAllReason: plan.blockedAllReason || "",
-    quotaBefore: plan.quotaBefore,
-    plan,
-    results: [],
-    summary: {},
-    warnings: [],
-    riskSignal: null,
-  };
+  async function execute() {
+    const ledger = await loadOutreachLedger(storage);
+    const plan = planOutreachBatch({ leads, config: normalized, ledger, now: now(), random });
 
-  // 最高优先级门禁：默认/演练模式绝不触碰标签页与脚本注入，也不消耗真实配额。
-  if (dryRun) {
-    receipt.results = plan.items.map(item => baseResult(item, {
-      status: item.status === "scheduled" ? "dry_run_ready" : item.status,
-    }));
-    receipt.summary = summarizeResults(receipt.results);
-    emit({ stage: "done", message: `演练完成：${receipt.summary.dryRunReady} 条可发送，未执行任何真实写入`, current: receipt.results.length, total: receipt.results.length });
-    return receipt;
-  }
+    const receipt = {
+      ok: true,
+      platform: "xiaohongshu",
+      mode: dryRun ? "dry_run" : normalized.executionMode,
+      channel: normalized.channel,
+      realSendEnabled: normalized.realSendEnabled,
+      executed: false,
+      blockedAllReason: plan.blockedAllReason || "",
+      quotaBefore: plan.quotaBefore,
+      plan,
+      results: [],
+      summary: {},
+      warnings: [],
+      riskSignal: null,
+    };
 
-  if (plan.blockedAllReason) {
-    receipt.ok = false;
-    receipt.blocked = true;
-    receipt.results = plan.items.map(item => baseResult(item));
-    receipt.summary = summarizeResults(receipt.results);
-    receipt.warnings.push(`已拦截，未执行发送：${plan.blockedAllReason}`);
-    emit({ stage: "blocked", message: receipt.warnings[0], current: 0, total: plan.items.length });
-    return receipt;
-  }
+    // 最高优先级门禁：默认/演练模式绝不触碰标签页与脚本注入，也不消耗真实配额。
+    if (dryRun) {
+      receipt.results = plan.items.map(item => baseResult(item, {
+        status: item.status === "scheduled" ? "dry_run_ready" : item.status,
+      }));
+      receipt.summary = summarizeResults(receipt.results);
+      emit({ stage: "done", message: `演练完成：${receipt.summary.dryRunReady} 条可发送，未执行任何真实写入`, current: receipt.results.length, total: receipt.results.length });
+      return receipt;
+    }
 
-  const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
-  return withXhsLock(signal, async () => {
+    if (plan.blockedAllReason) {
+      receipt.ok = false;
+      receipt.blocked = true;
+      receipt.results = plan.items.map(item => baseResult(item));
+      receipt.summary = summarizeResults(receipt.results);
+      receipt.warnings.push(`已拦截，未执行发送：${plan.blockedAllReason}`);
+      emit({ stage: "blocked", message: receipt.warnings[0], current: 0, total: plan.items.length });
+      return receipt;
+    }
+
+    const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
     const denied = await checkPermission(ctx);
     if (denied) {
       receipt.ok = false;
@@ -1164,9 +1133,9 @@ export async function runXhsOutreach({
         if (wait > 0) await ctx.sleep(wait * 1000);
         const channel = item.channel;
         const target = outreachTargetOf(item.lead, channel);
-        if (!target) {
+        if (!target || !item.userId) {
           failures += 1;
-          receipt.results.push(baseResult(item, { status: "failed", error: "缺少可打开的目标页面链接。" }));
+          receipt.results.push(baseResult(item, { status: "failed", error: "缺少目标用户 ID 或页面链接。" }));
           continue;
         }
         emit({ stage: "outreach", message: `触达 ${done + 1}/${scheduled.length}：${item.lead?.nickname || item.userId}`, current: done + 1, total: scheduled.length });
@@ -1176,33 +1145,76 @@ export async function runXhsOutreach({
         const excerpt = item.lead?.role === "commenter"
           ? String(item.lead?.commentExcerpt || "").replace(/[….]+$/u, "").slice(0, 30)
           : "";
+        const live = actionMode === "send";
         const result = await guarded(ctx, () => runInTab(ctx, executeXhsOutreachAction, {
           expectedUrl: target,
           channel,
           mode: actionMode,
           message: item.message,
+          targetUserId: item.userId,
+          targetRole: item.lead?.role || "",
           targetNickname: channel === "comment_reply" && item.lead?.role === "commenter" ? String(item.lead?.nickname || "") : "",
           targetCommentText: excerpt,
+        }, { keepReceipt: live }).catch(error => {
+          // 实发注入后页面关闭或切换，无法据此断言没有发送。
+          if (!live || error?.name === "AbortError") throw error;
+          return { pending: true };
         }));
-        if (result.riskSignal) await haltOn(ctx, result.riskSignal);
+        if (result.riskSignal && !(live && result.pending)) await haltOn(ctx, result.riskSignal);
         done += 1;
-        if (result.ok && (actionMode === "prefill_only" ? result.prefilled : result.sent)) {
-          failures = 0;
-          const sent = actionMode === "send" && result.sent === true;
-          if (sent) {
-            workingLedger = recordOutreachAttempt(workingLedger, {
-              userId: item.userId,
-              channel,
-              mode: "live_send",
-              status: "sent",
-              text: item.message,
-              at: now(),
-              templateIndex: item.templateIndex,
-              noteId: item.lead?.sourceNoteId || null,
-            });
-            await saveOutreachLedger(workingLedger, storage);
+        const sent = live && !result.pending && result.ok === true && result.sent === true && result.verified === true;
+        const pending = live && !sent && (result.pending || result.sent);
+        if (sent || pending) {
+          const at = Math.trunc(now());
+          workingLedger = recordOutreachAttempt(workingLedger, {
+            userId: item.userId,
+            channel,
+            mode: "live_send",
+            status: sent ? "sent" : "pending",
+            text: item.message,
+            at,
+            templateIndex: item.templateIndex,
+            noteId: item.lead?.sourceNoteId || null,
+          });
+          if (pending) {
+            // 保留冷却时间，既不算成功，也不让下个批次立即补发。
+            workingLedger.reachedUsers[item.userId] = {
+              ...workingLedger.reachedUsers[item.userId],
+              lastAt: at, lastMode: "live_send", lastStatus: "pending",
+              cooldownUntil: at + XHS_OUTREACH_TIERS[normalized.tier].userCooldownDays * 86_400_000,
+            };
+            receipt.ok = false;
+            receipt.error = "发送结果待核实，已暂停本批次。请查看原会话，勿重复发送。";
+            receipt.warnings.push(receipt.error);
+            haltRisk = result.riskSignal || { kind: "error", reason: receipt.error };
+            if (result.riskSignal) {
+              receipt.riskSignal = result.riskSignal;
+              receipt.warnings.push(riskMessage(result.riskSignal));
+              await reportRisk(ctx, result.riskSignal);
+            }
           }
-          receipt.results.push(baseResult(item, { status: sent ? "sent" : "prefilled", url: target, warnings: result.warnings || [] }));
+          try {
+            await saveOutreachLedger(workingLedger, storage);
+          } catch {
+            receipt.ok = false;
+            receipt.warnings.push("触达台账保存失败，已停止后续操作，请勿重复发送。");
+            haltRisk = { kind: "error", reason: receipt.warnings.at(-1) };
+          }
+          if (sent && onVerifiedSend) {
+            try {
+              await onVerifiedSend({ lead: item.lead, channel, at });
+            } catch {
+              receipt.warnings.push("消息已发送，CRM 状态同步失败，请仅重试同步。");
+            }
+          }
+          failures = 0;
+          receipt.results.push(baseResult(item, {
+            status: sent ? "sent" : "halted", url: target, warnings: result.warnings || [],
+            ...(pending ? { pending: true, error: receipt.error } : {}),
+          }));
+        } else if (!live && result.ok && result.prefilled && !result.sent) {
+          failures = 0;
+          receipt.results.push(baseResult(item, { status: "prefilled", url: target, warnings: result.warnings || [] }));
         } else {
           failures += 1;
           receipt.results.push(baseResult(item, { status: "failed", url: target, error: result.error || "页面操作未成功" }));
@@ -1228,7 +1240,7 @@ export async function runXhsOutreach({
       }
     }
     receipt.summary = summarizeResults(receipt.results);
-    emit({ stage: receipt.riskSignal ? "halted" : "done", message: receipt.riskSignal ? receipt.warnings.at(-1) : `触达完成：成功 ${receipt.summary.sent + receipt.summary.prefilled} 条`, current: done, total: scheduled.length });
+    emit({ stage: haltRisk ? "halted" : "done", message: haltRisk ? receipt.warnings.at(-1) : `触达完成：成功 ${receipt.summary.sent + receipt.summary.prefilled} 条`, current: done, total: scheduled.length });
     return receipt;
-  });
+  }
 }

@@ -1538,3 +1538,140 @@ test("closing the panel dialog while collection or CRM upload finishes still emi
   assert.equal(reports[1].detail.kind, "crm_upload");
   assert.equal(reports[1].detail.crmUpload.requestId, "req-closed-dialog");
 });
+
+const outcomeBase = "https://crm.example.test/node";
+function outcomeReport() {
+  const value = structuredClone(report);
+  Object.assign(value.leads[0], {
+    crmSyncedAt: "2026-06-01T12:00:00Z", crmBaseUrl: outcomeBase,
+    crmLeadId: "02c27530-6255-4d73-8751-24da488ab080",
+  });
+  return value;
+}
+
+test("only verified live events on the selected imported lead sync, with a durable CRM-only retry", async t => {
+  const { byId, change } = mount(t);
+  let saved = outcomeReport();
+  const requests = [];
+  const attempts = [];
+  const at = 1797214400789;
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => structuredClone(saved), saveReport: async r => { saved = structuredClone(r); },
+    loadLedger: async () => createEmptyLedger(), loadCrmBaseUrl: async () => outcomeBase,
+    ensureCrmPermission: async () => ({ ok: true }),
+    syncCrmOutcome: async request => {
+      attempts.push(request);
+      return { ok: attempts.length > 1 };
+    },
+    runOutreach: async request => {
+      requests.push(request);
+      const mode = request.config.executionMode;
+      if (mode === "live_send") {
+        const lead = request.leads[0];
+        await request.onVerifiedSend({ lead: { ...lead, userId: "another" }, channel: "dm", at });
+        await request.onVerifiedSend({ lead, channel: "comment_reply", at });
+        try { await request.onVerifiedSend({ lead, channel: "dm", at }); } catch { /* 模拟运行层捕获回写失败 */ }
+      }
+      return { ok: true, mode, summary: { sent: Number(mode === "live_send") }, results: [] };
+    },
+  });
+  await open();
+  byId("lead-select-0").click();
+  change("channel", "dm");
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /演练计划/u));
+  byId("real-send-toggle").click();
+  byId("live-confirm").click();
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预填回执/u));
+  assert.deepEqual(requests.map(r => r.onVerifiedSend), [undefined, undefined]);
+  assert.equal(attempts.length, 0);
+  change("exec-mode", "live_send");
+  byId("live-confirm").click();
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /已发送 1 条/u));
+  const event = { type: "sent", channel: "dm", at };
+  assert.deepEqual(saved.leads[0].crmPendingOutcomes, [event]);
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(attempts[0].lead, { crmBaseUrl: outcomeBase, userId: leads[0].userId, crmLeadId: saved.leads[0].crmLeadId });
+  assert.equal(saved.leads[1].crmLastSentAt, undefined);
+  byId("close").click();
+  await open();
+  assert.match(byId("lead-list").textContent, /已发送 · CRM 待同步/u);
+  byId("crm-retry-0").click();
+  await t.waitFor(() => assert.match(byId("lead-list").textContent, /已发送 · CRM 已同步/u));
+  assert.equal(requests.length, 3);
+  assert.equal(attempts.length, 2);
+  assert.deepEqual(attempts[1].outcome, event);
+  assert.equal(saved.leads[0].crmLastSentAt, at);
+  assert.equal(byId("crm-retry-0"), null);
+});
+
+test("marking a contact requires confirmation, works on previous imports and has no browser or outreach side effects", async t => {
+  const { byId } = mount(t);
+  let saved = outcomeReport();
+  delete saved.leads[0].crmBaseUrl; // 旧版手动上传回执
+  let accept = false;
+  const attempts = [];
+  const fail = () => assert.fail("no website calls");
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: fail, runOutreach: fail, loadReport: async () => structuredClone(saved),
+    saveReport: async r => { saved = structuredClone(r); }, loadCrmBaseUrl: async () => outcomeBase,
+    ensureCrmPermission: async () => ({ ok: true }), confirmContact: name => name === leads[0].nickname && accept,
+    syncCrmOutcome: async request => { attempts.push(request); return { ok: true }; },
+  });
+  await open();
+  assert.equal(byId("crm-contact-1"), null);
+  byId("crm-contact-0").click();
+  assert.equal(attempts.length, 0);
+  accept = true;
+  byId("crm-contact-0").click();
+  await t.waitFor(() => assert.match(byId("lead-list").textContent, /已留资 · CRM 已同步/u));
+  assert.equal(attempts.length, 1);
+  assert.deepEqual(attempts[0].outcome, { type: "contact_provided", at: saved.leads[0].crmContactProvidedAt });
+  assert.equal(saved.leads[0].crmBaseUrl, outcomeBase);
+  assert.equal(saved.leads[0].crmLastSentAt, undefined);
+  assert.equal(byId("crm-contact-0"), null);
+  assert.equal(byId("lead-select-0").checked, false);
+});
+
+test("a changed gateway or rejected host permission retains the original event without writing", async t => {
+  const { byId } = mount(t);
+  let saved = outcomeReport();
+  let baseUrl = outcomeBase;
+  const syncCrmOutcome = t.mock.fn();
+  const ensureCrmPermission = t.mock.fn(async () => ({ ok: false }));
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => structuredClone(saved), saveReport: async r => { saved = structuredClone(r); },
+    loadCrmBaseUrl: async () => baseUrl, confirmContact: () => true, syncCrmOutcome, ensureCrmPermission,
+  });
+  await open();
+  baseUrl = "https://elsewhere.test";
+  byId("crm-contact-0").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /切回原网关/u));
+  assert.equal(ensureCrmPermission.mock.callCount(), 0);
+  const original = saved.leads[0].crmPendingOutcomes;
+  baseUrl = outcomeBase;
+  byId("crm-retry-0").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /访问权限/u));
+  assert.equal(ensureCrmPermission.mock.callCount(), 1);
+  assert.deepEqual(saved.leads[0].crmPendingOutcomes, original);
+  assert.equal(syncCrmOutcome.mock.callCount(), 0);
+});
+
+test("a denied remote decision replaces a stale draft next to the outreach control", async t => {
+  const { byId } = mount(t);
+  const runOutreach = t.mock.fn();
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => outcomeReport(), runOutreach,
+    prepareRemoteFlow: async () => ({ allowed: false, message: "请重新登录网关。" }),
+  });
+  await open();
+  byId("lead-select-0").click();
+  byId("outreach-preview").textContent = "过期草稿";
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.equal(byId("outreach-preview").textContent, "请重新登录网关。"));
+  assert.equal(byId("outreach-preview").hidden, false);
+  assert.equal(runOutreach.mock.callCount(), 0);
+});

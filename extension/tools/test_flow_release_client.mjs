@@ -725,6 +725,38 @@ test("401 and 403 login pages stay auth_required for catalog and key refresh", a
   }
 });
 
+test("HTTP 200 resolve failures never reuse a warm read cache or expose gateway details", async () => {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const allowed = allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 });
+  let response = { ok: true, server_time: SERVER_TIME, flows: [allowed] };
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    routes: ({ route }) => route === "resolve" ? response : { payload: pack.payload, release: pack.envelope },
+  });
+  assert.equal((await client.prepareFlowExecution(FLOW_ID)).allowed, true);
+  for (const [body, code, message] of [
+    [{ code: -702, msg: "private detail" }, "auth_required", AUTH_LOGIN_MESSAGE],
+    [{ data: { code: "-702" } }, "auth_required", AUTH_LOGIN_MESSAGE],
+    [{ ok: false, error: "private detail" }, "gateway_error", "公司网关未能确认工作流权限"],
+    [{ code: -500, data: { code: 0, ok: true, flows: [allowed] } }, "gateway_error", "公司网关未能确认工作流权限"],
+    [{ flows: [] }, "missing_decision", "网关未返回当前工作流的执行决定"],
+    [{ flows: [{ flowId: FLOW_ID, message: "private detail" }] }, "missing_decision", "网关未返回当前工作流的执行决定"],
+    [{ flows: [{ flowId: "other", decision: "allow" }] }, "missing_decision", "网关未返回当前工作流的执行决定"],
+    [{ ...allowed, flow_id: "other" }, "missing_decision", "网关未返回当前工作流的执行决定"],
+    [{ data: { flowId: FLOW_ID, decision: "none" } }, "none", "没有可用的工作流版本。"],
+  ]) {
+    response = body;
+    const result = await client.prepareFlowExecution(FLOW_ID, { requireWrite: false });
+    assert.equal(result.allowed, false);
+    assert.equal(result.degradedOffline, false);
+    assert.equal(result.decision, code);
+    assert.ok(result.message.includes(message));
+    assert.doesNotMatch(JSON.stringify(result), /private detail/);
+  }
+  assert.equal(calls.filter(call => routeOf(call.url) === "payload").length, 1);
+});
+
 test("a payload envelope for another flow or digest is rejected before it can replace the request", async () => {
   const root = await makeSigner("k1");
   const pack = await signedRelease(root, flowBody());
