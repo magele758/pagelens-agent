@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
-import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
+import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
+import { encodeBase64, hashPayload } from "../lib/flow-release/verify.js";
 import {
   createSidepanelFlowRelease,
   FLOW_RELEASE_DEVICE_ID_KEY,
@@ -745,4 +747,181 @@ test("reportTask clamps oversized errorCode and errorMessage and uses null error
   assert.equal(okReport.status, "succeeded");
   assert.equal(okReport.errorCode, null);
   assert.equal(okReport.errorMessage, null);
+});
+
+async function createSignedCollectorRelease() {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const spki = publicKey.export({ type: "spki", format: "der" }).toString("base64");
+  const key = await crypto.subtle.importKey(
+    "pkcs8",
+    privateKey.export({ type: "pkcs8", format: "der" }),
+    { name: "Ed25519" },
+    false,
+    ["sign"],
+  );
+  const payload = {
+    flowId: "web-page-collector",
+    implVersion: "1.0.0",
+    selectors: { title: "h1" },
+  };
+  const hashed = await hashPayload(payload);
+  const envelope = {
+    flowId: "web-page-collector",
+    version: "1.0.0",
+    channel: "prod",
+    schemaVersion: 1,
+    contentSha256: hashed.sha256,
+    sizeBytes: hashed.sizeBytes,
+    shellMinVersion: "0.12.0",
+    shellMaxVersion: "0.13.0",
+    notAfter: new Date(Date.now() + 86_400_000).toISOString(),
+    signingKeyId: "alpha-key",
+    serial: 1,
+    rollbackEpoch: 0,
+  };
+  const signature = new Uint8Array(
+    await crypto.subtle.sign({ name: "Ed25519" }, key, new TextEncoder().encode(buildReleaseSignatureMessage(envelope))),
+  );
+  envelope.signature = encodeBase64(signature);
+  return { spki, envelope, payload, hashed };
+}
+
+test("default flowReleaseClient wiring enforces /api/identity before executing polled tasks", async () => {
+  const release = await createSignedCollectorRelease();
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const calls = [];
+  const runs = [];
+  let identityMode = "missing";
+  let taskSeq = 0;
+
+  const poller = createFlowTaskPoller({
+    storage: local,
+    sessionStorage: session,
+    packagedDefaults: {
+      ...PACKAGED,
+      trustedPublicKeys: { "alpha-key": release.spki },
+    },
+    fetchImpl: async (url, init = {}) => {
+      const target = String(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      calls.push({ url: target, init, body });
+      if (target === `${GATEWAY}/api/identity`) {
+        assert.equal(init.method, "GET");
+        assert.equal(init.credentials, "include");
+        assert.equal(init.cache, "no-store");
+        assert.equal(init.redirect, "error");
+        if (identityMode === "missing") return new Response("not found", { status: 404 });
+        if (identityMode === "html") {
+          return new Response("<!doctype html><html><body>SSO Login</body></html>", {
+            status: 200,
+            headers: { "Content-Type": "text/html; charset=utf-8" },
+          });
+        }
+        return jsonResponse({ tenantId: "acme", userId: "9001", identify: "1", clientType: "0" });
+      }
+      if (target === `${GATEWAY}/api/pagelens/flows/tasks/poll`) {
+        taskSeq += 1;
+        return jsonResponse({
+          nextPollAfterMs: 60_000,
+          task: {
+            taskId: `task-id-${taskSeq}`,
+            flowId: "web-page-collector",
+            leaseToken: `lease-id-${taskSeq}`,
+            params: { url: "https://example.com/item" },
+          },
+        });
+      }
+      if (target === `${GATEWAY}/api/pagelens/flows/resolve`) {
+        return jsonResponse({
+          ok: true,
+          serverTime: new Date().toISOString(),
+          flows: [{
+            flow_id: "web-page-collector",
+            decision: "allow",
+            unchanged: false,
+            release: release.envelope,
+            params_cap: { maxChars: 200 },
+            offline_policy: "fail_closed",
+            ttl_sec: 0,
+          }],
+        });
+      }
+      if (target === `${GATEWAY}/api/pagelens/flows/payload`) {
+        return jsonResponse({
+          ok: true,
+          serverTime: new Date().toISOString(),
+          payload: release.payload,
+          release: release.envelope,
+        });
+      }
+      if (target.endsWith("/report")) return jsonResponse({ ok: true });
+      throw new Error(`unexpected fetch url: ${target}`);
+    },
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    setTimer: () => 1,
+    clearTimer: () => {},
+    alarms: { async create() {}, async clear() {} },
+    runtime: {
+      id: "ext-test",
+      getManifest: () => ({ version: "0.12.2" }),
+      getURL: path => `https://extension.invalid/${path}`,
+    },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+      platform: "MacIntel",
+    },
+    executors: {
+      "web-page-collector": async (params, opts) => {
+        runs.push({ params, opts });
+        return { title: "Verified Page", finalUrl: params.url };
+      },
+    },
+  });
+
+  await local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...SAVED });
+
+  const identityCalls = () => calls.filter(call => call.url === `${GATEWAY}/api/identity`);
+  const resolveCalls = () => calls.filter(call => call.url === `${GATEWAY}/api/pagelens/flows/resolve`);
+  const payloadCalls = () => calls.filter(call => call.url === `${GATEWAY}/api/pagelens/flows/payload`);
+  const reports = () => calls.filter(call => call.url.includes("/tasks/") && call.url.endsWith("/report"));
+
+  await poller.poll();
+  assert.equal(runs.length, 0);
+  assert.equal(identityCalls().length, 1);
+  assert.equal(resolveCalls().length, 0);
+  assert.equal(payloadCalls().length, 0);
+  assert.equal(reports().length, 1);
+  assert.equal(reports()[0].body.status, "failed");
+  assert.equal(reports()[0].body.errorCode, "identity_unavailable");
+
+  identityMode = "html";
+  await poller.pollNow();
+  assert.equal(runs.length, 0);
+  assert.equal(identityCalls().length, 2);
+  assert.equal(resolveCalls().length, 0);
+  assert.equal(payloadCalls().length, 0);
+  assert.equal(reports().length, 2);
+  assert.equal(reports()[1].body.status, "failed");
+  assert.equal(reports()[1].body.errorCode, "identity_unavailable");
+
+  identityMode = "valid";
+  await poller.pollNow();
+  assert.equal(runs.length, 1);
+  assert.deepEqual(runs[0].params, { url: "https://example.com/item" });
+  assert.deepEqual(runs[0].opts, {
+    headless: true,
+    paramsCap: { maxChars: 200 },
+    remotePayload: release.payload,
+  });
+  assert.equal(resolveCalls().length, 1);
+  assert.equal(payloadCalls().length, 1);
+  assert.equal(identityCalls().length, 5);
+  assert.equal(reports().length, 3);
+  assert.equal(reports()[2].body.status, "succeeded");
+  assert.deepEqual(reports()[2].body.result, { title: "Verified Page", finalUrl: "https://example.com/item" });
+  assert.equal(reports()[2].body.errorCode, null);
+  assert.equal(reports()[2].body.errorMessage, null);
+  assert.equal((await poller.getStatus()).lastTask.status, "succeeded");
 });
