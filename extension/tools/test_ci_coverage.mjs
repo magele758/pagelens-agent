@@ -93,6 +93,28 @@ function parseWorkflowSteps(workflow) {
   return steps;
 }
 
+function parseNeeds(lines) {
+  const needs = [];
+  for (let index = 0; index < lines.length; index++) {
+    const match = lines[index].match(/^    needs:\s*(.*)$/);
+    if (!match) continue;
+
+    const rest = match[1].trim();
+    if (!rest) {
+      for (let cursor = index + 1; cursor < lines.length; cursor++) {
+        const item = lines[cursor].match(/^      -\s+(.+)$/);
+        if (!item) break;
+        needs.push(unquote(item[1]));
+      }
+    } else if (rest.startsWith('[')) {
+      needs.push(...rest.replace(/^\[|\]$/g, '').split(',').map(value => unquote(value.trim())).filter(Boolean));
+    } else {
+      needs.push(unquote(rest));
+    }
+  }
+  return needs;
+}
+
 function parseWorkflowJobs(workflow) {
   const lines = workflow.split(/\r?\n/);
   const jobsIndex = lines.findIndex(line => line === 'jobs:');
@@ -105,7 +127,7 @@ function parseWorkflowJobs(workflow) {
     const jobStart = line.match(/^  ([A-Za-z0-9_-]+):\s*$/);
     if (jobStart) {
       if (current) jobs.push(current);
-      current = { name: jobStart[1], if: null, lines: [line] };
+      current = { name: jobStart[1], if: null, needs: [], lines: [line] };
       continue;
     }
     if (!current) continue;
@@ -117,12 +139,23 @@ function parseWorkflowJobs(workflow) {
   }
   if (current) jobs.push(current);
 
-  for (const job of jobs) job.steps = parseWorkflowSteps(job.lines.join('\n'));
+  for (const job of jobs) {
+    job.needs = parseNeeds(job.lines);
+    job.steps = parseWorkflowSteps(job.lines.join('\n'));
+  }
   return jobs;
 }
 
+function jobRunsOnPullRequests(job, jobsByName, seen = new Set()) {
+  if (!job || job.if != null || seen.has(job.name)) return false;
+  seen.add(job.name);
+  return job.needs.every(name => jobRunsOnPullRequests(jobsByName.get(name), jobsByName, seen));
+}
+
 function pullRequestJobs(workflow) {
-  return parseWorkflowJobs(workflow).filter(job => job.if == null);
+  const jobs = parseWorkflowJobs(workflow);
+  const jobsByName = new Map(jobs.map(job => [job.name, job]));
+  return jobs.filter(job => jobRunsOnPullRequests(job, jobsByName));
 }
 
 function splitNpmScriptCommands(script) {
