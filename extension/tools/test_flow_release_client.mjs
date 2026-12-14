@@ -101,7 +101,7 @@ function allowFlow(pack, extra = {}) {
   };
 }
 
-function createHarness({ config, now = () => NOW, routes }) {
+function createHarness({ config, now = () => NOW, routes, getIdentity }) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     const body = init?.body ? JSON.parse(init.body) : null;
@@ -120,6 +120,7 @@ function createHarness({ config, now = () => NOW, routes }) {
     fetchImpl,
     storage,
     now,
+    getIdentity,
     getConfig: async () => config,
     getShellVersion: async () => "0.12.1",
     headers: { "X-PageLens-Test": "1" },
@@ -209,6 +210,95 @@ test("resolve then payload is cached and the next unchanged resolve does not dow
   assert.equal(payloadHits, 1);
   assert.equal(calls.filter((call) => routeOf(call.url) === "payload").length, 1);
   assert.equal(calls.at(-1).body.flows[0].have_sha256, pack.hashed.sha256);
+});
+
+const accountA = { tenantId: "tenant-a", userId: "user-a", identify: "1", edition: "0" };
+const accountB = { ...accountA, userId: "user-b" };
+
+async function accountHarness() {
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  // ai-agent-node 选版序号按账号分配，两个账号可共用完全相同的已签名版本。
+  const { serial, rollbackEpoch, ...release } = pack.envelope;
+  const state = { identity: accountA, serial, online: true, switchDuring: null };
+  const { client, calls } = createHarness({
+    config: enabledConfig(root),
+    getIdentity: async baseUrl => {
+      assert.equal(baseUrl, BASE);
+      return state.identity;
+    },
+    routes: ({ route, body }) => {
+      if (!state.online) throw new Error("network down");
+      if (route === state.switchDuring) state.identity = accountB;
+      if (route === "resolve") {
+        const unchanged = body.flows[0].have_sha256 === pack.hashed.sha256;
+        return { ok: true, serverTime: SERVER_TIME, flows: [
+          allowFlow(pack, { release, serial: state.serial, rollbackEpoch, unchanged, offline_policy: "cache_ttl", ttl_sec: 600 }),
+        ] };
+      }
+      if (route === "payload") return { ok: true, payload: pack.payload, release };
+      return { ok: true };
+    },
+  });
+  return { state, calls, prepare: () => client.prepareFlowExecution(FLOW_ID) };
+}
+
+test("workflow serials follow the gateway account without changing Bot routing", async () => {
+  const { state, calls, prepare } = await accountHarness();
+  state.serial = 90;
+  assert.equal((await prepare()).allowed, true);
+  for (const identity of [accountB, { ...accountA, tenantId: "tenant-b" },
+    { ...accountA, identify: "0" }, { ...accountA, edition: "1" }]) {
+    state.identity = identity;
+    state.online = false;
+    assert.equal((await prepare()).allowed, false, "the previous account's offline read must stay private");
+    state.online = true;
+    state.serial = 1;
+    const switched = await prepare();
+    assert.equal(switched.allowed, true, switched.reason);
+    assert.equal(switched.fromCache, false);
+    assert.equal((await prepare()).fromCache, true);
+  }
+  state.identity = accountA;
+  state.serial = 89;
+  const older = await prepare();
+  assert.equal(older.allowed, false);
+  assert.equal(older.decision, "replay");
+  for (const { body } of calls) {
+    assert.equal(body.account_slot, "slot-a");
+    assert.equal(body.device_id, "device-1");
+  }
+});
+
+test("missing or incomplete identity never enables a warm offline read", async () => {
+  const { state, prepare } = await accountHarness();
+  assert.equal((await prepare()).allowed, true);
+  state.online = false;
+  for (const identity of [null, { ...accountA, userId: "" }]) {
+    state.identity = identity;
+    const denied = await prepare();
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.decision, "identity_unavailable");
+    assert.equal(denied.degradedOffline, false);
+    assert.equal(denied.payload, null);
+  }
+});
+
+test("switching accounts during download or an unchanged resolve cannot advance the original serial", async () => {
+  for (const route of ["payload", "resolve"]) {
+    const { state, prepare } = await accountHarness();
+    if (route === "resolve") assert.equal((await prepare()).allowed, true);
+    state.serial = 90;
+    state.switchDuring = route;
+    const denied = await prepare();
+    assert.equal(denied.allowed, false);
+    assert.equal(denied.decision, "identity_changed");
+    assert.equal(denied.payload, null);
+    state.identity = accountA;
+    state.switchDuring = null;
+    state.serial = 4;
+    assert.equal((await prepare()).allowed, true);
+  }
 });
 
 test("a one-byte payload change fails verification and reports verify_fail", async () => {

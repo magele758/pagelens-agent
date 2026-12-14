@@ -1,5 +1,5 @@
 import { chromeLocalStorageAdapter } from "./cache.js";
-import { createFlowReleaseClient } from "./client.js";
+import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
 import { FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
 import { detectBrowserProfileHint, detectBrowserVendor, FLOW_TASK_STORAGE_KEYS, normalizeDeviceName } from "./task-contract.js";
 
@@ -257,33 +257,10 @@ export async function createSidepanelFlowRelease() {
     }
   }
 
-  async function fetchCurrentIdentity(cleanBase) {
-    if (!cleanBase) return null;
-    try {
-      const init = {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        headers: { Accept: "application/json" },
-      };
-      if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(5_000);
-      const response = await fetchImpl(`${cleanBase}/api/identity`, init);
-      if (!response.ok) return null;
-      const json = await response.json().catch(() => null);
-      if (!json || typeof json !== "object" || Array.isArray(json)) return null;
-      const tenantId = String(json.tenantId ?? "").trim();
-      const userId = String(json.userId ?? "").trim();
-      const identify = String(json.identify ?? "").trim();
-      const edition = String(json.clientType ?? json.edition ?? json.clientTypeBucket ?? "").trim();
-      if (!tenantId && !userId) return null;
-      const scope = tenantId && userId && (identify === "0" || identify === "1") && edition
-        ? `${tenantId}:${userId}:${identify}:${edition}`
-        : "";
-      return { tenantId, userId, identify, edition, scope };
-    } catch {
-      return null;
-    }
+  async function fetchCurrentIdentity(baseUrl) {
+    lastIdentity = null;
+    lastIdentity = await fetchGatewayIdentity(baseUrl, fetchImpl);
+    return lastIdentity;
   }
 
   async function statusOf() {
@@ -379,6 +356,7 @@ export async function createSidepanelFlowRelease() {
   const client = createFlowReleaseClient({
     storage,
     getConfig: readConfig,
+    getIdentity: fetchCurrentIdentity,
     getShellVersion: () => runtime.getManifest().version,
     fetchImpl: (url, init) => fetchImpl(url, { ...init, signal: AbortSignal.timeout(10_000) }),
   });
@@ -524,8 +502,7 @@ export async function createSidepanelFlowRelease() {
         }
         return { ...result, flows: [], message: CATALOG_UNAVAILABLE };
       }
-      const identity = await fetchCurrentIdentity(config.baseUrl);
-      lastIdentity = identity;
+      const identity = await fetchCurrentIdentity(config.baseUrl).catch(() => null);
       const enriched = identity ? { ...result, identity } : result;
       if (!enriched.shellUpdate?.required) return enriched;
       return {

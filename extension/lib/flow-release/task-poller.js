@@ -4,7 +4,7 @@
  * 指纹浏览器克隆导致 deviceId 冲突时立刻换新 id；任何远程任务执行前必须完成 Ed25519 验签。
  */
 
-import { createFlowReleaseClient } from "./client.js";
+import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
 import { FLOW_RELEASE_STORAGE_KEYS } from "./contract.js";
 import { runWebPageCollector } from "../../flows/web-collector/runtime.js";
 import {
@@ -251,6 +251,7 @@ export function createFlowTaskPoller(deps = {}) {
   const flowReleaseClient = deps.flowReleaseClient ?? createFlowReleaseClient({
     storage,
     getConfig: () => loadConfig(),
+    getIdentity: baseUrl => fetchGatewayIdentity(baseUrl, fetchImpl),
     getShellVersion: () => shellVersion(),
     fetchImpl: (url, init = {}) => {
       const next = { ...init };

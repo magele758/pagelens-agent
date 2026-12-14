@@ -154,6 +154,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
       baseUrl: GATEWAY, enabled: true, channel: "prod",
       trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
     },
+    identity: { tenantId: "acme", userId: "9001", identify: "1", clientType: "0" },
     async request(route, body) {
       calls.push({ route, body });
       if (route === "catalog") {
@@ -865,4 +866,59 @@ test("locked enterprise card saves device identity and reads the bot task poller
   await until(() => poller.textContent.includes("adspower") && poller.textContent.includes("web-page-collector"), "poller status");
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.status"), true);
+});
+
+test("XHS dry run accepts the new enterprise user's first decision and retains the previous user's replay guard", async t => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const first = "90071992547409931";
+  let userId = first;
+  let pack = await signedPack(privateKey, "1.1.0", 42, 2);
+  const requests = [];
+  let downloads = 0;
+  const { ready, byId, catalog, selectPlatform } = mount(t, {
+    defaults: {
+      baseUrl: GATEWAY, enabled: true, channel: "prod",
+      trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
+    },
+    identity: () => Response.json({ tenantId: "acme", userId, identify: 1, clientType: 0 }),
+    request(route, body) {
+      const flow = { flow_id: FLOW_ID, decision: "allow", version: "1.1.0" };
+      if (route === "catalog") return Response.json({ flows: [flow] });
+      if (route === "resolve") {
+        requests.push(body);
+        return Response.json({ flows: [{
+          ...flow, release: pack.envelope, offline_policy: "fail_closed",
+          unchanged: body.flows[0].have_sha256 === pack.envelope.contentSha256,
+        }] });
+      }
+      if (route === "payload") {
+        downloads++;
+        return Response.json({ payload: pack.payload });
+      }
+      assert.equal(route, "report");
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "enterprise startup");
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open && catalog.querySelector('[data-workflow="xhs-lead-discovery"]'), "XHS catalog");
+  selectPlatform("xiaohongshu");
+  catalog.querySelector('[data-workflow="xhs-lead-discovery"]').click();
+  await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-collect").disabled, "first user opens the flow");
+  userId = "90071992547409932";
+  pack = await signedPack(privateKey, "1.1.0", 1, 2);
+  byId("xhs-lead-select-0").click();
+  byId("xhs-run-outreach").click();
+  const preview = byId("xhs-outreach-preview");
+  await until(() => preview.textContent.includes("演练") && !byId("xhs-collect").disabled, "new user dry run");
+  assert.match(preview.textContent, /你好，想进一步交流你的经验。/);
+  assert.equal(byId("xhs-real-send-toggle").checked, false);
+  assert.equal(downloads, 2);
+  assert.equal(requests[1].flows[0].have_sha256, undefined);
+  userId = first;
+  byId("xhs-run-outreach").click();
+  await until(() => byId("xhs-status").textContent.includes("旧决定被重放"), "first user still rejects serial 1");
+  assert.equal(requests.length, 3);
+  assert.equal(requests[2].flows[0].have_sha256, pack.envelope.contentSha256);
+  assert.ok(requests.every(r => r.account_slot === "fixture-slot" && r.device_id === "fixture-device"));
 });

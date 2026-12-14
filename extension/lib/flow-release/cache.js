@@ -25,6 +25,8 @@ export function scopeKeyOf(scope) {
   const accountSlot = String(scope?.accountSlot || "").trim();
   const deviceId = String(scope?.deviceId || "").trim();
   if (!accountSlot && !deviceId) return "";
+  // 历史键只有槽位和设备，无法判定所属账号。首次按实际身份执行必须在线重新取版。
+  if (scope?.identityKey) return JSON.stringify([accountSlot, deviceId, scope.identityKey]);
   return `${accountSlot}\u001f${deviceId}`;
 }
 
