@@ -48,6 +48,15 @@ test("known workflow ids include packaged features and daily operations", () => 
   assert.equal(KNOWN_WORKFLOW_IDS.has("xhs-lead-discovery"), true);
   assert.equal(KNOWN_WORKFLOW_IDS.has("campaign-data"), true);
   assert.equal(KNOWN_WORKFLOW_IDS.has("temu-finance-data"), true);
+  for (const id of [
+    "tiktok-product-data",
+    "tiktok-campaign-data",
+    "tiktok-marketing-data",
+    "tiktok-order-data",
+    "tiktok-finance-data",
+  ]) {
+    assert.equal(KNOWN_WORKFLOW_IDS.has(id), true, id);
+  }
   assert.equal(KNOWN_WORKFLOW_IDS.has("not-a-workflow"), false);
 });
 
@@ -124,9 +133,11 @@ test("launch rejects unknown ids and remote denials without calling a generic ha
   resetRemoteCatalogSnapshot();
   let marketing = 0;
   let temu = 0;
+  let tiktok = 0;
   const handlers = {
     openMarketing: () => { marketing += 1; return true; },
     openTemuOperations: () => { temu += 1; return true; },
+    openTiktokOperations: () => { tiktok += 1; return true; },
     openProductListing: () => true,
     openDailyOperations: () => true,
   };
@@ -138,8 +149,13 @@ test("launch rejects unknown ids and remote denials without calling a generic ha
     () => launchWorkflowFeature({ id: "not-a-workflow" }, "shopee", handlers),
     error => error.message === CATALOG_GATE_MESSAGES.unopenable,
   );
+  await assert.rejects(
+    () => launchWorkflowFeature({ id: "not-a-workflow" }, "tiktok-shop", handlers),
+    error => error.message === CATALOG_GATE_MESSAGES.unopenable,
+  );
   assert.equal(marketing, 0);
   assert.equal(temu, 0);
+  assert.equal(tiktok, 0);
 
   let marketingMode;
   await launchWorkflowFeature({ id: "campaign-data" }, "shopee", {
@@ -153,17 +169,54 @@ test("launch rejects unknown ids and remote denials without calling a generic ha
     openTemuOperations: (request) => { temuMode = request; return true; },
   });
   assert.deepEqual(temuMode, { mode: "temu-finance-data" });
+  for (const id of [
+    "tiktok-product-data",
+    "tiktok-campaign-data",
+    "tiktok-marketing-data",
+    "tiktok-order-data",
+    "tiktok-finance-data",
+  ]) {
+    let tiktokMode;
+    await launchWorkflowFeature({ id }, "tiktok-shop", {
+      ...handlers,
+      openTiktokOperations: (request) => { tiktokMode = request; return true; },
+    });
+    assert.deepEqual(tiktokMode, { mode: id });
+  }
   assert.equal(await launchWorkflowFeature({ id: "daily-operations", pageUrl: "https://example.invalid/" }, "shopee", handlers), true);
 
   setActiveRemoteCatalogSnapshot({
     mode: "remote",
-    flows: [{ flowId: "campaign-data", decision: "allow", title: "已授权活动" }],
+    flows: [
+      { flowId: "campaign-data", decision: "allow", title: "已授权活动" },
+      { flowId: "tiktok-product-data", decision: "allow", title: "TikTok 商品数据" },
+      { flowId: "tiktok-order-data", decision: "deny_shell_too_old", version: "9.0.0" },
+      { flowId: "tiktok-finance-data", decision: "deny_entitlement" },
+    ],
   });
   let allowedMode;
   await launchWorkflowFeature({ id: "campaign-data" }, "shopee", {
     openMarketing: (request) => { allowedMode = request; return true; },
   });
   assert.deepEqual(allowedMode, { mode: "campaign-data", force: true });
+  let allowedTiktokMode;
+  await launchWorkflowFeature({ id: "tiktok-product-data" }, "tiktok-shop", {
+    openTiktokOperations: (request) => { allowedTiktokMode = request; return true; },
+  });
+  assert.deepEqual(allowedTiktokMode, { mode: "tiktok-product-data" });
+  await assert.rejects(
+    () => launchWorkflowFeature({ id: "tiktok-order-data" }, "tiktok-shop", handlers),
+    error => error.message === CATALOG_GATE_MESSAGES.upgradeShell,
+  );
+  await assert.rejects(
+    () => launchWorkflowFeature({ id: "tiktok-finance-data" }, "tiktok-shop", handlers),
+    error => error.message === CATALOG_GATE_MESSAGES.unopenable,
+  );
+  await assert.rejects(
+    () => launchWorkflowFeature({ id: "tiktok-campaign-data" }, "tiktok-shop", handlers),
+    error => error.message === CATALOG_GATE_MESSAGES.unopenable,
+  );
+  assert.equal(tiktok, 0);
 
   setActiveRemoteCatalogSnapshot({
     mode: "remote",

@@ -55,6 +55,7 @@ test("selects a platform and opens the requested workflow without running it", a
   let capturePlatform;
   let openLibrary = false;
   let temuFlow;
+  let tiktokFlow;
   let dailyOpened = false;
   const openProductListing = () => { listingOpened = true; return true; };
   const openSheinListing = (feature, platform) => {
@@ -85,6 +86,7 @@ test("selects a platform and opens the requested workflow without running it", a
     },
     openDailyOperations: () => { dailyOpened = true; },
     openTemuOperations: ({ mode }) => (temuFlow = mode, true),
+    openTiktokOperations: ({ mode }) => (tiktokFlow = mode, true),
   });
 
   const picker = byId("workflow-platform");
@@ -167,10 +169,21 @@ test("selects a platform and opens the requested workflow without running it", a
     assert.equal(byId("workflow-catalog-dialog").open, true);
   }
   choosePlatform("tiktok-shop");
-  assert.deepEqual(choices().map(item => item.dataset.workflow), ["tiktok-mx-draft"]);
+  assert.deepEqual(choices().map(item => item.dataset.workflow), [
+    "tiktok-mx-draft", "tiktok-product-data", "tiktok-campaign-data",
+    "tiktok-marketing-data", "tiktok-order-data", "tiktok-finance-data",
+  ]);
   await launch("tiktok-mx-draft");
   assert.equal(selectedSkill.skillName, "TikTok 墨西哥商品草稿");
   assert.equal(byId("shopee-marketing-dialog").open, false);
+  for (const id of [
+    "tiktok-product-data", "tiktok-campaign-data", "tiktok-marketing-data",
+    "tiktok-order-data", "tiktok-finance-data",
+  ]) {
+    openCatalog();
+    await launch(id);
+    assert.equal(tiktokFlow, id);
+  }
 });
 
 test("shows the SHEIN listing shortcut only on the HTTPS seller site", () => {

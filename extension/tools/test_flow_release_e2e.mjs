@@ -25,8 +25,9 @@ const MANAGED_FLOW_IDS = [
   "product-listing", "campaign-data", "campaign-draft", "voucher-data", "voucher-draft",
   "temu-pod", "temu-hosted", "temu-product-listing", "temu-product-data", "temu-campaign-data",
   "temu-campaign-draft", "temu-marketing-data", "temu-order-data", "temu-finance-data",
-  "product-capture", "shein-product-listing", "tiktok-mx-draft", "xhs-lead-discovery",
-  "web-page-collector", "daily-operations",
+  "product-capture", "shein-product-listing", "tiktok-mx-draft",
+  "tiktok-product-data", "tiktok-campaign-data", "tiktok-marketing-data", "tiktok-order-data", "tiktok-finance-data",
+  "xhs-lead-discovery", "web-page-collector", "daily-operations",
 ];
 
 function mount(t, { defaults, request, seedDevice = true, permissions, identity } = {}) {
@@ -360,7 +361,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(shortcuts.querySelector('[data-workflow="campaign-data"]'), null);
 });
 
-test("a fresh enterprise ZIP mints a device id and can show or trim all 20 workflows", async t => {
+test("a fresh enterprise ZIP mints a device id and can show or trim all 25 workflows", async t => {
   const denied = new Set();
   const upgrades = new Set();
   const calls = [];
@@ -400,7 +401,7 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 20 workf
   assert.match(block.querySelector("[data-flow-release=base]").textContent, new RegExp(GATEWAY.replaceAll(".", "\\.")));
   assert.match(block.querySelector("[data-flow-release=device]").textContent, new RegExp(deviceId));
   byId("btn-ptc-flow").click();
-  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 20 个工作流",
+  await until(() => catalog.open && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 25 个工作流",
     "all managed workflows synced");
   assert.equal(byId("workflow-catalog-sync").hidden, false);
   assert.equal(byId("workflow-catalog-daily").hidden, false);
@@ -415,12 +416,12 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 20 workf
       assert.equal(button.querySelector(".workflow-feature-upgrade"), null);
     }
   }
-  assert.equal(seen.size, 19);
+  assert.equal(seen.size, 24);
   const before = calls.filter(call => call.route === "catalog").length;
   byId("btn-flow-release-sync").click();
   await until(() => calls.filter(call => call.route === "catalog").length > before, "manual catalog sync");
   assert.equal(calls.at(-1).body.device_id, deviceId);
-  await until(() => block.querySelector("[data-flow-release=status]").textContent.includes("20"), "panel sync count");
+  await until(() => block.querySelector("[data-flow-release=status]").textContent.includes("25"), "panel sync count");
   denied.add("product-listing");
   denied.add("temu-pod");
   denied.add("daily-operations");
@@ -428,7 +429,7 @@ test("a fresh enterprise ZIP mints a device id and can show or trim all 20 workf
   const beforeInDialog = calls.filter(call => call.route === "catalog").length;
   byId("workflow-catalog-sync").click();
   await until(() => calls.filter(call => call.route === "catalog").length > beforeInDialog
-    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 17 个工作流",
+    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 22 个工作流",
     "in-dialog sync refreshes workflows without closing the dialog");
   assert.equal(catalog.open, true);
   assert.equal(byId("workflow-catalog-daily").hidden, true);
@@ -592,7 +593,7 @@ test("a directly loaded extension connects and disconnects without reloading the
     "host permission request");
   assert.equal(permissionQueries.at(-1).origins[0], "https://release.fixture.invalid/*");
   await until(() => mode.textContent === "远程受控"
-    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 20 个工作流"
+    && byId("workflow-catalog-status").textContent === "已同步 ai-agent-node · 25 个工作流"
     && byId("workflow-catalog-sync").hidden === false
     && byId("btn-flow-release-disconnect").hidden === false
     && byId("btn-flow-release-disconnect").disabled === false,
@@ -609,7 +610,7 @@ test("a directly loaded extension connects and disconnects without reloading the
       assert.equal(button.querySelector(".workflow-feature-version").textContent, "v1.0.0");
     }
   }
-  assert.equal(seen.size, 19);
+  assert.equal(seen.size, 24);
   byId("btn-flow-release-disconnect").click();
   await until(() => mode.textContent === "待连接网关"
     && byId("btn-flow-release-disconnect").hidden === true

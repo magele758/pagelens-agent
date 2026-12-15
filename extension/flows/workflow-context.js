@@ -1,6 +1,12 @@
 import { workflowPlatforms } from "./catalog.js";
 import { dailySourceForUrl } from "./daily-operations/catalog.js";
 import { isTemuEnrollmentPage, temuSellerDataPage, TEMU_SELLER_OPERATIONS } from "./temu/seller-operations/routes.js";
+import {
+  isAllowedTiktokSellerOrigin,
+  isTiktokMxDraftShortcutPage,
+  tiktokSellerDataPage,
+  TIKTOK_SELLER_OPERATIONS,
+} from "./tiktok-shop/seller-operations/routes.js";
 import { isXiaohongshuUrl } from "./xiaohongshu/routes.js";
 
 const AMAZON_STOREFRONTS = new Set([
@@ -42,7 +48,7 @@ export function identifyWorkflowPage(raw) {
     return context("zhfulfill", "catalog", /^\d+$/u.test(id || "") ? id : undefined,
       id && `${origin}/#/catalog/detail/?id=${id}`);
   }
-  if (/^seller(?:-[a-z0-9]+)?\.tiktok\.com$/u.test(hostname) || hostname === "seller.tiktokshopglobalselling.com") {
+  if (tiktokSellerDataPage(url.href) || isAllowedTiktokSellerOrigin(url.href)) {
     return context("tiktok-shop", "seller");
   }
   return null;
@@ -53,11 +59,16 @@ export function shortcutsForPage(url) {
   const platform = page?.platform === "fangguo" ? { id: "fangguo", name: "方果", features: [] }
     : workflowPlatforms.find(item => item.id === page?.platform);
   const sellerPage = page?.platform === "temu" && page.surface === "seller" ? temuSellerDataPage(url) : null;
+  const tiktokSellerPage = page?.platform === "tiktok-shop" && page.surface === "seller" ? tiktokSellerDataPage(url) : null;
   const canStartTemuListing = /^https:\/\/agentseller\.temu\.com\/(?:goods\/(?:list|create\/category)\/?(?:[?#]|$)|[?#]|$)/u.test(url || "");
   const features = platform?.features.filter(feature => {
     if (feature.id === "product-capture") return Boolean(page.productId);
     if (platform.id === "xiaohongshu" && page.surface === "community") return feature.id === "xhs-lead-discovery";
     if (page.surface !== "seller") return false;
+    if (platform.id === "tiktok-shop") {
+      if (feature.id === "tiktok-mx-draft") return isTiktokMxDraftShortcutPage(url);
+      return Boolean(tiktokSellerPage && TIKTOK_SELLER_OPERATIONS[feature.id]?.kind === tiktokSellerPage.kind);
+    }
     if (platform.id !== "temu") return true;
     if (feature.id === "temu-product-listing") return canStartTemuListing;
     if (feature.id === "temu-campaign-draft") return isTemuEnrollmentPage(url);

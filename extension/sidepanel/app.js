@@ -91,6 +91,7 @@ import { bindDailyOperations } from "../skill-components/daily-operations/panel.
 import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "./workflow-shortcuts.js";
 import { bindTemuListingPanel } from "./temu-listing-panel.js";
 import { bindTemuSellerOperationsPanel } from "../flows/temu/seller-operations/panel.js";
+import { bindTiktokSellerOperationsPanel } from "../flows/tiktok-shop/seller-operations/panel.js";
 import { bindXiaohongshuLeadPanel } from "../flows/xiaohongshu/panel.js";
 import { bindProductCapturePanel } from "./product-capture-panel.js";
 import { bindSheinListingPanel } from "../flows/shein/product-listing/sidepanel/listing-panel.js";
@@ -647,6 +648,7 @@ function wire(flowRelease) {
   const temuPanel = { getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack };
   const openTemuListing = bindTemuListingPanel(temuPanel);
   const openTemuOperations = bindTemuSellerOperationsPanel(temuPanel);
+  const openTiktokOperations = bindTiktokSellerOperationsPanel(temuPanel);
   const openSheinListing = bindSheinListingPanel({
     getTargetTab: pickTargetTab,
     isAgentBusy: () => hasAnyBusySession(),
@@ -676,7 +678,7 @@ function wire(flowRelease) {
     },
   });
   const workflowHandlers = {
-    openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTemuListing, openTemuOperations,
+    openProductListing, openSheinListing, openMarketing, openTiktokDraft, openTiktokOperations, openTemuListing, openTemuOperations,
     openDailyOperations, openTemuPod, openTemuHosted, openXiaohongshuLeadDiscovery, ...captureActions,
   };
   openCatalog = bindSidepanelWorkflows(workflowHandlers, flowRelease);
