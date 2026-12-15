@@ -14,7 +14,7 @@ async function mount(html, width) {
     url: 'https://fixture.invalid/', runScripts: 'dangerously', pretendToBeVisual: true, virtualConsole,
     beforeParse(w) {
       w.navigator.sendBeacon = path => { visits.add(path.split('/').pop()); return true; };
-      Object.assign(w, { innerWidth: width, TextEncoder, TextDecoder, structuredClone });
+      Object.assign(w, { innerWidth: width, TextEncoder, TextDecoder, structuredClone, ReadableStream, Response });
       w.HTMLElement.prototype.scrollIntoView = () => {};
       w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
       w.HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -23,8 +23,9 @@ async function mount(html, width) {
   return { dom, document: dom.window.document, errors, visits };
 }
 
-async function until(check, label) {
-  for (let n = 0; n < 100; n++) {
+async function until(check, label, timeoutMs = 8000) {
+  const limit = Math.ceil(timeoutMs / 10);
+  for (let n = 0; n < limit; n++) {
     if (check()) return;
     await delay(10);
   }
@@ -43,13 +44,18 @@ for (const width of [400, 900]) {
   const state = () => readPanel({ document });
   const check = (label) => {
     const s = state();
-    for (const key of ['ready', 'viewAgrees', 'threadAgrees', 'draftIsLocal', 'paneAgrees', 'mediaAgrees', 'historyMatches']) {
+    for (const key of [
+      'ready', 'viewAgrees', 'threadAgrees', 'draftIsLocal', 'composerDraftIsolated',
+      'paneAgrees', 'mediaAgrees', 'historyMatches', 'tabSessionAgrees', 'streamNoCrossTalk',
+      'hitlAgrees', 'dialogAgrees', 'shortcutsMatch',
+    ]) {
       assert.ok(s[key], label + ' / ' + key + ' ' + JSON.stringify(s));
     }
     assert.deepEqual(errors, []);
     return s;
   };
   const click = id => document.getElementById(id).click();
+  const sessionTab = id => document.querySelector(`.session-tab[data-session-id="${id}"]`);
   async function openSession(name) {
     click('btn-history');
     await until(() => state().view === 'history', 'open history');
@@ -185,8 +191,68 @@ for (const width of [400, 900]) {
     await until(() => shortcuts.querySelector('[data-workflow="product-capture"]'), 'Temu shortcut after granting tab address access');
     assert.equal(document.getElementById('workflow-shortcut-site').textContent, 'Temu');
     check('marketplace shortcut transitions');
+
+    // Parallel sessions: composer draft isolation, concurrent streaming, and independent stop
+    if (state().open) click('btn-sc-close');
+    field(document, 'input', 'chat-draft-Alpha');
+    sessionTab('Beta').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Beta' && document.getElementById('input').value === '', 'Beta draft starts clean');
+    check('Beta composer draft clean');
+    field(document, 'input', 'chat-draft-Beta');
+    sessionTab('Alpha').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Alpha' && document.getElementById('input').value === 'chat-draft-Alpha', 'Alpha composer draft restored');
+    check('Alpha composer draft restored');
+
+    field(document, 'input', '[STREAM:Alpha] 并行流式验证');
+    click('btn-send');
+    await until(() => sessionTab('Alpha')?.dataset.status === 'running' && document.getElementById('msgs').textContent.includes('[REPLY:Alpha#1]'), 'Alpha streaming');
+    sessionTab('Beta').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Beta' && document.getElementById('input').value === 'chat-draft-Beta', 'switch to Beta while Alpha streams');
+    check('Beta foreground isolated while Alpha streams');
+    field(document, 'input', '[STREAM:Beta] 并行流式验证');
+    click('btn-send');
+    await until(() => sessionTab('Alpha')?.dataset.status === 'running' && sessionTab('Beta')?.dataset.status === 'running' &&
+      document.getElementById('msgs').textContent.includes('[REPLY:Beta#1]'), 'Alpha and Beta streaming concurrently');
+    check('concurrent parallel streaming');
+
+    sessionTab('Alpha').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Alpha' && state().sendIsStop, 'switch back to Alpha to stop');
+    click('btn-send');
+    await until(() => sessionTab('Alpha')?.dataset.status !== 'running', 'Alpha stopped');
+    assert.equal(sessionTab('Beta')?.dataset.status, 'running', 'stopping Alpha must not interrupt Beta');
+    check('Alpha stopped while Beta still streaming');
+
+    await until(() => sessionTab('Beta')?.dataset.status === 'done', 'Beta finishes streaming in background', 8000);
+    sessionTab('Beta').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Beta' && state().betaHasDoneReply, 'Beta displays full reply without Alpha leakage');
+    assert.equal(document.getElementById('msgs').textContent.includes('[REPLY:Alpha#'), false, 'Beta must not contain Alpha stream text');
+    check('Beta completed cleanly after Alpha stop');
+
+    // Multi-session HITL serial queue: source session badge, approve executes once, reject executes zero
+    sessionTab('Alpha').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Alpha', 'focus Alpha for HITL');
+    field(document, 'input', '[HITL:Alpha] 检查标签管理');
+    click('btn-send');
+    await until(() => ['running', 'hitl'].includes(sessionTab('Alpha')?.dataset.status), 'Alpha HITL started');
+    sessionTab('Beta').querySelector('.session-tab-main').click();
+    await until(() => state().owner === 'Beta', 'focus Beta for HITL');
+    field(document, 'input', '[HITL:Beta] 检查标签管理');
+    click('btn-send');
+
+    await until(() => state().hitlOpen && state().hitlQueueCount >= 2 && state().hitlBadgeText.includes('Question Alpha'), 'HITL modal queued with Alpha first');
+    check('HITL serial queue showing Alpha badge');
+    click('btn-hitl-approve');
+    await until(() => state().hitlOpen && state().hitlBadgeText.includes('Question Beta'), 'HITL advances to Beta after approving Alpha');
+    check('HITL advanced to Beta after approving Alpha');
+    click('btn-hitl-reject');
+    await until(() => !state().hitlOpen &&
+      state().hitlRequests.some(r => r.tag === 'Alpha' && r.outcome === 'approved' && r.execCount === 1) &&
+      state().hitlRequests.some(r => r.tag === 'Beta' && r.outcome === 'rejected' && r.execCount === 0), 'HITL approve/reject settled with strict execution counts');
+    assert.equal(state().hitlRequests.every(r => r.execCount <= 1), true, 'HITL operations must never execute twice');
+    check('HITL strict no-duplicate execution');
+
     await until(() => requiredVisits.panel.every(v => visits.has(v)), 'missing panel coverage: ' + [...visits]);
-    console.log('Passed sidebar navigation, history, media and branch isolation at width ' + width);
+    console.log('Passed sidebar navigation, history, parallel streaming, HITL queue, cross-platform workflows and branch isolation at width ' + width);
   } finally { dom.window.close(); }
 }
 

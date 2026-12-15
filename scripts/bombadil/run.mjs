@@ -2,12 +2,34 @@ import { spawn, spawnSync } from 'node:child_process';
 import { mkdir, mkdtemp, readFile, stat, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { extname, join, normalize, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { build } from 'esbuild';
 import { instrumentedFixture, scenarios } from './browser-fixture.mjs';
 import { requiredVisits } from './coverage.js';
+
+const extensionRoot = resolve(fileURLToPath(new URL('../../extension', import.meta.url)));
+const STATIC_MIME = {
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+  '.svg': 'image/svg+xml',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+function resolveExtensionAsset(reqUrl) {
+  const pathname = (reqUrl || '').split('?')[0];
+  let rel = null;
+  if (pathname.startsWith('/ext/')) rel = pathname.slice('/ext/'.length);
+  else if (pathname.startsWith('/flows/icons/')) rel = pathname.slice(1);
+  if (!rel) return null;
+  const full = resolve(extensionRoot, normalize(rel));
+  if (!full.startsWith(extensionRoot + '/')) return null;
+  const mime = STATIC_MIME[extname(full).toLowerCase()];
+  return mime ? { full, mime } : null;
+}
 
 const { values: args } = parseArgs({ options: {
   case: { type: 'string' }, width: { type: 'string' }, time: { type: 'string', default: '45s' },
@@ -58,6 +80,12 @@ for (const item of cases) {
     } else if (req.method === 'POST' && /^\/observed\/[a-z-]+$/.test(req.url)) {
       visits.add(req.url.slice('/observed/'.length));
       res.writeHead(204).end();
+    } else if (req.method === 'GET') {
+      const asset = resolveExtensionAsset(req.url);
+      if (!asset) { res.writeHead(404).end(); return; }
+      readFile(asset.full)
+        .then(buf => res.writeHead(200, { 'Content-Type': asset.mime, 'Cache-Control': 'no-store' }).end(buf))
+        .catch(() => res.writeHead(404).end());
     } else res.writeHead(404).end();
   });
   await new Promise((ok, fail) => server.once('error', fail).listen(replay ? item.port : 0, '127.0.0.1', ok));
