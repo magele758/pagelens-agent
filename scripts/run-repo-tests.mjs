@@ -5,6 +5,7 @@
  *   node scripts/run-repo-tests.mjs
  *   node scripts/run-repo-tests.mjs --suite tools
  *   node scripts/run-repo-tests.mjs --suite native --jobs 1
+ *   node scripts/run-repo-tests.mjs --suite native --repeat 10 test_relay_e2e
  *   node scripts/run-repo-tests.mjs --list
  *   node scripts/run-repo-tests.mjs window-close
  *
@@ -21,6 +22,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 export const REPO_TEST_TIMEOUT_MS = 90_000;
 export const REPO_TEST_MAX_BUFFER = 10 * 1024 * 1024;
 export const REPO_TEST_FAILURE_LINES = 40;
+export const REPO_TEST_DIAGNOSTIC_MAX_LINES = 80;
 
 const SUITES = new Set(['tools', 'native', 'all']);
 
@@ -95,12 +97,18 @@ function resolveTimeout(override) {
   return value;
 }
 
-function positiveJobs(value, label) {
-  const jobs = Number(value);
-  if (!Number.isInteger(jobs) || jobs < 1) {
+function positiveInt(value, label) {
+  if (
+    (typeof value !== 'number' && typeof value !== 'string')
+    || (typeof value === 'string' && value.trim() === '')
+  ) {
     throw new Error(`${label} must be a positive integer`);
   }
-  return jobs;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) {
+    throw new Error(`${label} must be a positive integer`);
+  }
+  return parsed;
 }
 
 export function parseRepoTestArgs(argv) {
@@ -108,6 +116,7 @@ export function parseRepoTestArgs(argv) {
   let suite = 'all';
   let list = false;
   let jobs = null;
+  let repeat = 1;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--list') {
@@ -126,13 +135,21 @@ export function parseRepoTestArgs(argv) {
       if (value == null || value === '' || String(value).startsWith('--')) {
         throw new Error('--jobs requires a positive integer');
       }
-      jobs = positiveJobs(value, '--jobs');
+      jobs = positiveInt(value, '--jobs');
+      continue;
+    }
+    if (arg === '--repeat' || arg.startsWith('--repeat=')) {
+      const value = arg === '--repeat' ? argv[++i] : arg.slice('--repeat='.length);
+      if (value == null || value === '' || String(value).startsWith('--')) {
+        throw new Error('--repeat requires a positive integer');
+      }
+      repeat = positiveInt(value, '--repeat');
       continue;
     }
     if (arg.startsWith('--')) throw new Error(`Unknown option: ${arg}`);
     filters.push(arg);
   }
-  return { suite, list, jobs, filters };
+  return { suite, list, jobs, repeat, filters };
 }
 
 function killProcessTree(child, signal) {
@@ -248,7 +265,275 @@ function runFile(file, cwd, timeoutMs) {
   });
 }
 
-function diagnosticLines(result, timeoutMs) {
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;]*m/g;
+const TAP_NOT_OK_RE = /^\s*not ok\b/;
+const TAP_OK_RE = /^\s*ok(?:\s+\d+\b|\s+-|\s*$)/;
+const TAP_YAML_START_RE = /^\s*---\s*$/;
+const TAP_YAML_END_RE = /^\s*\.\.\.\s*$/;
+const TAP_BOUNDARY_RE = /^\s*(?:ok(?:\s+\d+\b|\s+-|\s*$)|not ok\b|1\.\.\d+|TAP version\b|#\s*(?:Subtest:|tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b)/;
+
+const SPEC_FAILING_SECTION_RE = /^\s*✖\s*failing tests:\s*$/i;
+const SPEC_SECTION_STOP_RE = /^\s*(?:ok(?:\s+\d+\b|\s+-|\s*$)|✔|#\s*Subtest:)/;
+const PASSING_LINE_RE = /^\s*(?:ok(?:\s+\d+\b|\s+-|\s*$)|✔|#\s*Subtest:|▶)/;
+const SUMMARY_ALL_RE = /^\s*(?:#|ℹ)\s*(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/;
+const SUMMARY_KEY_RE = /^\s*(?:#|ℹ)\s*(?:tests|pass|fail)\b/;
+
+const INLINE_SPEC_FAIL_RE = /^\s*✖/;
+const GENERIC_FAIL_START_RE = /(?:\bFAIL\b|\bAssertionError\b|\b(?:[A-Za-z_$][\w$]*)?Error(?:\s*\[[^\]]+\])?:)/;
+const STACK_FRAME_RE = /^\s+at\s+/;
+const ERROR_DETAIL_RE = /^(?:\s*[+-](?:\s|$)|.*(?:!==|===)|\s*\^+\s*$|\s*[{}]\s*$|\s*(?:Expected|Actual|Received|Caused by|cause:|\[cause\]:))/i;
+const TEST_LOCATION_RE = /^\s*test at\s+/;
+
+function stripAnsi(line) {
+  return line.replace(ANSI_ESCAPE_RE, '');
+}
+
+function leadingIndent(line) {
+  const match = line.match(/^\s*/);
+  return match ? match[0].length : 0;
+}
+
+function hasUpcomingStackFrame(cleanLines, startIndex, maxLookahead = 4) {
+  const limit = Math.min(cleanLines.length, startIndex + maxLookahead + 1);
+  for (let k = startIndex + 1; k < limit; k += 1) {
+    const line = cleanLines[k];
+    if (
+      TAP_NOT_OK_RE.test(line)
+      || SPEC_FAILING_SECTION_RE.test(line)
+      || PASSING_LINE_RE.test(line)
+      || SUMMARY_ALL_RE.test(line)
+    ) {
+      return false;
+    }
+    if (STACK_FRAME_RE.test(line)) return true;
+  }
+  return false;
+}
+
+function updateBraceDepth(depth, cleanLine) {
+  const trimmed = cleanLine.trim();
+  let next = depth;
+  if (trimmed.endsWith('{')) next += 1;
+  if (trimmed === '}' || trimmed === '},') next = Math.max(0, next - 1);
+  return next;
+}
+
+function extractFailureDiagnostics(stdoutLines) {
+  const cleanLines = stdoutLines.map(stripAnsi);
+  const blocks = [];
+  const summaryEntries = [];
+  let hasFailingSection = false;
+  let lastClaimedIndex = -1;
+
+  for (let i = 0; i < stdoutLines.length; i += 1) {
+    const clean = cleanLines[i];
+
+    if (SUMMARY_KEY_RE.test(clean)) {
+      summaryEntries.push({ index: i, line: stdoutLines[i] });
+      continue;
+    }
+    if (SUMMARY_ALL_RE.test(clean)) continue;
+
+    // Skip passing TAP entries (and their indented YAML metadata) so they never match as failures.
+    if (TAP_OK_RE.test(clean)) {
+      const baseIndent = leadingIndent(clean);
+      if (i + 1 < stdoutLines.length && TAP_YAML_START_RE.test(cleanLines[i + 1])) {
+        const yamlIndent = leadingIndent(cleanLines[i + 1]);
+        i += 1;
+        while (i + 1 < stdoutLines.length) {
+          const nextClean = cleanLines[i + 1];
+          const nextIndent = leadingIndent(nextClean);
+          if (TAP_YAML_END_RE.test(nextClean) && nextIndent <= yamlIndent) {
+            i += 1;
+            break;
+          }
+          if (nextIndent <= baseIndent && TAP_BOUNDARY_RE.test(nextClean)) break;
+          i += 1;
+        }
+      }
+      continue;
+    }
+
+    // Tier 1: TAP `not ok` + optional indented YAML diagnostic block (`---` .. `...`).
+    if (TAP_NOT_OK_RE.test(clean)) {
+      const baseIndent = leadingIndent(clean);
+      const start = i;
+      const entries = [{ index: i, line: stdoutLines[i] }];
+      if (i + 1 < stdoutLines.length && TAP_YAML_START_RE.test(cleanLines[i + 1])) {
+        const yamlIndent = leadingIndent(cleanLines[i + 1]);
+        i += 1;
+        entries.push({ index: i, line: stdoutLines[i] });
+        while (i + 1 < stdoutLines.length) {
+          const nextClean = cleanLines[i + 1];
+          const nextIndent = leadingIndent(nextClean);
+          if (TAP_YAML_END_RE.test(nextClean) && nextIndent <= yamlIndent) {
+            i += 1;
+            entries.push({ index: i, line: stdoutLines[i] });
+            break;
+          }
+          if (nextIndent <= baseIndent && TAP_BOUNDARY_RE.test(nextClean)) break;
+          i += 1;
+          entries.push({ index: i, line: stdoutLines[i] });
+        }
+      }
+      lastClaimedIndex = i;
+      blocks.push({ tier: 1, kind: 'tap', start, entries });
+      continue;
+    }
+
+    // Tier 1: Node spec reporter `✖ failing tests:` section.
+    if (SPEC_FAILING_SECTION_RE.test(clean)) {
+      hasFailingSection = true;
+      const start = i;
+      const entries = [{ index: i, line: stdoutLines[i] }];
+      while (i + 1 < stdoutLines.length) {
+        const nextClean = cleanLines[i + 1];
+        if (SPEC_SECTION_STOP_RE.test(nextClean) || SUMMARY_ALL_RE.test(nextClean) || TAP_NOT_OK_RE.test(nextClean)) {
+          break;
+        }
+        i += 1;
+        entries.push({ index: i, line: stdoutLines[i] });
+      }
+      lastClaimedIndex = i;
+      blocks.push({ tier: 1, kind: 'spec-section', start, entries });
+      continue;
+    }
+
+    if (PASSING_LINE_RE.test(clean)) continue;
+
+    // Tier 2: Inline spec `✖` or generic `FAIL` / `AssertionError` / `Error:` blocks.
+    const isInlineX = INLINE_SPEC_FAIL_RE.test(clean);
+    const isGenericFail = GENERIC_FAIL_START_RE.test(clean);
+    if (!isInlineX && !isGenericFail) continue;
+
+    const entries = [];
+    let start = i;
+    if (i > 0 && i - 1 > lastClaimedIndex && TEST_LOCATION_RE.test(cleanLines[i - 1])) {
+      start = i - 1;
+      entries.push({ index: i - 1, line: stdoutLines[i - 1] });
+    }
+    entries.push({ index: i, line: stdoutLines[i] });
+
+    const baseIndent = leadingIndent(clean);
+    const pureInlineX = isInlineX && !isGenericFail;
+    let seenStack = false;
+    let braceDepth = updateBraceDepth(0, clean);
+
+    while (i + 1 < stdoutLines.length) {
+      const nextClean = cleanLines[i + 1];
+      const nextIndent = leadingIndent(nextClean);
+      if (
+        TAP_NOT_OK_RE.test(nextClean)
+        || TAP_OK_RE.test(nextClean)
+        || SPEC_FAILING_SECTION_RE.test(nextClean)
+        || PASSING_LINE_RE.test(nextClean)
+        || SUMMARY_ALL_RE.test(nextClean)
+      ) {
+        break;
+      }
+      if (INLINE_SPEC_FAIL_RE.test(nextClean) && (pureInlineX || nextIndent <= baseIndent)) {
+        break;
+      }
+      if (GENERIC_FAIL_START_RE.test(nextClean) && nextIndent <= baseIndent && braceDepth === 0 && seenStack) {
+        break;
+      }
+
+      const continues = braceDepth > 0
+        || STACK_FRAME_RE.test(nextClean)
+        || nextIndent > baseIndent
+        || (!pureInlineX && ERROR_DETAIL_RE.test(nextClean))
+        || (!pureInlineX && !seenStack && hasUpcomingStackFrame(cleanLines, i + 1));
+
+      if (!continues) break;
+
+      if (STACK_FRAME_RE.test(nextClean)) seenStack = true;
+      braceDepth = updateBraceDepth(braceDepth, nextClean);
+      i += 1;
+      entries.push({ index: i, line: stdoutLines[i] });
+    }
+
+    lastClaimedIndex = i;
+    blocks.push({ tier: 2, kind: pureInlineX ? 'inline-x' : 'error', start, entries });
+  }
+
+  const filteredBlocks = hasFailingSection
+    ? blocks.filter(block => !(block.kind === 'inline-x' && block.entries.length === 1))
+    : blocks;
+
+  return { blocks: filteredBlocks, summaryEntries };
+}
+
+function selectFailureLines(blocks, budget) {
+  if (budget <= 0 || !blocks.length) return { lines: [], selectedIndices: new Set() };
+
+  const totalLines = blocks.reduce((sum, block) => sum + block.entries.length, 0);
+  if (totalLines <= budget) {
+    const selectedIndices = new Set();
+    const lines = [];
+    for (const block of blocks) {
+      for (const entry of block.entries) {
+        selectedIndices.add(entry.index);
+        lines.push(entry.line);
+      }
+    }
+    return { lines, selectedIndices };
+  }
+
+  const reserveOmissionLine = budget >= 2;
+  const effectiveBudget = reserveOmissionLine ? budget - 1 : budget;
+  const tier1 = blocks.filter(block => block.tier === 1);
+  const tier2 = blocks.filter(block => block.tier === 2);
+  const primary = tier1.length ? tier1 : tier2;
+  const secondary = tier1.length ? tier2 : [];
+
+  const chosenBlocks = [];
+  let used = 0;
+  let primaryTruncated = false;
+
+  for (const block of primary) {
+    if (used + block.entries.length <= effectiveBudget) {
+      chosenBlocks.push(block);
+      used += block.entries.length;
+    } else {
+      const remaining = effectiveBudget - used;
+      if (remaining > 0) {
+        chosenBlocks.push({ ...block, entries: block.entries.slice(0, remaining) });
+        used += remaining;
+      }
+      primaryTruncated = true;
+      break;
+    }
+  }
+
+  if (!primaryTruncated && secondary.length) {
+    for (const block of secondary) {
+      if (used + block.entries.length <= effectiveBudget) {
+        chosenBlocks.push(block);
+        used += block.entries.length;
+      }
+    }
+  }
+
+  chosenBlocks.sort((a, b) => a.start - b.start);
+
+  const selectedIndices = new Set();
+  const lines = [];
+  for (const block of chosenBlocks) {
+    for (const entry of block.entries) {
+      selectedIndices.add(entry.index);
+      lines.push(entry.line);
+    }
+  }
+
+  const omitted = totalLines - lines.length;
+  if (omitted > 0 && reserveOmissionLine) {
+    lines.push(`... (${omitted} more diagnostic lines omitted)`);
+  }
+
+  return { lines, selectedIndices };
+}
+
+export function diagnosticLines(result, timeoutMs, maxLines = REPO_TEST_DIAGNOSTIC_MAX_LINES) {
   const stderrLines = String(result.stderr || '').split(/\r?\n/).filter(line => line.trim() !== '');
   const stdoutLines = String(result.stdout || '').split(/\r?\n/).filter(line => line.trim() !== '');
   const statusLines = [];
@@ -259,7 +544,27 @@ function diagnosticLines(result, timeoutMs) {
   const combined = [...stdoutLines, ...stderrLines, ...statusLines];
   if (combined.length <= REPO_TEST_FAILURE_LINES) return combined;
 
-  // Always preserve status lines and root-cause stderr before tailing verbose stdout.
+  const { blocks, summaryEntries } = extractFailureDiagnostics(stdoutLines);
+  if (blocks.length) {
+    const budget = Math.max(REPO_TEST_FAILURE_LINES, maxLines);
+    const trailingSummary = summaryEntries.slice(-3);
+    const totalFailureLines = blocks.reduce((sum, block) => sum + block.entries.length, 0);
+    const reservedTailCount = statusLines.length + trailingSummary.length;
+    const sharedBudget = Math.max(0, budget - reservedTailCount);
+    const failureBudget = Math.min(
+      totalFailureLines,
+      Math.max(sharedBudget - stderrLines.length, Math.ceil(sharedBudget * 0.7)),
+    );
+    const { lines: failureLines, selectedIndices } = selectFailureLines(blocks, failureBudget);
+    const summaryLines = trailingSummary
+      .filter(entry => !selectedIndices.has(entry.index))
+      .map(entry => entry.line);
+    const stderrBudget = Math.max(0, budget - statusLines.length - summaryLines.length - failureLines.length);
+    const keptStderr = stderrBudget > 0 ? stderrLines.slice(-stderrBudget) : [];
+    return [...failureLines, ...summaryLines, ...keptStderr, ...statusLines];
+  }
+
+  // Fallback when no failure markers matched: preserve status lines and root-cause stderr before tailing stdout.
   const reserved = [...stderrLines.slice(-Math.max(1, REPO_TEST_FAILURE_LINES - statusLines.length)), ...statusLines];
   const remaining = Math.max(0, REPO_TEST_FAILURE_LINES - reserved.length);
   return [...stdoutLines.slice(-remaining), ...reserved];
@@ -282,7 +587,7 @@ function createWriter(stream) {
 }
 
 function groupsFor(files, suite, jobs) {
-  if (jobs != null) return [{ files, jobs: positiveJobs(jobs, '--jobs') }];
+  if (jobs != null) return [{ files, jobs: positiveInt(jobs, '--jobs') }];
   if (suite === 'tools') return [{ files, jobs: defaultRepoTestJobs('tools') }];
   if (suite === 'native') return [{ files, jobs: 1 }];
   const tools = files.filter(file => file.startsWith('tools/'));
@@ -317,6 +622,7 @@ export async function runSuiteTests(options = {}) {
   const list = Boolean(options.list);
   const stdout = options.stdout ?? process.stdout;
   const timeoutMs = resolveTimeout(options.timeoutMs);
+  const repeat = options.repeat == null ? 1 : positiveInt(options.repeat, 'repeat');
   const files = discoverRepoSuiteTests(repoRoot, suite)
     .filter(file => filters.length === 0 || filters.some(filter => file.includes(filter)));
   const writer = createWriter(stdout);
@@ -324,44 +630,88 @@ export async function runSuiteTests(options = {}) {
   if (list) {
     await writer.write(files.length ? `${files.join('\n')}\n` : '');
     await writer.flush();
-    return { ok: true, code: 0, files, passed: 0, failed: 0, failures: [], timeoutMs };
+    return {
+      ok: true,
+      code: 0,
+      files,
+      passed: 0,
+      failed: 0,
+      failures: [],
+      timeoutMs,
+      repeat,
+      roundsCompleted: 0,
+      failedRound: null,
+    };
   }
 
   if (!files.length) {
     await writer.write(`no matching tests for suite "${suite}"\n`);
     await writer.flush();
-    return { ok: false, code: 1, files, passed: 0, failed: 0, failures: [], timeoutMs };
+    return {
+      ok: false,
+      code: 1,
+      files,
+      passed: 0,
+      failed: 0,
+      failures: [],
+      timeoutMs,
+      repeat,
+      roundsCompleted: 0,
+      failedRound: null,
+    };
   }
 
   const started = Date.now();
   const failures = [];
+  const results = [];
+  const groups = groupsFor(files, suite, options.jobs);
   let passed = 0;
   let failed = 0;
+  let roundsCompleted = 0;
+  let failedRound = null;
 
-  async function runOne(file) {
-    const t0 = Date.now();
-    const result = await runFile(resolve(repoRoot, file), repoRoot, timeoutMs);
-    const ms = Date.now() - t0;
-    if (result.ok) {
-      passed += 1;
-      await writer.write(`  RUN   ${file} ... PASS ${ms}ms\n`);
-      return { file, ok: true, code: 0, lines: [] };
+  for (let round = 1; round <= repeat; round += 1) {
+    if (repeat > 1) {
+      await writer.write(`=== round ${round}/${repeat} ===\n`);
     }
-    failed += 1;
-    const lines = diagnosticLines(result, timeoutMs);
-    failures.push({ file, lines });
-    const body = lines.length ? lines.map(line => `    ${line}`).join('\n') : '    (no output)';
-    await writer.write(`  RUN   ${file} ... FAIL ${ms}ms\n${body}\n`);
-    return { file, ok: false, code: result.code || 1, lines };
-  }
+    let roundFailed = 0;
 
-  const results = [];
-  for (const group of groupsFor(files, suite, options.jobs)) {
-    results.push(...await runPool(group.files, group.jobs, runOne));
+    const runOne = async file => {
+      const t0 = Date.now();
+      const result = await runFile(resolve(repoRoot, file), repoRoot, timeoutMs);
+      const ms = Date.now() - t0;
+      if (result.ok) {
+        passed += 1;
+        await writer.write(`  RUN   ${file} ... PASS ${ms}ms\n`);
+        return { file, round, ok: true, code: 0, lines: [] };
+      }
+      failed += 1;
+      roundFailed += 1;
+      const lines = diagnosticLines(result, timeoutMs);
+      failures.push({ file, round, lines });
+      const body = lines.length ? lines.map(line => `    ${line}`).join('\n') : '    (no output)';
+      await writer.write(`  RUN   ${file} ... FAIL ${ms}ms\n${body}\n`);
+      return { file, round, ok: false, code: result.code || 1, lines };
+    };
+
+    for (const group of groups) {
+      results.push(...await runPool(group.files, group.jobs, runOne));
+    }
+    roundsCompleted = round;
+    if (roundFailed > 0) {
+      failedRound = round;
+      break;
+    }
   }
 
   const elapsed = ((Date.now() - started) / 1000).toFixed(1);
-  await writer.write(`\n${passed} passed, ${failed} failed (${elapsed}s)\n`);
+  if (repeat === 1) {
+    await writer.write(`\n${passed} passed, ${failed} failed (${elapsed}s)\n`);
+  } else if (failed === 0) {
+    await writer.write(`\n${passed} passed, ${failed} failed across ${roundsCompleted}/${repeat} rounds (${elapsed}s)\n`);
+  } else {
+    await writer.write(`\n${passed} passed, ${failed} failed (failed at round ${failedRound}/${repeat}, ${elapsed}s)\n`);
+  }
   await writer.flush();
   return {
     ok: failed === 0,
@@ -372,6 +722,9 @@ export async function runSuiteTests(options = {}) {
     failures,
     results,
     timeoutMs,
+    repeat,
+    roundsCompleted,
+    failedRound,
   };
 }
 
@@ -403,6 +756,7 @@ async function main() {
     suite: parsed.suite,
     filters: parsed.filters,
     jobs: parsed.jobs ?? undefined,
+    repeat: parsed.repeat,
     list: parsed.list,
   });
   return result.code;
