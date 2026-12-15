@@ -98,6 +98,12 @@ export function recommendTemuDelists({ inventory, traffic, sales, site, now = Da
 
   if (!account || inventory?.complete !== true)
     return result("needs_review", "在售商品列表未读全，暂不能核对下架建议。");
+  if (inventory.total === 0 && inventory.liveCount === 0 && inventory.products?.length === 0 &&
+      inventory.fresh === true && !inventory.sampled && !inventory.hiddenVariantRows) {
+    data.inventoryEmpty = true;
+    data.coverageComplete = true;
+    return result("completed", "已核实当前店铺没有在售商品，无需下架。");
+  }
   if (!reportAvailable)
     return result("needs_review", "尚未拿到同店、同站点、同周期的近 30 天商品流量和支付件数明细。");
 

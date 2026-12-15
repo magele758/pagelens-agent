@@ -293,6 +293,10 @@ export function operateTemuSellerData({
       const loaders = root.querySelectorAll(busySelector);
       for (const el of loaders) {
         if (!rendered(el)) continue;
+        // Full-service shops show an independently loading recommendations strip below pagination.
+        const spin = el.closest?.('[data-testid="beast-core-spin"]');
+        if (spin?.querySelector('[class*="opportunity-product_opportunitySection__"]') &&
+            !spin.querySelector('table,[role="grid"],[role="table"]')) continue;
         if (hasLayout) {
           const rect = el.getBoundingClientRect();
           if (rect.width <= 0 || rect.height <= 0) continue;
@@ -1537,11 +1541,14 @@ export function operateTemuSellerData({
         last.bottom - track.top >= viewport.scrollHeight - 16;
     }
     const emptyMessage = productRows.length ? undefined : readEmptyMessage();
+    // Let the active-only reader switch from a verified empty All tab. It still
+    // has to observe a stable, selected On Sale tab before reporting inventory.
+    const emptyAll = selectedAll && allScope && allCount === 0;
     return {
       ok: true, records: productRows, empty: Boolean(emptyMessage), page, total: rowTotal, size,
       more, allScope, selectedAll, allCount, liveCount, liveScope,
       confirmedEmpty: Boolean(emptyMessage && exactTotal && rowTotal === 0 &&
-        (inventoryScope === "active" ? liveScope : selectedAll && allCount === 0)),
+        (inventoryScope === "active" ? liveScope || (emptyAll && liveCount === 0) : emptyAll)),
       tableFound: Boolean(productBody), pageKey: inventoryKey, recordsKey, fullyRendered, scroll, warnings,
       expectedSkcs, hiddenVariantRows, expandableGroupCount: expandable.length, variantCoverage, unresolvedVariantDisclosures,
       visibility: document.visibilityState,

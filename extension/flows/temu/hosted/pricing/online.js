@@ -403,34 +403,42 @@ async function readRenderedFeishuWorkbook(token, limits, requestedSheet) {
       return raw ? dec.decode(raw) : "";
     };
     const mediaThumbCache = new Map();
-    const compressMediaToDataUrl = async mediaPath => {
-      if (mediaThumbCache.has(mediaPath)) return mediaThumbCache.get(mediaPath);
-      if (mediaThumbCache.size >= 24) return "";
+    const compressMediaToDataUrl = async (mediaPath, productionBlank) => {
+      const key = productionBlank ? "blank:" + mediaPath : mediaPath;
+      if (mediaThumbCache.has(key)) return mediaThumbCache.get(key);
+      if (mediaThumbCache.size >= 24 && !productionBlank) return "";
       let out = "";
       try {
         const raw = await readEntryBytes(mediaPath);
         if (raw && raw.byteLength > 0 && raw.byteLength <= 8 * 1024 * 1024 && typeof createImageBitmap === "function") {
           const mime = /\.png$/iu.test(mediaPath) ? "image/png" : /\.webp$/iu.test(mediaPath) ? "image/webp" : "image/jpeg";
           const bmp = await createImageBitmap(new Blob([raw], { type: mime }));
-          const maxDim = 360;
-          const scale = Math.min(1, maxDim / Math.max(bmp.width || 1, bmp.height || 1));
-          const w = Math.max(1, Math.round((bmp.width || 1) * scale));
-          const h = Math.max(1, Math.round((bmp.height || 1) * scale));
-          const canvas = document.createElement("canvas");
-          canvas.width = w;
-          canvas.height = h;
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
-            ctx.fillStyle = "#ffffff";
-            ctx.fillRect(0, 0, w, h);
-            ctx.drawImage(bmp, 0, 0, w, h);
-            const candidate = canvas.toDataURL("image/jpeg", 0.72);
-            if (candidate.startsWith("data:image/jpeg;base64,") && candidate.length <= 45_000) out = candidate;
-          }
-          bmp.close?.();
+          try {
+            // The cylinder renderer and the detail crops both require >= 1000 native pixels.
+            const maxDim = productionBlank ? 1254 : 360;
+            const scale = Math.min(1, maxDim / Math.max(bmp.width || 1, bmp.height || 1));
+            const w = Math.max(1, Math.round((bmp.width || 1) * scale));
+            const h = Math.max(1, Math.round((bmp.height || 1) * scale));
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.fillStyle = "#ffffff";
+              ctx.fillRect(0, 0, w, h);
+              ctx.drawImage(bmp, 0, 0, w, h);
+              for (const quality of productionBlank ? [0.94, 0.88, 0.82, 0.76, 0.7] : [0.72]) {
+                const candidate = canvas.toDataURL("image/jpeg", quality);
+                if (candidate.startsWith("data:image/jpeg;base64,") && candidate.length <= (productionBlank ? 60_000 : 45_000)) {
+                  out = candidate;
+                  break;
+                }
+              }
+            }
+          } finally { bmp.close?.(); }
         }
       } catch { /* keep empty on decode error */ }
-      mediaThumbCache.set(mediaPath, out);
+      mediaThumbCache.set(key, out);
       return out;
     };
     const parser = new DOMParser();
@@ -553,7 +561,8 @@ async function readRenderedFeishuWorkbook(token, limits, requestedSheet) {
               const mediaTag = mediaInfo?.tag || embedId.replace(/[^A-Za-z0-9_-]/g, "_");
               if (Number.isInteger(rIdx) && rIdx >= 0 && Number.isInteger(cIdx) && cIdx >= 0 && mediaTag) {
                 const addrKey = rIdx + "," + cIdx;
-                const dataUrl = mediaInfo?.path ? await compressMediaToDataUrl(mediaInfo.path) : "";
+                const productionBlank = name === "杯子素材" && addrKey === "3,1";
+                const dataUrl = mediaInfo?.path ? await compressMediaToDataUrl(mediaInfo.path, productionBlank) : "";
                 if (dataUrl) {
                   images[addrKey] = { identifier: mediaTag, dataUrl };
                 } else if (!formulas[addrKey]) {

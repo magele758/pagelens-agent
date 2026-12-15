@@ -101,6 +101,10 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
     }
   }
   assert.deepEqual(clicks, []);
+  spinner.innerHTML = '<div class="opportunity-product_opportunitySection__a"></div><div class="Spn_spinningMask_x"></div>';
+  assert.equal(read(goods, "products", scope).ok, true, "the recommendation strip loads separately");
+  spinner.append(document.createElement("table"));
+  assert.equal(read(goods, "products", scope).code, "loading", "never ignore a spinner wrapping a table");
   spinner.hidden = true;
   assert.equal(read(goods, "products", scope).ok, true);
   document.querySelector("main").setAttribute("aria-busy", "true");
