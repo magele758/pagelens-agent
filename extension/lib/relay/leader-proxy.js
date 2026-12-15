@@ -5,7 +5,7 @@
  * - 绝不读取 `chrome.cookies` / `document.cookie`，也绝不转发调用方 `headers`。
  * - 所有上游请求固定使用 `{ credentials: "include", cache: "no-store", redirect: "error" }`。
  * - 只允许 9 条 PageLens 白名单路径与对应 HTTP 方法，拒绝 URL、查询串、片段、路径穿越与编码斜杠。
- * - 所有 POST 代理请求前核验当前登录 scope；签发 Relay Token 前后双次核验 scope 防止中途切换账号。
+ * - 所有 POST 代理请求与 Relay Token 签发均在请求前后双次核验当前登录 scope，防止中途切换账号或登出。
  * - 请求体与响应体递归剥离 Cookie 相关字段。
  */
 
@@ -483,9 +483,55 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
       sanitizedBody = { ok: false, code: "invalid_upstream_response" };
     }
 
+    const isAuthError = status === 401 || status === 403
+      || (validJson && (
+        String(sanitizedBody?.code ?? "").trim() === "-702"
+        || String(sanitizedBody?.data?.code ?? "").trim() === "-702"
+      ));
+    if (isAuthError) {
+      return {
+        ...(requestId ? { requestId } : {}),
+        ok: false,
+        status: status === 401 || status === 403 ? status : 401,
+        code: "auth_required",
+        error: "Gateway authentication required",
+        verifiedScope: null,
+        body: validJson ? sanitizedBody : { ok: false, code: "auth_required" },
+        ...(retryAfter ? { retryAfter } : {}),
+      };
+    }
+
     const verifiedScope = httpOk && validJson && !isGatewayRejected(sanitizedBody)
       ? normalizeScopeTuple(unwrapIdentityPayload(sanitizedBody))
       : null;
+
+    if (req.scope != null) {
+      if (!verifiedScope) {
+        const code = validJson ? "identity_unavailable" : "invalid_upstream_response";
+        return {
+          ...(requestId ? { requestId } : {}),
+          ok: false,
+          status: httpOk ? 403 : status,
+          code,
+          error: "Unable to verify current browser identity",
+          verifiedScope: null,
+          body: { ok: false, code },
+          ...(retryAfter ? { retryAfter } : {}),
+        };
+      }
+      if (!scopesEqual(verifiedScope, req.scope)) {
+        return {
+          ...(requestId ? { requestId } : {}),
+          ok: false,
+          status: 403,
+          code: "proxy_scope_mismatch",
+          error: "Current browser identity scope does not match requested scope",
+          verifiedScope: null,
+          body: { ok: false, code: "proxy_scope_mismatch" },
+          ...(retryAfter ? { retryAfter } : {}),
+        };
+      }
+    }
 
     return {
       ...(requestId ? { requestId } : {}),
@@ -498,41 +544,77 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
     };
   }
 
-  const identity = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
-  if (!identity.ok) {
+  const before = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
+  if (!before.ok) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
-      status: identity.status,
-      code: identity.code,
-      error: identity.error,
+      status: before.status,
+      code: before.code,
+      error: before.error,
       verifiedScope: null,
-      body: { ok: false, code: identity.code },
+      body: { ok: false, code: before.code },
     };
   }
 
-  const { verifiedScope } = identity;
-  if (req.scope != null && !scopesEqual(verifiedScope, req.scope)) {
+  const beforeScope = before.verifiedScope;
+  if (req.scope != null && !scopesEqual(beforeScope, req.scope)) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
       status: 403,
       code: "proxy_scope_mismatch",
       error: "Current browser identity scope does not match requested scope",
-      verifiedScope,
+      verifiedScope: null,
       body: { ok: false, code: "proxy_scope_mismatch" },
     };
   }
 
-  return performWhitelistedPost({
+  const res = await performWhitelistedPost({
     requestId,
     cleanBaseUrl: baseCheck.cleanBaseUrl,
     path,
     body: req.body,
-    verifiedScope,
+    verifiedScope: beforeScope,
     fetchImpl,
     timeoutMs,
   });
+
+  // Re-verify browser identity after the target POST to prevent mid-request account switching or logout.
+  const after = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
+  if (!after.ok) {
+    const isAuthRequired = after.code === "auth_required";
+    const code = isAuthRequired ? "auth_required" : "proxy_scope_mismatch";
+    return {
+      ...(requestId ? { requestId } : {}),
+      ok: false,
+      status: isAuthRequired ? after.status : 403,
+      code,
+      error: isAuthRequired
+        ? after.error
+        : "Browser identity changed or became unavailable during proxy request",
+      verifiedScope: null,
+      body: { ok: false, code },
+    };
+  }
+
+  const afterScope = after.verifiedScope;
+  if (!scopesEqual(beforeScope, afterScope) || (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+    return {
+      ...(requestId ? { requestId } : {}),
+      ok: false,
+      status: 403,
+      code: "proxy_scope_mismatch",
+      error: "Browser identity scope changed during proxy request",
+      verifiedScope: null,
+      body: { ok: false, code: "proxy_scope_mismatch" },
+    };
+  }
+
+  return {
+    ...res,
+    verifiedScope: afterScope,
+  };
 }
 
 export async function executeLeaderMintRelayToken(request, deps = {}) {
@@ -596,7 +678,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       status: 403,
       code: "proxy_scope_mismatch",
       error: "Current browser identity scope does not match requested scope",
-      verifiedScope: beforeScope,
+      verifiedScope: null,
     };
   }
 
@@ -617,18 +699,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
     timeoutMs: deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
   });
 
-  if (!res.ok) {
-    return {
-      ok: false,
-      requestId,
-      status: res.status,
-      code: res.code || (typeof res.body?.code === "string" && res.body.code) || "mint_failed",
-      error: res.error || (typeof res.body?.error === "string" && res.body.error) || (typeof res.body?.message === "string" && res.body.message) || "Failed to mint relay token",
-      verifiedScope: beforeScope,
-    };
-  }
-
-  // Re-verify browser identity after the issue call to prevent mid-request account switching.
+  // Re-verify browser identity after the issue call to prevent mid-request account switching or logout.
   const after = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
   if (!after.ok) {
     const code = after.code === "auth_required" ? "auth_required" : "proxy_scope_mismatch";
@@ -650,7 +721,18 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       status: 403,
       code: "proxy_scope_mismatch",
       error: "Browser identity scope changed during relay token mint",
-      verifiedScope: afterScope,
+      verifiedScope: null,
+    };
+  }
+
+  if (!res.ok) {
+    return {
+      ok: false,
+      requestId,
+      status: res.status,
+      code: res.code || (typeof res.body?.code === "string" && res.body.code) || "mint_failed",
+      error: res.error || (typeof res.body?.error === "string" && res.body.error) || (typeof res.body?.message === "string" && res.body.message) || "Failed to mint relay token",
+      verifiedScope: null,
     };
   }
 
@@ -661,7 +743,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       status: res.status >= 400 ? res.status : 403,
       code: (typeof res.body?.code === "string" && res.body.code) || (typeof res.body?.data?.code === "string" && res.body.data.code) || "mint_rejected",
       error: (typeof res.body?.error === "string" && res.body.error) || (typeof res.body?.message === "string" && res.body.message) || "Gateway rejected relay token mint",
-      verifiedScope: afterScope,
+      verifiedScope: null,
     };
   }
 
@@ -676,7 +758,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       status: 502,
       code: "invalid_relay_token_response",
       error: "Gateway returned an invalid relay token payload",
-      verifiedScope: afterScope,
+      verifiedScope: null,
     };
   }
 
@@ -687,7 +769,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       status: 403,
       code: "credential_mismatch",
       error: "Issued relay credential relayId does not match request",
-      verifiedScope: afterScope,
+      verifiedScope: null,
     };
   }
 
@@ -698,7 +780,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       status: 403,
       code: "credential_mismatch",
       error: "Issued relay credential machineId does not match request",
-      verifiedScope: afterScope,
+      verifiedScope: null,
     };
   }
 

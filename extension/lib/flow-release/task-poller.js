@@ -298,6 +298,7 @@ export function createFlowTaskPoller(deps = {}) {
   let timer = null;
   let busy = false;
   let inPoll = false;
+  let resumeDirectAfterBusy = false;
   let failureStreak = 0;
   let memoryInstanceId = "";
   let packagedCache = null;
@@ -343,7 +344,9 @@ export function createFlowTaskPoller(deps = {}) {
   }
 
   function isRelayAggregating() {
-    return Boolean(relayClient && typeof relayClient.isActiveAndConnected === "function" && relayClient.isActiveAndConnected());
+    if (!relayClient) return false;
+    if (typeof relayClient.isAggregating === "function") return Boolean(relayClient.isAggregating());
+    return Boolean(typeof relayClient.isActiveAndConnected === "function" && relayClient.isActiveAndConnected());
   }
 
   function shellVersion() {
@@ -451,7 +454,7 @@ export function createFlowTaskPoller(deps = {}) {
     const scopeIdentity = formatRelayScopeIdentity(relayScope);
     const fallbackBase = String(relayBaseUrl || "").trim().replace(/\/+$/, "");
 
-    return createFlowReleaseClient({
+    const client = createFlowReleaseClient({
       storage,
       getConfig: async () => {
         const cfg = await loadConfig();
@@ -466,7 +469,8 @@ export function createFlowTaskPoller(deps = {}) {
       getIdentity: async () => scopeIdentity,
       getShellVersion: () => shellVersion(),
       fetchImpl: async (url, init = {}) => {
-        const match = /\/api\/pagelens\/flows\/(resolve|payload|keys)$/u.exec(String(url || ""));
+        const target = String(url || "");
+        const match = /\/api\/pagelens\/flows\/(resolve|payload|keys)$/u.exec(target);
         if (match) {
           let body = {};
           if (typeof init?.body === "string" && init.body) {
@@ -482,11 +486,40 @@ export function createFlowTaskPoller(deps = {}) {
             headers: { "Content-Type": "application/json" },
           });
         }
-        const next = { ...init };
-        if (!next.signal && typeof AbortSignal?.timeout === "function") next.signal = AbortSignal.timeout(10_000);
-        return fetchImpl(url, next);
+        // Relay 模式下严禁用本浏览器自身 Cookie 直接 POST /api/pagelens/flows/report，
+        // 防止 Follower 登录另一公司账号时把原任务的 verify_fail / flowId 串报到别家账号；
+        // 失败错误码与详情仅通过 task.report 回报给所属 scope。
+        if (/\/api\/pagelens\/flows\/report$/u.test(target)) {
+          return new Response(JSON.stringify({
+            ok: false,
+            skipped: true,
+            code: "relay_telemetry_skipped",
+          }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({
+          ok: false,
+          code: "relay_route_forbidden",
+        }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
       },
     });
+
+    return {
+      ...client,
+      async reportFlowEvent() {
+        return {
+          ok: false,
+          skipped: true,
+          code: "relay_telemetry_skipped",
+          reason: "Relay 模式跳过直接 Cookie 遥测，错误详情由 task.report 回报给任务所属账号。",
+        };
+      },
+    };
   }
 
   function clearArmedTimer() {
@@ -550,6 +583,7 @@ export function createFlowTaskPoller(deps = {}) {
   }
 
   async function stop(config = null) {
+    resumeDirectAfterBusy = false;
     clearArmedTimer();
     await clearAlarm();
     const current = config || await loadConfig().catch(() => ({}));
@@ -706,9 +740,18 @@ export function createFlowTaskPoller(deps = {}) {
     }
     const flowEntry = resolveFlowEntry(task.flowId);
     const requireWrite = flowEntry?.sideEffect === "write";
-    const activeReleaseClient = opts.relayClient
-      ? createRelayFlowReleaseClient(opts.relayClient, opts.relayScope, opts.relayBaseUrl)
-      : flowReleaseClient;
+    const activeRelay = opts.relayClient ?? (reportViaRelay ? relayClient : null);
+    let activeReleaseClient = flowReleaseClient;
+    if (reportViaRelay || activeRelay) {
+      if (!deps.flowReleaseClient && (!activeRelay || typeof activeRelay.fetchUpstreamOperation !== "function")) {
+        return finishTaskReport(config, task, {
+          status: "failed",
+          errorCode: "relay_not_connected",
+          errorMessage: "本机中继未就绪，拒绝通过浏览器 Cookie 回退拉取流程。",
+        }, reportViaRelay);
+      }
+      activeReleaseClient = createRelayFlowReleaseClient(activeRelay, opts.relayScope, opts.relayBaseUrl);
+    }
 
     let prepared;
     try {
@@ -781,6 +824,10 @@ export function createFlowTaskPoller(deps = {}) {
       });
     } finally {
       busy = false;
+      if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !inPoll) {
+        resumeDirectAfterBusy = false;
+        void kick().catch(() => {});
+      }
     }
   }
 
@@ -817,6 +864,7 @@ export function createFlowTaskPoller(deps = {}) {
     const config = await loadConfig();
     if (isRelayAggregating()) {
       clearArmedTimer();
+      await clearAlarm();
       const who = provenance(config);
       await writeStatus({
         state: "relay_connected",
@@ -902,7 +950,9 @@ export function createFlowTaskPoller(deps = {}) {
     } finally {
       busy = false;
     }
-    await schedule(nextDelay);
+    if (!isRelayAggregating()) {
+      await schedule(nextDelay);
+    }
     return { ok: true, task: task.taskId };
   }
 
@@ -916,6 +966,10 @@ export function createFlowTaskPoller(deps = {}) {
       return { ok: false, code: "poll_failed" };
     } finally {
       inPoll = false;
+      if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !busy) {
+        resumeDirectAfterBusy = false;
+        void kick().catch(() => {});
+      }
     }
   }
 
@@ -937,8 +991,10 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function onConfigChanged() {
     const config = await loadConfig();
-    if (isRelayAggregating()) {
+    if (relayClient?.isActiveAndConnected?.()) {
       await relayClient.pushDeviceStatus?.().catch(() => {});
+    }
+    if (isRelayAggregating()) {
       return writeStatus({
         state: "relay_connected",
         nextPollAt: 0,
@@ -969,8 +1025,12 @@ export function createFlowTaskPoller(deps = {}) {
     return poll();
   }
 
-  async function onRelayStateChanged({ connected } = {}) {
-    if (connected) {
+  async function onRelayStateChanged(state = {}) {
+    const takingOver = Object.hasOwn(state, "aggregating")
+      ? state.aggregating === true
+      : (state.connected === true && (relayClient ? isRelayAggregating() : true));
+    if (takingOver) {
+      resumeDirectAfterBusy = false;
       clearArmedTimer();
       await clearAlarm();
       const config = await loadConfig().catch(() => ({}));
@@ -983,7 +1043,13 @@ export function createFlowTaskPoller(deps = {}) {
         lastError: "",
       });
     }
-    // Relay 关闭或断开：平滑回退原有直连短轮询
+    // Relay 关闭、断开或处于 waiting/revoked 无可用上游时：若正在执行任务则标记完工后恢复直连短轮询
+    if (inPoll || busy) {
+      resumeDirectAfterBusy = true;
+      return getStatus();
+    }
+    if (timer != null) return getStatus();
+    resumeDirectAfterBusy = false;
     return kick();
   }
 

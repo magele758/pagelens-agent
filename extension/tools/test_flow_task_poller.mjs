@@ -97,6 +97,7 @@ async function createHarness(overrides = {}) {
       },
     },
     executors: overrides.executors,
+    bridgeExecutor: overrides.bridgeExecutor,
   });
   return {
     local,
@@ -924,4 +925,362 @@ test("default flowReleaseClient wiring enforces /api/identity before executing p
   assert.equal(reports()[2].body.errorCode, null);
   assert.equal(reports()[2].body.errorMessage, null);
   assert.equal((await poller.getStatus()).lastTask.status, "succeeded");
+});
+
+test("relay mode isolates Follower verify_fail telemetry and never calls browser fetchImpl", async () => {
+  const release = await createSignedCollectorRelease();
+  const tamperedSignature = encodeBase64(
+    Uint8Array.from(Buffer.from(release.envelope.signature, "base64"), (byte, idx) => (idx === 0 ? byte ^ 0xff : byte)),
+  );
+  const tamperedEnvelope = {
+    ...release.envelope,
+    signature: tamperedSignature,
+  };
+
+  const local = createMemoryStorage();
+  const session = createMemoryStorage();
+  const browserCalls = [];
+  const relayOps = [];
+  const runs = [];
+  let activeEnvelope = tamperedEnvelope;
+
+  const relayClient = {
+    isActiveAndConnected: () => true,
+    isAggregating: () => true,
+    async fetchUpstreamOperation(operation, body) {
+      relayOps.push({ operation, body });
+      if (operation === "resolve") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            serverTime: new Date().toISOString(),
+            flows: [{
+              flow_id: "web-page-collector",
+              decision: "allow",
+              unchanged: false,
+              release: activeEnvelope,
+              params_cap: { maxChars: 200 },
+              offline_policy: "fail_closed",
+              ttl_sec: 0,
+            }],
+          },
+        };
+      }
+      if (operation === "payload") {
+        return {
+          status: 200,
+          body: {
+            ok: true,
+            serverTime: new Date().toISOString(),
+            payload: release.payload,
+            release: activeEnvelope,
+          },
+        };
+      }
+      throw new Error(`unexpected relay upstream operation: ${operation}`);
+    },
+  };
+
+  const poller = createFlowTaskPoller({
+    storage: local,
+    sessionStorage: session,
+    packagedDefaults: {
+      ...PACKAGED,
+      trustedPublicKeys: { "alpha-key": release.spki },
+    },
+    fetchImpl: async (url, init = {}) => {
+      const target = String(url);
+      const body = init.body ? JSON.parse(init.body) : null;
+      browserCalls.push({ url: target, init, body });
+      if (target === `${GATEWAY}/api/identity`) {
+        return jsonResponse({ tenantId: "other-company", userId: "7777", identify: "1", clientType: "0" });
+      }
+      if (target === `${GATEWAY}/api/pagelens/flows/report`) {
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ ok: true });
+    },
+    now: () => 1_700_000_000_000,
+    random: () => 0.5,
+    setTimer: () => 1,
+    clearTimer: () => {},
+    alarms: { async create() {}, async clear() {} },
+    runtime: {
+      id: "ext-test",
+      getManifest: () => ({ version: "0.12.2" }),
+      getURL: path => `https://extension.invalid/${path}`,
+    },
+    navigator: {
+      userAgent: "Mozilla/5.0 (Macintosh) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36",
+      platform: "MacIntel",
+    },
+    executors: {
+      "web-page-collector": async (params, opts) => {
+        runs.push({ params, opts });
+        return { title: "Relay Verified Page", finalUrl: params.url };
+      },
+    },
+  });
+  poller.attachRelayClient(relayClient);
+  await local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...SAVED });
+
+  const leaderScope = { tenantId: "leader-company", userId: "1001", identify: "1", edition: "0" };
+
+  // 1. Tampered Ed25519 signature via Relay: fails verification, skips executor, zero browser fetch calls
+  const failed = await poller.executeDispatchedTask(
+    {
+      taskId: "relay-task-tampered",
+      flowId: "web-page-collector",
+      capabilityKind: "flow",
+      leaseToken: "relay-lease-1",
+      params: { url: "https://example.com/tampered" },
+    },
+    {
+      relayScope: leaderScope,
+      relayBaseUrl: GATEWAY,
+    },
+  );
+  assert.equal(failed.status, "failed");
+  assert.match(failed.errorCode, /signature|verify/i);
+  assert.equal(failed.errorCode, "bad_signature");
+  assert.equal(runs.length, 0);
+  assert.deepEqual(relayOps.map(op => op.operation), ["resolve", "payload"]);
+  assert.equal(browserCalls.filter(call => call.url.endsWith("/api/pagelens/flows/report")).length, 0);
+  assert.equal(browserCalls.filter(call => call.url.endsWith("/api/identity")).length, 0);
+  assert.equal(browserCalls.length, 0);
+  assert.equal((await poller.getStatus()).lastTask.status, "failed");
+
+  // 2. Valid Ed25519 signature via Relay: succeeds and still makes zero browser fetch calls
+  activeEnvelope = release.envelope;
+  const succeeded = await poller.executeDispatchedTask(
+    {
+      taskId: "relay-task-valid",
+      flowId: "web-page-collector",
+      capabilityKind: "flow",
+      leaseToken: "relay-lease-2",
+      params: { url: "https://example.com/valid" },
+    },
+    {
+      relayScope: leaderScope,
+      relayBaseUrl: GATEWAY,
+    },
+  );
+  assert.equal(succeeded.status, "succeeded");
+  assert.equal(succeeded.errorCode, null);
+  assert.equal(succeeded.errorMessage, null);
+  assert.deepEqual(succeeded.result, { title: "Relay Verified Page", finalUrl: "https://example.com/valid" });
+  assert.equal(runs.length, 1);
+  assert.deepEqual(runs[0].params, { url: "https://example.com/valid" });
+  assert.deepEqual(runs[0].opts, {
+    headless: true,
+    paramsCap: { maxChars: 200 },
+    remotePayload: release.payload,
+  });
+  assert.deepEqual(relayOps.map(op => op.operation), ["resolve", "payload", "resolve", "payload"]);
+  assert.equal(browserCalls.length, 0);
+  assert.equal((await poller.getStatus()).lastTask.status, "succeeded");
+});
+
+test("relay waiting/revoked preserves direct short polling, leader_proxy/relay_token takes over, and fallback resumes cleanly", async () => {
+  let nextPollAfterMs = 15_000;
+  const h = await createHarness({
+    onFetch: () => jsonResponse({ nextPollAfterMs }),
+  });
+  await seed(h);
+
+  const relayState = { connected: true, aggregating: false };
+  const relayClient = {
+    isActiveAndConnected: () => relayState.connected,
+    isAggregating: () => relayState.aggregating,
+  };
+  h.poller.attachRelayClient(relayClient);
+
+  const clearCount = () => h.alarmLog.filter(item => item.op === "clear").length;
+
+  // Start direct polling while Relay is connected in waiting (aggregating=false)
+  await h.poller.poll();
+  assert.equal(h.polls().length, 1);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].ms, 15_000);
+  const initialTimerId = h.armed()[0].id;
+  assert.equal(h.lastAlarm()?.name, FLOW_TASK_POLL_ALARM);
+  assert.equal(h.lastAlarm()?.info?.delayInMinutes, 1);
+  assert.equal(clearCount(), 0);
+
+  // waiting state notifications (both explicit aggregating:false and omitted aggregating) preserve direct timer and alarm
+  const waitingStatus = await h.poller.onRelayStateChanged({ connected: true, aggregating: false, mode: "waiting" });
+  assert.equal(waitingStatus.state, "idle");
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].id, initialTimerId);
+  assert.equal(clearCount(), 0);
+  assert.equal(h.polls().length, 1);
+
+  const implicitWaitingStatus = await h.poller.onRelayStateChanged({ connected: true });
+  assert.equal(implicitWaitingStatus.state, "idle");
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].id, initialTimerId);
+  assert.equal(clearCount(), 0);
+  assert.equal(h.polls().length, 1);
+
+  // Direct polling still runs on pollNow() and onAlarm() while in waiting
+  assert.deepEqual(await h.poller.onAlarm({ name: FLOW_TASK_POLL_ALARM }), { skipped: true, reason: "active_timer" });
+  nextPollAfterMs = 120_000;
+  await h.poller.pollNow();
+  assert.equal(h.polls().length, 2);
+  assert.equal(h.armed().length, 0);
+  assert.equal(h.lastAlarm()?.info?.delayInMinutes, 2);
+
+  nextPollAfterMs = 15_000;
+  await h.poller.onAlarm({ name: FLOW_TASK_POLL_ALARM });
+  assert.equal(h.polls().length, 3);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].ms, 15_000);
+  assert.equal(clearCount(), 0);
+
+  // Transition to leader_proxy (aggregating=true): clears timer and alarm, suppresses poll()/onAlarm()
+  relayState.connected = true;
+  relayState.aggregating = true;
+  const proxyStatus = await h.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "leader_proxy" });
+  assert.equal(proxyStatus.state, "relay_connected");
+  assert.equal(proxyStatus.nextPollAt, 0);
+  assert.equal((await h.poller.getStatus()).state, "relay_connected");
+  assert.equal(h.armed().length, 0);
+  assert.equal(clearCount(), 1);
+  assert.equal(h.alarmLog.at(-1)?.op, "clear");
+  assert.equal(h.alarmLog.at(-1)?.name, FLOW_TASK_POLL_ALARM);
+
+  assert.deepEqual(await h.poller.poll(), { ok: true, mode: "relay", skipped: true });
+  assert.deepEqual(await h.poller.pollNow(), { ok: true, mode: "relay", skipped: true });
+  assert.deepEqual(await h.poller.onAlarm({ name: FLOW_TASK_POLL_ALARM }), { skipped: true, reason: "relay_connected" });
+  assert.equal(h.polls().length, 3);
+
+  // Transition back to waiting (aggregating=false): smoothly resumes direct polling without duplicating timer
+  relayState.connected = false;
+  relayState.aggregating = false;
+  await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "waiting" });
+  assert.equal(h.polls().length, 4);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].ms, 15_000);
+  assert.equal((await h.poller.getStatus()).state, "idle");
+  const resumedWaitingTimerId = h.armed()[0].id;
+
+  await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "waiting" });
+  assert.equal(h.polls().length, 4);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].id, resumedWaitingTimerId);
+
+  // Transition to relay_token (aggregating=true), then to revoked (aggregating=false)
+  relayState.connected = true;
+  relayState.aggregating = true;
+  const clearsBeforeTokenTakeover = clearCount();
+  const tokenStatus = await h.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "relay_token" });
+  assert.equal(tokenStatus.state, "relay_connected");
+  assert.equal(tokenStatus.nextPollAt, 0);
+  assert.equal(h.armed().length, 0);
+  assert.equal(clearCount(), clearsBeforeTokenTakeover + 1);
+  assert.deepEqual(await h.poller.poll(), { ok: true, mode: "relay", skipped: true });
+  assert.deepEqual(await h.poller.onAlarm({ name: FLOW_TASK_POLL_ALARM }), { skipped: true, reason: "relay_connected" });
+  assert.equal(h.polls().length, 4);
+
+  relayState.connected = true;
+  relayState.aggregating = false;
+  await h.poller.onRelayStateChanged({ connected: true, aggregating: false, mode: "revoked" });
+  assert.equal(h.polls().length, 5);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].ms, 15_000);
+  assert.equal((await h.poller.getStatus()).state, "idle");
+  const resumedRevokedTimerId = h.armed()[0].id;
+
+  // Repeated revoked transition preserves already-armed timer without clearing alarm or duplicating poll
+  const clearsBeforeRepeatRevoked = clearCount();
+  await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "revoked" });
+  assert.equal(h.polls().length, 5);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].id, resumedRevokedTimerId);
+  assert.equal(clearCount(), clearsBeforeRepeatRevoked);
+
+  // Fallback while busy === true (dispatched task running when revoked arrives) resumes direct polling after task finishes
+  relayState.connected = true;
+  relayState.aggregating = true;
+  await h.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "relay_token" });
+  assert.equal(h.armed().length, 0);
+
+  let finishBridgeTask;
+  const busyPoller = await createHarness({
+    onFetch: () => jsonResponse({ nextPollAfterMs: 15_000 }),
+    bridgeExecutor: {
+      async execute() {
+        await new Promise((resolve) => { finishBridgeTask = resolve; });
+        return { ok: true, result: { done: true } };
+      },
+    },
+  });
+  await seed(busyPoller);
+  const busyRelayState = { connected: true, aggregating: true };
+  busyPoller.poller.attachRelayClient({
+    isActiveAndConnected: () => busyRelayState.connected,
+    isAggregating: () => busyRelayState.aggregating,
+  });
+  await busyPoller.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "relay_token" });
+
+  // Also check defense-in-depth: reportViaRelay without fetchUpstreamOperation fails closed without touching browser fetch
+  const failClosed = await busyPoller.poller.executeDispatchedTask({
+    taskId: "plt_no_upstream",
+    flowId: "web-page-collector",
+    leaseToken: "lease_no_upstream",
+    capabilityKind: "flow",
+    params: {},
+  }, { reportViaRelay: true });
+  // Because createHarness injected flowReleaseClient stub, test with real poller without flowReleaseClient below
+  assert.equal(failClosed.status, "failed");
+
+  const runningTask = busyPoller.poller.executeDispatchedTask({
+    taskId: "plt_busy_revoke",
+    flowId: "extract_page",
+    leaseToken: "lease_busy",
+    capabilityKind: "bridge",
+    params: {},
+  }, { reportViaRelay: true });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  // Relay revokes while bridge task is still executing (busy === true)
+  busyRelayState.aggregating = false;
+  await busyPoller.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "revoked" });
+  assert.equal(busyPoller.polls().length, 0, "must not poll concurrently while busy");
+
+  // Once dispatched task completes, direct polling MUST resume automatically
+  finishBridgeTask();
+  await runningTask;
+  for (let i = 0; i < 10 && busyPoller.polls().length < 1; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  }
+  assert.equal(busyPoller.polls().length, 1, "direct polling must resume automatically after busy dispatched task ends");
+  assert.equal(busyPoller.armed().length, 1);
+
+  // Defense-in-depth without injected flowReleaseClient: reportViaRelay with missing fetchUpstreamOperation fails closed
+  const noCookieCalls = [];
+  const isolatedPoller = createFlowTaskPoller({
+    storage: createMemoryStorage(),
+    sessionStorage: createMemoryStorage(),
+    packagedDefaults: { enabled: false },
+    fetchImpl: async (url) => {
+      noCookieCalls.push(String(url));
+      return jsonResponse({ ok: true });
+    },
+    alarms: { async create() {}, async clear() {} },
+    setTimer: () => 1,
+    clearTimer: () => {},
+    runtime: { id: "ext-test", getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+  });
+  const missingRelayResult = await isolatedPoller.executeDispatchedTask({
+    taskId: "plt_missing_relay",
+    flowId: "web-page-collector",
+    leaseToken: "lease_missing",
+    capabilityKind: "flow",
+    params: {},
+  }, { reportViaRelay: true });
+  assert.equal(missingRelayResult.status, "failed");
+  assert.equal(missingRelayResult.errorCode, "relay_not_connected");
+  assert.deepEqual(noCookieCalls, []);
 });

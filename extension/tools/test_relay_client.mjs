@@ -125,6 +125,14 @@ function createMockWebSocket() {
   return ws;
 }
 
+async function signWelcomeHmac(token, serverNonce, clientNonce, relayId, deviceId) {
+  return hmacSha256Hex(token, `${serverNonce}:${clientNonce}:${relayId}:${deviceId}`);
+}
+
+async function signRebindHmac(token, rebindNonce, relayId, newDeviceId) {
+  return hmacSha256Hex(token, `rebind:${rebindNonce}:${relayId}:${newDeviceId}`);
+}
+
 async function flushMicrotasks(rounds = 8) {
   for (let i = 0; i < rounds; i += 1) {
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -264,34 +272,63 @@ test("20s application-layer JSON ping, alarm keepalive fallback, HMAC auth, and 
   ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
   await flushMicrotasks();
 
-  // Verify Challenge-Response HMAC-SHA256
+  // Verify Challenge-Response HMAC-SHA256 + 32-byte hex clientNonce
   assert.equal(ws.sent.length, 1);
   const authMsg = ws.sent[0];
   assert.equal(authMsg.type, RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
   assert.equal(authMsg.deviceId, "pl-chrome-leader-001");
   assert.equal(authMsg.authSeq, 3);
+  assert.match(authMsg.clientNonce, /^[a-f0-9]{64}$/u);
   assert.equal(authMsg.hmac, await hmacSha256Hex("secret-browser-token-001", nonce));
   assert.equal(await storage.get(FLOW_TASK_STORAGE_KEYS.instanceId), undefined, "instanceId must never be in local storage");
   assert.equal(await sessionStorage.get(FLOW_TASK_STORAGE_KEYS.instanceId), authMsg.instanceId);
 
-  // Server sends welcome (incremented authSeq=4)
+  // Server sends welcome (incremented authSeq=4) with valid bidirectional serverHmac
+  const welcomeRelayId = "plr_host_11111111-1111-4111-8111-111111111111";
+  const serverHmac = await signWelcomeHmac(
+    "secret-browser-token-001",
+    nonce,
+    authMsg.clientNonce,
+    welcomeRelayId,
+    "pl-chrome-leader-001",
+  );
+  let seqInStorageWhenAckSent = 0;
+  const origSend = ws.send;
+  ws.send = (text) => {
+    const parsed = JSON.parse(text);
+    if (parsed.type === RELAY_MESSAGE_TYPES.AUTH_ACK) {
+      // Capture persisted authSeq synchronously via storage snapshot check right before send
+      storage.get(RELAY_CONFIG_STORAGE_KEY).then((cfg) => {
+        seqInStorageWhenAckSent = cfg?.authSeq ?? 0;
+      });
+    }
+    origSend(text);
+  };
   ws.serverSend({
     type: RELAY_MESSAGE_TYPES.WELCOME,
     deviceId: "pl-chrome-leader-001",
     authSeq: 4,
-    relayId: "plr_host_11111111-1111-4111-8111-111111111111",
+    relayId: welcomeRelayId,
     machineId: "plm-99999999-9999-4999-8999-999999999999",
+    serverHmac,
   });
   await flushMicrotasks();
 
-  // authSeq=4 persisted, machineId kept in memory only
+  // authSeq=4 persisted BEFORE auth.ack, and auth.ack sent BEFORE auth.report
   const updatedRelayCfg = await loadRelayConfig(storage);
   assert.equal(updatedRelayCfg.authSeq, 4);
+  assert.equal(seqInStorageWhenAckSent, 4);
   assert.equal(Object.hasOwn(await storage.get(RELAY_CONFIG_STORAGE_KEY), "machineId"), false);
   assert.equal(client.getMachineId(), "plm-99999999-9999-4999-8999-999999999999");
 
+  const ackIndex = ws.sent.findIndex((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK);
+  const reportIndex = ws.sent.findIndex((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
+  assert.ok(ackIndex > 0, "auth.ack must be sent after welcome");
+  assert.equal(ws.sent[ackIndex].authSeq, 4);
+  assert.ok(reportIndex > ackIndex, "auth.ack must be sent before auth.report");
+
   // auth.report sent with probed identity & device metadata
-  const reportMsg = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
+  const reportMsg = ws.sent[reportIndex];
   assert.ok(reportMsg);
   assert.equal(reportMsg.loggedIn, true);
   assert.equal(reportMsg.baseUrl, GATEWAY);
@@ -328,6 +365,7 @@ test("20s application-layer JSON ping, alarm keepalive fallback, HMAC auth, and 
   assert.equal(client.isActiveAndConnected(), false);
   const reconnectTimer = timers.armed().find((t) => t.ms >= 250 && t.ms <= 60_000);
   assert.ok(reconnectTimer, "jittered reconnect timer must be armed on unexpected disconnect");
+  await client.disconnect({ keepEnabled: false });
 
   // Static guard: zero offscreen document usage in relay modules, sw.js wires installRelayClient & alarm
   for (const rel of [
@@ -999,6 +1037,8 @@ test("live integration with real native/relay-daemon: Leader token mint, /v1/pai
   let clientA = null;
   let clientB = null;
   let clientClone = null;
+  let pollerA = null;
+  let pollerB = null;
 
   try {
     const info = await daemon.start();
@@ -1028,7 +1068,7 @@ test("live integration with real native/relay-daemon: Leader token mint, /v1/pai
     });
     await saveRelayConfig({ enabled: true }, storageA);
 
-    const pollerA = createFlowTaskPoller({
+    pollerA = createFlowTaskPoller({
       storage: storageA,
       sessionStorage: createMemoryStorage(),
       packagedDefaults: { enabled: false },
@@ -1083,7 +1123,7 @@ test("live integration with real native/relay-daemon: Leader token mint, /v1/pai
     await storageB.set(PROFILE_MARKER_STORAGE_KEY, "adspower-original-marker");
 
     const bridgeCalls = [];
-    const pollerB = createFlowTaskPoller({
+    pollerB = createFlowTaskPoller({
       storage: storageB,
       sessionStorage: createMemoryStorage(),
       packagedDefaults: { enabled: false },
@@ -1130,6 +1170,7 @@ test("live integration with real native/relay-daemon: Leader token mint, /v1/pai
 
     // 4. Close Leader A! Relay Token keeps Daemon running with 0ms interruption!
     await clientA.disconnect({ keepEnabled: false });
+    await pollerA.stop();
 
     // 5. Dispatch both an Ed25519-verified Flow task and a controlled Bridge task to zero-login Follower B
     pendingFollowerTasks.push(
@@ -1200,7 +1241,7 @@ test("live integration with real native/relay-daemon: Leader token mint, /v1/pai
     const newCloneDeviceId = await clonedStorage.get(FLOW_RELEASE_DEVICE_ID_KEY);
     assert.notEqual(newCloneDeviceId, deviceB);
     assert.notEqual(await clonedStorage.get(PROFILE_MARKER_STORAGE_KEY), "adspower-original-marker");
-    assert.equal((await loadRelayConfig(clonedStorage)).authSeq, 1);
+    assert.equal((await loadRelayConfig(clonedStorage)).authSeq, 2);
     assert.deepEqual(
       (await clonedStorage.get(FLOW_RELEASE_STORAGE_KEYS.config)).trustedPublicKeys,
       { "alpha-key": signedRelease.spki },
@@ -1212,6 +1253,8 @@ test("live integration with real native/relay-daemon: Leader token mint, /v1/pai
     await clientClone?.disconnect({ keepEnabled: false }).catch(() => {});
     await clientB?.disconnect({ keepEnabled: false }).catch(() => {});
     await clientA?.disconnect({ keepEnabled: false }).catch(() => {});
+    await pollerB?.stop().catch(() => {});
+    await pollerA?.stop().catch(() => {});
     await daemon.close();
     rmSync(privateDir, { recursive: true, force: true });
   }
@@ -1395,25 +1438,35 @@ test("live Leader Proxy fallback via real daemon + task.cancel aborts active tas
       },
       alarms: { async create() {}, async clear() {} },
     });
-    await cancelClient.connect();
-    wsCancel.serverOpen();
-    wsCancel.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-cancel" });
-    await flushMicrotasks();
-    wsCancel.serverSend({ type: RELAY_MESSAGE_TYPES.WELCOME, deviceId: "pl-cancel-dev-0001", authSeq: 2, relayId: "plr_host_cancel" });
-    await flushMicrotasks();
+    try {
+      await cancelClient.connect();
+      wsCancel.serverOpen();
+      wsCancel.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-cancel" });
+      await flushMicrotasks();
+      const cancelAuth = wsCancel.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      wsCancel.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId: "pl-cancel-dev-0001",
+        authSeq: 2,
+        relayId: "plr_host_cancel",
+        serverHmac: await signWelcomeHmac("cancel-token", "n-cancel", cancelAuth.clientNonce, "plr_host_cancel", "pl-cancel-dev-0001"),
+      });
+      await flushMicrotasks();
 
-    wsCancel.serverSend({
-      type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
-      task: { taskId: "plt_slow", flowId: "web-page-collector", leaseToken: "lease_slow", capabilityKind: "flow", params: {} },
-    });
-    await flushMicrotasks();
-    wsCancel.serverSend({ type: RELAY_MESSAGE_TYPES.TASK_CANCEL, taskId: "plt_slow" });
-    await flushMicrotasks();
-    assert.equal(abortedSignal, true);
-    releaseSlowTask();
-    await flushMicrotasks();
-    assert.equal(wsCancel.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length, 0);
-    await cancelClient.disconnect({ keepEnabled: false });
+      wsCancel.serverSend({
+        type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+        task: { taskId: "plt_slow", flowId: "web-page-collector", leaseToken: "lease_slow", capabilityKind: "flow", params: {} },
+      });
+      await flushMicrotasks();
+      wsCancel.serverSend({ type: RELAY_MESSAGE_TYPES.TASK_CANCEL, taskId: "plt_slow" });
+      await flushMicrotasks();
+      assert.equal(abortedSignal, true);
+      releaseSlowTask();
+      await flushMicrotasks();
+      assert.equal(wsCancel.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length, 0);
+    } finally {
+      await cancelClient.disconnect({ keepEnabled: false });
+    }
   } finally {
     await clientB?.disconnect({ keepEnabled: false }).catch(() => {});
     await clientA?.disconnect({ keepEnabled: false }).catch(() => {});
@@ -1472,7 +1525,14 @@ test("security hardening: leader-proxy fails closed without allowedBaseUrl, non-
     wsFollower.serverOpen();
     wsFollower.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-sec" });
     await flushMicrotasks();
-    wsFollower.serverSend({ type: RELAY_MESSAGE_TYPES.WELCOME, deviceId: "pl-follower-sec-01", authSeq: 2, relayId: "plr_host_sec" });
+    const secAuth = wsFollower.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    wsFollower.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-follower-sec-01",
+      authSeq: 2,
+      relayId: "plr_host_sec",
+      serverHmac: await signWelcomeHmac("tok-sec", "n-sec", secAuth.clientNonce, "plr_host_sec", "pl-follower-sec-01"),
+    });
     wsFollower.serverSend({
       type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
       relayId: "plr_host_sec",
@@ -1579,4 +1639,682 @@ test("security hardening: leader-proxy fails closed without allowedBaseUrl, non-
   assert.equal(statusAfterTimeout.connected, false);
   assert.notEqual(statusAfterTimeout.state, "connecting");
   await respawnClient.disconnect({ keepEnabled: false });
+});
+
+test("mutual HMAC rejects spoofed server welcome/rebind and gates pre-auth dispatch, cancel, proxy, and mint", async () => {
+  // 1. Spoofed server: pre-auth messages ignored, bad welcome serverHmac closes with state=error & lastError=server_auth_failed
+  const storage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const relayId = "plr_host_spoof_check";
+  const token = "secret-real-browser-token";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-victim-browser-01",
+    deviceName: "Victim",
+    trustedPublicKeys: { "k1": "pub1" },
+  });
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-victim-browser-01");
+  await storage.set(PROFILE_MARKER_STORAGE_KEY, "orig-marker");
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: token,
+    authSeq: 5,
+  }, storage);
+
+  let dispatchedCount = 0;
+  let proxyFetchCount = 0;
+  const sockets = [];
+  const client = createRelayClient({
+    storage,
+    sessionStorage,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    fetchImpl: async (url) => {
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      proxyFetchCount += 1;
+      return jsonResponse(SCOPE_A);
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+    onTaskDispatch: async () => {
+      dispatchedCount += 1;
+      return { status: "succeeded", result: {} };
+    },
+    alarms: { async create() {}, async clear() {} },
+  });
+
+  try {
+    await client.connect();
+    const ws1 = sockets[0];
+    ws1.serverOpen();
+    ws1.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "srv-nonce-1" });
+    await flushMicrotasks();
+
+    // Pre-auth task.dispatch / task.cancel / upstream.fetch / auth.mint_relay_token MUST be ignored
+    ws1.serverSend({
+      type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+      task: { taskId: "plt_preauth", flowId: "extract_page", leaseToken: "lease_pre", capabilityKind: "bridge", params: {} },
+    });
+    ws1.serverSend({ type: RELAY_MESSAGE_TYPES.TASK_CANCEL, taskId: "plt_preauth" });
+    ws1.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+      requestId: "preauth-fetch",
+      baseUrl: GATEWAY,
+      method: "GET",
+      path: "/api/identity",
+      scope: SCOPE_A,
+    });
+    ws1.serverSend({
+      type: RELAY_MESSAGE_TYPES.AUTH_MINT_RELAY_TOKEN,
+      requestId: "preauth-mint",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/relays/issue",
+      scope: SCOPE_A,
+    });
+    await flushMicrotasks();
+    assert.equal(dispatchedCount, 0);
+    assert.equal(proxyFetchCount, 0);
+    assert.equal(ws1.sent.length, 1, "only auth.response should be sent before welcome");
+
+    // Spoofed welcome with wrong serverHmac -> closes connection, state=error, lastError=server_auth_failed, authSeq unchanged
+    ws1.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-victim-browser-01",
+      authSeq: 6,
+      relayId,
+      serverHmac: "0".repeat(64),
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(ws1.closedWith, { code: 1008, reason: "server_auth_failed" });
+    const badStatus = await client.getStatus();
+    assert.equal(badStatus.authenticated, false);
+    assert.equal(badStatus.connected, false);
+    assert.equal(badStatus.state, "error");
+    assert.equal(badStatus.lastError, "server_auth_failed");
+    assert.equal((await loadRelayConfig(storage)).authSeq, 5);
+    assert.equal(ws1.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK), false);
+    assert.equal(timers.armed().length, 0, "must not auto-reconnect into error state after server_auth_failed");
+
+    // 2. Spoofed handshake identity.rebind (bad rebindHmac) MUST NOT overwrite credentials
+    await client.connect({ forceReconnect: true });
+    const ws2 = sockets[1];
+    ws2.serverOpen();
+    ws2.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "srv-nonce-2" });
+    await flushMicrotasks();
+    const auth2 = ws2.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    const validHsHmac = await signWelcomeHmac(token, "srv-nonce-2", auth2.clientNonce, relayId, "pl-victim-browser-01");
+    ws2.serverSend({
+      type: RELAY_MESSAGE_TYPES.IDENTITY_REBIND,
+      deviceId: "pl-hijacked-device-99",
+      browserToken: "attacker-token",
+      authSeq: 1,
+      relayId,
+      serverHmac: validHsHmac,
+      rebindNonce: "a".repeat(64),
+      rebindHmac: "f".repeat(64),
+    });
+    await flushMicrotasks();
+
+    assert.deepEqual(ws2.closedWith, { code: 1008, reason: "server_auth_failed" });
+    assert.equal((await loadRelayConfig(storage)).browserToken, token);
+    assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), "pl-victim-browser-01");
+    assert.equal(await storage.get(PROFILE_MARKER_STORAGE_KEY), "orig-marker");
+    assert.equal((await client.getStatus()).state, "error");
+    assert.equal((await client.getStatus()).lastError, "server_auth_failed");
+
+    // 3. Valid handshake + valid post-auth cloud rebind succeeds, then spoofed post-auth rebind with old token is rejected
+    await client.connect({ forceReconnect: true });
+    const ws3 = sockets[2];
+    ws3.serverOpen();
+    ws3.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "srv-nonce-3" });
+    await flushMicrotasks();
+    const auth3 = ws3.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws3.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-victim-browser-01",
+      authSeq: 6,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "srv-nonce-3", auth3.clientNonce, relayId, "pl-victim-browser-01"),
+    });
+    await flushMicrotasks();
+    assert.equal((await client.getStatus()).authenticated, true);
+
+    const validRebindNonce = "b".repeat(64);
+    const rotatedToken = "rotated-token-after-conflict";
+    ws3.serverSend({
+      type: RELAY_MESSAGE_TYPES.IDENTITY_REBIND,
+      deviceId: "pl-rotated-device-02",
+      browserToken: rotatedToken,
+      authSeq: 1,
+      relayId,
+      rebindNonce: validRebindNonce,
+      serverHmac: await signRebindHmac(token, validRebindNonce, relayId, "pl-rotated-device-02"),
+    });
+    await flushMicrotasks();
+    assert.equal((await loadRelayConfig(storage)).browserToken, rotatedToken);
+    assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), "pl-rotated-device-02");
+
+    // Attempt second post-auth rebind signed with the OLD token -> MUST be rejected and credentials untouched
+    const badPostNonce = "c".repeat(64);
+    ws3.serverSend({
+      type: RELAY_MESSAGE_TYPES.IDENTITY_REBIND,
+      deviceId: "pl-hijacked-post-03",
+      browserToken: "attacker-post-token",
+      authSeq: 1,
+      relayId,
+      rebindNonce: badPostNonce,
+      serverHmac: await signRebindHmac(token, badPostNonce, relayId, "pl-hijacked-post-03"),
+    });
+    await flushMicrotasks();
+    assert.deepEqual(ws3.closedWith, { code: 1008, reason: "server_auth_failed" });
+    assert.equal((await loadRelayConfig(storage)).browserToken, rotatedToken);
+    assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), "pl-rotated-device-02");
+    assert.equal((await client.getStatus()).state, "error");
+    assert.equal((await client.getStatus()).lastError, "server_auth_failed");
+  } finally {
+    await client.disconnect({ keepEnabled: false });
+  }
+});
+
+test("leader-proxy dual-checks identity before and after POST/mint, rejects mid-request switch/logout, and refreshes auth.report", async () => {
+  // 1. Direct unit test: POST mid-request account switch drops cross-account body & returns verifiedScope=null
+  let identityStep = 0;
+  const pollBodyLeaked = { ok: true, task: { taskId: "plt_wrong_account_task" } };
+  const switchedPost = await executeLeaderProxyFetch({
+    requestId: "req-switch-1",
+    baseUrl: GATEWAY,
+    method: "POST",
+    path: "/api/pagelens/flows/tasks/poll",
+    scope: SCOPE_A,
+    body: { deviceId: "pl-dev-1" },
+  }, {
+    allowedBaseUrl: GATEWAY,
+    getIdentity: async () => (++identityStep === 1 ? SCOPE_A : SCOPE_B),
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/tasks/poll")) return jsonResponse(pollBodyLeaked);
+      return jsonResponse({ ok: false }, 404);
+    },
+  });
+  assert.equal(switchedPost.ok, false);
+  assert.equal(switchedPost.status, 403);
+  assert.equal(switchedPost.code, "proxy_scope_mismatch");
+  assert.equal(switchedPost.verifiedScope, null);
+  assert.deepEqual(switchedPost.body, { ok: false, code: "proxy_scope_mismatch" });
+  assert.equal(identityStep, 2);
+
+  // 2. Direct unit test: POST mid-request logout returns auth_required & verifiedScope=null
+  let logoutStep = 0;
+  const loggedOutPost = await executeLeaderProxyFetch({
+    requestId: "req-logout-1",
+    baseUrl: GATEWAY,
+    method: "POST",
+    path: "/api/pagelens/flows/tasks/plt_9/report",
+    scope: SCOPE_A,
+    body: { status: "succeeded" },
+  }, {
+    allowedBaseUrl: GATEWAY,
+    fetchImpl: async (url) => {
+      if (String(url) === `${GATEWAY}/api/identity`) {
+        logoutStep += 1;
+        return logoutStep === 1 ? jsonResponse(SCOPE_A) : jsonResponse({ error: "unauthorized" }, 401);
+      }
+      return jsonResponse({ ok: true });
+    },
+  });
+  assert.equal(loggedOutPost.ok, false);
+  assert.equal(loggedOutPost.status, 401);
+  assert.equal(loggedOutPost.code, "auth_required");
+  assert.equal(loggedOutPost.verifiedScope, null);
+  assert.deepEqual(loggedOutPost.body, { ok: false, code: "auth_required" });
+
+  // 3. Direct unit test: mint mid-request switch returns verifiedScope=null
+  let mintStep = 0;
+  const switchedMint = await executeLeaderMintRelayToken({
+    requestId: "mint-switch-2",
+    baseUrl: GATEWAY,
+    scope: SCOPE_A,
+    relayId: "plr_host_1",
+    machineId: "plm-1",
+  }, {
+    allowedBaseUrl: GATEWAY,
+    getIdentity: async () => (++mintStep === 1 ? SCOPE_A : SCOPE_B),
+    fetchImpl: async () => jsonResponse({
+      ok: true,
+      relayToken: "plr_should_not_return",
+      credential: { relayId: "plr_host_1", machineId: "plm-1", expiresAt: new Date(Date.now() + 60_000).toISOString() },
+    }, 201),
+  });
+  assert.equal(switchedMint.ok, false);
+  assert.equal(switchedMint.code, "proxy_scope_mismatch");
+  assert.equal(switchedMint.verifiedScope, null);
+
+  // 4. RelayClient integration: Leader switches from SCOPE_A to SCOPE_B mid-POST -> refuses & sends refreshed auth.report with SCOPE_B
+  const storage = createMemoryStorage();
+  const relayId = "plr_host_switch_client";
+  const token = "tok-leader-switch";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-leader-switch-01",
+    deviceName: "Leader Switch",
+    trustedPublicKeys: { "k1": "pub1" },
+  });
+  await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken: token, authSeq: 1 }, storage);
+  const ws = createMockWebSocket();
+  let currentAccount = SCOPE_A;
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    fetchImpl: async (url) => {
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (String(url) === `${GATEWAY}/api/identity`) {
+        return jsonResponse(currentAccount);
+      }
+      if (String(url) === `${GATEWAY}/api/pagelens/flows/tasks/poll`) {
+        // Account switches to SCOPE_B while the POST is in flight!
+        currentAccount = SCOPE_B;
+        return jsonResponse({ ok: true, task: { taskId: "plt_leaked_b" } });
+      }
+      return jsonResponse({ ok: false }, 404);
+    },
+    createWebSocket: () => ws,
+    alarms: { async create() {}, async clear() {} },
+  });
+
+  try {
+    await client.connect();
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-sw" });
+    await flushMicrotasks();
+    const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-leader-switch-01",
+      authSeq: 2,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "n-sw", auth.clientNonce, relayId, "pl-leader-switch-01"),
+    });
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "leader_proxy",
+      relayMode: "loopback",
+      isAuthLeader: true,
+      paired: false,
+      browserCount: 1,
+      scope: SCOPE_A,
+      baseUrl: GATEWAY,
+    });
+    await flushMicrotasks();
+
+    const reportsBefore = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length;
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+      requestId: "proxy-mid-switch",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/tasks/poll",
+      scope: SCOPE_A,
+      body: { deviceId: "pl-follower-01" },
+    });
+    await flushMicrotasks(16);
+
+    const proxyReply = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE && m.requestId === "proxy-mid-switch");
+    assert.ok(proxyReply);
+    assert.equal(proxyReply.status, 403);
+    assert.equal(proxyReply.verifiedScope, null);
+    assert.deepEqual(proxyReply.body, { ok: false, code: "proxy_scope_mismatch" });
+
+    const reportsAfter = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
+    assert.ok(reportsAfter.length > reportsBefore, "mid-request account switch must trigger refreshed auth.report");
+    assert.equal(reportsAfter.at(-1).loggedIn, true);
+    assert.deepEqual(reportsAfter.at(-1).scope, SCOPE_B, "unpaired leader must report the new candidate scope after switching accounts");
+  } finally {
+    await client.disconnect({ keepEnabled: false });
+  }
+});
+
+test("follower verify_fail never posts /api/pagelens/flows/report with own cookies, and relay waiting preserves direct polling", async () => {
+  // 1. Follower logged into SCOPE_B executing tampered SCOPE_A task must never hit browser /api/pagelens/flows/report
+  const storage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
+  const validRelease = await createSignedRelease("web-page-collector");
+  const tamperedRelease = await createSignedRelease("web-page-collector", { tamperSignature: true });
+  const relayId = "plr_host_waiting_and_telem";
+  const token = "tok-waiting-telem";
+
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-wait-telem-01",
+    deviceName: "Waiting Browser",
+    taskPollingEnabled: true,
+    trustedPublicKeys: { "alpha-key": validRelease.spki },
+  });
+  await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken: token, authSeq: 1 }, storage);
+
+  const timers = createFakeTimerHarness();
+  const alarmLog = [];
+  const directPolls = [];
+  const directFlowReports = [];
+  const ws = createMockWebSocket();
+
+  const browserFetch = async (url) => {
+    const target = String(url);
+    if (target === "http://127.0.0.1:47821/v1/health") {
+      return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+    }
+    if (target === `${GATEWAY}/api/identity`) {
+      return jsonResponse(SCOPE_B);
+    }
+    if (target === `${GATEWAY}/api/pagelens/flows/tasks/poll`) {
+      directPolls.push(target);
+      return jsonResponse({ nextPollAfterMs: 15_000 });
+    }
+    if (target === `${GATEWAY}/api/pagelens/flows/report`) {
+      directFlowReports.push(target);
+      return jsonResponse({ ok: true });
+    }
+    return jsonResponse({ ok: false }, 404);
+  };
+
+  const poller = createFlowTaskPoller({
+    storage,
+    sessionStorage,
+    packagedDefaults: { enabled: false },
+    fetchImpl: browserFetch,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: {
+      async create(name, info) { alarmLog.push({ op: "create", name, info }); },
+      async clear(name) { alarmLog.push({ op: "clear", name }); },
+    },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage,
+    flowTasks: poller,
+    fetchImpl: browserFetch,
+    createWebSocket: () => ws,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  poller.attachRelayClient(client);
+
+  try {
+    // Start direct short polling before Relay connects
+    await poller.poll();
+    assert.equal(directPolls.length, 1);
+    const directTimer = timers.armed().find((t) => t.ms >= 10_000 && t.ms <= 20_000);
+    assert.ok(directTimer, "direct short polling timer must be armed");
+
+    // Relay completes handshake (WELCOME) and receives STATUS_UPDATE mode=waiting
+    await client.connect();
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-wait" });
+    await flushMicrotasks();
+    const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-wait-telem-01",
+      authSeq: 2,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "n-wait", auth.clientNonce, relayId, "pl-wait-telem-01"),
+    });
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "waiting",
+      relayMode: "loopback",
+      isAuthLeader: false,
+      paired: true,
+      browserCount: 1,
+      scope: SCOPE_A,
+      baseUrl: GATEWAY,
+    });
+    await flushMicrotasks();
+
+    // Direct polling MUST NOT be killed while Relay is in waiting!
+    assert.equal(client.isActiveAndConnected(), true);
+    assert.equal(client.isAggregating(), false);
+    assert.equal(directTimer.armed, true, "WELCOME + waiting must not kill existing direct poll timer");
+    assert.equal(alarmLog.some((entry) => entry.op === "clear"), false, "waiting must not clear direct poll alarm");
+    await poller.pollNow();
+    assert.equal(directPolls.length, 2, "direct short polling must keep running while relay is waiting");
+
+    // Transition to active upstream (relay_token) -> NOW Relay takes over and stops direct timer/alarm
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "relay_token",
+      relayMode: "relay_token",
+      isAuthLeader: false,
+      paired: true,
+      browserCount: 2,
+      scope: SCOPE_A,
+      baseUrl: GATEWAY,
+    });
+    await flushMicrotasks();
+    assert.equal(client.isAggregating(), true);
+    assert.equal(alarmLog.some((entry) => entry.op === "clear"), true, "relay_token takeover must clear direct poll alarm");
+    const skipped = await poller.poll();
+    assert.equal(skipped.mode, "relay");
+    assert.equal(directPolls.length, 2);
+
+    // Dispatch a Flow task whose payload signature is tampered -> verify_fail MUST NOT call browser /api/pagelens/flows/report
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+      task: {
+        taskId: "plt_verify_fail_iso",
+        flowId: "web-page-collector",
+        leaseToken: "lease_verify_fail",
+        capabilityKind: "flow",
+        params: { url: "https://example.com" },
+      },
+    });
+    await flushMicrotasks();
+    const resolveReq = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.UPSTREAM_FETCH && m.operation === "resolve");
+    assert.ok(resolveReq);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
+      requestId: resolveReq.requestId,
+      status: 200,
+      body: {
+        ok: true,
+        serverTime: new Date().toISOString(),
+        flows: [{
+          flow_id: "web-page-collector",
+          decision: "allow",
+          unchanged: false,
+          release: tamperedRelease.envelope,
+          offline_policy: "fail_closed",
+          ttl_sec: 0,
+        }],
+      },
+    });
+    await flushMicrotasks();
+    const payloadReq = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.UPSTREAM_FETCH && m.operation === "payload");
+    assert.ok(payloadReq);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
+      requestId: payloadReq.requestId,
+      status: 200,
+      body: {
+        ok: true,
+        serverTime: new Date().toISOString(),
+        payload: tamperedRelease.payload,
+        release: tamperedRelease.envelope,
+      },
+    });
+    await flushMicrotasks(16);
+
+    const taskReport = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT && m.taskId === "plt_verify_fail_iso");
+    assert.ok(taskReport, "verify_fail must still report failure via task.report to scoped daemon");
+    assert.equal(taskReport.body.status, "failed");
+    assert.match(taskReport.body.errorCode, /signature|verify/i);
+    assert.equal(directFlowReports.length, 0, "Follower verify_fail must NEVER POST /api/pagelens/flows/report with browser cookies");
+
+    // Falling back from relay_token to waiting smoothly resumes direct polling
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "waiting",
+      relayMode: "loopback",
+      isAuthLeader: false,
+      paired: true,
+      browserCount: 1,
+      scope: SCOPE_A,
+      baseUrl: GATEWAY,
+    });
+    await flushMicrotasks(12);
+    assert.equal(client.isAggregating(), false);
+    assert.equal(directPolls.length, 3, "fallback from relay_token to waiting must smoothly resume direct polling");
+  } finally {
+    await client.disconnect({ keepEnabled: false });
+    await poller.stop();
+  }
+});
+
+test("unauthenticated /v1/health never poisons stored relayId/port before HMAC verification, and paired follower self-heals scope detachment", async () => {
+  // 1. Spoofed /v1/health on a different port must not overwrite persisted relayId/port before serverHmac succeeds
+  const storage = createMemoryStorage();
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-pin-relay-01",
+    trustedPublicKeys: { "k1": "pub1" },
+  });
+  await saveRelayConfig({
+    enabled: true,
+    port: 47822,
+    relayId: "plr_host_real_pinned",
+    browserToken: "pinned-secret-token",
+    authSeq: 4,
+  }, storage);
+  const wsSpoof = createMockWebSocket();
+  const pinnedClient = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821, 47822],
+    fetchImpl: async (url) => {
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId: "plr_host_spoof_rogue" });
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => wsSpoof,
+    alarms: { async create() {}, async clear() {} },
+  });
+  try {
+    await pinnedClient.connect();
+    // Before WS handshake succeeds, persisted port/relayId MUST remain untouched
+    const cfgBeforeWs = await loadRelayConfig(storage);
+    assert.equal(cfgBeforeWs.port, 47822);
+    assert.equal(cfgBeforeWs.relayId, "plr_host_real_pinned");
+
+    wsSpoof.serverOpen();
+    wsSpoof.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-spoof" });
+    await flushMicrotasks();
+    const authMsg = wsSpoof.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    // Even if rogue server guesses or replays a welcome with spoofed relayId, pinned relayId rejects it
+    wsSpoof.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-pin-relay-01",
+      authSeq: 5,
+      relayId: "plr_host_spoof_rogue",
+      serverHmac: await signWelcomeHmac("pinned-secret-token", "n-spoof", authMsg.clientNonce, "plr_host_spoof_rogue", "pl-pin-relay-01"),
+    });
+    await flushMicrotasks();
+    assert.deepEqual(wsSpoof.closedWith, { code: 1008, reason: "server_auth_failed" });
+    const cfgAfterSpoof = await loadRelayConfig(storage);
+    assert.equal(cfgAfterSpoof.port, 47822);
+    assert.equal(cfgAfterSpoof.relayId, "plr_host_real_pinned");
+    assert.equal(cfgAfterSpoof.authSeq, 4);
+  } finally {
+    await pinnedClient.disconnect({ keepEnabled: false });
+  }
+
+  // 2. Paired follower logged into SCOPE_B whose initial auth.report raced ahead of STATUS_UPDATE self-heals with loggedIn=false
+  const pairedStorage = createMemoryStorage();
+  const relayId = "plr_host_paired_heal";
+  const token = "tok-paired-heal";
+  await pairedStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-paired-heal-01",
+    trustedPublicKeys: { "k1": "pub1" },
+  });
+  await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken: token, authSeq: 1 }, pairedStorage);
+  const wsPaired = createMockWebSocket();
+  const pairedClient = createRelayClient({
+    storage: pairedStorage,
+    sessionStorage: createMemoryStorage(),
+    fetchImpl: async (url) => {
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (String(url) === `${GATEWAY}/api/identity`) {
+        return jsonResponse(SCOPE_B);
+      }
+      return jsonResponse({ ok: false }, 404);
+    },
+    createWebSocket: () => wsPaired,
+    alarms: { async create() {}, async clear() {} },
+  });
+  try {
+    await pairedClient.connect();
+    wsPaired.serverOpen();
+    wsPaired.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "n-paired" });
+    await flushMicrotasks();
+    const auth = wsPaired.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    wsPaired.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-paired-heal-01",
+      authSeq: 2,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "n-paired", auth.clientNonce, relayId, "pl-paired-heal-01"),
+    });
+    await flushMicrotasks(12);
+    // Initial auth.report fired before STATUS_UPDATE arrived and reported local SCOPE_B
+    const initialReport = wsPaired.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
+    assert.equal(initialReport?.loggedIn, true);
+    assert.deepEqual(initialReport?.scope, SCOPE_B);
+
+    // Daemon detaches on scope_mismatch and sends STATUS_UPDATE { paired: true, mode: "waiting" } with no scope
+    wsPaired.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "waiting",
+      relayMode: "loopback",
+      isAuthLeader: false,
+      paired: true,
+      browserCount: 1,
+    });
+    await flushMicrotasks(12);
+
+    const reports = wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
+    assert.equal(reports.length, 2, "client must immediately self-heal with loggedIn=false once paired=true detached status arrives");
+    assert.equal(reports[1].loggedIn, false);
+  } finally {
+    await pairedClient.disconnect({ keepEnabled: false });
+  }
 });
