@@ -20,6 +20,20 @@ export const FLOW_TASK_ROUTES = Object.freeze({
   devices: "/api/pagelens/flows/devices",
 });
 
+export const RELAY_ROUTES = Object.freeze({
+  list: "/api/pagelens/relays",
+  issue: "/api/pagelens/relays/issue",
+  poll: "/api/pagelens/relays/poll",
+  stream: "/api/pagelens/relays/stream",
+  revoke: (relayId) => `/api/pagelens/relays/${encodeURIComponent(String(relayId || ""))}/revoke`,
+  status: (deviceId) => `/api/pagelens/relays/devices/${encodeURIComponent(String(deviceId || ""))}/status`,
+  cancel: (taskId) => `/api/pagelens/flows/tasks/${encodeURIComponent(String(taskId || ""))}/cancel`,
+  report: (taskId) => `/api/pagelens/relays/tasks/${encodeURIComponent(String(taskId || ""))}/report`,
+  resolve: "/api/pagelens/relays/flows/resolve",
+  payload: "/api/pagelens/relays/flows/payload",
+  keys: "/api/pagelens/relays/flows/keys",
+});
+
 export const FLOW_TASK_DEFAULTS = Object.freeze({
   activePollMs: 15_000,
   idlePollMs: 60_000,
@@ -53,6 +67,12 @@ const FINGERPRINT_VENDORS = Object.freeze([
   [/dolphin[_\s-]?anty/i, "dolphin-anty"],
   [/gologin|orbita/i, "gologin"],
   [/ixbrowser/i, "ixbrowser"],
+  [/\bzi[\s_-]?niao\b/i, "ziniao"],
+  [/\bsuper[\s_-]?browser\b/i, "superbrowser"],
+  [/\bbrave\b/i, "brave"],
+  [/\barc\b/i, "arc"],
+  [/\bvivaldi\b/i, "vivaldi"],
+  [/\bopera\b|\bopr\//i, "opera"],
   [/edg\//i, "edge"],
   [/chrome\//i, "chrome"],
   [/chromium\//i, "chromium"],
@@ -69,7 +89,7 @@ export function detectBrowserVendor(userAgent = globalThis.navigator?.userAgent 
   return "chromium";
 }
 
-export function detectBrowserProfileHint(nav = globalThis.navigator) {
+export function detectBrowserProfileHint(nav = globalThis.navigator, { deviceName, profileMarker } = {}) {
   const ua = String(nav?.userAgent || "");
   const platform = String(nav?.userAgentData?.platform || nav?.platform || "").trim();
   const os = platform
@@ -77,7 +97,10 @@ export function detectBrowserProfileHint(nav = globalThis.navigator) {
   const chromeMatch = /Chrom(?:e|ium)\/(\d+)/i.exec(ua);
   const vendor = detectBrowserVendor(ua);
   const ver = chromeMatch ? `/${chromeMatch[1]}` : "";
-  return `${os} · ${vendor}${ver}`.slice(0, 120);
+  return [os, `${vendor}${ver}`, normalizeDeviceName(deviceName), normalizeDeviceName(profileMarker)]
+    .filter(Boolean)
+    .join(" · ")
+    .slice(0, 120);
 }
 
 export function normalizeDeviceName(raw, fallback = "") {
