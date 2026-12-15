@@ -109,7 +109,7 @@ Add `--source-id SOURCE_ID --draft-id DRAFT_ID` to run a read-only inbox and PTC
 
 ## 小红书线索采集（xhs_collect_leads）
 
-启用文件 inbox 并保持 Chrome 运行即可投递。动作范围为读取小红书笔记与评论、分析线索及按设置上传 CRM。指定的 `--tab-id` 用于选取标签页，省略时由采集流程选择或打开小红书标签页。
+启用文件 inbox 并保持 Chrome 运行即可投递。动作范围为只读读取小红书笔记与评论、分析线索及按设置上传 CRM，不发送私信或评论，也不预填站内输入框。指定的 `--tab-id` 用于选取标签页，省略时由采集流程选择或打开小红书标签页。
 
 ```sh
 node tools/agent-inbox.mjs enqueue --action xhs_collect_leads \

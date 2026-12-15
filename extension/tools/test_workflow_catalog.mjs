@@ -5,6 +5,7 @@ import { test } from "node:test";
 import { bindShopeeMarketingPanel } from "../flows/shopee/marketing-panel.js";
 import { bindXiaohongshuLeadPanel } from "../flows/xiaohongshu/panel.js";
 import { shortcutsForPage } from "../flows/workflow-context.js";
+import { workflowPlatforms } from "../flows/catalog.js";
 import { resetRemoteCatalogSnapshot, setActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { bindWorkflowCatalog } from "../sidepanel/workflow-catalog.js";
 import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "../sidepanel/workflow-shortcuts.js";
@@ -194,12 +195,25 @@ test("shows the SHEIN listing shortcut only on the HTTPS seller site", () => {
   }
 });
 
+function assertReadOnlyXhsDescription(description) {
+  assert.match(description, /CRM/);
+  assert.match(description, /AI/);
+  assert.match(description, /采集/);
+  for (const banned of ["防封频控", "发送开关", "私信", "触达"]) {
+    assert.equal(description.includes(banned), false, banned);
+  }
+}
+
 test("identifies the HTTPS Xiaohongshu community and rejects other origins and credentials", () => {
+  const catalogFeature = workflowPlatforms.find(platform => platform.id === "xiaohongshu")
+    ?.features.find(feature => feature.id === "xhs-lead-discovery");
+  assertReadOnlyXhsDescription(catalogFeature.description);
   for (const url of ["https://www.xiaohongshu.com/", "https://xiaohongshu.com/explore", "https://www.xiaohongshu.com:443/"]) {
     const { page, platform, features } = shortcutsForPage(url);
     assert.deepEqual(page, { platform: "xiaohongshu", surface: "community" }, url);
     assert.equal(platform.name, "小红书");
     assert.deepEqual(features.map(feature => feature.id), ["xhs-lead-discovery"], url);
+    assertReadOnlyXhsDescription(features[0].description);
   }
   for (const url of [
     "http://www.xiaohongshu.com/", "http://xiaohongshu.com/", "https://www.xiaohongshu.com:444/",
@@ -216,7 +230,7 @@ test("opens the Xiaohongshu panel from the catalog and the community shortcut", 
   const tab = { id: 7, url: "https://www.xiaohongshu.com/" };
   const getTargetTab = async () => tab;
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
-    getTargetTab, loadReport: async () => null, loadLedger: async () => ({ entries: [], reachedUsers: {} }),
+    getTargetTab, loadReport: async () => null,
     onBack: () => openCatalog(),
   });
   const handlers = { openXiaohongshuLeadDiscovery };
@@ -226,7 +240,9 @@ test("opens the Xiaohongshu panel from the catalog and the community shortcut", 
   const platform = document.querySelector('#workflow-platform [data-platform="xiaohongshu"]');
   assert.equal(platform.querySelector("img").getAttribute("src"), "../flows/icons/xiaohongshu.png");
   platform.click();
-  document.querySelector('#workflow-feature-list [data-workflow="xhs-lead-discovery"]').click();
+  const featureButton = document.querySelector('#workflow-feature-list [data-workflow="xhs-lead-discovery"]');
+  assertReadOnlyXhsDescription(featureButton.querySelector("span").textContent);
+  featureButton.click();
   await t.waitFor(() => assert.equal(byId("xhs-lead-dialog")?.open, true));
   assert.equal(byId("workflow-catalog-dialog").open, false);
   byId("xhs-back").click();

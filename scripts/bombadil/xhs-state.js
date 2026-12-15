@@ -1,124 +1,94 @@
-const LEAD_A_MARKERS = [
-  '安娜运营',
-  '跨境铺货广告投放避坑清单',
-  'LeadA专属理由',
-  '单次点击偏贵',
-  'LeadA定制演练文案',
+const OUTREACH_IDS = [
+  'xhs-outreach-title',
+  'xhs-policy-tier',
+  'xhs-policy-summary',
+  'xhs-quota-status',
+  'xhs-channel',
+  'xhs-exec-mode',
+  'xhs-real-send-toggle',
+  'xhs-dry-run-hint',
+  'xhs-live-warning',
+  'xhs-live-confirm',
+  'xhs-templates',
+  'xhs-safety-check',
+  'xhs-run-outreach',
+  'xhs-stop-outreach',
+  'xhs-outreach-preview',
+  'xhs-fill-dm-draft',
 ];
 
-const LEAD_B_MARKERS = [
-  '小林上架',
-  '新手跨境多SKU上架表格整理心得',
-  'LeadB专属理由',
-  '逐项核对规格',
-];
+function rowScore(row) {
+  const match = (row?.textContent || '').match(/(\d+)\s*分/);
+  return match ? Number(match[1]) : 0;
+}
+
+function rowAgrees(row, filter) {
+  const tier = row.querySelector('[data-intent]')?.dataset.intent || '';
+  if (!filter || filter === 'all') return true;
+  if (filter === 'qualified') return tier !== 'irrelevant';
+  if (filter === 'signaled') return rowScore(row) > 0;
+  return tier === filter;
+}
 
 export function readXhs({ document }) {
   const get = id => document.getElementById(id);
   const dialog = get('xhs-lead-dialog');
   const dialogOpen = Boolean(dialog?.open);
+  const summary = get('xhs-summary')?.textContent || '';
+  const list = get('xhs-lead-list');
+  const listText = list?.textContent || '';
+  const leadsReady = dialogOpen && /潜在用户|当前筛选没有/.test(summary);
   const lead0 = get('xhs-lead-select-0');
   const lead1 = get('xhs-lead-select-1');
   const lead2 = get('xhs-lead-select-2');
-  const leadsReady = Boolean(lead0 && lead1 && lead2);
   const checkedIndices = [lead0, lead1, lead2].flatMap((el, idx) => (el?.checked ? [idx] : []));
-  const onlyA = checkedIndices.length === 1 && checkedIndices[0] === 0;
-  const onlyB = checkedIndices.length === 1 && checkedIndices[0] === 1;
-  const onlyC = checkedIndices.length === 1 && checkedIndices[0] === 2;
-
-  const preview = get('xhs-outreach-preview');
-  const previewVisible = Boolean(preview && !preview.hidden);
-  const previewText = preview?.textContent || '';
-  const hasDraftButton = Boolean(get('xhs-fill-dm-draft'));
-  const channel = get('xhs-channel')?.value || '';
-  const tier = get('xhs-policy-tier')?.value || '';
-  const templatesValue = get('xhs-templates')?.value || '';
-  const safetyError = Boolean(get('xhs-safety-check')?.hasAttribute('data-error'));
-  const runBtn = get('xhs-run-outreach');
-  const runDisabled = Boolean(runBtn?.disabled);
-  const realSendChecked = Boolean(get('xhs-real-send-toggle')?.checked);
-  const liveConfirmChecked = Boolean(get('xhs-live-confirm')?.checked);
-  const execMode = get('xhs-exec-mode')?.value || '';
-  const execModeDisabled = Boolean(get('xhs-exec-mode')?.disabled);
-  const stopVisible = Boolean(get('xhs-stop-outreach') && !get('xhs-stop-outreach').hidden);
+  const filter = get('xhs-intent-filter')?.value || '';
+  const rows = [...(list?.querySelectorAll('.xhs-lead') || [])];
+  const insight = get('xhs-ai-summary');
+  const insightText = insight && !insight.hidden ? (insight.textContent || '') : '';
+  const suggested = document.querySelector('#xhs-hot-topics button.xhs-suggested');
+  const statusText = get('xhs-status')?.textContent || '';
+  const stopVisible = Boolean(get('xhs-stop') && !get('xhs-stop').hidden);
 
   let telemetry = {
-    realSendCount: 0,
     externalFetchCount: 0,
     ledgerWriteCount: 0,
-    crmOutcomeWriteCount: 0,
-    draftPrefillCount: 0,
-    prefilledHistory: [],
+    crmUploadCount: 0,
+    exportedJsonCount: 0,
+    exportedCsvCount: 0,
   };
   try {
     const raw = document.documentElement.dataset.fixtureXhs;
-    if (raw) telemetry = JSON.parse(raw);
+    if (raw) telemetry = { ...telemetry, ...JSON.parse(raw) };
   } catch { /* ignore */ }
 
-  const zeroRealSend =
-    telemetry.realSendCount === 0 &&
-    telemetry.externalFetchCount === 0 &&
-    telemetry.ledgerWriteCount === 0 &&
-    telemetry.crmOutcomeWriteCount === 0;
-
-  const hasLeadAMarker = LEAD_A_MARKERS.some(token => previewText.includes(token));
-  const hasLeadBMarker = LEAD_B_MARKERS.some(token => previewText.includes(token));
-  const isBusyNotice = /正在生成演练计划|正在核对工作流|正在按频控执行/.test(previewText);
-
-  const noStaleLeadCopyLeak = !dialogOpen || !previewVisible || isBusyNotice || (
-    (!onlyA || !hasLeadBMarker) &&
-    (!onlyB || !hasLeadAMarker) &&
-    (!onlyC || (!hasLeadAMarker && !hasLeadBMarker))
-  );
-
-  const draftButtonMatchesSelection = !hasDraftButton || (
-    dialogOpen &&
-    checkedIndices.length === 1 &&
-    channel === 'dm' &&
-    !realSendChecked &&
-    (!onlyA || (previewText.includes('安娜运营') && !hasLeadBMarker)) &&
-    (!onlyB || (previewText.includes('小林上架') && !hasLeadAMarker))
-  );
-
-  const hasSensitiveInput = /微信|vx|138\d{8}|https?:\/\//iu.test(templatesValue);
-  const sensitiveGuardAgrees = !dialogOpen || !hasSensitiveInput || (
-    safetyError && runDisabled && !hasDraftButton
-  );
-
-  const liveSendGuardAgrees = !dialogOpen || (
-    (realSendChecked || (execModeDisabled && execMode === 'prefill_only')) &&
-    (!realSendChecked || liveConfirmChecked || runDisabled)
-  );
-
+  const noOutreachControls = OUTREACH_IDS.every(id => !get(id));
+  const zeroExternal = telemetry.externalFetchCount === 0 && telemetry.ledgerWriteCount === 0;
+  const filterAgrees = !dialogOpen || rows.every(row => rowAgrees(row, filter));
   const ready = Boolean(document.querySelector('#msgs .msg.bot[data-msg-id]'));
 
   return {
     ready,
     dialogOpen,
     leadsReady,
+    summary,
+    listText,
     checkedIndices,
-    onlyA,
-    onlyB,
-    onlyC,
-    previewVisible,
-    previewText,
-    hasDraftButton,
-    channel,
-    tier,
-    templatesValue,
-    safetyError,
-    runDisabled,
-    realSendChecked,
-    liveConfirmChecked,
-    execMode,
-    execModeDisabled,
+    onlyA: checkedIndices.length === 1 && checkedIndices[0] === 0,
+    filter,
+    insightText,
+    suggestedText: suggested?.textContent || '',
+    statusText,
     stopVisible,
+    hasLeadA: Boolean(lead0),
+    hasLeadB: Boolean(lead1),
+    hasLeadC: Boolean(lead2),
+    crmBadge: Boolean(list?.querySelector('.xhs-crm-badge')?.textContent?.includes('已入 CRM')),
+    exportedJson: (telemetry.exportedJsonCount || 0) > 0,
+    exportedCsv: (telemetry.exportedCsvCount || 0) > 0,
     telemetry,
-    zeroRealSend,
-    noStaleLeadCopyLeak,
-    draftButtonMatchesSelection,
-    sensitiveGuardAgrees,
-    liveSendGuardAgrees,
-    sawCustomLeadA: document.documentElement.dataset.bombadilSawCustomLeadA === '1',
+    noOutreachControls,
+    zeroExternal,
+    filterAgrees,
   };
 }

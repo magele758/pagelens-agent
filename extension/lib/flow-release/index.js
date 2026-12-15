@@ -22,14 +22,18 @@ const CONFIG_FIELDS = Object.freeze([
 const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot", "deviceName", "taskPollingEnabled"]);
 const FORBIDDEN_KEY_IDS = new Set(["__proto__", "prototype", "constructor"]);
 
-// 企业版仅允许从单人演练确认草稿，批量入口不能开启真实触达。
+// 小红书试点只做只读获客与 CRM 入库。旧版触达额度、档位和开关一律丢弃，只保留 maxNotes 等只读上限。
+const XHS_OUTREACH_CAP_KEYS = Object.freeze([
+  "allowPrefill", "allow_prefill", "allowLiveSend", "allow_live_send",
+  "maxPerRun", "max_per_run", "maxTier", "max_tier", "tier",
+  "dmPerHour", "dm_per_hour", "dmPerDay", "dm_per_day",
+  "commentPerHour", "comment_per_hour", "commentPerDay", "comment_per_day",
+]);
+
 function xhsPilotCap(paramsCap) {
   const cap = { ...rawObject(paramsCap) };
-  // 兼容旧版下发的字段，不再把独立的草稿开关传给工作流。
-  delete cap.allowPrefill;
-  delete cap.allow_prefill;
-  delete cap.allow_live_send;
-  return { ...cap, allowLiveSend: false };
+  for (const key of XHS_OUTREACH_CAP_KEYS) delete cap[key];
+  return cap;
 }
 
 function createDeviceId() {

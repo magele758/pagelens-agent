@@ -45,7 +45,7 @@ import {
 } from '../../scripts/bombadil/trace-to-regression.mjs';
 import { bindShopeeMarketingPanel } from '../flows/shopee/marketing-panel.js';
 import { identifyWorkflowPage } from '../flows/workflow-context.js';
-import { buildDmPreview } from '../flows/xiaohongshu/dm-copy.js';
+import { readXhs } from '../../scripts/bombadil/xhs-state.js';
 import { sellerNumbers } from '../skills/tiktok-mx-draft/tiktok-mx-commerce.mjs';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
@@ -154,8 +154,8 @@ test('run.mjs replay loader, status classifier, original-vs-replay comparison, a
   await writeFile(join(caseDir, 'report.json'), JSON.stringify({
     status: 'violation',
     code: 2,
-    visited: ['xhs-opened', 'lead-a-dm-preview'],
-    missing: ['live-toggle-guarded'],
+    visited: ['xhs-opened', 'intent-filtered'],
+    missing: ['reanalyzed'],
     traceExists: true,
   }));
 
@@ -169,7 +169,7 @@ test('run.mjs replay loader, status classifier, original-vs-replay comparison, a
     classifyRunStatus({
       code: 1,
       traceExists: true,
-      missing: ['live-toggle-guarded'],
+      missing: ['reanalyzed'],
       replay: true,
       outputText: 'no match for original:\nscrollControlIntoView\nin the set of available actions:\nWaiting\nError: reproduction and original test diverged!',
     }),
@@ -184,15 +184,15 @@ test('run.mjs replay loader, status classifier, original-vs-replay comparison, a
     actualPort: 50001,
     portFallback: true,
     replayStatus: 'violation',
-    replayVisited: ['xhs-opened', 'lead-a-dm-preview', 'lead-a-draft-prefilled'],
-    replayMissing: ['live-toggle-guarded'],
+    replayVisited: ['xhs-opened', 'intent-filtered', 'lead-selected'],
+    replayMissing: ['reanalyzed'],
   });
   assert.equal(cmp.originalStatus, 'violation');
   assert.equal(cmp.replayStatus, 'violation');
   assert.equal(cmp.statusMatched, true);
   assert.equal(cmp.reproducedViolation, true);
   assert.equal(cmp.portFallback, true);
-  assert.deepEqual(cmp.addedVisited, ['lead-a-draft-prefilled']);
+  assert.deepEqual(cmp.addedVisited, ['lead-selected']);
   assert.deepEqual(cmp.lostVisited, []);
 
   const summary = buildRunSummary({
@@ -392,8 +392,8 @@ test('trace-to-regression.mjs locates first violation, denoises trace soundly, a
   await writeFile(join(caseDir, 'report.json'), JSON.stringify({
     status: 'violation',
     code: 2,
-    visited: ['xhs-opened', 'lead-a-dm-preview'],
-    missing: ['lead-b-invalidated-old'],
+    visited: ['xhs-opened', 'intent-filtered'],
+    missing: ['lead-selected'],
     traceExists: true,
   }));
 
@@ -403,30 +403,30 @@ test('trace-to-regression.mjs locates first violation, denoises trace soundly, a
     { timestamp: 1020, action: { Custom: { name: 'scrollControlIntoView', arguments: ['#xhs-lead-select-0', 0] } }, state: { hash_previous: 10, hash_current: 10 }, snapshots: [], violations: [] },
     { timestamp: 1030, action: { Click: { fingerprint: { id: 'xhs-lead-select-0', tag: 'input' }, point: { x: 80, y: 380 } } }, state: { hash_previous: 10, hash_current: 20 }, snapshots: [{ name: 'xhs', value: { onlyA: true } }], violations: [] },
     // Consecutive field writes -> earlier write should coalesce into final value
-    { timestamp: 1040, action: { Custom: { name: 'changeField', arguments: ['xhs-channel', 'comment_reply'] } }, state: { hash_previous: 20, hash_current: 21 }, snapshots: [], violations: [] },
-    { timestamp: 1050, action: { Custom: { name: 'changeField', arguments: ['xhs-channel', 'dm'] } }, state: { hash_previous: 21, hash_current: 22 }, snapshots: [], violations: [] },
+    { timestamp: 1040, action: { Custom: { name: 'changeField', arguments: ['xhs-intent-filter', 'all'] } }, state: { hash_previous: 20, hash_current: 21 }, snapshots: [], violations: [] },
+    { timestamp: 1050, action: { Custom: { name: 'changeField', arguments: ['xhs-intent-filter', 'high'] } }, state: { hash_previous: 21, hash_current: 22 }, snapshots: [], violations: [] },
     // Async click whose own tick hash doesn't change, but subsequent Wait changes hash 22 -> 30 -> MUST BE KEPT!
-    { timestamp: 1060, action: { Click: { fingerprint: { id: 'xhs-run-outreach', tag: 'button', text_content: '演练生成安全发送计划' }, point: { x: 100, y: 700 } } }, state: { hash_previous: 22, hash_current: 22 }, snapshots: [], violations: [] },
+    { timestamp: 1060, action: { Click: { fingerprint: { id: 'xhs-reanalyze', tag: 'button', text_content: '用模型重新分析' }, point: { x: 100, y: 700 } } }, state: { hash_previous: 22, hash_current: 22 }, snapshots: [], violations: [] },
     { timestamp: 1070, action: 'Wait', state: { hash_previous: 22, hash_current: 22 }, snapshots: [], violations: [] },
-    { timestamp: 1080, action: 'Wait', state: { hash_previous: 22, hash_current: 30 }, snapshots: [{ name: 'xhs', value: { previewVisible: true } }], violations: [] },
+    { timestamp: 1080, action: 'Wait', state: { hash_previous: 22, hash_current: 30 }, snapshots: [{ name: 'xhs', value: { filter: 'high' } }], violations: [] },
     // Redundant consecutive duplicate no-op click on same element with zero state change -> dropped
-    { timestamp: 1090, action: { Click: { fingerprint: { id: 'xhs-run-outreach', tag: 'button', text_content: '演练生成安全发送计划' }, point: { x: 100, y: 700 } } }, state: { hash_previous: 30, hash_current: 30 }, snapshots: [{ name: 'xhs', value: { previewVisible: true } }], violations: [] },
+    { timestamp: 1090, action: { Click: { fingerprint: { id: 'xhs-reanalyze', tag: 'button', text_content: '用模型重新分析' }, point: { x: 100, y: 700 } } }, state: { hash_previous: 30, hash_current: 30 }, snapshots: [{ name: 'xhs', value: { filter: 'high' } }], violations: [] },
     // Triggering click causing violation at trace index 10
     {
       timestamp: 1100,
       action: { Click: { fingerprint: { id: 'xhs-lead-select-1', tag: 'input' }, point: { x: 80, y: 520 } } },
       state: { url: 'http://127.0.0.1:61234/xhs', hash_previous: 30, hash_current: 40, screenshot: '/tmp/shot-1100.jpeg' },
-      snapshots: [{ name: 'xhs', value: { onlyB: true, noStaleLeadCopyLeak: false } }],
+      snapshots: [{ name: 'xhs', value: { onlyA: false, noOutreachControls: false } }],
       violations: [
         {
-          name: 'noStaleLeadCopyLeak',
+          name: 'noOutreachControls',
           violation: {
             Always: {
               violation: {
                 False: {
                   time: 1100,
-                  condition: '() => xhs.current.noStaleLeadCopyLeak',
-                  snapshots: [{ index: 11, name: 'xhs', value: { noStaleLeadCopyLeak: false } }],
+                  condition: '() => xhs.current.noOutreachControls',
+                  snapshots: [{ index: 11, name: 'xhs', value: { noOutreachControls: false } }],
                 },
               },
             },
@@ -444,12 +444,12 @@ test('trace-to-regression.mjs locates first violation, denoises trace soundly, a
   assert.equal(flowAnalysis.failed, true);
   assert.equal(flowAnalysis.failure.kind, 'violation');
   assert.equal(flowAnalysis.failure.traceIndex, 10);
-  assert.equal(flowAnalysis.failure.primaryViolation.property, 'noStaleLeadCopyLeak');
+  assert.equal(flowAnalysis.failure.primaryViolation.property, 'noOutreachControls');
   assert.equal(flowAnalysis.failure.primaryViolation.kind, 'Always > False');
-  assert.equal(flowAnalysis.failure.primaryViolation.condition, '() => xhs.current.noStaleLeadCopyLeak');
+  assert.equal(flowAnalysis.failure.primaryViolation.condition, '() => xhs.current.noOutreachControls');
 
   // 10 raw actions up to index 10 -> 4 denoised minimal steps:
-  // click #xhs-lead-select-0, field #xhs-channel="dm", click #xhs-run-outreach, click #xhs-lead-select-1
+  // click #xhs-lead-select-0, field #xhs-intent-filter="high", click #xhs-reanalyze, click #xhs-lead-select-1
   assert.equal(flowAnalysis.actions.rawCount, 10);
   assert.equal(flowAnalysis.actions.denoisedCount, 4);
   assert.equal(flowAnalysis.actions.removedByRule.dropWait, 3);
@@ -458,17 +458,17 @@ test('trace-to-regression.mjs locates first violation, denoises trace soundly, a
   assert.equal(flowAnalysis.actions.removedByRule.dropRedundantDuplicate, 1);
   assert.deepEqual(
     flowAnalysis.actions.steps.map(s => s.id),
-    ['xhs-lead-select-0', 'xhs-channel', 'xhs-run-outreach', 'xhs-lead-select-1'],
+    ['xhs-lead-select-0', 'xhs-intent-filter', 'xhs-reanalyze', 'xhs-lead-select-1'],
   );
-  assert.equal(flowAnalysis.actions.steps[1].value, 'dm');
+  assert.equal(flowAnalysis.actions.steps[1].value, 'high');
   assert.equal(flowAnalysis.actions.steps[3].waitedBefore, 2);
 
   assert.match(flowAnalysis.regressionCode, /instrumentedFixture\("xhs"\)/);
   assert.match(flowAnalysis.regressionCode, /document\.getElementById\("xhs-lead-select-1"\)\.click\(\)/);
-  assert.match(flowAnalysis.regressionCode, /noStaleLeadCopyLeak/);
+  assert.match(flowAnalysis.regressionCode, /noOutreachControls/);
 
   const summaryMd = renderAnalysisSummary(flowAnalysis);
-  assert.match(summaryMd, /noStaleLeadCopyLeak/);
+  assert.match(summaryMd, /noOutreachControls/);
   assert.match(summaryMd, /`10` → `4`/);
 
   // Verify standalone generated regression file passes `node --check` syntax validation
@@ -547,19 +547,28 @@ test('.github/workflows/bombadil.yml preserves PR 45s 6-matrix fast check and ad
 // ---------------------------------------------------------------------------
 // 5. P1 real defect deterministic regression lock-in audit
 // ---------------------------------------------------------------------------
-test('P1 real defect regressions: XHS multi-line template, TikTok global selling host, missing SKU option guard, and Shopee marketing export/close lock', async t => {
-  // 5a. XHS dm-copy.js: multi-line template starting with a default opening + custom line must use custom template
-  const dmPreview = await buildDmPreview({
-    lead: { userId: 'u1', nickname: '测试卖家', commentExcerpt: '想了解费用', sourceNoteTitle: '测试笔记' },
-    report: { marketingGoal: '演示', details: [] },
-    templates: [
-      '你好，看到你在关注这个话题。你最希望解决哪个具体问题？',
-      '自定义第二行话术：{nickname}',
-    ],
-    marketingGoal: '演示',
-    useModel: false,
-  });
-  assert.equal(dmPreview.label, '使用指定模板');
+test('P1 real defect regressions: XHS read-only panel state, TikTok global selling host, missing SKU option guard, and Shopee marketing export/close lock', async t => {
+  // 5a. XHS state reader: restored leads can be filtered without any outreach controls
+  const xhsDom = new JSDOM(`<!doctype html><html><body>
+    <div id="msgs"><div class="msg bot" data-msg-id="a-Alpha"></div></div>
+    <dialog id="xhs-lead-dialog"></dialog>
+    <p id="xhs-summary">扫描 3 篇 · 入选 3 篇 · 潜在用户 3 位\n高意向 2 · 中意向 1 · 已选 0 位</p>
+    <select id="xhs-intent-filter"><option value="high">高意向</option></select>
+    <ul id="xhs-lead-list">
+      <li class="xhs-lead"><span data-intent="high">高意向 · 91 分</span>安娜运营</li>
+    </ul>
+    <div id="xhs-ai-summary">离线洞察：广告投放与多SKU上架是当前高频需求</div>
+  </body></html>`);
+  xhsDom.window.document.getElementById('xhs-lead-dialog').open = true;
+  xhsDom.window.document.getElementById('xhs-intent-filter').value = 'high';
+  const readOnly = readXhs({ document: xhsDom.window.document });
+  assert.equal(readOnly.noOutreachControls, true);
+  assert.equal(readOnly.filterAgrees, true);
+  assert.equal(readOnly.zeroExternal, true);
+  assert.equal(readOnly.leadsReady, true);
+  xhsDom.window.document.body.insertAdjacentHTML('beforeend', '<button id="xhs-run-outreach"></button>');
+  assert.equal(readXhs({ document: xhsDom.window.document }).noOutreachControls, false);
+  xhsDom.window.close();
 
   // 5b. workflow-context.js: seller.tiktokshopglobalselling.com recognized as tiktok-shop seller
   assert.deepEqual(
