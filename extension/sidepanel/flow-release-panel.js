@@ -13,9 +13,10 @@ function versionLabel(raw) {
 
 export { formatShellUpdateNotice };
 
-function renderTopbarUpdateIndicators(notice) {
-  const flowBtn = document.getElementById("btn-ptc-flow");
-  const settingsBtn = document.getElementById("btn-settings");
+function renderTopbarUpdateIndicators(notice, doc = globalThis.document) {
+  if (!doc) return;
+  const flowBtn = doc.getElementById("btn-ptc-flow");
+  const settingsBtn = doc.getElementById("btn-settings");
   const buttons = [
     [flowBtn, "工作流", notice ? `工作流（有新版插件 ${notice.latest || ""}）`.trim() : "工作流"],
     [settingsBtn, "设置", notice ? `设置（发现插件新版本 ${notice.latest || ""}）`.trim() : "设置"],
@@ -98,7 +99,182 @@ const POLLER_STATE_LABELS = {
   backoff: "退避等待",
   auth_required: "需要登录",
   running: "执行中",
+  relay_connected: "中继在线",
 };
+
+const RELAY_STATUS_STORAGE_KEY = "pagelens.relay.status.v1";
+
+const RELAY_STATE_LABELS = {
+  connected: "本机中继在线",
+  connecting: "连接中",
+  reconnecting: "重连中",
+  pair_required: "需配对",
+  revoked: "已吊销",
+  error: "连接异常",
+  disconnected: "未连接",
+  disabled: "未启用",
+};
+
+const RELAY_ROLE_LABELS = {
+  leader: "主认证浏览器",
+  follower: "共享登录从节点",
+  direct: "直连模式",
+};
+
+const RELAY_UPSTREAM_LABELS = {
+  relay_token: "Relay Token 直连",
+  leader_proxy: "主浏览器代发",
+  waiting: "等待主浏览器登录",
+  direct: "直连",
+};
+
+const RELAY_ERROR_MESSAGES = {
+  daemon_unavailable: "未检测到本机中继服务（127.0.0.1:47821-47830），请先在主认证浏览器开启本机中继。",
+  pair_required: "尚未与本机中继配对，请输入主认证浏览器生成的 8 位配对码完成零登录接入。",
+  auth_failed: "本机中继凭证校验未通过，请重新输入主认证浏览器生成的配对码。",
+  handshake_timeout: "本机中继握手超时，正在尝试自动重连。",
+  pair_locked: "配对码连续输错次数过多，已锁定 60 秒，请稍后重试。",
+  invalid_pair_credential: "配对码无效、已过期或已被使用，请在主认证浏览器重新生成。",
+  leader_required: "仅主认证浏览器可以生成配对码或批量票据。",
+  relay_not_connected: "本机中继尚未在线，请先启用并等待连接成功。",
+};
+
+function clampText(raw, maxLen = 160) {
+  const value = String(raw || "").trim();
+  if (!value) return "";
+  return value.length > maxLen ? value.slice(0, maxLen) : value;
+}
+
+function unwrapRuntimeMessage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (raw.ok === true && Object.hasOwn(raw, "value")) return raw.value;
+  if (raw.ok === false && typeof raw.error === "string" && !Object.hasOwn(raw, "code") && !Object.hasOwn(raw, "value")) {
+    return { ok: false, code: "runtime_error", error: raw.error };
+  }
+  return raw;
+}
+
+export function sanitizeRelaySnapshot(raw) {
+  const src = unwrapRuntimeMessage(raw);
+  if (!src || typeof src !== "object") return null;
+  const hasRelayField = Object.hasOwn(src, "state")
+    || Object.hasOwn(src, "enabled")
+    || Object.hasOwn(src, "connected")
+    || Object.hasOwn(src, "role")
+    || Object.hasOwn(src, "mode");
+  if (!hasRelayField) return null;
+
+  const rawState = clampText(src.state, 32);
+  const enabled = Object.hasOwn(src, "enabled")
+    ? src.enabled === true
+    : rawState !== "disabled";
+  const connected = Object.hasOwn(src, "connected")
+    ? src.connected === true
+    : rawState === "connected";
+  const state = rawState || (!enabled ? "disabled" : connected ? "connected" : "disconnected");
+  const isOnline = state !== "revoked" && connected;
+
+  let role = "direct";
+  if (isOnline) {
+    if (src.role === "leader" || src.role === "follower" || src.role === "direct") {
+      role = src.role;
+    } else if (src.isAuthLeader === true) {
+      role = "leader";
+    } else {
+      role = "follower";
+    }
+  }
+
+  let mode = "direct";
+  if (isOnline) {
+    if (src.mode === "relay_token" || src.mode === "leader_proxy" || src.mode === "waiting" || src.mode === "direct") {
+      mode = src.mode;
+    } else if (src.relayMode === "relay_token") {
+      mode = "relay_token";
+    } else if (src.relayMode === "loopback") {
+      mode = "leader_proxy";
+    }
+  }
+
+  const rawCount = Number(src.browserCount);
+  const browserCount = isOnline
+    ? (Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : 1)
+    : (Number.isFinite(rawCount) && rawCount >= 0 ? Math.floor(rawCount) : 0);
+
+  // Strictly exclude machineId and browserToken: never read, store, or render them.
+  return {
+    enabled,
+    connected: isOnline,
+    authenticated: isOnline && (Object.hasOwn(src, "authenticated") ? src.authenticated === true : true),
+    state,
+    role,
+    isAuthLeader: isOnline && (role === "leader" || src.isAuthLeader === true),
+    mode,
+    relayMode: isOnline ? (mode === "relay_token" ? "relay_token" : "loopback") : "direct",
+    browserCount,
+    deviceName: clampText(src.deviceName, 80),
+    accountSlot: clampText(src.accountSlot, 80),
+    browserVendor: clampText(src.browserVendor, 40),
+    hasBrowserToken: src.hasBrowserToken === true,
+    lastError: clampText(src.lastError, 160),
+  };
+}
+
+export function formatRelayStateLabel(state) {
+  const key = clampText(state, 32);
+  if (!key) return "状态暂不可用";
+  return RELAY_STATE_LABELS[key] || key;
+}
+
+export function formatRelayRoleLabel(snapshot) {
+  const role = snapshot?.role || (snapshot?.connected ? (snapshot?.isAuthLeader ? "leader" : "follower") : "direct");
+  return RELAY_ROLE_LABELS[role] || RELAY_ROLE_LABELS.direct;
+}
+
+export function formatRelayUpstreamModeLabel(snapshot) {
+  if (!snapshot?.connected || snapshot?.state === "revoked") return RELAY_UPSTREAM_LABELS.direct;
+  const mode = snapshot?.mode;
+  if (mode && RELAY_UPSTREAM_LABELS[mode]) return RELAY_UPSTREAM_LABELS[mode];
+  if (snapshot?.relayMode === "relay_token") return RELAY_UPSTREAM_LABELS.relay_token;
+  if (snapshot?.relayMode === "loopback") return RELAY_UPSTREAM_LABELS.leader_proxy;
+  return RELAY_UPSTREAM_LABELS.direct;
+}
+
+function formatRelayDetail(snapshot) {
+  if (!snapshot) return "本机中继状态暂不可用，请确认扩展后台服务已启动。";
+  if (snapshot.state === "revoked") {
+    return "当前本机中继凭证已在服务端吊销，请重新登录主认证浏览器后重新接入。";
+  }
+  if (snapshot.state === "pair_required") {
+    return RELAY_ERROR_MESSAGES.pair_required;
+  }
+  if (snapshot.state === "reconnecting") {
+    return "本机中继连接已断开，正在尝试自动重连…";
+  }
+  if (snapshot.state === "connecting") {
+    return "正在连接本机多浏览器中继服务…";
+  }
+  if (snapshot.state === "error") {
+    return RELAY_ERROR_MESSAGES[snapshot.lastError]
+      || (snapshot.lastError ? `本机中继连接异常：${snapshot.lastError}` : "本机中继连接异常，请检查主浏览器是否已启动本机中继。");
+  }
+  if (snapshot.state === "connected") {
+    if (snapshot.mode === "relay_token") {
+      return "已通过 Relay Token 独立直连网关，主认证浏览器关闭后仍可继续接收 Bot 任务。";
+    }
+    if (snapshot.mode === "leader_proxy") {
+      return "已通过主认证浏览器代发上行，无需在从节点浏览器重复登录公司网关。";
+    }
+    if (snapshot.mode === "waiting") {
+      return "已连接本机中继，正在等待主认证浏览器完成公司网关登录…";
+    }
+    return "本机多浏览器中继在线。";
+  }
+  if (snapshot.state === "disconnected") {
+    return "本机中继已开启但尚未建立连接，可尝试在下方输入配对码或等待重连。";
+  }
+  return "开启后，本机多个浏览器可共享主认证浏览器的登录态接收 Bot 任务，不复制任何登录 Cookie。";
+}
 
 function formatWhen(ms) {
   const value = Number(ms);
@@ -110,7 +286,8 @@ function formatWhen(ms) {
   }
 }
 
-function formatPollerStatus(status) {
+function formatPollerStatus(raw) {
+  const status = unwrapRuntimeMessage(raw);
   if (!status || typeof status !== "object" || !status.state) return "轮询状态暂不可用";
   const state = POLLER_STATE_LABELS[status.state] || String(status.state);
   const vendor = String(status.browserVendor || "").trim() || "—";
@@ -122,8 +299,15 @@ function formatPollerStatus(status) {
   return `轮询 ${state} · 浏览器 ${vendor} · 下次 ${next} · 最近任务 ${last}`;
 }
 
-export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flowTasks } = {}) {
+export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flowTasks, relay, clock } = {}) {
   if (!root || !flowRelease) return;
+  const doc = root.ownerDocument || globalThis.document;
+  const getView = () => root.ownerDocument?.defaultView || globalThis.window || globalThis;
+  const getChrome = () => getView()?.chrome || globalThis.chrome;
+  const getNow = () => (typeof clock?.now === "function" ? Number(clock.now()) : Date.now());
+  const setIntervalFn = (fn, ms) => (typeof clock?.setInterval === "function" ? clock.setInterval(fn, ms) : globalThis.setInterval(fn, ms));
+  const clearIntervalFn = (id) => (typeof clock?.clearInterval === "function" ? clock.clearInterval(id) : globalThis.clearInterval(id));
+
   const version = root.querySelector("[data-flow-release=version]");
   const mode = root.querySelector("[data-flow-release=mode]");
   const base = root.querySelector("[data-flow-release=base]");
@@ -149,14 +333,51 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   const pollingInput = root.querySelector("#flow-release-task-polling");
   const pollerLine = root.querySelector("[data-flow-release=poller]");
   const pollNowButton = root.querySelector("#btn-flow-release-poll-now");
+
+  const relayStateBadge = root.querySelector("[data-flow-relay=state]");
+  const relayMetaLine = root.querySelector("[data-flow-relay=meta]");
+  const relayEnabledInput = root.querySelector("#flow-release-relay-enabled");
+  const relayRoleLine = root.querySelector("[data-flow-relay=role]");
+  const relayUpstreamLine = root.querySelector("[data-flow-relay=upstream]");
+  const relayBrowsersLine = root.querySelector("[data-flow-relay=browsers]");
+  const relayIdentityLine = root.querySelector("[data-flow-relay=identity]");
+  const relayDetailLine = root.querySelector("[data-flow-relay=detail]");
+  const relayFeedback = root.querySelector("[data-flow-relay=feedback]");
+  const relayLeaderPanel = root.querySelector("[data-flow-relay=leader-panel]");
+  const createPairCodeButton = root.querySelector("#btn-flow-relay-create-pair-code");
+  const createBatchTicketButton = root.querySelector("#btn-flow-relay-create-batch-ticket");
+  const pairCodeBox = root.querySelector("[data-flow-relay=pair-code-box]");
+  const pairCodeValue = root.querySelector("[data-flow-relay=pair-code-value]");
+  const pairCodeCountdown = root.querySelector("[data-flow-relay=pair-code-countdown]");
+  const copyPairCodeButton = root.querySelector("#btn-flow-relay-copy-pair-code");
+  const batchTicketBox = root.querySelector("[data-flow-relay=batch-ticket-box]");
+  const batchTicketValue = root.querySelector("[data-flow-relay=batch-ticket-value]");
+  const batchTicketCountdown = root.querySelector("[data-flow-relay=batch-ticket-countdown]");
+  const copyBatchTicketButton = root.querySelector("#btn-flow-relay-copy-batch-ticket");
+  const relayFollowerPanel = root.querySelector("[data-flow-relay=follower-panel]");
+  const relayPairInput = root.querySelector("#flow-release-relay-pair-input");
+  const relayPairButton = root.querySelector("#btn-flow-relay-pair");
+
   let busy = false;
   let knownVersion = "";
   let unlocked = false;
   let savedBase = "";
+  let fallbackDeviceName = "";
+  let fallbackAccountSlot = "";
+  let lastRelaySnapshot = null;
+  let activePairCode = "";
+  let pairCodeExpiresAt = 0;
+  let pairCodeTimer = null;
+  let activeBatchTicket = "";
+  let activeBatchTicketMaxUses = 0;
+  let batchTicketExpiresAt = 0;
+  let batchTicketTimer = null;
+  let relayToggleInFlight = false;
+  let destroyed = false;
 
   function renderUpdateBox(shellUpdate, shellVersion) {
     const notice = formatShellUpdateNotice(shellUpdate, shellVersion || knownVersion);
-    renderTopbarUpdateIndicators(notice);
+    renderTopbarUpdateIndicators(notice, doc);
     if (!updateBox) return;
     if (!notice) {
       updateBox.hidden = true;
@@ -199,6 +420,210 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     else delete status.dataset.tone;
   }
 
+  function setRelayFeedback(message, tone = "", code = "") {
+    text(relayFeedback, message);
+    if (!relayFeedback) return;
+    relayFeedback.className = tone === "alert" ? "status bad" : tone === "ok" ? "status ok" : "status";
+    if (tone) relayFeedback.dataset.tone = tone;
+    else delete relayFeedback.dataset.tone;
+    if (code) relayFeedback.dataset.code = code;
+    else delete relayFeedback.dataset.code;
+  }
+
+  function clearPairCodeTimer() {
+    if (pairCodeTimer !== null) {
+      clearIntervalFn(pairCodeTimer);
+      pairCodeTimer = null;
+    }
+  }
+
+  function clearPairCodeDisplay() {
+    clearPairCodeTimer();
+    activePairCode = "";
+    pairCodeExpiresAt = 0;
+    text(pairCodeValue, "");
+    text(pairCodeCountdown, "");
+    if (pairCodeBox) {
+      pairCodeBox.hidden = true;
+      delete pairCodeBox.dataset.expired;
+    }
+    if (copyPairCodeButton) copyPairCodeButton.disabled = false;
+  }
+
+  function updatePairCodeCountdown() {
+    if (!activePairCode || !pairCodeExpiresAt) {
+      clearPairCodeTimer();
+      return;
+    }
+    const remainingMs = pairCodeExpiresAt - getNow();
+    if (remainingMs <= 0) {
+      clearPairCodeTimer();
+      text(pairCodeCountdown, "配对码已过期，请重新生成");
+      if (pairCodeBox) pairCodeBox.dataset.expired = "true";
+      if (copyPairCodeButton) copyPairCodeButton.disabled = true;
+      return;
+    }
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    text(pairCodeCountdown, `有效期剩余 ${remainingSec}s`);
+    if (pairCodeBox) delete pairCodeBox.dataset.expired;
+    if (copyPairCodeButton) copyPairCodeButton.disabled = false;
+  }
+
+  function clearBatchTicketTimer() {
+    if (batchTicketTimer !== null) {
+      clearIntervalFn(batchTicketTimer);
+      batchTicketTimer = null;
+    }
+  }
+
+  function clearBatchTicketDisplay() {
+    clearBatchTicketTimer();
+    activeBatchTicket = "";
+    activeBatchTicketMaxUses = 0;
+    batchTicketExpiresAt = 0;
+    text(batchTicketValue, "");
+    text(batchTicketCountdown, "");
+    if (batchTicketBox) {
+      batchTicketBox.hidden = true;
+      delete batchTicketBox.dataset.expired;
+    }
+    if (copyBatchTicketButton) copyBatchTicketButton.disabled = false;
+  }
+
+  function updateBatchTicketCountdown() {
+    if (!activeBatchTicket || !batchTicketExpiresAt) {
+      clearBatchTicketTimer();
+      return;
+    }
+    const remainingMs = batchTicketExpiresAt - getNow();
+    if (remainingMs <= 0) {
+      clearBatchTicketTimer();
+      text(batchTicketCountdown, "批量票据已过期，请重新生成");
+      if (batchTicketBox) batchTicketBox.dataset.expired = "true";
+      if (copyBatchTicketButton) copyBatchTicketButton.disabled = true;
+      return;
+    }
+    const remainingSec = Math.ceil(remainingMs / 1000);
+    const usesLabel = activeBatchTicketMaxUses > 0 ? `可用 ${activeBatchTicketMaxUses} 次 · ` : "";
+    text(batchTicketCountdown, `${usesLabel}有效期剩余 ${remainingSec}s`);
+    if (batchTicketBox) delete batchTicketBox.dataset.expired;
+    if (copyBatchTicketButton) copyBatchTicketButton.disabled = false;
+  }
+
+  async function copyToClipboard(value) {
+    const clean = String(value || "");
+    if (!clean) return false;
+    try {
+      const clipboard = getView()?.navigator?.clipboard || globalThis.navigator?.clipboard;
+      if (typeof clipboard?.writeText === "function") {
+        await clipboard.writeText(clean);
+        return true;
+      }
+    } catch {
+      // fall through to execCommand fallback
+    }
+    try {
+      if (doc && typeof doc.execCommand === "function") {
+        const textarea = doc.createElement("textarea");
+        textarea.value = clean;
+        textarea.setAttribute("readonly", "");
+        textarea.style.position = "fixed";
+        textarea.style.opacity = "0";
+        doc.body?.appendChild(textarea);
+        textarea.select();
+        const copied = doc.execCommand("copy");
+        textarea.remove();
+        return Boolean(copied);
+      }
+    } catch {
+      // ignore fallback error
+    }
+    return false;
+  }
+
+  function applyRelayBadgeTone(state) {
+    if (!relayStateBadge) return;
+    relayStateBadge.dataset.state = state || "unknown";
+    if (state === "connected") {
+      relayStateBadge.style.color = "var(--ok)";
+      relayStateBadge.style.background = "var(--bg)";
+    } else if (state === "revoked" || state === "error") {
+      relayStateBadge.style.color = "var(--danger)";
+      relayStateBadge.style.background = "var(--bg)";
+    } else if (state === "disabled" || state === "disconnected") {
+      relayStateBadge.style.color = "var(--muted)";
+      relayStateBadge.style.background = "var(--bg)";
+    } else {
+      relayStateBadge.style.color = "";
+      relayStateBadge.style.background = "";
+    }
+  }
+
+  function renderRelayStatus(rawSnapshot) {
+    const snapshot = sanitizeRelaySnapshot(rawSnapshot);
+    if (!snapshot) {
+      if (lastRelaySnapshot) return;
+      applyRelayBadgeTone("disabled");
+      text(relayStateBadge, "未启用");
+      text(relayMetaLine, "当前角色：直连模式 · 上行模式：直连 · 已聚合浏览器：0");
+      text(relayRoleLine, "当前角色：直连模式");
+      text(relayUpstreamLine, "当前上行模式：直连");
+      text(relayBrowsersLine, "已聚合浏览器：0");
+      text(relayIdentityLine, `本机设备：${fallbackDeviceName || "—"} · 账号槽位：${fallbackAccountSlot || "—"}`);
+      text(relayDetailLine, formatRelayDetail({ state: "disabled" }));
+      if (relayEnabledInput && !relayToggleInFlight) relayEnabledInput.checked = false;
+      if (relayLeaderPanel) relayLeaderPanel.hidden = true;
+      if (relayFollowerPanel) relayFollowerPanel.hidden = false;
+      return;
+    }
+
+    lastRelaySnapshot = snapshot;
+    const stateLabel = formatRelayStateLabel(snapshot.state);
+    const roleLabel = formatRelayRoleLabel(snapshot);
+    const upstreamLabel = formatRelayUpstreamModeLabel(snapshot);
+    const displayDeviceName = snapshot.deviceName || fallbackDeviceName || "—";
+    const displayAccountSlot = snapshot.accountSlot || fallbackAccountSlot || "—";
+
+    applyRelayBadgeTone(snapshot.state);
+    text(relayStateBadge, stateLabel);
+    text(relayMetaLine, `当前角色：${roleLabel} · 上行模式：${upstreamLabel} · 已聚合浏览器：${snapshot.browserCount}`);
+    text(relayRoleLine, `当前角色：${roleLabel}`);
+    text(relayUpstreamLine, `当前上行模式：${upstreamLabel}`);
+    text(relayBrowsersLine, `已聚合浏览器：${snapshot.browserCount}`);
+    text(relayIdentityLine, `本机设备：${displayDeviceName} · 账号槽位：${displayAccountSlot}`);
+    text(relayDetailLine, formatRelayDetail(snapshot));
+
+    if (relayEnabledInput && !relayToggleInFlight) {
+      relayEnabledInput.checked = snapshot.enabled === true;
+    }
+
+    const isLeader = snapshot.connected && snapshot.isAuthLeader;
+    if (relayLeaderPanel) relayLeaderPanel.hidden = !isLeader;
+    if (!isLeader) {
+      clearPairCodeDisplay();
+      clearBatchTicketDisplay();
+    }
+    if (relayFollowerPanel) relayFollowerPanel.hidden = snapshot.connected === true;
+  }
+
+  async function sendRelayMessage(message) {
+    try {
+      if (typeof relay?.sendMessage === "function") return await relay.sendMessage(message);
+      const send = getChrome()?.runtime?.sendMessage;
+      if (typeof send !== "function") return null;
+      return await send(message);
+    } catch (error) {
+      return { ok: false, code: "runtime_error", error: error?.message || String(error) };
+    }
+  }
+
+  async function refreshRelayStatus() {
+    const response = await sendRelayMessage({ type: "pl.relay.status" });
+    if (destroyed) return null;
+    renderRelayStatus(response);
+    return lastRelaySnapshot;
+  }
+
   function renderAccount(identity) {
     if (!account) return;
     const scope = formatAccountScope(identity);
@@ -226,14 +651,21 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   }
 
   function renderDeviceIdentity(current) {
-    if (deviceNameInput && document.activeElement !== deviceNameInput) {
+    fallbackDeviceName = clampText(current?.deviceName, 80);
+    fallbackAccountSlot = clampText(current?.accountSlot, 80);
+    if (deviceNameInput && doc?.activeElement !== deviceNameInput) {
       deviceNameInput.value = current?.deviceName || "";
     }
-    if (accountSlotInput && document.activeElement !== accountSlotInput) {
+    if (accountSlotInput && doc?.activeElement !== accountSlotInput) {
       accountSlotInput.value = current?.accountSlot || "";
     }
-    if (pollingInput && document.activeElement !== pollingInput) {
+    if (pollingInput && doc?.activeElement !== pollingInput) {
       pollingInput.checked = current?.taskPollingEnabled === true;
+    }
+    if (relayIdentityLine) {
+      const displayDeviceName = lastRelaySnapshot?.deviceName || fallbackDeviceName || "—";
+      const displayAccountSlot = lastRelaySnapshot?.accountSlot || fallbackAccountSlot || "—";
+      text(relayIdentityLine, `本机设备：${displayDeviceName} · 账号槽位：${displayAccountSlot}`);
     }
   }
 
@@ -241,7 +673,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     try {
       if (type === "pl.flowTasks.pollNow" && typeof flowTasks?.pollNow === "function") return await flowTasks.pollNow();
       if (type === "pl.flowTasks.status" && typeof flowTasks?.status === "function") return await flowTasks.status();
-      const send = globalThis.chrome?.runtime?.sendMessage;
+      const send = getChrome()?.runtime?.sendMessage;
       if (typeof send !== "function") return null;
       return await send({ type });
     } catch {
@@ -267,7 +699,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     if (localGuide) localGuide.hidden = enabled || unlocked;
     if (devForm) devForm.hidden = !unlocked;
     if (disconnectButton) disconnectButton.hidden = !unlocked || !enabled;
-    if (baseInput && document.activeElement !== baseInput) {
+    if (baseInput && doc?.activeElement !== baseInput) {
       const next = current?.baseUrl || "";
       if (baseInput.value === savedBase || baseInput.value === "") baseInput.value = next;
       savedBase = next;
@@ -287,8 +719,8 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   }
 
   async function showStatus({ keepStatus = false } = {}) {
-    const manifestVersion = typeof globalThis.chrome?.runtime?.getManifest === "function"
-      ? String(globalThis.chrome.runtime.getManifest()?.version || "").trim()
+    const manifestVersion = typeof getChrome()?.runtime?.getManifest === "function"
+      ? String(getChrome().runtime.getManifest()?.version || "").trim()
       : "";
     if (typeof flowRelease.getStatus !== "function") {
       knownVersion = manifestVersion;
@@ -296,12 +728,12 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       text(mode, "待连接网关");
       if (localGuide) localGuide.hidden = typeof flowRelease.connectGateway === "function";
       if (devForm) devForm.hidden = typeof flowRelease.connectGateway !== "function";
-      await refreshPoller();
+      await Promise.all([refreshPoller(), refreshRelayStatus()]);
       return;
     }
     const current = await flowRelease.getStatus();
     renderConnection({ ...current, shellVersion: current?.shellVersion || manifestVersion });
-    await refreshPoller();
+    await Promise.all([refreshPoller(), refreshRelayStatus()]);
     const snapshot = getActiveRemoteCatalogSnapshot();
     if (snapshot?.mode === "remote") {
       if (keepStatus) {
@@ -324,9 +756,216 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     else if (fallback) setStatus(fallback);
   }
 
-  document.addEventListener("pagelens-flow-catalog", event => {
+  const handleCatalogEvent = event => {
     if (event.detail) showCatalog(event.detail);
+  };
+  doc?.addEventListener("pagelens-flow-catalog", handleCatalogEvent);
+
+  const storageEvents = getChrome()?.storage?.onChanged;
+  const handleStorageChanged = (changes, areaName) => {
+    if (destroyed || areaName !== "local") return;
+    if (!changes || !Object.hasOwn(changes, RELAY_STATUS_STORAGE_KEY)) return;
+    const prevConnected = lastRelaySnapshot?.connected === true;
+    renderRelayStatus(changes[RELAY_STATUS_STORAGE_KEY]?.newValue);
+    if ((lastRelaySnapshot?.connected === true) !== prevConnected) {
+      void refreshPoller();
+    }
+  };
+  if (typeof storageEvents?.addListener === "function") {
+    storageEvents.addListener(handleStorageChanged);
+  }
+
+  relayEnabledInput?.addEventListener("change", async () => {
+    if (relayEnabledInput.disabled) return;
+    const nextEnabled = relayEnabledInput.checked === true;
+    relayToggleInFlight = true;
+    relayEnabledInput.disabled = true;
+    setRelayFeedback(nextEnabled ? "正在启用本机多浏览器中继…" : "正在关闭本机多浏览器中继…");
+    try {
+      const raw = await sendRelayMessage({ type: "pl.relay.setEnabled", enabled: nextEnabled });
+      const unwrapped = unwrapRuntimeMessage(raw);
+      if (!unwrapped || unwrapped.ok === false) {
+        relayToggleInFlight = false;
+        relayEnabledInput.checked = !nextEnabled;
+        setRelayFeedback(
+          unwrapped?.error || RELAY_ERROR_MESSAGES[unwrapped?.code] || "切换本机中继开关失败。",
+          "alert",
+          unwrapped?.code || "",
+        );
+        return;
+      }
+      if (!nextEnabled) {
+        clearPairCodeDisplay();
+        clearBatchTicketDisplay();
+      }
+      relayToggleInFlight = false;
+      renderRelayStatus(unwrapped);
+      await Promise.all([refreshRelayStatus(), refreshPoller()]);
+      if (lastRelaySnapshot?.state === "error") {
+        setRelayFeedback(formatRelayDetail(lastRelaySnapshot), "alert", lastRelaySnapshot.lastError);
+      } else if (nextEnabled) {
+        setRelayFeedback("已启用本机多浏览器中继。", "ok");
+      } else {
+        setRelayFeedback("已关闭本机多浏览器中继，恢复直连模式。");
+      }
+    } catch (error) {
+      relayToggleInFlight = false;
+      relayEnabledInput.checked = !nextEnabled;
+      setRelayFeedback(error?.message || "切换本机中继开关失败。", "alert");
+    } finally {
+      relayToggleInFlight = false;
+      relayEnabledInput.disabled = false;
+    }
   });
+
+  createPairCodeButton?.addEventListener("click", async () => {
+    if (createPairCodeButton.disabled) return;
+    createPairCodeButton.disabled = true;
+    setRelayFeedback("正在生成 8 位浏览器配对码…");
+    try {
+      const raw = await sendRelayMessage({ type: "pl.relay.createPairCode" });
+      const result = unwrapRuntimeMessage(raw);
+      if (!result || result.ok !== true || !clampText(result.code, 32)) {
+        const errCode = clampText(result?.code, 64);
+        setRelayFeedback(
+          clampText(result?.error, 200) || RELAY_ERROR_MESSAGES[errCode] || "生成 8 位配对码失败。",
+          "alert",
+          errCode,
+        );
+        return;
+      }
+      activePairCode = clampText(result.code, 32);
+      const rawExpiresAt = Number(result.expiresAt);
+      const rawTtlMs = Number(result.ttlMs);
+      pairCodeExpiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0
+        ? rawExpiresAt
+        : getNow() + (Number.isFinite(rawTtlMs) && rawTtlMs > 0 ? rawTtlMs : 120_000);
+      text(pairCodeValue, activePairCode);
+      if (pairCodeBox) pairCodeBox.hidden = false;
+      clearPairCodeTimer();
+      updatePairCodeCountdown();
+      if (pairCodeExpiresAt > getNow()) {
+        pairCodeTimer = setIntervalFn(updatePairCodeCountdown, 1000);
+        if (typeof pairCodeTimer?.unref === "function") pairCodeTimer.unref();
+      }
+      setRelayFeedback("已生成 8 位配对码，请在 120 秒内于从节点浏览器输入。", "ok");
+    } catch (error) {
+      setRelayFeedback(error?.message || "生成 8 位配对码失败。", "alert");
+    } finally {
+      createPairCodeButton.disabled = false;
+    }
+  });
+
+  copyPairCodeButton?.addEventListener("click", async () => {
+    if (!activePairCode || pairCodeBox?.dataset.expired === "true") return;
+    const copied = await copyToClipboard(activePairCode);
+    setRelayFeedback(
+      copied ? "已复制 8 位浏览器配对码。" : "复制失败，请手动选中配对码复制。",
+      copied ? "ok" : "alert",
+    );
+  });
+
+  createBatchTicketButton?.addEventListener("click", async () => {
+    if (createBatchTicketButton.disabled) return;
+    createBatchTicketButton.disabled = true;
+    setRelayFeedback("正在生成批量接入票据…");
+    try {
+      const raw = await sendRelayMessage({ type: "pl.relay.createBatchTicket" });
+      const result = unwrapRuntimeMessage(raw);
+      if (!result || result.ok !== true || !clampText(result.ticket, 128)) {
+        const errCode = clampText(result?.code, 64);
+        setRelayFeedback(
+          clampText(result?.error, 200) || RELAY_ERROR_MESSAGES[errCode] || "生成批量接入票据失败。",
+          "alert",
+          errCode,
+        );
+        return;
+      }
+      activeBatchTicket = clampText(result.ticket, 128);
+      const rawMaxUses = Number(result.maxUses);
+      activeBatchTicketMaxUses = Number.isFinite(rawMaxUses) && rawMaxUses > 0 ? Math.floor(rawMaxUses) : 10;
+      const rawExpiresAt = Number(result.expiresAt);
+      batchTicketExpiresAt = Number.isFinite(rawExpiresAt) && rawExpiresAt > 0 ? rawExpiresAt : getNow() + 600_000;
+      text(batchTicketValue, activeBatchTicket);
+      if (batchTicketBox) batchTicketBox.hidden = false;
+      clearBatchTicketTimer();
+      updateBatchTicketCountdown();
+      if (batchTicketExpiresAt > getNow()) {
+        batchTicketTimer = setIntervalFn(updateBatchTicketCountdown, 1000);
+        if (typeof batchTicketTimer?.unref === "function") batchTicketTimer.unref();
+      }
+      setRelayFeedback("已生成批量接入票据，可供多个指纹浏览器零登录接入。", "ok");
+    } catch (error) {
+      setRelayFeedback(error?.message || "生成批量接入票据失败。", "alert");
+    } finally {
+      createBatchTicketButton.disabled = false;
+    }
+  });
+
+  copyBatchTicketButton?.addEventListener("click", async () => {
+    if (!activeBatchTicket || batchTicketBox?.dataset.expired === "true") return;
+    const copied = await copyToClipboard(activeBatchTicket);
+    setRelayFeedback(
+      copied ? "已复制批量接入票据。" : "复制失败，请手动选中票据复制。",
+      copied ? "ok" : "alert",
+    );
+  });
+
+  async function submitRelayPair() {
+    if (!relayPairButton || relayPairButton.disabled) return;
+    const input = clampText(relayPairInput?.value, 128);
+    if (!input) {
+      setRelayFeedback("请先输入主认证浏览器生成的 8 位配对码。", "alert", "invalid_pair_input");
+      relayPairInput?.focus?.();
+      return;
+    }
+    relayPairButton.disabled = true;
+    if (relayPairInput) relayPairInput.disabled = true;
+    setRelayFeedback("正在零登录接入本机中继…");
+    try {
+      const payload = input.length >= 24
+        ? { type: "pl.relay.pair", ticket: input }
+        : { type: "pl.relay.pair", code: input };
+      const raw = await sendRelayMessage(payload);
+      const result = unwrapRuntimeMessage(raw);
+      if (!result || result.ok !== true) {
+        const errCode = clampText(result?.code, 64);
+        const locked = errCode === "pair_locked" || Number(result?.status) === 429;
+        const message = clampText(result?.error, 200)
+          || RELAY_ERROR_MESSAGES[errCode]
+          || (locked ? RELAY_ERROR_MESSAGES.pair_locked : "接入本机中继失败，请检查配对码后重试。");
+        setRelayFeedback(message, "alert", locked ? "pair_locked" : errCode);
+        return;
+      }
+      if (relayPairInput) relayPairInput.value = "";
+      if (result.status && typeof result.status === "object") {
+        renderRelayStatus(result.status);
+      }
+      await Promise.all([refreshRelayStatus(), refreshPoller()]);
+      setRelayFeedback(
+        lastRelaySnapshot?.connected
+          ? "已零登录接入本机中继并上线，可直接接收 Bot 任务。"
+          : "配对成功，正在连接本机中继并同步状态…",
+        "ok",
+      );
+    } catch (error) {
+      setRelayFeedback(error?.message || "接入本机中继失败。", "alert");
+    } finally {
+      relayPairButton.disabled = false;
+      if (relayPairInput) relayPairInput.disabled = false;
+    }
+  }
+
+  relayPairButton?.addEventListener("click", () => {
+    void submitRelayPair();
+  });
+  relayPairInput?.addEventListener("keydown", event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      void submitRelayPair();
+    }
+  });
+
   button?.addEventListener("click", async () => {
     if (busy) return;
     busy = true;
@@ -443,4 +1082,17 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     }
   });
   void showStatus().catch(() => setStatus("暂时无法读取远程工作流状态。", "alert"));
+
+  return {
+    refreshRelayStatus,
+    destroy() {
+      destroyed = true;
+      clearPairCodeTimer();
+      clearBatchTicketTimer();
+      doc?.removeEventListener("pagelens-flow-catalog", handleCatalogEvent);
+      if (typeof storageEvents?.removeListener === "function") {
+        storageEvents.removeListener(handleStorageChanged);
+      }
+    },
+  };
 }
