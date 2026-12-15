@@ -1,7 +1,9 @@
 /**
- * 远程任务短轮询。
- * 只用一次性 chrome.alarms / 短 setTimeout，不保持长连接。
- * 指纹浏览器克隆导致 deviceId 冲突时立刻换新 id；任何远程任务执行前必须完成 Ed25519 验签。
+ * 远程任务执行与短轮询协调器。
+ * - 本机 Relay 开启且连通时走 Relay 汇聚（不再重复直连短轮询）；
+ * - Relay 关闭或未连接时平滑回退原有直连短轮询（只用一次性 chrome.alarms / 短 setTimeout，100% 向后兼容）；
+ * - 解除 SUPPORTED_FLOWS 硬编码，提供可注册的远程 Flow 执行器表与受控 Bridge 能力声明；
+ * - 指纹浏览器克隆导致 deviceId 冲突时立刻换新 id；任何远程 Flow 任务执行前仍强制完成 Ed25519 验签（绝不降级）。
  */
 
 import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
@@ -24,12 +26,122 @@ import {
   normalizeDeviceName,
   WEB_COLLECTOR_FLOW_ID,
 } from "./task-contract.js";
+import {
+  createBridgeExecutor,
+  listBridgeCapabilities,
+} from "../relay/bridge-executor.js";
+import { readProfileMarker } from "../relay/identity.js";
 
 const ALARM_ONLY_AFTER_MS = 55_000;
 const CONFLICT_REPOLL_MS = 5_000;
 const RATE_LIMIT_FLOOR_MS = 60_000;
 const BACKOFF_STEPS_MS = Object.freeze([60_000, 120_000, 240_000, 480_000, 600_000]);
-const SUPPORTED_FLOWS = Object.freeze([WEB_COLLECTOR_FLOW_ID]);
+
+const DEFAULT_WEB_COLLECTOR_ENTRY = Object.freeze({
+  executor: (params, opts) => runWebPageCollector(params, opts),
+  title: "网页采集",
+  sideEffect: "read",
+  requiresLeader: false,
+});
+
+const remoteFlowRegistry = new Map([
+  [WEB_COLLECTOR_FLOW_ID, { ...DEFAULT_WEB_COLLECTOR_ENTRY }],
+]);
+
+function normalizeFlowMeta(flowId, meta = {}) {
+  const title = typeof meta?.title === "string" && meta.title.trim()
+    ? meta.title.trim().slice(0, 128)
+    : flowId;
+  const sideEffect = meta?.sideEffect === "write" ? "write" : "read";
+  const requiresLeader = meta?.requiresLeader === true;
+  return { title, sideEffect, requiresLeader };
+}
+
+/**
+ * 动态注册远程 Flow 执行器（默认已注册 web-page-collector）。
+ * 返回撤销函数，便于按需卸载或测试隔离。
+ */
+export function registerRemoteFlowExecutor(flowId, fn, meta = {}) {
+  const cleanId = String(flowId || "").trim().slice(0, 160);
+  if (!cleanId) throw new TypeError("flowId 必须是非空字符串");
+  if (typeof fn !== "function") throw new TypeError("executor 必须是函数");
+  const previous = remoteFlowRegistry.get(cleanId) ?? null;
+  const entry = {
+    executor: fn,
+    ...normalizeFlowMeta(cleanId, meta),
+  };
+  remoteFlowRegistry.set(cleanId, entry);
+  return () => {
+    if (remoteFlowRegistry.get(cleanId) !== entry) return;
+    if (previous) remoteFlowRegistry.set(cleanId, previous);
+    else remoteFlowRegistry.delete(cleanId);
+  };
+}
+
+export function unregisterRemoteFlowExecutor(flowId) {
+  const cleanId = String(flowId || "").trim();
+  if (!cleanId) return false;
+  return remoteFlowRegistry.delete(cleanId);
+}
+
+export function listRegisteredRemoteFlows(extraExecutors = null) {
+  const ids = new Set();
+  for (const [id, entry] of remoteFlowRegistry.entries()) {
+    if (typeof entry?.executor === "function") ids.add(id);
+  }
+  if (extraExecutors instanceof Map) {
+    for (const [id, entry] of extraExecutors.entries()) {
+      const fn = typeof entry === "function" ? entry : entry?.executor;
+      if (typeof fn === "function") ids.add(id);
+    }
+  } else if (extraExecutors && typeof extraExecutors === "object") {
+    for (const [id, entry] of Object.entries(extraExecutors)) {
+      const fn = typeof entry === "function" ? entry : entry?.executor;
+      if (typeof fn === "function") ids.add(id);
+    }
+  }
+  return [...ids];
+}
+
+/**
+ * 声明当前浏览器支持的全部动态能力：已注册的远程 Flow + 受控 bridge.read / bridge.act。
+ */
+export function listCapabilities({ executors = null, includeBridge = true, allowBridgeAct = true } = {}) {
+  const byFlowId = new Map();
+  for (const [id, entry] of remoteFlowRegistry.entries()) {
+    if (typeof entry?.executor !== "function") continue;
+    byFlowId.set(id, {
+      kind: "flow",
+      id,
+      title: entry.title || id,
+      sideEffect: entry.sideEffect === "write" ? "write" : "read",
+      ...(entry.requiresLeader ? { requiresLeader: true } : {}),
+    });
+  }
+  const addExtra = (id, entry) => {
+    const cleanId = String(id || "").trim();
+    if (!cleanId) return;
+    const fn = typeof entry === "function" ? entry : entry?.executor;
+    if (typeof fn !== "function") return;
+    const base = byFlowId.get(cleanId);
+    const meta = typeof entry === "object" && entry ? normalizeFlowMeta(cleanId, entry) : null;
+    byFlowId.set(cleanId, {
+      kind: "flow",
+      id: cleanId,
+      title: meta?.title || base?.title || cleanId,
+      sideEffect: meta?.sideEffect || base?.sideEffect || "read",
+      ...((meta?.requiresLeader || base?.requiresLeader) ? { requiresLeader: true } : {}),
+    });
+  };
+  if (executors instanceof Map) {
+    for (const [id, entry] of executors.entries()) addExtra(id, entry);
+  } else if (executors && typeof executors === "object") {
+    for (const [id, entry] of Object.entries(executors)) addExtra(id, entry);
+  }
+  const flows = [...byFlowId.values()];
+  if (includeBridge === false) return flows;
+  return [...flows, ...listBridgeCapabilities({ allowAct: allowBridgeAct })];
+}
 
 function rawObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -133,11 +245,29 @@ function readTask(json) {
   const flowId = String(task.flowId || task.flow_id || "").trim();
   if (!taskId || !flowId) return null;
   const params = task.params && typeof task.params === "object" && !Array.isArray(task.params) ? task.params : {};
+  const capabilityKind = String(task.capabilityKind || task.capability_kind || "flow").trim() || "flow";
   return {
     taskId,
     flowId,
+    capabilityKind,
     params,
     leaseToken: String(task.leaseToken || task.lease_token || "").trim(),
+  };
+}
+
+function formatRelayScopeIdentity(scope) {
+  if (!scope || typeof scope !== "object") return null;
+  const tenantId = String(scope.tenantId || "").trim();
+  const userId = String(scope.userId || "").trim();
+  const identify = String(scope.identify || "").trim();
+  const edition = String(scope.edition ?? scope.clientType ?? "").trim();
+  if (!tenantId || !userId || !["0", "1"].includes(identify) || !edition) return null;
+  return {
+    tenantId,
+    userId,
+    identify,
+    edition,
+    scope: [tenantId, userId, identify, edition].join(":"),
   };
 }
 
@@ -154,17 +284,70 @@ export function createFlowTaskPoller(deps = {}) {
   const runtime = deps.runtime ?? chromeApi?.runtime ?? { id: "", getManifest: () => ({}), getURL: () => "" };
   const nav = deps.navigator ?? globalThis.navigator;
   const maxResultBytes = deps.maxResultBytes ?? FLOW_TASK_DEFAULTS.maxResultBytes;
+  const allowBridgeAct = deps.allowBridgeAct !== false;
+
+  const bridgeExecutor = deps.bridgeExecutor ?? createBridgeExecutor({
+    bridge: deps.bridge,
+    allowAct: allowBridgeAct,
+    allowedOrigins: deps.allowedBridgeOrigins,
+    maxResultBytes,
+    now,
+  });
+
+  let relayClient = deps.relayClient ?? null;
   let timer = null;
   let busy = false;
   let inPoll = false;
+  let resumeDirectAfterBusy = false;
   let failureStreak = 0;
   let memoryInstanceId = "";
   let packagedCache = null;
 
-  const executors = {
-    [WEB_COLLECTOR_FLOW_ID]: (params, opts) => runWebPageCollector(params, opts),
-    ...(deps.executors || {}),
-  };
+  const localExecutors = new Map();
+  if (deps.executors && typeof deps.executors === "object") {
+    for (const [id, fn] of Object.entries(deps.executors)) {
+      if (typeof fn === "function") {
+        localExecutors.set(id, { executor: fn, ...normalizeFlowMeta(id, {}) });
+      }
+    }
+  }
+
+  function resolveFlowEntry(flowId) {
+    const local = localExecutors.get(flowId);
+    if (typeof local?.executor === "function") return local;
+    const globalEntry = remoteFlowRegistry.get(flowId);
+    if (typeof globalEntry?.executor === "function") return globalEntry;
+    return null;
+  }
+
+  function resolveFlowExecutor(flowId) {
+    return resolveFlowEntry(flowId)?.executor ?? null;
+  }
+
+  function registerLocalFlowExecutor(flowId, fn, meta = {}) {
+    const cleanId = String(flowId || "").trim().slice(0, 160);
+    if (!cleanId) throw new TypeError("flowId 必须是非空字符串");
+    if (typeof fn !== "function") throw new TypeError("executor 必须是函数");
+    const entry = { executor: fn, ...normalizeFlowMeta(cleanId, meta) };
+    localExecutors.set(cleanId, entry);
+    return () => {
+      if (localExecutors.get(cleanId) === entry) localExecutors.delete(cleanId);
+    };
+  }
+
+  function listSupportedFlows() {
+    return listRegisteredRemoteFlows(localExecutors);
+  }
+
+  function listPollerCapabilities() {
+    return listCapabilities({ executors: localExecutors, includeBridge: true, allowBridgeAct });
+  }
+
+  function isRelayAggregating() {
+    if (!relayClient) return false;
+    if (typeof relayClient.isAggregating === "function") return Boolean(relayClient.isAggregating());
+    return Boolean(typeof relayClient.isActiveAndConnected === "function" && relayClient.isActiveAndConnected());
+  }
 
   function shellVersion() {
     try {
@@ -182,8 +365,8 @@ export function createFlowTaskPoller(deps = {}) {
     return detectBrowserVendor(nav?.userAgent || "");
   }
 
-  function browserProfileHint() {
-    return detectBrowserProfileHint(nav);
+  function browserProfileHint(opts = {}) {
+    return detectBrowserProfileHint(nav, opts);
   }
 
   function provenance(config) {
@@ -260,6 +443,85 @@ export function createFlowTaskPoller(deps = {}) {
     },
   });
 
+  /**
+   * 通过本机 Relay（upstream.fetch）拉取签名工作流并在本地完成完整 Ed25519 验签，
+   * 确保零登录从节点浏览器绝不降级 Ed25519 验签，且严格绑定 Daemon 已验真的 scope 与 baseUrl，
+   * 避免误用从节点本地其他账号 Cookie 导致跨账号缓存污染或直连超时。
+   */
+  function createRelayFlowReleaseClient(relay, relayScope, relayBaseUrl) {
+    if (deps.flowReleaseClient) return deps.flowReleaseClient;
+    if (!relay || typeof relay.fetchUpstreamOperation !== "function") return flowReleaseClient;
+    const scopeIdentity = formatRelayScopeIdentity(relayScope);
+    const fallbackBase = String(relayBaseUrl || "").trim().replace(/\/+$/, "");
+
+    const client = createFlowReleaseClient({
+      storage,
+      getConfig: async () => {
+        const cfg = await loadConfig();
+        const effectiveBase = fallbackBase || cfg.baseUrl;
+        return {
+          ...cfg,
+          baseUrl: effectiveBase,
+          enabled: Boolean(effectiveBase),
+          allowUnverifiedDev: false,
+        };
+      },
+      getIdentity: async () => scopeIdentity,
+      getShellVersion: () => shellVersion(),
+      fetchImpl: async (url, init = {}) => {
+        const target = String(url || "");
+        const match = /\/api\/pagelens\/flows\/(resolve|payload|keys)$/u.exec(target);
+        if (match) {
+          let body = {};
+          if (typeof init?.body === "string" && init.body) {
+            try {
+              body = JSON.parse(init.body);
+            } catch {
+              body = {};
+            }
+          }
+          const res = await relay.fetchUpstreamOperation(match[1], body);
+          return new Response(JSON.stringify(res?.body ?? {}), {
+            status: Number(res?.status) || 502,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        // Relay 模式下严禁用本浏览器自身 Cookie 直接 POST /api/pagelens/flows/report，
+        // 防止 Follower 登录另一公司账号时把原任务的 verify_fail / flowId 串报到别家账号；
+        // 失败错误码与详情仅通过 task.report 回报给所属 scope。
+        if (/\/api\/pagelens\/flows\/report$/u.test(target)) {
+          return new Response(JSON.stringify({
+            ok: false,
+            skipped: true,
+            code: "relay_telemetry_skipped",
+          }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({
+          ok: false,
+          code: "relay_route_forbidden",
+        }), {
+          status: 403,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+    });
+
+    return {
+      ...client,
+      async reportFlowEvent() {
+        return {
+          ok: false,
+          skipped: true,
+          code: "relay_telemetry_skipped",
+          reason: "Relay 模式跳过直接 Cookie 遥测，错误详情由 task.report 回报给任务所属账号。",
+        };
+      },
+    };
+  }
+
   function clearArmedTimer() {
     if (timer == null) return;
     clearTimerFn(timer);
@@ -321,6 +583,7 @@ export function createFlowTaskPoller(deps = {}) {
   }
 
   async function stop(config = null) {
+    resumeDirectAfterBusy = false;
     clearArmedTimer();
     await clearAlarm();
     const current = config || await loadConfig().catch(() => ({}));
@@ -431,80 +694,191 @@ export function createFlowTaskPoller(deps = {}) {
     return body;
   }
 
-  async function executeTask(config, task) {
+  async function finishTaskReport(config, task, fields, reportViaRelay) {
+    const clampedResult = fields.result != null ? clampResult(fields.result, maxResultBytes) : null;
+    const rawCode = fields.errorCode != null ? String(fields.errorCode).trim() : "";
+    const rawMsg = fields.errorMessage != null ? String(fields.errorMessage).trim() : "";
+    const normalized = {
+      status: fields.status === "succeeded" ? "succeeded" : "failed",
+      result: clampedResult,
+      errorCode: fields.status === "succeeded" ? null : (rawCode ? rawCode.slice(0, 120) : "execution_failed"),
+      errorMessage: fields.status === "succeeded" ? null : (rawMsg ? rawMsg.slice(0, 1000) : "任务执行失败"),
+    };
+    if (!reportViaRelay) {
+      await reportTask(config, task, normalized);
+    }
+    await writeStatus({
+      state: isRelayAggregating() ? "relay_connected" : "idle",
+      lastTask: { taskId: task.taskId, flowId: task.flowId, status: normalized.status, at: now() },
+      lastError: normalized.status === "failed" ? (normalized.errorMessage || "") : "",
+    });
+    return normalized;
+  }
+
+  async function executeTask(config, task, opts = {}) {
+    const reportViaRelay = opts.reportViaRelay === true;
+
+    // 受控 Bridge 任务：严格走 bridge-executor 白名单，绝不允许绕过
+    if (task.capabilityKind === "bridge") {
+      const res = await bridgeExecutor.execute(task.flowId, task.params, {
+        taskId: task.taskId,
+        signal: opts.signal,
+      });
+      if (res.ok) {
+        return finishTaskReport(config, task, { status: "succeeded", result: res.result }, reportViaRelay);
+      }
+      return finishTaskReport(config, task, {
+        status: "failed",
+        errorCode: res.errorCode || "bridge_execution_failed",
+        errorMessage: res.errorMessage || "Bridge 执行失败",
+      }, reportViaRelay);
+    }
+
+    // 所有远程 Flow 任务：强制走 flowReleaseClient.prepareFlowExecution() 完成 Ed25519 验签（绝不降级）
+    if (opts.signal?.aborted) {
+      return { status: "failed", result: null, errorCode: "task_cancelled", errorMessage: "任务已取消" };
+    }
+    const flowEntry = resolveFlowEntry(task.flowId);
+    const requireWrite = flowEntry?.sideEffect === "write";
+    const activeRelay = opts.relayClient ?? (reportViaRelay ? relayClient : null);
+    let activeReleaseClient = flowReleaseClient;
+    if (reportViaRelay || activeRelay) {
+      if (!deps.flowReleaseClient && (!activeRelay || typeof activeRelay.fetchUpstreamOperation !== "function")) {
+        return finishTaskReport(config, task, {
+          status: "failed",
+          errorCode: "relay_not_connected",
+          errorMessage: "本机中继未就绪，拒绝通过浏览器 Cookie 回退拉取流程。",
+        }, reportViaRelay);
+      }
+      activeReleaseClient = createRelayFlowReleaseClient(activeRelay, opts.relayScope, opts.relayBaseUrl);
+    }
+
     let prepared;
     try {
-      prepared = await flowReleaseClient.prepareFlowExecution(task.flowId, { requireWrite: false });
+      prepared = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite });
     } catch (error) {
-      const reported = await reportTask(config, task, {
+      return finishTaskReport(config, task, {
         status: "failed",
         errorCode: error?.code || error?.decision || "verify_failed",
         errorMessage: error?.message || "Ed25519 验签失败",
-      });
-      await writeStatus({
-        state: "idle",
-        lastTask: { taskId: task.taskId, flowId: task.flowId, status: "failed", at: now() },
-        lastError: reported.errorMessage,
-      });
-      return;
+      }, reportViaRelay);
+    }
+    if (opts.signal?.aborted) {
+      return { status: "failed", result: null, errorCode: "task_cancelled", errorMessage: "任务已取消" };
     }
     if (!prepared || prepared.allowed !== true || prepared.mode !== "remote") {
-      const reported = await reportTask(config, task, {
+      return finishTaskReport(config, task, {
         status: "failed",
         errorCode: prepared?.decision || "verify_failed",
         errorMessage: prepared?.message || prepared?.reason || "Ed25519 验签未通过",
-      });
-      await writeStatus({
-        state: "idle",
-        lastTask: { taskId: task.taskId, flowId: task.flowId, status: "failed", at: now() },
-        lastError: reported.errorMessage,
-      });
-      return;
+      }, reportViaRelay);
     }
-    const executor = executors[task.flowId];
+    const executor = resolveFlowExecutor(task.flowId);
     if (typeof executor !== "function") {
-      const reported = await reportTask(config, task, {
+      return finishTaskReport(config, task, {
         status: "failed",
         errorCode: "unsupported_flow",
         errorMessage: `不支持的远程流程 ${task.flowId}`,
-      });
-      await writeStatus({
-        state: "idle",
-        lastTask: { taskId: task.taskId, flowId: task.flowId, status: "failed", at: now() },
-        lastError: reported.errorMessage,
-      });
-      return;
+      }, reportViaRelay);
     }
     try {
-      const result = await executor(task.params, {
+      const execOpts = {
         headless: true,
         paramsCap: prepared.paramsCap,
         remotePayload: prepared.payload,
-      });
-      await reportTask(config, task, { status: "succeeded", result });
-      await writeStatus({
-        state: "idle",
-        lastTask: { taskId: task.taskId, flowId: task.flowId, status: "succeeded", at: now() },
-        lastError: "",
-      });
+        ...(opts.signal ? { signal: opts.signal } : {}),
+      };
+      const result = await executor(task.params, execOpts);
+      return finishTaskReport(config, task, { status: "succeeded", result }, reportViaRelay);
     } catch (error) {
-      const reported = await reportTask(config, task, {
+      return finishTaskReport(config, task, {
         status: "failed",
         errorCode: error?.code || "execution_failed",
         errorMessage: error?.message || "任务执行失败",
-      });
-      await writeStatus({
-        state: "idle",
-        lastTask: { taskId: task.taskId, flowId: task.flowId, status: "failed", at: now() },
-        lastError: reported.errorMessage,
-      });
+      }, reportViaRelay);
     }
+  }
+
+  async function executeDispatchedTask(task, opts = {}) {
+    if (busy) {
+      return {
+        status: "failed",
+        result: null,
+        errorCode: "device_busy",
+        errorMessage: "设备正在执行其他远程任务",
+      };
+    }
+    busy = true;
+    try {
+      const config = await loadConfig();
+      await writeStatus({
+        state: "running",
+        deviceId: config.deviceId,
+        deviceName: normalizeDeviceName(config.deviceName),
+        browserVendor: browserVendor(),
+        lastError: "",
+      });
+      return await executeTask(config, task, {
+        ...opts,
+        reportViaRelay: opts.reportViaRelay !== false,
+      });
+    } finally {
+      busy = false;
+      if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !inPoll) {
+        resumeDirectAfterBusy = false;
+        void kick().catch(() => {});
+      }
+    }
+  }
+
+  async function getDeviceMetadata() {
+    const [config, savedRaw, storedPolling, profileMarker] = await Promise.all([
+      loadConfig(),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+      storage.get(FLOW_RELEASE_TASK_POLLING_KEY),
+      readProfileMarker(storage).catch(() => ""),
+    ]);
+    const saved = rawObject(savedRaw);
+    const explicitPaused = Object.hasOwn(saved, "taskPollingEnabled")
+      ? saved.taskPollingEnabled === false
+      : storedPolling === false;
+    const who = provenance(config);
+    return {
+      deviceName: who.deviceName,
+      accountSlot: who.accountSlot,
+      shellVersion: who.shellVersion,
+      browserVendor: who.browserVendor,
+      browserProfileHint: browserProfileHint({
+        deviceName: who.deviceName,
+        profileMarker,
+      }),
+      supportedFlows: listSupportedFlows(),
+      capabilities: listPollerCapabilities(),
+      siteSessions: [],
+      status: explicitPaused ? 2 : 1,
+      busy,
+    };
   }
 
   async function doPoll() {
     const config = await loadConfig();
+    if (isRelayAggregating()) {
+      clearArmedTimer();
+      await clearAlarm();
+      const who = provenance(config);
+      await writeStatus({
+        state: "relay_connected",
+        nextPollAt: 0,
+        deviceId: config.deviceId,
+        deviceName: who.deviceName,
+        browserVendor: who.browserVendor,
+        lastError: "",
+      });
+      return { ok: true, mode: "relay", skipped: true };
+    }
     if (!config.enabled || config.taskPollingEnabled !== true) return stop(config);
     const instanceId = await ensureInstanceId();
+    const profileMarker = await readProfileMarker(storage).catch(() => "");
     const who = provenance(config);
     await writeStatus({
       state: busy ? "running" : "polling",
@@ -524,8 +898,9 @@ export function createFlowTaskPoller(deps = {}) {
         extensionId: who.extensionId,
         shellVersion: who.shellVersion,
         browserVendor: who.browserVendor,
-        browserProfileHint: browserProfileHint(),
-        supportedFlows: [...SUPPORTED_FLOWS],
+        browserProfileHint: browserProfileHint(profileMarker ? { profileMarker } : {}),
+        supportedFlows: listSupportedFlows(),
+        capabilities: listPollerCapabilities(),
         busy,
       });
     } catch (error) {
@@ -575,7 +950,9 @@ export function createFlowTaskPoller(deps = {}) {
     } finally {
       busy = false;
     }
-    await schedule(nextDelay);
+    if (!isRelayAggregating()) {
+      await schedule(nextDelay);
+    }
     return { ok: true, task: task.taskId };
   }
 
@@ -589,6 +966,10 @@ export function createFlowTaskPoller(deps = {}) {
       return { ok: false, code: "poll_failed" };
     } finally {
       inPoll = false;
+      if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !busy) {
+        resumeDirectAfterBusy = false;
+        void kick().catch(() => {});
+      }
     }
   }
 
@@ -600,20 +981,88 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function onAlarm(alarm) {
     if (alarm?.name && alarm.name !== FLOW_TASK_POLL_ALARM) return { skipped: true };
+    if (isRelayAggregating()) {
+      clearArmedTimer();
+      return { skipped: true, reason: "relay_connected" };
+    }
     if (timer != null || inPoll || busy) return { skipped: true, reason: timer != null ? "active_timer" : "busy" };
     return poll();
   }
 
   async function onConfigChanged() {
     const config = await loadConfig();
+    if (relayClient?.isActiveAndConnected?.()) {
+      await relayClient.pushDeviceStatus?.().catch(() => {});
+    }
+    if (isRelayAggregating()) {
+      return writeStatus({
+        state: "relay_connected",
+        nextPollAt: 0,
+        deviceId: config.deviceId || "",
+        deviceName: config.deviceName || "",
+        browserVendor: browserVendor(),
+      });
+    }
     if (!config.enabled || config.taskPollingEnabled !== true) return stop(config);
     return pollNow();
   }
 
   async function kick() {
     const config = await loadConfig();
+    if (isRelayAggregating()) {
+      clearArmedTimer();
+      await clearAlarm();
+      return writeStatus({
+        state: "relay_connected",
+        nextPollAt: 0,
+        deviceId: config.deviceId || "",
+        deviceName: config.deviceName || "",
+        browserVendor: browserVendor(),
+        lastError: "",
+      });
+    }
     if (!config.enabled || config.taskPollingEnabled !== true) return stop(config);
     return poll();
+  }
+
+  async function onRelayStateChanged(state = {}) {
+    const takingOver = Object.hasOwn(state, "aggregating")
+      ? state.aggregating === true
+      : (state.connected === true && (relayClient ? isRelayAggregating() : true));
+    if (takingOver) {
+      resumeDirectAfterBusy = false;
+      clearArmedTimer();
+      await clearAlarm();
+      const config = await loadConfig().catch(() => ({}));
+      return writeStatus({
+        state: "relay_connected",
+        nextPollAt: 0,
+        deviceId: config.deviceId || "",
+        deviceName: config.deviceName || "",
+        browserVendor: browserVendor(),
+        lastError: "",
+      });
+    }
+    // Relay 关闭、断开或处于 waiting/revoked 无可用上游时：若正在执行任务则标记完工后恢复直连短轮询
+    if (inPoll || busy) {
+      resumeDirectAfterBusy = true;
+      return getStatus();
+    }
+    if (timer != null) return getStatus();
+    resumeDirectAfterBusy = false;
+    return kick();
+  }
+
+  async function onIdentityRebound(rebindResult) {
+    if (!rebindResult) return;
+    await writeStatus({
+      state: isRelayAggregating() ? "relay_connected" : "idle",
+      deviceId: rebindResult.deviceId || "",
+      deviceName: rebindResult.deviceName || "",
+      browserVendor: browserVendor(),
+      lastTask: null,
+      lastError: "",
+    });
   }
 
   async function handleMessage(msg) {
@@ -623,7 +1072,7 @@ export function createFlowTaskPoller(deps = {}) {
     return { ok: false, error: "unsupported" };
   }
 
-  return {
+  const poller = {
     kick,
     poll,
     pollNow,
@@ -633,7 +1082,27 @@ export function createFlowTaskPoller(deps = {}) {
     handleMessage,
     readConfig: loadConfig,
     stop,
+    registerRemoteFlowExecutor: registerLocalFlowExecutor,
+    listSupportedFlows,
+    listCapabilities: listPollerCapabilities,
+    getDeviceMetadata,
+    executeDispatchedTask,
+    onRelayStateChanged,
+    onIdentityRebound,
+    attachRelayClient(client) {
+      relayClient = client || null;
+      if (relayClient && typeof relayClient.attachFlowTasks === "function") {
+        relayClient.attachFlowTasks(poller);
+      }
+      return poller;
+    },
   };
+
+  if (relayClient && typeof relayClient.attachFlowTasks === "function") {
+    relayClient.attachFlowTasks(poller);
+  }
+
+  return poller;
 }
 
 export function installFlowTaskPoller(deps = {}) {

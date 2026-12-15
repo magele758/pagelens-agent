@@ -4,7 +4,6 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, normalize, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { chromium } from 'playwright-core';
 
 export const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
 export const EXTENSION_DIR = resolve(REPO_ROOT, 'extension');
@@ -238,16 +237,8 @@ export function resolveChromiumExecutable({
     return { executablePath: fromChromeEnv, source: 'env:CHROME' };
   }
 
-  let defaultPwPath = playwrightExecutablePath;
-  if (!defaultPwPath) {
-    try {
-      defaultPwPath = chromium.executablePath();
-    } catch {
-      defaultPwPath = '';
-    }
-  }
-  if (defaultPwPath && existsSyncFn(defaultPwPath)) {
-    return { executablePath: defaultPwPath, source: 'playwright-default' };
+  if (playwrightExecutablePath && existsSyncFn(playwrightExecutablePath)) {
+    return { executablePath: playwrightExecutablePath, source: 'playwright-default' };
   }
 
   const cached = findCachedPlaywrightChromium({ env, platform, homeDir, existsSyncFn, readdirSyncFn });
@@ -716,7 +707,12 @@ export async function launchMv3ExtensionContext({
   if (!existsSync(AGENT_LOOP_BUNDLE) || statSync(AGENT_LOOP_BUNDLE).size === 0) {
     throw new Error(`Missing bundled agent loop at ${AGENT_LOOP_BUNDLE}. Run \`npm run bundle:agent-loop\` first.`);
   }
-  const resolvedBrowser = resolveChromiumExecutable({ env, platform });
+  const { chromium } = await import('playwright-core');
+  const resolvedBrowser = resolveChromiumExecutable({
+    env,
+    platform,
+    playwrightExecutablePath: chromium.executablePath(),
+  });
   const work = createIsolatedWorkDir(PROFILE_DIR_PREFIX);
   const launchOpts = buildChromiumLaunchOptions({
     extensionDir,

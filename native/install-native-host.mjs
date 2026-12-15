@@ -38,24 +38,48 @@ function hasFlag(flag) {
   return process.argv.includes(flag);
 }
 
+const BROWSER_USER_DATA_RELATIVE = {
+  darwin: [
+    "Library/Application Support/Google/Chrome",
+    "Library/Application Support/Google/Chrome Canary",
+    "Library/Application Support/Google/Chrome Dev",
+    "Library/Application Support/Google/Chrome Beta",
+    "Library/Application Support/Chromium",
+    "Library/Application Support/Microsoft Edge",
+    "Library/Application Support/Microsoft Edge Beta",
+    "Library/Application Support/Microsoft Edge Dev",
+    "Library/Application Support/Microsoft Edge Canary",
+    "Library/Application Support/BraveSoftware/Brave-Browser",
+    "Library/Application Support/BraveSoftware/Brave-Browser-Beta",
+    "Library/Application Support/BraveSoftware/Brave-Browser-Nightly",
+    "Library/Application Support/Arc/User Data",
+    "Library/Application Support/com.operasoftware.Opera",
+    "Library/Application Support/com.operasoftware.OperaGX",
+    "Library/Application Support/Vivaldi",
+  ],
+  linux: [
+    ".config/google-chrome",
+    ".config/google-chrome-unstable",
+    ".config/chromium",
+    ".config/google-chrome-beta",
+    ".config/microsoft-edge",
+    ".config/microsoft-edge-beta",
+    ".config/microsoft-edge-dev",
+    ".config/BraveSoftware/Brave-Browser",
+    ".config/opera",
+    ".config/vivaldi",
+    ".config/arc",
+  ],
+};
+
+export function browserUserDataDirs({ platform = process.platform, home = os.homedir() } = {}) {
+  const relative = BROWSER_USER_DATA_RELATIVE[platform];
+  if (!relative) throw new Error(`暂不支持 ${platform}。请在 macOS 或 Linux 上安装。`);
+  return relative.map((rel) => path.join(home, rel));
+}
+
 function chromeUserDataDirs() {
-  if (process.platform === "darwin") {
-    return [
-      path.join(home, "Library/Application Support/Google/Chrome"),
-      path.join(home, "Library/Application Support/Google/Chrome Canary"),
-      path.join(home, "Library/Application Support/Google/Chrome Dev"),
-      path.join(home, "Library/Application Support/Google/Chrome Beta"),
-      path.join(home, "Library/Application Support/Chromium"),
-    ];
-  }
-  if (process.platform === "linux") {
-    return [
-      path.join(home, ".config/google-chrome"),
-      path.join(home, ".config/google-chrome-unstable"),
-      path.join(home, ".config/chromium"),
-    ];
-  }
-  throw new Error(`暂不支持 ${process.platform}。请在 macOS 或 Linux 上安装。`);
+  return browserUserDataDirs();
 }
 
 function nativeHostDirs() {
@@ -112,16 +136,22 @@ function findExtensionIds(explicit) {
   return [...found];
 }
 
+export function hostWrapperSource({ nodePath, hostPath, pathEnv }) {
+  return `#!/bin/sh
+export PATH=${JSON.stringify(pathEnv)}
+exec ${JSON.stringify(nodePath)} ${JSON.stringify(hostPath)} "$@"
+`;
+}
+
 function writeWrapper() {
   const dir = path.join(home, ".pagelens");
   fs.mkdirSync(dir, { recursive: true });
   const runner = path.join(dir, "pagelens-host");
-  const nodePath = process.execPath;
-  const pathEnv = process.env.PATH || "";
-  const body = `#!/bin/sh
-export PATH=${JSON.stringify(pathEnv)}
-exec ${JSON.stringify(nodePath)} ${JSON.stringify(hostMjs)}
-`;
+  const body = hostWrapperSource({
+    nodePath: process.execPath,
+    hostPath: hostMjs,
+    pathEnv: process.env.PATH || "",
+  });
   fs.writeFileSync(runner, body, { mode: 0o755 });
   fs.chmodSync(runner, 0o755);
   return runner;

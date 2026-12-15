@@ -27,6 +27,7 @@ import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flow
 import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
 import { installFlowTaskPoller } from "./lib/flow-release/task-poller.js";
 import { FLOW_TASK_POLL_ALARM } from "./lib/flow-release/task-contract.js";
+import { installRelayClient, RELAY_KEEPALIVE_ALARM } from "./lib/relay/client.js";
 
 applyOptionalLocalSettings().catch(() => {});
 const delegateManager = installDelegate();
@@ -56,10 +57,17 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== FLOW_TASK_POLL_ALARM) return;
   flowTasks.onAlarm(alarm).catch(() => {});
 });
+const relayClient = installRelayClient({ flowTasks });
+flowTasks.attachRelayClient(relayClient);
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm?.name !== RELAY_KEEPALIVE_ALARM) return;
+  relayClient.onAlarm(alarm).catch(() => {});
+});
 chrome.tabs.onUpdated.addListener(onHostedTabUpdated);
 restoreDailyOperations().catch(() => {});
 restoreHosted().catch(() => {});
 syncAgentInboxAlarm().catch(() => {});
+relayClient.kick().catch(() => {});
 // Kick once shortly after SW starts so agents do not wait a full alarm period (no-op when disabled).
 setTimeout(() => {
   pollAgentInboxOnce().catch(() => {});
@@ -73,6 +81,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
   flowTasks.kick().catch(() => {});
+  relayClient.kick().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -99,6 +108,7 @@ chrome.runtime.onStartup.addListener(() => {
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
   flowTasks.kick().catch(() => {});
+  relayClient.kick().catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
@@ -163,6 +173,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "pl.flowTasks.status" || msg?.type === "pl.flowTasks.pollNow" || msg?.type === "pl.flowTasks.configChanged") {
     if (!isExtensionPanelSender(_sender)) return false;
     flowTasks.handleMessage(msg)
+      .then((value) => {
+        if (msg?.type === "pl.flowTasks.configChanged") relayClient.onConfigChanged().catch(() => {});
+        sendResponse({ ok: true, value });
+      })
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
+  if (typeof msg?.type === "string" && msg.type.startsWith("pl.relay.")) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    relayClient.handleMessage(msg)
       .then(value => sendResponse({ ok: true, value }))
       .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;

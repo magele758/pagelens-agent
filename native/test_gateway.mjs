@@ -5,13 +5,16 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { encodeMessage, tryReadMessage } from "./pagelens-host.mjs";
-import { connectGateway, defaultSocketPath } from "./gateway.mjs";
-import { agentSlug, mcpConfigSnippets, saveTokenFile, writeCursorConfig } from "./install-native-host.mjs";
+import { connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
+import { agentSlug, browserUserDataDirs, hostWrapperSource, mcpConfigSnippets, saveTokenFile, writeCursorConfig } from "./install-native-host.mjs";
 import { createBridge } from "../extension/lib/bridge/index.js";
 import { createTokenRecord, generateToken } from "../extension/lib/bridge/auth.js";
 import { createAuditLog } from "../extension/lib/bridge/audit.js";
@@ -129,6 +132,17 @@ function spawnHostAsChrome(sock = socketPath) {
       return new Promise((resolve) => waiters.push({ match, resolve }));
     },
   };
+}
+
+async function leaveStaleGateway(sock) {
+  const owner = spawnHostAsChrome(sock);
+  owner.send({ type: "broker.start" });
+  const started = await withTimeout(owner.next((m) => m.type === "broker.ready" || m.type === "broker.error"), 5000, "stale gateway start");
+  assert.equal(started.type, "broker.ready", JSON.stringify(started));
+  owner.child.kill("SIGKILL");
+  await withTimeout(owner.exited, 5000, "stale gateway exit");
+  assert.ok(fs.lstatSync(sock).isSocket());
+  return owner.child.pid;
 }
 
 function spawnMcp(args, env) {
@@ -375,6 +389,155 @@ try {
   fs.writeFileSync(cursorFile, "{broken");
   assert.throws(() => writeCursorConfig(snip.cursor, cursorFile), /不是合法 JSON/);
   assert.equal(fs.readFileSync(cursorFile, "utf8"), "{broken");
+
+  const wrapper = hostWrapperSource({ nodePath: "/usr/bin/node", hostPath: "/opt/pagelens-host.mjs", pathEnv: "/usr/bin" });
+  assert.match(wrapper, /exec "\/usr\/bin\/node" "\/opt\/pagelens-host\.mjs" "\$@"\n$/);
+  const macDirs = browserUserDataDirs({ platform: "darwin", home: "/Users/u" });
+  for (const suffix of ["Microsoft Edge", "BraveSoftware/Brave-Browser", "Arc/User Data", "com.operasoftware.Opera", "Vivaldi"]) {
+    assert.ok(macDirs.some((dir) => dir.endsWith(suffix)), suffix);
+  }
+  const linuxDirs = browserUserDataDirs({ platform: "linux", home: "/home/u" });
+  for (const suffix of [".config/google-chrome-beta", ".config/microsoft-edge", ".config/BraveSoftware/Brave-Browser", ".config/opera", ".config/vivaldi", ".config/arc"]) {
+    assert.ok(linuxDirs.some((dir) => dir.endsWith(suffix)), suffix);
+  }
+  assert.throws(() => browserUserDataDirs({ platform: "win32", home: "/x" }), /暂不支持/);
+
+  // Concurrent lock: one winner, losers must not delete the live socket.
+  {
+    const sock = path.join(tmp, "race.sock");
+    const brokers = Array.from({ length: 8 }, () => createBroker({ socketPath: sock, post() {} }));
+    const results = await Promise.all(brokers.map((broker) => broker.start().then(() => "ok", (err) => err)));
+    const wins = results.filter((result) => result === "ok");
+    assert.equal(wins.length, 1, `exactly one broker wins: ${results.map((result) => (result === "ok" ? "ok" : result.message)).join(" | ")}`);
+    assert.equal(fs.statSync(sock).mode & 0o777, 0o600);
+    await Promise.all(brokers.map(async (broker, index) => {
+      if (results[index] !== "ok") await broker.close();
+    }));
+    assert.ok(fs.existsSync(sock), "losing brokers must not unlink the live socket");
+    const winner = brokers[results.findIndex((result) => result === "ok")];
+    const ownedIno = fs.statSync(sock).ino;
+    fs.unlinkSync(sock);
+    const replacement = net.createServer();
+    await new Promise((resolve, reject) => {
+      replacement.once("error", reject);
+      replacement.listen(sock, resolve);
+    });
+    const replacedIno = fs.statSync(sock).ino;
+    assert.notEqual(ownedIno, replacedIno);
+    await winner.close();
+    assert.ok(fs.existsSync(sock), "close must not unlink a replacement inode");
+    assert.equal(fs.statSync(sock).ino, replacedIno);
+    assert.ok(!fs.existsSync(`${sock}.lock`), "owner releases the lock directory");
+    await new Promise((resolve) => replacement.close(resolve));
+    fs.rmSync(sock, { force: true });
+  }
+
+  // Concurrent recovery after a crash reaps stale paths and preserves the winner's lock.
+  {
+    const sock = path.join(tmp, "stale.sock");
+    const lockDir = `${sock}.lock`;
+    const deadOwner = await leaveStaleGateway(sock);
+    fs.symlinkSync(`${deadOwner}:${randomUUID()}`, `${lockDir}.transition`);
+    const contenders = Array.from({ length: 4 }, () => spawnHostAsChrome(sock));
+    const outcomes = await Promise.all(contenders.map((contender) => {
+      contender.send({ type: "broker.start" });
+      return withTimeout(contender.next((m) => m.type === "broker.ready" || m.type === "broker.error"), 5000, "stale lock recovery");
+    }));
+    const winner = contenders[outcomes.findIndex((m) => m.type === "broker.ready")];
+    assert.equal(outcomes.filter((m) => m.type === "broker.ready").length, 1, JSON.stringify(outcomes));
+    assert.equal(fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim(), String(winner.child.pid));
+    assert.equal(fs.readFileSync(path.join(lockDir, "inode"), "utf8").trim(), String(fs.lstatSync(sock).ino));
+    assert.ok(!fs.readdirSync(tmp).some((name) => name.startsWith(`${path.basename(lockDir)}.`)), "recovery cleans transition and stale paths");
+    await Promise.all(contenders.map(async (contender) => {
+      if (contender === winner) return;
+      contender.child.stdin.end();
+      await withTimeout(contender.exited, 5000, "losing gateway exit");
+    }));
+    assert.equal(fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim(), String(winner.child.pid));
+    assert.ok(fs.lstatSync(sock).isSocket());
+    winner.child.stdin.end();
+    await withTimeout(winner.exited, 5000, "recovered gateway exit");
+  }
+
+  // An inode change between the probe and cleanup must preserve the replacement socket.
+  {
+    const sock = path.join(tmp, "inode.sock");
+    const standby = path.join(tmp, "standby.sock");
+    await leaveStaleGateway(sock);
+    fs.rmSync(`${sock}.lock`, { recursive: true });
+    const replacement = net.createServer();
+    await new Promise((resolve, reject) => {
+      replacement.once("error", reject);
+      replacement.listen(standby, resolve);
+    });
+    const replacementIno = fs.lstatSync(standby).ino;
+    assert.notEqual(fs.lstatSync(sock).ino, replacementIno);
+    const connect = net.connect;
+    const probe = mock.method(net, "connect", (target, ...args) => {
+      const connection = connect(target, ...args);
+      if (target === sock) {
+        connection.once("error", () => {
+          fs.renameSync(sock, `${sock}.retired`);
+          fs.renameSync(standby, sock);
+        });
+      }
+      return connection;
+    });
+    const broker = createBroker({ socketPath: sock, post() {} });
+    try {
+      await assert.rejects(broker.start(), /已有 PageLens 网关/);
+      assert.equal(fs.lstatSync(sock).ino, replacementIno);
+      assert.ok(!fs.existsSync(`${sock}.lock`), "failed startup releases its lock");
+    } finally {
+      probe.mock.restore();
+      await broker.close();
+      await new Promise((resolve) => replacement.close(resolve));
+    }
+  }
+
+  // Optional targetDeviceId / profileMarker ride hello and per-call frames; omitted fields stay omitted.
+  {
+    const sock = path.join(tmp, "meta.sock");
+    const seen = [];
+    const broker = createBroker({ socketPath: sock, post: (msg) => seen.push(msg) });
+    await broker.start();
+    const pending = connectGateway({
+      socketPath: sock,
+      token: "plk_meta",
+      agentName: "meta",
+      targetDeviceId: "pl-device-1",
+      profileMarker: "profile-a",
+      timeoutMs: 2000,
+    });
+    for (let i = 0; i < 50 && seen.length < 1; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(seen[0]?.type, "bridge.call");
+    assert.equal(seen[0].targetDeviceId, "pl-device-1");
+    assert.equal(seen[0].profileMarker, "profile-a");
+    assert.equal(seen[0].agentName, "meta");
+    broker.handleExtensionMessage({
+      type: "bridge.result",
+      callId: seen[0].callId,
+      response: { ok: true, result: { tools: [], agent: { name: "meta", scopes: [] } } },
+    });
+    const client = await pending;
+    const callPending = client.call(
+      { id: "m1", tool: "list_tabs", args: {} },
+      { targetDeviceId: "pl-device-2" },
+    );
+    for (let i = 0; i < 50 && seen.length < 2; i += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(seen[1].targetDeviceId, "pl-device-2");
+    assert.equal(seen[1].profileMarker, "profile-a");
+    broker.handleExtensionMessage({
+      type: "bridge.result",
+      callId: seen[1].callId,
+      response: { ok: true, result: { tabs: [] } },
+    });
+    assert.equal((await callPending).ok, true);
+    client.close();
+    await broker.close();
+    assert.ok(!fs.existsSync(sock), "owned socket is removed on close");
+    assert.ok(!fs.existsSync(`${sock}.lock`));
+  }
 
   console.log("PASS native-gateway");
 } finally {
