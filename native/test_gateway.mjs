@@ -5,10 +5,12 @@
 
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
 import { encodeMessage, tryReadMessage } from "./pagelens-host.mjs";
 import { connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
@@ -130,6 +132,17 @@ function spawnHostAsChrome(sock = socketPath) {
       return new Promise((resolve) => waiters.push({ match, resolve }));
     },
   };
+}
+
+async function leaveStaleGateway(sock) {
+  const owner = spawnHostAsChrome(sock);
+  owner.send({ type: "broker.start" });
+  const started = await withTimeout(owner.next((m) => m.type === "broker.ready" || m.type === "broker.error"), 5000, "stale gateway start");
+  assert.equal(started.type, "broker.ready", JSON.stringify(started));
+  owner.child.kill("SIGKILL");
+  await withTimeout(owner.exited, 5000, "stale gateway exit");
+  assert.ok(fs.lstatSync(sock).isSocket());
+  return owner.child.pid;
 }
 
 function spawnMcp(args, env) {
@@ -417,6 +430,69 @@ try {
     assert.ok(!fs.existsSync(`${sock}.lock`), "owner releases the lock directory");
     await new Promise((resolve) => replacement.close(resolve));
     fs.rmSync(sock, { force: true });
+  }
+
+  // Concurrent recovery after a crash reaps stale paths and preserves the winner's lock.
+  {
+    const sock = path.join(tmp, "stale.sock");
+    const lockDir = `${sock}.lock`;
+    const deadOwner = await leaveStaleGateway(sock);
+    fs.symlinkSync(`${deadOwner}:${randomUUID()}`, `${lockDir}.transition`);
+    const contenders = Array.from({ length: 4 }, () => spawnHostAsChrome(sock));
+    const outcomes = await Promise.all(contenders.map((contender) => {
+      contender.send({ type: "broker.start" });
+      return withTimeout(contender.next((m) => m.type === "broker.ready" || m.type === "broker.error"), 5000, "stale lock recovery");
+    }));
+    const winner = contenders[outcomes.findIndex((m) => m.type === "broker.ready")];
+    assert.equal(outcomes.filter((m) => m.type === "broker.ready").length, 1, JSON.stringify(outcomes));
+    assert.equal(fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim(), String(winner.child.pid));
+    assert.equal(fs.readFileSync(path.join(lockDir, "inode"), "utf8").trim(), String(fs.lstatSync(sock).ino));
+    assert.ok(!fs.readdirSync(tmp).some((name) => name.startsWith(`${path.basename(lockDir)}.`)), "recovery cleans transition and stale paths");
+    await Promise.all(contenders.map(async (contender) => {
+      if (contender === winner) return;
+      contender.child.stdin.end();
+      await withTimeout(contender.exited, 5000, "losing gateway exit");
+    }));
+    assert.equal(fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim(), String(winner.child.pid));
+    assert.ok(fs.lstatSync(sock).isSocket());
+    winner.child.stdin.end();
+    await withTimeout(winner.exited, 5000, "recovered gateway exit");
+  }
+
+  // An inode change between the probe and cleanup must preserve the replacement socket.
+  {
+    const sock = path.join(tmp, "inode.sock");
+    const standby = path.join(tmp, "standby.sock");
+    await leaveStaleGateway(sock);
+    fs.rmSync(`${sock}.lock`, { recursive: true });
+    const replacement = net.createServer();
+    await new Promise((resolve, reject) => {
+      replacement.once("error", reject);
+      replacement.listen(standby, resolve);
+    });
+    const replacementIno = fs.lstatSync(standby).ino;
+    assert.notEqual(fs.lstatSync(sock).ino, replacementIno);
+    const connect = net.connect;
+    const probe = mock.method(net, "connect", (target, ...args) => {
+      const connection = connect(target, ...args);
+      if (target === sock) {
+        connection.once("error", () => {
+          fs.renameSync(sock, `${sock}.retired`);
+          fs.renameSync(standby, sock);
+        });
+      }
+      return connection;
+    });
+    const broker = createBroker({ socketPath: sock, post() {} });
+    try {
+      await assert.rejects(broker.start(), /已有 PageLens 网关/);
+      assert.equal(fs.lstatSync(sock).ino, replacementIno);
+      assert.ok(!fs.existsSync(`${sock}.lock`), "failed startup releases its lock");
+    } finally {
+      probe.mock.restore();
+      await broker.close();
+      await new Promise((resolve) => replacement.close(resolve));
+    }
   }
 
   // Optional targetDeviceId / profileMarker ride hello and per-call frames; omitted fields stay omitted.

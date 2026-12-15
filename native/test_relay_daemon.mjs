@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -17,6 +17,7 @@ const OTHER_EXTENSION_ID = "ponmlkjihgfedcbaponmlkjihgfedcba";
 const ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const FRAME_LIMIT = 4 * 1024 * 1024;
 const testOptions = { timeout: 12_000 };
+const IDENTITY_PATH = "/api/identity";
 
 async function until(read, label, timeout = 2_000) {
   const untilAt = performance.now() + timeout;
@@ -70,7 +71,8 @@ async function mockCloud(t) {
       }
       const denial = account.denials.get(path);
       if (denial) {
-        sendJson(outgoing, denial.status, denial.body);
+        if (denial.headers) outgoing.writeHead(denial.status, denial.headers).end(denial.body);
+        else sendJson(outgoing, denial.status, denial.body);
         return;
       }
       if (path === RELAY_ROUTES.stream) {
@@ -245,7 +247,9 @@ function pair(fixture, body, headers) {
   });
 }
 
-async function authenticate(browser, credential, { instanceId = randomUUID(), secret = credential.browserToken } = {}) {
+async function authenticate(browser, credential, {
+  instanceId = randomUUID(), secret = credential.browserToken, clientNonce = randomBytes(32).toString("hex"),
+} = {}) {
   const challenge = await browser.waitFor(TYPE.AUTH_CHALLENGE);
   assert.equal(typeof challenge.nonce, "string");
   assert.ok(challenge.nonce.length >= 24);
@@ -255,14 +259,41 @@ async function authenticate(browser, credential, { instanceId = randomUUID(), se
     instanceId,
     authSeq: credential.authSeq,
     hmac: await hmacSha256Hex(secret, challenge.nonce),
+    ...(clientNonce && { clientNonce }),
   });
+  return { serverNonce: challenge.nonce, clientNonce };
 }
 
 async function connectBrowser(t, fixture, credential, options = {}) {
   const browser = await openBrowser(t, fixture.wsUrl, options.origin, options.headers);
-  await authenticate(browser, credential, options);
+  const handshake = await authenticate(browser, credential, options);
   const welcome = await browser.waitFor(TYPE.WELCOME);
-  return { ...browser, welcome, rebind: browser.messages.find((message) => message.type === TYPE.IDENTITY_REBIND) };
+  const rebind = browser.messages.find((message) => message.type === TYPE.IDENTITY_REBIND);
+  if (handshake.clientNonce) {
+    const handshakeProof = await hmacSha256Hex(credential.browserToken,
+      `${handshake.serverNonce}:${handshake.clientNonce}:${fixture.info.relayId}:${credential.deviceId}`);
+    assert.equal(welcome.serverHmac, handshakeProof);
+    if (rebind) {
+      assert.equal(rebind.serverHmac, handshakeProof);
+      await assertRebindProof(rebind, credential.browserToken, fixture.info.relayId, rebind.rebindHmac);
+    }
+  } else {
+    assert.equal(welcome.serverHmac, undefined);
+  }
+  if (options.ack !== false) await acknowledge(browser, welcome.authSeq);
+  return { ...browser, welcome, rebind };
+}
+
+async function assertRebindProof(rebind, previousToken, relayId, hmac) {
+  assert.match(rebind.rebindNonce, /^[a-f0-9]{64}$/u);
+  assert.equal(hmac, await hmacSha256Hex(previousToken, `rebind:${rebind.rebindNonce}:${relayId}:${rebind.deviceId}`));
+}
+
+async function acknowledge(browser, authSeq) {
+  browser.send({ type: TYPE.AUTH_ACK, authSeq });
+  const seen = browser.messages.length;
+  browser.send({ type: TYPE.PING });
+  await until(() => browser.messages.slice(seen).some(({ type }) => type === TYPE.PONG), "pong after auth.ack");
 }
 
 async function mode(browser, expected, isAuthLeader) {
@@ -271,11 +302,20 @@ async function mode(browser, expected, isAuthLeader) {
 }
 
 function reportLogin(browser, cloud, scope, device = {}) {
+  browser.ws.on("message", (text) => {
+    const message = JSON.parse(text);
+    if (message.type === TYPE.UPSTREAM_FETCH && message.path === IDENTITY_PATH) replyToIdentity(browser, message, scope);
+  });
+  sendLoginReport(browser, cloud, scope, device);
+}
+
+function sendLoginReport(browser, cloud, scope, device = {}, requestId) {
   browser.send({
     type: TYPE.AUTH_REPORT,
     loggedIn: true,
     baseUrl: cloud.baseUrl,
     scope,
+    ...(requestId && { requestId }),
     device: {
       browserVendor: "chrome",
       status: 1,
@@ -284,6 +324,29 @@ function reportLogin(browser, cloud, scope, device = {}) {
       ...device,
     },
   });
+}
+
+function replyToIdentity(browser, fetch, verifiedScope, identity = verifiedScope) {
+  assert.equal(fetch.method, "GET");
+  assert.equal(fetch.path, IDENTITY_PATH);
+  browser.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: fetch.requestId,
+    status: 200,
+    verifiedScope,
+    body: { ok: true, data: identity },
+  });
+}
+
+async function pairWithLeader(local, leader, kind = "code") {
+  const requestId = randomUUID();
+  leader.send({ type: TYPE.STATUS_UPDATE, action: kind === "code" ? "pair-code" : "batch-ticket", requestId });
+  const grant = await leader.waitFor(TYPE.STATUS_UPDATE, (reply) => reply.requestId === requestId);
+  assert.equal(grant.ok, true);
+  const paired = await pair(local, { [kind]: grant[kind] });
+  assert.equal(paired.status, 200);
+  assert.equal(paired.json.ok, true);
+  return paired.json;
 }
 
 function replyToMint(browser, mint, fixture, token, verifiedScope) {
@@ -454,13 +517,17 @@ test("rejects bad HMAC and unauthenticated connections, caps sockets, and refuse
   assert.deepEqual(wrong.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
   assert.deepEqual(idle.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
   assert.equal(await oversizeFrameClose(local.wsUrl), 1009);
-  await connectBrowser(t, local, credential);
+  await connectBrowser(t, local, credential, { clientNonce: null, ack: false });
 });
 
 test("pairs once, rate limits brute force, and applies code and batch ticket expiry", testOptions, async (t) => {
   let currentTime = Date.now();
   const local = await fixture(t, { now: () => currentTime });
-  const first = local.daemon.createPairCode({ extensionId: EXTENSION_ID });
+  const first = await requestRelayControl("pair-code", {
+    extensionId: EXTENSION_ID,
+    scope: scope("unverified-control-scope"),
+    baseUrl: local.baseUrl,
+  }, { privateDir: local.privateDir });
   assert.equal(first.ok, true);
   assert.equal(first.code.length, 8);
   assert.equal(first.expiresAt, currentTime + 120_000);
@@ -473,7 +540,10 @@ test("pairs once, rate limits brute force, and applies code and batch ticket exp
   const redeemed = await pair(local, { code: first.code });
   assert.ok(redeemed.status < 300);
   assert.equal(redeemed.json.ok, true);
-  await connectBrowser(t, local, redeemed.json);
+  const unbound = await connectBrowser(t, local, redeemed.json);
+  const waiting = await mode(unbound, "waiting", false);
+  assert.equal(waiting.scope, undefined);
+  assert.equal(waiting.paired, false);
   assert.ok((await pair(local, { code: first.code })).status >= 400);
 
   const expiringCode = local.daemon.createPairCode({ extensionId: EXTENSION_ID });
@@ -502,7 +572,7 @@ test("retains identity in a current profile and rebinds online and offline clone
   const credential = localBootstrap(firstDaemon);
   const original = await connectBrowser(t, firstDaemon, credential);
   assert.equal(original.welcome.deviceId, credential.deviceId);
-  assert.ok(original.welcome.authSeq > credential.authSeq);
+  assert.equal(original.welcome.authSeq, credential.authSeq + 1);
   const snapshot = { ...credential, authSeq: original.welcome.authSeq };
   const simultaneous = await connectBrowser(t, firstDaemon, snapshot);
   assert.equal(simultaneous.rebind.authSeq, 1);
@@ -544,6 +614,80 @@ test("retains identity in a current profile and rebinds online and offline clone
   assert.equal(currentAfterRestart.rebind, undefined);
 });
 
+test("only advances the restart-safe auth sequence after the exact welcome ACK", testOptions, async (t) => {
+  const directory = await tempPrivateDir(t);
+  const firstDaemon = await startDaemon(directory);
+  const credential = localBootstrap(firstDaemon);
+  const abandoned = await connectBrowser(t, firstDaemon, credential, { ack: false });
+  assert.equal(abandoned.welcome.authSeq, credential.authSeq + 1);
+  await abandoned.disconnect();
+  await firstDaemon.daemon.close();
+
+  const restarted = await startDaemon(directory);
+  const retried = await connectBrowser(t, restarted, credential, { ack: false });
+  assert.equal(retried.welcome.deviceId, credential.deviceId);
+  assert.equal(retried.welcome.authSeq, abandoned.welcome.authSeq);
+  assert.equal(retried.rebind, undefined);
+  await acknowledge(retried, retried.welcome.authSeq + 1);
+  await retried.disconnect();
+
+  const savedBeforeAck = await connectBrowser(t, restarted, { ...credential, authSeq: retried.welcome.authSeq }, { ack: false });
+  assert.equal(savedBeforeAck.welcome.deviceId, credential.deviceId);
+  assert.equal(savedBeforeAck.welcome.authSeq, abandoned.welcome.authSeq);
+  assert.equal(savedBeforeAck.rebind, undefined);
+  await savedBeforeAck.disconnect();
+
+  const confirmed = await connectBrowser(t, restarted, credential);
+  assert.equal(confirmed.welcome.deviceId, credential.deviceId);
+  assert.equal(confirmed.welcome.authSeq, abandoned.welcome.authSeq);
+  assert.equal(confirmed.rebind, undefined);
+  await restarted.daemon.close();
+
+  const afterAck = await startDaemon(directory);
+  const stale = await connectBrowser(t, afterAck, credential);
+  assert.notEqual(stale.welcome.deviceId, credential.deviceId);
+  assert.equal(stale.welcome.deviceId, stale.rebind.deviceId);
+  const current = await connectBrowser(t, afterAck, { ...credential, authSeq: confirmed.welcome.authSeq });
+  assert.equal(current.welcome.deviceId, credential.deviceId);
+  assert.equal(current.welcome.authSeq, confirmed.welcome.authSeq + 1);
+  assert.equal(current.rebind, undefined);
+});
+
+test("migrates a legacy auth sequence without trusting legacy native bootstrap scope", testOptions, async (t) => {
+  const directory = await tempPrivateDir(t);
+  const firstDaemon = await startDaemon(directory);
+  const bootstrap = localBootstrap(firstDaemon);
+  const legacyCredential = { ...bootstrap, authSeq: 11 };
+  const { store } = firstDaemon.daemon;
+  const { confirmedAuthSeq, ...record } = store.devices.credentials[bootstrap.deviceId];
+  assert.equal(confirmedAuthSeq, bootstrap.authSeq);
+  store.saveDevices({
+    ...store.devices,
+    credentials: {
+      ...store.devices.credentials,
+      [bootstrap.deviceId]: {
+        ...record, authSeq: legacyCredential.authSeq, scope: scope("legacy-company"), baseUrl: firstDaemon.baseUrl,
+      },
+    },
+  });
+  await firstDaemon.daemon.close();
+
+  const restarted = await startDaemon(directory);
+  const browser = await connectBrowser(t, restarted, legacyCredential);
+  assert.equal(browser.welcome.deviceId, legacyCredential.deviceId);
+  assert.equal(browser.welcome.authSeq, legacyCredential.authSeq + 1);
+  assert.equal(browser.rebind, undefined);
+  const waiting = await mode(browser, "waiting", false);
+  assert.equal(waiting.scope, undefined);
+  assert.equal(waiting.paired, false);
+  await restarted.daemon.close();
+
+  const afterAck = await startDaemon(directory);
+  const stale = await connectBrowser(t, afterAck, legacyCredential);
+  assert.notEqual(stale.rebind.deviceId, legacyCredential.deviceId);
+  assert.equal((await mode(stale, "waiting", false)).scope, undefined);
+});
+
 function reportDevice(browser, device = {}) {
   browser.send({
     type: TYPE.STATUS_UPDATE,
@@ -569,7 +713,7 @@ function proxyResponses(browser, verifiedScope, queue = new Map()) {
   const requests = [];
   browser.ws.on("message", (text) => {
     const message = JSON.parse(text);
-    if (message.type !== TYPE.UPSTREAM_FETCH) return;
+    if (message.type !== TYPE.UPSTREAM_FETCH || message.path === IDENTITY_PATH) return;
     requests.push(message);
     const task = message.path === FLOW_TASK_ROUTES.poll ? queue.get(message.body.deviceId) : undefined;
     if (task) queue.delete(message.body.deviceId);
@@ -583,6 +727,65 @@ function proxyResponses(browser, verifiedScope, queue = new Map()) {
   });
   return requests;
 }
+
+test("requires identity proof on the reporting connection before sharing an existing relay scope", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = scope("verified-company");
+  const token = "plr_mock-verified-token";
+  const account = cloud.addAccount(token, local.info.relayId);
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(leader, cloud, company);
+  replyToMint(leader, await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN), local, token, company);
+  await mode(leader, "relay_token", true);
+  await until(() => account.streams.size, "verified scope SSE stream");
+
+  const credential = localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl });
+  const browser = await connectBrowser(t, local, credential);
+  const waiting = await mode(browser, "waiting", false);
+  assert.equal(waiting.scope, undefined);
+  assert.equal(waiting.paired, false);
+  const followerReportId = randomUUID();
+  browser.send({
+    type: TYPE.AUTH_REPORT, requestId: followerReportId, loggedIn: false, scope: company, baseUrl: cloud.baseUrl,
+  });
+  const followerStatus = await browser.waitFor(TYPE.STATUS_UPDATE, (message) => message.requestId === followerReportId);
+  assert.equal(followerStatus.mode, "waiting");
+  assert.equal(followerStatus.scope, undefined);
+  reportDevice(browser);
+  const task = taskFor(browser.welcome.deviceId);
+  cloud.enqueue(token, task);
+
+  const reportId = randomUUID();
+  sendLoginReport(browser, cloud, company, {}, reportId);
+  const identity = await browser.waitFor(TYPE.UPSTREAM_FETCH, (message) => message.path === IDENTITY_PATH);
+  assert.deepEqual(identity.scope, company);
+  assert.equal(identity.baseUrl, cloud.baseUrl);
+  const fetchId = randomUUID();
+  browser.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId: fetchId });
+  assert.equal((await browser.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === fetchId)).status, 403);
+
+  replyToIdentity(browser, identity, company, scope("other-company"));
+  const rejected = await browser.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === reportId);
+  assert.equal(rejected.status, 403);
+  assert.equal(rejected.body.code, "scope_not_verified");
+  assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.poll
+    && devicesOf(entry).some((device) => device.deviceId === browser.welcome.deviceId)), false);
+  assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.keys), false);
+  assert.equal(browser.messages.some((entry) => entry.mode === "relay_token" || entry.type === TYPE.TASK_DISPATCH), false);
+  assert.equal(account.claims.has(task.taskId), false);
+
+  sendLoginReport(browser, cloud, company);
+  const retry = await browser.waitFor(TYPE.UPSTREAM_FETCH, (message) => message.path === IDENTITY_PATH
+    && message.requestId !== identity.requestId);
+  const { edition, ...accountIdentity } = company;
+  replyToIdentity(browser, retry, company, { ...accountIdentity, clientType: edition });
+  const verified = await mode(browser, "relay_token", false);
+  assert.deepEqual(verified.scope, company);
+  assert.equal(verified.paired, false);
+  await browser.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === task.taskId);
+  assert.equal(account.claims.get(task.taskId).deviceId, browser.welcome.deviceId);
+});
 
 test("delivers scoped SSE tasks with no Leader and uses encrypted credentials for direct poll, report and flows", testOptions, async (t) => {
   const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
@@ -598,9 +801,6 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
   const leaderB = await connectBrowser(t, local, localBootstrap(local));
   proxyResponses(leaderA, scopeA);
   proxyResponses(leaderB, scopeB);
-  const followerBCredential = localBootstrap(local, { scope: scopeB, baseUrl: cloud.baseUrl });
-  const followerB = await connectBrowser(t, local, followerBCredential);
-  reportDevice(followerB);
   reportLogin(leaderA, cloud, scopeA);
   reportLogin(leaderB, cloud, scopeB);
   const [mintA, mintB] = await Promise.all([
@@ -610,15 +810,13 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
   replyToMint(leaderA, mintA, local, tokenA, scopeA);
   replyToMint(leaderB, mintB, local, tokenB, scopeB);
 
-  const pairingRequestId = randomUUID();
-  leaderA.send({ type: TYPE.STATUS_UPDATE, action: "pair-code", requestId: pairingRequestId });
-  const grant = await leaderA.waitFor(TYPE.STATUS_UPDATE, (reply) => reply.requestId === pairingRequestId);
-  assert.equal(grant.ok, true);
-  const paired = await pair(local, { code: grant.code });
-  assert.equal(paired.json.ok, true);
-  const followerCredential = paired.json;
+  const [followerCredential, followerBCredential] = await Promise.all([
+    pairWithLeader(local, leaderA), pairWithLeader(local, leaderB, "ticket"),
+  ]);
   const followerA = await connectBrowser(t, local, followerCredential);
+  const followerB = await connectBrowser(t, local, followerBCredential);
   reportDevice(followerA);
+  reportDevice(followerB);
 
   const wrongLoginId = randomUUID();
   followerA.send({ type: TYPE.AUTH_REPORT, requestId: wrongLoginId, loggedIn: true, scope: scopeB, baseUrl: cloud.baseUrl });
@@ -629,11 +827,13 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
   followerA.send({ type: TYPE.AUTH_REPORT, requestId: correctLoginId, loggedIn: false, scope: scopeA, baseUrl: cloud.baseUrl });
   await followerA.waitFor(TYPE.STATUS_UPDATE, (reply) => reply.requestId === correctLoginId && reply.mode === "relay_token");
 
-  await Promise.all([
+  const [pairedByCode, pairedByTicket] = await Promise.all([
     mode(followerA, "relay_token", false),
     mode(followerB, "relay_token", false),
     until(() => cloudA.streams.size && cloudB.streams.size, "both scope streams"),
   ]);
+  assert.equal(pairedByCode.paired, true);
+  assert.equal(pairedByTicket.paired, true);
   const devicesA = [leaderA.welcome.deviceId, followerA.welcome.deviceId];
   const devicesB = [leaderB.welcome.deviceId, followerB.welcome.deviceId];
   await until(() => [tokenA, tokenB].every((token) => cloud.requests.some((entry) => entry.token === token
@@ -761,19 +961,20 @@ test("rebinds a cloud-conflicted device on its open socket and resumes polling a
   const company = scope("conflict-company");
   const token = "plr_mock-conflict-token";
   const account = cloud.addAccount(token, local.info.relayId);
-  const original = localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl });
-  account.conflicts.add(original.deviceId);
-  const follower = await connectBrowser(t, local, original);
   const leader = await connectBrowser(t, local, localBootstrap(local));
-  reportDevice(follower);
   reportLogin(leader, cloud, company);
   const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
   replyToMint(leader, mint, local, token, company);
+  const original = await pairWithLeader(local, leader);
+  account.conflicts.add(original.deviceId);
+  const follower = await connectBrowser(t, local, original);
+  reportDevice(follower);
 
   const rebound = await follower.waitFor(TYPE.IDENTITY_REBIND);
   assert.notEqual(rebound.deviceId, original.deviceId);
   assert.notEqual(rebound.browserToken, original.browserToken);
   assert.equal(rebound.authSeq, 1);
+  await assertRebindProof(rebound, original.browserToken, local.info.relayId, rebound.serverHmac);
   const polls = deviceId => cloud.requests.flatMap((entry) => entry.path === RELAY_ROUTES.poll && entry.token === token
     ? devicesOf(entry).filter((device) => device.deviceId === deviceId) : []);
   const freshPoll = await until(() => polls(rebound.deviceId)[0], "poll with the rebound device ID");
@@ -818,11 +1019,11 @@ for (const proof of ["missing", "mismatched"]) {
     const verifiedScope = proof === "mismatched" ? { ...company, edition: "personal" } : undefined;
     const token = "plr_mock_unverified_token";
     cloud.addAccount(token, local.info.relayId);
-    const follower = await connectBrowser(t, local, localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl }));
     const leader = await connectBrowser(t, local, localBootstrap(local));
-    leader.send({ type: TYPE.AUTH_REPORT, loggedIn: true, baseUrl: cloud.baseUrl, scope: company });
+    reportLogin(leader, cloud, company);
     const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
     replyToMint(leader, mint, local, token, verifiedScope);
+    const follower = await connectBrowser(t, local, await pairWithLeader(local, leader));
     await mode(follower, "leader_proxy", false);
 
     const requestId = randomUUID();
@@ -844,7 +1045,21 @@ for (const proof of ["missing", "mismatched"]) {
 }
 
 for (const { route, response, label } of [
-  { route: RELAY_ROUTES.stream, response: { status: 401, body: { ok: false } }, label: "HTTP 401 stream" },
+  {
+    route: RELAY_ROUTES.stream,
+    response: { status: 401, body: { ok: false, code: "_local_user_info" } },
+    label: "HTTP 401 gateway stream",
+  },
+  {
+    route: RELAY_ROUTES.stream,
+    response: { status: 302, headers: { "content-type": "text/html", location: "/login" }, body: "<html>Login</html>" },
+    label: "HTTP stream redirect to gateway login",
+  },
+  {
+    route: RELAY_ROUTES.poll,
+    response: { status: 302, headers: { "content-type": "text/html", location: "/login" }, body: "<html>Login</html>" },
+    label: "HTTP machine poll redirect to gateway login",
+  },
   { route: RELAY_ROUTES.poll, response: { status: 403, body: { ok: false } }, label: "HTTP 403 poll" },
   { route: RELAY_ROUTES.poll, response: { status: 200, body: { data: { code: -702 } } }, label: "CGW -702 poll" },
 ]) {
@@ -862,17 +1077,17 @@ for (const { route, response, label } of [
     account.denials.set(route, response);
     if (route === RELAY_ROUTES.stream) account.pollDelayMs = 50;
     const queue = new Map();
-    const follower = await connectBrowser(t, local, localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl }));
     const alternate = await connectBrowser(t, local, localBootstrap(local));
     const alternateRequests = proxyResponses(alternate, company, queue);
     const leader = await connectBrowser(t, local, localBootstrap(local));
     const leaderRequests = proxyResponses(leader, company, queue);
-    reportDevice(follower);
     reportLogin(alternate, cloud, company, { browserVendor: "adspower" });
     reportLogin(leader, cloud, company, { browserVendor: "chrome" });
     const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
     assert.equal(mint.baseUrl, cloud.baseUrl);
     replyToMint(leader, mint, local, token, company);
+    const follower = await connectBrowser(t, local, await pairWithLeader(local, leader));
+    reportDevice(follower);
     const denied = await until(() => cloud.requests.find((entry) => entry.path === route && entry.token === token), label);
     if (useBearer) {
       assert.equal(denied.headers.authorization, `Bearer ${token}`);
@@ -891,7 +1106,7 @@ for (const { route, response, label } of [
     assert.ok(firstPoll.body.capabilities.some(({ id }) => id === "extract_page"));
     assert.equal(firstPoll.body.capabilities.some(({ id }) => id === "run_js"), false);
 
-    if (route === RELAY_ROUTES.stream) {
+    if (response.status === 401) {
       const firstReportId = randomUUID();
       follower.send({
         type: TYPE.TASK_REPORT,
@@ -920,5 +1135,62 @@ for (const { route, response, label } of [
       assert.equal(report.body.leaseToken, nextTask.leaseToken);
       assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.report(nextTask.taskId)), false);
     }
+  });
+}
+
+for (const [label, route] of [["SSE", RELAY_ROUTES.stream], ["machine poll", RELAY_ROUTES.poll]]) {
+  test(`revokes the scope and cancels active leases on ${label} 401 relay_unauthorized`, testOptions, async (t) => {
+    const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 50 });
+    const cloud = await mockCloud(t);
+    const company = scope("revoked-company");
+    const token = "plr_mock-revoked-token";
+    const account = cloud.addAccount(token, local.info.relayId);
+    const leader = await connectBrowser(t, local, localBootstrap(local));
+    const proxyRequests = proxyResponses(leader, company);
+    reportLogin(leader, cloud, company);
+    replyToMint(leader, await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN), local, token, company);
+    const credential = await pairWithLeader(local, leader);
+    const follower = await connectBrowser(t, local, credential);
+    reportDevice(follower);
+    await mode(follower, "relay_token", false);
+    await until(() => account.streams.size, "active SSE stream");
+    const lease = taskFor(follower.welcome.deviceId);
+    cloud.enqueue(token, lease);
+    await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === lease.taskId);
+
+    const requestCount = cloud.requests.length;
+    account.denials.set(route, { status: 401, body: { ok: false, code: "relay_unauthorized" } });
+    if (route === RELAY_ROUTES.stream) {
+      for (const stream of account.streams) stream.end();
+    } else {
+      cloud.emit(token, "task.available", { targetDeviceId: follower.welcome.deviceId });
+    }
+    await until(() => cloud.requests.slice(requestCount).some((entry) => entry.path === route && entry.token === token),
+      `${label} revocation response`);
+    await Promise.all([
+      mode(follower, "revoked", false),
+      mode(leader, "revoked", false),
+      follower.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === lease.taskId),
+      until(() => account.streams.size === 0, "revoked SSE stream closed"),
+    ]);
+    const requestId = randomUUID();
+    follower.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId });
+    const reply = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (message) => message.requestId === requestId);
+    assert.equal(reply.status, 403);
+    assert.equal(reply.body.code, "relay_revoked");
+    assert.equal(follower.messages.some(({ mode }) => mode === "leader_proxy"), false);
+    assert.equal(leader.messages.some(({ mode }) => mode === "leader_proxy"), false);
+    assert.deepEqual(proxyRequests, []);
+
+    await local.daemon.close();
+    const cloudRequests = cloud.requests.length;
+    const restarted = await startDaemon(local.directory);
+    const restored = await connectBrowser(t, restarted, { ...credential, authSeq: follower.welcome.authSeq });
+    await mode(restored, "revoked", false);
+    const lastFetchId = randomUUID();
+    restored.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId: lastFetchId });
+    const restoredReply = await restored.waitFor(TYPE.UPSTREAM_RESPONSE, (message) => message.requestId === lastFetchId);
+    assert.equal(restoredReply.body.code, "relay_revoked");
+    assert.equal(cloud.requests.length, cloudRequests);
   });
 }

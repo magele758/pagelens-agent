@@ -181,8 +181,14 @@ try {
   let spawns = 0;
   let unrefed = false;
   const daemonPathSuffix = `${path.sep}relay-daemon.mjs`;
-  const started = await bootstrapRelay(
-    { extensionId: "b".repeat(32), deviceId: "pl-dev", baseUrl: "https://example.test", scope: { tenantId: "t" } },
+  const started = await handleRequest(
+    {
+      op: "relay.bootstrap",
+      extensionId: "b".repeat(32),
+      deviceId: "pl-dev",
+      baseUrl: "https://example.test",
+      scope: { tenantId: "t", userId: "u", identify: "1", edition: "ent" },
+    },
     {
       callerExtensionId: callerId,
       privateDir: relayHome,
@@ -206,7 +212,8 @@ try {
       async requestControl(action, body, ctx) {
         assert(action === "bootstrap", action);
         assert(body.extensionId === callerId, "control uses the native caller id");
-        assert(body.deviceId === "pl-dev" && body.baseUrl === "https://example.test", "optional bootstrap fields");
+        assert(body.deviceId === "pl-dev", "control preserves the preferred device ID");
+        assert(!Object.hasOwn(body, "scope") && !Object.hasOwn(body, "baseUrl"), "bootstrap drops unverified account claims");
         assert(ctx.privateDir === relayHome, "private dir");
         return {
           ok: true,
