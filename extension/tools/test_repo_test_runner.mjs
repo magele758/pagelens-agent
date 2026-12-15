@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   defaultRepoTestJobs,
+  diagnosticLines,
   discoverRepoSuiteTests,
   isTestFileName,
+  parseRepoTestArgs,
+  REPO_TEST_DIAGNOSTIC_MAX_LINES,
   REPO_TEST_FAILURE_LINES,
   runSuiteTests,
 } from "../../scripts/run-repo-tests.mjs";
@@ -273,6 +276,425 @@ test("temp-dir discovery skips node_modules and runs pass and fail files", async
     } finally {
       rmSync(missingDir, { recursive: true, force: true });
     }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("failure diagnostics preserve TAP not ok 1 + YAML stack when followed by 60+ ok lines", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pagelens-repo-diag-"));
+  try {
+    const tapLines = [
+      "TAP version 13",
+      "# Subtest: relay e2e",
+      "    # Subtest: subtest 1 - leader follower relay handshake",
+      "    not ok 1 - subtest 1 - leader follower relay handshake",
+      "      ---",
+      "      duration_ms: 1482.3",
+      "      type: 'test'",
+      "      location: '/repo/native/test_relay_e2e.mjs:142:5'",
+      "      failureType: 'testCodeFailure'",
+      "      error: |-",
+      "        Expected values to be strictly equal:",
+      "        + actual - expected",
+      "        + 'disconnected'",
+      "        - 'connected'",
+      "      code: 'ERR_ASSERTION'",
+      "      name: 'AssertionError'",
+      "      expected: 'connected'",
+      "      actual: 'disconnected'",
+      "      operator: 'strictEqual'",
+      "      stack: |-",
+      "        TestContext.<anonymous> (file:///repo/native/test_relay_e2e.mjs:158:12)",
+      "        Test.runInAsyncScope (node:async_hooks:226:14)",
+      "      ...",
+    ];
+    for (let i = 2; i <= 6; i += 1) {
+      tapLines.push(`    # Subtest: subtest ${i} - later passing scenario`);
+      for (let pad = 1; pad <= 8; pad += 1) {
+        tapLines.push(`    # verbose debug trace ok-${i}-line-${pad}`);
+      }
+      tapLines.push(`    ok ${i} - subtest ${i} - later passing scenario`);
+      tapLines.push("      ---");
+      tapLines.push(`      duration_ms: ${i * 10}.5`);
+      tapLines.push("      type: 'test'");
+      tapLines.push("      ...");
+    }
+    tapLines.push(
+      "    1..6",
+      "not ok 1 - relay e2e",
+      "  ---",
+      "  duration_ms: 2100.4",
+      "  type: 'test'",
+      "  location: '/repo/native/test_relay_e2e.mjs:140:1'",
+      "  failureType: 'subtestsFailed'",
+      "  error: '1 subtest failed'",
+      "  code: 'ERR_TEST_FAILURE'",
+      "  ...",
+      "1..1",
+      "# tests 6",
+      "# suites 0",
+      "# pass 5",
+      "# fail 1",
+      "# duration_ms 2105.0",
+    );
+    assert.ok(tapLines.length > 80, `fixture must exceed tail cap (got ${tapLines.length})`);
+
+    write(
+      dir,
+      "native/test_tap_early_fail.mjs",
+      `console.log(${JSON.stringify(tapLines.join("\n"))});\nprocess.exit(1);\n`,
+    );
+
+    const out = capture();
+    const res = await runSuiteTests({
+      repoRoot: dir,
+      suite: "native",
+      filters: ["test_tap_early_fail"],
+      jobs: 1,
+      stdout: out,
+    });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 1);
+    assert.equal(res.failed, 1);
+    const diag = res.failures[0].lines;
+    const joined = diag.join("\n");
+    assert.ok(diag.length <= REPO_TEST_DIAGNOSTIC_MAX_LINES, `bounded <= ${REPO_TEST_DIAGNOSTIC_MAX_LINES}`);
+    assert.match(joined, /not ok 1 - subtest 1 - leader follower relay handshake/);
+    assert.match(joined, /AssertionError/);
+    assert.match(joined, /test_relay_e2e\.mjs:142:5/);
+    assert.match(joined, /test_relay_e2e\.mjs:158:12/);
+    assert.match(joined, /# tests 6/);
+    assert.match(joined, /# pass 5/);
+    assert.match(joined, /# fail 1/);
+    assert.equal(joined.includes("ok 6 - subtest 6"), false);
+    assert.match(out.text, /not ok 1 - subtest 1 - leader follower relay handshake/);
+    assert.match(out.text, /AssertionError/);
+    assert.match(out.text, /test_relay_e2e\.mjs:158:12/);
+
+    // Also run a genuine node:test file where subtest 1 fails and subtests 2..30 pass.
+    write(
+      dir,
+      "native/test_real_node_test_early_fail.mjs",
+      [
+        "import assert from 'node:assert/strict';",
+        "import { test } from 'node:test';",
+        "test('subtest 1 fails early', () => {",
+        "  assert.equal('actual-state', 'expected-state');",
+        "});",
+        "for (let i = 2; i <= 30; i += 1) {",
+        "  test(`subtest ${i} passes`, () => {",
+        "    assert.equal(i, i);",
+        "  });",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    const realOut = capture();
+    const realRes = await runSuiteTests({
+      repoRoot: dir,
+      suite: "native",
+      filters: ["test_real_node_test_early_fail"],
+      jobs: 1,
+      stdout: realOut,
+    });
+    assert.equal(realRes.code, 1);
+    const realJoined = realRes.failures[0].lines.join("\n");
+    assert.match(realJoined, /subtest 1 fails early/);
+    assert.match(realJoined, /AssertionError/);
+    assert.match(realJoined, /test_real_node_test_early_fail\.mjs:4:/);
+    assert.match(realOut.text, /AssertionError/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("diagnosticLines handles Node spec, generic FAIL/Error, priority over noise, and bounded overflow", () => {
+  // 1. Node spec output with ANSI colors + 60 passing lines before failing tests section.
+  const specLines = [
+    "\x1b[31m✖ early failure (1.2ms)\x1b[39m",
+    ...Array.from({ length: 60 }, (_, i) => `✔ passing test ${i + 2} (0.1ms)`),
+    "ℹ tests 61",
+    "ℹ suites 0",
+    "ℹ pass 60",
+    "ℹ fail 1",
+    "\x1b[31m✖ failing tests:\x1b[39m",
+    "test at native/test_relay_ws.mjs:88:1",
+    "✖ early failure (1.2ms)",
+    "  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
+    "  'closed' !== 'open'",
+    "      at TestContext.<anonymous> (file:///repo/native/test_relay_ws.mjs:92:10)",
+    "      at Test.runInAsyncScope (node:async_hooks:226:14) {",
+    "    code: 'ERR_ASSERTION',",
+    "    actual: 'closed',",
+    "    expected: 'open'",
+    "  }",
+  ];
+  const specDiag = diagnosticLines({ stdout: specLines.join("\n"), stderr: "" }, 90_000);
+  const specText = specDiag.join("\n");
+  assert.ok(specDiag.length <= REPO_TEST_DIAGNOSTIC_MAX_LINES);
+  assert.match(specText, /failing tests:/);
+  assert.match(specText, /AssertionError \[ERR_ASSERTION\]/);
+  assert.match(specText, /test_relay_ws\.mjs:92:10/);
+  assert.match(specText, /ℹ tests 61/);
+  assert.match(specText, /ℹ pass 60/);
+  assert.match(specText, /ℹ fail 1/);
+  assert.equal(specText.includes("✔ passing test 50"), false);
+
+  // 2. Generic FAIL / Error block followed by 60 lines of unrelated cleanup logs.
+  const genericLines = [
+    "starting fixture",
+    "FAIL: relay token mismatch",
+    "  Error [ERR_RELAY_TOKEN]: invalid session token",
+    "      at verifyToken (file:///repo/native/relay-daemon.mjs:210:9)",
+    ...Array.from({ length: 60 }, (_, i) => `cleanup step ${i + 1}`),
+  ];
+  const genericDiag = diagnosticLines({ stdout: genericLines.join("\n"), stderr: "" }, 90_000);
+  const genericText = genericDiag.join("\n");
+  assert.match(genericText, /FAIL: relay token mismatch/);
+  assert.match(genericText, /ERR_RELAY_TOKEN/);
+  assert.match(genericText, /relay-daemon\.mjs:210:9/);
+  assert.equal(genericText.includes("cleanup step 60"), false);
+
+  // 3. Tier-1 TAP `not ok` is preserved even after 90 lines of noisy `Error:` logs from passing tests.
+  const noisyBeforeTap = [
+    ...Array.from({ length: 90 }, (_, i) => `Error: simulated transient disconnect #${i + 1}`),
+    "not ok 5 - final relay reconnect",
+    "  ---",
+    "  location: '/repo/native/test_relay_daemon.mjs:310:1'",
+    "  name: 'AssertionError'",
+    "  error: 'daemon never reconnected'",
+    "  ...",
+    "# tests 5",
+    "# pass 4",
+    "# fail 1",
+  ];
+  const noisyDiag = diagnosticLines({ stdout: noisyBeforeTap.join("\n"), stderr: "" }, 90_000);
+  const noisyText = noisyDiag.join("\n");
+  assert.ok(noisyDiag.length <= REPO_TEST_DIAGNOSTIC_MAX_LINES);
+  assert.match(noisyText, /not ok 5 - final relay reconnect/);
+  assert.match(noisyText, /daemon never reconnected/);
+  assert.match(noisyText, /  \.\.\./);
+  assert.match(noisyText, /# fail 1/);
+
+  // 4. Oversized multi-failure TAP output stays bounded and preserves first failure, summary, stderr, and status.
+  const giantTap = [];
+  for (let i = 1; i <= 6; i += 1) {
+    giantTap.push(`not ok ${i} - failure ${i}`);
+    giantTap.push("  ---");
+    giantTap.push(`  name: 'AssertionError'`);
+    giantTap.push(`  error: 'failure_marker_${i}'`);
+    giantTap.push("  stack: |-");
+    for (let frame = 1; frame <= 20; frame += 1) {
+      giantTap.push(`    at fn${i}_${frame} (file:///repo/native/test_big.mjs:${i * 100 + frame}:5)`);
+    }
+    giantTap.push("  ...");
+  }
+  giantTap.push("# tests 6", "# pass 0", "# fail 6");
+  const giantDiag = diagnosticLines(
+    { stdout: giantTap.join("\n"), stderr: "STDERR_TAIL_MARKER", timedOut: true },
+    1500,
+  );
+  const giantText = giantDiag.join("\n");
+  assert.ok(giantDiag.length <= REPO_TEST_DIAGNOSTIC_MAX_LINES);
+  assert.match(giantText, /not ok 1 - failure 1/);
+  assert.match(giantText, /failure_marker_1/);
+  assert.match(giantText, /more diagnostic lines omitted/);
+  assert.match(giantText, /# fail 6/);
+  assert.match(giantText, /STDERR_TAIL_MARKER/);
+  assert.equal(giantDiag.at(-1), "TIMEOUT after 1500ms");
+});
+
+test("parseRepoTestArgs parses --repeat and rejects invalid values", () => {
+  assert.deepEqual(parseRepoTestArgs([]), {
+    suite: "all",
+    list: false,
+    jobs: null,
+    repeat: 1,
+    filters: [],
+  });
+  assert.deepEqual(parseRepoTestArgs(["--suite", "native", "--repeat", "10", "test_relay_e2e"]), {
+    suite: "native",
+    list: false,
+    jobs: null,
+    repeat: 10,
+    filters: ["test_relay_e2e"],
+  });
+  assert.deepEqual(parseRepoTestArgs(["--repeat=4", "--jobs=2", "--list", "foo"]), {
+    suite: "all",
+    list: true,
+    jobs: 2,
+    repeat: 4,
+    filters: ["foo"],
+  });
+
+  const invalidCases = [
+    ["--repeat"],
+    ["--repeat", "--suite", "native"],
+    ["--repeat="],
+    ["--repeat", "0"],
+    ["--repeat=0"],
+    ["--repeat", "-3"],
+    ["--repeat=-3"],
+    ["--repeat", "1.5"],
+    ["--repeat=abc"],
+    ["--repeat", "   "],
+  ];
+  for (const argv of invalidCases) {
+    assert.throws(
+      () => parseRepoTestArgs(argv),
+      /--repeat (?:requires|must be) a positive integer/,
+      `expected error for ${JSON.stringify(argv)}`,
+    );
+  }
+
+  assert.throws(
+    () => execFileSync(process.execPath, [runner, "--repeat", "0"], { cwd: repoRoot, encoding: "utf8", stdio: "pipe" }),
+    err => err.status !== 0 && /--repeat must be a positive integer/.test(String(err.stderr || "")),
+  );
+});
+
+test("--repeat runs multiple rounds, stops on first failing round, and keeps repeat=1 format unchanged", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "pagelens-repo-repeat-"));
+  try {
+    const passCountFile = join(dir, "pass-count.txt");
+    write(
+      dir,
+      "tools/test-counter-pass.mjs",
+      [
+        "import { readFileSync, writeFileSync } from 'node:fs';",
+        `const countFile = ${JSON.stringify(passCountFile)};`,
+        "let n = 0;",
+        "try { n = Number(readFileSync(countFile, 'utf8')); } catch {}",
+        "writeFileSync(countFile, String(n + 1));",
+        "console.log('run', n + 1);",
+        "",
+      ].join("\n"),
+    );
+
+    const flakyCountFile = join(dir, "flaky-count.txt");
+    write(
+      dir,
+      "tools/test-flaky-round3.mjs",
+      [
+        "import { readFileSync, writeFileSync } from 'node:fs';",
+        `const countFile = ${JSON.stringify(flakyCountFile)};`,
+        "let n = 0;",
+        "try { n = Number(readFileSync(countFile, 'utf8')); } catch {}",
+        "n += 1;",
+        "writeFileSync(countFile, String(n));",
+        "if (n === 3) {",
+        "  console.log('TAP version 13');",
+        "  console.log('not ok 1 - flaky race triggered on round 3');",
+        "  console.log('  ---');",
+        "  console.log(\"  name: 'AssertionError'\");",
+        "  console.log(\"  location: '/repo/tools/test-flaky-round3.mjs:11:3'\");",
+        "  console.log(\"  error: 'race detected on round 3'\");",
+        "  console.log('  ...');",
+        "  for (let i = 2; i <= 15; i += 1) {",
+        "    console.log(`ok ${i} - passing subtest ${i}`);",
+        "    console.log('  ---');",
+        "    console.log('  duration_ms: 1.0');",
+        "    console.log('  ...');",
+        "  }",
+        "  console.log('# tests 15');",
+        "  console.log('# pass 14');",
+        "  console.log('# fail 1');",
+        "  process.exit(1);",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    // Invalid programmatic repeat values reject cleanly.
+    for (const badRepeat of [0, -1, 1.5, "abc", true]) {
+      await assert.rejects(
+        () => runSuiteTests({ repoRoot: dir, suite: "tools", filters: ["test-counter-pass"], repeat: badRepeat }),
+        /repeat must be a positive integer/,
+      );
+    }
+
+    // repeat === 1 keeps exact existing output format (no round banner, standard summary).
+    const singleOut = capture();
+    const single = await runSuiteTests({
+      repoRoot: dir,
+      suite: "tools",
+      filters: ["test-counter-pass"],
+      jobs: 1,
+      repeat: 1,
+      stdout: singleOut,
+    });
+    assert.equal(single.ok, true);
+    assert.equal(single.code, 0);
+    assert.equal(single.passed, 1);
+    assert.equal(single.failed, 0);
+    assert.equal(single.repeat, 1);
+    assert.equal(single.roundsCompleted, 1);
+    assert.equal(single.failedRound, null);
+    assert.equal(readFileSync(passCountFile, "utf8"), "1");
+    assert.equal(singleOut.text.includes("round "), false);
+    assert.match(singleOut.text, /\n1 passed, 0 failed \(\d+\.\ds\)\n$/);
+
+    // repeat > 1 all passing runs every round and prints round summary.
+    writeFileSync(passCountFile, "0");
+    const multiPassOut = capture();
+    const multiPass = await runSuiteTests({
+      repoRoot: dir,
+      suite: "tools",
+      filters: ["test-counter-pass"],
+      jobs: 1,
+      repeat: 3,
+      stdout: multiPassOut,
+    });
+    assert.equal(multiPass.ok, true);
+    assert.equal(multiPass.code, 0);
+    assert.equal(multiPass.passed, 3);
+    assert.equal(multiPass.failed, 0);
+    assert.equal(multiPass.repeat, 3);
+    assert.equal(multiPass.roundsCompleted, 3);
+    assert.equal(multiPass.failedRound, null);
+    assert.equal(readFileSync(passCountFile, "utf8"), "3");
+    assert.match(multiPassOut.text, /=== round 1\/3 ===/);
+    assert.match(multiPassOut.text, /=== round 2\/3 ===/);
+    assert.match(multiPassOut.text, /=== round 3\/3 ===/);
+    assert.match(multiPassOut.text, /3 passed, 0 failed across 3\/3 rounds/);
+
+    // repeat > 1 failing on round 3 stops immediately, annotates round 3/5, and preserves TAP failure details.
+    const flakyOut = capture();
+    const flaky = await runSuiteTests({
+      repoRoot: dir,
+      suite: "tools",
+      filters: ["test-flaky-round3"],
+      jobs: 1,
+      repeat: 5,
+      stdout: flakyOut,
+    });
+    assert.equal(flaky.ok, false);
+    assert.equal(flaky.code, 1);
+    assert.equal(flaky.passed, 2);
+    assert.equal(flaky.failed, 1);
+    assert.equal(flaky.repeat, 5);
+    assert.equal(flaky.roundsCompleted, 3);
+    assert.equal(flaky.failedRound, 3);
+    assert.equal(flaky.failures.length, 1);
+    assert.equal(flaky.failures[0].round, 3);
+    assert.equal(readFileSync(flakyCountFile, "utf8"), "3");
+    assert.match(flakyOut.text, /=== round 3\/5 ===/);
+    assert.equal(flakyOut.text.includes("=== round 4/5 ==="), false);
+    assert.match(flakyOut.text, /failed at round 3\/5/);
+    assert.match(flakyOut.text, /not ok 1 - flaky race triggered on round 3/);
+    assert.match(flakyOut.text, /AssertionError/);
+    assert.match(flakyOut.text, /race detected on round 3/);
+
+    // CLI end-to-end --repeat smoke check on a real fast repo test.
+    const cliRepeat = execFileSync(
+      process.execPath,
+      [runner, "--suite", "tools", "--repeat", "2", "window-close"],
+      { cwd: repoRoot, encoding: "utf8" },
+    );
+    assert.match(cliRepeat, /=== round 1\/2 ===/);
+    assert.match(cliRepeat, /=== round 2\/2 ===/);
+    assert.match(cliRepeat, /2 passed, 0 failed across 2\/2 rounds/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
