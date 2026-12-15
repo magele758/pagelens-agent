@@ -30,6 +30,11 @@ export const workflowPlatforms = [
   { id: "tiktok-shop", name: "TikTok Shop", icon: "tiktok-shop.png", features: [
     { id: "tiktok-mx-draft", name: "墨西哥商品草稿", skillName: "TikTok 墨西哥商品草稿",
       description: "打开草稿技能，在对话中补充商品链接后发送。" },
+    { id: "tiktok-product-data", name: "商品数据", description: "读取商品管理、库存、评分与组合列表的商品、SKU、库存、状态和零售价。" },
+    { id: "tiktok-campaign-data", name: "活动数据", description: "读取可报名活动、活动管理、促销活动与叠加规则页面的活动数据。" },
+    { id: "tiktok-marketing-data", name: "营销数据", description: "读取数据罗盘关键指标、GMV 拆解及店铺广告页面中的可见报表。" },
+    { id: "tiktok-order-data", name: "订单数据", description: "导出当前订单、退货与履约筛选范围内的业务字段，自动过滤买家隐私列。" },
+    { id: "tiktok-finance-data", name: "资金数据", description: "读取财务概览、账单、保证金、联盟对账与收益页面中的数据，过滤账户敏感列。" },
   ] },
   { id: "zhfulfill", name: "智猴云仓", icon: "zhfulfill.png", features: [productCapture] },
   { id: "xiaohongshu", name: "小红书", icon: "xiaohongshu.png", features: [

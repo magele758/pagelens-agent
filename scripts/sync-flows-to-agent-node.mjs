@@ -989,14 +989,14 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
 
 export const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-url <url> (--token <x-internal-token> | --cookie <cookie>) [选项]
 
-把 catalog.js 中的全部工作流（含 daily-operations 与 web-page-collector，共 20 个）幂等同步到 ai-agent-node。
+把 catalog.js 中的全部工作流（含 daily-operations 与 web-page-collector，共 25 个）幂等同步到 ai-agent-node。
 
 选项:
   --industry-code <code:6>     行业码，写入 x-industry-code（1-8 位数字）
   --insecure                   跳过自签 TLS 证书校验
   --only-flows a,b             只同步列出的 flowId
   --exclude-flows a,b          排除指定 flowId（例如 --exclude-flows xhs-lead-discovery）
-  --cross-border-only          仅同步 18 个跨境相关工作流，自动排除小红书（platform=xiaohongshu）和通用网页（platform=general）
+  --cross-border-only          仅同步 23 个跨境相关工作流，自动排除小红书（platform=xiaohongshu）和通用网页（platform=general）
   --shell-only                 仅上传并登记 ZIP 壳，不同步任何工作流
   --version 1.0.0              声明式版本，默认 1.0.0
   --shell-min-version 0.12.0   声明式发布要求的最低壳版本，默认 0.12.0
