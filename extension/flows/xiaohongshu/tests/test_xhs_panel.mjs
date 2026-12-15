@@ -1792,3 +1792,86 @@ test("stopping during grant verification cannot open a DM or write a stale draft
   await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /已停止/u));
   assert.equal(getTargetTab.mock.callCount(), 0);
 });
+
+test("single DM uses the matching note and current goal once, with separate internal reasoning and public advice", async t => {
+  const { byId, change } = mount(t);
+  const saved = outcomeReport();
+  saved.marketingGoal = "旧的目标";
+  saved.details = [
+    { noteId: "unrelated", content: "其他用户的笔记" },
+    { noteId: "note1234", content: "用三种工具处理同一组商品图" },
+  ];
+  Object.assign(saved.leads[0], {
+    aiAnalyzed: true, matchReason: "旧目标的内部评分", suggestedAngle: "从前的推荐",
+  });
+  const goal = "向电商运营推荐星图的批量裁图功能，排除同行";
+  const suggestDmAdvice = t.mock.fn(async () => ({
+    advice: "可以先用星图的批量裁图功能处理同一批图，算算每张图的成本。",
+    question: "你一个月大概要处理多少张图？",
+  }));
+  const writes = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab, loadLedger: async () => createEmptyLedger(),
+    loadReport: async () => saved, suggestDmAdvice,
+    runOutreach: async request => {
+      if (!request.confirmedDmDraft) return runXhsOutreach(request);
+      writes.push(request);
+      return { ok: true, mode: "prefill_only", results: [{ status: "prefilled", message: request.confirmedDmDraft.message }] };
+    },
+  });
+  await open();
+  byId("lead-select-0").click();
+  change("channel", "dm");
+  change("marketing-goal", goal, "input");
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
+  const input = suggestDmAdvice.mock.calls[0].arguments[0];
+  assert.equal(input.marketingGoal, goal);
+  assert.equal(input.content, saved.details[1].content);
+  assert.equal(input.excerpt, saved.leads[0].commentExcerpt);
+  for (const key of ["userId", "nickname", "crmLeadId", "sourceNoteUrl", "lead"]) assert.equal(key in input, false);
+  const preview = byId("outreach-preview");
+  assert.match(preview.textContent, /原帖.*AI 工具清单.*留言.*价格.*联系理由.*询价/u);
+  const message = preview.querySelector(".xhs-dm-text").textContent;
+  assert.match(message, /《AI 工具清单》.*价格.*星图.*成本.*多少张图？$/u);
+  assert.doesNotMatch(preview.textContent, /旧目标|从前的推荐|其他用户的笔记|排除同行/u);
+  byId("fill-dm-draft").click();
+  await t.waitFor(() => assert.equal(writes.length, 1));
+  assert.equal(suggestDmAdvice.mock.callCount(), 1);
+  assert.equal(writes[0].confirmedDmDraft.message, message);
+  assert.deepEqual(writes[0].config.templates, [message]);
+  assert.equal(writes[0].config.realSendEnabled, false);
+});
+
+test("author drafts avoid attributing a comment, ignore unsafe text, and invalidate on goal or model changes", async t => {
+  const { byId, change } = mount(t);
+  const saved = outcomeReport();
+  Object.assign(saved.leads[1], { sourceNoteTitle: "电商新手怎么上架", commentExcerpt: "微信联系" });
+  const suggestDmAdvice = t.mock.fn(async () => null);
+  await bindXiaohongshuLeadPanel({
+    loadReport: async () => saved, loadLedger: async () => createEmptyLedger(), suggestDmAdvice,
+  })();
+  change("channel", "dm");
+  byId("lead-select-1").click();
+  const plan = async () => {
+    byId("run-outreach").click();
+    await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
+    return byId("outreach-preview");
+  };
+  const preview = await plan();
+  assert.match(preview.textContent, /读了你写的《电商新手怎么上架》/u);
+  assert.doesNotMatch(preview.textContent, /微信|留言|javascript:/u);
+  assert.equal(preview.querySelector("a"), null);
+  change("marketing-goal", "新目标", "input");
+  assert.equal(byId("fill-dm-draft"), null);
+  await plan();
+  change("use-model", false);
+  assert.equal(byId("fill-dm-draft"), null);
+  await plan();
+  assert.equal(suggestDmAdvice.mock.callCount(), 2);
+  byId("lead-select-1").click();
+  byId("lead-select-2").click();
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.match(preview.textContent, /缺少可引用的原帖/u));
+  assert.equal(byId("fill-dm-draft"), null);
+});

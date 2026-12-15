@@ -161,3 +161,13 @@
 .xhs-stage-badge { background: var(--bg); color: var(--muted); }
 .xhs-badge[data-intent="irrelevant"] { border-style: dashed; color: var(--muted); background: var(--bg); text-decoration: line-through; }
 .xhs-lead-insight { padding-inline-start: 8px; border-inline-start: 2px solid var(--accent); color: var(--ink); }
+
+.xhs-preview a { color: var(--accent); }
+.xhs-preview li > div { margin: 4px 0; }
+.xhs-preview .xhs-dm-text {
+  margin: 4px 0 8px;
+  padding: 8px;
+  background: var(--accent-soft);
+  border-radius: 6px;
+  user-select: text;
+}

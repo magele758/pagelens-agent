@@ -102,12 +102,12 @@ function mount(t, { defaults, request, seedDevice = true, permissions, identity 
   };
 }
 
-async function signedPack(key, version, serial, maxNotes, flowId = FLOW_ID) {
+async function signedPack(key, version, serial, maxNotes, flowId = FLOW_ID, templates = ["你好，想进一步交流你的经验。"]) {
   const payload = {
     flowId,
     implVersion: "1.0.0",
     selectors: { noteCard: ".fixture-note" },
-    copy: { templates: ["你好，想进一步交流你的经验。"] },
+    copy: { templates },
     limits: { maxNotes },
   };
   const { sha256, sizeBytes } = await hashPayload(payload);
@@ -927,9 +927,10 @@ test("XHS dry run accepts the new enterprise user's first decision and retains t
   assert.ok(requests.every(r => r.account_slot === "fixture-slot" && r.device_id === "fixture-device"));
 });
 
-test("XHS single DM draft rechecks the workflow and fills the editor without a separate grant, sending or CRM updates", async t => {
+test("XHS single DM rechecks signed rules and fills only the contextual draft without sending or updating CRM", async t => {
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
-  const pack = await signedPack(privateKey, "1.1.0", 1, 2);
+  const opening = "你好，看到你在关注这个话题。你最希望解决哪个具体问题？";
+  let pack = await signedPack(privateKey, "1.1.0", 1, 2);
   let paramsCap = { maxPerRun: 5, allowLiveSend: false };
   let revoked = false;
   let offline = false;
@@ -963,6 +964,10 @@ test("XHS single DM draft rechecks the workflow and fills the editor without a s
   const { tabs, scripting, storage } = view.chrome;
   const lead = {
     userId: "5de000000000000001234567", nickname: "样例用户", tier: "high", crmSyncedAt: Date.now(),
+    role: "commenter", sourceNoteTitle: "天哪，跨境电商运营用 AI 居然这么简单",
+    sourceNoteUrl: "https://www.xiaohongshu.com/explore/5de000000000000001234568",
+    commentExcerpt: "教我我给钱", aiAnalyzed: true, intentScore: 80,
+    matchReason: "表达付费学习意愿", painPoint: "缺少运营实操经验", suggestedAngle: "推荐定制教学服务",
     crmLeadId: "ab558d5c-58db-4e29-8124-497c4432e901", crmBaseUrl: GATEWAY,
   };
   await storage.local.set({ [XHS_LAST_REPORT_KEY]: { leads: [lead] } });
@@ -995,6 +1000,8 @@ test("XHS single DM draft rechecks the workflow and fills the editor without a s
   selectPlatform("xiaohongshu");
   catalog.querySelector('[data-workflow="xhs-lead-discovery"]').click();
   await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-collect").disabled, "XHS flow ready");
+  byId("xhs-use-model").click();
+  assert.equal(byId("xhs-use-model").checked, false);
   byId("xhs-lead-select-0").click();
   byId("xhs-channel").value = "dm";
   byId("xhs-channel").dispatchEvent(new view.Event("change"));
@@ -1003,8 +1010,21 @@ test("XHS single DM draft rechecks the workflow and fills the editor without a s
   const rehearse = async () => {
     byId("xhs-run-outreach").click();
     await until(() => draft() && !draft().disabled && !draft().hidden, "single DM preview");
-    assert.equal(preview.querySelector("li p").textContent, pack.payload.copy.templates[0]);
     assert.equal(byId("xhs-real-send-toggle").checked, false);
+    return preview.querySelector(".xhs-dm-text").textContent;
+  };
+  const contextualPreview = async () => {
+    const message = await rehearse();
+    assert.equal(byId("xhs-templates").value, opening);
+    assert.equal(preview.querySelector("li a").href, lead.sourceNoteUrl);
+    assert.ok(preview.textContent.includes(lead.commentExcerpt));
+    assert.ok(preview.textContent.includes(lead.matchReason));
+    assert.match(preview.textContent, /未启用模型/);
+    assert.notEqual(message, opening);
+    assert.ok(message.includes(lead.sourceNoteTitle));
+    assert.match(message, /想学.*差评.*AI.*归类.*详情页/);
+    assert.match(message, /选品.*在售商品？$/);
+    return message;
   };
   const expectBlocked = async reason => {
     const before = resolves;
@@ -1016,15 +1036,19 @@ test("XHS single DM draft rechecks the workflow and fills the editor without a s
     assert.equal(scripting.executeScript.mock.callCount(), 0);
     assert.equal(editor.textContent, "");
   };
-  await rehearse();
+  // A signed custom template stays intact. A release change invalidates that preview.
+  assert.equal(await rehearse(), pack.payload.copy.templates[0]);
+  pack = await signedPack(privateKey, "1.2.0", 2, 2, FLOW_ID, [opening]);
+  await expectBlocked(/远程规则已变化/);
+  await contextualPreview();
   offline = true;
   await expectBlocked(/网络不可用/);
   offline = false;
-  await rehearse();
+  await contextualPreview();
   revoked = true;
   await expectBlocked(/未开通此工作流/);
   revoked = false;
-  await rehearse();
+  await contextualPreview();
   userId = "9002";
   await expectBlocked(/账号已变化/);
 
@@ -1033,8 +1057,7 @@ test("XHS single DM draft rechecks the workflow and fills the editor without a s
     paramsCap = cap;
     editor.textContent = "";
     events.length = 0;
-    await rehearse();
-    const message = preview.querySelector("li p").textContent;
+    const message = await contextualPreview();
     const beforeWrite = resolves;
     draft().click();
     await until(() => !byId("xhs-collect").disabled, "draft completed", 600);
@@ -1046,6 +1069,10 @@ test("XHS single DM draft rechecks the workflow and fills the editor without a s
     assert.equal(active.active, true);
     assert.equal(active.url, url);
     assert.equal(editor.textContent, message);
+    assert.doesNotMatch(editor.textContent, /给钱|高意向|80|联系理由|匹配理由|未启用模型/);
+    for (const internal of [lead.matchReason, lead.painPoint, lead.suggestedAngle]) {
+      assert.equal(editor.textContent.includes(internal), false);
+    }
     assert.deepEqual(events, ["input"]);
     assert.equal(byId("xhs-real-send-toggle").checked, false);
   }
