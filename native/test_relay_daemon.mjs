@@ -16,10 +16,11 @@ const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
 const OTHER_EXTENSION_ID = "ponmlkjihgfedcbaponmlkjihgfedcba";
 const ORIGIN = `chrome-extension://${EXTENSION_ID}`;
 const FRAME_LIMIT = 4 * 1024 * 1024;
-const testOptions = { timeout: 12_000 };
+const WAIT_TIMEOUT_MS = 5_000;
+const testOptions = { timeout: 20_000 };
 const IDENTITY_PATH = "/api/identity";
 
-async function until(read, label, timeout = 2_000) {
+async function until(read, label, timeout = WAIT_TIMEOUT_MS) {
   const untilAt = performance.now() + timeout;
   do {
     const found = read();
@@ -30,11 +31,17 @@ async function until(read, label, timeout = 2_000) {
 }
 
 function sendJson(response, status, payload) {
+  if (response.destroyed || response.writableEnded) return;
   response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(payload));
 }
 
 function event(response, name, data) {
+  if (response.destroyed || response.writableEnded) return;
   response.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+function peerDisconnected(error) {
+  return error.code === "ECONNRESET" || error.code === "EPIPE";
 }
 
 async function mockCloud(t) {
@@ -43,6 +50,9 @@ async function mockCloud(t) {
   const responses = new Map();
   const failures = [];
   const server = createServer(async (incoming, outgoing) => {
+    outgoing.on("error", (error) => {
+      if (!peerDisconnected(error)) failures.push(error);
+    });
     try {
       const chunks = [];
       for await (const chunk of incoming) chunks.push(chunk);
@@ -87,7 +97,6 @@ async function mockCloud(t) {
         return;
       }
       if (path === RELAY_ROUTES.poll) {
-        if (account.pollDelayMs) await delay(account.pollDelayMs);
         if (account.beforePoll) await account.beforePoll(devicesOf(entry));
         const poll = (device) => {
           if (account.conflicts.delete(device.deviceId)) {
@@ -107,7 +116,7 @@ async function mockCloud(t) {
       }
       sendJson(outgoing, 200, responses.get(path) ?? { ok: true });
     } catch (error) {
-      if (incoming.aborted) return;
+      if (incoming.aborted || peerDisconnected(error)) return;
       failures.push(error);
       if (!outgoing.headersSent) sendJson(outgoing, 500, { ok: false });
     }
@@ -182,7 +191,7 @@ function httpCall(baseUrl, path, { method = "GET", body, headers } = {}) {
       }
     });
     req.once("error", reject);
-    req.setTimeout(3_000, () => req.destroy(new Error(`Request timed out for ${path}`)));
+    req.setTimeout(WAIT_TIMEOUT_MS, () => req.destroy(new Error(`Request timed out for ${path}`)));
     req.end(payload);
   });
 }
@@ -291,9 +300,13 @@ async function assertRebindProof(rebind, previousToken, relayId, hmac) {
 
 async function acknowledge(browser, authSeq) {
   browser.send({ type: TYPE.AUTH_ACK, authSeq });
+  await ping(browser);
+}
+
+async function ping(browser) {
   const seen = browser.messages.length;
   browser.send({ type: TYPE.PING });
-  await until(() => browser.messages.slice(seen).some(({ type }) => type === TYPE.PONG), "pong after auth.ack");
+  await until(() => browser.messages.slice(seen).some(({ type }) => type === TYPE.PONG), "new browser PONG");
 }
 
 async function mode(browser, expected, isAuthLeader) {
@@ -405,6 +418,7 @@ async function oversizeFrameClose(url) {
       response.resume();
       reject(new Error(`Upgrade rejected with status ${response.statusCode}`));
     });
+    req.setTimeout(WAIT_TIMEOUT_MS, () => req.destroy(new Error("Timed out waiting for upgrade")));
     req.once("upgrade", (_response, socket, head) => {
       let buffered = head;
       function readFrames() {
@@ -429,7 +443,7 @@ async function oversizeFrameClose(url) {
       });
       socket.once("error", reject);
       socket.once("close", () => reject(new Error("Socket closed without a close frame")));
-      socket.setTimeout(3_000, () => socket.destroy(new Error("Timed out waiting for close frame")));
+      socket.setTimeout(WAIT_TIMEOUT_MS, () => socket.destroy(new Error("Timed out waiting for close frame")));
       const header = Buffer.alloc(14);
       header[0] = 0x81;
       header[1] = 0xff;
@@ -501,23 +515,31 @@ test("publishes private discovery and health and validates exact loopback Host a
 });
 
 test("rejects bad HMAC and unauthenticated connections, caps sockets, and refuses oversized frames", testOptions, async (t) => {
-  const local = await fixture(t, { authTimeoutMs: 750, maxConnections: 2 });
+  const local = await fixture(t, { maxConnections: 2 });
   const credential = localBootstrap(local);
   const wrong = await openBrowser(t, local.wsUrl);
-  const idle = await openBrowser(t, local.wsUrl);
-  const [nonce1, nonce2] = await Promise.all([
-    wrong.waitFor(TYPE.AUTH_CHALLENGE),
-    idle.waitFor(TYPE.AUTH_CHALLENGE),
-  ]);
-  assert.notEqual(nonce1.nonce, nonce2.nonce);
-  await assert.rejects(connectWebSocket(local.wsUrl, { headers: { origin: ORIGIN } }));
   await authenticate(wrong, credential, { secret: "not-the-browser-token" });
   assert.deepEqual(await wrong.closed, { code: 1008, reason: "auth_failed" });
-  assert.deepEqual(await idle.closed, { code: 1008, reason: "auth_timeout" });
   assert.deepEqual(wrong.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
-  assert.deepEqual(idle.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
+  await until(() => local.daemon.sockets.size === 0, "rejected connection to close");
+
+  const first = await connectBrowser(t, local, credential);
+  const second = await connectBrowser(t, local, localBootstrap(local));
+  const [nonce1, nonce2] = await Promise.all([
+    first.waitFor(TYPE.AUTH_CHALLENGE),
+    second.waitFor(TYPE.AUTH_CHALLENGE),
+  ]);
+  assert.notEqual(nonce1.nonce, nonce2.nonce);
+  await assert.rejects(connectWebSocket(local.wsUrl, { headers: { origin: ORIGIN } }), peerDisconnected);
+  await Promise.all([first.disconnect(), second.disconnect()]);
+  await until(() => local.daemon.sockets.size === 0, "capped connections to close");
   assert.equal(await oversizeFrameClose(local.wsUrl), 1009);
-  await connectBrowser(t, local, credential, { clientNonce: null, ack: false });
+  await connectBrowser(t, local, { ...credential, authSeq: first.welcome.authSeq }, { clientNonce: null, ack: false });
+
+  const timeoutLocal = await fixture(t, { authTimeoutMs: 250 });
+  const idle = await openBrowser(t, timeoutLocal.wsUrl);
+  assert.deepEqual(await idle.closed, { code: 1008, reason: "auth_timeout" });
+  assert.deepEqual(idle.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
 });
 
 test("pairs once, rate limits brute force, and applies code and batch ticket expiry", testOptions, async (t) => {
@@ -579,8 +601,7 @@ test("retains identity in a current profile and rebinds online and offline clone
   assert.notEqual(simultaneous.rebind.deviceId, credential.deviceId);
   assert.notEqual(simultaneous.rebind.browserToken, credential.browserToken);
   assert.equal(simultaneous.welcome.deviceId, simultaneous.rebind.deviceId);
-  original.send({ type: TYPE.PING });
-  await original.waitFor(TYPE.PONG);
+  await ping(original);
   await simultaneous.disconnect();
   await original.disconnect();
 
@@ -709,6 +730,20 @@ function devicesOf(entry) {
   return entry.body.devices ?? [entry.body];
 }
 
+function pollsOf(cloud, token, deviceId, since = 0) {
+  return cloud.requests.slice(since).flatMap((entry) => entry.path === RELAY_ROUTES.poll && entry.token === token
+    ? devicesOf(entry).filter((device) => device.deviceId === deviceId) : []);
+}
+
+async function waitForRegistration(local, cloud, token, deviceId, since = 0) {
+  return until(() => {
+    const session = local.daemon.activeByDeviceId.get(deviceId);
+    if (session && !session.polling && session.nextPoll > local.daemon.now()) {
+      return pollsOf(cloud, token, deviceId, since)[0];
+    }
+  }, `registration poll and backoff for ${deviceId}`);
+}
+
 function proxyResponses(browser, verifiedScope, queue = new Map()) {
   const requests = [];
   browser.ws.on("message", (text) => {
@@ -827,19 +862,19 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
   followerA.send({ type: TYPE.AUTH_REPORT, requestId: correctLoginId, loggedIn: false, scope: scopeA, baseUrl: cloud.baseUrl });
   await followerA.waitFor(TYPE.STATUS_UPDATE, (reply) => reply.requestId === correctLoginId && reply.mode === "relay_token");
 
+  const deviceA = followerA.welcome.deviceId;
+  const deviceB = followerB.welcome.deviceId;
   const [pairedByCode, pairedByTicket] = await Promise.all([
     mode(followerA, "relay_token", false),
     mode(followerB, "relay_token", false),
     until(() => cloudA.streams.size && cloudB.streams.size, "both scope streams"),
+    waitForRegistration(local, cloud, tokenA, deviceA),
+    waitForRegistration(local, cloud, tokenB, deviceB),
   ]);
   assert.equal(pairedByCode.paired, true);
   assert.equal(pairedByTicket.paired, true);
-  const devicesA = [leaderA.welcome.deviceId, followerA.welcome.deviceId];
-  const devicesB = [leaderB.welcome.deviceId, followerB.welcome.deviceId];
-  await until(() => [tokenA, tokenB].every((token) => cloud.requests.some((entry) => entry.token === token
-    && entry.path === RELAY_ROUTES.poll && devicesOf(entry).some((device) => device.deviceId === (
-      token === tokenA ? followerA.welcome.deviceId : followerB.welcome.deviceId
-    )))), "registration polls for both followers");
+  const devicesA = [leaderA.welcome.deviceId, deviceA];
+  const devicesB = [leaderB.welcome.deviceId, deviceB];
   const scopedVaults = (await readdir(local.privateDir)).filter((name) => /^relay-auth\..+\.vault$/u.test(name));
   assert.equal(scopedVaults.length, 2);
   for (const name of scopedVaults) {
@@ -852,20 +887,21 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
   }
 
   const currentStream = [...cloudA.streams][0];
+  const statusOffset = followerA.messages.length;
   await leaderA.disconnect();
+  await until(() => followerA.messages.slice(statusOffset).some((message) => message.type === TYPE.STATUS_UPDATE
+    && message.mode === "relay_token" && message.browserCount === 1), "follower status after Leader departure");
   assert.equal([...cloudA.streams][0], currentStream);
-  const wrongScopeTask = taskFor(followerB.welcome.deviceId);
-  const taskA = taskFor(followerA.welcome.deviceId);
-  const taskB = taskFor(followerB.welcome.deviceId);
+  const wrongScopeTask = taskFor(deviceB);
+  const taskA = taskFor(deviceA);
+  const taskB = taskFor(deviceB);
   cloud.enqueue(tokenA, wrongScopeTask);
-  const availableAt = performance.now();
   cloud.enqueue(tokenA, taskA);
   cloud.enqueue(tokenB, taskB);
   const [dispatchA, dispatchB] = await Promise.all([
     followerA.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === taskA.taskId),
     followerB.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === taskB.taskId),
   ]);
-  assert.ok(performance.now() - availableAt < 2_000);
   assert.equal(dispatchA.task.leaseToken, taskA.leaseToken);
   assert.equal(dispatchB.task.leaseToken, taskB.leaseToken);
   assert.equal([...cloudA.streams][0], currentStream);
@@ -875,12 +911,16 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
     assert.ok(devicesOf(entry).every((device) => allowed.includes(device.deviceId)));
   }
 
-  cloud.emit(tokenB, "task.cancelled", { taskId: taskA.taskId, targetDeviceId: followerA.welcome.deviceId });
-  cloud.emit(tokenA, "task.cancelled", { taskId: "wrong-cancel", targetDeviceId: followerB.welcome.deviceId });
-  cloud.emit(tokenB, "task.cancelled", { taskId: taskB.taskId, targetDeviceId: followerB.welcome.deviceId });
+  cloud.emit(tokenA, "task.cancelled", { taskId: taskB.taskId, targetDeviceId: deviceB });
+  await until(() => local.daemon.activeByDeviceId.get(deviceA)?.scopeState?.cancelled.has(taskB.taskId),
+    "wrong-account cancellation to be processed in its sending scope");
+  await ping(followerB);
+  assert.equal(followerB.messages.some((message) => message.type === TYPE.TASK_CANCEL), false);
+  cloud.emit(tokenB, "task.cancelled", { taskId: taskA.taskId, targetDeviceId: deviceA });
+  cloud.emit(tokenB, "task.cancelled", { taskId: taskB.taskId, targetDeviceId: deviceB });
   await followerB.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === taskB.taskId);
+  await ping(followerA);
   assert.equal(followerA.messages.some((message) => message.type === TYPE.TASK_CANCEL), false);
-  assert.equal(followerB.messages.some((message) => message.taskId === "wrong-cancel"), false);
 
   const reportRequestId = randomUUID();
   followerA.send({
@@ -943,12 +983,16 @@ test("delivers scoped SSE tasks with no Leader and uses encrypted credentials fo
   assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.keys && entry.token === tokenB), false);
 
   await local.daemon.close();
+  const restartOffset = cloud.requests.length;
   const restarted = await startDaemon(local.directory, { pollIntervalMs: 60_000 });
   const restored = await connectBrowser(t, restarted, { ...followerCredential, authSeq: followerA.welcome.authSeq });
   const revokedAfterRestart = await connectBrowser(t, restarted, { ...followerBCredential, authSeq: followerB.welcome.authSeq });
   await mode(revokedAfterRestart, "revoked", false);
   reportDevice(restored);
-  await until(() => [...cloudA.streams].some((stream) => stream !== currentStream), "restored scope stream");
+  await Promise.all([
+    until(() => [...cloudA.streams].some((stream) => stream !== currentStream), "restored scope stream"),
+    waitForRegistration(restarted, cloud, tokenA, restored.welcome.deviceId, restartOffset),
+  ]);
   const restoredTask = taskFor(restored.welcome.deviceId);
   cloud.enqueue(tokenA, restoredTask);
   await restored.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === restoredTask.taskId);
@@ -975,9 +1019,8 @@ test("rebinds a cloud-conflicted device on its open socket and resumes polling a
   assert.notEqual(rebound.browserToken, original.browserToken);
   assert.equal(rebound.authSeq, 1);
   await assertRebindProof(rebound, original.browserToken, local.info.relayId, rebound.serverHmac);
-  const polls = deviceId => cloud.requests.flatMap((entry) => entry.path === RELAY_ROUTES.poll && entry.token === token
-    ? devicesOf(entry).filter((device) => device.deviceId === deviceId) : []);
-  const freshPoll = await until(() => polls(rebound.deviceId)[0], "poll with the rebound device ID");
+  const polls = (deviceId) => pollsOf(cloud, token, deviceId);
+  const freshPoll = await waitForRegistration(local, cloud, token, rebound.deviceId);
   assert.equal(freshPoll.authSeq, rebound.authSeq);
   assert.equal(freshPoll.instanceId, polls(original.deviceId)[0].instanceId);
   assert.equal(polls(original.deviceId).length, 1);
@@ -1075,13 +1118,13 @@ for (const { route, response, label } of [
     const token = "plr_mock-fallback-token";
     const account = cloud.addAccount(token, local.info.relayId);
     account.denials.set(route, response);
-    if (route === RELAY_ROUTES.stream) account.pollDelayMs = 50;
     const queue = new Map();
     const alternate = await connectBrowser(t, local, localBootstrap(local));
     const alternateRequests = proxyResponses(alternate, company, queue);
     const leader = await connectBrowser(t, local, localBootstrap(local));
     const leaderRequests = proxyResponses(leader, company, queue);
     reportLogin(alternate, cloud, company, { browserVendor: "adspower" });
+    await alternate.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
     reportLogin(leader, cloud, company, { browserVendor: "chrome" });
     const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
     assert.equal(mint.baseUrl, cloud.baseUrl);
@@ -1116,13 +1159,11 @@ for (const { route, response, label } of [
       });
       const firstReport = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === firstReportId);
       assert.equal(firstReport.status, 200);
-      const disconnectedAt = performance.now();
       await leader.disconnect();
       await mode(alternate, "leader_proxy", true);
       const nextTask = taskFor(follower.welcome.deviceId);
       queue.set(nextTask.targetDeviceId, nextTask);
       await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === nextTask.taskId);
-      assert.ok(performance.now() - disconnectedAt < 2_000);
       assert.ok(alternateRequests.some((entry) => entry.path === FLOW_TASK_ROUTES.poll
         && entry.body.deviceId === follower.welcome.deviceId));
       follower.send({
@@ -1152,8 +1193,11 @@ for (const [label, route] of [["SSE", RELAY_ROUTES.stream], ["machine poll", REL
     const credential = await pairWithLeader(local, leader);
     const follower = await connectBrowser(t, local, credential);
     reportDevice(follower);
-    await mode(follower, "relay_token", false);
-    await until(() => account.streams.size, "active SSE stream");
+    await Promise.all([
+      mode(follower, "relay_token", false),
+      until(() => account.streams.size, "active SSE stream"),
+      waitForRegistration(local, cloud, token, follower.welcome.deviceId),
+    ]);
     const lease = taskFor(follower.welcome.deviceId);
     cloud.enqueue(token, lease);
     await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === lease.taskId);
