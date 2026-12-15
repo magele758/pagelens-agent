@@ -606,7 +606,9 @@ export function createAgentHomeAdapter(opts = {}) {
         callbackEnv.PAGELENS_TASK_ID = String(callbackAuth.taskId || req.pagelensTaskId);
       }
       if (callbackAuth.socketPath) {
-        callbackEnv.PAGELENS_BRIDGE_SOCKET = String(callbackAuth.socketPath);
+        const socketPath = String(callbackAuth.socketPath);
+        callbackEnv.PAGELENS_SOCKET = socketPath;
+        callbackEnv.PAGELENS_BRIDGE_SOCKET = socketPath;
       }
       if (callbackAuth.correlationId) {
         callbackEnv.PAGELENS_CORRELATION_ID = String(callbackAuth.correlationId);

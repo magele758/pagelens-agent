@@ -355,7 +355,7 @@ export function createOpcZoomAdapter(opts = {}) {
     };
   }
 
-  async function runOpcCli(args, { stdinText, callTimeoutMs = timeoutMs } = {}) {
+  async function runOpcCli(args, { stdinText, callTimeoutMs = timeoutMs, envOverlay } = {}) {
     const dynamicUrl = resolveDynamicEndpoint();
     const bin = resolveCliBin();
     if (!bin) {
@@ -376,7 +376,10 @@ export function createOpcZoomAdapter(opts = {}) {
 
     try {
       const { stdout } = await execFileAsync(execFileImpl, bin, args, {
-        env: buildExecEnv(dynamicUrl),
+        env: {
+          ...buildExecEnv(dynamicUrl),
+          ...(envOverlay && typeof envOverlay === "object" ? envOverlay : {}),
+        },
         timeout: callTimeoutMs,
         ...(stdinText !== undefined ? { input: stdinText } : {}),
       });
@@ -711,7 +714,24 @@ export function createOpcZoomAdapter(opts = {}) {
     if (req.folder) args.push("--folder", String(req.folder));
     if (req.stage) args.push("--stage", String(req.stage));
 
-    const res = await runOpcCli(args);
+    const callbackAuth = req.callbackAuth || req.callback || null;
+    const envOverlay = {};
+    if (callbackAuth && typeof callbackAuth === "object") {
+      if (callbackAuth.token) envOverlay.PAGELENS_TOKEN = String(callbackAuth.token);
+      if (callbackAuth.taskId || req.pagelensTaskId) {
+        envOverlay.PAGELENS_TASK_ID = String(callbackAuth.taskId || req.pagelensTaskId);
+      }
+      if (callbackAuth.socketPath) {
+        const socketPath = String(callbackAuth.socketPath);
+        envOverlay.PAGELENS_SOCKET = socketPath;
+        envOverlay.PAGELENS_BRIDGE_SOCKET = socketPath;
+      }
+      if (callbackAuth.correlationId) {
+        envOverlay.PAGELENS_CORRELATION_ID = String(callbackAuth.correlationId);
+      }
+    }
+
+    const res = await runOpcCli(args, { envOverlay });
     return toTaskView(res, {
       pagelensTaskId: String(req.pagelensTaskId || taskKey),
       title: req.title || deriveShortTitle(goal),

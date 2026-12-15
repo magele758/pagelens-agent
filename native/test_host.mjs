@@ -6,11 +6,13 @@ import { fileURLToPath } from "node:url";
 import {
   DEFAULT_TIMEOUT_MS,
   HOST_NAME,
+  bootstrapRelay,
   encodeMessage,
   execCommand,
   handleFs,
   handleRequest,
   isUnderAgentRoot,
+  parseCallerExtensionId,
   safeJoinRoot,
   tryReadMessage,
 } from "./pagelens-host.mjs";
@@ -163,6 +165,86 @@ try {
   assert(isUnderAgentRoot(tmp) === true, "tmp is under agent roots");
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });
+}
+
+const callerId = "abcdefghijklmnopabcdefghijklmnop";
+assert(parseCallerExtensionId(["node", "host.mjs", `chrome-extension://${callerId}/`]) === callerId, "caller origin");
+assert(parseCallerExtensionId(["node", "host.mjs", `chrome-extension://${callerId}`]) === callerId, "caller origin without slash");
+assert(parseCallerExtensionId(["node", "host.mjs", "chrome-extension://not-an-id/"]) === "", "reject non a-p origin");
+
+const relayHome = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-relay-"));
+try {
+  const spoofed = await handleRequest({ op: "relay.bootstrap", extensionId: callerId });
+  assert(spoofed.ok === false && /可信/.test(spoofed.error), "body extension id is not trusted: " + spoofed.error);
+
+  const discovery = path.join(relayHome, "relay.json");
+  let spawns = 0;
+  let unrefed = false;
+  const daemonPathSuffix = `${path.sep}relay-daemon.mjs`;
+  const started = await bootstrapRelay(
+    { extensionId: "b".repeat(32), deviceId: "pl-dev", baseUrl: "https://example.test", scope: { tenantId: "t" } },
+    {
+      callerExtensionId: callerId,
+      privateDir: relayHome,
+      timeoutMs: 2000,
+      sleep: async () => {
+        fs.writeFileSync(discovery, JSON.stringify({
+          port: 47821,
+          pid: process.pid,
+          relayId: "plr_host_test",
+          machineId: "plm-test",
+        }));
+      },
+      isAlive: async (record) => record?.relayId === "plr_host_test",
+      spawnImpl(exe, args, opts) {
+        spawns += 1;
+        assert(exe === process.execPath, "spawn uses process.execPath");
+        assert(Array.isArray(args) && args.length === 1 && args[0].endsWith(daemonPathSuffix), "spawn daemon path");
+        assert(opts?.detached === true && opts.stdio === "ignore", "detached stdio ignore");
+        return { unref() { unrefed = true; } };
+      },
+      async requestControl(action, body, ctx) {
+        assert(action === "bootstrap", action);
+        assert(body.extensionId === callerId, "control uses the native caller id");
+        assert(body.deviceId === "pl-dev" && body.baseUrl === "https://example.test", "optional bootstrap fields");
+        assert(ctx.privateDir === relayHome, "private dir");
+        return {
+          ok: true,
+          port: 47821,
+          relayId: "plr_host_test",
+          machineId: "plm-test",
+          browserToken: "plt_browser",
+          deviceId: "pl-dev",
+          authSeq: 1,
+        };
+      },
+    },
+  );
+  assert(started.ok === true, JSON.stringify(started));
+  assert(started.port === 47821 && started.relayId === "plr_host_test" && started.machineId === "plm-test", "bootstrap identity");
+  assert(started.browserToken === "plt_browser" && started.authSeq === 1, "browser token");
+  assert(spawns === 1 && unrefed, "daemon spawned once and unref'd");
+
+  let respawns = 0;
+  const again = await bootstrapRelay(
+    { deviceId: "pl-2" },
+    {
+      callerExtensionId: callerId,
+      privateDir: relayHome,
+      isAlive: async () => true,
+      spawnImpl() {
+        respawns += 1;
+        return { unref() {} };
+      },
+      requestControl: async (_action, body) => {
+        assert(body.extensionId === callerId, "second call still uses caller id");
+        return { ok: true, port: 47821, relayId: "plr_host_test", machineId: "plm-test", browserToken: "plt_2" };
+      },
+    },
+  );
+  assert(again.ok && again.browserToken === "plt_2" && respawns === 0, "live daemon is not spawned again");
+} finally {
+  fs.rmSync(relayHome, { recursive: true, force: true });
 }
 
 console.log("PASS native-host");
