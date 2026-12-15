@@ -10,11 +10,9 @@ import {
   collectXhsHotTopics,
   reanalyzeXhsReport,
   runXhsLeadDiscovery,
-  runXhsOutreach,
   suggestXhsKeywords,
 } from "../runtime.js";
 import { XHS_ORIGIN, XHS_EXPLORE_URL, buildSearchUrl } from "../routes.js";
-import { XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
 import { createOriginPacer } from "../../../lib/agent/origin-pacer.js";
 
 let passed = 0;
@@ -24,8 +22,6 @@ async function test(name, fn) {
   console.log(`ok - ${name}`);
 }
 
-const NOON = new Date(2026, 5, 15, 12, 0, 0).getTime();
-const NIGHT = new Date(2026, 5, 15, 23, 10, 0).getTime();
 const allowHost = async () => "";
 const LOGIN = { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" };
 const CAPTCHA = { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或人机校验" };
@@ -108,7 +104,6 @@ function comment(userId, nickname, text) {
  *   explore: { notes, hotTopics },
  *   search: { [keyword]: { notes, scrolls: [[...每轮新增笔记]], risk, hotTopics } },
  *   details: { [noteId]: detail | { risk } },
- *   outreach: (args, state) => result,
  * }
  */
 function createWorld(world = {}) {
@@ -240,8 +235,6 @@ function createWorld(world = {}) {
           }
         } else if (func.name === "readXhsNoteDetailAndComments") {
           result = detailPayload(arg);
-        } else if (func.name === "executeXhsOutreachAction") {
-          result = world.outreach ? world.outreach(arg, state) : { ok: true, sent: arg.mode === "send", verified: arg.mode === "send", prefilled: true, riskSignal: null, warnings: [] };
         } else {
           throw new Error(`unexpected func ${func.name}`);
         }
@@ -556,221 +549,6 @@ await test("runXhsLeadDiscovery: 无权限时不访问页面", async () => {
   assert.equal(state.created.length + state.updated.length, 0);
 });
 
-/* ---------- 触达 ---------- */
-
-const LEADS = [
-  { userId: "userAAAA1", nickname: "小王", role: "commenter", sourceNoteId: "n1", sourceNoteUrl: `${XHS_ORIGIN}/explore/n1?xsec_token=TOKn1`, sourceNoteTitle: "护肤好物", commentExcerpt: "请问这个多少钱？", matchedTopic: "护肤", profileUrl: `${XHS_ORIGIN}/user/profile/userAAAA1`, intentScore: 80, tier: "high" },
-  { userId: "userCCCC3", nickname: "小张", role: "commenter", sourceNoteId: "n3", sourceNoteUrl: `${XHS_ORIGIN}/explore/n3?xsec_token=TOKn3`, sourceNoteTitle: "第二屏爆款", commentExcerpt: "有同款吗", matchedTopic: "护肤", profileUrl: `${XHS_ORIGIN}/user/profile/userCCCC3`, intentScore: 60, tier: "medium" },
-];
-const LIVE = { realSendEnabled: true, executionMode: "live_send", tier: "conservative", channel: "comment_reply" };
-
-function noWrites(state) {
-  assert.equal(state.created.length, 0);
-  assert.equal(state.updated.length, 0);
-  assert.equal(state.scripts.length, 0);
-}
-
-await test("runXhsOutreach: 默认配置只演练，0 次标签/脚本写入，不消耗配额", async () => {
-  const { opts, state } = harness({});
-  const storage = chromeStorage();
-  const receipt = await runXhsOutreach({ ...opts, leads: LEADS, storage, now: () => NOON, pacer: spyPacer() });
-  assert.equal(receipt.mode, "dry_run");
-  assert.equal(receipt.executed, false);
-  assert.equal(receipt.realSendEnabled, false);
-  assert.equal(receipt.results.length, 2);
-  assert.ok(receipt.results.every(r => r.status === "dry_run_ready" && r.message));
-  assert.equal(receipt.summary.dryRunReady, 2);
-  noWrites(state);
-  assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY], undefined, "演练不写台账");
-  assert.equal(receipt.quotaBefore.daily.used, 0);
-});
-
-await test("runXhsOutreach: 关闭开关时即使 confirmLiveSend/executionMode=live_send 仍只演练", async () => {
-  const { opts, state } = harness({});
-  const receipt = await runXhsOutreach({ ...opts, leads: LEADS, config: { realSendEnabled: false, executionMode: "live_send" }, confirmLiveSend: true, storage: chromeStorage(), now: () => NOON });
-  assert.equal(receipt.mode, "dry_run");
-  assert.equal(receipt.executed, false);
-  noWrites(state);
-  const explicit = await runXhsOutreach({ ...opts, leads: LEADS, config: { realSendEnabled: true, executionMode: "dry_run" }, confirmLiveSend: true, storage: chromeStorage(), now: () => NOON });
-  assert.equal(explicit.mode, "dry_run");
-  noWrites(state);
-});
-
-await test("runXhsOutreach: 开启开关但未二次确认直接拒绝", async () => {
-  const { opts, state } = harness({});
-  const storage = chromeStorage();
-  for (const mode of ["live_send", "prefill_only"]) {
-    await assert.rejects(
-      () => runXhsOutreach({ ...opts, leads: LEADS, config: { ...LIVE, executionMode: mode }, storage, now: () => NOON }),
-      /二次确认/,
-    );
-    await assert.rejects(
-      () => runXhsOutreach({ ...opts, leads: LEADS, config: { ...LIVE, executionMode: mode }, confirmLiveSend: "yes", storage, now: () => NOON }),
-      /二次确认/,
-    );
-  }
-  noWrites(state);
-  assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY], undefined);
-});
-
-await test("runXhsOutreach: 夜间静默/配额已满时拦截，不执行发送", async () => {
-  const { opts, state } = harness({});
-  const night = await runXhsOutreach({ ...opts, leads: LEADS, config: LIVE, confirmLiveSend: true, storage: chromeStorage(), now: () => NIGHT });
-  assert.equal(night.ok, false);
-  assert.equal(night.blocked, true);
-  assert.match(night.blockedAllReason, /夜间/);
-  noWrites(state);
-});
-
-await test("runXhsOutreach: prefill_only 受控预填，不写台账", async () => {
-  const { opts, state, sleeps } = harness({ url: `${XHS_ORIGIN}/explore` });
-  const storage = chromeStorage();
-  const receipt = await runXhsOutreach({ ...opts, leads: LEADS, config: { ...LIVE, executionMode: "prefill_only" }, confirmLiveSend: true, storage, now: () => NOON, pacer: spyPacer() });
-  assert.equal(receipt.executed, true);
-  assert.equal(receipt.mode, "prefill_only");
-  assert.deepEqual(receipt.results.map(r => r.status), ["prefilled", "prefilled"]);
-  const actions = state.scripts.filter(s => s.name === "executeXhsOutreachAction");
-  assert.equal(actions.length, 2);
-  assert.ok(actions.every(a => a.arg.mode === "prefill_only" && a.arg.message));
-  assert.equal(actions[0].arg.targetNickname, "小王");
-  assert.equal(actions[0].arg.expectedUrl.includes("xsec_token=TOKn1"), true);
-  assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY], undefined);
-  assert.ok(sleeps.some(ms => ms >= 1000), "按 delaySec 拟人等待");
-  assert.equal(state.maxInFlight, 1);
-});
-
-await test("runXhsOutreach: live_send 发送成功后持久化台账并扣减配额", async () => {
-  const { opts, state } = harness({ url: `${XHS_ORIGIN}/explore` });
-  const storage = chromeStorage();
-  const pacer = spyPacer();
-  const receipt = await runXhsOutreach({ ...opts, leads: LEADS, config: LIVE, confirmLiveSend: true, storage, now: () => NOON, pacer });
-  assert.equal(receipt.ok, true);
-  assert.deepEqual(receipt.results.map(r => r.status), ["sent", "sent"]);
-  const actions = state.scripts.filter(s => s.name === "executeXhsOutreachAction");
-  assert.ok(actions.every(a => a.arg.mode === "send"));
-  const ledger = storage.bag[XHS_OUTREACH_LEDGER_KEY];
-  assert.equal(ledger.entries.length, 2);
-  assert.ok(ledger.entries.every(e => e.status === "sent" && e.mode === "live_send" && e.channel === "comment_reply"));
-  assert.ok(ledger.reachedUsers.userAAAA1.cooldownUntil > NOON);
-
-  // 再次运行：配额已扣减，且用户处于冷却期，不再发送
-  const scriptsBefore = state.scripts.length;
-  const again = await runXhsOutreach({ ...opts, leads: LEADS, config: LIVE, confirmLiveSend: true, storage, now: () => NOON + 60_000, pacer });
-  assert.equal(again.quotaBefore.daily.used, 2);
-  assert.equal(again.ok, false);
-  assert.equal(again.blocked, true);
-  assert.equal(again.results.every(r => r.status === "skipped_cooldown"), true);
-  assert.equal(state.scripts.length, scriptsBefore);
-});
-
-await test("runXhsOutreach: 只回写已核实的发送，CRM 失败不覆盖回执且排队批次不重发", async () => {
-  const { opts, state } = harness({});
-  const storage = chromeStorage();
-  const calls = [];
-  const run = (config) => runXhsOutreach({
-    ...opts, storage, leads: [LEADS[0]], config, confirmLiveSend: true, now: () => NOON,
-    onVerifiedSend: async (data) => {
-      await Promise.resolve();
-      calls.push(data);
-      throw new Error("CRM offline");
-    },
-  });
-  await run({ ...LIVE, executionMode: "dry_run" });
-  await run({ ...LIVE, executionMode: "prefill_only" });
-  assert.equal(calls.length, 0);
-  const dm = { ...LIVE, channel: "dm" };
-  const [sent, retry] = await Promise.all([run(dm), run(dm)]);
-  assert.deepEqual(calls, [{ lead: LEADS[0], channel: "dm", at: NOON }]);
-  assert.equal(sent.summary.sent, 1);
-  assert.equal(sent.ok, true);
-  assert.match(sent.warnings[0], /CRM/);
-  assert.equal(retry.blocked, true);
-  const actions = state.scripts.filter(s => s.name === "executeXhsOutreachAction" && s.arg.mode === "send");
-  assert.equal(actions.length, 1);
-  assert.equal(actions[0].arg.targetUserId, LEADS[0].userId);
-  assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY].entries.length, 1);
-});
-
-await test("runXhsOutreach: 只有点击、无回读或丢失回执时停批、冷却，不记成功或触发 CRM", async () => {
-  for (const outreach of [
-    () => ({ ok: true, sent: true }),
-    () => ({ ok: false, sent: false, pending: true }),
-    () => ({ ok: false, sent: false, pending: true, riskSignal: { kind: "throttle" } }),
-    () => { throw new Error("document closed"); },
-  ]) {
-    const { opts, state } = harness({ outreach });
-    const storage = chromeStorage();
-    let calls = 0;
-    const request = {
-      ...opts, storage, leads: LEADS, config: LIVE, confirmLiveSend: true, now: () => NOON,
-      onVerifiedSend: () => { calls += 1; },
-    };
-    const result = await runXhsOutreach(request);
-    assert.equal(result.ok, false);
-    assert.equal(result.summary.sent, 0);
-    assert.equal(result.summary.halted, 2);
-    assert.match(result.error, /待核实/);
-    assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY].entries[0].status, "pending");
-    const again = await runXhsOutreach({ ...request, leads: [LEADS[0]] });
-    assert.equal(again.quotaBefore.daily.used, 0);
-    assert.equal(again.results[0].status, "skipped_cooldown");
-    assert.equal(calls, 0);
-    assert.equal(state.scripts.filter(s => s.name === "executeXhsOutreachAction").length, 1);
-  }
-});
-
-await test("runXhsOutreach: 实发已核实后即使台账写入失败也保留发送结果且只通知一次", async () => {
-  const { opts } = harness({});
-  const storage = chromeStorage();
-  storage.set = async () => { throw new Error("storage full"); };
-  const calls = [];
-  const result = await runXhsOutreach({
-    ...opts, storage, leads: LEADS, config: LIVE, confirmLiveSend: true, now: () => NOON,
-    onVerifiedSend: (event) => calls.push(event),
-  });
-  assert.equal(result.ok, false);
-  assert.equal(result.summary.sent, 1);
-  assert.equal(result.summary.halted, 1);
-  assert.match(result.warnings[0], /台账/);
-  assert.deepEqual(calls, [{ lead: LEADS[0], channel: "comment_reply", at: NOON }]);
-});
-
-await test("runXhsOutreach: 风控信号立即熔断停机，后续条目不执行", async () => {
-  const { opts, state } = harness({
-    url: `${XHS_ORIGIN}/explore`,
-    outreach: () => ({ ok: false, sent: false, prefilled: true, riskSignal: { kind: "throttle", code: "XHS_THROTTLE", reason: "出现访问频繁、限流或发送失败提示" }, error: "出现访问频繁、限流或发送失败提示" }),
-  });
-  const storage = chromeStorage();
-  const pacer = spyPacer();
-  const receipt = await runXhsOutreach({ ...opts, leads: LEADS, config: LIVE, confirmLiveSend: true, storage, now: () => NOON, pacer });
-  assert.equal(receipt.ok, false);
-  assert.equal(receipt.riskSignal.kind, "throttle");
-  assert.deepEqual(receipt.results.map(r => r.status), ["halted", "halted"]);
-  assert.equal(state.scripts.filter(s => s.name === "executeXhsOutreachAction").length, 1);
-  assert.deepEqual(pacer.calls.signals.map(s => s[1].kind), ["throttle"]);
-  assert.equal(storage.bag[XHS_OUTREACH_LEDGER_KEY], undefined, "未发送成功不扣配额");
-});
-
-await test("runXhsOutreach: live 中止与权限拒绝", async () => {
-  const ctrl = new AbortController();
-  const a = harness({ url: `${XHS_ORIGIN}/explore` });
-  let n = 0;
-  await assert.rejects(
-    () => runXhsOutreach({
-      ...a.opts, pacer: spyPacer(), leads: LEADS, config: LIVE, confirmLiveSend: true, storage: chromeStorage(), now: () => NOON, signal: ctrl.signal,
-      sleep: async (ms, signal) => { n += 1; if (n === 1) ctrl.abort(); signal?.throwIfAborted(); },
-    }),
-    (e) => e.name === "AbortError",
-  );
-  assert.equal(a.state.scripts.filter(s => s.name === "executeXhsOutreachAction").length, 1);
-
-  const b = harness({}, { requireHost: async () => "未授予" });
-  const receipt = await runXhsOutreach({ ...b.opts, leads: LEADS, config: LIVE, confirmLiveSend: true, storage: chromeStorage(), now: () => NOON });
-  assert.equal(receipt.ok, false);
-  assert.equal(receipt.executed, false);
-  noWrites(b.state);
-});
-
 await test("runXhsLeadDiscovery: 详情评论晚于正文到达时持续等待不漏采", async () => {
   let detailReads = 0;
   const { opts } = harness({
@@ -911,8 +689,8 @@ await test("runXhsLeadDiscovery: 模型初筛跳过无关笔记，深析写入�
     return JSON.stringify({
       noteInsights: [{ noteId: "n1", relevanceScore: 86, category: "需求", summary: "评论在问价格和链接", worthReading: true }],
       leads: [
-        { leadKey: "userAAAA1", qualified: true, fitScore: 93, tier: "high", buyerStage: "比较", painPoint: "不会选", matchReason: "直接询价", recommendedChannel: "comment_reply", suggestedAngle: "可以先看成分再决定" },
-        { leadKey: "userDDDD4", qualified: false, fitScore: 9, tier: "irrelevant", buyerStage: "", painPoint: "", matchReason: "和目标无关", recommendedChannel: "skip", suggestedAngle: "加微信私聊" },
+        { leadKey: "userAAAA1", qualified: true, fitScore: 93, tier: "high", buyerStage: "比较", painPoint: "不会选", matchReason: "直接询价", suggestedAngle: "关注成分筛选需求" },
+        { leadKey: "userDDDD4", qualified: false, fitScore: 9, tier: "irrelevant", buyerStage: "", painPoint: "", matchReason: "和目标无关", suggestedAngle: "加微信私聊" },
       ],
       marketInsight: { overview: "购买问句集中在价格和链接", topPainPoints: ["不会选"], recommendedKeywords: ["温和护肤"] },
     });
@@ -933,7 +711,7 @@ await test("runXhsLeadDiscovery: 模型初筛跳过无关笔记，深析写入�
   assert.equal(buyer.tier, "high");
   assert.equal(buyer.intentScore, 93);
   assert.equal(buyer.scoreSource, "ai");
-  assert.equal(buyer.suggestedAngle, "可以先看成分再决定");
+  assert.equal(buyer.suggestedAngle, "关注成分筛选需求");
   const noise = report.leads.find(lead => lead.userId === "userDDDD4");
   assert.equal(noise.tier, "irrelevant");
   assert.equal(noise.suggestedAngle, "");
@@ -1001,7 +779,7 @@ await test("reanalyzeXhsReport 与关键词建议不访问标签页", async () =
       storage,
       complete: async () => JSON.stringify({
         noteInsights: [{ noteId: "n1", relevanceScore: 77, category: "需求", summary: "有询价", worthReading: true }],
-        leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", recommendedChannel: "comment_reply", suggestedAngle: "可以先对比两款" }],
+        leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", suggestedAngle: "关注价格差异" }],
         marketInsight: { overview: "价格敏感", topPainPoints: ["价格"], recommendedKeywords: ["平价防晒"] },
       }),
     });
@@ -1126,7 +904,7 @@ await test("runXhsLeadDiscovery: autoUploadCrm 上传带标签线索并回写同
   assert.equal(calls[0].deviceId, "dev-1");
   assert.equal(calls[0].resolveIdentity, false);
   assert.equal(calls[0].settings, settings);
-  assert.ok(calls[0].ledger);
+  assert.equal(Object.hasOwn(calls[0], "ledger"), false);
   const uploaded = calls[0].report.leads.find(lead => lead.userId === "userAAAA1");
   assert.ok(uploaded.tags.includes("企业客户"));
   assert.ok(uploaded.tags.includes("护肤"));
@@ -1279,7 +1057,7 @@ await test("reanalyzeXhsReport 保留分类标签并重算线索标签", async (
     storage,
     complete: async () => JSON.stringify({
       noteInsights: [{ noteId: "n1", relevanceScore: 77, category: "需求", summary: "有询价", worthReading: true }],
-      leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", recommendedChannel: "comment_reply", suggestedAngle: "对比" }],
+      leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", suggestedAngle: "关注价格差异" }],
       marketInsight: { overview: "价格敏感", topPainPoints: ["价格"], recommendedKeywords: ["平价防晒"] },
     }),
   });
@@ -1314,7 +1092,7 @@ await test("runXhsLeadDiscovery 在 autoUploadCrm 被中断时抛出 AbortError 
         criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
         complete: async () => JSON.stringify({
           noteInsights: [{ noteId: "n1", relevanceScore: 88, category: "痛点", summary: "有购买意向", worthReading: true }],
-          leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 93, tier: "high", buyerStage: "决策", painPoint: "敏感肌", matchReason: "询价", recommendedChannel: "comment_reply", suggestedAngle: "推荐" }],
+          leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 93, tier: "high", buyerStage: "决策", painPoint: "敏感肌", matchReason: "询价", suggestedAngle: "关注敏感肌适用性" }],
           marketInsight: { overview: "需求明确", topPainPoints: ["敏感肌"], recommendedKeywords: ["敏感肌"] },
         }),
         onProgress: (event) => progress.push(event),

@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
-import { DEFAULT_MESSAGE_TEMPLATES, recordOutreachAttempt, createEmptyLedger, XHS_OUTREACH_LEDGER_KEY } from "../outreach-policy.js";
-import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY, runXhsOutreach } from "../runtime.js";
+import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
@@ -58,9 +57,6 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
     downloadText: (...args) => downloads.push(args),
     onBack: () => { back += 1; },
     loadReport: async () => null,
-    loadLedger: async () => recordOutreachAttempt(createEmptyLedger(), {
-      userId: "author12", channel: "comment_reply", mode: "live_send", status: "sent",
-    }),
     collectTopics: async request => {
       assert.deepEqual(request.tab, tab);
       return { ok: true, hotTopics: [{ topic: "独立开发", count: 5 }] };
@@ -81,7 +77,6 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
   assert.equal(byId("min-comments").valueAsNumber, 3);
   assert.equal(byId("max-notes").valueAsNumber, 8);
   assert.equal(byId("include-authors").checked, true);
-  assert.match(byId("quota-status").textContent, /小时 4\/5 · 今日 14\/15/u);
 
   change("keywords", "AI工具，效率神器", "input");
   byId("fetch-topics").click();
@@ -98,7 +93,7 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
   assert.equal(sort, "hot");
   assert.deepEqual(criteria, { minLikes: 50, minComments: 3, maxNotes: 8, includeAuthors: true, intentKeywords: ["请问", "价格"] });
   assert.match(byId("summary").textContent, /扫描 11 篇 · 入选 2 篇/u);
-  assert.match(byId("lead-list").textContent, /阿晨.*作者.*中意向 · 48 分.*冷却中/u);
+  assert.match(byId("lead-list").textContent, /阿晨.*作者.*中意向 · 48 分/u);
   assert.match(byId("lead-list").textContent, /请问哪里买.*命中意向词/u);
   const note = byId("lead-note-0");
   assert.equal(note.href, aiNote);
@@ -137,113 +132,31 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
   assert.equal(back, 1);
 });
 
-test("restores the last report and the default dry run calls the real planner without browser access or ledger writes", async t => {
-  const { byId, change } = mount(t);
-  const fail = () => assert.fail("dry run must never use the browser or write the ledger");
-  globalThis.chrome = {
-    get tabs() { return fail(); },
-    get scripting() { return fail(); },
-  };
-  let requestedReport = false;
+test("restores the last report offline with discovery and CRM controls", async t => {
+  const { byId } = mount(t);
+  const getTargetTab = t.mock.fn();
+  const downloadText = t.mock.fn();
   const storage = {
-    async get(key) {
-      if (key === XHS_LAST_REPORT_KEY) {
-        requestedReport = true;
-        return { [key]: report };
-      }
-      if (key === XHS_MARKETING_GOAL_KEY || key === XHS_CRM_BASE_URL_KEY || key === XHS_CRM_PREFS_KEY) return {};
-      assert.equal(key, XHS_OUTREACH_LEDGER_KEY);
-      return { [key]: createEmptyLedger() };
-    },
-    set: fail,
+    get: t.mock.fn(async key => key === XHS_LAST_REPORT_KEY ? { [key]: report } : {}),
+    set: t.mock.fn(),
   };
-  const open = bindXiaohongshuLeadPanel({ getTargetTab: fail, storage, isAgentBusy: () => true });
+  const open = bindXiaohongshuLeadPanel({ getTargetTab, downloadText, storage, isAgentBusy: () => true });
+
   await open();
-  assert.ok(requestedReport);
+
   assert.match(byId("lead-list").textContent, /高意向 · 82 分/u);
-  assert.equal(byId("real-send-toggle").checked, false);
-  assert.equal(byId("live-confirm").checked, false);
-  assert.equal(byId("live-warning").hidden, true);
-  assert.match(byId("dry-run-hint").textContent, /不会向小红书发送任何真实消息/u);
-  assert.equal(byId("run-outreach").textContent, "演练生成安全发送计划");
-  assert.equal(byId("templates").value, DEFAULT_MESSAGE_TEMPLATES.join("\n"));
-  byId("lead-select-0").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /演练计划 · 可触达 1 条/u));
-  assert.match(byId("outreach-preview").textContent, /小乐.*AI 工具清单.*AI工具/u);
-  assert.match(byId("quota-status").textContent, /小时 5\/5/u);
-
-  change("policy-tier", "pro");
-  change("channel", "dm");
-  assert.match(byId("policy-summary").textContent, /私信 6 人\/小时 · 20 人\/日/u);
-  assert.match(byId("quota-status").textContent, /小时 6\/6 · 今日 20\/20/u);
-});
-
-test("blocks sensitive templates, requires per-run confirmation, and resets real send on reopen", async t => {
-  const { byId, change } = mount(t);
-  const requests = [];
-  const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab,
-    loadReport: async () => report,
-    loadLedger: async () => createEmptyLedger(),
-    runOutreach: async request => {
-      requests.push(request);
-      const { executionMode } = request.config;
-      return {
-        ok: true,
-        mode: executionMode,
-        summary: executionMode === "live_send" ? { sent: 1 } : { prefilled: 1 },
-        results: [],
-      };
-    },
-  });
-  await open();
-  byId("lead-select-0").click();
-  for (const text of ["可以加微信", "加 VX 聊", "号码 13812345678", "访问 https://example.com/"]) {
-    change("templates", text, "input");
-    assert.equal(byId("safety-check").hasAttribute("data-error"), true);
-    assert.equal(byId("templates").getAttribute("aria-invalid"), "true");
-    assert.equal(byId("run-outreach").disabled, true);
-    byId("run-outreach").click();
+  byId("export-json").click();
+  assert.equal(downloadText.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(downloadText.mock.calls[0].arguments[1]), report);
+  assert.equal(byId("upload-crm").disabled, false);
+  for (const id of ["run-outreach", "fill-dm-draft", "real-send-toggle", "outreach-preview", "quota-status"]) {
+    assert.equal(byId(id), null, id);
   }
-  assert.deepEqual(requests, []);
-  change("templates", "你好 {nickname}，可以在这里聊聊。", "input");
-  assert.equal(byId("safety-check").hasAttribute("data-error"), false);
-
-  byId("real-send-toggle").click();
-  assert.equal(byId("live-warning").hidden, false);
-  assert.equal(byId("dry-run-hint").hidden, true);
-  assert.equal(byId("run-outreach").textContent, "按频控执行触达");
-  assert.equal(byId("run-outreach").disabled, true);
-  byId("run-outreach").click();
-  assert.deepEqual(requests, []);
-  byId("live-confirm").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预填回执/u));
-  assert.equal(requests[0].config.executionMode, "prefill_only");
-  assert.equal(requests[0].confirmLiveSend, true);
-  assert.equal(byId("live-confirm").checked, false);
-
-  change("exec-mode", "live_send");
-  byId("live-confirm").click();
-  change("channel", "dm");
-  assert.equal(byId("live-confirm").checked, false);
-  byId("run-outreach").click();
-  assert.equal(requests.length, 1);
-  byId("live-confirm").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /发送回执 · 已发送 1 条/u));
-  assert.deepEqual(requests[1].tab, tab);
-  assert.equal(requests[1].config.realSendEnabled, true);
-  assert.equal(requests[1].config.executionMode, "live_send");
-  assert.equal(requests[1].confirmLiveSend, true);
-  assert.deepEqual(requests[1].leads.map(lead => lead.userId), ["high1234"]);
-  byId("close").click();
-  await open();
-  assert.equal(byId("real-send-toggle").checked, false);
-  assert.equal(byId("live-confirm").checked, false);
-  assert.equal(byId("exec-mode").value, "prefill_only");
-  assert.equal(byId("outreach-preview").hidden, true);
+  const storageKeys = storage.get.mock.calls.map(call => call.arguments[0]);
+  assert.ok(storageKeys.includes(XHS_LAST_REPORT_KEY));
+  assert.ok(!storageKeys.includes("pagelens.xhs.outreachLedger.v1"));
+  assert.equal(storage.set.mock.callCount(), 0);
+  assert.equal(getTargetTab.mock.callCount(), 0);
 });
 
 test("stopping a collection aborts it and presents its partial report", async t => {
@@ -252,7 +165,6 @@ test("stopping a collection aborts it and presents its partial report", async t 
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     discoverLeads: request => {
       signal = request.signal;
       return new Promise((resolve, reject) => {
@@ -275,31 +187,10 @@ test("stopping a collection aborts it and presents its partial report", async t 
   assert.equal(byId("collect").disabled, false);
 });
 
-test("single-lead dry run displays initial zero-second wait hint", async t => {
-  const { byId } = mount(t);
-  const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab,
-    loadReport: async () => report,
-    loadLedger: async () => createEmptyLedger(),
-    runOutreach: async () => ({
-      ok: true,
-      mode: "dry_run",
-      summary: { dryRunReady: 1, skipped: 0 },
-      plan: { items: [{ lead: report.leads[0] }] },
-      results: [{ index: 0, userId: "high1234", status: "dry_run_ready", delaySec: 0, message: "你好 小乐" }],
-    }),
-  });
-  await open();
-  await t.waitFor(() => assert.ok(byId("lead-select-0")));
-  byId("lead-select-0").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预计等待 0 秒（首条）/u));
-});
-
 const aiLeads = [
   {
     userId: "ai-high1", nickname: "小米", role: "commenter", tier: "high", intentScore: 90, aiAnalyzed: true,
-    buyerStage: "比价阶段", painPoint: "投放成本高", matchReason: "正在比较获客工具", suggestedAngle: "可以分享我们的试用经验",
+    buyerStage: "比价阶段", painPoint: "投放成本高", matchReason: "正在比较获客工具", suggestedAngle: "了解不同方案的试用成本",
     commentExcerpt: "有没有靠谱的获客工具", intentKeywords: ["获客"],
   },
   { userId: "ai-watch", nickname: "路人乙", role: "commenter", tier: "watch", intentScore: 5, aiAnalyzed: true, intentKeywords: [] },
@@ -329,7 +220,7 @@ test("restores and persists the marketing goal, wires pacing / model toggle / se
   const requests = [];
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab, storage, getSettings: () => settings,
-    loadReport: async () => null, loadLedger: async () => createEmptyLedger(),
+    loadReport: async () => null,
     discoverLeads: async request => { requests.push(request); return report; },
   });
   await open();
@@ -362,7 +253,7 @@ test("falls back to the saved report goal and tolerates goal storage write failu
   const { byId } = mount(t);
   const requests = [];
   const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab, loadReport: async () => aiReport, loadLedger: async () => createEmptyLedger(),
+    getTargetTab: async () => tab, loadReport: async () => aiReport,
     loadGoal: async () => "", saveGoal: async () => { throw new Error("quota"); },
     discoverLeads: async request => { requests.push(request); return report; },
   });
@@ -381,7 +272,7 @@ test("AI keyword suggestions work offline while the agent is busy and become hin
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: () => assert.fail("suggestions must not touch the page"),
     isAgentBusy: () => true, getSettings: () => ({ s: 1 }),
-    loadReport: async () => null, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "",
     suggestKeywords: async request => {
       calls.push(request);
       return { ok: true, keywords: [{ keyword: "获客工具", intent: "比价", rationale: "买家会搜索工具名" }, { keyword: "私域运营" }] };
@@ -410,7 +301,7 @@ test("AI keyword suggestions work offline while the agent is busy and become hin
 test("AI keyword suggestion failures are shown as errors", async t => {
   const { byId } = mount(t);
   const open = bindXiaohongshuLeadPanel({
-    loadReport: async () => null, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "",
     suggestKeywords: async () => ({ ok: false, keywords: [], error: "未配置文本模型" }),
   });
   await open();
@@ -422,7 +313,7 @@ test("AI keyword suggestion failures are shown as errors", async t => {
 test("shows the AI market summary, AI lead insight, and switches qualified / irrelevant filters", async t => {
   const { byId, change } = mount(t);
   const open = bindXiaohongshuLeadPanel({
-    loadReport: async () => aiReport, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    loadReport: async () => aiReport, loadGoal: async () => "", saveGoal: async () => "",
   });
   await open();
   assert.equal(byId("ai-summary").hidden, false);
@@ -439,7 +330,7 @@ test("shows the AI market summary, AI lead insight, and switches qualified / irr
   assert.match(first.textContent, /小米.*高意向 · 90 分.*AI 精准.*比价阶段/u);
   assert.match(first.textContent, /痛点　投放成本高/u);
   assert.match(first.textContent, /匹配理由　正在比较获客工具/u);
-  assert.match(first.textContent, /建议切入　可以分享我们的试用经验/u);
+  assert.match(first.textContent, /建议切入　了解不同方案的试用成本/u);
   assert.equal(first.querySelector(".xhs-ai-badge")?.textContent, "AI 精准");
   assert.match(byId("summary").textContent, /潜在用户 2 位.*已排除无关 1 位/su);
 
@@ -454,7 +345,7 @@ test("shows the AI market summary, AI lead insight, and switches qualified / irr
 test("heuristic reports without irrelevant leads default to the all filter and hide the AI summary", async t => {
   const { byId } = mount(t);
   const open = bindXiaohongshuLeadPanel({
-    loadReport: async () => report, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    loadReport: async () => report, loadGoal: async () => "", saveGoal: async () => "",
   });
   await open();
   assert.equal(byId("intent-filter").value, "all");
@@ -472,7 +363,7 @@ test("reanalyze runs offline even when the agent is busy and refreshes the repor
     getTargetTab: () => assert.fail("reanalyze must never touch Chrome tabs"),
     isAgentBusy: () => assert.fail("reanalyze must not check agent busy"),
     getSettings: () => settings,
-    loadReport: async () => report, loadLedger: async () => createEmptyLedger(), loadGoal: async () => "旧目标", saveGoal: async () => "",
+    loadReport: async () => report, loadGoal: async () => "旧目标", saveGoal: async () => "",
     reanalyzeReport: async request => {
       calls.push(request);
       request.onProgress({ batch: 1, batches: 2 });
@@ -501,7 +392,7 @@ test("reanalyze is disabled without a report and stays stoppable", async t => {
   const gate = new Promise(resolve => { release = resolve; });
   const open = bindXiaohongshuLeadPanel({
     loadReport: async () => { await gate; return report; },
-    loadLedger: async () => createEmptyLedger(), loadGoal: async () => "", saveGoal: async () => "",
+    loadGoal: async () => "", saveGoal: async () => "",
     reanalyzeReport: request => new Promise((_, reject) => {
       ({ signal } = request);
       signal.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
@@ -539,7 +430,6 @@ function bindCrmPanel(extra = {}) {
     source,
     open: bindXiaohongshuLeadPanel({
       loadReport: async () => source,
-      loadLedger: async () => createEmptyLedger(),
       loadGoal: async () => "",
       saveGoal: async () => "",
       getCrmGatewayStatus: async () => null,
@@ -760,7 +650,6 @@ test("disables CRM upload when no lead is valuable", async t => {
         { userId: "cold", nickname: "冷线索", tier: "watch", intentScore: 0 },
       ],
     }),
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     uploadToCrm: async request => { uploads.push(request); return { ok: false, code: "no_valuable_leads" }; },
@@ -914,7 +803,6 @@ test("persists and restores CRM classification tags, checkbox prefs, and falls b
   const open = bindXiaohongshuLeadPanel({
     storage,
     loadReport: async () => cloneReport({ ...report, categoryTags: ["旧标签"] }),
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
@@ -958,7 +846,6 @@ test("fills classification tags from keywords, deduplicates, persists prefs, and
   const open = bindXiaohongshuLeadPanel({
     storage,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
   });
@@ -1012,6 +899,7 @@ test("manual CRM upload passes categoryTags and autoTagKeywords, persists prefs,
   await t.waitFor(() => assert.equal(uploads.length, 1));
   assert.deepEqual(uploads[0].categoryTags, ["AI工具", "独立开发"]);
   assert.equal(uploads[0].autoTagKeywords, false);
+  assert.equal(Object.hasOwn(uploads[0], "ledger"), false);
   await t.waitFor(() => assert.match(byId("status").textContent, /已上传 2 位用户到 CRM（新增 2 · 更新 0），标签：AI工具、独立开发/u));
   assert.deepEqual(storage.data[XHS_CRM_PREFS_KEY], {
     categoryTags: ["AI工具", "独立开发"],
@@ -1036,7 +924,6 @@ test("auto-upload toggle prechecks permission, persists state, runs end-to-end c
     getSettings: () => settings,
     storage,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     getCrmGatewayStatus: async () => ({ baseUrl: "http://127.0.0.1:8811", locked: false }),
@@ -1094,6 +981,7 @@ test("auto-upload toggle prechecks permission, persists state, runs end-to-end c
   assert.equal(uploadRequests[0].autoTagKeywords, true);
   assert.equal(uploadRequests[0].baseUrl, "http://127.0.0.1:8811");
   assert.equal(uploadRequests[0].resolveIdentity, true);
+  assert.equal(Object.hasOwn(uploadRequests[0], "ledger"), false);
   assert.match(byId("status").textContent, /采集完成，识别 3 位潜在用户。.*已上传 2 位用户到 CRM（新增 2 · 更新 0）.*标签：AI工具、热点选题/u);
   assert.equal(byId("status").hasAttribute("data-error"), false);
   assert.equal(storage.data[XHS_LAST_REPORT_KEY].leads[0].crmLeadId, "crm-auto-0");
@@ -1108,7 +996,6 @@ test("auto-upload does not duplicate CRM upload when runtime already attached cr
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
@@ -1155,7 +1042,6 @@ test("auto-upload failure preserves collected leads and marks error status while
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
@@ -1188,7 +1074,6 @@ test("missing CRM URL reveals CRM config both on auto-upload toggle and on colle
     getTargetTab: async () => tab,
     storage,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     discoverLeads: async () => cloneReport({ ok: true, scannedNotes: 2, qualifiedNotes: 1, leads: [crmLeads[0]], warnings: [] }),
@@ -1237,7 +1122,6 @@ test("renders up to 3 classification .xhs-tag-badge pills per lead row with tags
   ];
   const open = bindXiaohongshuLeadPanel({
     loadReport: async () => ({ ok: true, scannedNotes: 4, qualifiedNotes: 2, leads: taggedLeads, warnings: [] }),
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
   });
@@ -1274,7 +1158,6 @@ test("collection with auto CRM upload reports one sanitized run_ok", async t => 
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
@@ -1331,7 +1214,6 @@ test("auto-upload CRM failure reports run_fail with requestId and shows it once 
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
@@ -1431,30 +1313,31 @@ test("does not duplicate a requestId the uploader already wrote into the CRM err
   assert.equal(byId("status").textContent.includes("（请求号 req-already）（请求号 req-already）"), false);
 });
 
-test("pre-flight remote denial does not emit duplicate run_fail reports", async t => {
+test("remote denial prevents collection and leaves telemetry to the preflight check", async t => {
   const { byId } = mount(t);
   const reports = [];
-  let discovered = 0;
+  const getTargetTab = t.mock.fn(async () => tab);
+  const discoverLeads = t.mock.fn(async () => report);
+  const prepareRemoteFlow = t.mock.fn(async () => ({
+    allowed: false, code: "verify_fail", message: "远程规则校验失败，已停止本次操作。",
+  }));
   const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab,
+    getTargetTab,
     loadReport: async () => report,
-    loadLedger: async () => createEmptyLedger(),
-    loadGoal: async () => "",
-    saveGoal: async () => "",
-    prepareRemoteFlow: async () => ({ allowed: false, code: "verify_fail", message: "远程规则校验失败，已停止本次操作。" }),
+    prepareRemoteFlow,
     reportRemoteEvent(event, info) { reports.push({ event, ...info }); },
-    discoverLeads: async () => { discovered += 1; return report; },
+    discoverLeads,
   });
   await open();
   byId("collect").click();
   await t.waitFor(() => assert.match(byId("status").textContent, /远程规则校验失败/u));
-  assert.equal(discovered, 0);
-
-  byId("lead-select-0").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("status").textContent, /远程规则校验失败/u));
   await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(prepareRemoteFlow.mock.calls.map(call => call.arguments), [[{ requireWrite: false }]]);
+  assert.equal(getTargetTab.mock.callCount(), 0);
+  assert.equal(discoverLeads.mock.callCount(), 0);
   assert.equal(reports.length, 0);
+  assert.equal(byId("status").hasAttribute("data-error"), true);
+  assert.match(byId("lead-list").textContent, /小乐/u);
 });
 
 test("a thrown collection emits one run_fail and an abort emits one run_ok", async t => {
@@ -1464,7 +1347,6 @@ test("a thrown collection emits one run_fail and an abort emits one run_ok", asy
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => null,
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     reportRemoteEvent(event, info) { reports.push({ event, ...info }); },
@@ -1503,7 +1385,6 @@ test("closing the panel dialog while collection or CRM upload finishes still emi
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab,
     loadReport: async () => cloneReport(report),
-    loadLedger: async () => createEmptyLedger(),
     loadGoal: async () => "",
     saveGoal: async () => "",
     loadCrmBaseUrl: async () => "http://127.0.0.1:8811",
@@ -1549,66 +1430,52 @@ function outcomeReport() {
   return value;
 }
 
-test("only verified live events on the selected imported lead sync, with a durable CRM-only retry", async t => {
-  const { byId, change } = mount(t);
+test("retains a failed contact sync across reopen and retries the original CRM event", async t => {
+  const { byId } = mount(t);
   let saved = outcomeReport();
-  const requests = [];
+  const getTargetTab = t.mock.fn();
+  const confirmContact = t.mock.fn(() => true);
   const attempts = [];
-  const at = 1797214400789;
   const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab,
-    loadReport: async () => structuredClone(saved), saveReport: async r => { saved = structuredClone(r); },
-    loadLedger: async () => createEmptyLedger(), loadCrmBaseUrl: async () => outcomeBase,
+    getTargetTab, confirmContact,
+    loadReport: async () => structuredClone(saved),
+    saveReport: async value => { saved = structuredClone(value); },
+    loadCrmBaseUrl: async () => outcomeBase,
     ensureCrmPermission: async () => ({ ok: true }),
-    syncCrmOutcome: async request => {
-      attempts.push(request);
-      return { ok: attempts.length > 1 };
-    },
-    runOutreach: async request => {
-      requests.push(request);
-      const mode = request.config.executionMode;
-      if (mode === "live_send") {
-        const lead = request.leads[0];
-        await request.onVerifiedSend({ lead: { ...lead, userId: "another" }, channel: "dm", at });
-        await request.onVerifiedSend({ lead, channel: "comment_reply", at });
-        try { await request.onVerifiedSend({ lead, channel: "dm", at }); } catch { /* 模拟运行层捕获回写失败 */ }
-      }
-      return { ok: true, mode, summary: { sent: Number(mode === "live_send") }, results: [] };
+    syncCrmOutcome: async ({ outcome, lead }) => {
+      attempts.push({ outcome, lead, pending: saved.leads[0].crmPendingOutcomes });
+      return attempts.length === 1 ? { ok: false, error: "CRM 不可用" } : { ok: true };
     },
   });
   await open();
-  byId("lead-select-0").click();
-  change("channel", "dm");
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /演练计划/u));
-  byId("real-send-toggle").click();
-  byId("live-confirm").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预填回执/u));
-  assert.deepEqual(requests.map(r => r.onVerifiedSend), [undefined, undefined]);
-  assert.equal(attempts.length, 0);
-  change("exec-mode", "live_send");
-  byId("live-confirm").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /已发送 1 条/u));
-  const event = { type: "sent", channel: "dm", at };
-  assert.deepEqual(saved.leads[0].crmPendingOutcomes, [event]);
-  assert.equal(attempts.length, 1);
-  assert.deepEqual(attempts[0].lead, { crmBaseUrl: outcomeBase, userId: leads[0].userId, crmLeadId: saved.leads[0].crmLeadId });
-  assert.equal(saved.leads[1].crmLastSentAt, undefined);
+  byId("crm-contact-0").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /CRM 不可用/u));
+
+  const [event] = saved.leads[0].crmPendingOutcomes;
+  assert.equal(event.type, "contact_provided");
+  assert.ok(Number.isFinite(event.at));
+  assert.equal(saved.leads[0].crmContactProvidedAt, undefined);
   byId("close").click();
   await open();
-  assert.match(byId("lead-list").textContent, /已发送 · CRM 待同步/u);
+  assert.match(byId("lead-list").textContent, /已留资 · CRM 待同步/u);
+
   byId("crm-retry-0").click();
-  await t.waitFor(() => assert.match(byId("lead-list").textContent, /已发送 · CRM 已同步/u));
-  assert.equal(requests.length, 3);
-  assert.equal(attempts.length, 2);
-  assert.deepEqual(attempts[1].outcome, event);
-  assert.equal(saved.leads[0].crmLastSentAt, at);
+  await t.waitFor(() => assert.match(byId("lead-list").textContent, /已留资 · CRM 已同步/u));
+
+  const expectedAttempt = {
+    outcome: event,
+    lead: { userId: saved.leads[0].userId, crmLeadId: saved.leads[0].crmLeadId, crmBaseUrl: outcomeBase },
+    pending: [event],
+  };
+  assert.deepEqual(attempts, [expectedAttempt, expectedAttempt]);
+  assert.equal(saved.leads[0].crmContactProvidedAt, event.at);
+  assert.deepEqual(saved.leads[0].crmPendingOutcomes, []);
   assert.equal(byId("crm-retry-0"), null);
+  assert.equal(confirmContact.mock.callCount(), 1);
+  assert.equal(getTargetTab.mock.callCount(), 0);
 });
 
-test("marking a contact requires confirmation, works on previous imports and has no browser or outreach side effects", async t => {
+test("marks contacts on previous imports after confirmation without accessing the browser", async t => {
   const { byId } = mount(t);
   let saved = outcomeReport();
   delete saved.leads[0].crmBaseUrl; // 旧版手动上传回执
@@ -1616,7 +1483,7 @@ test("marking a contact requires confirmation, works on previous imports and has
   const attempts = [];
   const fail = () => assert.fail("no website calls");
   const open = bindXiaohongshuLeadPanel({
-    getTargetTab: fail, runOutreach: fail, loadReport: async () => structuredClone(saved),
+    getTargetTab: fail, loadReport: async () => structuredClone(saved),
     saveReport: async r => { saved = structuredClone(r); }, loadCrmBaseUrl: async () => outcomeBase,
     ensureCrmPermission: async () => ({ ok: true }), confirmContact: name => name === leads[0].nickname && accept,
     syncCrmOutcome: async request => { attempts.push(request); return { ok: true }; },
@@ -1631,7 +1498,6 @@ test("marking a contact requires confirmation, works on previous imports and has
   assert.equal(attempts.length, 1);
   assert.deepEqual(attempts[0].outcome, { type: "contact_provided", at: saved.leads[0].crmContactProvidedAt });
   assert.equal(saved.leads[0].crmBaseUrl, outcomeBase);
-  assert.equal(saved.leads[0].crmLastSentAt, undefined);
   assert.equal(byId("crm-contact-0"), null);
   assert.equal(byId("lead-select-0").checked, false);
 });
@@ -1660,279 +1526,37 @@ test("a changed gateway or rejected host permission retains the original event w
   assert.equal(syncCrmOutcome.mock.callCount(), 0);
 });
 
-test("a denied remote decision replaces a stale draft next to the outreach control", async t => {
+test("legacy sent CRM outcomes never render or block retrying a queued contact_provided confirmation", async t => {
   const { byId } = mount(t);
-  const runOutreach = t.mock.fn();
-  const open = bindXiaohongshuLeadPanel({
-    loadReport: async () => outcomeReport(), runOutreach,
-    prepareRemoteFlow: async () => ({ allowed: false, message: "请重新登录网关。" }),
-  });
-  await open();
-  byId("lead-select-0").click();
-  byId("outreach-preview").textContent = "过期草稿";
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.equal(byId("outreach-preview").textContent, "请重新登录网关。"));
-  assert.equal(byId("outreach-preview").hidden, false);
-  assert.equal(runOutreach.mock.callCount(), 0);
-});
-
-async function draftPanel(t, prepareRemoteFlow) {
-  const { byId, change } = mount(t);
-  const getTargetTab = t.mock.fn(async () => tab);
-  const drafts = [];
-  const open = bindXiaohongshuLeadPanel({
-    prepareRemoteFlow, getTargetTab, loadReport: async () => outcomeReport(),
-    loadLedger: async () => createEmptyLedger(),
-    runOutreach: async request => {
-      if (!request.confirmedDmDraft) return runXhsOutreach(request);
-      drafts.push(request);
-      return {
-        ok: true, mode: "prefill_only", summary: { prefilled: 1, sent: 0 },
-        results: [{ ...request.confirmedDmDraft, status: "prefilled", unchanged: true }],
-      };
-    },
-  });
-  await open();
-  change("channel", "dm");
-  byId("lead-select-0").click();
-  change("templates", "你好 {nickname}，方便交流一下{topic}吗？", "input");
-  const plan = async () => {
-    byId("run-outreach").click();
-    await Promise.resolve(); // 让本地模式的 consultRemote 进入本次演练，避免命中上次回执。
-    await t.waitFor(() => {
-      assert.match(byId("outreach-preview").textContent, /演练计划/u);
-      assert.equal(byId("run-outreach").disabled, false);
-    });
-    return byId("fill-dm-draft");
-  };
-  return { byId, change, open, plan, drafts, getTargetTab };
-}
-
-test("single DM preview confirms one exact draft, never enables send or a CRM callback", async t => {
-  const gate = t.mock.fn(async () => ({ allowed: true, mode: "local" }));
-  const { plan, byId, drafts, getTargetTab } = await draftPanel(t, gate);
-  const button = await plan();
-  assert.equal(button.textContent, "打开私信并填入草稿");
-  assert.equal(getTargetTab.mock.callCount(), 0);
-  button.click();
-  button.click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /保留原文.*未发送/u));
-  assert.deepEqual(gate.mock.calls.map(c => c.arguments[0]), [{ requireWrite: false }, { requireWrite: true }]);
-  assert.equal(byId("real-send-toggle").checked, false);
-  assert.equal(byId("fill-dm-draft"), null);
-  assert.equal(drafts.length, 1);
-  const [req] = drafts;
-  assert.deepEqual(req.confirmedDmDraft, { nickname: "小乐", userId: "high1234", message: "你好 小乐，方便交流一下AI工具吗？" });
-  assert.equal(req.config.executionMode, "dry_run");
-  assert.equal(req.config.realSendEnabled, false);
-  assert.equal(req.confirmLiveSend, undefined);
-  assert.equal(req.onVerifiedSend, undefined);
-});
-
-test("draft action is invalidated on changes, never offered for comments or multiple leads", async t => {
-  const { plan, byId, change, open, getTargetTab } = await draftPanel(t);
-  const old = await plan();
-  byId("lead-select-1").click();
-  assert.equal(byId("fill-dm-draft"), null);
-  assert.equal(await plan(), null);
-  byId("lead-select-0").click();
-  assert.ok(await plan());
-  change("templates", "请问目前遇到了什么问题？", "input");
-  assert.equal(byId("fill-dm-draft"), null);
-  assert.ok(await plan());
-  change("policy-tier", "pro");
-  assert.equal(byId("fill-dm-draft"), null);
-  change("channel", "comment_reply");
-  assert.equal(await plan(), null);
-  change("channel", "dm");
-  const next = await plan();
-  byId("close").click();
-  await open();
-  old.click();
-  next.click();
-  assert.equal(byId("fill-dm-draft"), null);
-  assert.equal(getTargetTab.mock.callCount(), 0);
-});
-
-const dmRelease = {
-  mode: "remote", allowed: true, releaseId: 4, scopeRevision: 2, contentSha256: "a".repeat(64),
-  degradedOffline: false, paramsCap: { allowLiveSend: false, maxPerRun: 5 },
-};
-
-test("draft rechecks a fresh online write grant and unchanged rules before accessing a tab", async t => {
-  let grant;
-  const { plan, byId, getTargetTab, drafts } = await draftPanel(t, async options =>
-    options.requireWrite ? grant : dmRelease);
-  for (const changed of [
-    { allowed: false }, { mode: "local" }, { degradedOffline: true }, { scopeRevision: 3 },
-    { paramsCap: { maxPerRun: 0 } }, { paramsCap: { maxPerRun: 3, max_per_run: -1 } },
-    { paramsCap: { maxPerRun: "1" } }, { contentSha256: "b".repeat(64) }, { releaseId: 5 },
-    { payload: { copy: { templates: ["新话术，需要重新核对。"] } } },
-  ]) {
-    grant = { ...dmRelease, ...changed };
-    (await plan()).click();
-    await t.waitFor(() => assert.equal(byId("status").hasAttribute("data-error"), true));
-    assert.match(byId("outreach-preview").textContent, /未获准|单次额度无效|重新演练/u);
-    assert.equal(getTargetTab.mock.callCount(), 0);
-  }
-  grant = dmRelease;
-  (await plan()).click();
-  await t.waitFor(() => assert.equal(drafts.length, 1));
-  assert.equal(drafts[0].config.maxPerRun, 1);
-  assert.equal(drafts[0].config.realSendEnabled, false);
-});
-
-test("stopping during grant verification cannot open a DM or write a stale draft", async t => {
-  const pending = Promise.withResolvers();
-  const { byId, plan, getTargetTab } = await draftPanel(t, async options => options.requireWrite ? pending.promise : dmRelease);
-  (await plan()).click();
-  assert.equal(byId("stop-outreach").hidden, false);
-  byId("stop-outreach").click();
-  pending.resolve(dmRelease);
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /已停止/u));
-  assert.equal(getTargetTab.mock.callCount(), 0);
-});
-
-test("single DM uses the matching note and current goal once, with separate internal reasoning and public advice", async t => {
-  const { byId, change } = mount(t);
-  const saved = outcomeReport();
-  saved.marketingGoal = "旧的目标";
-  saved.details = [
-    { noteId: "unrelated", content: "其他用户的笔记" },
-    { noteId: "note1234", content: "用三种工具处理同一组商品图" },
+  let saved = outcomeReport();
+  saved.leads[0].crmLastSentAt = 1700000000000;
+  saved.leads[0].crmPendingOutcomes = [
+    { type: "sent", channel: "dm", at: 1700000000001 },
+    { type: "contact_provided", at: 1700000000002 },
   ];
-  Object.assign(saved.leads[0], {
-    aiAnalyzed: true, matchReason: "旧目标的内部评分", suggestedAngle: "从前的推荐",
-  });
-  const goal = "向电商运营推荐星图的批量裁图功能，排除同行";
-  const suggestDmAdvice = t.mock.fn(async () => ({
-    advice: "可以先用星图的批量裁图功能处理同一批图，算算每张图的成本。",
-    question: "你一个月大概要处理多少张图？",
-  }));
-  const writes = [];
+  const attempts = [];
   const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab, loadLedger: async () => createEmptyLedger(),
-    loadReport: async () => saved, suggestDmAdvice,
-    runOutreach: async request => {
-      if (!request.confirmedDmDraft) return runXhsOutreach(request);
-      writes.push(request);
-      return { ok: true, mode: "prefill_only", results: [{ status: "prefilled", message: request.confirmedDmDraft.message }] };
+    loadReport: async () => structuredClone(saved),
+    saveReport: async r => { saved = structuredClone(r); },
+    loadCrmBaseUrl: async () => outcomeBase,
+    ensureCrmPermission: async () => ({ ok: true }),
+    syncCrmOutcome: async request => {
+      attempts.push(request.outcome);
+      if (request.outcome.type !== "contact_provided") {
+        return { ok: false, code: "invalid_outcome", error: "仅支持同步已确认留资的线索。" };
+      }
+      return { ok: true, type: "contact_provided", stage: "new", alreadySynced: false };
     },
   });
   await open();
-  byId("lead-select-0").click();
-  change("channel", "dm");
-  change("marketing-goal", goal, "input");
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
-  const input = suggestDmAdvice.mock.calls[0].arguments[0];
-  assert.equal(input.marketingGoal, goal);
-  assert.equal(input.content, saved.details[1].content);
-  assert.equal(input.excerpt, saved.leads[0].commentExcerpt);
-  for (const key of ["userId", "nickname", "crmLeadId", "sourceNoteUrl", "lead"]) assert.equal(key in input, false);
-  const preview = byId("outreach-preview");
-  assert.match(preview.textContent, /原帖.*AI 工具清单.*留言.*价格.*联系理由.*询价/u);
-  const message = preview.querySelector(".xhs-dm-text").textContent;
-  assert.match(message, /《AI 工具清单》.*价格.*星图.*成本.*多少张图？$/u);
-  assert.doesNotMatch(preview.textContent, /旧目标|从前的推荐|其他用户的笔记|排除同行/u);
-  byId("fill-dm-draft").click();
-  await t.waitFor(() => assert.equal(writes.length, 1));
-  assert.equal(suggestDmAdvice.mock.callCount(), 1);
-  assert.equal(writes[0].confirmedDmDraft.message, message);
-  assert.deepEqual(writes[0].config.templates, [message]);
-  assert.equal(writes[0].config.realSendEnabled, false);
-});
+  assert.doesNotMatch(byId("lead-list").textContent, /已发送/u);
+  assert.match(byId("lead-list").textContent, /已留资 · CRM 待同步/u);
+  assert.ok(byId("crm-retry-0"));
 
-test("author drafts avoid attributing a comment, ignore unsafe text, and invalidate on goal or model changes", async t => {
-  const { byId, change } = mount(t);
-  const saved = outcomeReport();
-  Object.assign(saved.leads[1], { sourceNoteTitle: "电商新手怎么上架", commentExcerpt: "微信联系" });
-  const suggestDmAdvice = t.mock.fn(async () => null);
-  await bindXiaohongshuLeadPanel({
-    loadReport: async () => saved, loadLedger: async () => createEmptyLedger(), suggestDmAdvice,
-  })();
-  change("channel", "dm");
-  byId("lead-select-1").click();
-  const plan = async () => {
-    byId("run-outreach").click();
-    await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
-    return byId("outreach-preview");
-  };
-  const preview = await plan();
-  assert.match(preview.textContent, /读了你写的《电商新手怎么上架》/u);
-  assert.doesNotMatch(preview.textContent, /微信|留言|javascript:/u);
-  assert.equal(preview.querySelector("a"), null);
-  change("marketing-goal", "新目标", "input");
-  assert.equal(byId("fill-dm-draft"), null);
-  await plan();
-  change("use-model", false);
-  assert.equal(byId("fill-dm-draft"), null);
-  await plan();
-  assert.equal(suggestDmAdvice.mock.callCount(), 2);
-  byId("lead-select-1").click();
-  byId("lead-select-2").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.match(preview.textContent, /缺少可引用的原帖/u));
-  assert.equal(byId("fill-dm-draft"), null);
-});
-
-test("switching from Lead A to Lead B after prefill receipt immediately clears Lead A preview and refreshes for Lead B with zero real sends", async t => {
-  const { byId, change } = mount(t);
-  const saved = outcomeReport();
-  Object.assign(saved.leads[0], {
-    sourceNoteTitle: "跨境广告CPC避坑",
-    commentExcerpt: "请问投放广告CPC太高了，这套排查方法多少钱？",
-    aiAnalyzed: true,
-    matchReason: "LeadA专属理由：询价与广告投放",
-  });
-  Object.assign(saved.leads[1], {
-    sourceNoteTitle: "新手多SKU上架流程整理",
-    commentExcerpt: "每次手动整理SKU和主图太慢了，求教上架步骤",
-    aiAnalyzed: true,
-    matchReason: "LeadB专属理由：作者需要多SKU上架提效",
-  });
-  let realSends = 0;
-  let prefillCalls = 0;
-  const open = bindXiaohongshuLeadPanel({
-    getTargetTab: async () => tab,
-    loadReport: async () => saved,
-    loadLedger: async () => createEmptyLedger(),
-    suggestDmAdvice: async ({ title }) => title.includes("广告")
-      ? { advice: "可以先把高点击无转化的词单独拆出来复盘。", question: "目前主要是单次点击偏贵吗？" }
-      : { advice: "可以先拿一个多规格商品把标题和SKU分列整理。", question: "你更耗时的是整理素材还是填表？" },
-    runOutreach: async request => {
-      if (request.config?.realSendEnabled || request.config?.executionMode === "live_send") realSends += 1;
-      if (!request.confirmedDmDraft) return runXhsOutreach(request);
-      prefillCalls += 1;
-      return {
-        ok: true, mode: "prefill_only", summary: { prefilled: 1, sent: 0 },
-        results: [{ ...request.confirmedDmDraft, status: "prefilled", unchanged: false }],
-      };
-    },
-  });
-  await open();
-  change("channel", "dm");
-  byId("lead-select-0").click();
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
-  assert.match(byId("outreach-preview").textContent, /跨境广告CPC避坑.*单次点击偏贵吗/u);
-  byId("fill-dm-draft").click();
-  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预填回执.*草稿已预填至小红书私信，未发送/u));
-  assert.equal(byId("fill-dm-draft"), null);
-
-  // Switching away from Lead A to Lead B must immediately invalidate Lead A's prefill receipt, copy, and reason.
-  byId("lead-select-0").click();
-  assert.equal(byId("outreach-preview").hidden, true);
-  assert.equal(byId("outreach-preview").textContent, "");
-  byId("lead-select-1").click();
-  assert.equal(byId("outreach-preview").hidden, true);
-  assert.doesNotMatch(byId("outreach-preview").textContent, /跨境广告CPC避坑|LeadA专属理由|单次点击偏贵/u);
-
-  byId("run-outreach").click();
-  await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
-  const leadBText = byId("outreach-preview").textContent;
-  assert.match(leadBText, /新手多SKU上架流程整理.*整理素材还是填表/u);
-  assert.doesNotMatch(leadBText, /跨境广告CPC避坑|LeadA专属理由|单次点击偏贵/u);
-  assert.equal(prefillCalls, 1);
-  assert.equal(realSends, 0);
+  byId("crm-retry-0").click();
+  await t.waitFor(() => assert.match(byId("lead-list").textContent, /已留资 · CRM 已同步/u));
+  assert.deepEqual(attempts, [{ type: "contact_provided", at: 1700000000002 }]);
+  assert.equal(saved.leads[0].crmContactProvidedAt, 1700000000002);
+  assert.deepEqual(saved.leads[0].crmPendingOutcomes, []);
+  assert.equal(byId("crm-retry-0"), null);
 });

@@ -4,12 +4,13 @@ import {
   createMarketplaceController,
   createMarketplaceSeed,
   createXhsController,
-  handleXhsDmModelCompletion,
+  handleXhsReadOnlyModelCompletion,
   installOfflineIdbShim,
   serveOfflineTemuTaxonomy,
+  XHS_CRM_BASE_URL_KEY,
   XHS_LAST_REPORT_KEY,
   XHS_MARKETING_GOAL_KEY,
-  XHS_OUTREACH_LEDGER_KEY,
+  XHS_OFFLINE_CRM_ORIGIN,
 } from './offline-marketplace-fixture.js';
 
 const scenario = document.documentElement?.dataset?.bombadilScenario || 'panel';
@@ -96,16 +97,9 @@ function storageArea(area, data) {
     async set(values) {
       const changes = {};
       for (const [key, value] of Object.entries(values)) {
-        if (area === 'local' && xhsCtrl) {
-          if (key === XHS_OUTREACH_LEDGER_KEY) {
-            xhsCtrl.telemetry.ledgerWriteCount += 1;
-            syncFixtureDataset();
-          }
-          if (key === XHS_LAST_REPORT_KEY && Array.isArray(value?.leads) &&
-              value.leads.some(lead => Array.isArray(lead?.crmPendingOutcomes) && lead.crmPendingOutcomes.length)) {
-            xhsCtrl.telemetry.crmOutcomeWriteCount += 1;
-            syncFixtureDataset();
-          }
+        if (area === 'local' && xhsCtrl && key === 'pagelens.xhs.outreachLedger.v1') {
+          xhsCtrl.telemetry.ledgerWriteCount += 1;
+          syncFixtureDataset();
         }
         changes[key] = { oldValue: data[key], newValue: value };
         data[key] = JSON.parse(JSON.stringify(value));
@@ -127,8 +121,30 @@ const local = {
 if (isXhsScenario) {
   xhsCtrl = createXhsController(syncFixtureDataset);
   local[XHS_LAST_REPORT_KEY] = structuredClone(xhsCtrl.xhsSeed.report);
-  local[XHS_OUTREACH_LEDGER_KEY] = structuredClone(xhsCtrl.xhsSeed.ledger);
   local[XHS_MARKETING_GOAL_KEY] = xhsCtrl.xhsSeed.goal;
+  local[XHS_CRM_BASE_URL_KEY] = XHS_OFFLINE_CRM_ORIGIN;
+  if (typeof HTMLAnchorElement !== 'undefined' && typeof HTMLAnchorElement.prototype?.click === 'function') {
+    const originalAnchorClick = HTMLAnchorElement.prototype.click;
+    HTMLAnchorElement.prototype.click = function interceptXhsExportClick() {
+      if (this.hasAttribute('download')) {
+        const filename = String(this.getAttribute('download') || this.download || '').trim();
+        const href = String(this.getAttribute('href') || this.href || '');
+        if (href.startsWith('blob:')) {
+          if (filename === 'xiaohongshu-leads.json') {
+            xhsCtrl.telemetry.exportedJsonCount += 1;
+            syncFixtureDataset();
+            return;
+          }
+          if (filename === 'xiaohongshu-leads.csv') {
+            xhsCtrl.telemetry.exportedCsvCount += 1;
+            syncFixtureDataset();
+            return;
+          }
+        }
+      }
+      return originalAnchorClick.call(this);
+    };
+  }
 }
 if (isMarketplaceScenario) {
   Object.assign(local, createMarketplaceSeed());
@@ -434,6 +450,10 @@ globalThis.fetch = async (url, options = {}) => {
       target.startsWith('/ext/') ||
       /^https?:\/\/127\.0\.0\.1:\d+\/ext\//.test(target);
     if (!isExtensionAsset) {
+      if (xhsCtrl?.handleCrmRequest) {
+        const crmResponse = xhsCtrl.handleCrmRequest(target, options);
+        if (crmResponse) return crmResponse;
+      }
       if (xhsCtrl) {
         xhsCtrl.telemetry.externalFetchCount += 1;
         syncFixtureDataset();
@@ -455,10 +475,10 @@ globalThis.fetch = async (url, options = {}) => {
   const sysText = extractText(messages[0]?.content);
   const { userText, toolMsg, assistantToolMsg } = findLastTurnContext(messages);
 
-  // Offline XHS single-lead DM suggestion completion (non-streaming JSON)
+  // Offline XHS keyword suggestion and lead reanalysis (non-streaming JSON)
   if (!body.stream && isXhsScenario) {
-    const dmResponse = handleXhsDmModelCompletion(sysText, userText);
-    if (dmResponse) return dmResponse;
+    const readOnlyResponse = handleXhsReadOnlyModelCompletion(sysText, userText);
+    if (readOnlyResponse) return readOnlyResponse;
   }
 
   // Guardrail security audit call (non-streaming JSON completion)
