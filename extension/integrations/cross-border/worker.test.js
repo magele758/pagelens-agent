@@ -1002,3 +1002,96 @@ test('an unpaired background workbench cannot claim the queue and an update keep
   await worker.recoverConnection(actualSource, preferred);
   assert.equal(state[configKey].deviceId, config.deviceId);
 });
+
+const productionSource = { ...actualSource, page: new URL('https://allinone.uban360.com/ai-shop-cross-country/') };
+const stagingSource = { ...actualSource, page: new URL('https://10.2.31.12:21006/ai-shop-cross-country/') };
+const savedKey = 'pl.crossBorderWorker.savedWorkbenches';
+
+function switchingFixture() {
+  const devices = new Map();
+  const session = { scope: browserIdentity, devices };
+  const { worker, state } = fixture({
+    readWorkbenchScope: async () => session.scope,
+    temuLogin: accountStore,
+    contentWorkbench: {
+      async register() {},
+      async request(url, options, { source }) {
+        const { origin, pathname } = new URL(url);
+        if (pathname.endsWith('/next')) return json({ task: null });
+        assert.equal(origin, source.page.origin);
+        if (pathname.endsWith('/workbench-pair')) return json({ code: 'test-pair-01' });
+        if (pathname.endsWith('/pair')) {
+          if (session.full) return Response.json({ error: '当前账号已达到插件设备数上限。' }, { status: 409 });
+          const deviceId = String(devices.size + 1);
+          const credential = deviceId.padStart(43, 'a');
+          devices.set(credential, { origin, scope: session.scope });
+          return json({ deviceId, token: credential });
+        }
+        assert.ok(pathname.endsWith('/device-scope'));
+        const record = devices.get(options.body.split('\n')[0]);
+        assert.equal(record.origin, origin, 'token sent to the wrong environment');
+        if (record.status) return new Response(null, { status: record.status });
+        return json({ scope: record.scope });
+      },
+    },
+  });
+  delete state[configKey];
+  const connect = async source => {
+    await worker.managePlatformAccounts({ action: 'connect' }, source);
+    await worker.tick();
+    return state[configKey].deviceId;
+  };
+  return Object.assign(session, { state, worker, connect });
+}
+
+test('switching local, production and staging revalidates each device without allocating duplicates', async () => {
+  const { connect, state, worker, devices } = switchingFixture();
+  assert.equal(await connect(actualSource), '1');
+  delete state[savedKey]; // Installed version only recorded the active connection.
+  assert.equal(await connect(productionSource), '2');
+  await assert.rejects(worker.recoverConnection(actualSource), { code: 'platform-account-pairing' });
+  assert.equal(state[configKey].deviceId, '2');
+  assert.equal(await connect(stagingSource), '3');
+  assert.equal(await connect(actualSource), '1');
+  assert.equal(await connect(productionSource), '2');
+  assert.equal(await connect(actualSource), '1');
+  assert.equal(devices.size, 3);
+  await worker.manage({ type: 'pl.crossBorder.disconnect' });
+  assert.equal(state[savedKey], undefined);
+  assert.equal(state[configKey], undefined);
+});
+
+test('a temporary failure or full device list preserves the active connection, revoked devices can be replaced', async () => {
+  const session = switchingFixture();
+  const { connect, state, devices } = session;
+  await connect(actualSource);
+  const local = devices.get(state[configKey].token);
+  await connect(productionSource);
+  local.status = 503;
+  await assert.rejects(connect(actualSource), { status: 503 });
+  assert.equal(devices.size, 2);
+  assert.equal(state[configKey].deviceId, '2');
+  local.status = 403;
+  session.full = true;
+  await assert.rejects(connect(actualSource), { code: 'platform-account-device-limit' });
+  assert.equal(state[configKey].deviceId, '2');
+  session.full = false;
+  assert.equal(await connect(actualSource), '3');
+  assert.equal(state[savedKey].length, 2);
+});
+
+test('saved workbench connections cannot cross tenants or interrupt pending results', async () => {
+  const session = switchingFixture();
+  const { connect, state, devices } = session;
+  await connect(actualSource);
+  await connect(productionSource);
+  session.scope = { ...browserIdentity, tenantId: '84' };
+  assert.equal(await connect(actualSource), '3');
+  state[journalKey] = { id: 'pending', deviceId: '3' };
+  await assert.rejects(connect(productionSource), { code: 'platform-account-busy' });
+  assert.equal(state[journalKey].id, 'pending');
+  delete state[journalKey];
+  session.scope = browserIdentity;
+  assert.equal(await connect(actualSource), '1');
+  assert.equal(devices.size, 3);
+});
