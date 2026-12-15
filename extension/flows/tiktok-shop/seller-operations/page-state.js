@@ -1,6 +1,6 @@
 // Chrome serializes this function for execution in the seller tab's isolated world.
 export function operateTiktokSellerData({
-  expectedUrl, kind, action = "read", expectedPageKey, expectedShop,
+  expectedUrl, kind, action = "read", expectedPageKey, expectedShop, scrollTop, step, suppressVirtualWarning = false,
 } = {}) {
   const url = new URL(location.href);
   const sellerHost = /^seller(?:-[a-z0-9]+)?\.(?:tiktok|tiktokglobalshop|tiktokshop|tiktokshopglobalselling)\.com$/u;
@@ -26,7 +26,7 @@ export function operateTiktokSellerData({
 
   const textCache = new WeakMap();
   const block = /^(?:ADDRESS|ARTICLE|ASIDE|BLOCKQUOTE|BR|DD|DIV|DL|DT|FIELDSET|FIGCAPTION|FIGURE|FOOTER|FORM|H[1-6]|HEADER|HR|LI|MAIN|NAV|OL|P|PRE|SECTION|TABLE|TD|TH|TR|UL)$/u;
-  function visibleLines(root, omit = null) {
+  function visibleLines(root, omit = null, separator = "") {
     const parts = [];
     function walk(node) {
       if (node.nodeType === 3) {
@@ -34,14 +34,14 @@ export function operateTiktokSellerData({
         return;
       }
       if (node.nodeType !== 1 || /^(?:SCRIPT|STYLE|TEMPLATE|NOSCRIPT|SVG)$/iu.test(node.tagName) ||
-          omit && node.matches(omit) || !visible(node)) return;
+          !visible(node) || (typeof omit === "function" ? omit(node) : omit && node.matches(omit))) return;
       const section = block.test(node.tagName) || node.matches("[role='row'],[role='cell'],[role='gridcell']");
       if (section) parts.push("\n");
       for (const child of node.childNodes) walk(child);
       if (section) parts.push("\n");
     }
     if (root) walk(root);
-    return parts.join("").split(/\n+/u).map(compact).filter(Boolean);
+    return parts.join(separator).split(/\n+/u).map(compact).filter(Boolean);
   }
   function text(node) {
     if (!node) return "";
@@ -68,10 +68,17 @@ export function operateTiktokSellerData({
     return fail("dialog-open", "当前有弹窗遮挡，请关闭弹窗回到列表或报表后重试。");
   }
 
+  const main = query(document, "main,[role='main']")[0] ||
+    query(document, "#app [class*='page-content'],#root [class*='page-content']")[0] || document.body;
+
   function shopName() {
     const navbar = document.querySelector("#navbar");
-    if (!navbar) return null;
+    const outsideMain = node => !node.closest("main,[role='main']") &&
+      (main === document.body || !main?.contains(node));
+    const navbars = navbar ? [navbar] :
+      query(document, "header,[class*='NavBar-' i],nav[class*='ub-container' i]").filter(outsideMain);
     const identity = "[class*='shop-name' i],[class*='seller-name' i],[data-testid*='shop' i]";
+    const shopTrigger = "[class*='ub-trigger' i] [class*='ub-text' i],[class*='ub-trigger' i]";
     const navigation = /^(?:(?:select|switch|search|messages?|notifications?|language|time\s*zone|help|settings|seller center|loading|UTC|GMT)(?:\b|$)|(?:切换|选择)店铺|(?:中文|简体中文|繁體中文|英语|西班牙语|English|Español)(?:\s*[(（].*[）)])?$|搜索|消息|通知|语言|时区|帮助|设置|卖家中心|加载中|[（(](?:UTC|GMT))/iu;
     const nameOf = node => {
       const label = normalized(node.getAttribute("aria-label") || node.getAttribute("title"));
@@ -87,8 +94,9 @@ export function operateTiktokSellerData({
       }
       return name;
     };
-    for (const selector of [identity, "[aria-haspopup]", "button,a,[role='button']", "span,p,strong"]) {
-      const candidates = query(navbar, selector).flatMap(node => {
+    for (const selector of [identity, shopTrigger, "[aria-haspopup]", "button,a,[role='button']", "span,p,strong"]) {
+      const nodes = new Set(navbars.flatMap(root => query(root, selector)));
+      const candidates = [...nodes].filter(node => navbar || outsideMain(node)).flatMap(node => {
         const name = node.closest("[role='menu'],[role='listbox']") ? "" : nameOf(node);
         return name ? [{ node, name }] : [];
       });
@@ -109,8 +117,6 @@ export function operateTiktokSellerData({
     return fail("shop-changed", "当前页面店铺或站点已变化，已停止读取。");
   }
 
-  const main = query(document, "main,[role='main']")[0] ||
-    query(document, "#app [class*='page-content'],#root [class*='page-content']")[0] || document.body;
   if (!main) return fail("loading", "TikTok Shop 正在加载数据。");
   const tableSelector = "table,[role='table'],[role='grid']";
   const widgetSelector = ".p-table,.arco-table";
@@ -124,6 +130,7 @@ export function operateTiktokSellerData({
   const financePrivate = /支付账户|银行卡|银行账号|收款账号|收款人|支付对象|Bank|Account\s*number|Card\s*number|Payment\s*account|Payout\s*account|Payee|Beneficiary|Recipient|IBAN|CLABE|Routing\s*number|Tax\s*ID|\bRFC\b/iu;
   const privateLabel = kind === "orders" ? ordersPrivate : kind === "finance" ? financePrivate : null;
   const operationLabel = /^(?:行选择|勾选|选择|操作|订单操作|操作人|Actions?|Select)$/iu;
+  const valuePart = "(?:[-—–]{1,2}|[+−-]?\\s*(?:(?:MX\\$|US\\$|[$€£¥￥]|MXN|USD|CNY|GBP|EUR)\\s*)?[+−-]?\\s*\\d[\\d,.]*(?:\\s*(?:%|％|元|万|亿|MXN|USD|CNY|GBP|EUR|[KMB]))?)";
   const records = [];
   const warnings = [];
 
@@ -136,7 +143,8 @@ export function operateTiktokSellerData({
     });
     const headerRows = new Set(headers);
     const body = rows.filter(row => !headerRows.has(row) && !row.closest(".p-table-empty,.arco-table-empty") &&
-      !row.querySelector(".p-table-empty,.arco-table-empty"));
+      !row.querySelector(".p-table-empty,.arco-table-empty") &&
+      !row.matches(".core-table-expand-content,.p-table-expand-content,.arco-table-expand-content"));
     return { table, headers, body };
   }
 
@@ -200,10 +208,13 @@ export function operateTiktokSellerData({
       for (let sibling = scope.previousElementSibling; sibling; sibling = sibling.previousElementSibling) {
         if (!visible(sibling)) continue;
         if (sibling.matches(tableSelector + "," + widgetSelector) || sibling.querySelector(tableSelector)) break;
-        const heading = sibling.matches(headingSelector) ? sibling : query(sibling, headingSelector).at(-1);
+        const headings = sibling.matches(headingSelector) ? [sibling] : query(sibling, headingSelector);
+        const isBreakdown = value => normalized(value) === "GMV 拆解";
+        if (headings.some(heading => isBreakdown(text(heading))) ||
+            visibleLines(sibling, "button,[role='button'],[role='tab']").slice(0, 6).some(isBreakdown)) return "GMV 拆解";
+        const heading = headings.at(-1);
         const name = text(heading);
         if (name) return name;
-        if (text(sibling) === "GMV 拆解") return "GMV 拆解";
       }
     }
     return { products: "商品", campaigns: "活动", marketing: "营销数据", orders: "订单", finance: "财务" }[kind] || "表格";
@@ -212,6 +223,39 @@ export function operateTiktokSellerData({
   const tables = query(main, tableSelector + "," + widgetSelector).filter(table =>
     !table.parentElement?.closest(tableSelector) &&
     (table.matches(tableSelector) || !table.querySelector(tableSelector) && table.querySelector(rowSelector))).map(tableParts);
+  const primaryTable = tables.find(part => part.body.length)?.table;
+  function scrollContainerFor(table) {
+    if (!table) return null;
+    const root = document.scrollingElement || document.documentElement;
+    const describe = node => ({
+      node, isRoot: node === root, scrollTop: node.scrollTop,
+      maxScroll: Math.max(0, node.scrollHeight - node.clientHeight), clientHeight: node.clientHeight,
+    });
+    for (let node = table.parentElement; node && node !== document.documentElement; node = node.parentElement) {
+      if (node.scrollHeight - node.clientHeight > 40 && /(?:auto|scroll|overlay)/iu.test(getComputedStyle(node).overflowY)) {
+        return describe(node);
+      }
+    }
+    return root.scrollHeight - root.clientHeight > 40 ? describe(root) : null;
+  }
+  const scrollTarget = scrollContainerFor(primaryTable);
+  if (action === "scroll" || action === "restore-scroll") {
+    const restore = action === "restore-scroll";
+    if (!scrollTarget) {
+      return restore ? { ok: true } :
+        { ok: true, moved: false, scrollTop: 0, maxScroll: 0, clientHeight: 0, atEnd: true };
+    }
+    const { node, isRoot, scrollTop: before, maxScroll, clientHeight } = scrollTarget;
+    const distance = Number.isFinite(step) && step > 0 ? step : Math.max(240, Math.floor(clientHeight * 0.7));
+    const nextTop = restore ? Math.max(0, Number(scrollTop) || 0) :
+      typeof scrollTop === "number" ? Math.max(0, Math.min(maxScroll, scrollTop)) : Math.min(maxScroll, before + distance);
+    node.scrollTop = nextTop;
+    if (isRoot && typeof window.scrollTo === "function") window.scrollTo(window.scrollX || 0, nextTop);
+    if (restore) return { ok: true };
+    const after = node.scrollTop;
+    return { ok: true, moved: Math.abs(after - before) > 1, scrollTop: after, maxScroll, clientHeight, atEnd: after + 4 >= maxScroll };
+  }
+
   const headerOnly = tables.filter(part => part.headers.length && !part.body.length);
   function splitHeader(part) {
     const widget = part.table.closest(widgetSelector);
@@ -227,6 +271,21 @@ export function operateTiktokSellerData({
       if (pair.length === 1 && (widget || bodies.length === 1)) return pair[0];
     }
     return null;
+  }
+
+  const breakdownValues = new RegExp(`^(.+?)(?:\\s+|(?=[-—–$€£¥￥]|MX\\$|US\\$))(${valuePart})(?:\\s+|(?<=[-—–]))([+−-]?\\d[\\d,.]*\\s*[%％])$`, "iu");
+  function gmvBreakdown(row, cell) {
+    const content = compact(visibleLines(cell, null, " ").join(" ").replace(/查看\s*数据分析|View\s+analytics/giu, " "));
+    const contribution = /[（(]\s*贡献度\s*[:：]?\s*([^）)]+)[）)]/u.exec(content);
+    const parts = breakdownValues.exec(contribution ? compact(content.replace(contribution[0], " ")) : content);
+    if (!parts) return null;
+    const indented = query(row, ".core-table-indent").some(node => {
+      const indent = node.style.paddingInlineStart || node.style.paddingLeft || node.style.width;
+      return !node.classList.contains("core-table-indent-level-0") && !(indent && parseFloat(indent) === 0);
+    });
+    const [, dimension, gmv, share] = parts;
+    const value = compact(contribution?.[1]);
+    return { 维度: dimension.slice(0, 4000), ...(value ? { 贡献度: value } : {}), GMV: gmv, 占比: share, 层级: value || indented ? "子项" : "主项" };
   }
 
   let emptyMessage = null;
@@ -254,6 +313,7 @@ export function operateTiktokSellerData({
       const privateColumn = Boolean(privateLabel && (!labels.length || labels.some(label => privateLabel.test(normalized(label)))));
       const last = headers.at(-1);
       if (privateColumn || last && !visible(last) || labels.some(label => operationLabel.test(normalized(label)))) return {};
+      if (headings.length && !labels.length && bodyGrid.every(row => !text(row[index]))) return {};
       const label = labels.join(" / ") ||
         (name === "GMV 拆解" && index === 0 ? "维度" : `列 ${index + 1}`);
       let key = label;
@@ -261,17 +321,24 @@ export function operateTiktokSellerData({
       used.add(key);
       return { key };
     });
-    for (const row of bodyGrid) {
+    for (const [index, row] of bodyGrid.entries()) {
+      let fields;
+      if (!privateLabel && name === "GMV 拆解" && !headings.length) {
+        const cells = [...body[index].children].filter(cell => cell.matches("td") && visible(cell));
+        if (cells.length === 1) fields = gmvBreakdown(body[index], cells[0]);
+      }
       // A spanning cell may share its content with a suppressed column.
-      const suppressed = new Set(row.filter((cell, index) => cell && !columns[index].key));
-      const entries = columns.flatMap(({ key }, index) =>
-        key ? [[key, suppressed.has(row[index]) ? "" : text(row[index]).slice(0, 4000)]] : []);
-      if (!entries.some(([, value]) => value)) continue;
+      if (!fields) {
+        const suppressed = new Set(row.filter((cell, index) => cell && !columns[index].key));
+        const entries = columns.flatMap(({ key }, index) =>
+          key ? [[key, suppressed.has(row[index]) ? "" : text(row[index]).slice(0, 4000)]] : []);
+        if (!entries.some(([, value]) => value)) continue;
+        fields = Object.fromEntries(entries);
+      }
       if (records.length === rowLimit) {
         truncated = true;
         break;
       }
-      const fields = Object.fromEntries(entries);
       if (kind === "products") productFields(fields);
       records.push({ table: name, fields });
     }
@@ -281,8 +348,8 @@ export function operateTiktokSellerData({
 
   const campaignLabels = {
     活动名称: "活动名称",
-    活动时间: "活动时间|活动期间|活动日期",
-    报名截止: "报名截止时间|报名截止日期|报名截止|报名结束时间|报名时间",
+    活动时间: "正式活动时间|活动时间|活动期间|活动日期",
+    报名截止: "报名结束时间剩余|报名截止时间|报名截止日期|报名截止|报名结束时间|报名时间",
     活动权益: "活动权益|商家权益",
     活动要求: "活动要求|报名要求|商家要求",
     活动信息: "活动信息|活动详情|活动介绍|活动说明",
@@ -291,6 +358,8 @@ export function operateTiktokSellerData({
     const cardSelector = "article,[class*='campaign-card' i],[class*='campaignCard'],[data-testid*='campaign-card' i]";
     const label = new RegExp(`^(${Object.values(campaignLabels).join("|")})\\s*[:：]?\\s*`, "u");
     const labels = new Map(Object.entries(campaignLabels).flatMap(([key, names]) => names.split("|").map(name => [name, key])));
+    const campaignRecord = fields => ({ table: "活动", fields: Object.fromEntries(Object.keys(campaignLabels).flatMap(key =>
+      fields[key] ? [[key, fields[key].slice(0, 4000)]] : [])) });
     const readCard = card => {
       const fields = {};
       let current = null;
@@ -309,8 +378,7 @@ export function operateTiktokSellerData({
         (card.matches(cardSelector) ? visibleLines(card, "button,[role='button']")[0] : "");
       if (!name || label.test(name) || !Object.keys(fields).some(key => key !== "活动名称" && fields[key])) return null;
       fields["活动名称"] = name;
-      return { table: "活动", fields: Object.fromEntries(Object.keys(campaignLabels).flatMap(key =>
-        fields[key] ? [[key, fields[key].slice(0, 4000)]] : [])) };
+      return campaignRecord(fields);
     };
 
     const cards = new Set(query(main, cardSelector));
@@ -324,10 +392,89 @@ export function operateTiktokSellerData({
         break;
       }
     }
-    const parsed = [...cards].map(card => ({ card, record: readCard(card) })).filter(item => item.record);
+    const parsed = new Map([...cards].map(card => [card, readCard(card)]).filter(([, record]) => record));
+    const actionSelector = "button,[role='button'],a";
+    const immediate = /^(?:立即报名|Register now|Join now|Sign up now)$/iu;
+    const batch = /^(?:全部报名|自动报名|一键报名)$/u;
+    const actionText = /^(?:立即报名|全部报名|自动报名|一键报名|报名|查看详情|了解更多|Register now|Join now|Sign up now)$/iu;
+    const actions = query(main, actionSelector).filter(node => displayed(node) && !node.closest(outsideTable));
+    const singleActions = actions.filter(node => immediate.test(normalized(text(node))));
+    const batchActions = actions.filter(node => batch.test(normalized(text(node))));
+    const omitAction = node => node.matches("button,[role='button']") ||
+      node.matches("a") && actionText.test(normalized(text(node)));
+    const tabPane = "[role='tabpanel'],[class*='tabs-content-item'],[class*='tabs-pane'],[class*='tab-pane']";
+    const actionCards = new Map();
+    for (const action of singleActions) {
+      for (let scope = action.parentElement; scope && scope !== main && !scope.matches(tabPane); scope = scope.parentElement) {
+        if (!outsideDataRows(scope) || singleActions.filter(node => scope.contains(node)).length !== 1 ||
+            batchActions.some(node => scope.contains(node))) break;
+        const lines = visibleLines(scope, omitAction).filter(line => !actionText.test(normalized(line)));
+        if (lines.length < 2) continue;
+        const firstLabel = label.exec(lines[0]);
+        if (firstLabel) {
+          if (labels.get(firstLabel[1]) !== "活动名称") continue;
+          lines[0] = lines[0].slice(firstLabel[0].length);
+          if (!lines[0]) continue;
+        }
+        actionCards.set(scope, lines);
+        break;
+      }
+    }
+
+    const actionScopes = [...actionCards.keys()];
+    const formalPeriod = /^正式活动时间\s*[:：]?\s*(.*)$/u;
+    const omitMetadata = node => actionCards.has(node) || node.matches(`${tabPane},${outsideTable}`) || omitAction(node);
+    function inheritedPeriod(card) {
+      for (let branch = card, scope = card.parentElement; scope && scope !== main && !scope.matches(tabPane);
+        branch = scope, scope = scope.parentElement) {
+        const otherParent = [...scope.children].some(node => node !== branch &&
+          actionScopes.some(other => node.contains(other)) &&
+          visibleLines(node, omitMetadata).some(line => formalPeriod.test(line)));
+        if (otherParent) break;
+        const lines = visibleLines(scope, omitMetadata);
+        const periods = lines.flatMap((line, index) => {
+          const match = formalPeriod.exec(line);
+          if (!match) return [];
+          const following = lines[index + 1];
+          return [match[1] || (following && !label.test(following) ? following : "")].filter(Boolean);
+        });
+        if (periods.length) return periods.length === 1 ? periods[0] : "";
+      }
+      return "";
+    }
+
+    for (const [card, lines] of actionCards) {
+      const existing = parsed.get(card);
+      if (existing) {
+        if (!existing.fields["活动时间"]) {
+          const time = inheritedPeriod(card);
+          if (time) parsed.set(card, campaignRecord({ ...existing.fields, 活动时间: time }));
+        }
+        continue;
+      }
+      const fields = { 活动名称: lines[0] };
+      for (let index = 1; index < lines.length; index++) {
+        const line = lines[index];
+        const match = label.exec(line);
+        if (match) {
+          const key = labels.get(match[1]);
+          const following = lines[index + 1];
+          const value = line.slice(match[0].length) ||
+            (following && !label.test(following) ? lines[++index] : "");
+          fields[key] = compact(`${fields[key] || ""} ${value}`);
+        } else {
+          const key = /需要|要求|门槛|GMV\s*Max/iu.test(line) ? "活动要求" : "活动权益";
+          fields[key] = compact(`${fields[key] || ""} ${line}`);
+        }
+      }
+      fields["活动时间"] ||= inheritedPeriod(card);
+      parsed.set(card, campaignRecord(fields));
+    }
+
     const unique = new Set();
-    for (const { card, record } of parsed) {
-      if (parsed.some(other => card !== other.card && card.contains(other.card))) continue;
+    const scopes = [...parsed.keys()];
+    for (const [card, record] of parsed) {
+      if (scopes.some(other => card !== other && card.contains(other))) continue;
       const key = JSON.stringify(record);
       if (unique.has(key)) continue;
       unique.add(key);
@@ -353,7 +500,8 @@ export function operateTiktokSellerData({
     if (placeholder) emptyMessage = emptyPattern.exec(placeholder)[0];
   }
 
-  const activeTab = "[role='tab'][aria-selected='true'],[role='tab'][data-state='active'],.p-tabs-header-title-active";
+  const activeTab = "[role='tab'][aria-selected='true'],[role='tab'][data-state='active'],.p-tabs-header-title-active," +
+    ".theme-arco-tabs-header-title-active,.arco-tabs-header-title-active";
   const selected = activeTab + ",[role='option'][aria-selected='true'],[aria-pressed='true']," +
     "[class*='filter'][class*='selected'],[class*='filter'][class*='active'],.p-tag-checkable-checked,.arco-tag-checked";
   const controls = "select,[role='combobox'],input[type='date'],input[type='datetime-local'],input[type='month']," +
@@ -376,17 +524,45 @@ export function operateTiktokSellerData({
       "成交金额|成交件数|访客数|曝光次数|曝光量|浏览量|商品点击次数|点击率|退款金额|客单价|广告支出|广告花费|投入产出比|ROAS|ROI",
     orders: `${orderStates}|24\\s*小时内发货|24\\s*小时内自动取消|备货超时|已申请取消|已申请退货\\s*/\\s*退款|订单数`,
     finance: "未结算|未结算金额|余额|可用余额|可提现|可提现金额|应付总金额|可结算|可结算金额|净收益|" +
-      "总收益|总余额|保证金余额|待结算|待结算金额|已结算|已结算金额|结算金额|账户余额",
+      "总收益|总余额|保证金余额|待结算|待结算金额|已结算|已结算金额|结算金额|账户余额|" +
+      "已到账|已到账金额|正在处理|处理中|Paid|Processing|Settled|Unsettled|Net\\s*earnings",
   }[kind];
   const stats = {};
   if (metricLabels) {
     const label = new RegExp(`^(?:${metricLabels})$`, "iu");
-    const valuePart = "(?:[-—–]{1,2}|[+−-]?\\s*(?:(?:MX\\$|US\\$|[$€£¥￥]|MXN|USD|CNY|GBP|EUR)\\s*)?[+−-]?\\s*\\d[\\d,.]*(?:\\s*(?:%|％|元|万|亿|MXN|USD|CNY|GBP|EUR|[KMB]))?)";
     const amount = new RegExp(`^${valuePart}$`, "iu");
     const pair = new RegExp(`^(${metricLabels})\\s*(?:[:：]\\s*)?(?:[（(]\\s*)?(${valuePart})(?:\\s*[）)])?$`, "iu");
     const reverse = new RegExp(`^(${valuePart})\\s+(${metricLabels})$`, "iu");
+    const leadingAmount = new RegExp(`^(${valuePart})\\s*(\\S.*)$`, "iu");
     const key = name => name.replace(/^全部订单$/u, "全部").replace(/^24\s*/u, "24 ")
       .replace(/^SKU\s*/iu, "SKU ").replace(/\s*\/\s*/u, "/");
+    if (kind === "finance") {
+      for (const title of query(main, ".tabs-title").filter(displayed)) {
+        const name = text(title);
+        if (!label.test(name) || !outsideDataRows(title)) continue;
+        for (let card = title.parentElement; card && card !== main && outsideDataRows(card); card = card.parentElement) {
+          if (query(card, ".tabs-title").filter(displayed).length !== 1) break;
+          const prices = query(card, ".price").filter(displayed);
+          if (!prices.length) continue;
+          if (prices.length === 1 && amount.test(text(prices[0]))) stats[key(name)] ??= text(prices[0]);
+          break;
+        }
+      }
+    }
+
+    function readAdjacent(node) {
+      if (!outsideDataRows(node)) return "";
+      const value = text(node);
+      if (amount.test(value)) return value;
+      if (kind !== "finance") return "";
+      const first = [...node.childNodes].map(child => child.nodeType === 3 ? compact(child.nodeValue) :
+        child.nodeType === 1 ? text(child) : "").find(Boolean);
+      const leading = leadingAmount.exec(value);
+      const badge = leading && pair.exec(leading[2]);
+      if (badge) stats[key(badge[1])] ??= badge[2];
+      return amount.test(first || "") ? first : badge ? leading[1] : "";
+    }
+
     for (const node of query(main, "dt,dd,span,div,strong,p,li,button,label,[role='tab'],h2,h3,h4")) {
       if (!outsideDataRows(node)) continue;
       const value = text(node);
@@ -395,12 +571,11 @@ export function operateTiktokSellerData({
       const trailing = reverse.exec(value);
       if (inline) stats[key(inline[1])] ??= inline[2];
       else if (trailing) stats[key(trailing[2])] ??= trailing[1];
-      else if (label.test(value)) {
+      else if (label.test(value) && stats[key(value)] == null) {
         for (let scope = node; scope !== main && outsideDataRows(scope) && text(scope) === value; scope = scope.parentElement) {
-          const adjacent = [scope.nextElementSibling, scope.previousElementSibling].find(neighbor =>
-            outsideDataRows(neighbor) && amount.test(text(neighbor)));
+          const adjacent = readAdjacent(scope.nextElementSibling) || readAdjacent(scope.previousElementSibling);
           if (!adjacent) continue;
-          stats[key(value)] ??= text(adjacent);
+          stats[key(value)] ??= adjacent;
           break;
         }
       }
@@ -510,8 +685,20 @@ export function operateTiktokSellerData({
 
   const sectionHeadings = [...new Set(query(main, headingSelector).filter(outsideDataRows)
     .map(text).filter(value => value && !privateLabel?.test(normalized(value))))].slice(0, 20);
+  const partial = !next && total != null && records.length > 0 && records.length < total;
+  const virtualScroll = {
+    canScroll: Boolean(scrollTarget && scrollTarget.maxScroll > 0 && partial),
+    scrollTop: scrollTarget?.scrollTop || 0,
+    maxScroll: scrollTarget?.maxScroll || 0,
+    clientHeight: scrollTarget?.clientHeight || 0,
+    atEnd: !scrollTarget || scrollTarget.scrollTop + 4 >= scrollTarget.maxScroll,
+  };
+  if (!suppressVirtualWarning && partial &&
+      (scrollTarget?.maxScroll > 0 || primaryTable?.closest(".core-table,.core-table-container,.core-table-content-inner"))) {
+    warnings.push(`当前读取 ${records.length} / ${total} 条，列表可能使用虚拟滚动。`);
+  }
   return {
     ok: true, title: document.title, shop, sectionHeadings, records, filters, stats, overview,
-    emptyMessage, page, total, pageKey, next, warnings,
+    emptyMessage, page, total, pageKey, next, warnings, virtualScroll,
   };
 }
