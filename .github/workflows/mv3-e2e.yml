@@ -1,0 +1,55 @@
+name: MV3 E2E
+on:
+  pull_request:
+    paths:
+      - 'extension/**'
+      - 'scripts/e2e/**'
+      - 'scripts/bundle-agent-loop.mjs'
+      - 'scripts/agent-loop-mini-entry.js'
+      - 'package*.json'
+      - '.github/workflows/mv3-e2e.yml'
+  workflow_dispatch:
+    inputs:
+      display_mode:
+        description: Chromium launch mode for MV3 E2E
+        type: choice
+        default: headless-new
+        options: [headless-new, xvfb]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  mv3-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run bundle:agent-loop
+      - name: Install Playwright Chromium and system libraries
+        run: npx playwright-core install --with-deps --no-shell chromium
+      - name: Run real MV3 extension E2E suite
+        env:
+          DISPLAY_MODE: ${{ inputs.display_mode || 'headless-new' }}
+          OUTPUT_DIR: ${{ runner.temp }}/mv3-e2e-results
+        run: |
+          if [ "$DISPLAY_MODE" = "xvfb" ]; then
+            xvfb-run --auto-servernum --server-args="-screen 0 1280x800x24" npm run test:e2e:mv3 -- --headed --output "$OUTPUT_DIR"
+          else
+            npm run test:e2e:mv3 -- --output "$OUTPUT_DIR"
+          fi
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: mv3-e2e-report
+          path: ${{ runner.temp }}/mv3-e2e-results/
+          retention-days: 7
