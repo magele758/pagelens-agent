@@ -9,6 +9,10 @@ const PAGING_PARAMS = [
 ];
 const LOGIN_ERROR = "请先在 Chrome 登录 TikTok Shop 卖家中心后重试。";
 
+function normalizedRegion(url) {
+  return (new URL(url).searchParams.get("shop_region") || "").trim().toUpperCase();
+}
+
 function filterUrl(url, pagination) {
   const normalized = new URL(url);
   normalized.searchParams.delete("shop_region");
@@ -44,8 +48,11 @@ async function getBoundTab(target, { pagination = false } = {}) {
   if (isTiktokSellerLoginUrl(tab.url) || isTiktokSellerLoginUrl(tab.pendingUrl)) throw new Error(LOGIN_ERROR);
   if (!tab.active || !target.accepts(tab.url)) throw new Error("TikTok Shop 标签已切换或跳转。");
   if (tab.url === target.url) return tab;
-  // The order SPA may remove shop_region before the first read.
-  if ((pagination || !new URL(tab.url).searchParams.has("shop_region")) &&
+  // The order SPA may remove shop_region before the first read, but switching to another region must still fail.
+  const nextRegion = normalizedRegion(tab.url);
+  const baseRegion = normalizedRegion(target.url);
+  const regionCompatible = !nextRegion || !baseRegion || nextRegion === baseRegion;
+  if (regionCompatible && (pagination || !nextRegion) &&
       filterUrl(tab.url, pagination) === filterUrl(target.url, pagination)) return tab;
   throw new Error("TikTok Shop 页面或查询条件已变化，请重新读取。");
 }

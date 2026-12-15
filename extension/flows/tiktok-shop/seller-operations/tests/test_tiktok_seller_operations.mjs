@@ -957,7 +957,7 @@ async function withTiktokPanel(run) {
       },
       async get(id) {
         assert.equal(id, tab.id);
-        return tab;
+        return { ...tab };
       },
     },
     scripting: {
@@ -1008,3 +1008,165 @@ async function withTiktokPanel(run) {
     side.window.close();
   }
 }
+
+test("page state ignores idle .p-spin/.arco-spin wrappers on empty and KPI-only pages while blocking active spin states", () => {
+  withTiktokSellerPage({
+    url: sellerOrigin + "/order?shop_region=MX",
+    kind: "orders",
+    markup: `
+      <h1>管理订单</h1>
+      <div class="p-spin"><div class="p-spin-children">
+        <p>找到 0 个订单</p>
+        <div class="p-table"><table><thead><tr><th>订单 ID</th></tr></thead>
+          <tbody><tr><td><div class="p-table-empty">暂无订单</div></td></tr></tbody>
+        </table></div>
+      </div></div>
+    `,
+  }, read => {
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.equal(state.total, 0);
+    assert.equal(state.emptyMessage, "找到 0 个订单");
+  });
+
+  withTiktokSellerPage({
+    url: sellerOrigin + "/order?shop_region=MX",
+    kind: "orders",
+    markup: `<div class="p-spin p-spin-loading"><span class="p-spin-icon"></span></div>`,
+  }, read => {
+    const state = read();
+    assert.equal(state.ok, false);
+    assert.equal(state.code, "loading");
+  });
+});
+
+test("page state omits 在售/状态码 when product status column is absent, excludes SVG text, redacts EN/MX finance PII, and falls back to campaign cards beside empty tables", () => {
+  withTiktokSellerPage({
+    url: sellerOrigin + "/product/stock?shop_region=MX",
+    kind: "products",
+    navbar: fixtureShop,
+    markup: `
+      <table>
+        <thead><tr>
+          <th>商品<svg><title>icon-title</title><text>SVG-NOISE</text></svg></th>
+          <th>库存</th>
+          <th>零售价</th>
+        </tr></thead>
+        <tbody><tr>
+          <td>便携支架 ID: 1729382256910271199</td>
+          <td>8</td>
+          <td>MX$ 99.00</td>
+        </tr></tbody>
+      </table>
+    `,
+  }, read => {
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.equal(state.records.length, 1);
+    assert.equal(state.records[0].fields["商品名称"], "便携支架");
+    assert.equal(state.records[0].fields["商品 ID"], "1729382256910271199");
+    assert.equal(Object.hasOwn(state.records[0].fields, "状态码"), false);
+    assert.equal(Object.hasOwn(state.records[0].fields, "在售"), false);
+    assert.equal(Object.keys(state.records[0].fields).some(k => k.includes("SVG-NOISE") || k.includes("icon-title")), false);
+  });
+
+  withTiktokSellerPage({
+    url: "https://seller-us.tiktok.com/finance/bills?shop_region=us",
+    kind: "finance",
+    markup: `
+      <table>
+        <thead><tr>
+          <th>Statement ID</th><th>Payment account</th><th>Payout account</th><th>Payee</th>
+          <th>Beneficiary</th><th>IBAN</th><th>CLABE</th><th>Amount</th>
+        </tr></thead>
+        <tbody><tr>
+          <td>ST-100</td><td>acct-1</td><td>acct-2</td><td>Jane</td>
+          <td>Corp</td><td>DE89</td><td>012345678901234567</td><td>US$ 50.00</td>
+        </tr></tbody>
+      </table>
+    `,
+  }, read => {
+    const state = read({ expectedShop: { name: null, region: "US" } });
+    assert.equal(state.ok, true);
+    assert.equal(state.shop.region, "US");
+    assert.deepEqual(state.records[0].fields, { "Statement ID": "ST-100", Amount: "US$ 50.00" });
+  });
+
+  withTiktokSellerPage({
+    url: sellerOrigin + "/product/manage?shop_region=us",
+    kind: "products",
+    navbar: fixtureShop,
+    markup: fixtureProductTable,
+  }, read => {
+    const state = read({ expectedShop: { name: "Mercado Norte", region: "MX" } });
+    assert.equal(state.ok, false);
+    assert.equal(state.code, "shop-changed");
+  });
+
+  withTiktokSellerPage({
+    url: sellerOrigin + "/product/manage?shop_region=MX",
+    kind: "products",
+    navbar: fixtureShop,
+    markup: fixtureProductTable,
+  }, read => {
+    const state = read({ expectedShop: { name: null, region: null } });
+    assert.equal(state.ok, true);
+    assert.equal(state.shop.name, "Mercado Norte");
+    assert.equal(state.shop.region, "MX");
+  });
+
+  withTiktokSellerPage({
+    url: sellerOrigin + "/promotion/campaign-tools/all",
+    kind: "campaigns",
+    markup: `
+      <div role="grid" aria-label="calendar"><table><thead><tr><th>一</th></tr></thead><tbody></tbody></table></div>
+      <article class="campaign-card">
+        <h3>黑五大促</h3>
+        <p>活动时间：2026-11-20 ~ 2026-11-30</p>
+        <p>报名截止：2026-11-18</p>
+        <button>立即报名</button>
+      </article>
+    `,
+  }, read => {
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.equal(state.records.length, 1);
+    assert.equal(state.records[0].fields["活动名称"], "黑五大促");
+  });
+});
+
+test("runtime rejects explicit shop_region switch during pagination", async () => {
+  const pageOneUrl = sellerOrigin + "/product/manage?shop_region=MX&page=1";
+  const pageTwoWrongRegion = sellerOrigin + "/product/manage?shop_region=US&page=2";
+  const dom = new JSDOM(`<!doctype html><html><body><div id="navbar"><span>Mercado Norte</span></div><main>${fixtureProductTable}<ul class="p-pagination"><li aria-current="page">第 1 页</li><li>2</li><li class="p-pagination-item-next" aria-label="下一个">下一个</li></ul></main></body></html>`, { url: pageOneUrl, runScripts: "outside-only" });
+  const tab = { id: 91, active: true, status: "complete", url: pageOneUrl };
+  const prevChrome = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  let call = 0;
+  globalThis.chrome = {
+    permissions: { contains: async () => true, request: async () => true },
+    tabs: {
+      async get(id) {
+        assert.equal(id, tab.id);
+        return { ...tab };
+      },
+    },
+    scripting: {
+      async executeScript({ func, args }) {
+        call++;
+        if (call === 2) {
+          tab.url = pageTwoWrongRegion;
+        }
+        return [{ frameId: 0, documentId: "doc-91", result: runSellerScript(dom, func, args) }];
+      },
+    },
+  };
+  try {
+    const report = await readTiktokSellerData({ tab, kind: "products", allPages: true });
+    assert.equal(report.pages, 1);
+    assert.ok(report.warnings.some(w => w.includes("页面或查询条件已变化")));
+  } finally {
+    if (prevChrome) Object.defineProperty(globalThis, "chrome", prevChrome);
+    else delete globalThis.chrome;
+    dom.window.close();
+  }
+});

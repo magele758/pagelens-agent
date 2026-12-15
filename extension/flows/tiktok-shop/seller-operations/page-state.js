@@ -33,7 +33,7 @@ export function operateTiktokSellerData({
         parts.push(node.nodeValue);
         return;
       }
-      if (node.nodeType !== 1 || /^(?:SCRIPT|STYLE|TEMPLATE|NOSCRIPT|SVG)$/u.test(node.tagName) ||
+      if (node.nodeType !== 1 || /^(?:SCRIPT|STYLE|TEMPLATE|NOSCRIPT|SVG)$/iu.test(node.tagName) ||
           omit && node.matches(omit) || !visible(node)) return;
       const section = block.test(node.tagName) || node.matches("[role='row'],[role='cell'],[role='gridcell']");
       if (section) parts.push("\n");
@@ -53,7 +53,7 @@ export function operateTiktokSellerData({
     Array.from(node.getClientRects()).some(rect => rect.width > 0 && rect.height > 0));
   const query = (root, selector) => [...root.querySelectorAll(selector)].filter(visible);
 
-  if (/\/(?:account\/(?:login|register|sign-in)|passport\/login|sso\/login|login)(?:[/.]|$)/iu.test(url.pathname) ||
+  if (/\/(?:account\/(?:login|register|sign-?in)|passport\/login|sso\/login|login)(?:[/.]|$)/iu.test(url.pathname) ||
       url.hostname.startsWith("accounts.") || [...document.querySelectorAll("input[type='password']")].some(displayed)) {
     return fail("login-required", "请先在 Chrome 登录 TikTok Shop 卖家中心。");
   }
@@ -99,10 +99,13 @@ export function operateTiktokSellerData({
     return null;
   }
 
-  const rawRegion = document.body?.getAttribute("data-atlas-shop-region") || url.searchParams.get("shop_region");
-  const shop = { name: shopName(), region: /^[A-Z]{2,4}$/u.test(rawRegion || "") ? rawRegion : null, origin: location.origin };
-  if (expectedShop && (shop.name !== null && shop.name !== normalized(expectedShop.name) ||
-      shop.region !== null && shop.region !== expectedShop.region)) {
+  const rawRegion = String(document.body?.getAttribute("data-atlas-shop-region") || url.searchParams.get("shop_region") || "")
+    .trim().toUpperCase();
+  const shop = { name: shopName(), region: /^[A-Z]{2,4}$/u.test(rawRegion) ? rawRegion : null, origin: location.origin };
+  const expectedName = expectedShop?.name != null ? normalized(expectedShop.name) : "";
+  const expectedRegion = expectedShop?.region != null ? String(expectedShop.region).trim().toUpperCase() : "";
+  if (expectedShop && (expectedName && shop.name !== null && shop.name !== expectedName ||
+      expectedRegion && shop.region !== null && shop.region !== expectedRegion)) {
     return fail("shop-changed", "当前页面店铺或站点已变化，已停止读取。");
   }
 
@@ -118,7 +121,7 @@ export function operateTiktokSellerData({
   const headingSelector = "h1,h2,h3,h4,[role='heading'],[class*='pageTitle'],[class*='page-title']";
   const emptyPattern = /暂无订单|找到\s*0\s*个订单|你的促销活动列表为空|目前暂无任何内容|列表为空|暂无(?:数据|记录|商品|活动|结果)|\bNo\s+(?:data|orders|results)\b|总行数[：:]\s*0(?![\d,])/iu;
   const ordersPrivate = /买家|收货|收件|联系方式|地址|邮编|电话|手机|邮箱|Buyer|Recipient|Customer|Shipping address|Address|Phone|Email/iu;
-  const financePrivate = /支付账户|银行卡|银行账号|收款账号|收款人|支付对象|Bank|Account number|Card number/iu;
+  const financePrivate = /支付账户|银行卡|银行账号|收款账号|收款人|支付对象|Bank|Account\s*number|Card\s*number|Payment\s*account|Payout\s*account|Payee|Beneficiary|Recipient|IBAN|CLABE|Routing\s*number|Tax\s*ID|\bRFC\b/iu;
   const privateLabel = kind === "orders" ? ordersPrivate : kind === "finance" ? financePrivate : null;
   const operationLabel = /^(?:行选择|勾选|选择|操作|订单操作|操作人|Actions?|Select)$/iu;
   const records = [];
@@ -166,12 +169,20 @@ export function operateTiktokSellerData({
     const name = compact((id ? product.slice(0, id.index) : product).replace(/[|｜·\s]+$/u, ""));
     if (name) fields["商品名称"] = name;
     if (id) fields["商品 ID"] = id[1];
-    const status = Object.entries({
-      审核未通过: "rejected", 需要关注: "attention", 审核中: "under_review", 已下架: "inactive",
-      已删除: "deleted", 草稿: "draft", 在售: "active",
-    }).find(([label]) => fields["状态"]?.includes(label))?.[1];
-    if (status) fields["状态码"] = status;
-    fields["在售"] = status === "active" ? "是" : "否";
+    const statusText = fields["状态"] || fields["Status"] || "";
+    const status = statusText
+      ? Object.entries({
+          审核未通过: "rejected", 需要关注: "attention", 审核中: "under_review", 已下架: "inactive",
+          已删除: "deleted", 草稿: "draft", 在售: "active",
+          rejected: "rejected", "needs attention": "attention", suspended: "attention",
+          "under review": "under_review", reviewing: "under_review",
+          deactivated: "inactive", inactive: "inactive", deleted: "deleted", draft: "draft", active: "active",
+        }).find(([label]) => statusText.toLowerCase().includes(label))?.[1]
+      : undefined;
+    if (status) {
+      fields["状态码"] = status;
+      fields["在售"] = status === "active" ? "是" : "否";
+    }
     const price = fields["零售价"] || "";
     const currency = [["MX$", "MXN"], ["US$", "USD"], ["£", "GBP"], ["€", "EUR"], ["¥", "CNY"], ["￥", "CNY"]]
       .find(([symbol]) => price.includes(symbol))?.[1];
@@ -327,7 +338,7 @@ export function operateTiktokSellerData({
       records.push(record);
     }
   }
-  if (kind === "campaigns" && !tables.length) readCampaigns();
+  if (kind === "campaigns" && !records.length && !emptyMessage) readCampaigns();
 
   const outside = visibleLines(main, outsideTable);
   const summary = outside.join(" ");
@@ -489,7 +500,7 @@ export function operateTiktokSellerData({
   }
   if (action !== "read") return fail("unsupported-action", "无效的读取操作。");
 
-  const busy = "[aria-busy='true'],[role='progressbar'],.p-spin,.arco-spin,[class*='loading' i]";
+  const busy = "[aria-busy='true'],[role='progressbar'],.p-spin-loading,.p-spin-icon,.p-spin-dot-list,.p-spin-children-loading,.arco-spin-loading,.arco-spin-icon,.arco-spin-dot-list,.arco-spin-children-loading,[class*='table-loading' i],[class*='spin-loading' i]";
   if (!records.length && (main.matches(busy) && displayed(main) || query(main, busy).some(displayed))) {
     return fail("loading", "TikTok Shop 正在加载数据。");
   }
