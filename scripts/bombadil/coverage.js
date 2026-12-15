@@ -8,7 +8,6 @@ export function observeCoverage(scenario) {
   let sawChatDraftBeta = false;
   let firstHitlBadge = '';
   let sawHitlQueueAdvance = false;
-  let sawCustomLeadAPreview = false;
   let sawShopeeDraftEdited = false;
   let sawShopeeClosedAfterEdit = false;
   let sawTemuProductANote = false;
@@ -18,7 +17,6 @@ export function observeCoverage(scenario) {
   let sawHostedClosedAfterEdit = false;
   let sawTiktokValidA = false;
   let sawTiktokValidB = false;
-  let sawLiveToggleOn = false;
   function visit(name) {
     if (seen.has(name)) return;
     seen.add(name);
@@ -62,59 +60,32 @@ export function observeCoverage(scenario) {
       const lead0 = get('xhs-lead-select-0');
       const lead1 = get('xhs-lead-select-1');
       const lead2 = get('xhs-lead-select-2');
-      const preview = get('xhs-outreach-preview');
-      const previewVisible = Boolean(preview && !preview.hidden);
-      const previewText = preview?.textContent || '';
+      const filter = get('xhs-intent-filter');
+      const insight = get('xhs-ai-summary');
+      const insightText = insight && !insight.hidden ? (insight.textContent || '') : '';
       const xhs = parseDatasetJson('fixtureXhs', {
-        realSendCount: 0, externalFetchCount: 0, ledgerWriteCount: 0, crmOutcomeWriteCount: 0, draftPrefillCount: 0,
+        externalFetchCount: 0,
+        ledgerWriteCount: 0,
+        crmUploadCount: 0,
+        exportedJsonCount: 0,
+        exportedCsvCount: 0,
       });
-      const zeroSend = xhs.realSendCount === 0 && xhs.externalFetchCount === 0 &&
-        xhs.ledgerWriteCount === 0 && xhs.crmOutcomeWriteCount === 0;
-      if (dialog?.open && lead0 && lead1 && lead2) visit('xhs-opened');
-      if (dialog?.open && zeroSend) {
-        const onlyA = Boolean(lead0?.checked && !lead1?.checked && !lead2?.checked);
-        const onlyB = Boolean(!lead0?.checked && lead1?.checked && !lead2?.checked);
-        const onlyC = Boolean(!lead0?.checked && !lead1?.checked && lead2?.checked);
-        if (onlyA && previewVisible && get('xhs-fill-dm-draft') &&
-            previewText.includes('跨境铺货广告投放避坑清单') && previewText.includes('LeadA专属理由') &&
-            previewText.includes('单次点击偏贵')) {
-          visit('lead-a-dm-preview');
-        }
-        if (onlyA && previewVisible && !get('xhs-fill-dm-draft') && xhs.draftPrefillCount >= 1 &&
-            previewText.includes('预填回执') && previewText.includes('未发送')) {
-          visit('lead-a-draft-prefilled');
-        }
-        if (seen.has('lead-a-draft-prefilled') && onlyB && !previewVisible && !previewText.trim()) {
-          visit('lead-b-invalidated-old');
-        }
-        if (seen.has('lead-b-invalidated-old') && onlyB && previewVisible && get('xhs-fill-dm-draft') &&
-            previewText.includes('新手跨境多SKU上架表格整理心得') && previewText.includes('LeadB专属理由') &&
-            previewText.includes('逐项核对规格') && !previewText.includes('LeadA专属理由')) {
-          visit('lead-b-dm-refreshed');
-        }
-        if (onlyA && previewVisible && previewText.includes('LeadA定制演练文案')) {
-          sawCustomLeadAPreview = true;
-          document.documentElement.dataset.bombadilSawCustomLeadA = '1';
-        }
-        if (sawCustomLeadAPreview && onlyB && !previewVisible && !previewText.trim()) {
-          visit('lead-a-custom-edited-invalidated');
-        }
-        if (get('xhs-safety-check')?.hasAttribute('data-error') && get('xhs-run-outreach')?.disabled) {
-          visit('sensitive-word-blocked');
-        }
-        if (onlyC && previewVisible && previewText.includes('冷却') && !get('xhs-fill-dm-draft')) {
-          visit('cooldown-lead-blocked');
-        }
-        const realToggle = get('xhs-real-send-toggle');
-        const liveConfirm = get('xhs-live-confirm');
-        const execMode = get('xhs-exec-mode');
-        if (realToggle?.checked && !liveConfirm?.checked && get('xhs-run-outreach')?.disabled) {
-          sawLiveToggleOn = true;
-        }
-        if (sawLiveToggleOn && !realToggle?.checked && execMode?.disabled && execMode?.value === 'prefill_only') {
-          visit('live-toggle-guarded');
-        }
+      const noOutreach = !get('xhs-outreach-title') && !get('xhs-run-outreach') && !get('xhs-fill-dm-draft') &&
+        !get('xhs-real-send-toggle') && !get('xhs-outreach-preview');
+      const cleanTelemetry = xhs.externalFetchCount === 0 && xhs.ledgerWriteCount === 0;
+      if (dialog?.open && lead0 && lead1 && lead2 && noOutreach && cleanTelemetry) visit('xhs-opened');
+      if (dialog?.open && cleanTelemetry && /离线洞察|重分析洞察/.test(insightText)) visit('insight-visible');
+      if (dialog?.open && cleanTelemetry && filter?.value === 'high' && lead0 && lead1 && !lead2) visit('intent-filtered');
+      if (dialog?.open && cleanTelemetry && filter?.value === 'high' && lead0?.checked && !lead1?.checked && !lead2?.checked) {
+        visit('lead-selected');
       }
+      const suggested = document.querySelector('#xhs-hot-topics button.xhs-suggested');
+      if (dialog?.open && cleanTelemetry && suggested && /SKU表格核对/.test(suggested.textContent || '')) visit('keywords-suggested');
+      if (dialog?.open && cleanTelemetry && xhs.exportedJsonCount > 0) visit('exported-json');
+      if (dialog?.open && cleanTelemetry && xhs.exportedCsvCount > 0) visit('exported-csv');
+      const badge = document.querySelector('#xhs-lead-list .xhs-crm-badge');
+      if (dialog?.open && cleanTelemetry && xhs.crmUploadCount > 0 && badge && /已入 CRM/.test(badge.textContent || '')) visit('crm-uploaded');
+      if (dialog?.open && cleanTelemetry && /重分析洞察：优先核对广告单次成本与SKU表格/.test(insightText)) visit('reanalyzed');
     } else if (scenario === 'marketplace') {
       const m = parseDatasetJson('fixtureMarketplace', {
         externalFetchCount: 0, shopeeSubmitCount: 0, shopeeBlockedSkuCount: 0,
@@ -337,14 +308,14 @@ export const requiredVisits = {
   graph: ['two-sources', 'one-source', 'domain-filter', 'empty'],
   xhs: [
     'xhs-opened',
-    'lead-a-dm-preview',
-    'lead-a-draft-prefilled',
-    'lead-b-invalidated-old',
-    'lead-b-dm-refreshed',
-    'lead-a-custom-edited-invalidated',
-    'sensitive-word-blocked',
-    'cooldown-lead-blocked',
-    'live-toggle-guarded',
+    'insight-visible',
+    'intent-filtered',
+    'lead-selected',
+    'keywords-suggested',
+    'exported-json',
+    'exported-csv',
+    'crm-uploaded',
+    'reanalyzed',
   ],
   marketplace: [
     'product-library-saved',

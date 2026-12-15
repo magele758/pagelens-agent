@@ -170,7 +170,22 @@ export function createTemuLoginAccounts(api, {
     const stored = primary?.state;
     if (stored?.owner === owner && Array.isArray(stored.accounts) && stored.accounts.length <= 25) {
       const live = scratch?.owner === owner && scratch.native?.revision === primary.revision && !scratch.pendingId;
-      if (!seen) await api.storage.local.set({ [seenKey]: true });
+      // A merchant upgrade can make the native store available for the first time.
+      // Preserve additional local accounts from this exact workbench owner only.
+      if (!seen) {
+        const backup = await readChromeBackup(owner);
+        if (backup?.accounts.some(row => row.sealedCredential && !row.credential &&
+            !stored.accounts.some(other => other.id === row.id && other.credential))) throw storageError();
+        const extra = backup?.accounts.filter(row => row.kind === 'local' && row.credential &&
+          !stored.accounts.some(other => other.id === row.id ||
+            (other.credential?.countryCode === row.credential.countryCode && other.credential?.phone === row.credential.phone)));
+        if (extra?.length) {
+          if (stored.accounts.length + extra.length > 25) throw storageError();
+          return save({ ...emptyState(), ...stored, accounts: [...stored.accounts, ...extra],
+            native: { revision: primary.revision, available: true, seen: false } }, true);
+        }
+        await api.storage.local.set({ [seenKey]: true });
+      }
       return { ...emptyState(), ...stored, native: { revision: primary.revision, available: true, seen: true },
         savedInVault: true, ...(live && { currentView: scratch.currentView, message: scratch.message, shopMenus: scratch.shopMenus }) };
     }
@@ -275,8 +290,8 @@ export function createTemuLoginAccounts(api, {
     const response = { api, region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
     return source ? recoverFromSource(source, value, response) : recover(value, response);
   }
-  async function readShopMembership(seller, signal) {
-    const verified = await readAccountShops(api, seller, signal).catch(() => null);
+  async function readShopMembership(seller, signal, reportSignOut = false) {
+    const verified = await readAccountShops(api, seller, signal, { reportSignOut }).catch(() => null);
     signal?.throwIfAborted();
     return verified;
   }
@@ -315,13 +330,51 @@ export function createTemuLoginAccounts(api, {
     };
   }
 
-  async function rememberActive(current, active) {
+  async function browserShop(current, seller, signal, strict = false) {
+    const membership = await readShopMembership(seller, signal, true);
+    if (membership?.signedOut) return signedOut();
+    // A stale header alone must not unlock a chat after the session has expired.
+    if (strict && !membership?.shopId) return { status: 'unknown', message: '暂时无法核实当前店铺，请检查 Temu 登录状态。' };
+    const matches = membership?.shopId ? current.accounts.filter(row => platformIdOf(row) === 'temu' &&
+      (row.kind === 'platform' ? row.selection?.mallId === membership.shopId :
+        row.shops?.some(shop => shop.shopId === membership.shopId))) : [];
+    const account = matches.length === 1 ? matches[0] : undefined;
+    const scoped = membership ? { ...current, verifiedId: account?.id || '' } : current;
+    const active = await sellerCurrent(scoped, seller, signal, undefined, membership);
+    if (membership && !account) active.accountId = '';
+    return active;
+  }
+
+  async function matchManualShop(current, entry) {
+    const view = current.currentView;
+    if (!entry.credential || view?.status !== 'logged-in' || view.accountId || !view.shopId ||
+        current.accounts.some(row => row.id !== entry.id && row.shops?.some(shop => shop.shopId === view.shopId))) return;
+    const signal = AbortSignal.timeout(12000);
+    const seller = await session('temu', { signal, chromeApi: api, keep: true, keepLoginTab: false, region: 'global' });
+    if (!seller) return;
+    try {
+      if (shopKey(seller.name) !== shopKey(view.shopName)) return;
+      const { countryCode, phone } = entry.credential;
+      const found = await readAccountShops(api, seller, signal, { matchPhone: countryCode + phone });
+      if (found?.sameLogin && found.shopId === view.shopId && found.shops.some(shop => shop.shopId === view.shopId))
+        return found.shops;
+    } finally { await seller.release?.().catch(() => {}); }
+  }
+
+  async function rememberActive(current, active, followBrowser = false) {
     const next = { ...current, currentView: active, pendingId: '' };
-    if (!active.accountId || active.accountId !== current.verifiedId) return save(next);
+    if (!active.accountId) {
+      if (followBrowser && active.status === 'logged-in' && active.shopId && current.selectedId)
+        return save({ ...next, selectedId: '', verifiedId: '', verifiedShop: '', selectionCleared: true }, true);
+      return save(next);
+    }
+    next.verifiedId = next.selectedId = active.accountId;
+    next.selectionCleared = false;
     const entry = current.accounts.find(row => row.id === active.accountId);
     const shops = active.observedShops?.map(shop => ({ ...shop, site: shop.shopId === active.shopId ? active.site :
       entry.shops?.find(row => row.shopId === shop.shopId)?.site || '' }));
-    const changed = current.verifiedShop !== active.shopName ||
+    const changed = current.verifiedId !== active.accountId || current.selectedId !== active.accountId ||
+      current.verifiedShop !== active.shopName ||
       (shops && JSON.stringify(shops) !== JSON.stringify(entry.shops));
     if (!changed) return save(next);
     return save({ ...next, verifiedShop: active.shopName,
@@ -390,6 +443,7 @@ export function createTemuLoginAccounts(api, {
         ...(active.shopId && { shopId: active.shopId }),
         ...(account && active.shopName && shopRegion(current.accounts.find(row => row.id === account.id), active.shopName, active.shopId)),
         site: safeAccountLabel(active.site), message: boundedLabel(active.message),
+        ...(active.popupHelp && { popupHelp: true }),
         canOpenLoginWindow: active.status === 'requires-action' && Number.isInteger(active.tabId),
       },
       running: Boolean(switching),
@@ -423,6 +477,8 @@ export function createTemuLoginAccounts(api, {
   };
   async function managePlatformAccounts(action, payload, config, verifiedScope) {
     if (!config?.deviceId) throw accountError('unavailable', '请先连接当前浏览器。');
+    const checking = action === 'check-shop';
+    if (checking) action = 'refresh';
     const fields = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload : {};
     const input = (action === 'refresh' || action === 'observe') && fields.platformId == null ? { ...fields, platformId: 'temu' } : fields;
     const current = await state(config, verifiedScope);
@@ -482,17 +538,20 @@ export function createTemuLoginAccounts(api, {
       const signal = AbortSignal.timeout(30000);
       try {
         await readSellerRights();
-        const seller = await currentSeller(signal);
+        const seller = checking
+          ? await session('temu', { signal, chromeApi: api, keep: true, keepLoginTab: false, region: 'global' })
+            .catch(error => { if (!usableLogin.has(error.code)) throw error; return null; })
+          : await currentSeller(signal);
         let active = signedOut();
         if (seller) {
           try {
             if (!boundedLabel(seller.name) || seller.name === '当前登录的 Temu 店铺')
               throw accountError('unavailable', '暂时无法核实浏览器当前的 Temu 店铺。');
             if (action === 'logout') await signOut(api, seller, signal);
-            else active = await sellerCurrent(current, seller, signal);
+            else active = await browserShop(current, seller, signal, checking);
           } finally { await seller.release?.().catch(() => {}); }
         }
-        if (action === 'refresh') await rememberActive(current, active);
+        if (action === 'refresh') await rememberActive(current, active, checking);
         else await save({ ...current, currentView: active, pendingId: '',
           selectedId: '', verifiedId: '', verifiedShop: '', selectionCleared: true }, true);
       } catch (error) {
@@ -593,8 +652,15 @@ export function createTemuLoginAccounts(api, {
       const created = { ...existing, id: existing?.id || crypto.randomUUID(), kind: 'local', platformId: input.platformId,
         label: safeAccountLabel(input.label, credential), region,
         ...(credential && { credential, countryCode: credential.countryCode, identifierMasked: maskPhone(credential.phone) }) };
+      const linked = await matchManualShop(current, created).catch(() => null);
+      if (linked) created.shops = linked.map(shop => ({ ...shop,
+        site: shop.shopId === current.currentView.shopId ? current.currentView.site :
+          existing?.shops?.find(row => row.shopId === shop.shopId)?.site || '' }));
       await save({ ...current, accounts: existing ? current.accounts.map(row => row === existing ? created : row) : [...current.accounts, created],
-        ...(credential && !current.selectedId && { selectedId: created.id, selectionCleared: false }),
+        ...(credential && !current.selectedId && current.currentView?.status !== 'logged-in' &&
+          { selectedId: created.id, selectionCleared: false }),
+        ...(linked && { selectedId: created.id, verifiedId: created.id, selectionCleared: false,
+          verifiedShop: current.currentView.shopName, currentView: { ...current.currentView, accountId: created.id } }),
       }, true);
       return result();
     }
@@ -718,7 +784,9 @@ export function createTemuLoginAccounts(api, {
         const message = Object.hasOwn(officialLoginFailures, error?.code)
           ? officialLoginFailures[error.code] : 'Temu 登录尚未完成，请检查官方窗口后重试。';
         await save({ ...current, pendingId: '',
-          currentView: { status: 'unknown', message }, message });
+          currentView: { status: 'unknown', message,
+            popupHelp: ['temu-login-popup', 'temu-login-timeout', 'TimeoutError'].includes(error?.code) ||
+              error?.name === 'TimeoutError' }, message });
       }).finally(() => { switching = undefined; switchAbort = undefined; });
       return result(switchingState);
     },

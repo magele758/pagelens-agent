@@ -38,6 +38,14 @@ const TEMU_OPERATION_IDS = new Set([
   "temu-finance-data",
 ]);
 
+const TIKTOK_OPERATION_IDS = new Set([
+  "tiktok-product-data",
+  "tiktok-campaign-data",
+  "tiktok-marketing-data",
+  "tiktok-order-data",
+  "tiktok-finance-data",
+]);
+
 function visiblePlatforms() {
   return resolveCatalogPlatforms(workflowPlatforms, getActiveRemoteCatalogSnapshot());
 }
@@ -192,6 +200,9 @@ export async function launchWorkflowFeature(feature, platform, handlers) {
     opened = typeof handler === "function" ? await handler({ mode: id, force: true }) : undefined;
   } else if (TEMU_OPERATION_IDS.has(id)) {
     const handler = handlers?.openTemuOperations;
+    opened = typeof handler === "function" ? await handler({ mode: id }) : undefined;
+  } else if (TIKTOK_OPERATION_IDS.has(id)) {
+    const handler = handlers?.openTiktokOperations;
     opened = typeof handler === "function" ? await handler({ mode: id }) : undefined;
   } else {
     throw new Error(CATALOG_GATE_MESSAGES.unopenable);

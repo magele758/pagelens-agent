@@ -862,7 +862,7 @@ test("确定性 DEFLATE 压缩后的 ZIP 可解压，且两次构建 SHA-256 一
   }
 });
 
-test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt」与「跨境助手/」的可分发 ZIP", async () => {
+test("merchant 客户版写入 ui-profile.json 并生成可直接拖入的单层 ZIP", async () => {
   const root = writeFixture();
   const out = mkdtempSync(join(tmpdir(), "pagelens-merchant-bundle-"));
   try {
@@ -889,17 +889,11 @@ test("merchant 客户版写入 ui-profile.json 并打包含「安装说明.txt�
 
     const bundleBytes = readFileSync(built.merchantBundlePath);
     const bundleEntries = readZip(bundleBytes);
-    const readme = entry(bundleEntries, "安装说明.txt").data.toString("utf8");
-    assert.match(readme, /chrome:\/\/extensions\//);
-    assert.match(readme, /跨境助手/);
-    assert.match(readme, /开发者模式/);
-    assert.equal(readme.includes("跨境工作台地址"), false);
-    assert.equal(readme.includes("常见问题"), false);
-    assert.equal(readme.includes("PageLens"), false);
-    const nestedManifest = JSON.parse(entry(bundleEntries, "跨境助手/manifest.json").data.toString("utf8"));
-    assert.equal(nestedManifest.name, "跨境助手");
-    const nestedProfile = JSON.parse(entry(bundleEntries, "跨境助手/ui-profile.json").data.toString("utf8"));
-    assert.equal(nestedProfile.profile, "merchant");
+    assert.equal(built.merchantBundleSha256, built.zipSha256);
+    assert.equal(bundleEntries.some(({ name }) => name.endsWith('安装说明.txt') || name.startsWith('跨境助手/')), false);
+    assert.deepEqual(JSON.parse(entry(bundleEntries, 'manifest.json').data.toString('utf8')), manifest);
+    assert.ok(manifest.permissions.includes('nativeMessaging'));
+    assert.ok(!manifest.optional_permissions?.includes('nativeMessaging'));
     execFileSync("unzip", ["-tqq", built.merchantBundlePath], { stdio: "pipe" });
 
     assert.ok(built.merchantBundleMetaPath);
@@ -923,7 +917,7 @@ test('merchant updates can reattach only on supported workbench hosts without a 
       version: '0.12.15', baseUrl, uiProfile: 'merchant' });
     const hosts = ['http://127.0.0.1', 'http://localhost', 'https://allinone.uban360.com'];
     if (baseUrl === GATEWAY_BASE_URL) hosts.push('https://10.2.31.12');
-    assert.deepEqual(new Set(manifest.host_permissions), new Set([...source.host_permissions, ...hosts.map(h => h + '/*')]));
+    assert.deepEqual(new Set(manifest.host_permissions), new Set([...source.host_permissions, "https://www.temu.com/*", "https://temu.com/*", ...hosts.map(h => h + '/*')]));
     for (const host of hosts) {
       const pattern = host + '/ai-shop-cross-country*';
       assert.ok(manifest.externally_connectable.matches.includes(pattern));

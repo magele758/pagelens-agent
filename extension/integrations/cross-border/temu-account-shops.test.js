@@ -52,8 +52,13 @@ test('verified shop identities combine direct and company rows and reject confli
   const { window } = new JSDOM('', { url, runScripts: 'outside-only' });
   try {
     const rows = [{ mallId: 11, mallName: 'One' }, { mallId: 22, mallName: 'Two' }];
-    window.fetch = async () => ({ ok: true, json: async () => ({ success: true,
-      result: { mallList: [rows[0]], companyList: [{ malInfoList: rows }] } }) });
+    window.fetch = async (path, init) => {
+      if (path !== '/api/seller/auth/userInfo' || init.method !== 'POST' || init.body !== '{}' ||
+          init.headers['Content-Type'] !== 'application/json' || init.credentials !== 'same-origin')
+        return { ok: false, status: 500 };
+      return { ok: true, json: async () => ({ success: true,
+        result: { mallList: [rows[0]], companyList: [{ malInfoList: rows }] } }) };
+    };
     const read = window.eval('(' + fetchSellerAccountShops.toString() + ')');
     const result = await read(url, 'One');
     assert.equal(result.shops.length, 2);
@@ -104,5 +109,24 @@ test('an open semi-managed menu keeps the header identity and strips only the ne
     assert.deepEqual(clicks, [1]);
     doc.body.firstElementChild.remove();
     assert.equal(read().status, 'loading');
+  } finally { window.close(); }
+});
+
+test('only a complete matching Temu mobile can link a manually authenticated shop', async () => {
+  const { window } = new JSDOM('', { url, runScripts: 'outside-only' });
+  try {
+    Object.defineProperty(window, 'crypto', { value: crypto });
+    window.TextEncoder = TextEncoder;
+    const salt = crypto.randomUUID();
+    const input = new TextEncoder().encode(salt + '+8610000001234');
+    const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', input)).join(',');
+    const read = window.eval('(' + fetchSellerAccountShops.toString() + ')');
+    for (const maskMobile of ['10000001234', '+8610000001234', '100****1234', '19900001234', '']) {
+      window.fetch = async () => ({ ok: true, json: async () => ({ success: true,
+        result: { maskMobile, mallList: [{ mallId: 11, mallName: 'One' }] } }) });
+      const result = await read(url, 'One', { salt, digest });
+      assert.equal(!!result.sameLogin, maskMobile.endsWith('10000001234'));
+      assert.equal(JSON.stringify(result).includes('1234'), false);
+    }
   } finally { window.close(); }
 });

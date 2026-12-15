@@ -37,6 +37,39 @@ test("only exposes capabilities that match each site's surface and current route
     ["daily-operations", "temu-campaign-data", "temu-campaign-draft"]);
   assert.deepEqual(featureIds("https://seller.kuajingmaihuo.com/labor/account"), ["temu-finance-data"]);
   assert.deepEqual(featureIds("https://seller.kuajingmaihuo.com/labor/withdraw/apply"), []);
+  assert.equal(identifyWorkflowPage("https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MX")?.platform, "tiktok-shop");
+  assert.equal(identifyWorkflowPage("https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MX")?.surface, "seller");
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/homepage?shop_region=MX"), ["tiktok-mx-draft"]);
+  assert.deepEqual(featureIds("https://seller-mx.tiktok.com/product/create?shop_region=MX"), ["tiktok-mx-draft"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/product/manage?shop_region=MX"),
+    ["tiktok-mx-draft", "tiktok-product-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/product/stock?shop_region=MX"),
+    ["tiktok-mx-draft", "tiktok-product-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/order?shop_region=MX"), ["tiktok-order-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/order/return?from=menu&shop_region=MX"),
+    ["tiktok-order-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/promotion/campaign-tools/management"),
+    ["tiktok-campaign-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/compass/data-overview"),
+    ["tiktok-marketing-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/ads-creation?origin=SC_ads_tab_button_PC&shop_region=MX"),
+    ["tiktok-marketing-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/finance/bills?shop_region=MX"),
+    ["tiktok-finance-data"]);
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/deposit?shop_region=MX"),
+    ["tiktok-finance-data"]);
+  assert.equal(identifyWorkflowPage("https://seller.tiktokshopglobalselling.com/settings/account")?.platform, "tiktok-shop");
+  assert.deepEqual(featureIds("https://seller.tiktokshopglobalselling.com/settings/account"), []);
+  for (const url of [
+    "http://seller.tiktokshopglobalselling.com/product/manage?shop_region=MX",
+    "https://seller.tiktokshopglobalselling.com:444/order?shop_region=MX",
+    "https://user:pass@seller.tiktokshopglobalselling.com/order?shop_region=MX",
+    "https://seller.tiktokshopglobalselling.com.evil.test/finance/bills",
+    "https://www.tiktok.com/@shop/video/123",
+  ]) {
+    assert.equal(identifyWorkflowPage(url), null, url);
+    assert.deepEqual(featureIds(url), [], url);
+  }
   assert.equal(identifyWorkflowPage("javascript:alert(1)"), null);
 
   const temu = "https://www.temu.com/ca/scarf-g-607461633310534.html?_x_sessn_id=sensitive";

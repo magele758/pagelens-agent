@@ -52,18 +52,24 @@ export function probePointerTarget(document, window, el) {
     if (clipsX || clipsY) {
       const pr = parent.getBoundingClientRect();
       if (clipsX) {
-        left = Math.max(left, pr.left);
-        right = Math.min(right, pr.right);
+        const clipLeft = pr.left + (parent.clientLeft || 0);
+        const clipRight = parent.clientWidth > 0 ? Math.min(pr.right, clipLeft + parent.clientWidth) : pr.right;
+        left = Math.max(left, clipLeft);
+        right = Math.min(right, clipRight);
       }
       if (clipsY) {
-        top = Math.max(top, pr.top);
-        bottom = Math.min(bottom, pr.bottom);
+        const clipTop = pr.top + (parent.clientTop || 0);
+        const clipBottom = parent.clientHeight > 0 ? Math.min(pr.bottom, clipTop + parent.clientHeight) : pr.bottom;
+        top = Math.max(top, clipTop);
+        bottom = Math.min(bottom, clipBottom);
       }
     }
     node = parent;
   }
 
-  if (right - left < 1 || bottom - top < 1) {
+  const minHitW = Math.min(4, rect.width);
+  const minHitH = Math.min(4, rect.height);
+  if (right - left < minHitW || bottom - top < minHitH) {
     return { visible: true, inViewport: false, hit: false, occluded: false, x: null, y: null, occluder: null };
   }
 

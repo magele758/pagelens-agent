@@ -1,8 +1,9 @@
 import { commercialDifferences, commercialPlan, sourceVariants } from '../../extension/skills/tiktok-mx-draft/tiktok-mx-commerce.mjs';
 
 export const XHS_LAST_REPORT_KEY = 'pagelens.xhs.lastReport.v1';
-export const XHS_OUTREACH_LEDGER_KEY = 'pagelens.xhs.outreachLedger.v1';
 export const XHS_MARKETING_GOAL_KEY = 'pagelens.xhs.marketingGoal.v1';
+export const XHS_CRM_BASE_URL_KEY = 'pagelens.xhs.crmBaseUrl.v1';
+export const XHS_OFFLINE_CRM_ORIGIN = 'http://127.0.0.1:8811';
 export const HOSTED_CONFIG_KEY = 'pagelens.temuHosted.config';
 export const HOSTED_STATE_KEY = 'pagelens.temuHosted.state';
 export const MX_APPROVAL_KEY = 'agentMxApprovalWatch';
@@ -154,7 +155,7 @@ export function installOfflineIdbShim(onPut) {
   };
 }
 
-export function createXhsSeed(now = Date.now()) {
+export function createXhsSeed() {
   const goal = '向跨境卖家演示离线表单核对工具';
   const report = {
     ok: true,
@@ -210,6 +211,11 @@ export function createXhsSeed(now = Date.now()) {
         intentKeywords: ['怎么选'],
       },
     ],
+    marketSummary: {
+      overview: '离线洞察：广告投放与多SKU上架是当前高频需求',
+      topPainPoints: ['单次点击偏贵'],
+      recommendedKeywords: ['广告CPC核对'],
+    },
     details: [
       {
         noteId: 'noteA001',
@@ -234,101 +240,114 @@ export function createXhsSeed(now = Date.now()) {
       },
     ],
   };
-  const ledger = {
-    version: 1,
-    entries: [],
-    reachedUsers: {
-      leadCool03: { cooldownUntil: now + 5 * 86400_000, lastMode: 'live_send' },
-    },
-  };
-  return { goal, report, ledger };
+  return { goal, report };
 }
 
-export function handleXhsDmModelCompletion(sysText, userText) {
-  if (!/只输出\s*JSON|advice.*question|小红书.*私信/iu.test(sysText + ' ' + userText)) return null;
-  let result;
-  if (userText.includes('跨境铺货广告投放避坑清单') || userText.includes('CPC')) {
-    result = {
-      advice: '先把高点击低转化的搜索词单列出来核对单次成本。',
-      question: '现在主要是单次点击偏贵还是落地转化低？',
-    };
-  } else if (userText.includes('新手跨境多SKU上架表格整理心得') || userText.includes('多SKU')) {
-    result = {
-      advice: '先拿一款多规格商品把SKU和库存分列核对再复用模板。',
-      question: '你更耗时的是整理表格还是逐项核对规格？',
-    };
-  } else {
-    result = {
-      advice: '先把最常重复的步骤拆成小清单逐步试用。',
-      question: '你目前最想先优化哪一步操作？',
-    };
-  }
+function modelChoice(payload) {
   return createOfflineResponse(JSON.stringify({
-    choices: [{ message: { content: JSON.stringify(result) } }],
+    choices: [{ message: { content: JSON.stringify(payload) }, finish_reason: 'stop' }],
   }));
+}
+
+/** Offline completions for keyword suggestions and lead reanalysis. No DM copy. */
+export function handleXhsReadOnlyModelCompletion(sysText, userText) {
+  if (/建议站内搜索关键词/.test(sysText)) {
+    return modelChoice({
+      keywords: [{
+        keyword: 'SKU表格核对',
+        intent: '上架提效',
+        rationale: '离线建议：先核对多规格表格',
+      }],
+    });
+  }
+  if (/获客线索分析员/.test(sysText)) {
+    const leadKeys = [...String(userText || '').matchAll(/"leadKey":"([^"]+)"/g)].map(match => match[1]);
+    const noteIds = [...new Set([...String(userText || '').matchAll(/"noteId":"([^"]+)"/g)].map(match => match[1]).filter(Boolean))];
+    return modelChoice({
+      noteInsights: noteIds.map(noteId => ({
+        noteId,
+        relevanceScore: 80,
+        category: '跨境运营',
+        summary: '离线重分析笔记摘要',
+        worthReading: true,
+      })),
+      leads: leadKeys.map(leadKey => ({
+        leadKey,
+        qualified: leadKey !== 'leadCool03',
+        fitScore: leadKey === 'leadCool03' ? 20 : 88,
+        tier: leadKey === 'leadCool03' ? 'irrelevant' : 'high',
+        buyerStage: '比较',
+        painPoint: '离线重分析痛点',
+        matchReason: `重分析匹配：${leadKey}`,
+        suggestedAngle: '先核对现有表格和出价记录',
+      })),
+      marketInsight: {
+        overview: '重分析洞察：优先核对广告单次成本与SKU表格',
+        topPainPoints: ['单次点击偏贵', 'SKU整理慢'],
+        recommendedKeywords: ['广告CPC核对'],
+      },
+    });
+  }
+  return null;
 }
 
 export function createXhsController(syncDataset) {
   const xhsSeed = createXhsSeed();
-  const leadsById = new Map(xhsSeed.report.leads.map(lead => [lead.userId, lead]));
   const telemetry = {
-    realSendCount: 0,
     externalFetchCount: 0,
     ledgerWriteCount: 0,
-    crmOutcomeWriteCount: 0,
-    draftPrefillCount: 0,
-    prefilledHistory: [],
+    crmUploadCount: 0,
+    exportedJsonCount: 0,
+    exportedCsvCount: 0,
   };
-  const chatDrafts = new Map();
 
-  function executeScript({ tab, func, args }) {
-    const fnName = func?.name || '';
-    const fnSrc = typeof func === 'function' ? func.toString() : '';
-    if (fnName === 'prefillXhsChatDraft' || fnSrc.includes('xhs-im-input-bar-editor')) {
-      const arg = args?.[0] || {};
-      const expectedUrl = `https://www.xiaohongshu.com/chat?openUid=${arg.targetUserId}`;
-      if (tab?.url !== expectedUrl) {
-        return [{ frameId: 0, documentId: tab?.documentId || 'xhs-doc', result: { ok: false, sent: false, error: '私信地址与目标用户不一致。' } }];
+  function handleCrmRequest(url, options = {}) {
+    let parsed;
+    try {
+      parsed = new URL(String(url || ''), 'http://127.0.0.1:8811');
+    } catch {
+      return null;
+    }
+    if (parsed.origin !== XHS_OFFLINE_CRM_ORIGIN) return null;
+    if (parsed.pathname === '/api/identity') {
+      return createOfflineResponse(JSON.stringify({
+        tenantId: 'tenant-fixture',
+        userId: 'user-fixture',
+        identify: '个人',
+        clientType: 'personal',
+      }));
+    }
+    if (parsed.pathname === '/api/crm/leads/import') {
+      let leads = [];
+      try {
+        const body = typeof options.body === 'string' ? JSON.parse(options.body) : {};
+        leads = Array.isArray(body.leads) ? body.leads : [];
+      } catch {
+        leads = [];
       }
-      const expectedLead = leadsById.get(arg.targetUserId);
-      if (!expectedLead || expectedLead.nickname !== arg.targetNickname) {
-        return [{ frameId: 0, documentId: tab?.documentId || 'xhs-doc', result: { ok: false, sent: false, error: '当前会话昵称与目标用户不一致。' } }];
-      }
-      if (arg.probeOnly) {
-        return [{ frameId: 0, documentId: tab?.documentId || 'xhs-doc', result: { ok: true, ready: true, sent: false } }];
-      }
-      const prev = chatDrafts.get(arg.targetUserId) || '';
-      if (prev && prev !== arg.message) {
-        return [{ frameId: 0, documentId: tab?.documentId || 'xhs-doc', result: { ok: false, sent: false, error: '私信输入框已有其他草稿，已保留原文。' } }];
-      }
-      const unchanged = prev === arg.message;
-      chatDrafts.set(arg.targetUserId, arg.message);
-      telemetry.draftPrefillCount += 1;
-      telemetry.prefilledHistory.push({
-        userId: arg.targetUserId,
-        nickname: arg.targetNickname,
-        message: arg.message,
-      });
+      telemetry.crmUploadCount += 1;
       syncDataset();
-      return [{
-        frameId: 0,
-        documentId: tab?.documentId || 'xhs-doc',
-        result: { ok: true, prefilled: true, unchanged, sent: false },
-      }];
+      return createOfflineResponse(JSON.stringify({
+        ok: true,
+        batchId: 'batch-xhs-offline',
+        created: leads.length,
+        updated: 0,
+        items: leads.map((lead, index) => ({
+          index,
+          userId: lead?.userId || '',
+          action: 'created',
+          crmLeadId: `crm-${lead?.userId || index}`,
+        })),
+      }));
     }
-    if (fnName === 'executeXhsOutreachAction' || fnSrc.includes('mode === "send"')) {
-      const arg = args?.[0] || {};
-      if (arg.mode === 'send') {
-        telemetry.realSendCount += 1;
-        syncDataset();
-        return [{ frameId: 0, documentId: tab?.documentId || 'xhs-doc', result: { ok: false, sent: false, error: 'Offline fixture blocks live send.' } }];
-      }
-      return [{ frameId: 0, documentId: tab?.documentId || 'xhs-doc', result: { ok: true, prefilled: true, sent: false } }];
-    }
+    return createOfflineResponse(JSON.stringify({ ok: false, message: 'offline crm has no such route' }), { status: 404 });
+  }
+
+  function executeScript() {
     return null;
   }
 
-  return { xhsSeed, telemetry, executeScript };
+  return { xhsSeed, telemetry, handleCrmRequest, executeScript };
 }
 
 export function createMarketplaceSeed(now = Date.now()) {

@@ -1105,7 +1105,7 @@ test("fetchGatewayIdentity throws auth_required on HTTP 401/403 and HTTP 200 cod
   }
 });
 
-test("XHS pilot ignores legacy draft switches, requires online writes and never enables live sending", async t => {
+test("XHS pilot strips legacy outreach caps, keeps read-only limits, and fails closed offline or when expired", async t => {
   const signer = await makeSigner("pilot");
   const pack = await signedRelease(signer, flowBody(), { notAfter: new Date(Date.now() + 3600_000).toISOString() });
   const memory = {};
@@ -1124,7 +1124,13 @@ test("XHS pilot ignores legacy draft switches, requires online writes and never 
   };
   let online = true;
   const flow = allowFlow(pack, {
-    params_cap: { allowPrefill: true, allowLiveSend: true, maxPerRun: 5, tier: "conservative" },
+    params_cap: {
+      allowPrefill: true, allow_prefill: false, allowLiveSend: true, allow_live_send: true,
+      maxPerRun: 5, max_per_run: 4, tier: "conservative", maxTier: "pro", max_tier: "standard",
+      dmPerHour: 2, dm_per_hour: 1, dmPerDay: 8, dm_per_day: 6,
+      commentPerHour: 3, comment_per_hour: 2, commentPerDay: 10, comment_per_day: 9,
+      maxNotes: 8, max_notes: 7,
+    },
     offline_policy: "cache_ttl", ttl_sec: 600,
   });
   t.mock.method(globalThis, "fetch", async url => {
@@ -1141,7 +1147,7 @@ test("XHS pilot ignores legacy draft switches, requires online writes and never 
   });
   const pilot = await createSidepanelFlowRelease();
   const draft = () => pilot.prepareWorkflow(FLOW_ID, { requireWrite: true });
-  const expectedCap = { allowLiveSend: false, maxPerRun: 5, tier: "conservative" };
+  const expectedCap = { maxNotes: 8, max_notes: 7 };
   assert.deepEqual((await pilot.prepareWorkflow(FLOW_ID)).paramsCap, expectedCap);
   flow.unchanged = true;
   const fresh = await draft();
@@ -1149,19 +1155,20 @@ test("XHS pilot ignores legacy draft switches, requires online writes and never 
   assert.deepEqual(fresh.paramsCap, expectedCap);
 
   for (const cap of [null, {}, { allowPrefill: false }, { allowPrefill: "true" },
-    { allowPrefill: true, allow_prefill: false }, { allowPrefill: false, allow_prefill: true }]) {
+    { allowPrefill: true, allow_prefill: false }, { allowPrefill: false, allow_prefill: true },
+    { allowLiveSend: true, allow_live_send: false, maxPerRun: 1, max_per_run: 2, tier: "pro", maxTier: "pro", dmPerHour: 1, commentPerHour: 1 }]) {
     flow.params_cap = cap;
     const result = await draft();
     assert.equal(result.allowed, true);
-    assert.deepEqual(result.paramsCap, { allowLiveSend: false });
+    assert.deepEqual(result.paramsCap, {});
   }
-  flow.params_cap = { allow_prefill: true, allow_live_send: true, max_per_run: 3 };
-  assert.deepEqual((await draft()).paramsCap, { allowLiveSend: false, max_per_run: 3 });
+  flow.params_cap = { allow_prefill: true, allow_live_send: true, max_per_run: 3, maxNotes: 4 };
+  assert.deepEqual((await draft()).paramsCap, { maxNotes: 4 });
   online = false;
   assert.equal((await draft()).decision, "offline");
   const cached = await pilot.prepareWorkflow(FLOW_ID);
   assert.equal(cached.degradedOffline, true);
-  assert.deepEqual(cached.paramsCap, { allowLiveSend: false, max_per_run: 3 });
+  assert.deepEqual(cached.paramsCap, { maxNotes: 4 });
   online = true;
   flow.release = (await signedRelease(signer, pack.payload, { notAfter: new Date(Date.now() - 60_000).toISOString() })).envelope;
   assert.equal((await draft()).decision, "expired");

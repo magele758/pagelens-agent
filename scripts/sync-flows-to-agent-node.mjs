@@ -40,8 +40,7 @@ const DAILY_DESCRIPTION = "汇总多平台店铺每日核心运营指标并生�
 const DEFAULT_VERSION = "1.0.0";
 const DEFAULT_SHELL_MIN_VERSION = "0.12.0";
 const DEFAULT_XHS_PARAMS_CAP = Object.freeze({
-  maxPerRun: 5,
-  allowLiveSend: false,
+  maxNotes: 8,
 });
 
 const XHS_SELECTOR_VALUES = Object.freeze({
@@ -54,20 +53,9 @@ const XHS_SELECTOR_VALUES = Object.freeze({
   noteTitle: "a.title span",
   authorName: "span.author .name",
   commentItem: "div.comment-item",
-  commentInput: "div.comment-input p",
-  commentSend: "button.comment-send",
-  replyButton: "button.reply",
-  dmInput: "div.dm-input p",
-  dmSend: "button.dm-send",
   loginWall: "div.login-container",
   captcha: "div.captcha-modal",
 });
-
-const XHS_TEMPLATES = Object.freeze([
-  "你好，看到你在关注这个话题，方便交流一下你最卡的一步吗？",
-  "哈喽，刚刷到你的留言，如果你需要对比思路可以直接在小红书聊。",
-  "你好，看到你对这篇笔记里的做法感兴趣，有想了解的细节随时问我。",
-]);
 
 function fail(message) {
   throw new Error(message);
@@ -282,7 +270,6 @@ export function buildDeclarativePayload(flow, options = {}) {
   };
   if (flow.flowId === "xhs-lead-discovery") {
     payload.selectors = xhsSelectors();
-    payload.copy = { templates: [...XHS_TEMPLATES] };
   }
   const checked = validateDeclarativePayload(payload, { schemaVersion: 1 });
   if (!checked.ok) fail(`${flow.flowId} 声明式载荷未通过校验: ${checked.error}`);
@@ -989,14 +976,14 @@ export async function syncFlowsToAgentNode(rawOptions = {}) {
 
 export const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-url <url> (--token <x-internal-token> | --cookie <cookie>) [选项]
 
-把 catalog.js 中的全部工作流（含 daily-operations 与 web-page-collector，共 20 个）幂等同步到 ai-agent-node。
+把 catalog.js 中的全部工作流（含 daily-operations 与 web-page-collector，共 25 个）幂等同步到 ai-agent-node。
 
 选项:
   --industry-code <code:6>     行业码，写入 x-industry-code（1-8 位数字）
   --insecure                   跳过自签 TLS 证书校验
   --only-flows a,b             只同步列出的 flowId
   --exclude-flows a,b          排除指定 flowId（例如 --exclude-flows xhs-lead-discovery）
-  --cross-border-only          仅同步 18 个跨境相关工作流，自动排除小红书（platform=xiaohongshu）和通用网页（platform=general）
+  --cross-border-only          仅同步 23 个跨境相关工作流，自动排除小红书（platform=xiaohongshu）和通用网页（platform=general）
   --shell-only                 仅上传并登记 ZIP 壳，不同步任何工作流
   --version 1.0.0              声明式版本，默认 1.0.0
   --shell-min-version 0.12.0   声明式发布要求的最低壳版本，默认 0.12.0
@@ -1010,7 +997,7 @@ export const HELP = `用法: node scripts/sync-flows-to-agent-node.mjs --base-ur
   --grant-scope tenant:user:identify:edition
                                可重复。identify 为 0 或 1
   --max-channel prod           授权最高通道，默认 prod
-  --xhs-params-cap <json>      xhs-lead-discovery 的 paramsCap
+  --xhs-params-cap <json>      xhs-lead-discovery 的只读 paramsCap，默认 {"maxNotes":8}
   --upload-zip <zipPath>       上传本地 ZIP 到 /api/ops/pagelens-flows/shells/upload 并登记壳。
                                可单独使用；与 --register-shell 同用时核对 zipSha256，并用返回的 downloadUrl
   --register-shell <release-meta.json>

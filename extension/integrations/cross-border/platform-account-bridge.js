@@ -377,6 +377,7 @@ export function platformAccountRequest(input) {
     case 'delete':
       return { action, payload: { id: field(input, 'id', 128, true),
         platformId: field(input, 'platformId', 128, true) } };
+    case 'check-shop':
     case 'observe':
       exactFields(input, ['action']);
       return { action, payload: {} };

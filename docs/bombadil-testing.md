@@ -7,7 +7,7 @@
 | [设置](../scripts/bombadil/settings.spec.js)，400px | 真实浏览器指针点击两个标签，使用方向键、Home、End | 基础和高级都实际显示过。选中项、面板、键盘焦点与标签指针可达性一致，未保存的模型名保留 |
 | [主侧栏](../scripts/bombadil/panel.spec.js)，400px／900px | 真实指针点击与输入：从 Alpha 旁注写草稿经历史切 Beta 再回 Alpha；移除网页上下文切文章；进设置高级页展开本机授权；打开工作流目录进入子流程再返回；切 19–22 号跨平台标签（Shopee 卖家／Amazon 商品／Temu 卖家／Temu 商品按需地址授权）；双会话独立草稿、离线并行流式回复与停 Alpha 不中断 Beta；双会话并发触发特权操作进 HITL 串行队列并审批／拒绝 | 20 项必达状态全部到达。旁注与主输入框草稿按会话隔离；并行流式回复互不串台且停止 A 不影响 B 完成；HITL 弹窗串行排队、标注来源会话（`#hitl-session-badge`）且严格不重复执行（批准执行 1 次、拒绝 0 次）；工作流目录往返与跨平台快捷入口符合当前标签；400px 窄屏抽屉遮罩正确阻断背景且顶栏／抽屉／弹窗控件无遮挡，900px 宽屏分栏两侧同时可点；历史搜索、分组折叠、设置布局与复选框对齐持续成立 |
 | [剪藏知识图谱](../scripts/bombadil/graph.spec.js)，900px | 选择领域、搜索标题或主题、真实指针点击主题与关联主题，输入无匹配词后恢复 | 实际到过双来源、单来源、领域筛选和空结果。主题索引、当前选中项、图谱中心、来源列表以及所有控件的指针可达性符合两份已知剪藏 |
-| [小红书获客离线演练](../scripts/bombadil/xhs.spec.js)，400px | 真实指针打开小红书获客面板，选 Lead A 生成单人私信演练与草稿预填；切 Lead B 校验旧预填回执/话术/追问/联系理由立即失效并刷新为 Lead B；为 Lead A 编辑自定义文案后切 Lead B 校验失效；输入敏感词触发拦截；选冷却期 Lead C 校验跳过；开关实发未勾选二次确认校验阻断，随后随机探索 | 9 项必达状态全部到达。全路径真实发送计数、外发网络请求、频控账本写入与 CRM 跟进写入严格为 `0`；Lead A 与 Lead B 预览与草稿互不串台；敏感词、冷却期与未二次确认严格禁用实发；对话框控件无遮挡并阻断背景导航 |
+| [小红书获客离线演练](../scripts/bombadil/xhs.spec.js)，400px | 真实指针打开小红书获客面板，查看市场洞察，切换意向筛选并勾选线索，导出 JSON/CSV，生成搜索词建议，上传 CRM，再用模型重分析。演练只覆盖只读发现、筛选、导出、CRM 与重分析，不打开私信、不预填草稿、不发送评论或私信，随后随机探索 | 必达状态全部到达。全路径外发网络请求为 `0`，且不写入发送或频控账本；面板不出现私信草稿、话术预览、发送配额或实发开关；对话框控件无遮挡并阻断背景导航 |
 | [TikTok / Shopee / Temu 离线工作流](../scripts/bombadil/marketplace.spec.js)，400px | 真实指针覆盖：Amazon 商品库 SKU 提取保存；Shopee 有效多 SKU 绑定与快速三连击防重提、不匹配 SKU 拦截及关闭切平台重开表单恢复；Temu 上品多商品备注隔离、站点与表单恢复、有效多 SKU 绑定防重提与缺失 SKU 拦截；Temu 全托管未保存草稿恢复与三连击防重提；TikTok 墨西哥草稿预填、有效 SKU A→B 切换、缺失源 SKU 拦截、重复提审去重及审核跟踪取消防重入 | 12 项必达状态全部到达。零外部网络请求；任意时刻最多一个工作流弹窗打开；绑定的 SKU 绝不含缺失/不匹配项；Temu 多商品备注与各平台表单状态跨关闭/切平台恢复且互不串台；Shopee / Temu / 全托管 / TikTok 提审与审核取消处理器严格仅调用 1 次；对话框控件无遮挡 |
 
 ## 样式同步与真实指针校验
@@ -22,7 +22,7 @@
 
 - `settings`（2 项）：`basic`、`advanced`
 - `graph`（4 项）：`two-sources`、`one-source`、`domain-filter`、`empty`
-- `xhs`（9 项）：`xhs-opened`、`lead-a-dm-preview`、`lead-a-draft-prefilled`、`lead-b-invalidated-old`、`lead-b-dm-refreshed`、`lead-a-custom-edited-invalidated`、`sensitive-word-blocked`、`cooldown-lead-blocked`、`live-toggle-guarded`
+- `xhs`（9 项，状态 ID 以 [coverage.js](../scripts/bombadil/coverage.js) 登记为准）：`xhs-opened`、`insight-visible`、`intent-filtered`、`lead-selected`、`keywords-suggested`、`exported-json`、`exported-csv`、`crm-uploaded`、`reanalyzed`。离线演练只验证打开面板、市场洞察、意向筛选、线索选择、搜索词建议、JSON/CSV 导出、CRM 入库标识和模型重分析。
 - `marketplace`（12 项）：`product-library-saved`、`shopee-sku-bound`、`shopee-bad-sku-blocked`、`shopee-form-restored`、`temu-notes-isolated`、`temu-form-restored`、`temu-sku-bound`、`temu-bad-sku-blocked`、`hosted-form-restored`、`hosted-dedup-submitted`、`tiktok-sku-bound-and-blocked`、`tiktok-dedup-submitted`
 - `panel`（20 项）：`alpha-draft`、`history`、`beta-draft`、`alpha-restored`、`context-off`、`article-context`、`settings-consent`、`workflow-catalog-return`、`shopee-seller`、`amazon-product`、`temu-seller`、`temu-permission`、`temu-granted`、`parallel-draft-isolated`、`parallel-streaming`、`parallel-stop-isolated`、`parallel-b-completed`、`hitl-queued`、`hitl-approved`、`hitl-rejected`
 
