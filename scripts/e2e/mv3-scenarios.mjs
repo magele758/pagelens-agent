@@ -282,19 +282,48 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
         const inboxPollResp = await page1.evaluate(() => chrome.runtime.sendMessage({ type: 'pl.agentInbox.poll' }));
         check('sw-route-agent-inbox-poll', inboxPollResp != null && inboxPollResp.ok !== false);
 
+        const page1TabId = await page1.evaluate(async () => (await chrome.tabs.getCurrent())?.id ?? null);
+        check('page1-current-tab-id-resolved', Number.isInteger(page1TabId), `tabId=${page1TabId}`);
+
+        // Default openFullTab: Chromium 146+ exposes own-extension tab URLs without global `tabs` permission
+        // and reuses page1 (`reused: true`), whereas earlier Chromium falls back to creating a tab (`reused: false`).
         const openFullTabResp = await page1.evaluate(() => chrome.runtime.sendMessage({
           type: 'pl.surface.openFullTab',
           sessionId: '',
         }));
         check(
-          'sw-route-open-full-tab-creates-focus-tab',
-          openFullTabResp?.ok === true && Number.isInteger(openFullTabResp.tabId) && Number.isInteger(openFullTabResp.windowId),
+          'sw-route-open-full-tab-default',
+          openFullTabResp?.ok === true
+            && Number.isInteger(openFullTabResp.tabId)
+            && Number.isInteger(openFullTabResp.windowId)
+            && (openFullTabResp.reused ? openFullTabResp.tabId === page1TabId : openFullTabResp.tabId !== page1TabId),
           JSON.stringify(openFullTabResp),
         );
-        const createdFocusPage = await waitUntil(
-          () => context.pages().find((p) => p !== page1 && p.url().startsWith(`chrome-extension://${extensionId}/sidepanel/index.html?mode=tab`)),
-          { timeoutMs: 8_000, label: 'SW-created standalone focus tab' },
+
+        // Explicit newTab=true must always create a fresh standalone focus tab in SW across all Chromium versions.
+        const createdTabResp = await page1.evaluate(() => chrome.runtime.sendMessage({
+          type: 'pl.surface.openFullTab',
+          sessionId: '',
+          newTab: true,
+        }));
+        check(
+          'sw-route-open-full-tab-new-tab',
+          createdTabResp?.ok === true
+            && createdTabResp.reused === false
+            && Number.isInteger(createdTabResp.tabId)
+            && createdTabResp.tabId !== page1TabId,
+          JSON.stringify(createdTabResp),
         );
+        const createdFocusPage = await waitUntil(async () => {
+          const candidates = context.pages().filter((p) => p !== page1 && p.url().startsWith(panelUrl));
+          for (const candidate of candidates) {
+            const tabId = await candidate
+              .evaluate(async () => (await chrome.tabs.getCurrent())?.id ?? null)
+              .catch(() => null);
+            if (tabId === createdTabResp.tabId) return candidate;
+          }
+          return null;
+        }, { timeoutMs: 12_000, label: `SW-created standalone focus tab (tabId=${createdTabResp.tabId})` });
         activePages.push(createdFocusPage);
         await createdFocusPage.waitForFunction(() => document.documentElement.dataset.pagelensWired === '1', { timeout: 15_000 });
         const createdSurface = await createdFocusPage.evaluate(() => document.documentElement.dataset.surface || '');
@@ -366,7 +395,8 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
         return {
           extensionId,
           swUrl: unmodifiedSession.swUrl,
-          createdFocusTabId: openFullTabResp.tabId,
+          openFullTabDefaultReused: Boolean(openFullTabResp.reused),
+          createdFocusTabId: createdTabResp.tabId,
           persistedTheme: afterReload.theme,
         };
       },
