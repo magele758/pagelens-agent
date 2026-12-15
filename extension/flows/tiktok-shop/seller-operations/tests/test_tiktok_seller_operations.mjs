@@ -18,6 +18,8 @@ import { canReadTiktokSellerData, readTiktokSellerData, tiktokSellerCsv } from "
 import { openTiktokWorkflowTab, waitForTiktok } from "../workflow-tab.js";
 
 const sellerOrigin = "https://seller.tiktokshopglobalselling.com";
+const ordersToShipUrl = sellerOrigin + "/order?order_status[]=1&selected_sort=1&tab=to_ship";
+const financeOverviewUrl = sellerOrigin + "/finance/bills?subTab=paid&tab=overview";
 const routeFixtures = {
   "tiktok-product-data": {
     kind: "products",
@@ -104,6 +106,17 @@ test("routes expose the five modules, their sources and recognized redirect alia
   assert.equal(tiktokSellerDataPage(trailingSlash)?.region, "MX");
   for (const path of ["/", "/order/edit", "/order-details", "/product/unknown", "/finance/bills-unrelated"]) {
     assert.equal(tiktokSellerDataPage(sellerOrigin + path), null, path);
+  }
+});
+
+test("routes recognize the final URLs observed in the MX Seller Center", () => {
+  for (const [url, kind, path, region] of [
+    [ordersToShipUrl, "orders", "/order", null],
+    [financeOverviewUrl, "finance", "/finance/bills", null],
+    [sellerOrigin + "/promotion/campaign-tools/all?shop_region=MX", "campaigns", "/promotion/campaign-tools/all", "MX"],
+    [sellerOrigin + "/promotion/campaign-tools/management?shop_region=MX", "campaigns", "/promotion/campaign-tools/management", "MX"],
+  ]) {
+    assert.deepEqual(tiktokSellerDataPage(url), { kind, origin: sellerOrigin, path, url, region }, url);
   }
 });
 
@@ -290,6 +303,23 @@ test("page state extracts product fields from the seven-column seller table", ()
   });
 });
 
+test("page state reads the alternate navbar only when its shop trigger is unambiguous", () => {
+  withTiktokSellerPage({
+    navbar: `<nav class="NavBar-SiywCq"><nav class="ub-container-b584f8">
+      <div class="ub-trigger-d074c3"><span class="ub-text-db8f13">Jemby</span></div>
+    </nav></nav>`,
+    markup: fixtureProductTable +
+      '<div class="ub-trigger-d074c3"><span class="ub-text-db8f13">Shop inside page content</span></div>',
+  }, (read, document) => {
+    assert.equal(read().shop.name, "Jemby");
+    document.querySelector(".ub-container-b584f8").insertAdjacentHTML("beforeend",
+      '<div class="ub-trigger-d074c3"><span class="ub-text-db8f13">Mercado Sur</span></div>');
+    const ambiguous = read();
+    assert.equal(ambiguous.ok, true);
+    assert.deepEqual(ambiguous.shop, { name: null, region: "MX", origin: sellerOrigin });
+  });
+});
+
 test("page state reads an empty order list and zero fulfillment metrics", () => {
   withTiktokSellerPage({ url: sellerOrigin + "/order?shop_region=MX", kind: "orders", markup: `
     <h1>管理订单</h1>
@@ -384,6 +414,57 @@ test("page state reads eligible campaign cards without enrolling", () => {
   });
 });
 
+test("page state reads both MX year-end campaign div cards without clicking enrollment controls", () => {
+  const period = "2026/12/8 00:00(GMT-6) - 2026/12/18 23:59(GMT-6)";
+  const hit = "【Hit 品池】年终大促 #FinDeAñoConTikTokShop";
+  const general = "【General 品池-GMV Max广告要求】年终大促 #FinDeAñoConTikTokShop";
+  withTiktokSellerPage({
+    url: sellerOrigin + "/promotion/campaign-tools/all?shop_region=MX",
+    kind: "campaigns",
+    markup: `
+      <div class="theme-arco-tabs-header-title-active">可报名活动</div>
+      <div role="combobox" aria-valuetext="全部活动"></div>
+      <div class="px-24 py-20 bg-white rounded-8">
+        <div>年终大促</div>
+        <div>正式活动时间: ${period}</div>
+        <button type="button">自动报名</button>
+        <div>一键报名（2 个子活动）<button type="button">全部报名</button></div>
+        ${[hit, general].map(name => `
+          <div class="self-stretch flex items-center gap-x-24 w-full justify-between">
+            <div>
+              <div>${name}</div>
+              <div class="campaign-requirement">需要 GMV Max 广告</div>
+              <div>精选展示位</div>
+            </div>
+            <div><div>报名结束时间剩余：</div><div>3 天</div></div>
+            <button type="button">立即报名</button>
+          </div>`).join("")}
+      </div>`,
+  }, (read, document) => {
+    const clicks = [];
+    document.querySelector("main").addEventListener("click", event => clicks.push(event.target.textContent));
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.deepEqual(state.records, [
+      { table: "活动", fields: {
+        活动名称: hit, 活动时间: period, 报名截止: "3 天", 活动权益: "精选展示位", 活动要求: "需要 GMV Max 广告",
+      } },
+      { table: "活动", fields: {
+        活动名称: general, 活动时间: period, 报名截止: "3 天", 活动权益: "精选展示位", 活动要求: "需要 GMV Max 广告",
+      } },
+    ]);
+    assert.deepEqual(state.filters, ["可报名活动", "全部活动"]);
+
+    // In the captured page only General displayed the GMV Max requirement.
+    document.querySelector(".campaign-requirement").remove();
+    assert.deepEqual(read().records, [
+      { table: "活动", fields: { 活动名称: hit, 活动时间: period, 报名截止: "3 天", 活动权益: "精选展示位" } },
+      state.records[1],
+    ]);
+    assert.deepEqual(clicks, []);
+  });
+});
+
 test("page state filters campaign actions and operators from management tables", () => {
   withTiktokSellerPage({ url: sellerOrigin + "/promotion/campaign-tools/management", kind: "campaigns", markup: `
     <h1>活动管理</h1>
@@ -426,6 +507,35 @@ test("page state keeps dash and zero KPIs and reads the headerless GMV table", (
       { table: "GMV 拆解", fields: { 维度: "短视频", "列 2": "0" } },
     ]);
     assert.match(state.warnings.join(" "), /图表.*时间序列/u);
+  });
+});
+
+test("page state names the GMV card and splits its single-cell tree rows", () => {
+  withTiktokSellerPage({ url: sellerOrigin + "/compass/data-overview?shop_region=MX", kind: "marketing", markup: `
+    <h1>数据分析</h1>
+    <section>
+      <div><div>GMV 拆解</div><button>按内容类型</button><button>按订单来源</button></div>
+      <div class="core-table-container"><table><tbody>
+        <tr class="core-table-has-tree-expand"><td>
+          <span>直播</span><a href="#live">查看数据分析</a><span>-</span><span>0%</span>
+        </td></tr>
+        <tr class="core-table-has-tree-expand"><td>
+          <span class="core-table-indent" style="padding-left: 16px"></span>
+          <span>联盟</span><span>（贡献度 0%）</span><span>-</span><span>0%</span>
+        </td></tr>
+        <tr class="core-table-has-tree-expand"><td>
+          <span>商品卡</span><span>-</span><span>0%</span>
+        </td></tr>
+      </tbody></table></div>
+    </section>
+  ` }, read => {
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.deepEqual(state.records, [
+      { table: "GMV 拆解", fields: { 维度: "直播", GMV: "-", 占比: "0%", 层级: "主项" } },
+      { table: "GMV 拆解", fields: { 维度: "联盟", GMV: "-", 占比: "0%", 贡献度: "0%", 层级: "子项" } },
+      { table: "GMV 拆解", fields: { 维度: "商品卡", GMV: "-", 占比: "0%", 层级: "主项" } },
+    ]);
   });
 });
 
@@ -486,6 +596,71 @@ test("page state merges split finance tables, reads balances, and excludes accou
   });
 });
 
+const financeOverviewStats = { 净收益: "MX$0", 已到账: "MX$0", 正在处理: "MX$0", 未结算: "MX$0" };
+
+function financeOverviewCards(stats) {
+  return Object.entries(stats).map(([label, amount]) => `
+    <div class="overview-card">
+      <div><div class="tabs-title">${label}</div><button type="button" aria-label="指标说明">?</button></div>
+      <div><div class="price">${amount}</div><div>查看明细</div></div>
+    </div>`).join("");
+}
+
+test("page state pairs the four finance overview card titles and prices", () => {
+  withTiktokSellerPage({
+    url: financeOverviewUrl,
+    kind: "finance",
+    markup: '<h1>财务概览</h1><div class="theme-arco-tabs-header-title-active">已到账</div>' +
+      financeOverviewCards(financeOverviewStats),
+  }, read => {
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.deepEqual(state.stats, financeOverviewStats);
+    assert.deepEqual(state.records, []);
+  });
+});
+
+test("page state separates deposit balances and pairs all eleven split-table columns", () => {
+  withTiktokSellerPage({ url: sellerOrigin + "/deposit?shop_region=MX", kind: "finance", markup: `
+    <h1>保证金</h1>
+    <div class="balance-card">
+      <div class="balance-label">余额</div>
+      <div class="balance-value">
+        <span>MX$8,000.00</span><div class="balance-badge">可提现：MX$0.00</div>
+      </div>
+    </div>
+    <div class="balance-payable"><span>应付总金额：</span><span>MX$8,000.00</span></div>
+    <div class="theme-arco-table">
+      <div class="theme-arco-table-header"><table><thead><tr>
+        <th>订单 ID</th><th>创建时间</th><th>更新时间</th><th>订单类型</th><th>充值金额</th>
+        <th>付款金额</th><th>费用</th><th>付款方式</th><th>订单状态</th><th>汇率</th><th>备注</th>
+      </tr></thead></table></div>
+      <div class="theme-arco-table-body"><table><tbody><tr>
+        <td>DEPOSIT-001</td><td>2026/04/28 04:09:49</td><td>2026/04/28 04:10:37</td>
+        <td>充值</td><td>$8,000.00</td><td>¥3,233.31</td><td>¥32.01</td><td>测试付款方式</td>
+        <td>成功</td><td>0.400162</td><td>测试备注</td>
+      </tr></tbody></table></div>
+    </div>
+  ` }, read => {
+    const state = read();
+    assert.equal(state.ok, true);
+    assert.deepEqual(state.stats, { 余额: "MX$8,000.00", 可提现: "MX$0.00", 应付总金额: "MX$8,000.00" });
+    assert.deepEqual(state.records, [{ table: "保证金", fields: {
+      "订单 ID": "DEPOSIT-001",
+      创建时间: "2026/04/28 04:09:49",
+      更新时间: "2026/04/28 04:10:37",
+      订单类型: "充值",
+      充值金额: "$8,000.00",
+      付款金额: "¥3,233.31",
+      费用: "¥32.01",
+      付款方式: "测试付款方式",
+      订单状态: "成功",
+      汇率: "0.400162",
+      备注: "测试备注",
+    } }]);
+  });
+});
+
 for (const nextLabel of ["下一个", "下一页", "Next"]) {
   test(`page state validates the page key before clicking ${nextLabel}`, () => {
     withTiktokSellerPage({ markup: fixtureProductTable + `
@@ -536,18 +711,144 @@ const runtimeOrdersFirstPage = sellerOrigin + "/order?status=all";
 const runtimeOrdersSecondPage = sellerOrigin + "/order?status=all&page=2";
 const runtimeLoginUrl = "https://accounts.tiktok.com/login";
 
+async function withRuntimeSellerPage({ url, markup, afterScript }, run) {
+  const dom = new JSDOM(`<!doctype html><title>TikTok Shop 卖家中心</title>${fixtureShop}<main>${markup}</main>`, {
+    url,
+    runScripts: "outside-only",
+  });
+  const tab = { id: 24, active: true, status: "complete", url };
+  const previousChrome = globalThis.chrome;
+  globalThis.chrome = {
+    tabs: {
+      get: async id => {
+        assert.equal(id, tab.id);
+        return { ...tab };
+      },
+    },
+    scripting: {
+      executeScript: async ({ func, args }) => {
+        const result = runSellerScript(dom, func, args);
+        afterScript?.(result, dom.window.document);
+        return [{ frameId: 0, documentId: "seller-document", result }];
+      },
+    },
+  };
+  try {
+    await run(dom, tab);
+  } finally {
+    if (previousChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = previousChrome;
+    dom.window.close();
+  }
+}
+
+test("runtime harvests all virtual product rows, deduplicates by ID and restores scroll", async () => {
+  const ids = Array.from({ length: 19 }, (_, index) => String(1738659584143885900n + BigInt(index)));
+  const initialTop = 120;
+  const kind = "products";
+  await withRuntimeSellerPage({ url: fixtureProducts, markup: `
+    <h1>管理商品</h1>
+    <div class="core-table-container">
+      <div class="core-table-content-inner" style="overflow-y: auto">
+        <table>
+          <thead><tr>
+            <th></th><th></th><th>商品</th><th>表现</th><th>状态</th><th>库存</th><th>零售价</th><th>操作</th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+    <div>总行数：19</div>
+    <ul class="core-pagination">
+      <li aria-current="page">1</li><li aria-disabled="true"><button type="button">下一页</button></li>
+    </ul>
+  ` }, async (dom, tab) => {
+    const document = dom.window.document;
+    const scroller = document.querySelector(".core-table-content-inner");
+    const tbody = scroller.querySelector("tbody");
+    let top = initialTop;
+
+    function renderRows() {
+      const first = top < 720 ? 0 : top < 1440 ? 7 : 14;
+      // Moving within the same window can refresh inventory without changing product IDs.
+      const stock = top === initialTop ? 10 : 9;
+      const rows = ids.slice(first, first + 7).map((id, index) => `
+        <tr>
+          <td><input type="checkbox" aria-label="选择商品"></td>
+          <td><button type="button" aria-label="展开库存"></button></td>
+          <td><div>商品 ${first + index + 1}</div><div>ID：${id}</div></td>
+          <td>--</td><td>已下架</td><td>${stock}</td><td>MX$4,672.50</td><td></td>
+        </tr>`);
+      rows.splice(1, 0, '<tr class="core-table-expand-content"><td colspan="8">库存展开详情</td></tr>');
+      tbody.innerHTML = rows.join("");
+    }
+
+    Object.defineProperties(scroller, {
+      scrollHeight: { value: 2240 },
+      clientHeight: { value: 800 },
+      scrollTop: {
+        get: () => top,
+        set(value) {
+          top = value;
+          renderRows();
+        },
+      },
+    });
+    renderRows();
+
+    const first = runSellerScript(dom, operateTiktokSellerData, [{ kind, expectedUrl: tab.url }]);
+    assert.equal(first.ok, true);
+    assert.equal(first.page, 1);
+    assert.equal(first.total, 19);
+    assert.equal(first.next, false);
+    assert.deepEqual(first.records.map(record => record.fields["商品 ID"]), ids.slice(0, 7));
+    assert.doesNotMatch(JSON.stringify(first.records), /库存展开详情|列 [12]/u);
+    assert.match(first.warnings.join(" "), /7\s*\/\s*19.*虚拟滚动/u);
+    assert.equal(scroller.scrollTop, initialTop);
+
+    const report = await readTiktokSellerData({ tab, kind });
+    assert.equal(report.pages, 1);
+    assert.equal(report.total, 19);
+    assert.equal(report.hasMore, false);
+    assert.deepEqual(report.records.map(record => record.fields["商品 ID"]), ids);
+    assert.equal(report.records[0].fields.库存, "10");
+    assert.deepEqual(report.warnings, []);
+    assert.equal(scroller.scrollTop, initialTop);
+  });
+});
+
+test("runtime retries the finance overview when the only amount is a hydration placeholder", async () => {
+  const seenStats = [];
+  await withRuntimeSellerPage({
+    url: financeOverviewUrl,
+    markup: '<div><span class="tabs-title">未结算</span><span class="price">--</span></div>',
+    afterScript(result, document) {
+      seenStats.push(result.stats);
+      document.querySelector(".price").textContent = "MX$0";
+    },
+  }, async (_dom, tab) => {
+    const report = await readTiktokSellerData({ tab, kind: "finance" });
+    assert.deepEqual(seenStats, [{ 未结算: "--" }, { 未结算: "MX$0" }]);
+    assert.deepEqual(report.stats, { 未结算: "MX$0" });
+    assert.deepEqual(report.records, []);
+  });
+});
+
 async function withRuntimeOrders(run, {
+  sourceUrl = runtimeOrdersUrl,
+  firstUrl = runtimeOrdersFirstPage,
+  firstFilter = "全部订单",
   secondUrl = runtimeOrdersSecondPage,
-  secondFilter = "全部订单",
+  secondFilter = firstFilter,
   secondDocumentId = "orders-document",
   afterNextScript,
 } = {}) {
   const dom = new JSDOM(
     '<title>管理订单</title><body data-atlas-shop-region="MX">' +
     '<nav id="navbar"><span class="shop-name">Mercado Prueba</span></nav><main></main>',
-    { url: runtimeOrdersFirstPage, runScripts: "outside-only" },
+    { url: firstUrl, runScripts: "outside-only" },
   );
-  const tab = { id: 21, windowId: 4, active: true, url: runtimeOrdersUrl };
+  const tab = { id: 21, windowId: 4, active: true, url: sourceUrl };
   const current = { ...tab, status: "complete" };
   const scripts = [];
   let documentId = "orders-document";
@@ -566,7 +867,7 @@ async function withRuntimeOrders(run, {
         <button type="button" ${page === 2 ? "disabled" : ""}>下一页</button>
       </nav>`;
   }
-  renderPage(1, "全部订单");
+  renderPage(1, firstFilter);
   dom.window.document.querySelector("nav[aria-label='分页'] button:last-child").addEventListener("click", () => {
     nextClicks++;
     dom.window.history.replaceState(null, "", secondUrl);
@@ -636,6 +937,31 @@ test("runtime reads two order pages after the SPA drops shop_region", async () =
     assert.ok(scripts[1].args[0].expectedPageKey);
     assert.deepEqual(scripts[1].args[0].expectedShop, report.shop);
     assert.deepEqual(scripts[2].args[0].expectedShop, report.shop);
+  });
+});
+
+test("runtime accepts initial MX order query hydration and blocks later query changes during pagination", async () => {
+  const sourceUrl = sellerOrigin + "/order?shop_region=MX";
+  await withRuntimeOrders(async ({ tab, scripts, nextClicks }) => {
+    const report = await readTiktokSellerData({ tab, allPages: true });
+    assert.equal(report.sourceUrl, sourceUrl);
+    assert.equal(report.shop.region, "MX");
+    assert.deepEqual(report.filters, ["待发货"]);
+    assert.equal(report.pages, 1);
+    assert.equal(report.hasMore, true);
+    assert.deepEqual(report.records.map(({ fields, page }) => [fields["订单号"], page]), [["MX-1001", 1]]);
+    assert.equal(nextClicks(), 1);
+    assert.deepEqual(scripts.map(({ target, args }) => [target, args[0].expectedUrl]), [
+      [{ tabId: tab.id, frameIds: [0] }, ordersToShipUrl],
+      [{ tabId: tab.id, documentIds: ["orders-document"] }, ordersToShipUrl],
+    ]);
+    assert.equal(report.warnings.length, 1);
+    assert.match(report.warnings[0], /查询条件已变化.*已保留之前读取的记录/u);
+  }, {
+    sourceUrl,
+    firstUrl: ordersToShipUrl,
+    firstFilter: "待发货",
+    secondUrl: ordersToShipUrl.replace("selected_sort=1", "selected_sort=2") + "&page=2",
   });
 });
 
