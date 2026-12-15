@@ -527,7 +527,7 @@ export function createOrcaAdapter(opts = {}) {
     return assertCleanArg(id, "coordinatorId");
   }
 
-  async function runOrca(args, { stdinText, callTimeoutMs = timeoutMs, envSelector = environment } = {}) {
+  async function runOrca(args, { stdinText, callTimeoutMs = timeoutMs, envSelector = environment, envOverlay } = {}) {
     const bin = requireOrcaBin();
     const finalArgs = args.map((a, idx) => assertCleanArg(a, `argv[${idx}]`));
     if (envSelector && !finalArgs.includes("--environment")) {
@@ -538,8 +538,10 @@ export function createOrcaAdapter(opts = {}) {
     }
 
     try {
+      const overlay = envOverlay && typeof envOverlay === "object" ? envOverlay : null;
+      const childEnv = overlay && Object.keys(overlay).length > 0 ? { ...env, ...overlay } : env;
       const { stdout } = await execFileAsync(execFileImpl, bin, finalArgs, {
-        env,
+        env: childEnv,
         timeout: callTimeoutMs,
         ...(stdinText !== undefined ? { input: stdinText } : {}),
       });
@@ -882,7 +884,24 @@ export function createOrcaAdapter(opts = {}) {
       if (req.retryLaunch) args.push("--retry-launch", String(req.retryLaunch));
     }
 
-    const res = await runOrca(args, { envSelector });
+    const callbackAuth = req.callbackAuth || req.callback || null;
+    const envOverlay = {};
+    if (callbackAuth && typeof callbackAuth === "object") {
+      if (callbackAuth.token) envOverlay.PAGELENS_TOKEN = String(callbackAuth.token);
+      if (callbackAuth.taskId || req.pagelensTaskId) {
+        envOverlay.PAGELENS_TASK_ID = String(callbackAuth.taskId || req.pagelensTaskId);
+      }
+      if (callbackAuth.socketPath) {
+        const socketPath = String(callbackAuth.socketPath);
+        envOverlay.PAGELENS_SOCKET = socketPath;
+        envOverlay.PAGELENS_BRIDGE_SOCKET = socketPath;
+      }
+      if (callbackAuth.correlationId) {
+        envOverlay.PAGELENS_CORRELATION_ID = String(callbackAuth.correlationId);
+      }
+    }
+
+    const res = await runOrca(args, { envSelector, envOverlay });
 
     // Read modern launch.outcome / launch.prompt.outcome with backward fallback to agentTerminalHandle.
     const launch = res?.launch && typeof res.launch === "object" ? res.launch : {};

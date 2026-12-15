@@ -7,10 +7,12 @@
  *                          Native Messaging port ──▶ 扩展 SW：bridge.call(request, { session })
  *
  * socket 帧（每行一个 JSON）：
- *   → {type:"hello", token, agentName}        ← {type:"welcome", sessionId, protocol:2, tools, agent} | {type:"error", error}
- *   → {type:"call", callId?, request}          ← {type:"result", callId, response}
+ *   → {type:"hello", token, agentName, targetDeviceId?, profileMarker?}
+ *        ← {type:"welcome", sessionId, protocol:2, tools, agent} | {type:"error", error}
+ *   → {type:"call", callId?, request, targetDeviceId?, profileMarker?}  ← {type:"result", callId, response}
  *   ← {type:"event", event}                    （订阅后由扩展推送，见 extension/lib/bridge/events.js）
- * port 消息：{type:"bridge.call", sessionId, callId, token, agentName, request} ↔ {type:"bridge.result", sessionId, callId, response}
+ * port 消息：{type:"bridge.call", sessionId, callId, token, agentName, request, targetDeviceId?, profileMarker?}
+ *            ↔ {type:"bridge.result", sessionId, callId, response}
  *            ← {type:"bridge.event", sessionId|null, event}；→ {type:"bridge.session.closed", sessionId}（socket 断开）
  * broker 不校验 token：每次调用都把 token 交给扩展，由扩展按 token 记录判定 scope / origin。
  */
@@ -82,13 +84,111 @@ function probeSocket(socketPath, timeoutMs = 500) {
   });
 }
 
+function processAlive(pid) {
+  const text = String(pid ?? "").trim();
+  if (!/^[1-9]\d*$/.test(text)) return false;
+  const n = Number(text);
+  if (!Number.isInteger(n)) return false;
+  try {
+    process.kill(n, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function sanitizeMeta(value) {
+  if (value == null) return undefined;
+  const s = String(value).replace(/[\u0000\r\n]/g, "").slice(0, 128);
+  return s || undefined;
+}
+
+function pickMeta(override, fallback) {
+  if (override != null) {
+    const cleaned = sanitizeMeta(override);
+    if (cleaned) return cleaned;
+  }
+  return sanitizeMeta(fallback);
+}
+
 export function createBroker({ socketPath = defaultSocketPath(), post, log = () => {} }) {
   const sessions = new Map();
   const pending = new Map();
+  const lockDir = `${socketPath}.lock`;
   let server = null;
   let seq = 0;
+  let listeningIno = null;
+  let lockHeld = false;
 
-  function forward(session, request, kind, clientCallId) {
+  function alreadyRunning() {
+    return new Error(`已有 PageLens 网关在 ${socketPath} 上运行（另一个 Chrome / profile 已启用网关？）`);
+  }
+
+  function readLockPid() {
+    try {
+      return fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim();
+    } catch {
+      return "";
+    }
+  }
+
+  function releaseLock() {
+    if (!lockHeld) return;
+    lockHeld = false;
+    let removable = false;
+    try {
+      removable = fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim() === String(process.pid);
+    } catch (err) {
+      removable = err?.code === "ENOENT";
+    }
+    if (!removable) return;
+    try {
+      fs.rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      /* already gone */
+    }
+  }
+
+  function claimLockDir() {
+    fs.writeFileSync(path.join(lockDir, "pid"), `${process.pid}\n`, { mode: 0o600 });
+    lockHeld = true;
+  }
+
+  async function acquireLock() {
+    try {
+      fs.mkdirSync(lockDir, { mode: 0o700 });
+      claimLockDir();
+      return;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+    }
+    if (await probeSocket(socketPath)) throw alreadyRunning();
+    if (processAlive(readLockPid())) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      if (await probeSocket(socketPath) || processAlive(readLockPid())) throw alreadyRunning();
+    }
+    if (await probeSocket(socketPath)) throw alreadyRunning();
+    const tomb = `${lockDir}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
+    try {
+      fs.renameSync(lockDir, tomb);
+    } catch {
+      throw alreadyRunning();
+    }
+    try {
+      fs.rmSync(tomb, { recursive: true, force: true });
+    } catch {
+      /* lock path is already renamed away */
+    }
+    try {
+      fs.mkdirSync(lockDir, { mode: 0o700 });
+    } catch (err) {
+      if (err?.code === "EEXIST") throw alreadyRunning();
+      throw err;
+    }
+    claimLockDir();
+  }
+
+  function forward(session, request, kind, clientCallId, override) {
     const callId = `b${++seq}`;
     const msg = {
       type: "bridge.call",
@@ -98,6 +198,10 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
       agentName: session.agentName,
       request,
     };
+    const targetDeviceId = pickMeta(override?.targetDeviceId, session.targetDeviceId);
+    const profileMarker = pickMeta(override?.profileMarker, session.profileMarker);
+    if (targetDeviceId) msg.targetDeviceId = targetDeviceId;
+    if (profileMarker) msg.profileMarker = profileMarker;
     if (Buffer.byteLength(JSON.stringify(msg)) > MAX_PORT_MESSAGE_BYTES) {
       const response = brokerError(request?.id, "BAD_REQUEST", "请求超过 1 MB（Chrome Native Messaging 上限）。", "大段 HTML 先写到本机文件，再用 inbox htmlFile 或分段发送。");
       deliver(session, kind, clientCallId, response);
@@ -143,6 +247,8 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
       session.helloSent = true;
       session.token = String(frame.token || "");
       session.agentName = String(frame.agentName || "").slice(0, MAX_AGENT_NAME);
+      session.targetDeviceId = sanitizeMeta(frame.targetDeviceId);
+      session.profileMarker = sanitizeMeta(frame.profileMarker);
       forward(session, { id: `hello-${session.sessionId}`, tool: "list_tools", args: {} }, "hello");
       return;
     }
@@ -152,7 +258,7 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
         writeFrame(session.sock, { type: "result", callId: frame.callId ?? null, response });
         return;
       }
-      forward(session, frame.request, "call", frame.callId);
+      forward(session, frame.request, "call", frame.callId, frame);
       return;
     }
     if (frame?.type === "ping") {
@@ -186,27 +292,91 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
     });
   }
 
+  async function close() {
+    for (const s of sessions.values()) s.sock.destroy();
+    sessions.clear();
+    pending.clear();
+    // server.close() unlinks the bound path by name. Move a replacement aside first.
+    let parked = null;
+    if (!isPipe(socketPath) && listeningIno != null) {
+      try {
+        const st = fs.lstatSync(socketPath);
+        if (!(st.isSocket() && st.ino === listeningIno)) {
+          parked = `${socketPath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.park`;
+          fs.renameSync(socketPath, parked);
+        }
+      } catch {
+        /* ENOENT: path already gone */
+      }
+    }
+    if (server) {
+      const current = server;
+      server = null;
+      await new Promise((resolve) => current.close(() => resolve()));
+    }
+    if (parked) {
+      try {
+        if (!fs.existsSync(socketPath)) fs.renameSync(parked, socketPath);
+      } catch {
+        /* keep the parked file; do not delete a foreign socket */
+      }
+    } else if (!isPipe(socketPath) && listeningIno != null) {
+      try {
+        const st = fs.lstatSync(socketPath);
+        if (st.isSocket() && st.ino === listeningIno) fs.unlinkSync(socketPath);
+      } catch {
+        /* gone */
+      }
+    }
+    listeningIno = null;
+    releaseLock();
+  }
+
   return {
     socketPath,
     async start() {
       if (!isPipe(socketPath)) {
         fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
+        await acquireLock();
         if (fs.existsSync(socketPath)) {
           if (await probeSocket(socketPath)) {
-            throw new Error(`已有 PageLens 网关在 ${socketPath} 上运行（另一个 Chrome / profile 已启用网关？）`);
+            releaseLock();
+            throw alreadyRunning();
           }
-          fs.unlinkSync(socketPath);
+          try {
+            fs.unlinkSync(socketPath);
+          } catch (err) {
+            releaseLock();
+            throw err;
+          }
         }
       }
       server = net.createServer(onConnection);
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(socketPath, () => {
-          server.off("error", reject);
-          resolve();
+      try {
+        await new Promise((resolve, reject) => {
+          server.once("error", reject);
+          server.listen(socketPath, () => {
+            server.off("error", reject);
+            resolve();
+          });
         });
-      });
-      if (!isPipe(socketPath)) fs.chmodSync(socketPath, 0o600);
+      } catch (err) {
+        const current = server;
+        server = null;
+        if (current) await new Promise((resolve) => current.close(() => resolve()));
+        if (listeningIno == null) releaseLock();
+        throw err;
+      }
+      if (!isPipe(socketPath)) {
+        try {
+          fs.chmodSync(socketPath, 0o600);
+          listeningIno = fs.statSync(socketPath).ino;
+          fs.writeFileSync(path.join(lockDir, "inode"), `${listeningIno}\n`, { mode: 0o600 });
+        } catch (err) {
+          await close();
+          throw err;
+        }
+      }
       log(`broker listening on ${socketPath}`);
     },
     handleExtensionMessage(msg) {
@@ -224,20 +394,7 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
       }
     },
     sessionCount: () => sessions.size,
-    async close() {
-      for (const s of sessions.values()) s.sock.destroy();
-      sessions.clear();
-      pending.clear();
-      if (server) await new Promise((resolve) => server.close(() => resolve()));
-      server = null;
-      if (!isPipe(socketPath)) {
-        try {
-          fs.unlinkSync(socketPath);
-        } catch {
-          /* already gone */
-        }
-      }
-    },
+    close,
   };
 }
 
@@ -253,7 +410,16 @@ export class GatewayUnavailableError extends Error {
 }
 
 /** 连 socket → hello → welcome。返回 { sessionId, tools, agent, call(request), close(), closed }。 */
-export function connectGateway({ socketPath = defaultSocketPath(), token, agentName = "", timeoutMs = 5000, onEvent = () => {}, onClose = () => {} } = {}) {
+export function connectGateway({
+  socketPath = defaultSocketPath(),
+  token,
+  agentName = "",
+  timeoutMs = 5000,
+  onEvent = () => {},
+  onClose = () => {},
+  targetDeviceId,
+  profileMarker,
+} = {}) {
   return new Promise((resolve, reject) => {
     const sock = net.connect(socketPath);
     const pending = new Map();
@@ -286,7 +452,7 @@ export function connectGateway({ socketPath = defaultSocketPath(), token, agentN
             tools: frame.tools || [],
             agent: frame.agent || null,
             closed: false,
-            call(request, { timeoutMs: callTimeout = 130_000 } = {}) {
+            call(request, { timeoutMs: callTimeout = 130_000, targetDeviceId: callDevice, profileMarker: callMarker } = {}) {
               if (client.closed) return Promise.reject(new GatewayUnavailableError(socketPath, "连接已断开"));
               const callId = `c${++seq}`;
               return new Promise((res, rej) => {
@@ -295,7 +461,12 @@ export function connectGateway({ socketPath = defaultSocketPath(), token, agentN
                   rej(new Error(`调用 ${request?.tool} 超时`));
                 }, callTimeout);
                 pending.set(callId, { res, rej, t });
-                writeFrame(sock, { type: "call", callId, request });
+                const frame = { type: "call", callId, request };
+                const device = sanitizeMeta(callDevice);
+                const marker = sanitizeMeta(callMarker);
+                if (device) frame.targetDeviceId = device;
+                if (marker) frame.profileMarker = marker;
+                writeFrame(sock, frame);
               });
             },
             close() {
@@ -322,7 +493,14 @@ export function connectGateway({ socketPath = defaultSocketPath(), token, agentN
       }
     });
 
-    sock.on("connect", () => writeFrame(sock, { type: "hello", token: String(token || ""), agentName: String(agentName || "") }));
+    sock.on("connect", () => {
+      const hello = { type: "hello", token: String(token || ""), agentName: String(agentName || "") };
+      const device = sanitizeMeta(targetDeviceId);
+      const marker = sanitizeMeta(profileMarker);
+      if (device) hello.targetDeviceId = device;
+      if (marker) hello.profileMarker = marker;
+      writeFrame(sock, hello);
+    });
     sock.on("data", feed);
     sock.on("error", (err) => {
       if (!client) fail(new GatewayUnavailableError(socketPath, err.code || err.message));

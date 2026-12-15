@@ -1190,7 +1190,9 @@ export function createHerdrAdapter(opts = {}) {
         runEnv.PAGELENS_TASK_ID = String(callbackAuth.taskId || pagelensTaskId);
       }
       if (callbackAuth.socketPath) {
-        runEnv.PAGELENS_BRIDGE_SOCKET = String(callbackAuth.socketPath);
+        const socketPath = String(callbackAuth.socketPath);
+        runEnv.PAGELENS_SOCKET = socketPath;
+        runEnv.PAGELENS_BRIDGE_SOCKET = socketPath;
       }
       if (callbackAuth.correlationId) {
         runEnv.PAGELENS_CORRELATION_ID = String(callbackAuth.correlationId);

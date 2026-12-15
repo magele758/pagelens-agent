@@ -9,6 +9,7 @@ import { draftPort } from "./mx-draft-port.mjs";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -646,7 +647,190 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
   };
 }
 
-export async function handleRequest(req, { pickDirectory = pickProductDirectory, hubRegistry } = {}) {
+const CALLER_EXT_RE = /chrome-extension:\/\/([a-p]{32})(?:\/|$)/;
+
+export function parseCallerExtensionId(argv = process.argv) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (const arg of list) {
+    const matched = String(arg).match(CALLER_EXT_RE);
+    if (matched) return matched[1];
+  }
+  return "";
+}
+
+function relayPrivateDir(opts) {
+  return opts.privateDir || path.join(opts.home || os.homedir(), ".pagelens-private");
+}
+
+function readRelayDiscovery(file) {
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  return {
+    port: parsed.port,
+    pid: parsed.pid,
+    relayId: parsed.relayId,
+    machineId: parsed.machineId,
+  };
+}
+
+function pidIsAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function relayHealthOk(port) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (settled) return;
+      settled = true;
+      resolve(ok);
+    };
+    const req = http.get(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/v1/health",
+        headers: { Host: `127.0.0.1:${port}` },
+      },
+      (res) => {
+        res.resume();
+        finish(res.statusCode === 200);
+      },
+    );
+    req.setTimeout(400, () => {
+      req.destroy();
+      finish(false);
+    });
+    req.on("error", () => finish(false));
+  });
+}
+
+async function relayPresence(record, opts) {
+  if (typeof opts.isAlive === "function") {
+    if (await opts.isAlive(record)) return "ready";
+    return pidIsAlive(record?.pid) ? "starting" : "down";
+  }
+  if (!pidIsAlive(record?.pid)) return "down";
+  return (await relayHealthOk(record.port)) ? "ready" : "starting";
+}
+
+function publicError(err) {
+  const raw = typeof err === "string"
+    ? err
+    : err && typeof err === "object" && typeof err.message === "string"
+      ? err.message
+      : "";
+  const line = raw.split("\n")[0].trim().replace(/plr_[A-Za-z0-9_-]+/g, "[redacted]");
+  return line.slice(0, 300) || "Relay bootstrap 失败。";
+}
+
+async function defaultRequestControl(action, body, ctx) {
+  let mod;
+  try {
+    mod = await import("./relay-daemon.mjs");
+  } catch (err) {
+    if (err?.code === "ERR_MODULE_NOT_FOUND") {
+      return { ok: false, error: "无法加载 relay-daemon.mjs。" };
+    }
+    return { ok: false, error: publicError(err) };
+  }
+  if (typeof mod.requestRelayControl !== "function") {
+    return { ok: false, error: "relay-daemon.mjs 未导出 requestRelayControl。" };
+  }
+  return mod.requestRelayControl(action, body, ctx);
+}
+
+function spawnRelayDaemon(opts) {
+  const spawnImpl = opts.spawnImpl || spawn;
+  const execPath = opts.execPath || process.execPath;
+  const relayDaemonPath = opts.relayDaemonPath
+    || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "relay-daemon.mjs");
+  const child = spawnImpl(execPath, [relayDaemonPath], { detached: true, stdio: "ignore" });
+  child.unref();
+}
+
+export async function bootstrapRelay(req, opts = {}) {
+  // The extension message is not a trust source. Only the native host's caller id is.
+  const extensionId = String(opts.callerExtensionId ?? "");
+  if (!/^[a-p]{32}$/.test(extensionId)) {
+    return { ok: false, op: "relay.bootstrap", error: "缺少可信的扩展 Origin，拒绝签发 browserToken。" };
+  }
+
+  const privateDir = relayPrivateDir(opts);
+  const discoveryPath = path.join(privateDir, "relay.json");
+  const now = typeof opts.now === "function" ? opts.now : Date.now;
+  const sleep = typeof opts.sleep === "function"
+    ? opts.sleep
+    : (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 8000;
+  const deadline = now() + timeoutMs;
+
+  let spawned = false;
+  let record = null;
+  for (;;) {
+    record = readRelayDiscovery(discoveryPath);
+    let presence;
+    try {
+      presence = await relayPresence(record, opts);
+    } catch (err) {
+      return { ok: false, op: "relay.bootstrap", error: publicError(err) };
+    }
+    if (presence === "ready") break;
+    if (presence === "down" && !spawned) {
+      try {
+        spawnRelayDaemon(opts);
+      } catch (err) {
+        return { ok: false, op: "relay.bootstrap", error: publicError(err) };
+      }
+      spawned = true;
+    }
+    if (now() >= deadline) {
+      return { ok: false, op: "relay.bootstrap", error: "Relay Daemon 未就绪。" };
+    }
+    await sleep(50);
+  }
+
+  const body = { extensionId };
+  if (req?.deviceId !== undefined) body.deviceId = req.deviceId;
+  if (req?.scope !== undefined) body.scope = req.scope;
+  if (req?.baseUrl !== undefined) body.baseUrl = req.baseUrl;
+  const requestControl = typeof opts.requestControl === "function" ? opts.requestControl : defaultRequestControl;
+  let result;
+  try {
+    result = await requestControl("bootstrap", body, { privateDir });
+  } catch (err) {
+    return { ok: false, op: "relay.bootstrap", error: publicError(err) };
+  }
+  if (!result || result.ok !== true) {
+    return { ok: false, op: "relay.bootstrap", error: publicError(result?.error) };
+  }
+  const out = {
+    ok: true,
+    op: "relay.bootstrap",
+    port: result.port ?? record?.port,
+    relayId: result.relayId ?? record?.relayId,
+    machineId: result.machineId ?? record?.machineId,
+    browserToken: result.browserToken,
+  };
+  if (result.deviceId !== undefined) out.deviceId = result.deviceId;
+  if (result.authSeq !== undefined) out.authSeq = result.authSeq;
+  return out;
+}
+
+export async function handleRequest(req, opts = {}) {
+  const { pickDirectory = pickProductDirectory, hubRegistry } = opts;
   const op = String(req?.op || "").trim();
   if (op === "hub") {
     const registry = hubRegistry || getDefaultHubRegistry();
@@ -754,6 +938,7 @@ export async function handleRequest(req, { pickDirectory = pickProductDirectory,
       }
     }
   }
+  if (op === "relay.bootstrap") return bootstrapRelay(req, opts);
 
   return { ok: false, error: `未知 op：${op || "(空)"}` };
 }
@@ -1018,6 +1203,8 @@ export function createGatewayMcpHandler({
   connect = connectGateway,
   connectTimeoutMs = 5000,
   notify = () => {},
+  targetDeviceId,
+  profileMarker,
 } = {}) {
   let client = null;
   let connecting = null;
@@ -1031,7 +1218,15 @@ export function createGatewayMcpHandler({
 
   async function ensure() {
     if (client && !client.closed) return client;
-    connecting ||= connect({ socketPath, token, agentName: agentName || clientName || "mcp", timeoutMs: connectTimeoutMs, onEvent })
+    connecting ||= connect({
+      socketPath,
+      token,
+      agentName: agentName || clientName || "mcp",
+      timeoutMs: connectTimeoutMs,
+      onEvent,
+      targetDeviceId,
+      profileMarker,
+    })
       .then((c) => {
         client = c;
         return c;
@@ -1156,7 +1351,7 @@ function writeReply(obj) {
 }
 
 /**
- * Chrome 端口上的消息分发。一次性 op（ping/exec/fs/clipboard_write/hub）照旧一问一答；
+ * Chrome 端口上的消息分发。一次性 op（ping/exec/fs/clipboard_write/hub/relay.bootstrap）照旧一问一答；
  * connectNative 长连接可独立发 hub.attach（出站 External Agent Hub，不绑定 bridge.sock）
  * 或 broker.start（入站 MCP 网关，绑定 bridge.sock），两者互不影响。
  */
@@ -1169,7 +1364,9 @@ export function createHostMessageHandler({
   payloadStore,
   binResolver,
   tasksDir,
+  callerExtensionId,
 }) {
+  const trustedCallerExtensionId = callerExtensionId ?? parseCallerExtensionId();
   let broker = null;
   let starting = null;
   let registryInstance = hubRegistry || null;
@@ -1388,6 +1585,7 @@ export function createHostMessageHandler({
       }
       try {
         const opts = msg?.op === "hub" ? { hubRegistry: getHubRegistry() } : {};
+        opts.callerExtensionId = trustedCallerExtensionId;
         safeWrite(await handleRequest(msg, opts));
       } catch (err) {
         safeWrite({ ok: false, error: err.message || String(err) });
@@ -1491,6 +1689,8 @@ function startMcp() {
   const gateway = createGatewayMcpHandler({
     token: resolved.token,
     agentName,
+    targetDeviceId: process.env.PAGELENS_TARGET_DEVICE_ID || undefined,
+    profileMarker: process.env.PAGELENS_PROFILE_MARKER || undefined,
     notify: (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`),
   });
   attachMcpStdio(process.stdin, process.stdout, (req) => gateway.handle(req));
