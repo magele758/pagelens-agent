@@ -73,15 +73,33 @@ function brokerError(id, code, message, hint) {
 function probeSocket(socketPath, timeoutMs = 500) {
   return new Promise((resolve) => {
     const sock = net.connect(socketPath);
-    const done = (alive) => {
+    const done = (occupied) => {
       clearTimeout(timer);
       sock.destroy();
-      resolve(alive);
+      resolve(occupied);
     };
-    const timer = setTimeout(() => done(false), timeoutMs);
+    const timer = setTimeout(() => done(true), timeoutMs);
     sock.once("connect", () => done(true));
-    sock.once("error", () => done(false));
+    sock.once("error", (err) => done(err.code !== "ECONNREFUSED" && err.code !== "ENOENT"));
   });
+}
+
+function lstatIfExists(file) {
+  try {
+    return fs.lstatSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
+}
+
+function readLockOwner(file) {
+  try {
+    return fs.readlinkSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
+  }
 }
 
 function processAlive(pid) {
@@ -127,65 +145,75 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
   function readLockPid() {
     try {
       return fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim();
-    } catch {
-      return "";
+    } catch (err) {
+      if (err?.code === "ENOENT") return "";
+      throw err;
     }
   }
 
   function releaseLock() {
     if (!lockHeld) return;
     lockHeld = false;
-    let removable = false;
     try {
-      removable = fs.readFileSync(path.join(lockDir, "pid"), "utf8").trim() === String(process.pid);
-    } catch (err) {
-      removable = err?.code === "ENOENT";
-    }
-    if (!removable) return;
-    try {
-      fs.rmSync(lockDir, { recursive: true, force: true });
+      if (readLockPid() !== String(process.pid)) return;
+      const releasedDir = `${lockDir}.released.${crypto.randomUUID()}`;
+      fs.renameSync(lockDir, releasedDir);
+      fs.rmSync(releasedDir, { recursive: true, force: true });
     } catch {
-      /* already gone */
+      /* leave a detached directory for later cleanup if removal fails */
     }
   }
 
-  function claimLockDir() {
-    fs.writeFileSync(path.join(lockDir, "pid"), `${process.pid}\n`, { mode: 0o600 });
-    lockHeld = true;
+  // Serialize lock creation and reaping so a rename can only move the owner we checked.
+  function holdLockTransition(file = `${lockDir}.transition`) {
+    const owner = `${process.pid}:${crypto.randomUUID()}`;
+    for (;;) {
+      try {
+        fs.symlinkSync(owner, file);
+        return () => fs.unlinkSync(file);
+      } catch (err) {
+        if (err?.code !== "EEXIST") throw err;
+      }
+      const prior = readLockOwner(file);
+      if (!prior) continue;
+      const [pid, nonce] = prior.split(":");
+      if (!/^[a-f0-9-]{36}$/i.test(nonce) || processAlive(pid)) throw alreadyRunning();
+      // Recover a transition abandoned by a crashed owner under that owner's own guard.
+      const finishReaping = holdLockTransition(`${lockDir}.transition.${nonce}`);
+      try {
+        if (readLockOwner(file) === prior) fs.unlinkSync(file);
+      } finally {
+        finishReaping();
+      }
+    }
   }
 
-  async function acquireLock() {
+  function acquireLock() {
+    const finishTransition = holdLockTransition();
     try {
+      const existing = lstatIfExists(lockDir);
+      if (existing) {
+        if (!existing.isDirectory() || processAlive(readLockPid())) throw alreadyRunning();
+        const staleDir = `${lockDir}.stale.${process.pid}.${Date.now()}`;
+        try {
+          fs.renameSync(lockDir, staleDir);
+          fs.rmSync(staleDir, { recursive: true, force: true });
+        } catch (err) {
+          // The owner may have released the lock since the ownership check.
+          if (err?.code !== "ENOENT" && lstatIfExists(lockDir)) throw err;
+        }
+      }
       fs.mkdirSync(lockDir, { mode: 0o700 });
-      claimLockDir();
-      return;
-    } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
+      try {
+        fs.writeFileSync(path.join(lockDir, "pid"), `${process.pid}\n`, { mode: 0o600 });
+        lockHeld = true;
+      } catch (err) {
+        fs.rmSync(lockDir, { recursive: true, force: true });
+        throw err;
+      }
+    } finally {
+      finishTransition();
     }
-    if (await probeSocket(socketPath)) throw alreadyRunning();
-    if (processAlive(readLockPid())) {
-      await new Promise((resolve) => setTimeout(resolve, 50));
-      if (await probeSocket(socketPath) || processAlive(readLockPid())) throw alreadyRunning();
-    }
-    if (await probeSocket(socketPath)) throw alreadyRunning();
-    const tomb = `${lockDir}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString("hex")}`;
-    try {
-      fs.renameSync(lockDir, tomb);
-    } catch {
-      throw alreadyRunning();
-    }
-    try {
-      fs.rmSync(tomb, { recursive: true, force: true });
-    } catch {
-      /* lock path is already renamed away */
-    }
-    try {
-      fs.mkdirSync(lockDir, { mode: 0o700 });
-    } catch (err) {
-      if (err?.code === "EEXIST") throw alreadyRunning();
-      throw err;
-    }
-    claimLockDir();
   }
 
   function forward(session, request, kind, clientCallId, override) {
@@ -337,18 +365,19 @@ export function createBroker({ socketPath = defaultSocketPath(), post, log = () 
     async start() {
       if (!isPipe(socketPath)) {
         fs.mkdirSync(path.dirname(socketPath), { recursive: true, mode: 0o700 });
-        await acquireLock();
-        if (fs.existsSync(socketPath)) {
-          if (await probeSocket(socketPath)) {
-            releaseLock();
-            throw alreadyRunning();
-          }
-          try {
+        const stale = lstatIfExists(socketPath);
+        const staleInode = stale?.ino;
+        if (stale && (!stale.isSocket() || (await probeSocket(socketPath)))) throw alreadyRunning();
+        acquireLock();
+        try {
+          const current = lstatIfExists(socketPath);
+          if (current) {
+            if (!current.isSocket() || current.ino !== staleInode || current.dev !== stale?.dev) throw alreadyRunning();
             fs.unlinkSync(socketPath);
-          } catch (err) {
-            releaseLock();
-            throw err;
           }
+        } catch (err) {
+          releaseLock();
+          throw err;
         }
       }
       server = net.createServer(onConnection);

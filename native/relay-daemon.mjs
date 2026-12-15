@@ -44,6 +44,8 @@ const privateDirectory = () => process.env.PAGELENS_RELAY_PRIVATE_DIR ?? path.jo
 const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
 const safeHex = (received, expected) => typeof received === "string" && HEX_SHA256.test(received)
   && timingSafeEqual(Buffer.from(received, "hex"), expected);
+const proofHex = (secret, message) => createHmac("sha256", secret).update(message).digest("hex");
+const confirmedSequence = record => record.confirmedAuthSeq ?? record.authSeq;
 
 function oneHeader(req, name) {
   const values = req.headersDistinct[name];
@@ -187,7 +189,7 @@ class RelayStore {
 
 function normalizeScope(raw) {
   const values = ["tenantId", "userId", "identify", "edition"].map(key => {
-    const value = raw?.[key];
+    const value = key === "edition" ? raw?.edition ?? raw?.clientType : raw?.[key];
     return text(Number.isSafeInteger(value) ? String(value) : value, 256);
   });
   if (values.some(value => !value || value.includes("|")) || !["0", "1"].includes(values[2])) return null;
@@ -303,6 +305,14 @@ function scopedResult(value) {
 
 function authRejected(status, value) {
   return status === 401 || status === 403 || [value?.code, scopedResult(value).code].some(code => String(code) === "-702");
+}
+
+function relayUnauthorized(status, body) {
+  return status === 401 && body?.code === "relay_unauthorized";
+}
+
+function gatewayRejected(status, body) {
+  return authRejected(status, body) || (body === null && [301, 302, 303, 307, 308].includes(status));
 }
 
 function boundedResult(result) {
@@ -543,10 +553,10 @@ class RelayDaemon {
     }
   }
 
-  credentialOperation(action, body) {
+  credentialOperation(action, body, binding) {
     if (action === "bootstrap") return this.bootstrap(body);
-    if (action === "pair-code") return this.createPairCode(body);
-    return this.createBatchTicket(body);
+    if (action === "pair-code") return this.createPairCode(body, binding);
+    return this.createBatchTicket(body, binding);
   }
 
   assertRunning() {
@@ -557,9 +567,9 @@ class RelayDaemon {
     if (Object.keys(next.credentials).length >= MAX_DEVICES) throw fail("device_capacity", 503);
     const deviceId = typeof preferredId === "string" && DEVICE_ID.test(preferredId) && !next.credentials[preferredId]
       ? preferredId : `pl-${randomUUID()}`;
-    const record = { browserToken: randomBytes(32).toString("base64url"), authSeq: 1, extensionId, ...enrollmentInfo };
+    const record = { browserToken: randomBytes(32).toString("base64url"), confirmedAuthSeq: 1, extensionId, ...enrollmentInfo };
     next.credentials[deviceId] = record;
-    return { deviceId, browserToken: record.browserToken, authSeq: record.authSeq };
+    return { deviceId, browserToken: record.browserToken, authSeq: record.confirmedAuthSeq };
   }
 
   publicCredentials(information) {
@@ -572,21 +582,21 @@ class RelayDaemon {
     if (!this.extensionAllowed(body.extensionId)) throw fail("invalid_extension", 403);
     const current = this.store.devices;
     const next = { ...current, credentials: { ...current.credentials } };
-    const credentials = this.addCredential(next, body.extensionId, { ...enrollment(body), nativeBootstrap: true }, body.deviceId);
+    const credentials = this.addCredential(next, body.extensionId, { nativeBootstrap: true }, body.deviceId);
     this.store.saveDevices(next);
     return this.publicCredentials(credentials);
   }
 
-  createPairCode(body = {}) {
-    return this.createGrant(body, "code", PAIR_TTL, 1);
+  createPairCode(body = {}, binding) {
+    return this.createGrant(body, "code", PAIR_TTL, 1, binding);
   }
 
-  createBatchTicket(body = {}) {
+  createBatchTicket(body = {}, binding) {
     const maxUses = positiveOption(body.maxUses, 1, MAX_DEVICES);
-    return this.createGrant(body, "ticket", TICKET_TTL, maxUses);
+    return this.createGrant(body, "ticket", TICKET_TTL, maxUses, binding);
   }
 
-  createGrant(body, kind, ttl, maxUses) {
+  createGrant(body, kind, ttl, maxUses, binding) {
     this.assertRunning();
     if (body.extensionId != null && !this.extensionAllowed(body.extensionId)) throw fail("invalid_extension", 403);
     const current = this.store.devices;
@@ -595,7 +605,7 @@ class RelayDaemon {
     if (Object.keys(grants).length >= 256) throw fail("grant_capacity", 503);
     const secret = randomBytes(kind === "code" ? 6 : 32).toString("base64url");
     const expiresAt = now + ttl;
-    grants[hash(secret)] = { kind, expiresAt, maxUses, extensionId: body.extensionId ?? null, ...enrollment(body) };
+    grants[hash(secret)] = { kind, expiresAt, maxUses, extensionId: body.extensionId ?? null, ...binding };
     this.store.saveDevices({ ...current, grants });
     return { ok: true, [kind]: secret, expiresAt, ...(kind === "ticket" && { maxUses }) };
   }
@@ -679,27 +689,29 @@ class RelayDaemon {
   }
 
   authenticate(session, message) {
-    const { type, deviceId, authSeq, hmac } = message;
+    const { type, deviceId, authSeq, hmac, clientNonce = "" } = message;
     const instanceId = text(message.instanceId);
     if (type !== MSG.AUTH_RESPONSE || typeof deviceId !== "string" || !DEVICE_ID.test(deviceId) || !instanceId ||
+        typeof clientNonce !== "string" || (clientNonce && !HEX_SHA256.test(clientNonce)) ||
         !Number.isSafeInteger(authSeq) || authSeq < 0) throw fail("auth_failed");
     const current = this.store.devices;
     const record = current.credentials[deviceId];
     const secret = record?.browserToken ?? this.store.key;
     const expected = createHmac("sha256", secret).update(session.nonce).digest();
-    if (!safeHex(hmac, expected) || !record || record.extensionId !== session.extensionId || authSeq > record.authSeq) {
+    const confirmed = record && confirmedSequence(record);
+    // A browser can persist the offered sequence just before its ACK is lost.
+    if (!safeHex(hmac, expected) || !record || record.extensionId !== session.extensionId ||
+        !Number.isSafeInteger(confirmed + 1) || authSeq > confirmed + 1) {
       throw fail("auth_failed");
     }
     const active = this.activeByDeviceId.get(deviceId);
-    const next = { ...current, credentials: { ...current.credentials } };
-    const clone = authSeq < record.authSeq || (active && active.instanceId !== instanceId);
-    const credentials = clone
-      ? this.addCredential(next, session.extensionId, {
-        scope: record.scope, baseUrl: record.baseUrl, nativeBootstrap: record.nativeBootstrap === true,
-      })
-      : { deviceId, authSeq: record.authSeq + 1 };
-    if (!clone) next.credentials[deviceId] = { ...record, authSeq: credentials.authSeq };
-    this.store.saveDevices(next);
+    const clone = authSeq < confirmed || (active && active.ws.readyState === 1 && active.instanceId !== instanceId);
+    const binding = !record.nativeBootstrap && record.scope && record.baseUrl
+      ? { scope: record.scope, baseUrl: record.baseUrl } : null;
+    const { relayId, machineId } = this.discovery;
+    const proof = clientNonce
+      ? { serverHmac: proofHex(secret, `${session.nonce}:${clientNonce}:${relayId}:${deviceId}`) } : {};
+    const credentials = clone ? this.rebindCredential(session, record, binding) : { deviceId, authSeq: confirmed };
     if (!clone && active) {
       this.depart(active);
       active.ws.close(1000, "reconnected");
@@ -707,16 +719,44 @@ class RelayDaemon {
     session.deviceId = credentials.deviceId;
     session.instanceId = instanceId;
     session.authSeq = credentials.authSeq;
-    session.pairScope = record.scope;
-    session.pairBaseUrl = record.baseUrl;
-    session.nativeBootstrap = record.nativeBootstrap === true;
+    session.pendingAuthSeq = credentials.authSeq + 1;
+    session.pairBinding = binding;
     session.nonce = null;
     this.activeByDeviceId.set(session.deviceId, session);
-    if (clone) this.send(session, MSG.IDENTITY_REBIND, this.publicCredentials(credentials));
-    const { relayId, machineId } = this.discovery;
-    this.send(session, MSG.WELCOME, { deviceId: session.deviceId, authSeq: session.authSeq, relayId, machineId });
-    if (session.pairScope) this.attachScope(session, this.scopeFor({ scope: session.pairScope, baseUrl: session.pairBaseUrl }), false);
+    if (clone) {
+      const { rebindNonce, serverHmac: rebindHmac } = this.rebindProof(secret, credentials.deviceId);
+      this.send(session, MSG.IDENTITY_REBIND, { ...this.publicCredentials(credentials), ...proof, rebindNonce, rebindHmac });
+    }
+    this.send(session, MSG.WELCOME, { deviceId: session.deviceId, authSeq: session.pendingAuthSeq, relayId, machineId, ...proof });
+    if (binding) this.attachScope(session, this.scopeFor(binding), false);
     else this.sendStatus(session);
+  }
+
+  acknowledgeAuth(session, authSeq) {
+    if (!Number.isSafeInteger(authSeq) || authSeq !== session.pendingAuthSeq) return;
+    const current = this.store.devices;
+    const record = current.credentials[session.deviceId];
+    if (authSeq !== confirmedSequence(record) + 1) return;
+    const confirmed = { ...record, confirmedAuthSeq: authSeq };
+    delete confirmed.authSeq;
+    const credentials = { ...current.credentials, [session.deviceId]: confirmed };
+    this.store.saveDevices({ ...current, credentials });
+    session.authSeq = authSeq;
+    session.pendingAuthSeq = null;
+  }
+
+  rebindCredential(session, record, binding) {
+    const current = this.store.devices;
+    const next = { ...current, credentials: { ...current.credentials } };
+    const credentials = this.addCredential(next, session.extensionId, binding ?? { nativeBootstrap: record.nativeBootstrap === true });
+    this.store.saveDevices(next);
+    return credentials;
+  }
+
+  rebindProof(browserToken, deviceId) {
+    const rebindNonce = randomBytes(32).toString("hex");
+    const { relayId } = this.discovery;
+    return { rebindNonce, serverHmac: proofHex(browserToken, `rebind:${rebindNonce}:${relayId}:${deviceId}`) };
   }
 
   onMessage(session, message) {
@@ -724,8 +764,11 @@ class RelayDaemon {
       case MSG.PING:
         this.send(session, MSG.PONG);
         break;
+      case MSG.AUTH_ACK:
+        this.acknowledgeAuth(session, message.authSeq);
+        break;
       case MSG.AUTH_REPORT:
-        this.authReport(session, message);
+        this.runSessionRequest(session, message, () => this.authReport(session, message));
         break;
       case MSG.AUTH_RELAY_TOKEN_GRANTED:
       case MSG.UPSTREAM_RESPONSE: {
@@ -763,33 +806,65 @@ class RelayDaemon {
       .finally(() => { session.inFlight--; });
   }
 
-  authReport(session, message) {
+  async authReport(session, message) {
     this.updateDevice(session, message.device);
     const loggedIn = message.loggedIn === true;
     const reported = normalizeScope(message.scope);
     const reportedUrl = baseUrlOf(message.baseUrl);
-    const bound = session.pairScope;
-    if (!bound && !session.nativeBootstrap && loggedIn) throw fail("scope_enrollment_required", 403);
-    if (bound && ((message.scope != null && (!reported || scopeKey(bound) !== scopeKey(reported))) ||
-        (message.baseUrl != null && reportedUrl !== session.pairBaseUrl))) {
+    const key = reported && scopeKey(reported);
+    const bound = session.pairBinding;
+    const probe = session.authProbe;
+    if (probe && (!loggedIn || probe.key !== key || probe.baseUrl !== reportedUrl)) {
+      session.authProbe = null;
+      this.cancelPeerRequests(session);
+    }
+    if (bound && ((message.scope != null && scopeKey(bound.scope) !== key) ||
+        (message.baseUrl != null && reportedUrl !== bound.baseUrl))) {
       this.attachScope(session, null, false);
       throw fail("scope_mismatch", 403);
     }
-    const scope = bound ?? (loggedIn ? reported : null);
-    const baseUrl = bound ? session.pairBaseUrl : reportedUrl;
     if (loggedIn && (!reported || !reportedUrl)) {
       this.attachScope(session, null, false);
       throw fail("invalid_scope");
     }
-    let state = null;
-    try {
-      if (scope && baseUrl) state = this.scopeFor({ scope, baseUrl });
-    } catch (error) {
-      this.attachScope(session, null, false);
-      throw error;
+    const state = session.scopeState;
+    if (!loggedIn) {
+      this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
+    } else if (session.loggedIn && state && scopeKey(state.scope) === key && state.baseUrl === reportedUrl) {
+      this.attachScope(session, state, true);
+    } else {
+      if (!session.authProbe) {
+        this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
+        const existing = this.scopes.get(key);
+        if (existing && existing.baseUrl !== reportedUrl) throw fail("scope_endpoint_mismatch", 403);
+        const candidate = { scope: reported, baseUrl: reportedUrl, key };
+        session.authProbe = candidate;
+        candidate.result = this.verifyLogin(session, candidate);
+      }
+      if (!await session.authProbe.result) throw fail("scope_not_verified", 403);
     }
-    this.attachScope(session, state, loggedIn);
     if (text(message.requestId)) this.sendStatus(session, { requestId: message.requestId });
+  }
+
+  async verifyLogin(session, candidate) {
+    try {
+      const reply = await this.requestPeer(session, candidate, MSG.UPSTREAM_FETCH, MSG.UPSTREAM_RESPONSE, {
+        method: "GET", path: "/api/identity",
+      });
+      if (session.authProbe !== candidate || this.activeByDeviceId.get(session.deviceId) !== session) return false;
+      const { body, status } = reply ?? {};
+      const data = object(body?.data);
+      const verified = normalizeScope(reply?.verifiedScope);
+      const identity = normalizeScope({ ...object(body), ...data });
+      if (!Number.isInteger(status) || status < 200 || status >= 300 ||
+          body?.ok === false || data.ok === false || body?.success === false || data.success === false ||
+          body?.error || data.error || authRejected(status, body) ||
+          !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key) return false;
+      this.attachScope(session, this.scopeFor(candidate), true);
+      return true;
+    } finally {
+      if (session.authProbe === candidate) session.authProbe = null;
+    }
   }
 
   statusUpdate(session, message) {
@@ -801,8 +876,8 @@ class RelayDaemon {
       const state = session.scopeState;
       if (!state || state.leader !== session || state.mode === "revoked") throw fail("leader_required", 403);
       const payload = this.credentialOperation(message.action, {
-        extensionId: message.extensionId, maxUses: message.maxUses, scope: state.scope, baseUrl: state.baseUrl,
-      });
+        extensionId: message.extensionId, maxUses: message.maxUses,
+      }, { scope: state.scope, baseUrl: state.baseUrl });
       this.sendStatus(session, { action: message.action, requestId: message.requestId, ...payload });
     }
   }
@@ -875,10 +950,12 @@ class RelayDaemon {
   sendStatus(session, extra = {}) {
     const { relayId, machineId } = this.discovery;
     const state = session.scopeState;
+    const mode = state?.mode === "leader_proxy" && !state.leader ? "waiting" : state?.mode ?? "waiting";
     this.send(session, MSG.STATUS_UPDATE, {
-      relayId, machineId, mode: state?.mode ?? "waiting",
-      relayMode: state?.mode === "relay_token" ? "relay_token" : "loopback",
+      relayId, machineId, mode,
+      relayMode: mode === "relay_token" ? "relay_token" : "loopback",
       isAuthLeader: state?.mode !== "revoked" && state?.leader === session,
+      paired: Boolean(session.pairBinding),
       browserCount: state?.members.size ?? 1,
       ...(state && { scope: state.scope, baseUrl: state.baseUrl }),
       ...extra,
@@ -923,7 +1000,7 @@ class RelayDaemon {
     }
   }
 
-  requestPeer(session, state, type, responseType, fields) {
+  requestPeer(session, binding, type, responseType, fields) {
     const requestId = randomUUID();
     return new Promise(resolve => {
       const finish = value => {
@@ -932,8 +1009,8 @@ class RelayDaemon {
         resolve(value);
       };
       const timer = setTimeout(() => finish(null), this.upstreamTimeoutMs).unref();
-      this.requests.set(requestId, { session, state, generation: session.generation, type: responseType, finish });
-      if (!this.send(session, type, { requestId, baseUrl: state.baseUrl, scope: state.scope, ...fields })) finish(null);
+      this.requests.set(requestId, { session, state: session.scopeState, generation: session.generation, type: responseType, finish });
+      if (!this.send(session, type, { requestId, baseUrl: binding.baseUrl, scope: binding.scope, ...fields })) finish(null);
     });
   }
 
@@ -970,8 +1047,10 @@ class RelayDaemon {
       this.setMode(state, "relay_token");
       this.openStream(state);
     } catch {
-      state.nextMint = this.now() + 60_000;
-      this.setMode(state, "leader_proxy");
+      if (state.minting === minting && state.mode !== "revoked") {
+        state.nextMint = this.now() + 60_000;
+        this.setMode(state, "leader_proxy");
+      }
     } finally {
       if (state.minting === minting) {
         state.minting = null;
@@ -1037,19 +1116,17 @@ class RelayDaemon {
     const current = () => state.token === token && state.mode === "relay_token" && !stream.signal.aborted;
     try {
       const response = await this.fetch(state.baseUrl + RELAY_ROUTES.stream, {
-        method: "GET", redirect: "error", credentials: "omit", cache: "no-store",
+        method: "GET", redirect: "manual", credentials: "omit", cache: "no-store",
         headers: { accept: "text/event-stream", authorization: `Bearer ${token}` },
         signal: AbortSignal.any([this.shutdown.signal, stream.signal]),
       });
       if (!current()) return;
-      if (response.status === 401 || response.status === 403) {
-        this.fallback(state, token);
-        return;
-      }
       const contentType = response.headers.get("content-type") ?? "";
       if (!response.ok || !/^text\/event-stream(?:\s*;|$)/iu.test(contentType)) {
-        const body = await readSized(response.body, HTTP_BODY_LIMIT).then(parseObject).catch(() => ({}));
-        if (authRejected(response.status, body)) this.fallback(state, token);
+        const body = await readSized(response.body, HTTP_BODY_LIMIT).then(parseObject).catch(() => null);
+        if (state.token !== token || state.mode === "revoked") return;
+        if (relayUnauthorized(response.status, body)) this.revokeScope(state);
+        else if (gatewayRejected(response.status, body)) this.fallback(state, token);
         return;
       }
       if (!response.body) return;
@@ -1097,14 +1174,20 @@ class RelayDaemon {
   }
 
   revokeScope(state) {
+    if (state.mode === "revoked") return;
     state.stream?.abort();
     state.token = null;
-    this.setMode(state, "revoked");
-    for (const session of state.members) {
-      if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
-      session.lease = null;
+    try {
+      this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, revoked: true });
+    } finally {
+      for (const session of state.members) {
+        this.cancelPeerRequests(session);
+        if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
+        session.lease = null;
+      }
+      state.leader = null;
+      this.setMode(state, "revoked");
     }
-    this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, revoked: true });
   }
 
   async upstream(state, operation, body, taskId) {
@@ -1115,7 +1198,11 @@ class RelayDaemon {
       const route = operation === "report" ? RELAY_ROUTES.report(taskId) : RELAY_ROUTES[operation];
       const response = await this.directRequest(state, route, token, body);
       if (state.mode === "revoked") return revoked();
-      if (!authRejected(response.status, response.body) || state.token !== token) return response;
+      if (state.token === token && relayUnauthorized(response.status, response.body)) {
+        this.revokeScope(state);
+        return revoked();
+      }
+      if (state.token !== token || !response.gatewayRejected) return response;
       this.fallback(state, token);
     }
     const route = operation === "poll" ? FLOW_TASK_ROUTES.poll
@@ -1127,9 +1214,7 @@ class RelayDaemon {
       if (state.mode === "revoked") return revoked();
       if (response && !authRejected(response.status, response.body)) return response;
       if (response && first.scopeState === state) {
-        first.loggedIn = false;
-        this.cancelPeerRequests(first);
-        this.elect(state);
+        this.attachScope(first, first.pairBinding ? state : null, false);
       }
       if (state.leader && state.leader !== first) {
         const retried = await this.proxyRequest(state, state.leader, request);
@@ -1149,13 +1234,18 @@ class RelayDaemon {
     }
     try {
       const response = await this.fetch(state.baseUrl + route, {
-        method: "POST", redirect: "error", credentials: "omit", cache: "no-store", headers,
+        method: "POST", redirect: "manual", credentials: "omit", cache: "no-store", headers,
         body: this.bearerOnly ? JSON.stringify(body) : encodeRelayFrame(token, body),
         signal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.upstreamTimeoutMs)]),
       });
       const json = await readSized(response.body, MAX_FRAME_BYTES)
-        .then(parseObject).then(cookieFree).catch(() => ({ ok: false, code: "invalid_upstream_response" }));
-      return { status: response.status, body: json, retryAfter: response.headers.get("retry-after") };
+        .then(parseObject).then(cookieFree).catch(() => null);
+      return {
+        status: response.status,
+        body: json ?? { ok: false, code: "invalid_upstream_response" },
+        retryAfter: response.headers.get("retry-after"),
+        gatewayRejected: gatewayRejected(response.status, json),
+      };
     } catch {
       return { status: 502, body: { ok: false, code: "upstream_unavailable" } };
     }
@@ -1267,17 +1357,15 @@ class RelayDaemon {
     const previous = session.deviceId;
     const current = this.store.devices;
     const record = current.credentials[previous];
-    const next = { ...current, credentials: { ...current.credentials } };
-    const credentials = this.addCredential(next, session.extensionId, {
-      scope: record.scope, baseUrl: record.baseUrl, nativeBootstrap: record.nativeBootstrap,
-    });
-    this.store.saveDevices(next);
-    if (!this.send(session, MSG.IDENTITY_REBIND, this.publicCredentials(credentials))) return;
+    const credentials = this.rebindCredential(session, record, session.pairBinding);
+    const proof = this.rebindProof(record.browserToken, credentials.deviceId);
+    if (!this.send(session, MSG.IDENTITY_REBIND, { ...this.publicCredentials(credentials), ...proof })) return;
     if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
     session.lease = null;
     session.lastCloudRebind = this.now();
     session.deviceId = credentials.deviceId;
     session.authSeq = credentials.authSeq;
+    session.pendingAuthSeq = null;
     session.generation++;
     this.activeByDeviceId.delete(previous);
     this.activeByDeviceId.set(session.deviceId, session);

@@ -804,8 +804,6 @@ export async function bootstrapRelay(req, opts = {}) {
 
   const body = { extensionId };
   if (req?.deviceId !== undefined) body.deviceId = req.deviceId;
-  if (req?.scope !== undefined) body.scope = req.scope;
-  if (req?.baseUrl !== undefined) body.baseUrl = req.baseUrl;
   const requestControl = typeof opts.requestControl === "function" ? opts.requestControl : defaultRequestControl;
   let result;
   try {

@@ -8,6 +8,7 @@ export const RELAY_PORTS = Object.freeze(Array.from(
 export const RELAY_MESSAGE_TYPES = Object.freeze({
   AUTH_CHALLENGE: "auth.challenge",
   AUTH_RESPONSE: "auth.response",
+  AUTH_ACK: "auth.ack",
   WELCOME: "welcome",
   PING: "ping",
   PONG: "pong",
