@@ -71,11 +71,9 @@ const SCENARIO_META = Object.freeze({
     defaultWidth: 400,
     readyExpr: 'state().ready',
     invariants: [
-      'zeroRealSend',
-      'noStaleLeadCopyLeak',
-      'draftButtonMatchesSelection',
-      'sensitiveGuardAgrees',
-      'liveSendGuardAgrees',
+      'zeroExternal',
+      'noOutreachControls',
+      'filterAgrees',
     ],
   },
   marketplace: {

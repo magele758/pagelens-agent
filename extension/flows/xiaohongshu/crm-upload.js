@@ -427,56 +427,11 @@ function keywordList(raw) {
   return out;
 }
 
-function normalizeOutreachLastAt(raw) {
-  if (typeof raw === "number") {
-    return Number.isFinite(raw) && raw > 0 ? raw : null;
-  }
-  if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) return null;
-    if (/^\d+$/.test(trimmed)) {
-      const numeric = Number(trimmed);
-      return Number.isFinite(numeric) && numeric > 0 ? numeric : null;
-    }
-    const parsed = Date.parse(trimmed);
-    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
-  }
-  return null;
-}
-
-function cleanShortString(value) {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed || null;
-}
-
-function outreachFor(lead, ledger) {
-  const userId = String(lead?.userId ?? "").trim();
-  const reached = ledger?.reachedUsers;
-  if (!userId || !reached || typeof reached !== "object" || Array.isArray(reached)) return null;
-  if (!Object.prototype.hasOwnProperty.call(reached, userId)) return null;
-  const record = reached[userId];
-  if (record == null) return null;
-  if (typeof record === "number") {
-    const lastAt = normalizeOutreachLastAt(record);
-    return lastAt == null ? null : { status: "sent", channel: null, mode: "live_send", lastAt };
-  }
-  if (typeof record !== "object" || Array.isArray(record)) return null;
-  // 待核实的发送会保留上次台账的旧字段，不能用旧 sent 和新时间拼出一条实发。
-  if (record.pending || [record.lastStatus, record.status].some(value => cleanShortString(value)?.toLowerCase() === "pending")) return null;
-  const status = cleanShortString(record.lastStatus ?? record.status);
-  const channel = cleanShortString(record.lastChannel ?? record.channel);
-  const mode = cleanShortString(record.lastMode ?? record.mode);
-  if (status?.toLowerCase() === "sent" && ((mode && mode !== "live_send") || record.realTouch === false || record.verified === false)) return null;
-  const lastAt = normalizeOutreachLastAt(record.lastAt ?? record.at);
-  if (!status && !channel && !mode && lastAt == null) return null;
-  return { status, channel, mode, lastAt };
-}
-
-function leadRecord(lead, ledger) {
+function leadRecord(lead) {
   const base = cloneData(lead, {});
   const record = base && typeof base === "object" && !Array.isArray(base) ? base : {};
   delete record.outreach;
+  delete record.recommendedChannel;
   // 避免重复导入把旧网关地址、线索 ID、待同步事件等本地信息带入请求。
   for (const key of Object.keys(record)) {
     if (key.startsWith("crm")) delete record[key];
@@ -490,14 +445,13 @@ function leadRecord(lead, ledger) {
   return {
     ...record,
     userId,
-    outreach: outreachFor(lead, ledger),
+    outreach: null,
   };
 }
 
 export function buildCrmImportPayload({
   report,
   leads = [],
-  ledger = null,
   deviceId = "",
   categoryTags,
   autoTagKeywords,
@@ -517,7 +471,7 @@ export function buildCrmImportPayload({
     leads: (Array.isArray(leads) ? leads : [])
       .filter(lead => lead && typeof lead === "object")
       .map(lead => ({
-        ...leadRecord(lead, ledger),
+        ...leadRecord(lead),
         tags: resolveXhsLeadTags({ report, lead, categoryTags, autoTagKeywords }),
       })),
   };
@@ -778,7 +732,6 @@ function withRequestId(message, requestId) {
 export async function uploadXhsLeadsToCrm({
   report,
   selectedIndices,
-  ledger = null,
   baseUrl,
   flowReleaseStatus,
   settings,
@@ -836,7 +789,6 @@ export async function uploadXhsLeadsToCrm({
     const payload = buildCrmImportPayload({
       report,
       leads: batch.map(item => item.lead),
-      ledger,
       deviceId: resolvedDeviceId,
       categoryTags,
       autoTagKeywords,

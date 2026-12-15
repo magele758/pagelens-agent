@@ -352,8 +352,11 @@ test("collectAllPagelensFlows 与 KNOWN_WORKFLOW_IDS 一致，且声明式载荷
     if (flow.flowId === "xhs-lead-discovery") {
       assert.equal(payload.meta.platform, "xiaohongshu");
       assert.deepEqual(payload.limits, { maxNotes: 8 });
-      assert.ok(Array.isArray(payload.copy.templates) && payload.copy.templates.length > 0);
-      assert.ok(Object.keys(payload.selectors).length >= 8);
+      assert.equal(Object.hasOwn(payload, "copy"), false);
+      assert.deepEqual(Object.keys(payload.selectors).sort(), [...XHS_REMOTE_SELECTOR_KEYS].sort());
+      for (const removed of ["commentInput", "commentSend", "replyButton", "dmInput", "dmSend"]) {
+        assert.equal(Object.hasOwn(payload.selectors, removed), false, removed);
+      }
       for (const key of Object.keys(payload.selectors)) {
         assert.equal(selectorKeys.has(key), true, key);
         assert.equal(typeof payload.selectors[key], "string");
@@ -416,9 +419,10 @@ test("首次同步登记 20 个工作流，重复运行不重复建版", async (
   assert.equal(mock.state.releases.filter((row) => row.channel === "prod" && row.rolloutPercentage === 100).length, 20);
   const xhs = mock.state.releasePayloads.find((payload) => payload.flowId === "xhs-lead-discovery");
   assert.equal(xhs.limits.maxNotes, 8);
+  assert.equal(Object.hasOwn(xhs, "copy"), false);
   assert.equal(xhs.entitlements, undefined);
   const xhsGrant = mock.state.entitlements.find((row) => row.flowId === "xhs-lead-discovery");
-  assert.deepEqual(xhsGrant.paramsCap, { maxPerRun: 5, allowLiveSend: false });
+  assert.deepEqual(xhsGrant.paramsCap, { maxNotes: 8 });
   assert.equal(mock.state.shells[0].channel, "prod");
   assert.equal(mock.state.shells[0].version, "0.12.1");
   assert.equal(mock.state.shells[0].minRequiredVersion, "0.12.0");

@@ -328,8 +328,8 @@ describe("stampCrmLeads", () => {
     }
   });
 
-  test("reimport never sends internal CRM state or a stale sent status for an uncertain or draft action", () => {
-    const leads = ["a", "b", "c", "d"].map(userId => lead(userId, { ...previous, crmTags: ["旧标签"], outreach: { status: "sent" } }));
+  test("reimport strips internal CRM state and any outreach fields", () => {
+    const leads = ["a", "b", "c", "d"].map(userId => lead(userId, { ...previous, crmTags: ["旧标签"], outreach: { status: "sent" }, recommendedChannel: "dm" }));
     const ledger = { reachedUsers: {
       a: { status: "sent", lastStatus: "pending", lastAt: 222, lastMode: "live_send" },
       b: { lastStatus: "sent", lastMode: "dry_run" },
@@ -337,15 +337,17 @@ describe("stampCrmLeads", () => {
       d: { lastStatus: "sent", lastMode: "live_send", lastChannel: "comment_reply", lastAt: 333 },
     } };
     const payload = buildCrmImportPayload({ leads, ledger });
-    for (const item of payload.leads) assert.equal(Object.keys(item).some(key => key.startsWith("crm")), false);
-    for (const item of payload.leads.slice(0, 3)) assert.equal(item.outreach, null);
-    assert.deepEqual(payload.leads[3].outreach, { status: "sent", mode: "live_send", channel: "comment_reply", lastAt: 333 });
+    for (const item of payload.leads) {
+      assert.equal(Object.keys(item).some(key => key.startsWith("crm")), false);
+      assert.equal(item.outreach, null);
+      assert.equal(Object.hasOwn(item, "recommendedChannel"), false);
+    }
     assert.deepEqual(leads[0].crmPendingOutcomes, previous.crmPendingOutcomes);
   });
 });
 
 describe("buildCrmImportPayload", () => {
-  test("matches the import contract and normalizes outreach records including legacy numeric timestamps and prototype keys", () => {
+  test("matches the import contract and drops outreach records", () => {
     const source = report([
       lead("u1", { tier: "high", intentScore: 91, painPoint: "晒黑", matchReason: "在问链接", commentTime: " 昨天 12:30 " }),
       lead("u2", { tier: "medium", intentScore: 60 }),
@@ -378,18 +380,8 @@ describe("buildCrmImportPayload", () => {
     assert.equal(payload.leads[0].userId, "u1");
     assert.equal(payload.leads[0].painPoint, "晒黑");
     assert.equal(payload.leads[0].commentTime, "昨天 12:30");
-    assert.deepEqual(payload.leads[0].outreach, {
-      status: "sent",
-      channel: "comment_reply",
-      mode: "live_send",
-      lastAt: 1712345678901,
-    });
-    assert.deepEqual(payload.leads[1].outreach, {
-      status: "sent",
-      channel: null,
-      mode: "live_send",
-      lastAt: 1712345000000,
-    });
+    assert.equal(payload.leads[0].outreach, null);
+    assert.equal(payload.leads[1].outreach, null);
     assert.equal(payload.leads[2].outreach, null);
   });
 });
@@ -507,7 +499,7 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(calls[0].body.source, "pagelens_xhs");
     assert.equal(calls[0].body.deviceId, "device-9");
     assert.deepEqual(calls[0].body.leads.map(item => item.userId), ["u1", "u3"]);
-    assert.deepEqual(calls[0].body.leads[0].outreach, { status: null, channel: "dm", mode: null, lastAt: 5 });
+    assert.equal(calls[0].body.leads[0].outreach, null);
     assert.equal(calls[0].body.leads[1].outreach, null);
 
     assert.equal(result.ok, true);
@@ -1530,12 +1522,7 @@ describe("classification tags on the CRM import", () => {
     assert.equal(payload.leads[0].userId, "u1");
     assert.equal(payload.leads[0].painPoint, "晒黑");
     assert.equal(payload.leads[0].commentTime, "昨天 12:30");
-    assert.deepEqual(payload.leads[0].outreach, {
-      status: "sent",
-      channel: "comment_reply",
-      mode: "live_send",
-      lastAt: 1712345678901,
-    });
+    assert.equal(payload.leads[0].outreach, null);
     assert.deepEqual(payload.leads[0].tags, ["手动", "防晒", "敏感肌", "评论意向", "夏日防晒"]);
     assert.deepEqual(payload.leads[1].tags, ["手动", "防晒", "敏感肌", "到店"]);
     assert.equal(payload.leads[1].outreach, null);

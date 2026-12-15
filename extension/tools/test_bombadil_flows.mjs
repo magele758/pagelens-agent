@@ -20,6 +20,15 @@ async function mount(html, width) {
         innerWidth: width, TextEncoder, TextDecoder, structuredClone, ReadableStream, Response,
         CompressionStream, DecompressionStream,
       });
+      if (typeof w.URL.createObjectURL !== 'function') {
+        w.URL.createObjectURL = () => 'blob:fixture';
+        w.URL.revokeObjectURL = () => {};
+      }
+      const anchorClick = w.HTMLAnchorElement.prototype.click;
+      w.HTMLAnchorElement.prototype.click = function clickDownload() {
+        if (this.hasAttribute('download')) return;
+        return anchorClick.call(this);
+      };
       w.HTMLElement.prototype.scrollIntoView = () => {};
       w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
       w.HTMLDialogElement.prototype.close = function () {
@@ -293,13 +302,13 @@ try {
   console.log('Passed graph topic, source, domain, related-topic and empty-state checks.');
 } finally { dom.window.close(); }
 
-// P1 deterministic fixed regression 1: Xiaohongshu offline outreach (lead switch invalidation & zero real sends)
+// P1 deterministic fixed regression 1: Xiaohongshu read-only discovery, filter, export, CRM, reanalysis
 {
   const { document, dom, errors, visits } = await mount(await instrumentedFixture('xhs'), 400);
   const state = () => readXhs({ document });
   const check = (label) => {
     const s = state();
-    for (const key of ['zeroRealSend', 'noStaleLeadCopyLeak', 'draftButtonMatchesSelection', 'sensitiveGuardAgrees', 'liveSendGuardAgrees']) {
+    for (const key of ['zeroExternal', 'noOutreachControls', 'filterAgrees']) {
       assert.ok(s[key], label + ' / ' + key + ' ' + JSON.stringify(s));
     }
     assert.deepEqual(errors, []);
@@ -308,69 +317,40 @@ try {
   try {
     await until(() => state().ready && document.querySelector('#workflow-shortcuts [data-workflow="xhs-lead-discovery"]'), 'boot xhs fixture');
     document.querySelector('#workflow-shortcuts [data-workflow="xhs-lead-discovery"]').click();
-    await until(() => state().dialogOpen && state().leadsReady, 'open xhs lead dialog');
+    await until(() => state().dialogOpen && state().leadsReady && state().hasLeadA && state().hasLeadB && state().hasLeadC, 'open xhs lead dialog');
+    await until(() => state().insightText.includes('离线洞察'), 'seeded market insight');
     check('xhs opened');
+    for (const id of ['xhs-run-outreach', 'xhs-fill-dm-draft', 'xhs-real-send-toggle', 'xhs-outreach-preview']) {
+      assert.equal(document.getElementById(id), null, id);
+    }
 
-    field(document, 'xhs-channel', 'dm');
+    field(document, 'xhs-intent-filter', 'high');
+    await until(() => state().filter === 'high' && state().hasLeadA && state().hasLeadB && !state().hasLeadC, 'high-intent filter hides medium lead');
+    check('intent filtered');
+
     document.getElementById('xhs-lead-select-0').click();
-    document.getElementById('xhs-run-outreach').click();
-    await until(() => state().hasDraftButton && state().previewText.includes('LeadA专属理由') && state().previewText.includes('单次点击偏贵'), 'Lead A DM preview');
-    check('Lead A DM preview');
+    await until(() => state().onlyA, 'select lead A only');
+    check('lead selected');
 
-    document.getElementById('xhs-fill-dm-draft').click();
-    await until(() => !state().hasDraftButton && state().previewText.includes('预填回执') && state().telemetry.draftPrefillCount === 1, 'Lead A draft prefilled');
-    check('Lead A draft prefilled');
+    document.getElementById('xhs-export-json').click();
+    document.getElementById('xhs-export-csv').click();
+    await until(() => state().exportedJson && state().exportedCsv, 'export json and csv');
+    check('exported');
 
-    // Switch Lead A -> Lead B: old prefill receipt, copy, follow-up, and reason must immediately vanish
-    document.getElementById('xhs-lead-select-0').click();
-    document.getElementById('xhs-lead-select-1').click();
-    assert.equal(state().previewVisible, false, 'Lead A preview must clear immediately on switching to Lead B');
-    assert.equal(state().previewText, '', 'Lead A preview text must be empty after switching to Lead B');
-    check('Lead B invalidated old Lead A receipt');
+    document.getElementById('xhs-suggest-keywords').click();
+    await until(() => state().suggestedText.includes('SKU表格核对'), 'keyword suggestion');
+    check('keywords suggested');
 
-    document.getElementById('xhs-run-outreach').click();
-    await until(() => state().hasDraftButton && state().previewText.includes('LeadB专属理由') && state().previewText.includes('逐项核对规格'), 'Lead B DM refreshed');
-    assert.equal(state().previewText.includes('LeadA专属理由'), false, 'Lead B preview must not contain Lead A reason');
-    check('Lead B DM refreshed');
+    document.getElementById('xhs-upload-crm').click();
+    await until(() => state().crmBadge && state().telemetry.crmUploadCount >= 1, 'crm upload');
+    check('crm uploaded');
 
-    // Custom edit for Lead A -> switch to Lead B -> old custom preview immediately invalidated
-    document.getElementById('xhs-lead-select-1').click();
-    document.getElementById('xhs-lead-select-0').click();
-    field(document, 'xhs-templates', 'LeadA定制演练文案：{nickname}，可以一起复盘广告投放吗？');
-    document.getElementById('xhs-run-outreach').click();
-    await until(() => state().previewVisible && state().previewText.includes('LeadA定制演练文案'), 'Lead A custom preview');
-    document.getElementById('xhs-lead-select-0').click();
-    document.getElementById('xhs-lead-select-1').click();
-    assert.equal(state().previewVisible, false, 'Custom Lead A preview must clear when switching to Lead B');
-    check('Lead A custom preview invalidated on switch');
+    document.getElementById('xhs-reanalyze').click();
+    await until(() => state().insightText.includes('重分析洞察：优先核对广告单次成本与SKU表格'), 'reanalyze report');
+    check('reanalyzed');
 
-    // Sensitive word strictly blocks outreach
-    field(document, 'xhs-templates', '加微信私聊详情，发你报价单');
-    assert.equal(state().safetyError, true);
-    assert.equal(state().runDisabled, true);
-    check('Sensitive word blocked');
-
-    // Cooldown lead (Lead C) blocked without draft action
-    field(document, 'xhs-templates', '你好，看到你在关注这个话题。你最希望解决哪个具体问题？');
-    document.getElementById('xhs-lead-select-1').click();
-    document.getElementById('xhs-lead-select-2').click();
-    document.getElementById('xhs-run-outreach').click();
-    await until(() => state().previewVisible && state().previewText.includes('冷却') && !state().hasDraftButton, 'Lead C cooldown blocked');
-    check('Cooldown lead blocked');
-
-    // Live send toggle without explicit confirm blocks execution and resets cleanly
-    document.getElementById('xhs-lead-select-2').click();
-    document.getElementById('xhs-lead-select-0').click();
-    document.getElementById('xhs-real-send-toggle').click();
-    assert.equal(state().runDisabled, true, 'Live toggle without confirm must disable submit');
-    check('Live toggle guarded');
-    document.getElementById('xhs-real-send-toggle').click();
-    assert.equal(state().execModeDisabled, true);
-    assert.equal(state().execMode, 'prefill_only');
-    check('Live toggle reset');
-
-    await until(() => requiredVisits.xhs.every(v => visits.has(v)), 'missing xhs coverage: ' + [...visits]);
-    console.log('Passed P1 XHS offline lead-switch invalidation and zero-send rehearsal checks.');
+    await until(() => requiredVisits.xhs.every(v => visits.has(v)), 'missing xhs coverage: ' + [...requiredVisits.xhs.filter(v => !visits.has(v))]);
+    console.log('Passed P1 XHS read-only discovery, filter, export, CRM and reanalysis checks.');
   } finally {
     document.getElementById('xhs-lead-dialog')?.close();
     dom.window.close();

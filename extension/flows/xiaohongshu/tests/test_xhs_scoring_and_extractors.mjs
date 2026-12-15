@@ -14,7 +14,6 @@ import {
   xhsLeadsToCsv,
 } from "../scoring.js";
 import {
-  executeXhsOutreachAction,
   inspectXhsPageStatus,
   readXhsNoteDetailAndComments,
   readXhsSearchAndTopics,
@@ -226,7 +225,7 @@ test("extractAndRankLeads merges people across notes and keeps the strongest int
   assert.equal(buyer.tier, "high");
   assert.equal(buyer.intentScore, 100);
   assert.equal(buyer.appearances, 3);
-  assert.equal(buyer.recommendedChannel, "comment_reply");
+  assert.equal(buyer.recommendedChannel, undefined);
   assert.equal(buyer.sourceNoteTitle, "夏季防晒清单");
   assert.equal(buyer.sourceNoteId, "noteaaa1");
   assert.equal(buyer.matchedTopic, "防晒");
@@ -237,7 +236,7 @@ test("extractAndRankLeads merges people across notes and keeps the strongest int
   assert.equal(report.leads[1].role, "commenter");
   assert.equal(report.leads[1].tier, "watch");
   assert.equal(report.leads[2].role, "author");
-  assert.equal(report.leads[2].recommendedChannel, "dm");
+  assert.equal(report.leads[2].recommendedChannel, undefined);
   assert.equal(report.leads[2].appearances, 2);
   assert.deepEqual(report.summary, {
     totalLeads: 3,
@@ -340,7 +339,8 @@ test("xhsLeadsToCsv emits BOM, CRLF, and neutralizes spreadsheet formulas", () =
   });
   assert.equal(csv.charCodeAt(0), 0xfeff);
   assert.equal(csv.replace(/\r\n/g, "").includes("\n"), false);
-  assert.match(csv, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","建议触达渠道"/);
+  assert.match(csv, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","评分来源"/);
+  assert.doesNotMatch(csv, /建议触达渠道/);
   assert.match(csv, /"'=HYPERLINK\(""http:\/\/evil""\)"/);
   assert.match(csv, /"评论用户"/);
   assert.match(csv, /"高意向"/);
@@ -350,18 +350,17 @@ test("xhsLeadsToCsv emits BOM, CRLF, and neutralizes spreadsheet formulas", () =
   assert.match(csv, /"他说""你好"",真的"/);
   assert.match(csv, /"'  =夏季"/);
   assert.match(csv, /"'\+vx"/);
-  assert.match(csv, /"评论回复"/);
   assert.match(csv, /"'@SUM\(A1\)"/);
   assert.match(csv, /"笔记作者"/);
   assert.match(csv, /"'-不要点"/);
-  assert.match(csv, /"私信"/);
+  assert.doesNotMatch(csv, /"私信"|"评论回复"/);
   const headerOnly = xhsLeadsToCsv(null);
   assert.equal(headerOnly.startsWith("\ufeff"), true);
   assert.equal(headerOnly.split("\r\n").length, 1);
 });
 
-test("extractor functions serialize without outer bindings", async () => {
-  for (const fn of [inspectXhsPageStatus, readXhsSearchAndTopics, readXhsNoteDetailAndComments, executeXhsOutreachAction]) {
+test("extractor functions serialize without outer bindings", () => {
+  for (const fn of [inspectXhsPageStatus, readXhsSearchAndTopics, readXhsNoteDetailAndComments]) {
     const source = fn.toString();
     assert.equal(source.includes("parseChineseCount"), false);
     assert.equal(source.includes("scoreNote"), false);
@@ -371,11 +370,6 @@ test("extractor functions serialize without outer bindings", async () => {
     assert.equal(typeof revived, "function");
     assert.equal(revived.name, fn.name);
   }
-  assert.deepEqual(await executeXhsOutreachAction({ message: "  " }), {
-    ok: false, sent: false, prefilled: false, error: "消息为空，已拒绝写入",
-  });
-  assert.equal((await executeXhsOutreachAction({ message: "你好", mode: "dry_run" })).ok, false);
-  assert.equal((await executeXhsOutreachAction({ message: "你好", mode: "live_send" })).prefilled, false);
 });
 
 const searchHtml = `
@@ -646,9 +640,9 @@ test("readXhsNoteDetailAndComments reads the note, counts, and comments", () => 
     assert.equal(report.leads[0].nickname, "路人乙");
     assert.equal(report.leads[0].role, "commenter");
     assert.equal(report.leads[0].tier, "high");
-    assert.equal(report.leads[0].recommendedChannel, "comment_reply");
+    assert.equal(report.leads[0].recommendedChannel, undefined);
     assert.equal(report.leads[0].sourceNoteUrl.includes("xsec_token=DETAILTOK"), true);
-    assert.equal(report.leads.some(lead => lead.userId === "author01" && lead.recommendedChannel === "dm"), true);
+    assert.equal(report.leads.some(lead => lead.userId === "author01" && lead.recommendedChannel === undefined), true);
     const csv = xhsLeadsToCsv(report);
     assert.match(csv, /路人乙/);
     assert.match(csv, /xsec_token=DETAILTOK/);
@@ -849,296 +843,6 @@ test("risk signals distinguish captcha, login walls, and throttling", () => {
   assert.equal(botFiltered.summary.excludedBots, 1);
   assert.deepEqual(botFiltered.leads.map(l => l.userId), ["realUser99"]);
   assert.match(botFiltered.leads[0].sourceNoteUrl, /xsec_token=KEEPTOK/);
-});
-
-test("executeXhsOutreachAction prefills without sending and only sends in send mode", async () => {
-  const url = `${ORIGIN}/explore/noteabc123?xsec_token=DETAILTOK&xsec_source=pc_feed`;
-  const page = mount(url, detailHtml);
-  try {
-    let sends = 0;
-    let replies = 0;
-    let inputs = 0;
-    page.document.querySelector(".submit").addEventListener("click", () => {
-      sends += 1;
-      const input = page.document.querySelector("#content-textarea");
-      const row = page.document.querySelector(".comment-item").cloneNode(true);
-      row.dataset.commentId = "new" + sends;
-      row.querySelector(".name").href = "/user/profile/me123456";
-      row.querySelector(".content").textContent = input.textContent;
-      input.textContent = "";
-      page.document.querySelector(".list-container").appendChild(row);
-    });
-    page.document.querySelector(".reply").addEventListener("click", () => {
-      replies += 1;
-      page.document.querySelector("#content-textarea").dataset.placeholder = "回复 路人乙：";
-    });
-    page.document.querySelector("#content-textarea").addEventListener("input", () => { inputs += 1; });
-    const prefilled = await page.run(executeXhsOutreachAction, {
-      expectedUrl: url,
-      channel: "comment_reply",
-      mode: "prefill_only",
-      message: "你好，想交流一下防晒思路",
-      targetNickname: "路人乙",
-      targetCommentText: "求链接",
-    });
-    assert.equal(prefilled.ok, true);
-    assert.equal(prefilled.sent, false);
-    assert.equal(prefilled.prefilled, true);
-    assert.equal(prefilled.mode, "prefill_only");
-    assert.equal(prefilled.replyClicked, true);
-    assert.equal(replies, 1);
-    assert.equal(sends, 0);
-    assert.equal(inputs >= 1, true);
-    assert.equal(page.document.querySelector("#content-textarea").textContent, "你好，想交流一下防晒思路");
-
-    page.document.querySelector("#content-textarea").textContent = "";
-    const sent = await page.run(executeXhsOutreachAction, { expectedUrl: url, mode: "send", message: "第二条只在发送模式点击" });
-    assert.equal(sent.ok, true);
-    assert.equal(sent.sent, true);
-    assert.equal(sent.verified, true);
-    assert.equal(sent.prefilled, true);
-    assert.equal(sent.mode, "send");
-    assert.equal(sent.riskSignal, null);
-    assert.equal(sends, 1);
-
-    page.document.querySelector(".submit").addEventListener("click", () => {
-      const toast = page.document.createElement("div");
-      toast.className = "toast";
-      toast.textContent = "操作频繁";
-      page.document.body.appendChild(toast);
-    });
-    const blocked = await page.run(executeXhsOutreachAction, { mode: "send", message: "会被限流" });
-    assert.equal(blocked.ok, false);
-    assert.equal(blocked.sent, false);
-    assert.equal(blocked.prefilled, true);
-    assert.equal(blocked.riskSignal.kind, "throttle");
-    assert.equal(blocked.pending, true);
-    assert.equal(sends, 2);
-  } finally {
-    page.close();
-  }
-
-  const dmUrl = `${ORIGIN}/user/profile/author01`;
-  const dm = mount(dmUrl, `
-    <textarea id="content-textarea" placeholder="说点什么，写评论"></textarea>
-    <div data-peer-id="author01"><div class="chat-input"><textarea id="dm" placeholder="发消息"></textarea><button>发送</button></div></div>
-  `);
-  try {
-    const result = await dm.run(executeXhsOutreachAction, { expectedUrl: dmUrl, channel: "dm", mode: "prefill_only", message: "私信预填" });
-    assert.equal(result.ok, true);
-    assert.equal(result.sent, false);
-    assert.equal(dm.document.querySelector("#dm").value, "私信预填");
-    assert.equal(dm.document.querySelector("#content-textarea").value, "");
-  } finally {
-    dm.close();
-  }
-
-  const mismatch = mount(url, detailHtml);
-  try {
-    const refused = await mismatch.run(executeXhsOutreachAction, { expectedUrl: "https://evil.example/explore/noteabc123", mode: "send", message: "不该写入" });
-    assert.equal(refused.ok, false);
-    assert.equal(refused.prefilled, false);
-    assert.equal(refused.sent, false);
-    assert.match(refused.error, /预期地址/);
-    assert.equal(mismatch.document.querySelector("#content-textarea").textContent, "");
-  } finally {
-    mismatch.close();
-  }
-
-  const wall = mount(url, `<div class="login-container"><div class="login-modal"><p>扫码登录</p></div></div><div id="content-textarea" contenteditable="true"></div><button class="submit">发送</button>`);
-  try {
-    const refused = await wall.run(executeXhsOutreachAction, { mode: "prefill_only", message: "登录墙后面不能写" });
-    assert.equal(refused.ok, false);
-    assert.equal(refused.prefilled, false);
-    assert.equal(refused.riskSignal.kind, "login");
-    assert.equal(wall.document.querySelector("#content-textarea").textContent, "");
-  } finally {
-    wall.close();
-  }
-
-  const noSend = mount(url, `<div id="content-textarea" contenteditable="true"></div>`);
-  try {
-    const missing = await noSend.run(executeXhsOutreachAction, { mode: "send", message: "没有发送按钮" });
-    assert.equal(missing.ok, false);
-    assert.equal(missing.prefilled, true);
-    assert.equal(missing.sent, false);
-    assert.match(missing.error, /发送按钮/);
-  } finally {
-    noSend.close();
-  }
-});
-
-test("仅预填可打开一次目标主页的私信按钮，等待会话加载，保留原草稿", async () => {
-  const url = ORIGIN + "/user/profile/author01";
-  const request = { expectedUrl: url, targetUserId: "author01", channel: "dm", mode: "prefill_only", message: "测试草稿" };
-  for (const [peer, draft] of [["author01", ""], ["other", ""], ["author01", "已有草稿"], ["", ""]]) {
-    const page = mount(url, `
-      <div class="profile-header" data-user-id="author01">
-        <button type="button"><span>私信</span></button><button>私信设置</button>
-      </div>
-      <textarea id="content-textarea" placeholder="评论"></textarea><button>发送</button>
-    `);
-    try {
-      const clicked = [];
-      page.window.setTimeout = fn => setTimeout(fn, 0);
-      page.document.addEventListener("click", event => clicked.push(event.target.textContent));
-      page.document.querySelector("button").addEventListener("click", () => {
-        page.window.setTimeout(() => {
-          page.document.body.insertAdjacentHTML("beforeend", `
-            <aside class="chat-panel" data-peer-id="${peer}">
-              <div class="chat-input"><textarea id="dm">${draft}</textarea><button>发送</button></div>
-            </aside>
-          `);
-        });
-      });
-      const result = await page.run(executeXhsOutreachAction, request);
-      const expected = peer === request.targetUserId && !draft;
-      assert.equal(result.prefilled, expected, result.error);
-      assert.equal(result.sent, false);
-      assert.equal(page.document.querySelector("#dm").value, expected ? request.message : draft);
-      assert.equal(page.document.querySelector("#content-textarea").value, "");
-      assert.deepEqual(clicked, ["私信"]);
-    } finally {
-      page.close();
-    }
-  }
-});
-
-test("私信入口不明确、已有会话、实发模式或主页 ID 不符均不点击，超时不重试", async () => {
-  const url = ORIGIN + "/user/profile/author01";
-  const request = { expectedUrl: url, targetUserId: "author01", channel: "dm", mode: "prefill_only", message: "测试草稿" };
-  const button = "<button>私信</button>";
-  const header = '<div class="user-header">' + button + '</div>';
-  for (const [html, override, clicks = 0] of [
-    [button], [header + header], [header, { targetUserId: "wrong" }], [header, { mode: "send" }],
-    ['<div class="profile-header"><button>发私信</button><button disabled>私信</button></div>'],
-    ['<div class="profile-header"><form>' + button + '</form><button type="submit">私信</button></div>'],
-    ['<div class="profile-header" data-user-id="other">' + button + '</div>'],
-    [header + '<div class="chat-panel" data-peer-id="other"></div>'],
-    [header + '<div class="chat-input"><textarea disabled></textarea></div>'],
-    [header, {}, 1],
-  ]) {
-    const page = mount(url, html);
-    try {
-      let count = 0;
-      page.window.setTimeout = fn => setTimeout(fn, 0);
-      page.document.addEventListener("click", event => { count += 1; event.preventDefault(); });
-      const result = await page.run(executeXhsOutreachAction, { ...request, ...override });
-      assert.equal(result.prefilled, false);
-      assert.equal(result.sent, false);
-      assert.equal(count, clicks, html);
-    } finally {
-      page.close();
-    }
-  }
-});
-
-test("私信预填只使用目标会话，保护已有草稿，拒绝被框架清除的写入", async () => {
-  const url = ORIGIN + "/user/profile/author01";
-  const page = mount(url, `
-    <textarea id="content-textarea" placeholder="评论"></textarea>
-    <section data-peer-id="other"><div class="chat-input"><textarea id="dm"></textarea><button>发送</button></div></section>
-  `);
-  try {
-    const input = page.document.querySelector("#dm");
-    const run = () => page.run(executeXhsOutreachAction, {
-      expectedUrl: url, targetUserId: "author01", channel: "dm", message: "私信预填",
-    });
-    assert.equal((await run()).prefilled, false);
-    assert.equal(input.value, "");
-    page.document.querySelector("section").dataset.peerId = "author01";
-    input.value = "已有草稿";
-    assert.equal((await run()).prefilled, false);
-    assert.equal(input.value, "已有草稿");
-    input.value = "";
-    input.addEventListener("input", () => queueMicrotask(() => { input.value = ""; }));
-    assert.equal((await run()).prefilled, false);
-    input.remove();
-    assert.equal((await run()).prefilled, false);
-    assert.equal(page.document.querySelector("#content-textarea").value, "");
-  } finally {
-    page.close();
-  }
-});
-
-test("无法匹配评论用户时不回退为公开评论", async () => {
-  const url = ORIGIN + "/explore/noteabc123";
-  const page = mount(url, detailHtml);
-  try {
-    const result = await page.run(executeXhsOutreachAction, {
-      expectedUrl: url, targetUserId: "wrong", targetRole: "commenter", targetNickname: "路人乙",
-      targetCommentText: "求链接", mode: "send", message: "目标错误",
-    });
-    assert.equal(result.ok, false);
-    const ignoredClick = await page.run(executeXhsOutreachAction, {
-      expectedUrl: url, targetUserId: "user1001", targetRole: "commenter", targetNickname: "路人乙",
-      targetCommentText: "求链接", mode: "send", message: "未进入回复模式",
-    });
-    assert.equal(ignoredClick.replyClicked, true);
-    assert.equal(ignoredClick.prefilled, false);
-    assert.equal(page.document.querySelector("#content-textarea").textContent, "");
-  } finally {
-    page.close();
-  }
-});
-
-test("评论回执必须归属目标评论，其他回复不算触达", async () => {
-  const url = ORIGIN + "/explore/noteabc123";
-  const page = mount(url, detailHtml);
-  try {
-    page.window.setTimeout = fn => setTimeout(fn, 0);
-    const input = page.document.querySelector("#content-textarea");
-    page.document.querySelector(".reply").addEventListener("click", () => { input.dataset.replyToId = "c1"; });
-    const run = (replyId) => {
-      page.document.querySelector(".submit").addEventListener("click", () => {
-        input.textContent = "";
-        page.document.querySelector(".list-container").insertAdjacentHTML("beforeend",
-          '<div class="comment-item self" data-comment-id="reply-' + replyId + '" data-reply-to-id="' + replyId + '"><span class="content">测试回复</span></div>');
-      }, { once: true });
-      return page.run(executeXhsOutreachAction, {
-        expectedUrl: url, mode: "send", message: "测试回复",
-        targetUserId: "user1001", targetRole: "commenter", targetNickname: "路人乙",
-      });
-    };
-    assert.equal((await run("c2")).pending, true);
-    assert.equal((await run("c1")).verified, true);
-  } finally {
-    page.close();
-  }
-});
-
-test("私信发送需新增本方对应正文并清空输入框，同文、失败或仅点击均待核实", async () => {
-  const url = ORIGIN + "/user/profile/author01";
-  const page = mount(url, `
-    <section data-peer-id="author01">
-      <div data-message-id="old" class="self"><span class="content">测试消息</span></div>
-      <div class="chat-input"><textarea></textarea><button>发送</button></div>
-    </section>
-  `);
-  try {
-    page.window.setTimeout = fn => setTimeout(fn, 0);
-    const input = page.document.querySelector("textarea");
-    let clicks = 0;
-    const run = (append = "", clear = true) => {
-      page.document.querySelector("button").addEventListener("click", () => {
-        clicks += 1;
-        if (clear) input.value = "";
-        if (append) page.document.querySelector("section").insertAdjacentHTML("beforeend", append);
-      }, { once: true });
-      return page.run(executeXhsOutreachAction, {
-        expectedUrl: url, channel: "dm", targetUserId: "author01", mode: "send", message: "测试消息",
-      });
-    };
-    const row = (id, css, message = "测试消息") =>
-      '<div class="' + css + '" data-message-id="' + id + '"><span class="content">' + message + '</span></div>';
-    assert.equal((await run()).pending, true);
-    assert.equal((await run(row("2", "received") + row("3", "self failed") + row("4", "self", "别的内容"))).pending, true);
-    assert.equal((await run(row("5", "self"), false)).pending, true);
-    assert.equal((await run(row("6", "self"))).verified, true);
-    assert.equal(clicks, 4);
-  } finally {
-    page.close();
-  }
 });
 
 test("readXhsSearchAndTopics scrolls by a clamped ratio and marks visible cards", () => {
@@ -1637,9 +1341,9 @@ test("xhsLeadsToCsv appends AI columns and keeps formula neutralization", () => 
     ],
   });
   const header = csv.replace(/^\ufeff/, "").split("\r\n")[0];
-  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","建议触达渠道","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点","分类标签"$/);
+  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点","分类标签"$/);
   assert.match(csv, /"无关\/排除"/);
-  assert.match(csv, /"暂不触达"/);
+  assert.doesNotMatch(csv, /"暂不触达"|"私信"|"评论回复"/);
   assert.match(csv, /"AI分析"/);
   assert.match(csv, /"规则初筛"/);
   assert.match(csv, /"'-比较"/);
@@ -1649,7 +1353,6 @@ test("xhsLeadsToCsv appends AI columns and keeps formula neutralization", () => 
   assert.match(csv, /"了解"/);
   assert.match(csv, /"预算不清"/);
   assert.match(csv, /"先问使用场景"/);
-  assert.match(csv, /"私信"/);
   assert.equal(csv.split("\r\n").length, 3);
 });
 

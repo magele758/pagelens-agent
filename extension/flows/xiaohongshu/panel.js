@@ -1,6 +1,5 @@
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
-import { buildDmPreview } from "./dm-copy.js";
 import { emitXhsRunReport } from "./telemetry.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
@@ -8,20 +7,6 @@ const PACING_LABELS = {
   standard: "标准拟人（推荐）",
   relaxed: "深度慢读（更稳）",
   fast: "快速浏览",
-};
-const OUTREACH_LABELS = {
-  dry_run_ready: "演练可触达",
-  scheduled: "已计划",
-  prefilled: "已预填",
-  sent: "已发送",
-  failed: "失败",
-  halted: "已停止",
-  blocked_quiet_hours: "夜间静默",
-  blocked_sensitive: "敏感词拦截",
-  blocked_duplicate_text: "话术过于相似",
-  skipped_cooldown: "冷却中",
-  skipped_stranger_limit: "陌生人未回复",
-  skipped_quota: "已达配额",
 };
 
 function withPanelRequestId(message, requestId) {
@@ -38,7 +23,7 @@ function element(tag, text, className) {
   return node;
 }
 
-function panelMarkup(policy, scoring, pacingProfiles) {
+function panelMarkup(scoring, pacingProfiles) {
   const css = element("link");
   css.rel = "stylesheet";
   css.href = new URL("./panel.css", import.meta.url).href;
@@ -63,7 +48,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
         <label class="xhs-field">市场获客目标与目标客户画像
           <textarea id="xhs-marketing-goal" rows="3" maxlength="1000" placeholder="例如：我们卖什么产品或服务；目标买家是谁、有哪些痛点；需要排除的人群（同行、代运营、广告号）" aria-label="市场获客目标与目标客户画像"></textarea>
         </label>
-        <p class="xhs-muted">单人私信会参考原帖和留言。填写产品、适用人群和能解决的问题后，模型可据此推荐。留空也能起草。</p>
+        <p class="xhs-muted">填写产品、适用人群和能解决的问题后，模型可据此建议搜索词并分析笔记。留空也能采集。</p>
         <label class="xhs-field">关键词或话题
           <textarea id="xhs-keywords" rows="2" placeholder="AI工具, 独立开发, 效率神器" aria-label="关键词或话题" aria-describedby="xhs-keywords-hint"></textarea>
         </label>
@@ -102,7 +87,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
         </label>
         <p id="xhs-pacing-hint" class="xhs-muted">当前页模拟点击打开笔记，并按拟人阅读节奏停留、滚动（避免批量直跳链接触发风控）。</p>
         <label class="xhs-check">
-          <input id="xhs-use-model" type="checkbox" aria-label="启用模型分析和单人私信建议">启用模型分析和单人私信建议
+          <input id="xhs-use-model" type="checkbox" aria-label="启用模型分析">启用模型分析
         </label>
         <label class="xhs-field">分类标签（用于 CRM 关联搜索）
           <input id="xhs-category-tags" type="text" placeholder="例如：AI工具, 独立开发, 热点选题（逗号分隔）" aria-label="分类标签（用于 CRM 关联搜索）" autocomplete="off">
@@ -162,50 +147,6 @@ function panelMarkup(policy, scoring, pacingProfiles) {
           <p class="xhs-muted">例如 http://127.0.0.1:8811 或公司网关地址。</p>
         </div>
       </section>
-      <section aria-labelledby="xhs-outreach-title">
-        <h3 id="xhs-outreach-title">安全触达策略</h3>
-        <label class="xhs-field">账号风控档位
-          <select id="xhs-policy-tier" aria-label="账号风控档位"></select>
-        </label>
-        <p id="xhs-policy-summary" class="xhs-muted"></p>
-        <p id="xhs-quota-status" class="xhs-caption" role="status" aria-label="剩余配额"></p>
-        <div class="xhs-grid">
-          <label class="xhs-field">触达渠道
-            <select id="xhs-channel" aria-label="触达渠道">
-              <option value="comment_reply">评论区回复</option>
-              <option value="dm">私信触达</option>
-            </select>
-          </label>
-          <label class="xhs-field">执行方式
-            <select id="xhs-exec-mode" aria-label="执行方式">
-              <option value="prefill_only">仅预填不点发送</option>
-              <option value="live_send">受控自动发送</option>
-            </select>
-          </label>
-        </div>
-        <label class="xhs-check">
-          <input id="xhs-real-send-toggle" type="checkbox" autocomplete="off">
-          允许真实发送运营消息（默认关闭，填写私信草稿无需开启）
-        </label>
-        <p id="xhs-dry-run-hint" class="xhs-caption">演练不会向小红书发送任何真实消息。只选 1 位用户并选择「私信触达」，演练后可确认填入站内草稿。</p>
-        <div id="xhs-live-warning" class="xhs-warning" hidden>
-          <p>已开启真实触达。选择自动发送会直接发出评论或私信，请核对话术、所选用户与执行方式。</p>
-          <label class="xhs-check">
-            <input id="xhs-live-confirm" type="checkbox" autocomplete="off" aria-label="确认按当前设置执行本次触达">
-            确认按当前设置执行本次触达
-          </label>
-        </div>
-        <label class="xhs-field">话术模板（每行一条）
-          <textarea id="xhs-templates" rows="4" aria-label="话术模板（每行一条）" aria-describedby="xhs-safety-check"></textarea>
-        </label>
-        <p class="xhs-muted">单人私信演练会根据原帖改写默认开场，保留自定义模板。请核对下方实际草稿。</p>
-        <p id="xhs-safety-check" role="status" aria-label="敏感词检测"></p>
-        <div class="xhs-row">
-          <button id="xhs-run-outreach" class="xhs-primary" type="button"></button>
-          <button id="xhs-stop-outreach" type="button" aria-label="停止触达" hidden>停止触达</button>
-        </div>
-        <div id="xhs-outreach-preview" class="xhs-preview" role="region" aria-label="触达计划与回执" aria-live="polite" hidden></div>
-      </section>
     </div>`;
   document.body.append(dialog);
   const panel = Object.fromEntries([...dialog.querySelectorAll("[id]")].map(node => [node.id.slice(4), node]));
@@ -225,21 +166,7 @@ function panelMarkup(policy, scoring, pacingProfiles) {
   }
   panel.pacing.value = "standard";
   panel["intent-keywords"].value = defaults.intentKeywords.join("，");
-  panel.templates.value = policy.DEFAULT_MESSAGE_TEMPLATES.join("\n");
-  for (const { id, label } of Object.values(policy.XHS_OUTREACH_TIERS)) {
-    const option = element("option", label);
-    option.value = id;
-    panel["policy-tier"].append(option);
-  }
   return { panel, dialog };
-}
-
-function inCooldown(record, days, now) {
-  const duration = days * 24 * 60 * 60 * 1000;
-  if (typeof record === "number") return record + duration > now;
-  if (!record || !(record.realTouch || record.mode === "live_send" || record.lastMode === "live_send")) return false;
-  const until = Number(record.cooldownUntil ?? record.until);
-  return (Number.isFinite(until) && until > 0 ? until : Number(record.lastAt ?? record.at) + duration) > now;
 }
 
 function leadDisplayTags(lead) {
@@ -262,7 +189,7 @@ function leadDisplayTags(lead) {
   return out;
 }
 
-function leadRow(index, lead, checked, cooldown, onSelect) {
+function leadRow(index, lead, checked, onSelect) {
   const row = element("li", "", "xhs-lead");
   const label = element("label", "", "xhs-check");
   const check = element("input");
@@ -276,7 +203,6 @@ function leadRow(index, lead, checked, cooldown, onSelect) {
   const intent = element("span", `${INTENT_LABELS[lead.tier] ?? "观察"} · ${lead.intentScore ?? 0} 分`, "xhs-badge");
   intent.dataset.intent = lead.tier || "watch";
   identity.append(element("strong", name), element("span", lead.role === "author" ? "作者" : "评论用户", "xhs-badge"), intent);
-  if (cooldown) identity.append(element("span", "冷却中", "xhs-badge xhs-warning"));
   if (lead.aiAnalyzed) {
     identity.append(element("span", "AI 精准", "xhs-badge xhs-ai-badge"));
     if (lead.buyerStage) identity.append(element("span", lead.buyerStage, "xhs-badge xhs-stage-badge"));
@@ -308,74 +234,17 @@ function leadRow(index, lead, checked, cooldown, onSelect) {
   return row;
 }
 
-function showDmContext(row, copy) {
-  const source = element(isXiaohongshuNoteUrl(copy.sourceNoteUrl) ? "a" : "span", copy.title || "查看来源笔记");
-  if (source.tagName === "A") {
-    source.href = copy.sourceNoteUrl;
-    source.target = "_blank";
-    source.rel = "noopener";
-  }
-  if (copy.title || source.href) {
-    const line = element("div", "原帖　");
-    line.append(source);
-    row.append(line);
-  }
-  if (copy.excerpt) row.append(element("div", (copy.role === "author" ? "正文　" : "留言　") + copy.excerpt));
-  if (copy.reason) row.append(element("div", "联系理由　" + copy.reason, "xhs-muted"));
-  row.append(element("div", copy.label, "xhs-muted"));
-}
-
-function showReceipt(target, receipt, dmCopy) {
-  const { mode, results = [], summary = {}, plan, warnings = [] } = receipt;
-  const titles = { dry_run: "演练计划", prefill_only: "预填回执", live_send: "发送回执" };
-  const counts = mode === "dry_run" ? `可触达 ${summary.dryRunReady ?? 0} 条 · 跳过 ${summary.skipped ?? 0} 条`
-    : `已发送 ${summary.sent ?? 0} 条 · 已预填 ${summary.prefilled ?? 0} 条 · 失败 ${summary.failed ?? 0} 条`;
-  const list = element("ol");
-  for (const item of results) {
-    const row = element("li");
-    const nickname = plan?.items?.[item.index]?.lead?.nickname || item.userId;
-    const delay = item.delaySec > 0
-      ? `预计等待 ${item.delaySec} 秒`
-      : (item.status === "dry_run_ready" || item.status === "scheduled")
-        ? "预计等待 0 秒（首条）"
-        : "";
-    row.append(element("strong", [nickname, OUTREACH_LABELS[item.status] || item.status, delay].filter(Boolean).join(" · ")));
-    if (dmCopy) showDmContext(row, dmCopy);
-    if (item.message) {
-      if (dmCopy) row.append(element("strong", "私信草稿"));
-      row.append(element("p", item.message, dmCopy ? "xhs-dm-text" : ""));
-    }
-    if (item.status === "prefilled" && item.unchanged) row.append(element("p", "输入框已有相同草稿，已保留原文。", "xhs-muted"));
-    for (const detail of [item.error, ...(item.reasons || []), ...(item.warnings || [])].filter(Boolean)) {
-      row.append(element("p", detail, "xhs-muted"));
-    }
-    list.append(row);
-  }
-  const notices = [...new Set([receipt.error, receipt.blockedAllReason, ...warnings,
-    plan?.activeHoursOk === false && mode !== "live_send" ? "当前处于夜间静默时段" : "",
-  ].filter(Boolean))];
-  target.replaceChildren(element("strong", `${titles[mode] ?? "触达结果"} · ${counts}`),
-    ...notices.map(text => element("p", text, "xhs-muted")), list);
-  target.hidden = false;
-}
-
-function connectPanel(deps, policy, scoring) {
+function connectPanel(deps, scoring) {
   const { getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings,
-    collectTopics, discoverLeads, runOutreach, loadReport, loadLedger,
-    suggestKeywords, suggestDmAdvice, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
+    collectTopics, discoverLeads, loadReport,
+    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
     loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, reportRemoteEvent = null, crm } = deps;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
-  const { panel: p, dialog } = panelMarkup(policy, scoring, pacingProfiles);
+  const { panel: p, dialog } = panelMarkup(scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
   const filter = p["intent-filter"];
   const selected = new Set();
-  const toggle = p["real-send-toggle"];
-  const confirm = p["live-confirm"];
-  const executionMode = p["exec-mode"];
-  const outreach = p["run-outreach"];
-  const preview = p["outreach-preview"];
-  const tier = () => policy.XHS_OUTREACH_TIERS[p["policy-tier"].value];
   const leads = () => report?.leads ?? [];
   const visibleIndices = () => leads().map((_, index) => index)
     .filter(index => {
@@ -384,9 +253,8 @@ function connectPanel(deps, policy, scoring) {
       if (filter.value === "signaled") return Number(leads()[index].intentScore || 0) > 0;
       return leads()[index].tier === filter.value;
     });
-  let report, ledger, working;
+  let report, working;
   let topics = [];
-  let templateErrors = [];
   const suggestions = new Map();
   let generation = 0;
   let restoring = false;
@@ -404,21 +272,6 @@ function connectPanel(deps, policy, scoring) {
       : (message || "");
     p.status.textContent = text;
     p.status.toggleAttribute("data-error", failed);
-  }
-
-  function renderPolicy() {
-    const spec = tier();
-    const rest = `${spec.restBreakMinSec / 60}–${spec.restBreakMaxSec / 60} 分钟`;
-    p["policy-summary"].textContent =
-      `私信 ${spec.dm.hourlyCap} 人/小时 · ${spec.dm.dailyCap} 人/日 · 间隔 ${spec.dm.minIntervalSec}–${spec.dm.maxIntervalSec} 秒。\n` +
-      `评论 ${spec.comment.hourlyCap} 条/小时 · ${spec.comment.dailyCap} 条/日 · 间隔 ${spec.comment.minIntervalSec}–${spec.comment.maxIntervalSec} 秒。\n` +
-      `达到 ${spec.sessionBurstLimit} 条或累计间隔 20 分钟后休息 ${rest}。真实发送限本机时间 08:30–22:30，同一用户冷却 ${spec.userCooldownDays} 天，陌生人未回复前最多 1 条私信。`;
-    if (!ledger) {
-      p["quota-status"].textContent = restoring ? "正在读取触达配额…" : "暂时无法读取触达配额。";
-      return;
-    }
-    const { hourly, daily } = policy.getQuotaSnapshot(ledger, { tier: spec.id, channel: p.channel.value });
-    p["quota-status"].textContent = `剩余配额　小时 ${hourly.remaining}/${hourly.cap} · 今日 ${daily.remaining}/${daily.cap}`;
   }
 
   function currentSettings() {
@@ -659,7 +512,6 @@ function connectPanel(deps, policy, scoring) {
         return uploadToCrm({
           report: target,
           selectedIndices,
-          ledger,
           categoryTags,
           autoTagKeywords,
           resolveIdentity: true,
@@ -697,10 +549,8 @@ function connectPanel(deps, policy, scoring) {
     p.reanalyze.disabled = unavailable || !report;
     p.stop.hidden = !busy;
     p.stop.disabled = busy && working.controller.signal.aborted;
-    p["stop-outreach"].hidden = working?.kind !== "outreach";
-    p["stop-outreach"].disabled = p.stop.disabled;
     for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
-      p["include-authors"], p["intent-keywords"], p["policy-tier"], p.channel, toggle, p.templates,
+      p["include-authors"], p["intent-keywords"],
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
       input.disabled = busy || remoteGate;
     }
@@ -712,14 +562,6 @@ function connectPanel(deps, policy, scoring) {
     const hasVisible = visibleIndices().length > 0;
     p["select-all"].disabled = p["invert-selection"].disabled = busy || remoteGate || !hasVisible;
     p["export-json"].disabled = p["export-csv"].disabled = !report || !downloadText;
-    p["dry-run-hint"].hidden = toggle.checked;
-    p["live-warning"].hidden = !toggle.checked;
-    confirm.disabled = executionMode.disabled = busy || remoteGate || !toggle.checked;
-    const fillDraft = preview.querySelector("#xhs-fill-dm-draft");
-    if (fillDraft) fillDraft.disabled = unavailable;
-    outreach.disabled = unavailable || !selected.size || Boolean(templateErrors.length) || (toggle.checked && !confirm.checked);
-    outreach.textContent = toggle.checked ? "按频控执行触达" : "演练生成安全发送计划";
-    outreach.setAttribute("aria-label", outreach.textContent);
     const crmCount = crmPick().leads.length;
     const crmLabel = selected.size ? `上传已选到 CRM (${crmCount})` : `上传有价值用户到 CRM (${crmCount})`;
     p["upload-crm"].textContent = crmLabel;
@@ -739,10 +581,14 @@ function connectPanel(deps, policy, scoring) {
       (excluded > 0 ? ` · 已排除无关 ${excluded} 位` : "");
   }
 
+  function contactPendingOutcomes(lead) {
+    return (Array.isArray(lead?.crmPendingOutcomes) ? lead.crmPendingOutcomes : [])
+      .filter(item => item?.type === "contact_provided");
+  }
+
   function renderOutcomeControls(row, lead, index) {
     const actions = element("div", "", "xhs-row");
-    const pending = lead.crmPendingOutcomes || [];
-    if (lead.crmLastSentAt) actions.append(element("span", "已发送 · CRM 已同步", "xhs-badge xhs-crm-badge"));
+    const pending = contactPendingOutcomes(lead);
     if (lead.crmContactProvidedAt) actions.append(element("span", "已留资 · CRM 已同步", "xhs-badge xhs-crm-badge"));
     function button(id, text, action) {
       const control = element("button", text);
@@ -753,11 +599,10 @@ function connectPanel(deps, policy, scoring) {
       actions.append(control);
     }
     if (pending.length) {
-      const labels = new Set(pending.map(item => item.type === "sent" ? "已发送" : "已留资"));
-      actions.append(element("span", [...labels].join("、") + " · CRM 待同步", "xhs-badge xhs-warning"));
+      actions.append(element("span", "已留资 · CRM 待同步", "xhs-badge xhs-warning"));
       button("retry", "仅重试 CRM 同步", () => runOutcomeSync(lead));
     }
-    if (!lead.crmContactProvidedAt && !pending.some(item => item.type === "contact_provided")) {
+    if (!lead.crmContactProvidedAt && !pending.length) {
       button("contact", "标记已留资", () => {
         if (confirmContact(lead.nickname || lead.userId) === true) {
           runOutcomeSync(lead, { type: "contact_provided", at: Date.now() });
@@ -767,10 +612,12 @@ function connectPanel(deps, policy, scoring) {
     row.append(actions);
   }
 
-  // 持久化原事件，重试只调用 CRM，禁止重新执行站内操作。
+  // 持久化留资事件，重试只调用 CRM，不执行任何站内写入。
   async function syncOutcome(target, lead, event, signal) {
-    const pending = lead.crmPendingOutcomes ??= [];
+    if (event?.type !== "contact_provided") return;
+    const pending = contactPendingOutcomes(lead);
     if (!pending.includes(event)) pending.push(event);
+    lead.crmPendingOutcomes = pending;
     try {
       await saveReport(target, storage);
       signal.throwIfAborted();
@@ -793,9 +640,8 @@ function connectPanel(deps, policy, scoring) {
       });
       if (!result?.ok) throw new Error(result?.error || "CRM 未确认同步。");
       lead.crmBaseUrl = bound;
-      if (event.type === "sent") lead.crmLastSentAt = Math.max(lead.crmLastSentAt || 0, event.at);
-      else lead.crmContactProvidedAt = event.at;
-      lead.crmPendingOutcomes = pending.filter(item => item !== event);
+      lead.crmContactProvidedAt = event.at;
+      lead.crmPendingOutcomes = pending.filter(item => item !== event && item?.type === "contact_provided");
       await saveReport(target, storage);
     } finally {
       if (dialog.open && report === target) renderLeads();
@@ -805,7 +651,10 @@ function connectPanel(deps, policy, scoring) {
   function runOutcomeSync(lead, event) {
     if (remoteGate || prechecking || !leads().includes(lead)) return;
     const target = report;
-    const events = event ? [event] : [...lead.crmPendingOutcomes];
+    const events = event
+      ? (event.type === "contact_provided" ? [event] : [])
+      : contactPendingOutcomes(lead);
+    if (!events.length) return;
     void run({
       kind: "crm_sync", needsPage: false, message: "正在更新 CRM…",
       action: async ({ signal }) => {
@@ -816,15 +665,11 @@ function connectPanel(deps, policy, scoring) {
   }
 
   function renderLeads() {
-    const now = Date.now();
     const rows = visibleIndices().map(index => {
       const lead = leads()[index];
-      const cooldown = inCooldown(ledger?.reachedUsers?.[lead.userId], tier().userCooldownDays, now);
-      const row = leadRow(index, lead, selected.has(index), cooldown, (id, checked) => {
+      const row = leadRow(index, lead, selected.has(index), (id, checked) => {
         if (checked) selected.add(id);
         else selected.delete(id);
-        clearOutreachPreview({ clearStatus: true });
-        confirm.checked = false;
         renderSummary();
         renderControls();
       });
@@ -894,10 +739,8 @@ function connectPanel(deps, policy, scoring) {
   }
 
   function showReport(value) {
-    clearOutreachPreview();
     report = value;
     selected.clear();
-    confirm.checked = false;
     filter.value = leads().some(lead => lead.tier === "irrelevant") ? "qualified" : "all";
     renderAiSummary();
     if (report?.hotTopics?.length) {
@@ -907,131 +750,14 @@ function connectPanel(deps, policy, scoring) {
     renderLeads();
   }
 
-  function templates() {
-    return p.templates.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
-  }
-
-  function clearOutreachPreview({ clearStatus = false } = {}) {
-    preview.replaceChildren();
-    preview.hidden = true;
-    if (clearStatus && /(?:演练|私信|草稿|触达|回执)/u.test(p.status.textContent)) {
-      status("");
-    }
-  }
-
-  // 单人草稿沿用工作流权限，写入前仍需在线复核账号、版本和额度。
-  async function prepareDmDraft(previous, config) {
-    if (!prepareRemoteFlow) return config;
-    const decision = await prepareRemoteFlow({ requireWrite: true });
-    if (decision?.allowed !== true) throw new Error(decision?.message || "当前未获准填写私信草稿。");
-    if (previous?.mode === "local" && decision.mode === "local") return config;
-    if (previous?.mode !== "remote" || decision.mode !== "remote" || previous.degradedOffline || decision.degradedOffline !== false) {
-      throw new Error("请联网后重新演练，再填写私信草稿。");
-    }
-    const cap = decision.paramsCap ?? {};
-    for (const key of ["maxPerRun", "max_per_run"]) {
-      if (Object.hasOwn(cap, key) && (!Number.isSafeInteger(cap[key]) || cap[key] < 1)) {
-        throw new Error("工作流单次额度无效，无法填写私信草稿。");
-      }
-    }
-    const applied = applyXhsRemotePayload(config, decision.payload, decision.paramsCap);
-    const next = applied.config;
-    if (previous.scopeRevision !== decision.scopeRevision) throw new Error("当前账号已变化，请重新演练。");
-    if (!decision.contentSha256 || previous.contentSha256 !== decision.contentSha256 ||
-        previous.releaseId !== decision.releaseId || previous.release?.version !== decision.release?.version ||
-        next.tier !== config.tier || JSON.stringify(next.templates) !== JSON.stringify(config.templates)) {
-      throw new Error("远程规则已变化，请重新演练并核对私信文案。");
-    }
-    return { ...next, maxPerRun: 1 };
-  }
-
-  // 复核原远程规则后，只复用演练时生成的这一条文案，预填时不再次调用模型。
-  function withDmCopy(config, copy) {
-    return copy?.message ? { ...config, templates: [copy.message] } : config;
-  }
-
-  function offerDmDraft(receipt, lead, config, decision, current, copy, goal, useModel) {
-    const item = receipt.results?.[0];
-    if (receipt.ok !== true || receipt.mode !== "dry_run" || receipt.results?.length !== 1 ||
-        item?.status !== "dry_run_ready" || item.channel !== "dm" || !item.message ||
-        !lead.userId || item.userId !== lead.userId || !lead.nickname?.trim()) return;
-    const samePreview = () => {
-      const selectedLead = leads()[selected.values().next().value];
-      return stillOpen(current) && selected.size === 1 && selectedLead?.userId === lead.userId &&
-        selectedLead.nickname === lead.nickname && selectedLead.profileUrl === lead.profileUrl &&
-        !toggle.checked && p.channel.value === "dm" && tier().id === config.tier &&
-        goal === p["marketing-goal"].value.trim() && useModel === p["use-model"].checked &&
-        JSON.stringify(templates()) === JSON.stringify(config.templates);
-    };
-    if (!samePreview()) return;
-    const confirmedDmDraft = { userId: lead.userId, nickname: lead.nickname, message: item.message };
-    const button = element("button", "打开私信并填入草稿", "xhs-primary");
-    button.type = "button";
-    button.id = "xhs-fill-dm-draft";
-    button.addEventListener("click", () => {
-      if (!preview.contains(button) || button.disabled || working || remoteGate || prechecking || restoring) return;
-      button.disabled = true;
-      const checkPreview = () => {
-        if (!samePreview()) throw new Error("目标或话术已变化，请重新演练。");
-      };
-      let draftConfig;
-      void run({
-        kind: "outreach",
-        message: "正在核对工作流和私信草稿…",
-        async beforePage(signal) {
-          checkPreview();
-          draftConfig = await prepareDmDraft(decision, config);
-          signal.throwIfAborted();
-          checkPreview();
-        },
-        action(request) {
-          checkPreview();
-          return runOutreach({ ...request, leads: [lead], config: withDmCopy(draftConfig, copy), storage, confirmedDmDraft });
-        },
-        onResult(result) {
-          showReceipt(preview, result, copy);
-          const done = result.ok && result.results?.[0]?.status === "prefilled";
-          const detail = done ? "草稿已预填至小红书私信，未发送。"
-            : result.error || result.blockedAllReason || result.results?.[0]?.error || "私信草稿未完成，请检查会话。";
-          status(detail, !done);
-          if (done) preview.append(element("p", detail));
-          preview.scrollIntoView?.({ block: "nearest" });
-        },
-      });
-    });
-    preview.append(element("p", "只填入私信草稿，不包含分析内容，不发送，不覆盖其他草稿。", "xhs-muted"), button);
-    preview.scrollIntoView?.({ block: "nearest" });
-  }
-
-  function checkTemplates() {
-    const lines = templates();
-    templateErrors = [...new Set((lines.length ? lines : [""]).flatMap(line => policy.checkMessageSafety(line).reasons))];
-    p.templates.setAttribute("aria-invalid", String(Boolean(templateErrors.length)));
-    p["safety-check"].toggleAttribute("data-error", Boolean(templateErrors.length));
-    p["safety-check"].textContent = templateErrors.length ? `已拦截　${templateErrors.join("、")}` : "话术模板已通过敏感词检查。";
-  }
-
   function stillOpen(current) {
     return current === generation && dialog.open;
   }
 
-  async function refreshLedger(current) {
-    const result = await Promise.resolve().then(() => loadLedger(storage)).catch(() => null);
-    if (!stillOpen(current)) return;
-    ledger = result;
-    renderPolicy();
-    renderLeads();
-  }
-
-  async function run({ kind, message, needsPage = true, beforePage, action, onComplete, onResult, onPartial, onError }) {
+  async function run({ kind, message, needsPage = true, action, onComplete, onResult, onPartial, onError }) {
     if (working || restoring || !dialog.open) return;
     if (needsPage && isAgentBusy?.()) {
-      const busyMessage = "当前聊天正在使用网页，请等操作结束后重试。";
-      status(busyMessage, true);
-      if (kind === "outreach") {
-        preview.hidden = false;
-        preview.textContent = busyMessage;
-      }
+      status("当前聊天正在使用网页，请等操作结束后重试。", true);
       return;
     }
     const controller = new AbortController();
@@ -1039,21 +765,12 @@ function connectPanel(deps, policy, scoring) {
     const current = generation;
     working = { controller, kind };
     status(message);
-    if (kind === "outreach") {
-      preview.hidden = false;
-      preview.textContent = message;
-    }
     renderControls();
     const onProgress = ({ message: update }) => {
       if (!stillOpen(current) || signal.aborted || !update) return;
       status(update);
-      if (kind === "outreach") preview.textContent = update;
     };
     try {
-      if (beforePage) {
-        await beforePage(signal);
-        signal.throwIfAborted();
-      }
       const tab = needsPage ? await getTargetTab?.() : undefined;
       signal.throwIfAborted();
       const result = await action({ tab, signal, onProgress });
@@ -1073,9 +790,7 @@ function connectPanel(deps, policy, scoring) {
       if (signal.aborted) onPartial?.(error);
       const message = signal.aborted ? "已停止。" : error?.message || "小红书工作流执行失败。";
       status(message, !signal.aborted);
-      if (kind === "outreach" && !(signal.aborted && error?.partialReceipt)) preview.textContent = message;
     } finally {
-      if (kind === "outreach" && needsPage && stillOpen(current)) await refreshLedger(current);
       working = undefined;
       if (dialog.open) renderControls();
     }
@@ -1088,50 +803,23 @@ function connectPanel(deps, policy, scoring) {
     renderControls();
   }
 
-  function resetLive() {
-    toggle.checked = false;
-    confirm.checked = false;
-    executionMode.value = "prefill_only";
-  }
-
   function dismiss() {
     stop();
-    clearOutreachPreview();
-    resetLive();
     remoteRuleLabel = "";
     generation += 1;
   }
 
   function readLocalConfig() {
-    const realSendEnabled = toggle.checked === true;
     return {
-      realSendEnabled,
-      tier: tier().id,
-      channel: p.channel.value,
-      executionMode: realSendEnabled ? executionMode.value : "dry_run",
-      templates: templates(),
-      respectActiveHours: true,
       maxNotes: p["max-notes"].valueAsNumber,
     };
   }
 
   function paintRemoteApplied(applied) {
-    const { config, restrictions } = applied;
-    if (config.tier && p["policy-tier"].value !== config.tier) p["policy-tier"].value = config.tier;
+    const { config } = applied;
     if (Number.isFinite(config.maxNotes) && config.maxNotes < p["max-notes"].valueAsNumber) {
       p["max-notes"].value = String(config.maxNotes);
     }
-    if (restrictions.includes("templates_applied")) {
-      p.templates.value = config.templates.join("\n");
-      checkTemplates();
-    }
-    if (!config.realSendEnabled) {
-      toggle.checked = false;
-      confirm.checked = false;
-    } else if (config.executionMode === "prefill_only" || config.executionMode === "live_send") {
-      executionMode.value = config.executionMode;
-    }
-    renderPolicy();
     renderControls();
   }
 
@@ -1174,7 +862,6 @@ function connectPanel(deps, policy, scoring) {
   p.back.addEventListener("click", () => { dismiss(); dialog.close(); onBack?.(); });
   dialog.addEventListener("cancel", dismiss);
   p.stop.addEventListener("click", stop);
-  p["stop-outreach"].addEventListener("click", stop);
   p["fetch-topics"].addEventListener("click", () => void run({
     kind: "topics",
     message: "正在读取当前页热点…",
@@ -1194,8 +881,6 @@ function connectPanel(deps, policy, scoring) {
     }
   }
 
-  p["marketing-goal"].addEventListener("input", () => clearOutreachPreview());
-  p["use-model"].addEventListener("change", () => clearOutreachPreview());
   p["marketing-goal"].addEventListener("blur", () => void persistGoal(p["marketing-goal"].value.trim()));
   p["category-tags"].addEventListener("blur", () => void persistCrmPrefs());
   p["tags-from-keywords"].addEventListener("click", () => {
@@ -1351,7 +1036,6 @@ function connectPanel(deps, policy, scoring) {
             try {
               receipt = await crmUploadFn({
                 report: result,
-                ledger,
                 categoryTags,
                 autoTagKeywords,
                 resolveIdentity: true,
@@ -1428,8 +1112,6 @@ function connectPanel(deps, policy, scoring) {
         if (invert && selected.has(index)) selected.delete(index);
         else selected.add(index);
       }
-      clearOutreachPreview({ clearStatus: true });
-      confirm.checked = false;
       renderLeads();
     });
   }
@@ -1490,122 +1172,14 @@ function connectPanel(deps, policy, scoring) {
     }
     startCrmUpload();
   });
-  for (const control of [p["policy-tier"], p.channel, executionMode, toggle]) {
-    control.addEventListener("change", () => {
-      clearOutreachPreview();
-      confirm.checked = false;
-      if (!toggle.checked) executionMode.value = "prefill_only";
-      renderPolicy();
-      renderLeads();
-    });
-  }
-  confirm.addEventListener("change", renderControls);
-  p.templates.addEventListener("input", () => {
-    clearOutreachPreview();
-    confirm.checked = false;
-    checkTemplates();
-    renderControls();
-  });
-  outreach.addEventListener("click", () => {
-    if (working || remoteGate || restoring || prechecking || !dialog.open) return;
-    clearOutreachPreview();
-    const current = generation;
-    checkTemplates();
-    const realSendEnabled = toggle.checked === true;
-    const confirmLiveSend = realSendEnabled && confirm.checked === true;
-    if (!selected.size || templateErrors.length || (realSendEnabled && !confirmLiveSend)) {
-      renderControls();
-      return;
-    }
-    const target = report;
-    const selectedLeads = leads().filter((_, index) => selected.has(index));
-    const chosen = selectedLeads.map(lead => ({
-      ...lead,
-      noteTitle: lead.sourceNoteTitle,
-      topic: lead.matchedTopic || lead.matchedTopics?.[0],
-      commentSnippet: lead.commentExcerpt,
-      intent: lead.intentKeywords?.join("、"),
-    }));
-    void (async () => {
-      const gate = await consultRemote({ requireWrite: realSendEnabled });
-      if (!stillOpen(current)) return;
-      if (!gate.proceed) {
-        preview.hidden = false;
-        preview.textContent = p.status.textContent;
-        return;
-      }
-      if (templateErrors.length) {
-        status("远程话术未通过敏感词检查，已停止本次触达。", true);
-        renderControls();
-        return;
-      }
-      const appliedConfig = gate.applied?.config;
-      const config = appliedConfig ? {
-        realSendEnabled: appliedConfig.realSendEnabled,
-        tier: appliedConfig.tier,
-        channel: appliedConfig.channel,
-        executionMode: appliedConfig.executionMode,
-        templates: appliedConfig.templates,
-        respectActiveHours: appliedConfig.respectActiveHours,
-        maxPerRun: appliedConfig.maxPerRun,
-      } : {
-        realSendEnabled, tier: tier().id, channel: p.channel.value,
-        executionMode: realSendEnabled ? executionMode.value : "dry_run", templates: templates(),
-      };
-      const effectiveReal = config.realSendEnabled === true && config.executionMode !== "dry_run";
-      const singleDm = !realSendEnabled && config.channel === "dm" && chosen.length === 1;
-      const goal = p["marketing-goal"].value.trim();
-      const useModel = p["use-model"].checked;
-      let copy;
-      void run({
-        kind: "outreach", needsPage: effectiveReal,
-        message: effectiveReal ? "正在按频控执行触达…" : "正在生成演练计划…",
-        async beforePage(signal) {
-          if (!singleDm) return;
-          copy = await buildDmPreview({
-            lead: chosen[0], report: target, templates: config.templates, marketingGoal: goal,
-            useModel, getSettings, suggest: suggestDmAdvice, signal,
-          });
-          if (copy.insufficient) throw new Error(copy.reason + "，" + copy.label + "。");
-        },
-        action: request => runOutreach({
-          ...request, leads: chosen, config: withDmCopy(config, copy), storage,
-          confirmLiveSend: effectiveReal && confirmLiveSend,
-          ...(effectiveReal && confirmLiveSend && config.executionMode === "live_send" && {
-            onVerifiedSend: async ({ lead, channel, at }) => {
-              const original = selectedLeads.find(item => item.userId === lead.userId && item.crmLeadId === lead.crmLeadId);
-              if (!original?.crmSyncedAt || !original.crmLeadId || !original.userId || channel !== config.channel) return;
-              await syncOutcome(target, original, { type: "sent", channel, at }, request.signal);
-            },
-          }),
-          ...(gate.applied?.selectorsOverride ? { selectors: gate.applied.selectorsOverride } : {}),
-        }),
-        onResult(receipt) {
-          showReceipt(preview, receipt, copy);
-          if (singleDm) {
-            offerDmDraft(receipt, chosen[0], config, gate.decision, current, copy, goal, useModel);
-          }
-          status(receipt.error || receipt.blockedAllReason || (effectiveReal ? "触达结束，请查看回执。" : "演练完成。"),
-            receipt.ok === false);
-        },
-        onPartial: error => { if (error?.partialReceipt) showReceipt(preview, error.partialReceipt); },
-      });
-      confirm.checked = false;
-      renderControls();
-    })();
-  });
 
   return async function open() {
     if (dialog.open) return true;
     const current = ++generation;
-    resetLive();
     remoteRuleLabel = "";
     lastRemoteRelease = null;
-    checkTemplates();
     restoring = true;
-    ledger = undefined;
     status("");
-    clearOutreachPreview();
     topics = [];
     suggestions.clear();
     p["marketing-goal"].value = "";
@@ -1614,10 +1188,9 @@ function connectPanel(deps, policy, scoring) {
     p["auto-upload-crm"].checked = false;
     renderTopics();
     showReport(null);
-    renderPolicy();
     dialog.showModal();
-    const [saved, , savedGoal, savedPrefs] = await Promise.allSettled([
-      Promise.resolve().then(() => loadReport(storage)), refreshLedger(current),
+    const [saved, savedGoal, savedPrefs] = await Promise.allSettled([
+      Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
       refreshCrmTarget(current),
@@ -1637,7 +1210,6 @@ function connectPanel(deps, policy, scoring) {
       p["auto-upload-crm"].checked = prefs?.autoUploadCrm === true;
       showReport(savedReport);
       if (saved.status === "rejected") status("暂时无法读取上次采集结果。", true);
-      renderPolicy();
     }
     return true;
   };
@@ -1647,11 +1219,8 @@ export function bindXiaohongshuLeadPanel({
   getTargetTab, isAgentBusy, downloadText, onBack, storage,
   collectTopics = request => import("./runtime.js").then(module => module.collectXhsHotTopics(request)),
   discoverLeads = request => import("./runtime.js").then(module => module.runXhsLeadDiscovery(request)),
-  runOutreach = request => import("./runtime.js").then(module => module.runXhsOutreach(request)),
   loadReport = storage => import("./runtime.js").then(module => module.loadLastXhsReport(storage)),
-  loadLedger,
   getSettings,
-  suggestDmAdvice = request => import("./ai-analyzer.js").then(module => module.suggestXhsDmAdvice(request)),
   suggestKeywords = request => import("./runtime.js").then(module => module.suggestXhsKeywords(request)),
   reanalyzeReport = request => import("./runtime.js").then(module => module.reanalyzeXhsReport(request)),
   loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
@@ -1672,16 +1241,15 @@ export function bindXiaohongshuLeadPanel({
   let open;
   return async function openXiaohongshuLeadDiscovery() {
     if (!open) {
-      const [policy, scoring, pacing, crm] = await Promise.all([
-        import("./outreach-policy.js"), import("./scoring.js"), import("./human-pacing.js"), import("./crm-upload.js"),
+      const [scoring, pacing, crm] = await Promise.all([
+        import("./scoring.js"), import("./human-pacing.js"), import("./crm-upload.js"),
       ]);
       open ??= connectPanel({
-        getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads, runOutreach,
-        loadReport, loadLedger: loadLedger ?? policy.loadOutreachLedger,
-        suggestKeywords, suggestDmAdvice, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
+        getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads,
+        loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, crm,
-      }, policy, scoring);
+      }, scoring);
     }
     return open();
   };
