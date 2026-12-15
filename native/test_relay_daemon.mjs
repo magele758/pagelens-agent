@@ -1,0 +1,924 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
+import { createServer, request } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { FLOW_TASK_ROUTES, RELAY_ROUTES } from "../extension/lib/flow-release/task-contract.js";
+import { RELAY_CONTENT_TYPE, RELAY_MESSAGE_TYPES as TYPE, hmacSha256Hex } from "../extension/lib/relay/protocol.js";
+import { createRelayDaemon, requestRelayControl } from "./relay-daemon.mjs";
+import { connectWebSocket } from "./relay-ws.mjs";
+
+const EXTENSION_ID = "abcdefghijklmnopabcdefghijklmnop";
+const OTHER_EXTENSION_ID = "ponmlkjihgfedcbaponmlkjihgfedcba";
+const ORIGIN = `chrome-extension://${EXTENSION_ID}`;
+const FRAME_LIMIT = 4 * 1024 * 1024;
+const testOptions = { timeout: 12_000 };
+
+async function until(read, label, timeout = 2_000) {
+  const untilAt = performance.now() + timeout;
+  do {
+    const found = read();
+    if (found) return found;
+    await delay(10);
+  } while (performance.now() < untilAt);
+  assert.fail(`Timed out waiting for ${label}`);
+}
+
+function sendJson(response, status, payload) {
+  response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(payload));
+}
+
+function event(response, name, data) {
+  response.write(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`);
+}
+
+async function mockCloud(t) {
+  const accounts = new Map();
+  const requests = [];
+  const responses = new Map();
+  const failures = [];
+  const server = createServer(async (incoming, outgoing) => {
+    try {
+      const chunks = [];
+      for await (const chunk of incoming) chunks.push(chunk);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const relayFrame = incoming.headers["content-type"] === RELAY_CONTENT_TYPE;
+      const delimiter = rawBody.indexOf("\n");
+      const token = relayFrame
+        ? rawBody.slice(0, delimiter)
+        : incoming.headers.authorization?.replace(/^Bearer /, "");
+      const bodyText = relayFrame ? rawBody.slice(delimiter + 1) : rawBody;
+      const body = bodyText ? JSON.parse(bodyText) : null;
+      const path = new URL(incoming.url, "http://127.0.0.1").pathname;
+      const entry = {
+        path,
+        method: incoming.method,
+        token,
+        body,
+        headers: incoming.headers,
+        relayFrame,
+      };
+      requests.push(entry);
+      const account = accounts.get(token);
+      if (!account) {
+        sendJson(outgoing, 401, { ok: false, code: "relay_unauthorized" });
+        return;
+      }
+      const denial = account.denials.get(path);
+      if (denial) {
+        sendJson(outgoing, denial.status, denial.body);
+        return;
+      }
+      if (path === RELAY_ROUTES.stream) {
+        outgoing.writeHead(200, {
+          "content-type": "text/event-stream",
+          "cache-control": "no-store",
+          connection: "keep-alive",
+        });
+        account.streams.add(outgoing);
+        outgoing.once("close", () => account.streams.delete(outgoing));
+        event(outgoing, "ready", { relayId: account.relayId, serverTime: new Date().toISOString() });
+        return;
+      }
+      if (path === RELAY_ROUTES.poll) {
+        if (account.pollDelayMs) await delay(account.pollDelayMs);
+        if (account.beforePoll) await account.beforePoll(devicesOf(entry));
+        const poll = (device) => {
+          if (account.conflicts.delete(device.deviceId)) {
+            return { ok: true, deviceIdConflict: true, task: null, nextPollAfterMs: 60_000 };
+          }
+          const task = device.busy ? null : (account.tasks.get(device.deviceId) ?? null);
+          if (task) {
+            account.tasks.delete(device.deviceId);
+            account.claims.set(task.taskId, device);
+          }
+          return { ok: true, task, nextPollAfterMs: 60_000 };
+        };
+        sendJson(outgoing, 200, Array.isArray(body.devices)
+          ? { ok: true, results: Object.fromEntries(body.devices.map((device) => [device.deviceId, poll(device)])) }
+          : poll(body));
+        return;
+      }
+      sendJson(outgoing, 200, responses.get(path) ?? { ok: true });
+    } catch (error) {
+      if (incoming.aborted) return;
+      failures.push(error);
+      if (!outgoing.headersSent) sendJson(outgoing, 500, { ok: false });
+    }
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    const closed = new Promise((resolve) => server.close(resolve));
+    server.closeAllConnections();
+    await closed;
+    assert.deepEqual(failures, []);
+  });
+  function emit(token, name, data) {
+    for (const stream of accounts.get(token).streams) event(stream, name, data);
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${server.address().port}`,
+    emit,
+    requests,
+    responses,
+    addAccount(token, relayId) {
+      const account = {
+        relayId, conflicts: new Set(), denials: new Map(), streams: new Set(), tasks: new Map(), claims: new Map(),
+      };
+      accounts.set(token, account);
+      return account;
+    },
+    enqueue(token, task) {
+      accounts.get(token).tasks.set(task.targetDeviceId, task);
+      emit(token, "task.available", {
+        taskId: task.taskId,
+        targetDeviceId: task.targetDeviceId,
+        capabilityKind: task.capabilityKind,
+        flowId: task.flowId,
+      });
+    },
+  };
+}
+
+function taskFor(deviceId, { taskId = `plt_${randomUUID()}`, flowId = "web-page-collector", capabilityKind = "flow" } = {}) {
+  return {
+    taskId,
+    targetDeviceId: deviceId,
+    routingMode: "device",
+    flowId,
+    capabilityKind,
+    params: {},
+    leaseToken: randomUUID(),
+  };
+}
+
+function httpCall(baseUrl, path, { method = "GET", body, headers } = {}) {
+  return new Promise((resolve, reject) => {
+    const payload = body === undefined ? undefined : JSON.stringify(body);
+    const req = request(new URL(path, baseUrl), {
+      method,
+      headers: {
+        ...(payload && { "content-type": "application/json", "content-length": Buffer.byteLength(payload) }),
+        ...headers,
+      },
+      agent: false,
+    }, async (response) => {
+      try {
+        const chunks = [];
+        for await (const chunk of response) chunks.push(chunk);
+        const rawBody = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = JSON.parse(rawBody); } catch {}
+        resolve({ status: response.statusCode, headers: response.headers, json, rawBody });
+      } catch (error) {
+        reject(error);
+      }
+    });
+    req.once("error", reject);
+    req.setTimeout(3_000, () => req.destroy(new Error(`Request timed out for ${path}`)));
+    req.end(payload);
+  });
+}
+
+async function openBrowser(t, url, origin = ORIGIN, headers = {}) {
+  const ws = await connectWebSocket(url, { headers: { origin, ...headers } });
+  const messages = [];
+  ws.on("message", (text) => messages.push(JSON.parse(text)));
+  const closed = new Promise((resolve) => ws.once("close", (code, reason) => resolve({ code, reason })));
+  t.after(() => ws.destroy());
+  return {
+    ws,
+    messages,
+    closed,
+    send: (message) => ws.send(JSON.stringify(message)),
+    waitFor: (type, predicate = () => true, timeout) => until(
+      () => messages.find((message) => message.type === type && predicate(message)),
+      type,
+      timeout,
+    ),
+    async disconnect() {
+      ws.close(1000, "test finished");
+      await closed;
+    },
+  };
+}
+
+async function tempPrivateDir(t) {
+  const privateDir = await mkdtemp(join(tmpdir(), "pagelens-relay-test-"));
+  const daemons = [];
+  t.after(async () => {
+    await Promise.all(daemons.map((daemon) => daemon.close()));
+    await rm(privateDir, { recursive: true, force: true });
+  });
+  return { privateDir, daemons };
+}
+
+async function startDaemon(directory, options = {}) {
+  const { privateDir, daemons } = directory;
+  const daemon = createRelayDaemon({ privateDir, port: 0, allowedExtensionIds: [EXTENSION_ID], ...options });
+  daemons.push(daemon);
+  const info = await daemon.start();
+  return {
+    daemon,
+    directory,
+    info,
+    privateDir,
+    baseUrl: `http://127.0.0.1:${info.port}`,
+    wsUrl: `ws://127.0.0.1:${info.port}/v1/ws`,
+  };
+}
+
+async function fixture(t, options) {
+  return startDaemon(await tempPrivateDir(t), options);
+}
+
+function pair(fixture, body, headers) {
+  return httpCall(fixture.baseUrl, "/v1/pair", {
+    method: "POST",
+    body,
+    headers: { origin: ORIGIN, ...headers },
+  });
+}
+
+async function authenticate(browser, credential, { instanceId = randomUUID(), secret = credential.browserToken } = {}) {
+  const challenge = await browser.waitFor(TYPE.AUTH_CHALLENGE);
+  assert.equal(typeof challenge.nonce, "string");
+  assert.ok(challenge.nonce.length >= 24);
+  browser.send({
+    type: TYPE.AUTH_RESPONSE,
+    deviceId: credential.deviceId,
+    instanceId,
+    authSeq: credential.authSeq,
+    hmac: await hmacSha256Hex(secret, challenge.nonce),
+  });
+}
+
+async function connectBrowser(t, fixture, credential, options = {}) {
+  const browser = await openBrowser(t, fixture.wsUrl, options.origin, options.headers);
+  await authenticate(browser, credential, options);
+  const welcome = await browser.waitFor(TYPE.WELCOME);
+  return { ...browser, welcome, rebind: browser.messages.find((message) => message.type === TYPE.IDENTITY_REBIND) };
+}
+
+async function mode(browser, expected, isAuthLeader) {
+  return browser.waitFor(TYPE.STATUS_UPDATE, (message) => message.mode === expected
+    && (isAuthLeader === undefined || message.isAuthLeader === isAuthLeader));
+}
+
+function reportLogin(browser, cloud, scope, device = {}) {
+  browser.send({
+    type: TYPE.AUTH_REPORT,
+    loggedIn: true,
+    baseUrl: cloud.baseUrl,
+    scope,
+    device: {
+      browserVendor: "chrome",
+      status: 1,
+      supportedFlows: ["web-page-collector"],
+      capabilities: [{ kind: "flow", id: "web-page-collector", sideEffect: "read" }],
+      ...device,
+    },
+  });
+}
+
+function replyToMint(browser, mint, fixture, token, verifiedScope) {
+  assert.equal(mint.path, RELAY_ROUTES.issue);
+  assert.equal(mint.body.relayId, fixture.info.relayId);
+  assert.equal(mint.body.machineId, fixture.info.machineId);
+  browser.send({
+    type: TYPE.AUTH_RELAY_TOKEN_GRANTED,
+    requestId: mint.requestId,
+    relayToken: token,
+    verifiedScope,
+    credential: {
+      relayId: fixture.info.relayId,
+      machineId: fixture.info.machineId,
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    },
+  });
+}
+
+function scope(tenantId) {
+  return { tenantId, userId: "same-user", identify: "1", edition: "enterprise" };
+}
+
+function localBootstrap(fixture, details = {}) {
+  const result = fixture.daemon.bootstrap({ extensionId: EXTENSION_ID, ...details });
+  assert.equal(result.ok, true);
+  assert.equal(result.port, fixture.info.port);
+  assert.equal(result.relayId, fixture.info.relayId);
+  assert.equal(result.machineId, fixture.info.machineId);
+  assert.match(result.deviceId, /^pl-/u);
+  assert.ok(result.browserToken.length >= 32);
+  assert.ok(Number.isSafeInteger(result.authSeq));
+  return result;
+}
+
+async function assertPrivate(path) {
+  assert.equal((await stat(path)).mode & 0o777, 0o600, path);
+}
+
+async function oversizeFrameClose(url) {
+  const endpoint = new URL(url);
+  endpoint.protocol = "http:";
+  return new Promise((resolve, reject) => {
+    const req = request(endpoint, {
+      agent: false,
+      headers: {
+        connection: "Upgrade",
+        upgrade: "websocket",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==",
+        origin: ORIGIN,
+      },
+    });
+    req.once("error", reject);
+    req.once("response", (response) => {
+      response.resume();
+      reject(new Error(`Upgrade rejected with status ${response.statusCode}`));
+    });
+    req.once("upgrade", (_response, socket, head) => {
+      let buffered = head;
+      function readFrames() {
+        while (buffered.length >= 2) {
+          const length = buffered[1] & 0x7f;
+          const headerBytes = length === 126 ? 4 : length === 127 ? 10 : 2;
+          if (buffered.length < headerBytes) return;
+          const payloadBytes = length === 126 ? buffered.readUInt16BE(2)
+            : length === 127 ? Number(buffered.readBigUInt64BE(2)) : length;
+          if (buffered.length < headerBytes + payloadBytes) return;
+          if (buffered[0] === 0x88) {
+            resolve(buffered.readUInt16BE(headerBytes));
+            socket.destroy();
+            return;
+          }
+          buffered = buffered.subarray(headerBytes + payloadBytes);
+        }
+      }
+      socket.on("data", (bytes) => {
+        buffered = Buffer.concat([buffered, bytes]);
+        readFrames();
+      });
+      socket.once("error", reject);
+      socket.once("close", () => reject(new Error("Socket closed without a close frame")));
+      socket.setTimeout(3_000, () => socket.destroy(new Error("Timed out waiting for close frame")));
+      const header = Buffer.alloc(14);
+      header[0] = 0x81;
+      header[1] = 0xff;
+      header.writeBigUInt64BE(BigInt(FRAME_LIMIT + 1), 2);
+      socket.write(header);
+      readFrames();
+    });
+    req.end();
+  });
+}
+
+test("publishes private discovery and health and validates exact loopback Host and extension Origin", testOptions, async (t) => {
+  const local = await fixture(t);
+  const { privateDir, info } = local;
+  assert.ok(info.port > 0);
+  assert.equal(info.pid, process.pid);
+  assert.match(info.relayId, /^(?:plr_host_|plm-)/u);
+  assert.match(info.machineId, /^plm-/u);
+  const discoveryFile = join(privateDir, "relay.json");
+  const machineFile = join(privateDir, "machine.id");
+  await assertPrivate(discoveryFile);
+  await assertPrivate(machineFile);
+  assert.deepEqual(JSON.parse(await readFile(discoveryFile, "utf8")), info);
+  assert.equal((await readFile(machineFile, "utf8")).trim(), info.machineId);
+
+  const health = await httpCall(local.baseUrl, "/v1/health");
+  assert.equal(health.status, 200);
+  assert.equal(health.json.ok, true);
+  assert.equal(health.json.relayId, info.relayId);
+  assert.equal(health.json.protocolVersion, 1);
+  assert.doesNotMatch(health.rawBody, /token|secret|cookie|scope/iu);
+  for (const host of [`localhost:${info.port}`, `127.0.0.1:0${info.port}`, "relay.test", "127.0.0.1"]) {
+    assert.ok((await httpCall(local.baseUrl, "/v1/health", { headers: { host } })).status >= 400);
+    await assert.rejects(connectWebSocket(local.wsUrl, { headers: { host, origin: ORIGIN } }), /upgrade rejected/u);
+  }
+  await assert.rejects(connectWebSocket(local.wsUrl), /upgrade rejected/u);
+  for (const origin of [
+    "http://localhost",
+    "https://example.test",
+    "null",
+    "file://",
+    `${ORIGIN}/`,
+    `chrome-extension://${OTHER_EXTENSION_ID}`,
+    "chrome-extension://abc",
+    "chrome-extension://zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+  ]) {
+    await assert.rejects(connectWebSocket(local.wsUrl, { headers: { origin } }), /upgrade rejected/u);
+    assert.ok((await pair(local, { code: "00000000" }, { origin })).status >= 400);
+  }
+  const preflight = await httpCall(local.baseUrl, "/v1/pair", {
+    method: "OPTIONS",
+    headers: { origin: ORIGIN, "access-control-request-method": "POST" },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers["access-control-allow-origin"], ORIGIN);
+  assert.equal(preflight.headers["access-control-allow-methods"], "POST");
+
+  const bootstrapBody = { extensionId: EXTENSION_ID };
+  for (const headers of [{ origin: ORIGIN }, { authorization: `RelayControl ${"0".repeat(64)}` }]) {
+    const unauthorized = await httpCall(local.baseUrl, "/v1/control/bootstrap", {
+      method: "POST", headers, body: bootstrapBody,
+    });
+    assert.equal(unauthorized.status, 403);
+  }
+  const credential = await requestRelayControl("bootstrap", bootstrapBody, { privateDir });
+  assert.equal(credential.ok, true);
+  const browser = await connectBrowser(t, local, credential);
+  assert.equal(browser.welcome.relayId, info.relayId);
+});
+
+test("rejects bad HMAC and unauthenticated connections, caps sockets, and refuses oversized frames", testOptions, async (t) => {
+  const local = await fixture(t, { authTimeoutMs: 750, maxConnections: 2 });
+  const credential = localBootstrap(local);
+  const wrong = await openBrowser(t, local.wsUrl);
+  const idle = await openBrowser(t, local.wsUrl);
+  const [nonce1, nonce2] = await Promise.all([
+    wrong.waitFor(TYPE.AUTH_CHALLENGE),
+    idle.waitFor(TYPE.AUTH_CHALLENGE),
+  ]);
+  assert.notEqual(nonce1.nonce, nonce2.nonce);
+  await assert.rejects(connectWebSocket(local.wsUrl, { headers: { origin: ORIGIN } }));
+  await authenticate(wrong, credential, { secret: "not-the-browser-token" });
+  assert.deepEqual(await wrong.closed, { code: 1008, reason: "auth_failed" });
+  assert.deepEqual(await idle.closed, { code: 1008, reason: "auth_timeout" });
+  assert.deepEqual(wrong.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
+  assert.deepEqual(idle.messages.map((message) => message.type), [TYPE.AUTH_CHALLENGE]);
+  assert.equal(await oversizeFrameClose(local.wsUrl), 1009);
+  await connectBrowser(t, local, credential);
+});
+
+test("pairs once, rate limits brute force, and applies code and batch ticket expiry", testOptions, async (t) => {
+  let currentTime = Date.now();
+  const local = await fixture(t, { now: () => currentTime });
+  const first = local.daemon.createPairCode({ extensionId: EXTENSION_ID });
+  assert.equal(first.ok, true);
+  assert.equal(first.code.length, 8);
+  assert.equal(first.expiresAt, currentTime + 120_000);
+  const falseCode = first.code === "00000000" ? "11111111" : "00000000";
+  for (let attempt = 1; attempt <= 5; attempt += 1) {
+    assert.equal((await pair(local, { code: falseCode })).status, attempt === 5 ? 429 : 403);
+  }
+  assert.equal((await pair(local, { code: first.code })).status, 429);
+  currentTime += 60_001;
+  const redeemed = await pair(local, { code: first.code });
+  assert.ok(redeemed.status < 300);
+  assert.equal(redeemed.json.ok, true);
+  await connectBrowser(t, local, redeemed.json);
+  assert.ok((await pair(local, { code: first.code })).status >= 400);
+
+  const expiringCode = local.daemon.createPairCode({ extensionId: EXTENSION_ID });
+  currentTime += 120_001;
+  assert.ok((await pair(local, { code: expiringCode.code })).status >= 400);
+  const batch = local.daemon.createBatchTicket({ extensionId: EXTENSION_ID, maxUses: 2 });
+  assert.equal(batch.ok, true);
+  assert.equal(batch.maxUses, 2);
+  assert.equal(batch.expiresAt, currentTime + 600_000);
+  const [firstUse, secondUse, overLimit] = await Promise.all(
+    Array.from({ length: 3 }, () => pair(local, { ticket: batch.ticket })),
+  );
+  const uses = [firstUse, secondUse, overLimit].filter((response) => response.status < 300);
+  assert.equal(uses.length, 2);
+  assert.notEqual(uses[0].json.deviceId, uses[1].json.deviceId);
+  assert.notEqual(uses[0].json.browserToken, uses[1].json.browserToken);
+  const expiringTicket = local.daemon.createBatchTicket({ extensionId: EXTENSION_ID, maxUses: 1 });
+  currentTime += 600_001;
+  assert.ok((await pair(local, { ticket: expiringTicket.ticket })).status >= 400);
+});
+
+test("retains identity in a current profile and rebinds online and offline clones across daemon restart", testOptions, async (t) => {
+  const directory = await tempPrivateDir(t);
+  const { privateDir } = directory;
+  const firstDaemon = await startDaemon(directory);
+  const credential = localBootstrap(firstDaemon);
+  const original = await connectBrowser(t, firstDaemon, credential);
+  assert.equal(original.welcome.deviceId, credential.deviceId);
+  assert.ok(original.welcome.authSeq > credential.authSeq);
+  const snapshot = { ...credential, authSeq: original.welcome.authSeq };
+  const simultaneous = await connectBrowser(t, firstDaemon, snapshot);
+  assert.equal(simultaneous.rebind.authSeq, 1);
+  assert.notEqual(simultaneous.rebind.deviceId, credential.deviceId);
+  assert.notEqual(simultaneous.rebind.browserToken, credential.browserToken);
+  assert.equal(simultaneous.welcome.deviceId, simultaneous.rebind.deviceId);
+  original.send({ type: TYPE.PING });
+  await original.waitFor(TYPE.PONG);
+  await simultaneous.disconnect();
+  await original.disconnect();
+
+  const current = await connectBrowser(t, firstDaemon, snapshot);
+  assert.equal(current.welcome.deviceId, credential.deviceId);
+  assert.equal(current.rebind, undefined);
+  assert.ok(current.welcome.authSeq > snapshot.authSeq);
+  const next = { ...credential, authSeq: current.welcome.authSeq };
+  await current.disconnect();
+  const beforeRestart = await readdir(privateDir);
+  assert.ok(beforeRestart.some((name) => name.endsWith(".vault")));
+  for (const name of beforeRestart.filter((entry) => entry.endsWith(".vault") || entry === "local.key")) {
+    const path = join(privateDir, name);
+    await assertPrivate(path);
+    assert.equal((await readFile(path)).includes(credential.browserToken), false);
+  }
+  await assertPrivate(join(privateDir, "local.key"));
+  assert.equal((await readFile(join(privateDir, "local.key"))).length, 32);
+
+  await firstDaemon.daemon.close();
+  const restarted = await startDaemon(directory);
+  assert.equal(restarted.info.relayId, firstDaemon.info.relayId);
+  assert.equal(restarted.info.machineId, firstDaemon.info.machineId);
+  const offline = await connectBrowser(t, restarted, snapshot);
+  assert.equal(offline.rebind.authSeq, 1);
+  assert.notEqual(offline.rebind.deviceId, credential.deviceId);
+  assert.notEqual(offline.rebind.browserToken, credential.browserToken);
+  await offline.disconnect();
+  const currentAfterRestart = await connectBrowser(t, restarted, next);
+  assert.equal(currentAfterRestart.welcome.deviceId, credential.deviceId);
+  assert.equal(currentAfterRestart.rebind, undefined);
+});
+
+function reportDevice(browser, device = {}) {
+  browser.send({
+    type: TYPE.STATUS_UPDATE,
+    device: {
+      browserVendor: "adspower",
+      status: 1,
+      supportedFlows: ["web-page-collector"],
+      capabilities: [
+        { kind: "flow", id: "web-page-collector", sideEffect: "read" },
+        { kind: "bridge", id: "extract_page", sideEffect: "read" },
+        { kind: "bridge", id: "run_js", sideEffect: "write" },
+      ],
+      ...device,
+    },
+  });
+}
+
+function devicesOf(entry) {
+  return entry.body.devices ?? [entry.body];
+}
+
+function proxyResponses(browser, verifiedScope, queue = new Map()) {
+  const requests = [];
+  browser.ws.on("message", (text) => {
+    const message = JSON.parse(text);
+    if (message.type !== TYPE.UPSTREAM_FETCH) return;
+    requests.push(message);
+    const task = message.path === FLOW_TASK_ROUTES.poll ? queue.get(message.body.deviceId) : undefined;
+    if (task) queue.delete(message.body.deviceId);
+    browser.send({
+      type: TYPE.UPSTREAM_RESPONSE,
+      requestId: message.requestId,
+      status: 200,
+      verifiedScope,
+      body: message.path === FLOW_TASK_ROUTES.poll ? { ok: true, task: task ?? null } : { ok: true },
+    });
+  });
+  return requests;
+}
+
+test("delivers scoped SSE tasks with no Leader and uses encrypted credentials for direct poll, report and flows", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const scopeA = scope("company-a");
+  const scopeB = scope("company-b");
+  const tokenA = "plr_mock-company-a";
+  const tokenB = "plr_mock-company-b";
+  const cloudA = cloud.addAccount(tokenA, local.info.relayId);
+  const cloudB = cloud.addAccount(tokenB, local.info.relayId);
+  const fakeCookie = "phase2-test-cookie=never-forward";
+  const leaderA = await connectBrowser(t, local, localBootstrap(local), { headers: { cookie: fakeCookie } });
+  const leaderB = await connectBrowser(t, local, localBootstrap(local));
+  proxyResponses(leaderA, scopeA);
+  proxyResponses(leaderB, scopeB);
+  const followerBCredential = localBootstrap(local, { scope: scopeB, baseUrl: cloud.baseUrl });
+  const followerB = await connectBrowser(t, local, followerBCredential);
+  reportDevice(followerB);
+  reportLogin(leaderA, cloud, scopeA);
+  reportLogin(leaderB, cloud, scopeB);
+  const [mintA, mintB] = await Promise.all([
+    leaderA.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN),
+    leaderB.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN),
+  ]);
+  replyToMint(leaderA, mintA, local, tokenA, scopeA);
+  replyToMint(leaderB, mintB, local, tokenB, scopeB);
+
+  const pairingRequestId = randomUUID();
+  leaderA.send({ type: TYPE.STATUS_UPDATE, action: "pair-code", requestId: pairingRequestId });
+  const grant = await leaderA.waitFor(TYPE.STATUS_UPDATE, (reply) => reply.requestId === pairingRequestId);
+  assert.equal(grant.ok, true);
+  const paired = await pair(local, { code: grant.code });
+  assert.equal(paired.json.ok, true);
+  const followerCredential = paired.json;
+  const followerA = await connectBrowser(t, local, followerCredential);
+  reportDevice(followerA);
+
+  const wrongLoginId = randomUUID();
+  followerA.send({ type: TYPE.AUTH_REPORT, requestId: wrongLoginId, loggedIn: true, scope: scopeB, baseUrl: cloud.baseUrl });
+  const wrongLogin = await followerA.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === wrongLoginId);
+  assert.equal(wrongLogin.status, 403);
+  assert.equal(wrongLogin.body.code, "scope_mismatch");
+  const correctLoginId = randomUUID();
+  followerA.send({ type: TYPE.AUTH_REPORT, requestId: correctLoginId, loggedIn: false, scope: scopeA, baseUrl: cloud.baseUrl });
+  await followerA.waitFor(TYPE.STATUS_UPDATE, (reply) => reply.requestId === correctLoginId && reply.mode === "relay_token");
+
+  await Promise.all([
+    mode(followerA, "relay_token", false),
+    mode(followerB, "relay_token", false),
+    until(() => cloudA.streams.size && cloudB.streams.size, "both scope streams"),
+  ]);
+  const devicesA = [leaderA.welcome.deviceId, followerA.welcome.deviceId];
+  const devicesB = [leaderB.welcome.deviceId, followerB.welcome.deviceId];
+  await until(() => [tokenA, tokenB].every((token) => cloud.requests.some((entry) => entry.token === token
+    && entry.path === RELAY_ROUTES.poll && devicesOf(entry).some((device) => device.deviceId === (
+      token === tokenA ? followerA.welcome.deviceId : followerB.welcome.deviceId
+    )))), "registration polls for both followers");
+  const scopedVaults = (await readdir(local.privateDir)).filter((name) => /^relay-auth\..+\.vault$/u.test(name));
+  assert.equal(scopedVaults.length, 2);
+  for (const name of scopedVaults) {
+    const path = join(local.privateDir, name);
+    await assertPrivate(path);
+    const ciphertext = await readFile(path);
+    assert.equal(ciphertext.includes(tokenA), false);
+    assert.equal(ciphertext.includes(tokenB), false);
+    assert.equal(ciphertext.includes(fakeCookie), false);
+  }
+
+  const currentStream = [...cloudA.streams][0];
+  await leaderA.disconnect();
+  assert.equal([...cloudA.streams][0], currentStream);
+  const wrongScopeTask = taskFor(followerB.welcome.deviceId);
+  const taskA = taskFor(followerA.welcome.deviceId);
+  const taskB = taskFor(followerB.welcome.deviceId);
+  cloud.enqueue(tokenA, wrongScopeTask);
+  const availableAt = performance.now();
+  cloud.enqueue(tokenA, taskA);
+  cloud.enqueue(tokenB, taskB);
+  const [dispatchA, dispatchB] = await Promise.all([
+    followerA.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === taskA.taskId),
+    followerB.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === taskB.taskId),
+  ]);
+  assert.ok(performance.now() - availableAt < 2_000);
+  assert.equal(dispatchA.task.leaseToken, taskA.leaseToken);
+  assert.equal(dispatchB.task.leaseToken, taskB.leaseToken);
+  assert.equal([...cloudA.streams][0], currentStream);
+  assert.equal(followerB.messages.some((message) => message.task?.taskId === wrongScopeTask.taskId), false);
+  for (const entry of cloud.requests.filter(({ path }) => path === RELAY_ROUTES.poll)) {
+    const allowed = entry.token === tokenA ? devicesA : devicesB;
+    assert.ok(devicesOf(entry).every((device) => allowed.includes(device.deviceId)));
+  }
+
+  cloud.emit(tokenB, "task.cancelled", { taskId: taskA.taskId, targetDeviceId: followerA.welcome.deviceId });
+  cloud.emit(tokenA, "task.cancelled", { taskId: "wrong-cancel", targetDeviceId: followerB.welcome.deviceId });
+  cloud.emit(tokenB, "task.cancelled", { taskId: taskB.taskId, targetDeviceId: followerB.welcome.deviceId });
+  await followerB.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === taskB.taskId);
+  assert.equal(followerA.messages.some((message) => message.type === TYPE.TASK_CANCEL), false);
+  assert.equal(followerB.messages.some((message) => message.taskId === "wrong-cancel"), false);
+
+  const reportRequestId = randomUUID();
+  followerA.send({
+    type: TYPE.TASK_REPORT,
+    requestId: reportRequestId,
+    taskId: taskA.taskId,
+    body: {
+      leaseToken: taskA.leaseToken,
+      status: "succeeded",
+      result: { title: "collected", Cookie: fakeCookie, headers: { "Set-Cookie": fakeCookie } },
+    },
+  });
+  const completion = await until(() => cloud.requests.find((entry) => entry.path === RELAY_ROUTES.report(taskA.taskId)),
+    "direct task report");
+  assert.equal(completion.token, tokenA);
+  assert.equal(completion.body.result.title, "collected");
+  assert.equal(JSON.stringify(completion.body).includes(fakeCookie), false);
+  assert.equal(completion.body.leaseToken, taskA.leaseToken);
+  assert.equal((await followerA.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === reportRequestId)).status, 200);
+
+  const forbiddenBridge = taskFor(followerA.welcome.deviceId, { capabilityKind: "bridge", flowId: "run_js" });
+  cloud.enqueue(tokenA, forbiddenBridge);
+  const deniedBridge = await until(
+    () => cloud.requests.find((entry) => entry.path === RELAY_ROUTES.report(forbiddenBridge.taskId)),
+    "failed report for forbidden bridge tool",
+  );
+  assert.equal(deniedBridge.body.errorCode, "capability_forbidden");
+  assert.equal(followerA.messages.some((message) => message.task?.taskId === forbiddenBridge.taskId), false);
+  const allowedBridge = taskFor(followerA.welcome.deviceId, { capabilityKind: "bridge", flowId: "bridge.read:extract_page" });
+  cloud.enqueue(tokenA, allowedBridge);
+  await followerA.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === allowedBridge.taskId);
+
+  for (const operation of ["resolve", "payload", "keys"]) {
+    const body = { flowId: taskA.flowId };
+    const requestId = randomUUID();
+    const response = { ok: true, operation };
+    cloud.responses.set(RELAY_ROUTES[operation], response);
+    followerA.send({ type: TYPE.UPSTREAM_FETCH, operation, requestId, body });
+    const received = await followerA.waitFor(TYPE.UPSTREAM_RESPONSE, (message) => message.requestId === requestId);
+    assert.equal(received.status, 200);
+    assert.deepEqual(received.body, response);
+    const cloudRequest = cloud.requests.find((entry) => entry.path === RELAY_ROUTES[operation]);
+    assert.equal(cloudRequest.token, tokenA);
+    assert.equal(cloudRequest.method, "POST");
+    assert.equal(cloudRequest.body.flowId, taskA.flowId);
+  }
+  assert.ok(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.stream
+    && entry.headers.authorization === `Bearer ${tokenA}`));
+  assert.ok(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.poll && entry.relayFrame));
+  assert.ok(cloud.requests.every((entry) => !entry.headers.cookie && !entry.headers["set-cookie"]));
+
+  cloud.emit(tokenB, "relay.revoked", { relayId: local.info.relayId });
+  await mode(followerB, "revoked", false);
+  await until(() => cloudB.streams.size === 0, "revoked stream to close");
+  const revokedKeysId = randomUUID();
+  followerB.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId: revokedKeysId });
+  const revokedReply = await followerB.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === revokedKeysId);
+  assert.equal(revokedReply.status, 403);
+  assert.equal(revokedReply.body.code, "relay_revoked");
+  assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.keys && entry.token === tokenB), false);
+
+  await local.daemon.close();
+  const restarted = await startDaemon(local.directory, { pollIntervalMs: 60_000 });
+  const restored = await connectBrowser(t, restarted, { ...followerCredential, authSeq: followerA.welcome.authSeq });
+  const revokedAfterRestart = await connectBrowser(t, restarted, { ...followerBCredential, authSeq: followerB.welcome.authSeq });
+  await mode(revokedAfterRestart, "revoked", false);
+  reportDevice(restored);
+  await until(() => [...cloudA.streams].some((stream) => stream !== currentStream), "restored scope stream");
+  const restoredTask = taskFor(restored.welcome.deviceId);
+  cloud.enqueue(tokenA, restoredTask);
+  await restored.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === restoredTask.taskId);
+});
+
+test("rebinds a cloud-conflicted device on its open socket and resumes polling after a lease expires", testOptions, async (t) => {
+  let currentTime = Date.now();
+  const local = await fixture(t, { now: () => currentTime, pollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = scope("conflict-company");
+  const token = "plr_mock-conflict-token";
+  const account = cloud.addAccount(token, local.info.relayId);
+  const original = localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl });
+  account.conflicts.add(original.deviceId);
+  const follower = await connectBrowser(t, local, original);
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  reportDevice(follower);
+  reportLogin(leader, cloud, company);
+  const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  replyToMint(leader, mint, local, token, company);
+
+  const rebound = await follower.waitFor(TYPE.IDENTITY_REBIND);
+  assert.notEqual(rebound.deviceId, original.deviceId);
+  assert.notEqual(rebound.browserToken, original.browserToken);
+  assert.equal(rebound.authSeq, 1);
+  const polls = deviceId => cloud.requests.flatMap((entry) => entry.path === RELAY_ROUTES.poll && entry.token === token
+    ? devicesOf(entry).filter((device) => device.deviceId === deviceId) : []);
+  const freshPoll = await until(() => polls(rebound.deviceId)[0], "poll with the rebound device ID");
+  assert.equal(freshPoll.authSeq, rebound.authSeq);
+  assert.equal(freshPoll.instanceId, polls(original.deviceId)[0].instanceId);
+  assert.equal(polls(original.deviceId).length, 1);
+  await until(() => account.streams.size, "conflict scope SSE stream");
+
+  const first = { ...taskFor(rebound.deviceId), leaseExpiresAt: new Date(currentTime + 1_000).toISOString() };
+  cloud.enqueue(token, first);
+  await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === first.taskId);
+
+  const busyPoll = Promise.withResolvers();
+  account.beforePoll = (devices) => devices.some((device) => device.deviceId === rebound.deviceId && device.busy)
+    ? busyPoll.promise : undefined;
+  const pollCount = polls(rebound.deviceId).length;
+  const next = taskFor(rebound.deviceId);
+  cloud.enqueue(token, next);
+  try {
+    await until(() => polls(rebound.deviceId).slice(pollCount).some(({ busy }) => busy), "busy poll before lease expiry");
+    assert.equal(account.claims.has(next.taskId), false);
+    currentTime += 1_001;
+    await follower.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === first.taskId);
+  } finally {
+    busyPoll.resolve();
+  }
+  await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === next.taskId);
+  assert.equal(account.claims.get(next.taskId)?.busy, false);
+  assert.equal(polls(original.deviceId).length, 1);
+
+  await follower.disconnect();
+  const reconnected = await connectBrowser(t, local, rebound);
+  assert.equal(reconnected.welcome.deviceId, rebound.deviceId);
+  assert.equal(reconnected.rebind, undefined);
+});
+
+for (const proof of ["missing", "mismatched"]) {
+  test(`rejects mint and proxy responses with ${proof} account proof`, testOptions, async (t) => {
+    const local = await fixture(t);
+    const cloud = await mockCloud(t);
+    const company = scope("proof-company");
+    const verifiedScope = proof === "mismatched" ? { ...company, edition: "personal" } : undefined;
+    const token = "plr_mock_unverified_token";
+    cloud.addAccount(token, local.info.relayId);
+    const follower = await connectBrowser(t, local, localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl }));
+    const leader = await connectBrowser(t, local, localBootstrap(local));
+    leader.send({ type: TYPE.AUTH_REPORT, loggedIn: true, baseUrl: cloud.baseUrl, scope: company });
+    const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+    replyToMint(leader, mint, local, token, verifiedScope);
+    await mode(follower, "leader_proxy", false);
+
+    const requestId = randomUUID();
+    follower.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId });
+    const fetch = await leader.waitFor(TYPE.UPSTREAM_FETCH, (message) => message.path === "/api/pagelens/flows/keys");
+    leader.send({
+      type: TYPE.UPSTREAM_RESPONSE,
+      requestId: fetch.requestId,
+      status: 200,
+      verifiedScope,
+      body: { ok: true, keys: ["unverified-account-key"] },
+    });
+    const reply = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (message) => message.requestId === requestId);
+    assert.equal(reply.status, 403);
+    assert.deepEqual(reply.body, { ok: false, code: "proxy_scope_mismatch" });
+    assert.equal(cloud.requests.some((request) => request.token === token), false);
+    assert.equal((await readdir(local.privateDir)).some((name) => name.startsWith("relay-auth.")), false);
+  });
+}
+
+for (const { route, response, label } of [
+  { route: RELAY_ROUTES.stream, response: { status: 401, body: { ok: false } }, label: "HTTP 401 stream" },
+  { route: RELAY_ROUTES.poll, response: { status: 403, body: { ok: false } }, label: "HTTP 403 poll" },
+  { route: RELAY_ROUTES.poll, response: { status: 200, body: { data: { code: -702 } } }, label: "CGW -702 poll" },
+]) {
+  test(`falls back to the authenticated browser on ${label}`, testOptions, async (t) => {
+    const useBearer = response.status === 403;
+    const local = await fixture(t, {
+      pollIntervalMs: 60_000,
+      fallbackPollIntervalMs: 50,
+      ...(useBearer && { tokenCarrier: "bearer" }),
+    });
+    const cloud = await mockCloud(t);
+    const company = scope("fallback-company");
+    const token = "plr_mock-fallback-token";
+    const account = cloud.addAccount(token, local.info.relayId);
+    account.denials.set(route, response);
+    if (route === RELAY_ROUTES.stream) account.pollDelayMs = 50;
+    const queue = new Map();
+    const follower = await connectBrowser(t, local, localBootstrap(local, { scope: company, baseUrl: cloud.baseUrl }));
+    const alternate = await connectBrowser(t, local, localBootstrap(local));
+    const alternateRequests = proxyResponses(alternate, company, queue);
+    const leader = await connectBrowser(t, local, localBootstrap(local));
+    const leaderRequests = proxyResponses(leader, company, queue);
+    reportDevice(follower);
+    reportLogin(alternate, cloud, company, { browserVendor: "adspower" });
+    reportLogin(leader, cloud, company, { browserVendor: "chrome" });
+    const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+    assert.equal(mint.baseUrl, cloud.baseUrl);
+    replyToMint(leader, mint, local, token, company);
+    const denied = await until(() => cloud.requests.find((entry) => entry.path === route && entry.token === token), label);
+    if (useBearer) {
+      assert.equal(denied.headers.authorization, `Bearer ${token}`);
+      assert.equal(denied.relayFrame, false);
+    }
+    await mode(follower, "leader_proxy", false);
+    const firstTask = taskFor(follower.welcome.deviceId);
+    queue.set(firstTask.targetDeviceId, firstTask);
+    await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === firstTask.taskId);
+    const firstPoll = leaderRequests.find((entry) => entry.path === FLOW_TASK_ROUTES.poll
+      && entry.body.deviceId === follower.welcome.deviceId);
+    assert.equal(firstPoll.body.relayMode, "loopback");
+    assert.equal(firstPoll.body.relayId, local.info.relayId);
+    assert.equal(firstPoll.body.machineId, local.info.machineId);
+    assert.ok(firstPoll.body.capabilities.some(({ id }) => id === "web-page-collector"));
+    assert.ok(firstPoll.body.capabilities.some(({ id }) => id === "extract_page"));
+    assert.equal(firstPoll.body.capabilities.some(({ id }) => id === "run_js"), false);
+
+    if (route === RELAY_ROUTES.stream) {
+      const firstReportId = randomUUID();
+      follower.send({
+        type: TYPE.TASK_REPORT,
+        requestId: firstReportId,
+        taskId: firstTask.taskId,
+        body: { leaseToken: firstTask.leaseToken, status: "succeeded" },
+      });
+      const firstReport = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (reply) => reply.requestId === firstReportId);
+      assert.equal(firstReport.status, 200);
+      const disconnectedAt = performance.now();
+      await leader.disconnect();
+      await mode(alternate, "leader_proxy", true);
+      const nextTask = taskFor(follower.welcome.deviceId);
+      queue.set(nextTask.targetDeviceId, nextTask);
+      await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === nextTask.taskId);
+      assert.ok(performance.now() - disconnectedAt < 2_000);
+      assert.ok(alternateRequests.some((entry) => entry.path === FLOW_TASK_ROUTES.poll
+        && entry.body.deviceId === follower.welcome.deviceId));
+      follower.send({
+        type: TYPE.TASK_REPORT,
+        taskId: nextTask.taskId,
+        body: { leaseToken: nextTask.leaseToken, status: "succeeded", result: { count: 1 } },
+      });
+      const report = await until(() => alternateRequests.find((entry) => entry.path === FLOW_TASK_ROUTES.report(nextTask.taskId)),
+        "report proxied by replacement Leader");
+      assert.equal(report.body.leaseToken, nextTask.leaseToken);
+      assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.report(nextTask.taskId)), false);
+    }
+  });
+}
