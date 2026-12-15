@@ -803,8 +803,8 @@ export function mxEditor(bridge, runCode, skuWrites) {
           } else for (const key of keys) await typeSkuValue(tab, sku.option, key, sku[key], force);
           const observed = await runCode(tab, commerceScript(async (ui, sku, force) => {
             const observe = () => {
-              const tags = ui.options().map(ui.optionLabels).filter(labels => labels.includes(sku.option));
-              const rows = ui.rows().filter(row => tags.length === 1 && tags[0].includes(row.label));
+              const tags = ui.options().map(ui.optionLabels).filter(labels => labels.some(a => ui.norm(a) === ui.norm(sku.option)));
+              const rows = ui.rows().filter(row => tags.length === 1 && tags[0].map(ui.norm).includes(ui.norm(row.label)));
               if (rows.length !== 1) throw Error("Cannot identify SKU row " + sku.option);
               const receipts = Object.values(JSON.parse(document.body.dataset.plSkuWrites || "{}"))
                 .filter(r => r.option === sku.option);

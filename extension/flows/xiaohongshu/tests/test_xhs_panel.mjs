@@ -1875,3 +1875,64 @@ test("author drafts avoid attributing a comment, ignore unsafe text, and invalid
   await t.waitFor(() => assert.match(preview.textContent, /缺少可引用的原帖/u));
   assert.equal(byId("fill-dm-draft"), null);
 });
+
+test("switching from Lead A to Lead B after prefill receipt immediately clears Lead A preview and refreshes for Lead B with zero real sends", async t => {
+  const { byId, change } = mount(t);
+  const saved = outcomeReport();
+  Object.assign(saved.leads[0], {
+    sourceNoteTitle: "跨境广告CPC避坑",
+    commentExcerpt: "请问投放广告CPC太高了，这套排查方法多少钱？",
+    aiAnalyzed: true,
+    matchReason: "LeadA专属理由：询价与广告投放",
+  });
+  Object.assign(saved.leads[1], {
+    sourceNoteTitle: "新手多SKU上架流程整理",
+    commentExcerpt: "每次手动整理SKU和主图太慢了，求教上架步骤",
+    aiAnalyzed: true,
+    matchReason: "LeadB专属理由：作者需要多SKU上架提效",
+  });
+  let realSends = 0;
+  let prefillCalls = 0;
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => saved,
+    loadLedger: async () => createEmptyLedger(),
+    suggestDmAdvice: async ({ title }) => title.includes("广告")
+      ? { advice: "可以先把高点击无转化的词单独拆出来复盘。", question: "目前主要是单次点击偏贵吗？" }
+      : { advice: "可以先拿一个多规格商品把标题和SKU分列整理。", question: "你更耗时的是整理素材还是填表？" },
+    runOutreach: async request => {
+      if (request.config?.realSendEnabled || request.config?.executionMode === "live_send") realSends += 1;
+      if (!request.confirmedDmDraft) return runXhsOutreach(request);
+      prefillCalls += 1;
+      return {
+        ok: true, mode: "prefill_only", summary: { prefilled: 1, sent: 0 },
+        results: [{ ...request.confirmedDmDraft, status: "prefilled", unchanged: false }],
+      };
+    },
+  });
+  await open();
+  change("channel", "dm");
+  byId("lead-select-0").click();
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
+  assert.match(byId("outreach-preview").textContent, /跨境广告CPC避坑.*单次点击偏贵吗/u);
+  byId("fill-dm-draft").click();
+  await t.waitFor(() => assert.match(byId("outreach-preview").textContent, /预填回执.*草稿已预填至小红书私信，未发送/u));
+  assert.equal(byId("fill-dm-draft"), null);
+
+  // Switching away from Lead A to Lead B must immediately invalidate Lead A's prefill receipt, copy, and reason.
+  byId("lead-select-0").click();
+  assert.equal(byId("outreach-preview").hidden, true);
+  assert.equal(byId("outreach-preview").textContent, "");
+  byId("lead-select-1").click();
+  assert.equal(byId("outreach-preview").hidden, true);
+  assert.doesNotMatch(byId("outreach-preview").textContent, /跨境广告CPC避坑|LeadA专属理由|单次点击偏贵/u);
+
+  byId("run-outreach").click();
+  await t.waitFor(() => assert.ok(byId("fill-dm-draft")));
+  const leadBText = byId("outreach-preview").textContent;
+  assert.match(leadBText, /新手多SKU上架流程整理.*整理素材还是填表/u);
+  assert.doesNotMatch(leadBText, /跨境广告CPC避坑|LeadA专属理由|单次点击偏贵/u);
+  assert.equal(prefillCalls, 1);
+  assert.equal(realSends, 0);
+});

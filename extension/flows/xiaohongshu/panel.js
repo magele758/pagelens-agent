@@ -823,7 +823,7 @@ function connectPanel(deps, policy, scoring) {
       const row = leadRow(index, lead, selected.has(index), cooldown, (id, checked) => {
         if (checked) selected.add(id);
         else selected.delete(id);
-        clearDraftPreview();
+        clearOutreachPreview({ clearStatus: true });
         confirm.checked = false;
         renderSummary();
         renderControls();
@@ -894,7 +894,7 @@ function connectPanel(deps, policy, scoring) {
   }
 
   function showReport(value) {
-    clearDraftPreview();
+    clearOutreachPreview();
     report = value;
     selected.clear();
     confirm.checked = false;
@@ -911,10 +911,12 @@ function connectPanel(deps, policy, scoring) {
     return p.templates.value.split(/\r?\n/u).map(line => line.trim()).filter(Boolean);
   }
 
-  function clearDraftPreview() {
-    if (!preview.querySelector("#xhs-fill-dm-draft")) return;
+  function clearOutreachPreview({ clearStatus = false } = {}) {
     preview.replaceChildren();
     preview.hidden = true;
+    if (clearStatus && /(?:演练|私信|草稿|触达|回执)/u.test(p.status.textContent)) {
+      status("");
+    }
   }
 
   // 单人草稿沿用工作流权限，写入前仍需在线复核账号、版本和额度。
@@ -1094,7 +1096,7 @@ function connectPanel(deps, policy, scoring) {
 
   function dismiss() {
     stop();
-    clearDraftPreview();
+    clearOutreachPreview();
     resetLive();
     remoteRuleLabel = "";
     generation += 1;
@@ -1192,8 +1194,8 @@ function connectPanel(deps, policy, scoring) {
     }
   }
 
-  p["marketing-goal"].addEventListener("input", clearDraftPreview);
-  p["use-model"].addEventListener("change", clearDraftPreview);
+  p["marketing-goal"].addEventListener("input", () => clearOutreachPreview());
+  p["use-model"].addEventListener("change", () => clearOutreachPreview());
   p["marketing-goal"].addEventListener("blur", () => void persistGoal(p["marketing-goal"].value.trim()));
   p["category-tags"].addEventListener("blur", () => void persistCrmPrefs());
   p["tags-from-keywords"].addEventListener("click", () => {
@@ -1426,7 +1428,7 @@ function connectPanel(deps, policy, scoring) {
         if (invert && selected.has(index)) selected.delete(index);
         else selected.add(index);
       }
-      clearDraftPreview();
+      clearOutreachPreview({ clearStatus: true });
       confirm.checked = false;
       renderLeads();
     });
@@ -1490,7 +1492,7 @@ function connectPanel(deps, policy, scoring) {
   });
   for (const control of [p["policy-tier"], p.channel, executionMode, toggle]) {
     control.addEventListener("change", () => {
-      clearDraftPreview();
+      clearOutreachPreview();
       confirm.checked = false;
       if (!toggle.checked) executionMode.value = "prefill_only";
       renderPolicy();
@@ -1499,14 +1501,14 @@ function connectPanel(deps, policy, scoring) {
   }
   confirm.addEventListener("change", renderControls);
   p.templates.addEventListener("input", () => {
-    clearDraftPreview();
+    clearOutreachPreview();
     confirm.checked = false;
     checkTemplates();
     renderControls();
   });
   outreach.addEventListener("click", () => {
     if (working || remoteGate || restoring || prechecking || !dialog.open) return;
-    clearDraftPreview();
+    clearOutreachPreview();
     const current = generation;
     checkTemplates();
     const realSendEnabled = toggle.checked === true;
@@ -1603,7 +1605,7 @@ function connectPanel(deps, policy, scoring) {
     restoring = true;
     ledger = undefined;
     status("");
-    preview.hidden = true;
+    clearOutreachPreview();
     topics = [];
     suggestions.clear();
     p["marketing-goal"].value = "";

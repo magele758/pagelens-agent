@@ -56,6 +56,27 @@ export function bindPtcBatch({
   let reading = false;
   let run = null;
   let lastShop = "";
+  const draftKey = "pagelens.shopee.listingDraft.v1";
+
+  function saveDraft() {
+    try {
+      document.defaultView?.localStorage?.setItem(draftKey, JSON.stringify({
+        manualDirectory: manualDirectory.value,
+        concurrency: concurrencyInput.value,
+      }));
+    } catch { /* Keep draft in current panel when localStorage is unavailable. */ }
+  }
+
+  try {
+    const raw = document.defaultView?.localStorage?.getItem(draftKey);
+    const saved = raw ? JSON.parse(raw) : null;
+    if (saved && typeof saved === "object" && !Array.isArray(saved)) {
+      if (typeof saved.manualDirectory === "string") manualDirectory.value = saved.manualDirectory;
+      if (typeof saved.concurrency === "string" && /^\d+$/u.test(saved.concurrency)) {
+        concurrencyInput.value = saved.concurrency;
+      }
+    }
+  } catch { /* Use default form values when localStorage is unavailable. */ }
 
   function setStatus(kind, text) {
     status.dataset.state = kind;
@@ -152,7 +173,11 @@ export function bindPtcBatch({
     actions.append(inspect, review);
     row.append(name, progress, details, actions);
     const job = { node: row, progress, details, inspect, review, phase: "pending", tabId: null };
+    let openingTab = false;
     async function showTab(askAgent) {
+      if (openingTab) return;
+      openingTab = true;
+      inspect.disabled = review.disabled = true;
       try {
         const tab = await chrome.tabs.get(job.tabId);
         const onForm = matchesFlowTarget(flow.id, tab?.url, lastShop);
@@ -170,6 +195,9 @@ export function bindPtcBatch({
         });
       } catch {
         setStatus("needs-review", "这个商品的 Shopee 标签已关闭。");
+      } finally {
+        openingTab = false;
+        inspect.disabled = review.disabled = false;
       }
     }
     inspect.addEventListener("click", () => { void showTab(false); });
@@ -215,7 +243,10 @@ export function bindPtcBatch({
     }
   }
   scan.addEventListener("click", () => void importDirectory(chooseDirectory, "正在选择商品目录…"));
-  manualDirectory.addEventListener("input", updateControls);
+  manualDirectory.addEventListener("input", () => {
+    saveDraft();
+    updateControls();
+  });
   manualDirectory.addEventListener("keydown", event => {
     if (event.key !== "Enter") return;
     event.preventDefault();
@@ -226,7 +257,10 @@ export function bindPtcBatch({
   });
 
   consent.addEventListener("change", updateControls);
-  concurrencyInput.addEventListener("input", updateControls);
+  concurrencyInput.addEventListener("input", () => {
+    saveDraft();
+    updateControls();
+  });
   stop.addEventListener("click", () => {
     if (!run) return;
     run.phase = "stopping";

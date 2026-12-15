@@ -42,7 +42,9 @@ export function identifyWorkflowPage(raw) {
     return context("zhfulfill", "catalog", /^\d+$/u.test(id || "") ? id : undefined,
       id && `${origin}/#/catalog/detail/?id=${id}`);
   }
-  if (/^seller(?:-[a-z0-9]+)?\.tiktok\.com$/u.test(hostname)) return context("tiktok-shop", "seller");
+  if (/^seller(?:-[a-z0-9]+)?\.tiktok\.com$/u.test(hostname) || hostname === "seller.tiktokshopglobalselling.com") {
+    return context("tiktok-shop", "seller");
+  }
   return null;
 }
 

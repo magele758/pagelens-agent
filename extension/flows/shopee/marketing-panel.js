@@ -510,14 +510,23 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
     [json, "json", "application/json", value => JSON.stringify(value, null, 2)],
     [csv, "csv", "text/csv", asCsv],
   ]) {
+    let exporting = false;
     button.addEventListener("click", async () => {
+      if (exporting || working) return;
       const snapshot = report;
       if (!snapshot) return;
-      showTarget(await getTargetTab().catch(() => null));
-      if (report !== snapshot) return;
-      const kind = report.kind === "vouchers" ? "vouchers" : "campaigns";
-      const date = new Date().toISOString().slice(0, 10);
-      downloadText(`shopee-${kind}-${date}.${ext}`, serialize(report), mime);
+      exporting = true;
+      button.disabled = true;
+      try {
+        showTarget(await getTargetTab().catch(() => null));
+        if (report !== snapshot) return;
+        const kind = report.kind === "vouchers" ? "vouchers" : "campaigns";
+        const date = new Date().toISOString().slice(0, 10);
+        downloadText(`shopee-${kind}-${date}.${ext}`, serialize(report), mime);
+      } finally {
+        exporting = false;
+        refreshControls();
+      }
     });
   }
   async function recheckTarget({ tab, signal }, expectedUrl = tab.url) {
@@ -534,7 +543,7 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
     refreshControls();
     showStatus("running", "正在停止…");
   });
-  close.addEventListener("click", () => dialog.close());
+  close.addEventListener("click", () => { if (!working) dialog.close(); });
   if (typeof onBack === "function") {
     back?.addEventListener("click", () => {
       if (working) return;

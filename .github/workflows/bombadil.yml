@@ -33,6 +33,8 @@ jobs:
           - { scenario: panel, width: 400 }
           - { scenario: panel, width: 900 }
           - { scenario: graph, width: 900 }
+          - { scenario: xhs, width: 400 }
+          - { scenario: marketplace, width: 400 }
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7

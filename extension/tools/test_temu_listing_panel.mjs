@@ -122,6 +122,48 @@ get('[data-action="back"]').click();
 assert.equal(back, 1);
 assert.equal(get(".temu-listing-dialog").open, false);
 await open();
+assert.equal(get("#temu-listing-dialog"), get(".temu-listing-dialog"));
 assert.equal(value("listing-site"), "加拿大站");
+assert.equal(get("#temu-product-notes").value, "附带蓝色盖子");
+get("#temu-listing-dialog").remove();
+
+// Multi-product isolation: switching from Product A to Product B does not leak notes, and switching back restores Product A notes.
+const multiProducts = [
+  { folder: "bottle-a", title: "Insulated Bottle", input: normalizeTemuListingInput({ title: "Insulated Bottle", mainImages: ["/dir/bottle-a/1.jpg"] }) },
+  { folder: "mat-b", title: "Yoga Mat", input: normalizeTemuListingInput({ title: "Yoga Mat", mainImages: ["/dir/mat-b/1.jpg"] }) },
+];
+let multiOpened = 0;
+const openMulti = bindTemuListingPanel({
+  getTargetTab: async () => ({ id: 8, url: "https://agentseller.temu.com/goods/list" }),
+  fetchImpl,
+  chooseDirectory: async () => ({ root: "/tmp/temu-multi", directoryName: "temu-multi", products: multiProducts, issues: [] }),
+  suggestCategory: async () => ({ category, source: "local" }),
+  openTab: async options => ({ id: 9, url: options.href }),
+  replay: async () => { multiOpened++; return { status: "verified", items: [], issues: [], missing: [] }; },
+});
+await openMulti();
+const dialogs = [...document.querySelectorAll(".temu-listing-dialog")];
+const multiDialog = dialogs.at(-1);
+multiDialog.querySelector('[data-action="choose"]').click();
+await delay(20);
+const multiNotes = multiDialog.querySelector("#temu-product-notes");
+const multiUpload = multiDialog.querySelector("#temu-listing-upload");
+assert.equal(multiNotes.value, "");
+inputText(multiNotes, "SKU:BOTTLE-BLK-500 专属备注");
+multiUpload.checked = true;
+multiDialog.querySelector("#temu-product-item .temu-select-trigger").click();
+const matOpt = [...multiDialog.querySelectorAll("#temu-product-item .temu-select-option")].find(row => row.textContent === "Yoga Mat");
+assert.ok(matOpt);
+matOpt.click();
+await delay(20);
+assert.equal(multiNotes.value, "", "Product A notes must not bleed into Product B");
+assert.equal(multiUpload.checked, false, "Product A upload consent must not carry over to Product B");
+inputText(multiNotes, "SKU:MAT-GRN-6MM 专属备注");
+multiDialog.querySelector("#temu-product-item .temu-select-trigger").click();
+const bottleOpt = [...multiDialog.querySelectorAll("#temu-product-item .temu-select-option")].find(row => row.textContent === "Insulated Bottle");
+bottleOpt.click();
+await delay(20);
+assert.equal(multiNotes.value, "SKU:BOTTLE-BLK-500 专属备注", "Switching back to Product A must restore Product A notes");
+assert.equal(multiOpened, 0);
 dom.window.close();
-console.log("Temu listing selector, directory, recommendation, and auto-navigation verified.");
+console.log("Temu listing selector, directory, recommendation, multi-product isolation, and auto-navigation verified.");

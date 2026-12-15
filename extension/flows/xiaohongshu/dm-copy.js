@@ -78,7 +78,7 @@ export async function buildDmPreview({ lead, report, templates, marketingGoal, u
     sourceNoteUrl: lead.sourceNoteUrl || detail?.url,
     reason: (sameGoal && lead.aiAnalyzed && clean(lead.matchReason)) || reason,
   };
-  const isDefault = DEFAULT_OPENINGS.has(templates[0])
+  const isDefault = (templates.length === 1 && DEFAULT_OPENINGS.has(templates[0]))
     || JSON.stringify(templates) === JSON.stringify(DEFAULT_MESSAGE_TEMPLATES);
   if (!isDefault) return { ...preview, label: "使用指定模板" };
   if (!context.title && !context.excerpt && !context.topic) {

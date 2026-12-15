@@ -716,9 +716,9 @@ export async function sellerNumbers(ui, readState, mode, plan) {
     "exact SKU table",
   );
   for (const sku of plan.skus) {
-    const aliases = options()
+    const aliases = (options()
       .map(optionLabels)
-      .find((a) => a.some((v) => norm(v) === norm(sku.option)))
+      .find((a) => a.some((v) => norm(v) === norm(sku.option))) || [])
       .map(norm);
     const matched = table.filter((r) => aliases.includes(norm(r.label)));
     if (matched.length !== 1)

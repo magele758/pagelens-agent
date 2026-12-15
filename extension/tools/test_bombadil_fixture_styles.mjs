@@ -84,6 +84,25 @@ test('browserFixture("graph") inlines all production graph.html stylesheets in e
   }
 });
 
+test('browserFixture("xhs") and browserFixture("marketplace") inline all production index.html stylesheets in exact order', async () => {
+  const expected = await readProductionStylesheets('index.html');
+  for (const scenario of ['xhs', 'marketplace']) {
+    const html = await browserFixture(scenario);
+    const { dom, errors } = parseFixtureDom(html);
+    try {
+      const { document } = dom.window;
+      assert.deepEqual(errors, [], `${scenario} JSDOM CSS parsing errors: ${errors.join('; ')}`);
+      assert.equal(document.documentElement.dataset.bombadilScenario, scenario);
+      assert.equal(document.querySelectorAll('link[rel="stylesheet"]').length, 0);
+      const actual = [...document.head.querySelectorAll('style[data-fixture-stylesheet]')]
+        .map(el => el.dataset.fixtureStylesheet);
+      assert.deepEqual(actual, expected, `${scenario} fixture stylesheets must match index.html list and order exactly`);
+    } finally {
+      dom.window.close();
+    }
+  }
+});
+
 test('panel fixture preserves focus-stage flex layout and hides focus/merchant-only chrome in default sidepanel mode', async () => {
   const html = await browserFixture('panel');
   const { dom, errors } = parseFixtureDom(html);

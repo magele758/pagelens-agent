@@ -497,8 +497,10 @@ export async function replayShopeeListing({ call, tabId, input, onStep = () => {
     const actual = state.fields[key]?.value;
     if (actual == null || !normalize(actual, value)) throw new Pause('readback-mismatch', { key, expected: value, actual: actual || '空' });
   };
+  const normOption = value => String(value ?? '').trim().replace(/\s+/gu, ' ');
   const rowFor = (option, current = state) => {
-    const candidates = current.variant.rows.filter(row => row.option === option);
+    const targetOption = normOption(option);
+    const candidates = current.variant.rows.filter(row => normOption(row.option) === targetOption);
     return candidates.length === 1 ? candidates[0] : null;
   };
   const salesKeys = ['price', 'quantity', 'sku'];
