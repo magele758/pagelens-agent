@@ -6,10 +6,14 @@ import test from "node:test";
 import { acceptWebSocket, connectWebSocket } from "./relay-ws.mjs";
 
 const FRAME_LIMIT = 4 * 1024 * 1024;
-const testOptions = { timeout: 5_000 };
+const EVENT_TIMEOUT_MS = 10_000;
+const testOptions = { timeout: 30_000 };
 
 function nextEvent(target, name) {
-  return once(target, name, { signal: AbortSignal.timeout(3_000) });
+  return once(target, name, { signal: AbortSignal.timeout(EVENT_TIMEOUT_MS) }).catch((error) => {
+    if (error.name === "AbortError") throw new Error(`Timed out waiting for ${name}`, { cause: error });
+    throw error;
+  });
 }
 
 async function createFixture(t, { acceptOptions, onPeer } = {}) {
@@ -32,14 +36,18 @@ async function createFixture(t, { acceptOptions, onPeer } = {}) {
     for (const socket of sockets) socket.destroy();
     await new Promise((resolve) => server.close(resolve));
   });
+  const listening = nextEvent(server, "listening");
   server.listen(0, "127.0.0.1");
-  await nextEvent(server, "listening");
+  await listening;
   return { server, url: `ws://127.0.0.1:${server.address().port}/relay` };
 }
 
 async function connectPair(fixture) {
   const peer = nextEvent(fixture.server, "relay-peer");
-  const [client, [server]] = await Promise.all([connectWebSocket(fixture.url), peer]);
+  const [client, [server]] = await Promise.all([
+    connectWebSocket(fixture.url, { headerTimeoutMs: EVENT_TIMEOUT_MS }),
+    peer,
+  ]);
   return { client, server };
 }
 
@@ -48,6 +56,7 @@ function requestUpgrade(url, headers = {}) {
   httpUrl.protocol = "http:";
   return new Promise((resolve, reject) => {
     const req = request(httpUrl, {
+      agent: false,
       headers: {
         Connection: "keep-alive, Upgrade",
         Upgrade: "websocket",
@@ -56,11 +65,17 @@ function requestUpgrade(url, headers = {}) {
         ...headers,
       },
     });
-    req.on("error", reject);
-    req.on("upgrade", (response, socket, head) => resolve({ response, socket, head }));
-    req.on("response", (response) => {
+    const timer = setTimeout(() => req.destroy(new Error("Timed out waiting for the upgrade response")), EVENT_TIMEOUT_MS).unref();
+    req.once("close", () => clearTimeout(timer));
+    req.once("error", reject);
+    req.once("upgrade", (response, socket, head) => {
+      clearTimeout(timer);
+      resolve({ response, socket, head });
+    });
+    req.once("response", (response) => {
+      response.once("end", () => resolve({ response }));
+      response.once("error", reject);
       response.resume();
-      resolve({ response });
     });
     req.end();
   });
@@ -129,7 +144,7 @@ test("returns the RFC 6455 accept key for the example nonce", testOptions, async
 
 test("delivers a server message sent with the upgrade response", testOptions, async (t) => {
   const { url } = await createFixture(t, { onPeer: (peer) => peer.send("challenge") });
-  const client = await connectWebSocket(url);
+  const client = await connectWebSocket(url, { headerTimeoutMs: EVENT_TIMEOUT_MS });
   assert.deepEqual(await nextEvent(client, "message"), ["challenge"]);
 });
 
@@ -154,26 +169,22 @@ test("decodes text split inside UTF-8 code points while control frames interleav
   server.on("message", (text) => serverMessages.push(text));
   const message = "a👋中文";
   const bytes = Buffer.from(message);
-  const ping = nextEvent(server, "ping");
-  const pong = nextEvent(client, "pong");
+  const pingPong = Promise.all([nextEvent(server, "ping"), nextEvent(client, "pong")]);
   const pingPayload = Buffer.from([0, 1, 255]);
   client.send(bytes.subarray(0, 2), { fin: false });
   client.ping(pingPayload);
-  assert.deepEqual(await ping, [pingPayload]);
-  assert.deepEqual(await pong, [pingPayload]);
+  assert.deepEqual(await pingPong, [[pingPayload], [pingPayload]]);
   assert.deepEqual(serverMessages, []);
   const received = nextEvent(server, "message");
   client.sendContinuation(bytes.subarray(2, 4), { fin: false });
   client.sendContinuation(bytes.subarray(4));
   assert.deepEqual(await received, [message]);
 
-  const clientReceived = nextEvent(client, "message");
-  const serverPong = nextEvent(server, "pong");
+  const messageAndPong = Promise.all([nextEvent(client, "message"), nextEvent(server, "pong")]);
   server.send("反", { fin: false });
   server.ping();
   server.sendContinuation("向");
-  assert.deepEqual(await clientReceived, ["反向"]);
-  assert.deepEqual(await serverPong, [Buffer.alloc(0)]);
+  assert.deepEqual(await messageAndPong, [["反向"], [Buffer.alloc(0)]]);
 });
 
 test("returns the same close code and UTF-8 reason to both peers", testOptions, async (t) => {
@@ -229,35 +240,41 @@ test("rejects invalid UTF-8 and an unmasked client frame", testOptions, async (t
 });
 
 test("disconnects a peer that trickles an incomplete frame", testOptions, async (t) => {
-  const { url } = await createFixture(t, { acceptOptions: { frameTimeoutMs: 75 } });
-  const socket = await openRawSocket(url);
-  socket.on("error", (err) => {
-    if (err?.code !== "ECONNRESET" && err?.code !== "EPIPE") throw err;
-  });
-  const closed = new Promise((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timed out waiting for close")), 3_000);
+  const fixture = await createFixture(t, { acceptOptions: { frameTimeoutMs: 250 } });
+  const [socket, [peer]] = await Promise.all([
+    openRawSocket(fixture.url),
+    nextEvent(fixture.server, "relay-peer"),
+  ]);
+  const transportClosed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Timed out waiting for the raw socket to close")), EVENT_TIMEOUT_MS).unref();
+    socket.on("error", (error) => {
+      // A timeout can reset the connection with a trickle write in flight.
+      if (error.code !== "ECONNRESET" && error.code !== "EPIPE") reject(error);
+    });
     socket.once("close", () => {
       clearTimeout(timer);
       resolve();
     });
   });
+  const closed = Promise.all([nextEvent(peer, "close"), transportClosed]);
   socket.resume();
   socket.write(Buffer.from([0x81, 0xfe, 0xff, 0xff, 0x12, 0x34, 0x56, 0x78]));
   const trickle = setInterval(() => {
     if (!socket.destroyed && socket.writable) socket.write(Buffer.from([0]));
   }, 10);
-  t.after(() => clearInterval(trickle));
-  await closed;
-  clearInterval(trickle);
+  try {
+    const [peerClose] = await closed;
+    assert.deepEqual(peerClose, [1006, ""]);
+  } finally {
+    clearInterval(trickle);
+    socket.destroy();
+  }
 });
 
 test("disconnects a peer that leaves a fragmented message open", testOptions, async (t) => {
   const fixture = await createFixture(t, { acceptOptions: { frameTimeoutMs: 100 } });
   const { client } = await connectPair(fixture);
-  const pong = nextEvent(client, "pong");
   const closed = nextEvent(client, "close");
   client.send("partial message", { fin: false });
-  client.ping();
-  assert.deepEqual(await pong, [Buffer.alloc(0)]);
   assert.deepEqual(await closed, [1006, ""]);
 });

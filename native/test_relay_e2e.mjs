@@ -11,11 +11,11 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
-import test, { after } from "node:test";
+import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createMemoryStorage } from "../extension/lib/flow-release/cache.js";
@@ -91,6 +91,24 @@ function publicTask(task) {
   const copy = { ...task };
   delete copy.scopeKey;
   return copy;
+}
+
+function trackSockets(server) {
+  const sockets = new Set();
+  server.on("connection", socket => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+  return sockets;
+}
+
+async function closeServer(server, sockets) {
+  if (!server.listening) return;
+  const closed = new Promise((resolve, reject) => {
+    server.close(error => error ? reject(error) : resolve());
+  });
+  for (const socket of sockets) socket.destroy();
+  await closed;
 }
 
 async function createSignedRelease(flowId = "web-page-collector") {
@@ -192,6 +210,7 @@ function startCloud(signedRelease) {
         deviceId: incoming.body?.deviceId || "",
         relayFrame: incoming.relayFrame,
         relayMode: incoming.body?.relayMode || "",
+        busy: incoming.body?.busy === true,
       });
 
       if (req.method === "POST" && pathname === "/api/pagelens/relays/issue") {
@@ -257,7 +276,7 @@ function startCloud(signedRelease) {
         const previous = streams.get(scope.userId);
         if (previous && previous !== res) previous.end();
         streams.set(scope.userId, res);
-        req.on("close", () => {
+        res.once("close", () => {
           if (streams.get(scope.userId) === res) streams.delete(scope.userId);
         });
         return;
@@ -292,7 +311,9 @@ function startCloud(signedRelease) {
           json(res, 401, { ok: false, code: "relay_unauthorized" });
           return;
         }
-        const index = tasks.findIndex(task => task.scopeKey === scopeKey(scope) && task.targetDeviceId === incoming.body.deviceId);
+        const index = incoming.body.busy ? -1 : tasks.findIndex(
+          task => task.scopeKey === scopeKey(scope) && task.targetDeviceId === incoming.body.deviceId,
+        );
         const task = index >= 0 ? publicTask(tasks.splice(index, 1)[0]) : null;
         json(res, 200, { ok: true, nextPollAfterMs: 100, ...(task ? { task } : {}) });
         return;
@@ -312,22 +333,23 @@ function startCloud(signedRelease) {
 
       json(res, 404, { ok: false, code: "unexpected_route", path: pathname });
     } catch (error) {
+      if (req.aborted || res.destroyed) return;
       if (!res.headersSent) json(res, 500, { ok: false, error: String(error?.message || error) });
       else res.destroy();
     }
   });
   server.requestTimeout = 0;
   server.headersTimeout = 0;
-  const sockets = new Set();
-  server.on("connection", (socket) => {
-    socket.unref();
-    sockets.add(socket);
-    socket.on("close", () => sockets.delete(socket));
-  });
+  const sockets = trackSockets(server);
 
   function bearer(req) {
     const authorization = String(req.headers.authorization || "");
     return authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
+  }
+
+  function liveStream(userId) {
+    const stream = streams.get(userId);
+    return stream && !stream.destroyed && !stream.writableEnded ? stream : null;
   }
 
   return {
@@ -349,10 +371,10 @@ function startCloud(signedRelease) {
       streamRevoked = value === true;
     },
     hasStream(userId) {
-      return streams.has(userId);
+      return Boolean(liveStream(userId));
     },
     closeStream(userId) {
-      const stream = streams.get(userId);
+      const stream = liveStream(userId);
       if (!stream) return false;
       streams.delete(userId);
       stream.end();
@@ -365,52 +387,33 @@ function startCloud(signedRelease) {
       return tasks.some(task => task.taskId === taskId);
     },
     wake(userId, data) {
-      const stream = streams.get(userId);
+      const stream = liveStream(userId);
       if (!stream) return false;
       stream.write(`event: task.available\ndata: ${JSON.stringify(data)}\n\n`);
       return true;
     },
-    async close() {
-      for (const stream of streams.values()) stream.destroy();
-      streams.clear();
-      for (const socket of sockets) {
-        socket.unref();
-        socket.destroy();
-      }
-      server.unref();
-      if (typeof server.closeAllConnections === "function") server.closeAllConnections();
-      if (!server.listening) return;
-      await new Promise(resolve => {
-        const timer = setTimeout(resolve, 500);
-        server.close(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
+    close() {
+      return closeServer(server, sockets);
     },
   };
 }
 
-function reservePort() {
-  return new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      const { port } = probe.address();
-      probe.close(() => resolve(port));
-    });
-  });
+async function waitFor(predicate, label, timeoutMs = 10_000) {
+  const deadline = performance.now() + timeoutMs;
+  do {
+    const found = await predicate();
+    if (found) return found;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  } while (performance.now() < deadline);
+  throw new Error(`${label} timed out`);
 }
 
-async function waitFor(predicate, label, timeoutMs = 8_000) {
-  const deadline = Date.now() + timeoutMs;
-  let last = null;
-  while (Date.now() < deadline) {
-    last = await predicate();
-    if (last) return last;
-    await new Promise(resolve => setTimeout(resolve, 25));
-  }
-  throw new Error(`${label} timed out${last == null ? "" : `: ${JSON.stringify(last)}`}`);
+function waitForIdlePoll(cloud, scope, deviceId, { route = "/api/pagelens/relays/poll", afterCall = -1 } = {}) {
+  return waitFor(
+    () => cloud.calls.find((call, index) => index > afterCall
+      && call.path === route && call.deviceId === deviceId && call.userId === scope.userId && !call.busy),
+    `${route} idle poll for ${deviceId} in account ${scope.userId} after call ${afterCall}`,
+  );
 }
 
 function browserFetch(daemonPort, userIdOrGetter, { onRequest } = {}) {
@@ -453,61 +456,70 @@ function openSocket(url) {
 }
 
 async function startDaemon(privateDir) {
-  const port = await reservePort();
   let stderr = "";
+  let spawnError;
   const child = spawn(process.execPath, [
     DAEMON_ENTRY,
-    "--port", String(port),
+    "--port", "0",
     "--private-dir", privateDir,
     "--allowed-extension-id", EXT_ID,
-  ], { stdio: ["ignore", "pipe", "pipe"] });
-  child.stdout.on("data", () => {});
+  ], { stdio: ["ignore", "ignore", "pipe"] });
+  const closed = new Promise(resolve => child.once("close", resolve));
+  child.once("error", error => { spawnError = error; });
   child.stderr.on("data", chunk => {
     stderr += chunk.toString("utf8");
   });
-  child.stdout.unref();
-  child.stderr.unref();
-  child.unref();
-  const deadline = Date.now() + 8_000;
-  let healthy = null;
-  while (Date.now() < deadline) {
-    if (child.exitCode != null) break;
+
+  async function stop() {
+    child.kill("SIGTERM");
+    const timer = setTimeout(() => child.kill("SIGKILL"), 3_000);
     try {
-      const response = await fetch(`http://127.0.0.1:${port}/v1/health`);
-      if (response.ok) {
-        healthy = await response.json();
-        if (healthy?.ok === true) break;
-      }
-    } catch {
-      healthy = null;
+      await closed;
+    } finally {
+      clearTimeout(timer);
     }
-    await new Promise(resolve => setTimeout(resolve, 30));
   }
-  if (!healthy?.ok) {
-    child.kill("SIGKILL");
-    throw new Error(`relay daemon did not become healthy${stderr ? `: ${stderr.trim()}` : ""}`);
-  }
-  return {
-    port,
-    privateDir,
-    async stop() {
-      if (child.exitCode == null) {
-        child.kill("SIGTERM");
-        await new Promise(resolve => {
-          const timer = setTimeout(() => {
-            child.kill("SIGKILL");
-            resolve();
-          }, 1_000);
-          child.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
-        });
+
+  try {
+    const discoveryPath = path.join(privateDir, "relay.json");
+    const { port } = await waitFor(async () => {
+      if (spawnError) throw spawnError;
+      if (child.exitCode != null || child.signalCode != null) {
+        throw new Error(`child exited with ${child.signalCode ?? child.exitCode}`);
       }
-      child.stdout.destroy();
-      child.stderr.destroy();
-    },
-  };
+      let discovery;
+      try {
+        discovery = JSON.parse(readFileSync(discoveryPath, "utf8"));
+      } catch (error) {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      }
+      assert.equal(discovery.pid, child.pid);
+      assert.ok(Number.isInteger(discovery.port) && discovery.port > 0 && discovery.port <= 65535);
+      const healthy = await fetch(`http://127.0.0.1:${discovery.port}/v1/health`, {
+        signal: AbortSignal.timeout(2_000),
+      }).then(response => response.json()).catch(() => null);
+      return healthy?.ok === true && healthy.relayId === discovery.relayId ? discovery : null;
+    }, "relay discovery and health check");
+    return { port, privateDir, stop };
+  } catch (error) {
+    await stop();
+    throw new Error(`relay daemon did not become healthy: ${error.message}${stderr ? `\n${stderr.trim()}` : ""}`, { cause: error });
+  }
+}
+
+async function startRelayFixture(t, signedRelease, label) {
+  const cloud = startCloud(signedRelease);
+  const privateDir = mkdtempSync(path.join(os.tmpdir(), `pl-relay-e2e-${label}-`));
+  let daemon;
+  t.after(async () => {
+    await daemon?.stop();
+    await cloud.close();
+    rmSync(privateDir, { recursive: true, force: true });
+  });
+  const baseUrl = await cloud.listen();
+  daemon = await startDaemon(privateDir);
+  return { cloud, baseUrl, daemon };
 }
 
 function createLeader({
@@ -625,12 +637,9 @@ async function bootLeader(leader, baseUrl, scope, deviceId, deviceName) {
   }, `${deviceName} ${leader.expectMode}`);
 }
 
-test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, and heals a stale authSeq clone", async () => {
+test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, and heals a stale authSeq clone", async (t) => {
   const signedRelease = await createSignedRelease();
-  const cloud = startCloud(signedRelease);
-  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-e2e-direct-"));
-  const baseUrl = await cloud.listen();
-  const daemon = await startDaemon(privateDir);
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "direct");
   const storageA = createMemoryStorage();
   const storageC = createMemoryStorage();
   const storageB = createMemoryStorage();
@@ -682,8 +691,21 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
     assert.equal(pairedD.ok, true);
     await waitFor(async () => {
       const status = await followerB.client.getStatus();
-      return status.connected && status.role === "follower" && status.mode === "relay_token" ? status : null;
+      return status.connected && status.role === "follower" && status.mode === "relay_token"
+        && status.scope?.userId === SCOPE_A.userId && status.browserCount === 2;
     }, "follower B relay_token");
+    await waitFor(async () => {
+      const status = await followerD.client.getStatus();
+      return status.connected && status.role === "follower" && status.mode === "relay_token"
+        && status.scope?.userId === SCOPE_C.userId;
+    }, "follower D relay_token");
+    // Let both followers register with empty queues before testing targeted SSE wakes.
+    await Promise.all([
+      waitForIdlePoll(cloud, SCOPE_A, pairedB.deviceId),
+      waitForIdlePoll(cloud, SCOPE_C, pairedD.deviceId),
+      waitFor(() => cloud.hasStream(SCOPE_A.userId), "SCOPE_A SSE stream"),
+      waitFor(() => cloud.hasStream(SCOPE_C.userId), "SCOPE_C SSE stream"),
+    ]);
 
     const keys = await followerB.client.fetchUpstreamOperation("keys", { shell_version: "0.12.19" });
     assert.equal(keys.status, 200);
@@ -695,8 +717,13 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
 
     await stopBrowser(leaderA);
     assert.equal(leaderA.client.isActiveAndConnected(), false);
-    const stillUp = await fetch(`http://127.0.0.1:${daemon.port}/v1/health`);
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      return status.connected && status.mode === "relay_token" && status.browserCount === 1;
+    }, "daemon removed leader A from SCOPE_A");
+    const stillUp = await fetch(`http://127.0.0.1:${daemon.port}/v1/health`, { signal: AbortSignal.timeout(10_000) });
     assert.equal(stillUp.ok, true);
+    assert.equal((await stillUp.json()).ok, true);
 
     cloud.enqueue(SCOPE_C, {
       taskId: "plt_e2e_other_account",
@@ -720,7 +747,11 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
       flowId: "web-page-collector",
       capabilityKind: "flow",
     }), true);
-    await waitFor(() => cloud.reports.find(report => report.taskId === "plt_e2e_flow") || null, "flow report");
+    const flowReport = await waitFor(() => cloud.reports.find(report => report.taskId === "plt_e2e_flow"), "flow report");
+    // The mock has received the report. An idle poll confirms the daemon consumed its response and cleared the lease.
+    await waitForIdlePoll(cloud, SCOPE_A, pairedB.deviceId, {
+      afterCall: cloud.calls.findIndex(call => call.path === flowReport.path),
+    });
     cloud.enqueue(SCOPE_A, {
       taskId: "plt_e2e_bridge",
       flowId: "extract_page",
@@ -736,9 +767,7 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
       capabilityKind: "bridge",
     }), true);
 
-    await waitFor(() => cloud.reports.find(report => report.taskId === "plt_e2e_bridge") || null, "bridge report");
-    const flowReport = cloud.reports.find(report => report.taskId === "plt_e2e_flow");
-    const bridgeReport = cloud.reports.find(report => report.taskId === "plt_e2e_bridge");
+    const bridgeReport = await waitFor(() => cloud.reports.find(report => report.taskId === "plt_e2e_bridge"), "bridge report");
     assert.equal(flowReport.deviceId, pairedB.deviceId);
     assert.equal(flowReport.status, "succeeded", `${flowReport.errorCode || ""} ${flowReport.errorMessage || ""}`);
     assert.equal(flowReport.relayFrame, true);
@@ -800,28 +829,13 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
     await stopBrowser(followerB);
     await stopBrowser(leaderC);
     await stopBrowser(leaderA);
-    await daemon.stop();
-    await cloud.close();
-    rmSync(privateDir, { recursive: true, force: true });
   }
 });
 
-// Daemon stdio pipes stay referenced after the child exits and would hold this
-// process open until the repo runner's timeout. Leave the test's own stdio alone.
-after(() => {
-  for (const handle of process._getActiveHandles?.() || []) {
-    if (handle === process.stdout || handle === process.stderr || handle === process.stdin) continue;
-    handle.unref?.();
-  }
-});
-
-test("machine-route 401 and -702 fall back through the leader proxy and B still completes", async () => {
+test("machine-route 401 and -702 fall back through the leader proxy and B still completes", async (t) => {
   const signedRelease = await createSignedRelease();
-  const cloud = startCloud(signedRelease);
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "fallback");
   cloud.setMachineDenied(true);
-  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-e2e-fallback-"));
-  const baseUrl = await cloud.listen();
-  const daemon = await startDaemon(privateDir);
   const storageA = createMemoryStorage();
   const storageB = createMemoryStorage();
   const leaderA = createLeader({ daemon, baseUrl, scope: SCOPE_A, storage: storageA });
@@ -844,6 +858,7 @@ test("machine-route 401 and -702 fall back through the leader proxy and B still 
       const status = await followerB.client.getStatus();
       return status.connected && status.role === "follower" && status.mode === "leader_proxy" ? status : null;
     }, "follower B leader_proxy");
+    await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId, { route: "/api/pagelens/flows/tasks/poll" });
 
     cloud.enqueue(SCOPE_A, {
       taskId: "plt_e2e_proxy",
@@ -855,7 +870,7 @@ test("machine-route 401 and -702 fall back through the leader proxy and B still 
     });
     const saved = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.config);
     await storageB.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...saved, accountSlot: "slot-fallback" });
-    await followerB.client.pushDeviceStatus();
+    assert.equal(await followerB.client.pushDeviceStatus(), true);
 
     const report = await waitFor(
       () => cloud.reports.find(entry => entry.taskId === "plt_e2e_proxy") || null,
@@ -876,18 +891,12 @@ test("machine-route 401 and -702 fall back through the leader proxy and B still 
   } finally {
     await stopBrowser(followerB);
     await stopBrowser(leaderA);
-    await daemon.stop();
-    await cloud.close();
-    rmSync(privateDir, { recursive: true, force: true });
   }
 });
 
-test("401 relay_unauthorized permanently revokes scope without leader_proxy fallback and smoothly resumes Leader direct polling", async () => {
+test("401 relay_unauthorized permanently revokes scope without leader_proxy fallback and smoothly resumes Leader direct polling", async (t) => {
   const signedRelease = await createSignedRelease();
-  const cloud = startCloud(signedRelease);
-  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-e2e-revoke-"));
-  const baseUrl = await cloud.listen();
-  const daemon = await startDaemon(privateDir);
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "revoke");
   const storageA = createMemoryStorage();
   const storageB = createMemoryStorage();
   const leaderSnapshots = [];
@@ -922,7 +931,9 @@ test("401 relay_unauthorized permanently revokes scope without leader_proxy fall
       const status = await followerB.client.getStatus();
       return status.connected && status.role === "follower" && status.mode === "relay_token" ? status : null;
     }, "follower B relay_token before revoke");
-    await waitFor(() => (cloud.hasStream(SCOPE_A.userId) ? true : null), "SSE stream open");
+    await waitFor(() => cloud.hasStream(SCOPE_A.userId), "SSE stream open");
+    await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId);
+    await waitFor(async () => (await leaderA.poller.getStatus()).state === "relay_connected", "leader A direct poller paused");
     assert.equal(
       cloud.calls.some(call => call.path === "/api/pagelens/flows/tasks/poll"),
       false,
@@ -974,17 +985,12 @@ test("401 relay_unauthorized permanently revokes scope without leader_proxy fall
   } finally {
     await stopBrowser(followerB);
     await stopBrowser(leaderA);
-    await daemon.stop();
-    await cloud.close();
-    rmSync(privateDir, { recursive: true, force: true });
   }
 });
 
-test("spoofed loopback server fails serverHmac check, ignores pre-auth task.dispatch, and preserves authSeq", async () => {
+test("spoofed loopback server fails serverHmac check, ignores pre-auth task.dispatch, and preserves authSeq", async (t) => {
   const received = [];
-  const serverSockets = new Set();
   let serverClose = null;
-  let activeWs = null;
 
   const spoofServer = createServer((req, res) => {
     if (req.method === "GET" && req.url === "/v1/health") {
@@ -993,15 +999,11 @@ test("spoofed loopback server fails serverHmac check, ignores pre-auth task.disp
     }
     json(res, 404, { ok: false, code: "not_found" });
   });
-  spoofServer.on("connection", (socket) => {
-    socket.unref();
-    serverSockets.add(socket);
-    socket.on("close", () => serverSockets.delete(socket));
-  });
+  const serverSockets = trackSockets(spoofServer);
+  t.after(() => closeServer(spoofServer, serverSockets));
   spoofServer.on("upgrade", (req, socket, head) => {
     const ws = acceptWebSocket(req, socket, head);
     if (!ws) return;
-    activeWs = ws;
     ws.on("close", (code, reason) => {
       serverClose = { code, reason };
     });
@@ -1112,21 +1114,10 @@ test("spoofed loopback server fails serverHmac check, ignores pre-auth task.disp
     assert.equal(received.some(msg => msg.type === "task.report"), false);
   } finally {
     await client.disconnect({ keepEnabled: false }).catch(() => {});
-    try { activeWs?.destroy?.(); } catch {}
-    for (const socket of serverSockets) socket.destroy();
-    spoofServer.unref();
-    if (typeof spoofServer.closeAllConnections === "function") spoofServer.closeAllConnections();
-    await new Promise(resolve => {
-      const timer = setTimeout(resolve, 500);
-      spoofServer.close(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
   }
 });
 
-test("Follower logged into another account reports tampered Ed25519 signature via SCOPE_A task.report with zero direct flows/report calls", async () => {
+test("Follower logged into another account reports tampered Ed25519 signature via SCOPE_A task.report with zero direct flows/report calls", async (t) => {
   const signedRelease = await createSignedRelease();
   const sigBytes = Buffer.from(signedRelease.envelope.signature, "base64");
   sigBytes[0] ^= 0xff;
@@ -1137,10 +1128,7 @@ test("Follower logged into another account reports tampered Ed25519 signature vi
       signature: sigBytes.toString("base64"),
     },
   };
-  const cloud = startCloud(tamperedRelease);
-  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-e2e-verifyfail-"));
-  const baseUrl = await cloud.listen();
-  const daemon = await startDaemon(privateDir);
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, tamperedRelease, "verifyfail");
   const storageA = createMemoryStorage();
   const storageB = createMemoryStorage();
   const executorCalls = [];
@@ -1187,15 +1175,8 @@ test("Follower logged into another account reports tampered Ed25519 signature vi
       () => cloud.calls.find(call => call.path === "/api/identity" && call.userId === SCOPE_C.userId) || null,
       "follower B local SCOPE_C identity probe",
     );
-    await waitFor(
-      () => cloud.calls.find(
-        call => call.path === "/api/pagelens/relays/poll"
-          && call.deviceId === paired.deviceId
-          && call.userId === SCOPE_A.userId,
-      ) || null,
-      "follower B initial SCOPE_A poll",
-    );
-    await waitFor(() => (cloud.hasStream(SCOPE_A.userId) ? true : null), "SCOPE_A SSE stream");
+    await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId);
+    await waitFor(() => cloud.hasStream(SCOPE_A.userId), "SCOPE_A SSE stream");
 
     cloud.enqueue(SCOPE_A, {
       taskId: "plt_e2e_bad_sig",
@@ -1238,19 +1219,13 @@ test("Follower logged into another account reports tampered Ed25519 signature vi
   } finally {
     await stopBrowser(followerB);
     await stopBrowser(leaderA);
-    await daemon.stop();
-    await cloud.close();
-    rmSync(privateDir, { recursive: true, force: true });
   }
 });
 
-test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch, blocks cross-account dispatch, and demotes Leader from SCOPE_A", async () => {
+test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch, blocks cross-account dispatch, and demotes Leader from SCOPE_A", async (t) => {
   const signedRelease = await createSignedRelease();
-  const cloud = startCloud(signedRelease);
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "switch");
   cloud.setMachineDenied(true);
-  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-e2e-switch-"));
-  const baseUrl = await cloud.listen();
-  const daemon = await startDaemon(privateDir);
   const storageA = createMemoryStorage();
   const storageB = createMemoryStorage();
 
@@ -1263,7 +1238,7 @@ test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch,
     onRequest: (target, init) => {
       if (!switchOnFollowerPoll || !target.endsWith("/api/pagelens/flows/tasks/poll")) return;
       const body = typeof init.body === "string" && init.body ? JSON.parse(init.body) : {};
-      if (body.deviceId !== followerDeviceId) return;
+      if (body.deviceId !== followerDeviceId || body.accountSlot !== "slot-switch-trigger") return;
       // Simulate the browser switching accounts from SCOPE_A to SCOPE_C right as the
       // proxied POST executes (after the pre-fetch /api/identity check passed for SCOPE_A).
       switchOnFollowerPoll = false;
@@ -1314,14 +1289,7 @@ test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch,
       const status = await followerB.client.getStatus();
       return status.connected && status.role === "follower" && status.mode === "leader_proxy" ? status : null;
     }, "follower B leader_proxy");
-    await waitFor(
-      () => cloud.calls.find(
-        call => call.path === "/api/pagelens/flows/tasks/poll"
-          && call.deviceId === followerDeviceId
-          && call.userId === SCOPE_A.userId,
-      ) || null,
-      "initial follower B poll under SCOPE_A",
-    );
+    await waitForIdlePoll(cloud, SCOPE_A, followerDeviceId, { route: "/api/pagelens/flows/tasks/poll" });
 
     // Queue a SCOPE_C task for Follower B's deviceId, arm the mid-request switch,
     // and trigger an immediate proxied poll for Follower B.
@@ -1336,7 +1304,7 @@ test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch,
     switchOnFollowerPoll = true;
     const savedB = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.config);
     await storageB.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...savedB, accountSlot: "slot-switch-trigger" });
-    await followerB.client.pushDeviceStatus();
+    assert.equal(await followerB.client.pushDeviceStatus(), true);
 
     const rejectedProxyReply = await waitFor(
       () => leaderSentMessages.find(
@@ -1397,8 +1365,5 @@ test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch,
   } finally {
     await stopBrowser(followerB);
     await stopBrowser(leaderA);
-    await daemon.stop();
-    await cloud.close();
-    rmSync(privateDir, { recursive: true, force: true });
   }
 });
