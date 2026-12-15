@@ -267,14 +267,16 @@ export async function executeMarketSearch(params, context = {}, {
     const run = async (operation, tabId = tab.id, attemptedImages) => {
       signal.throwIfAborted();
       const live = await api.tabs.get(tabId);
-      if (live?.pendingUrl || live?.status !== 'complete' || !live.url || live.url === 'about:blank') return null;
+      // Lazy storefront images can keep the tab loading long after DOMContentLoaded.
+      // Never inject during a pending navigation. The page script checks the DOM and route.
+      if (live?.pendingUrl || !live?.url || live.url === 'about:blank' || live.discarded) return null;
       if (!/^https:\/\/(?:www\.)?temu\.com(?:\/|$)/u.test(live.url)) return { code: 'site-changed' };
       if (new URL(live.url).hostname === 'www.temu.com' ? !granted : !bareGranted) return { code: 'permission-required' };
       if (tabId === tab.id) currentOrigin = new URL(live.url).origin;
       try {
         const [response] = await api.scripting.executeScript({
           target: { tabId }, func: temuMarketPage,
-          args: attemptedImages ? [operation, input.keyword, attemptedImages] : [operation, input.keyword],
+          args: [operation, input.keyword, attemptedImages || [], live.status === 'loading'],
         });
         return response?.result;
       } catch (error) {
@@ -304,8 +306,11 @@ export async function executeMarketSearch(params, context = {}, {
           const url = new URL(candidate.url);
           const normalizeKeyword = value => String(value || '').normalize('NFKC').replace(/[‘’ʼ]/gu, "'")
             .trim().replace(/\s+/gu, ' ').toLowerCase();
+          const key = normalizeKeyword(url.searchParams.get('search_key'));
+          const expected = normalizeKeyword(input.keyword);
+          // The injected snapshot still requires an exact input match for encoded plus signs.
           return /\/search_result\.html\/?$/u.test(url.pathname) &&
-            normalizeKeyword(url.searchParams.get('search_key')) === normalizeKeyword(input.keyword);
+            (key === expected || (!expected.includes('+') && key.replaceAll('+', ' ') === expected));
         } catch { return false; }
       }).slice(0, 4);
       for (const candidate of candidates) {
@@ -329,30 +334,34 @@ export async function executeMarketSearch(params, context = {}, {
     if (!ready && typeof api.tabs.update === 'function') {
       const checked = await run('diagnose');
       if (stop(checked)) return issue(checked);
-      if (checked?.diagnostic && !checked.ready) {
+      if (!checked) {
+        // Search navigation may still be committing. Avoid starting a second search.
+        ready = await poll(() => run('search-state'), result => result?.ready || stop(result), signal, pause);
+      } else if (checked.diagnostic && !checked.ready) {
         // This is the public results page reached by Temu's own search button.
         const url = new URL('/search_result.html', currentOrigin);
-        url.searchParams.set('search_key', input.keyword);
+        url.search = '?search_key=' + encodeURIComponent(input.keyword);
         await api.tabs.update(tab.id, { url: url.href });
         ready = await poll(() => run('search-state'), result => result?.ready || stop(result), signal, pause);
       } else if (checked?.ready) ready = checked;
     }
     if (stop(ready)) return issue(ready);
-    if (!ready?.ready) return failure('search-not-ready', '未能确认 Temu 已显示该关键词的搜索结果。', 'search');
+    if (!ready?.ready) return await failure('search-not-ready', '未能确认 Temu 已显示该关键词的搜索结果。', 'search');
     const selection = await poll(() => run('sort'), result => result?.chosen || result?.sorted || stop(result), signal, pause);
     if (stop(selection)) return issue(selection);
-    if (!selection) return await reuseSortedPage() || failure('sort-missing', '未能选择 Temu 的 Top sales。', 'sort-select');
+    if (!selection) return await reuseSortedPage() || await failure('sort-missing', '未能选择 Temu 的 Top sales。', 'sort-select');
     const sort = selection.sorted ? selection : await poll(() => run('sort-state'), result => result?.sorted || stop(result), signal, pause);
     if (stop(sort)) return issue(sort);
-    if (!sort) return await reuseSortedPage() || failure('sort-not-confirmed', '未能确认 Temu 已选择 Top sales。', 'sort-verify');
+    if (!sort) return await reuseSortedPage() || await failure('sort-not-confirmed', '未能确认 Temu 已选择 Top sales。', 'sort-verify');
 
+    if (selection.chosen) await pause(800);
     const productsById = new Map();
     let page, pages = 0, interrupted = false;
     while (pages < input.maxPages) {
       const nextPage = await poll(() => run('snapshot'), result =>
         result?.products?.some(row => !productsById.has(row.id)) || stop(result), signal, pause);
       if (!nextPage || stop(nextPage)) {
-        if (!productsById.size) return issue(nextPage) || failure('results-missing', '未能读取新的 Temu 搜索结果。', 'products');
+        if (!productsById.size) return issue(nextPage) || await failure('results-missing', '未能读取新的 Temu 搜索结果。', 'products');
         interrupted = true;
         break;
       }

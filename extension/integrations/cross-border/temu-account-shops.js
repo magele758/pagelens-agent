@@ -11,7 +11,7 @@ function catalogTab(tab) {
 }
 
 // Runs only in the verified seller document. Return public shop identities, never seller user data.
-export async function fetchSellerAccountShops(expectedUrl, shopName) {
+export async function fetchSellerAccountShops(expectedUrl, shopName, match) {
   if (location.href !== expectedUrl || !/^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(location.origin) ||
       !/^\/goods\/list\/?$/u.test(location.pathname)) return null;
   const numId = value => (typeof value === 'string' || Number.isSafeInteger(value)) &&
@@ -27,9 +27,10 @@ export async function fetchSellerAccountShops(expectedUrl, shopName) {
   if (before.length > 1 || before.includes('')) return null;
   try {
     const response = await fetch('/api/seller/auth/userInfo', {
-      method: 'GET', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
-      headers: { Accept: 'application/json' }, signal: AbortSignal.timeout(7000),
+      method: 'POST', body: '{}', credentials: 'same-origin', redirect: 'error', cache: 'no-store',
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, signal: AbortSignal.timeout(7000),
     });
+    if (response.status === 401) return { signedOut: true };
     if (!response.ok || response.redirected) return null;
     const body = await response.json();
     if (body?.success !== true || location.href !== expectedUrl || selectedIds().join(',') !== before.join(',')) return null;
@@ -49,14 +50,27 @@ export async function fetchSellerAccountShops(expectedUrl, shopName) {
       shops.set(shopId, shopName);
     }
     const matches = [...shops].filter(([id, label]) => label === shopName && (!before.length || id === before[0]));
+    // maskMobile may be redacted. A prefix, suffix or masked value is never proof.
+    // Compare only in this isolated document and return no phone number.
+    let sameLogin = false;
+    if (match && matches.length === 1 && typeof info.maskMobile === 'string') {
+      const value = info.maskMobile.trim();
+      const candidate = /^\+?(?:86[0-9]{11}|852[0-9]{8})$/u.test(value) ? '+' + value.replace(/^\+/u, '') :
+        /^\d{11}$/u.test(value) ? '+86' + value : /^\d{8}$/u.test(value) ? '+852' + value : '';
+      if (candidate) {
+        const input = new TextEncoder().encode(match.salt + candidate);
+        sameLogin = new Uint8Array(await crypto.subtle.digest('SHA-256', input)).join(',') === match.digest;
+      }
+    }
     return matches.length === 1 ? {
+      ...(sameLogin && { sameLogin }),
       shopId: matches[0][0],
       shops: [...shops].map(([shopId, shopName]) => ({ shopId, shopName })),
     } : null;
   } catch { return null; }
 }
 
-export async function readTemuAccountShops(api, seller, signal) {
+export async function readTemuAccountShops(api, seller, signal, { reportSignOut = false, matchPhone } = {}) {
   if (!catalogTab(seller?.tab)) return null;
   const { id, url, windowId } = seller.tab;
   const name = normalizeShopName(seller.name);
@@ -72,8 +86,14 @@ export async function readTemuAccountShops(api, seller, signal) {
   const matches = reply => reply?.result?.status === 'ready' && normalizeShopName(reply.result.name) === name;
   const before = await execute(inspectHostedSellerPage, identity);
   if (!before?.documentId || !matches(before)) return null;
-  const data = await execute(fetchSellerAccountShops, [url, name], before.documentId);
-  if (data?.documentId !== before.documentId || !data.result) return null;
+  let match = null;
+  if (matchPhone) {
+    const salt = crypto.randomUUID();
+    const input = new TextEncoder().encode(salt + matchPhone);
+    match = { salt, digest: new Uint8Array(await crypto.subtle.digest('SHA-256', input)).join(',') };
+  }
+  const data = await execute(fetchSellerAccountShops, [url, name, match], before.documentId);
+  if (data?.documentId !== before.documentId || !data.result || (data.result.signedOut && !reportSignOut)) return null;
   const after = await execute(inspectHostedSellerPage, identity, before.documentId);
   const live = await api.tabs.get(id).catch(() => null);
   signal?.throwIfAborted();

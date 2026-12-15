@@ -29,7 +29,6 @@ const EXCLUDED_FILES = new Set([
 ]);
 const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const UI_PROFILES = new Set(["full", "merchant"]);
-const MERCHANT_FOLDER_NAME = "跨境助手";
 const MERCHANT_BRAND_NAME = "跨境助手";
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const DOS_TIME = 0;
@@ -88,22 +87,6 @@ function assertUiProfile(raw) {
   const profile = String(raw ?? "").trim().toLowerCase() || "full";
   if (!UI_PROFILES.has(profile)) fail(`uiProfile 只能是 full 或 merchant: ${raw}`);
   return profile;
-}
-
-function buildMerchantInstallReadme({ folderName = MERCHANT_FOLDER_NAME, version = "" } = {}) {
-  const lines = [
-    `${MERCHANT_BRAND_NAME}（v${version || "latest"}）Chrome 插件安装说明`,
-    "",
-    "仅需 3 步，约 30 秒即可完成安装（无需任何账号或 API 配置）：",
-    "",
-    `1. 先把本压缩包完整解压，得到「${folderName}」文件夹（安装后请勿删除该文件夹）。`,
-    "2. 用谷歌浏览器（Chrome）在地址栏输入并打开：chrome://extensions/",
-    "   打开页面右上角的「开发者模式」开关。",
-    `3. 将解压后的「${folderName}」文件夹直接拖入谷歌浏览器扩展页面即可完成安装。`,
-    "安装或更新后，插件会自动连接已登录的对应工作台。",
-    "",
-  ];
-  return lines.join("\r\n");
 }
 
 export function isExcludedExtensionPath(relPosix) {
@@ -243,13 +226,13 @@ export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl,
     if (manifest.action && typeof manifest.action === "object") {
       manifest.action.default_title = MERCHANT_BRAND_NAME;
     }
-    // Pre-grant cookies permission in merchant builds so the default zero-API-key
-    // workbench model proxy works on first chat with zero permission prompts.
-    const perms = Array.isArray(manifest.permissions) ? [...manifest.permissions] : [];
-    if (!perms.includes("cookies")) perms.push("cookies");
-    manifest.permissions = perms;
-    if (Array.isArray(manifest.optional_permissions)) {
-      manifest.optional_permissions = manifest.optional_permissions.filter((p) => p !== "cookies");
+    // A dispatched search runs in a service worker, outside a user gesture.
+    // Declare the local helper and storefront at install time for merchants only.
+    const required = ["cookies", "nativeMessaging"];
+    manifest.permissions = [...new Set([...(manifest.permissions || []), ...required])];
+    manifest.optional_permissions = manifest.optional_permissions?.filter(p => !required.includes(p));
+    for (const origin of ["https://www.temu.com", "https://temu.com"]) {
+      mergeGatewayHostPermission(manifest, origin);
     }
   }
   ensureEnterpriseCsp(manifest);
@@ -720,17 +703,11 @@ export async function buildEnterpriseZip({
     let merchantBundleInfo = {};
     if (merchantBundle) {
       const bundleFileName = `cross-border-helper-${packChannel}-${version}.zip`;
-      const readmeText = buildMerchantInstallReadme({
-        folderName: MERCHANT_FOLDER_NAME,
-        version,
-      });
-      const bundleEntries = [
-        { name: "安装说明.txt", data: Buffer.from(readmeText, "utf8") },
-        ...packedFiles.map((item) => ({ name: `${MERCHANT_FOLDER_NAME}/${item.name}`, data: item.data })),
-      ].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-      const bundleBytes = zipStore(bundleEntries);
+      // Explorer and Archive Utility supply the destination folder. Keep the
+      // manifest at its root so users can drag that folder into Chrome.
+      const bundleBytes = zipBytes;
       const bundlePath = join(output, bundleFileName);
-      const bundleSha256 = createHash("sha256").update(bundleBytes).digest("hex");
+      const bundleSha256 = zipSha256;
       const bundleMetaPath = join(output, "release-meta-merchant.json");
       const bundleMeta = releaseMetaDocument({
         channel: packChannel,
@@ -824,8 +801,8 @@ function printHelp() {
   --account-slot <slot>     写入 flow-release-defaults.json 的 accountSlot
   --unpacked-dir <dir>      输出与 ZIP 内容一致的解包目录
   --ui-profile <profile>    界面形态：full（默认完整版）或 merchant（客户精简版，仅保留新对话与历史）
-  --workbench-url <url>     写入客户版 ui-profile.json 与安装说明的工作台地址
-  --merchant-bundle         额外打包可直接发给客户的 ZIP（含「跨境助手/」和「安装说明.txt」）
+  --workbench-url <url>     写入客户版 ui-profile.json 的工作台地址
+  --merchant-bundle         额外打包可直接发给客户的 ZIP（根目录含 manifest.json）
   --signing-key <kid=b64>   内置验签公钥，可重复；可补充 --fetch-keys 的结果
   --signing-keys <file>     公钥表 JSON
   --manifest-key <base64>   公司扩展公钥；未传时读取环境变量 PAGELENS_MANIFEST_KEY
