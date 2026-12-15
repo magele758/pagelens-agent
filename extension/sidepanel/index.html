@@ -582,6 +582,62 @@
               <div class="flow-release-dev-actions">
                 <button class="compact secondary" type="button" id="btn-flow-release-poll-now">立即检查任务</button>
               </div>
+              <div class="flow-release-relay" id="flow-release-relay" data-flow-relay="section" style="border-top:1px solid var(--line);margin-top:12px;padding-top:12px">
+                <div class="row flow-release-top" style="align-items:center">
+                  <div class="flow-release-summary">
+                    <div class="flow-release-title-row">
+                      <strong>本机多浏览器中继（共享登录）</strong>
+                      <span class="badge" data-flow-relay="state" data-state="disabled">未启用</span>
+                    </div>
+                    <small data-flow-relay="meta">当前角色：直连模式 · 上行模式：直连 · 已聚合浏览器：0</small>
+                  </div>
+                </div>
+                <label class="check" for="flow-release-relay-enabled" style="margin-top:6px">
+                  <input type="checkbox" id="flow-release-relay-enabled" />
+                  启用本机多浏览器中继（共享登录）
+                </label>
+                <p class="hint" data-flow-relay="role">当前角色：直连模式</p>
+                <p class="hint" data-flow-relay="upstream">当前上行模式：直连</p>
+                <p class="hint" data-flow-relay="browsers">已聚合浏览器：0</p>
+                <p class="hint" data-flow-relay="identity">本机设备：— · 账号槽位：—</p>
+                <p class="hint" data-flow-relay="detail">开启后，本机多个浏览器可共享主认证浏览器的登录态接收 Bot 任务，不复制任何登录 Cookie。</p>
+                <p class="status" role="status" aria-live="polite" data-flow-relay="feedback"></p>
+                <div class="flow-release-relay-leader" data-flow-relay="leader-panel" hidden style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
+                  <p class="hint" style="margin-top:0">主认证浏览器可生成临时配对码，供本机指纹浏览器或从节点零登录接入。</p>
+                  <div class="flow-release-dev-actions" style="margin-top:6px">
+                    <button class="compact secondary" type="button" id="btn-flow-relay-create-pair-code">生成 8 位浏览器配对码</button>
+                    <button class="compact secondary" type="button" id="btn-flow-relay-create-batch-ticket">生成批量票据</button>
+                  </div>
+                  <div data-flow-relay="pair-code-box" hidden style="margin-top:8px">
+                    <div class="row" style="gap:8px">
+                      <div style="min-width:0">
+                        <code data-flow-relay="pair-code-value" style="font-size:15px;font-weight:600;letter-spacing:0.12em;user-select:all"></code>
+                        <small class="muted" data-flow-relay="pair-code-countdown" style="margin-left:8px"></small>
+                      </div>
+                      <button class="compact secondary" type="button" id="btn-flow-relay-copy-pair-code">一键复制</button>
+                    </div>
+                  </div>
+                  <div data-flow-relay="batch-ticket-box" hidden style="margin-top:8px">
+                    <div class="row" style="gap:8px">
+                      <div style="min-width:0;flex:1">
+                        <code data-flow-relay="batch-ticket-value" style="font-size:11px;word-break:break-all;user-select:all"></code>
+                        <small class="muted" data-flow-relay="batch-ticket-countdown" style="display:block;margin-top:2px"></small>
+                      </div>
+                      <button class="compact secondary" type="button" id="btn-flow-relay-copy-batch-ticket">复制票据</button>
+                    </div>
+                  </div>
+                </div>
+                <div class="flow-release-relay-follower" data-flow-relay="follower-panel" style="margin-top:10px;padding:10px;border:1px solid var(--line);border-radius:8px;background:var(--bg)">
+                  <div class="field" style="margin:0">
+                    <label for="flow-release-relay-pair-input">输入本机配对码</label>
+                    <div class="path-row" style="margin-top:5px;flex-wrap:wrap">
+                      <input id="flow-release-relay-pair-input" type="text" spellcheck="false" autocomplete="off" maxlength="128" placeholder="输入 8 位配对码或批量票据" style="min-width:120px" />
+                      <button class="compact" type="button" id="btn-flow-relay-pair">零登录接入本机中继</button>
+                    </div>
+                  </div>
+                  <p class="hint" style="margin-bottom:0">无需登录公司网关，配对后即可通过本机中继上线接收 Bot 任务。</p>
+                </div>
+              </div>
               <p class="hint" data-flow-release="local-guide" hidden>当前加载的是本地开发版；加载企业版 ZIP 包后会自动连接 ai-agent-node 同步工作流并检查新版本。</p>
               <form id="flow-release-dev-form" class="flow-release-dev-form" hidden>
                 <label class="field" for="flow-release-base-url">公司网关地址
