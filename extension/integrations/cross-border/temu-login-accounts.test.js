@@ -339,3 +339,124 @@ for (const partial of [false, true]) test(`local account follows native shops an
   await assert.rejects(manager.validateBotSession(config, { shopName: 'Other', inventoryTab: tab }));
   assert.equal(await manager.operationRegion(config, 'Other'), null);
 });
+
+test('check-shop accepts manual login without saving an account and rejects stale seller headers', async () => {
+  const api = apiFor();
+  let membership = { shopId: '201', shops: [{ shopId: '201', shopName: 'One' }] };
+  let released = 0;
+  const manager = createTemuLoginAccounts(api, {
+    session: async (_, options) => {
+      assert.equal(options.keepLoginTab, false);
+      return { name: 'One', release: async () => { released++; } };
+    },
+    readAccountShops: async () => membership,
+    readSite: async () => '英国站',
+    recover: async () => assert.fail('Must not start login'),
+    signOut: async () => assert.fail('Must not sign out'),
+  });
+  const check = () => manager.managePlatformAccounts('check-shop', {}, config);
+  assert.throws(() => platformAccountRequest({ action: 'check-shop', shopId: '201' }));
+  assert.deepEqual(platformAccountRequest({ action: 'check-shop' }).payload, {});
+  const view = await check();
+  assert.equal(view.current.shopId, '201');
+  assert.equal(view.current.accountId, '');
+  assert.equal(view.current.status, 'logged-in');
+  assert.equal(view.accounts.length, 0);
+  membership = { signedOut: true };
+  assert.equal((await check()).current.status, 'signed-out');
+  membership = null;
+  assert.equal((await check()).current.status, 'unknown');
+  assert.equal(released, 3);
+});
+
+test('a matched shop is associated after a verified account login and never by label', async () => {
+  const api = apiFor();
+  let mall = '201';
+  const manager = createTemuLoginAccounts(api, {
+    session: async () => {
+      if (!mall) throw Object.assign(new Error(), { code: 'login-required' });
+      return { name: 'One', tab: { id: 1, windowId: 1 } };
+    },
+    recover: async (_, options) => {
+      options.onCredentialLogin();
+      mall = '201';
+      return { id: 1, windowId: 1 };
+    },
+    readAccountShops: async () => ({ shopId: mall, shops: [{ shopId: mall, shopName: 'One' }] }),
+    readShopMenu: async () => ['One'],
+    readSite: async () => '英国站',
+  });
+  const call = (op, data = {}) => manager.managePlatformAccounts(op, data, config);
+  assert.equal((await call('check-shop')).current.accountId, '');
+  const [{ id }] = (await call('save', credential)).accounts;
+  mall = '';
+  await call('login', { id, platformId });
+  while (manager.isSwitching()) await new Promise(setImmediate);
+  assert.equal((await call('check-shop')).current.accountId, id);
+  mall = '202';
+  assert.equal((await call('check-shop')).current.accountId, '');
+  mall = '201';
+  assert.equal((await call('check-shop')).current.accountId, id);
+});
+
+test('the popup help flag is limited to missing login windows and timeouts', async () => {
+  for (const code of ['temu-login-timeout', 'temu-login-popup', 'temu-login-rejected']) {
+    const manager = createTemuLoginAccounts(apiFor(), {
+      session: async () => { throw Object.assign(new Error(), { code: 'login-required' }); },
+      recover: async () => { throw Object.assign(new Error(), { code }); },
+    });
+    const call = (op, data = {}) => manager.managePlatformAccounts(op, data, config);
+    const [{ id }] = (await call('save', credential)).accounts;
+    await call('login', { id, platformId });
+    while (manager.isSwitching()) await new Promise(setImmediate);
+    assert.equal(Boolean((await call('list')).current.popupHelp), code !== 'temu-login-rejected');
+  }
+});
+
+test('saving a matching account after direct Temu login binds shop IDs without submitting another login', async () => {
+  const manager = createTemuLoginAccounts(apiFor(), {
+    session: async () => ({ name: 'One' }),
+    recover: async () => assert.fail('Unexpected login'),
+    readAccountShops: async (_, seller, signal, opts) => ({
+      sameLogin: opts.matchPhone === '+86' + credential.identifier,
+      shopId: '202', shops: [{ shopId: '202', shopName: 'One' }],
+    }),
+    readSite: async () => '英国站',
+  });
+  const call = (op, data = {}) => manager.managePlatformAccounts(op, data, config);
+  assert.equal((await call('check-shop')).current.accountId, '');
+  const result = await call('save', credential);
+  assert.equal(result.current.accountId, result.accounts[0].id);
+  assert.equal(result.accounts[0].shops[0].shopId, '202');
+  assert.equal(JSON.stringify(result).includes(credential.identifier), false);
+});
+
+test('first native connection preserves additional accounts for the same owner once', async () => {
+  const api = apiFor();
+  const device = { ...config, workbenchUrl: 'https://allinone.uban360.com/ai-shop-cross-country/' };
+  const scope = { tenantId: 't', userId: 'u', identify: '1', edition: '0-6' };
+  let primary, writes = 0;
+  const manager = createTemuLoginAccounts(api, { nativeStore: {
+    read: async () => primary || null,
+    write: async (owner, revision, state) => {
+      assert.equal(owner, primary.state.owner);
+      assert.equal(revision, primary.revision);
+      writes++;
+      primary = { state, revision: 'new' };
+      return primary.revision;
+    },
+  } });
+  const run = (action, input) => manager.managePlatformAccounts(action, input, device, scope);
+  await run('save', credential);
+  await run('save', { ...credential, identifier: '10000005678' });
+  const [{ owner, accounts }] = Object.values(api.storage.session.values);
+  primary = { revision: 'old', state: { owner, accounts: [{ ...accounts[0], id: crypto.randomUUID() }] } };
+  const merged = await run('list');
+  assert.equal(merged.accounts.length, 2);
+  assert.equal(merged.accounts[0].id, primary.state.accounts[0].id);
+  assert.equal(merged.accounts[1].id, accounts[1].id);
+  assert.ok(merged.accounts.every(row => row.hasPassword));
+  assert.equal((await run('list')).accounts.length, 2);
+  assert.equal(writes, 1);
+  assert.equal(JSON.stringify(api.storage.local.values).includes(credential.password), false);
+});

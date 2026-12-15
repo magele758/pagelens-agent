@@ -228,6 +228,7 @@ test('the observed public results route is a fallback and a missing sort never e
   const fallback = new URL(navigated);
   assert.equal(fallback.origin + fallback.pathname, 'https://www.temu.com/search_result.html');
   assert.deepEqual([...fallback.searchParams], [['search_key', keyword]]);
+  assert.match(fallback.search, /%20/u);
   assert.equal(result.data.code, 'sort-missing');
   assert.deepEqual(result.data.diagnostic, { ...diagnostics, phase: 'sort-select', route: 'search-results', keywordMatches: true });
 });
@@ -324,4 +325,48 @@ test('after a missing image source, recovers from same-image AVIF and stores bro
   assert.equal(product.imageAlternates, undefined);
   assert.deepEqual(product.images, [{ url: alternate, path: 'images/601099589300586/1.webp' }]);
   assert.deepEqual(files.get(product.images[0].path), Buffer.from(webp));
+});
+
+test('encoded plus separators require a matching visible storefront query', () => {
+  const url = resultPage.replace('%20', '%2B');
+  const page = pageRun('<input type="search">', { url });
+  const input = page.window.document.querySelector('input');
+  input.value = keyword;
+  assert.equal(page.invoke('search-state').ready, true);
+  input.value = "men's+hoodie";
+  assert.equal(page.invoke('search-state').ready, false);
+  input.value = keyword;
+  input.hidden = true;
+  assert.equal(page.invoke('search-state').ready, false);
+  assert.equal(pageRun('<input type="search" value="other">', { url }).invoke('search-state').ready, false);
+});
+
+test('a still-loading results tab can be inspected once interactive, never during pending navigation', async () => {
+  let navigations = 0, closed = false, diagnosed = false;
+  const api = {
+    permissions: { contains: async () => true },
+    tabs: {
+      create: async () => ({ id: 5 }),
+      get: async () => ({ status: 'loading', url: resultPage, pendingUrl: navigations++ < 2 ? resultPage : '' }),
+      remove: async () => { closed = true; },
+    },
+    scripting: { executeScript: async ({ args }) => {
+      assert.ok(navigations > 2);
+      assert.equal(args[3], true);
+      if (args[0] === 'search') return [{ result: { clicked: true } }];
+      if (args[0] === 'search-state') return [{ result: { ready: true } }];
+      if (args[0] === 'diagnose') {
+        await Promise.resolve();
+        assert.equal(closed, false);
+        diagnosed = true;
+        return [{ result: { diagnostic: { keywordMatches: true } } }];
+      }
+      return [{ result: {} }];
+    } },
+  };
+  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp' }, { approved: true }, {
+    api, pause: async () => {}, fs: async () => ({ kind: 'directory' }),
+  });
+  assert.equal(result.data.code, 'sort-missing');
+  assert.ok(diagnosed && closed);
 });

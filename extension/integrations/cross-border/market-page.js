@@ -1,9 +1,10 @@
 /** Operates on the visible Temu storefront in a tab opened for this task. */
-export function temuMarketPage(operation, keyword, attemptedImages = []) {
+export function temuMarketPage(operation, keyword, attemptedImages = [], waitForDom = false) {
   const page = new URL(location.href);
   if (page.protocol !== 'https:' || !/^(?:www\.)?temu\.com$/u.test(page.hostname)) {
     return { code: 'site-changed' };
   }
+  if (!document.body || (waitForDom && document.readyState === 'loading')) return null;
   const normalize = value => String(value || '').replace(/[\u200b-\u200f\u2060\ufeff]/gu, '')
     .replace(/\s+/gu, ' ').trim();
   const label = node => normalize(node.getAttribute('aria-label') || node.getAttribute('title') || node.innerText || node.textContent);
@@ -44,7 +45,15 @@ export function temuMarketPage(operation, keyword, attemptedImages = []) {
   const sortButton = () => choice(sortName) || [...(sortHeading()?.querySelectorAll(selector) || [])].find(visible);
   const term = value => normalize(value).normalize('NFKC').replace(/[‘’ʼ]/gu, "'").toLowerCase();
   const hasSearchRoute = /\/search_result\.html\/?$/u.test(page.pathname);
-  const searchResult = hasSearchRoute && term(page.searchParams.get('search_key')) === term(keyword);
+  // Temu can rewrite form-encoded spaces to literal %2B in the results URL.
+  // Only accept this ambiguous spelling when the visible search box agrees.
+  function matchesSearch() {
+    const key = page.searchParams.get('search_key');
+    if (!hasSearchRoute || !key) return false;
+    if (term(key) === term(keyword)) return true;
+    return key.includes('+') && !keyword.includes('+') && term(key.replaceAll('+', ' ')) === term(keyword) &&
+      term(searchInput()?.value) === term(keyword);
+  }
   function sortSource() {
     const labels = [...names(sortButton()), ...names(sortHeading())];
     if (labels.some(name => selectedSales.test(name) || topSales.test(name))) return 'control';
@@ -61,6 +70,7 @@ export function temuMarketPage(operation, keyword, attemptedImages = []) {
   const sorted = () => Boolean(sortSource());
   const searchInput = () => [...document.querySelectorAll('input[type="search"], input[role="searchbox"], input[aria-label*="search" i], input[placeholder*="search" i], input[placeholder*="suchen" i], input[placeholder*="搜索"]')]
     .find(visible);
+  const searchResult = matchesSearch();
   function state() {
     const sort = sortButton();
     return {

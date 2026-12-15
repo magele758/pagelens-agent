@@ -740,7 +740,7 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
       return true;
     }
     // A logged-out page can become signed in after document_idle without navigating.
-    const readAccount = ['list', 'observe'].includes(message.payload?.action);
+    const readAccount = ['list', 'observe', 'check-shop'].includes(message.payload?.action);
     const request = () => worker.managePlatformAccounts(message.payload, trustedSender);
     void request().catch(async error => {
       if (!readAccount || error.code !== 'platform-account-pairing') throw error;
