@@ -19,6 +19,18 @@ const workbench = new URL('http://127.0.0.1:3012/ai-shop-cross-country/');
 const payload = { action: 'workbook-sources', operation: 'read', shopId: params.shopId, sourceId, sessionId: 'bot:test', sheet: params.sheet };
 const frame = input => 'a'.repeat(43) + '\n' + JSON.stringify(input);
 
+test('Feishu preserves the larger mug blank within the existing image receipt limit', async () => {
+  const dataUrl = 'data:image/jpeg;base64,' + 'A'.repeat(52_296);
+  const result = await executeTemuWorkbookRead({
+    ...params, sheet: '杯子素材', url: 'https://example.feishu.cn/sheets/abcdefghijk',
+  }, { approved: true }, {
+    read: async () => ({ sheets: [{ name: '杯子素材', rows: [[], [], [], ['白底空白杯', null]],
+      images: { '3,1': { dataUrl }, '3,2': { dataUrl: dataUrl + 'A'.repeat(8000) } } }] }),
+  });
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.data.sheets[0].imageCells, { B4: { kind: 'embedded', dataUrl } });
+});
+
 test('approved source dispatch captures rows and safe image formula references in the exact named sheet', async () => {
   const rows = [['说明', '图片', '预览']];
   const result = await executeCrossBorderTask({ action: 'temu_workbook_read', params, approved: true }, {}, {

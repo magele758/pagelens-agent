@@ -15,6 +15,16 @@ const run = (products, traffic, sales, options = {}) => recommendTemuDelists({
   traffic, sales, site: "英国", now,
 });
 
+test("only a fresh, complete empty inventory needs no traffic report", () => {
+  const inventory = { fresh: true, total: 0, liveCount: 0 };
+  const result = run([], undefined, undefined, { inventory });
+  assert.equal(result.status, "completed");
+  assert.equal(result.data.inventoryEmpty, true);
+  assert.equal(result.data.reportAvailable, false);
+  for (const invalid of [{ total: 1 }, { liveCount: null }, { fresh: false }, { complete: false }, { sampled: true }])
+    assert.equal(run([], undefined, undefined, { inventory: { ...inventory, ...invalid } }).status, "needs_review");
+});
+
 test("returns only verified low-traffic, zero-sales SKCs with the complete period", () => {
   const out = run([row(1), row(2), row(3), row(4), row(5, { createdAt: "2026-11-25" }),
     row(6, { country: "美国站" }), row(7, { listedAt: "2026-08-01" })],

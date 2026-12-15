@@ -61,6 +61,7 @@ export async function executeTemuListingReview(params, context = {}, {
         temuProductMarkets(cell).length === 1)) [site] = markets;
     }
     if (!inventory.complete) return receipt();
+    if (inventory.total === 0 && inventory.liveCount === 0 && inventory.products.length === 0) return receipt();
     if (!site || isTemuCampaignGroup(site)) {
       issues.push('还未从在售商品核实唯一经营站点，请指定具体国家站。');
       return receipt();
