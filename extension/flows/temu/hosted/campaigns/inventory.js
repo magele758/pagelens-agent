@@ -284,7 +284,16 @@ async function readTemuInventoryTab({
     } while (now() < deadline);
     throw inventoryReadError("Temu 商品列表尚未打开，请检查浏览器的登录和站点权限。", "inventory-wait-timeout");
   }
-  async function inspect(action, expectedPageKey, scrollTop, pageSizeChoice, targetPage, extraArgs) {
+  async function inspect(...args) {
+    // Only retry a command that the page explicitly did not start. Recheck tab,
+    // shop, scope and page key on each pass while the alert fades out.
+    for (let attempt = 0; ; attempt++) {
+      const value = await inspectOnce(...args);
+      if (!value.retryBeforeAction || attempt >= 8) return value;
+      await pause(signal, 150);
+    }
+  }
+  async function inspectOnce(action, expectedPageKey, scrollTop, pageSizeChoice, targetPage, extraArgs) {
     signal?.throwIfAborted();
     const tab = await readTabState(inventoryTab);
     const scope = scopedUrl(tab.pendingUrl || tab.url);

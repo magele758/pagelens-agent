@@ -208,6 +208,78 @@ assert.equal(first.skcCount, 4);
 assert.equal(first.unit, "skc");
 assert.deepEqual(first.products.map(row => row.skuId), ["111", "112", "121", "211", "311"]);
 assert.deepEqual(first.products.map(row => row.listed), [true, true, false, true, false]);
+function addTodo(dom, clicks) {
+  const { document } = dom.window;
+  const modal = document.createElement("div");
+  modal.dataset.testid = "beast-core-modal";
+  modal.innerHTML = `<div class="MDL_iconWrapper_5-125-0">
+      <svg data-testid="beast-core-modal-icon-close" class="ICN_outerWrapper_5-125-0 MDL_headerCloseIcon_5-125-0"></svg>
+    </div><div data-testid="beast-core-modal-body">
+      <div class="modal-todo-alert_title__zcyw5">您有以下待办任务需要尽快处理</div>
+      <div>62 个商品待填写建议零售价</div><button>去填写</button>
+    </div>`;
+  document.body.append(modal);
+  for (const node of modal.querySelectorAll("svg,button")) node.getClientRects = () => [{}];
+  modal.addEventListener("click", event => {
+    clicks.push(event.target.getAttribute("data-testid") || event.target.textContent);
+    if (event.target.tagName === "svg") modal.remove();
+  });
+  return modal;
+}
+
+for (const when of ["read", "inventory-scroll", "inventory-next"]) {
+  const { api, dom } = fixture({ initialScroll: 39 });
+  const clicks = [];
+  const execute = api.scripting.executeScript;
+  let shown = false;
+  api.scripting.executeScript = async request => {
+    if (!shown && request.args[0].action === when) {
+      shown = true;
+      addTodo(dom, clicks);
+    }
+    return execute(request);
+  };
+  try {
+    const result = await readTemuInventory({ tabId: 1, expectedAccount: "Sample Shop A" },
+      { api, storage, now: () => time, pause: async (_, ms) => { time += ms; } });
+    assert.deepEqual(clicks, ["beast-core-modal-icon-close"], when);
+    assert.equal(result.complete, true, result.issues.join("\n"));
+    assert.equal(result.pages, 2);
+    assert.deepEqual(result.products.map(row => row.skuId), ["111", "112", "121", "211", "311"]);
+  } finally {
+    dom.window.close();
+  }
+}
+
+{
+  const { dom } = fixture();
+  const clicks = [];
+  const operate = dom.window.eval(`(${operateTemuSellerData.toString()})`);
+  const read = (inventoryAccount = "Sample Shop A") => operate({ expectedUrl: target, inventoryAccount, kind: "products" });
+  const modal = addTodo(dom, clicks);
+  assert.equal(read("Other Shop").code, "shop-changed");
+  assert.equal(read("").code, "dialog-open");
+  const nested = dom.window.document.createElement("div");
+  nested.setAttribute("role", "dialog");
+  modal.append(nested);
+  assert.equal(read().code, "dialog-open");
+  nested.remove();
+  const title = modal.querySelector('[class*="modal-todo-alert_title__"]');
+  title.textContent = "确认更新价格";
+  assert.equal(read().code, "dialog-open");
+  title.textContent = "您有以下待办任务需要尽快处理";
+  const icon = modal.querySelector("svg");
+  const second = icon.cloneNode();
+  second.getClientRects = () => [{}];
+  modal.append(second);
+  assert.equal(read().code, "dialog-open");
+  second.remove();
+  modal.querySelector("button").append(icon);
+  assert.equal(read().code, "dialog-open");
+  assert.deepEqual(clicks, []);
+  dom.window.close();
+}
+
 for (const scrollRace of ["rerender", "loading"]) {
   const { result: positioned } = await run({ initialScroll: 39, scrollRace });
   assert.equal(positioned.complete, true, positioned.issues.join("\n"));

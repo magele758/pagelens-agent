@@ -65,7 +65,7 @@ export function operateTemuSellerData({
   };
   const modalSelector = '[data-testid="beast-core-modal"]';
   const dialogSelector = `dialog[open],[aria-modal="true"],[role="dialog"],${modalSelector}`;
-  function dismissInventoryPrompt() {
+  function dismissInventoryPrompt(todoOnly = false) {
     const visible = node => rendered(node) && !node.closest("[inert]");
     const titleMatches = (root, selector, matches) => [root, ...root.querySelectorAll("div,span,p,h1,h2,h3,h4")].some(node =>
       visible(node) && node.closest(selector) === root && matches(text(node)));
@@ -87,6 +87,20 @@ export function operateTemuSellerData({
     const growthPrompt = root => titleMatches(root, modalSelector, title => growthTitle.test(normalizeCopy(title)));
     const abandonCopy = /^放弃将可能影响商品流量[,。]?确定放弃调整价格[?。]?$/u;
     const dialogs = [...document.querySelectorAll(dialogSelector)].filter(visible);
+    const [modal] = modals;
+    const singleModal = modals.length === 1 && dialogs.every(dialog => dialog.contains(modal));
+    const modalCloseIcon = 'svg[data-testid="beast-core-modal-icon-close"][class*="MDL_headerCloseIcon_"]';
+    // Seller Central's headerless to-do alert can appear after the first inventory read.
+    // Only dismiss its own X. Never follow the pricing or other task buttons in the body.
+    if (singleModal && [...modal.querySelectorAll('[class*="modal-todo-alert_title__"]')].some(title =>
+      visible(title) && title.closest(modalSelector) === modal &&
+      normalizeCopy(text(title)) === "您有以下待办任务需要尽快处理")) {
+      const icons = [...modal.querySelectorAll(modalCloseIcon)].filter(icon =>
+        controlMatches(icon, modalSelector, modal) && !icon.closest("a,button,form,[role='button']"));
+      if (icons.length !== 1) return { ok: false, code: "dialog-open", error: "Temu 待办提示尚未关闭。" };
+      return close(icons[0]);
+    }
+    if (todoOnly) return null;
     const confirms = dialogs.filter(dialog =>
       titleMatches(dialog, dialogSelector, title => abandonCopy.test(normalizeCopy(title))));
     if (confirms.length) {
@@ -106,12 +120,10 @@ export function operateTemuSellerData({
     const messageHeaderSelector = '[class*="new-bell_header__"]';
     const titles = /^(?:您的商品可调价提效|商品降价弹窗)$/u;
     let prompt, closeSelector;
-    const [modal] = modals;
-    const singleModal = modals.length === 1 && dialogs.every(dialog => dialog.contains(modal));
     const growth = singleModal && growthPrompt(modal);
     if (singleModal && (growth || titleMatches(modal, modalSelector, title => titles.test(title)))) {
       [prompt] = modals;
-      closeSelector = 'svg[data-testid="beast-core-modal-icon-close"][class*="MDL_headerCloseIcon_"]';
+      closeSelector = modalCloseIcon;
     } else if (!dialogs.length) {
       const headers = [...document.querySelectorAll(messageHeaderSelector)].filter(header => visible(header) &&
         titleMatches(header, messageHeaderSelector, title => title === "全部消息"));
@@ -179,6 +191,10 @@ export function operateTemuSellerData({
     return { ok: false, code: "login-required", error: "Temu 会话已失效，请登录后重新读取。" };
   }
   if ([...document.querySelectorAll(dialogSelector)].some(rendered)) {
+    if (inventory && kind === "products" && action !== "read") {
+      const dismissal = dismissInventoryPrompt(true);
+      if (dismissal?.code === "loading") return { ...dismissal, retryBeforeAction: true };
+    }
     return { ok: false, code: "dialog-open", error: "当前有弹窗，请回到列表或报表后读取。" };
   }
 
