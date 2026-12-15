@@ -4,15 +4,19 @@ on:
     paths:
       - 'extension/**'
       - 'scripts/bombadil/**'
+      - 'docs/feature-map.md'
       - 'package*.json'
       - '.github/workflows/bombadil.yml'
+  schedule:
+    # Nightly deep exploration (02:00 Asia/Shanghai = 18:00 UTC)
+    - cron: '0 18 * * *'
   workflow_dispatch:
     inputs:
       budget:
         description: Exploration time per browser
         type: choice
         default: 45s
-        options: [45s, 5m]
+        options: [45s, 5m, 15m, 20m, 30m]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
@@ -24,7 +28,7 @@ permissions:
 jobs:
   explore:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -50,16 +54,63 @@ jobs:
       - name: Explore UI and verify reached states
         env:
           CHROME: ${{ steps.chrome.outputs.chrome-path }}
-          BUDGET: ${{ inputs.budget || '45s' }}
+          EVENT_NAME: ${{ github.event_name }}
+          DISPATCH_BUDGET: ${{ inputs.budget || '' }}
+          NIGHTLY_BUDGET: ${{ vars.BOMBADIL_NIGHTLY_BUDGET || '20m' }}
           SCENARIO: ${{ matrix.scenario }}
           WIDTH: ${{ matrix.width }}
-        run: >
-          npm exec --yes --package=@antithesishq/bombadil@0.7.10 --
-          npm run test:bombadil -- --case "$SCENARIO" --width "$WIDTH"
-          --time "$BUDGET" --output "$RUNNER_TEMP/bombadil-results"
+        run: |
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            PROFILE="nightly"
+            BUDGET="$NIGHTLY_BUDGET"
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$DISPATCH_BUDGET" ]; then
+            BUDGET="$DISPATCH_BUDGET"
+            case "$BUDGET" in
+              15m|20m|30m) PROFILE="nightly" ;;
+              *) PROFILE="pr" ;;
+            esac
+          else
+            PROFILE="pr"
+            BUDGET="45s"
+          fi
+          npm exec --yes --package=@antithesishq/bombadil@0.7.10 -- \
+            npm run test:bombadil -- --profile "$PROFILE" --case "$SCENARIO" --width "$WIDTH" \
+            --time "$BUDGET" --output "$RUNNER_TEMP/bombadil-results"
       - if: always()
         uses: actions/upload-artifact@v7
         with:
           name: bombadil-${{ matrix.scenario }}-${{ matrix.width }}
           path: ${{ runner.temp }}/bombadil-results/
           retention-days: 7
+
+  summary:
+    name: Feature Map Coverage Summary
+    runs-on: ubuntu-latest
+    needs: [explore]
+    if: always()
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/download-artifact@v7
+        continue-on-error: true
+        with:
+          pattern: bombadil-*
+          path: ${{ runner.temp }}/bombadil-all
+          merge-multiple: false
+      - name: Generate feature-map coverage report
+        run: |
+          node scripts/bombadil/feature-map-report.mjs \
+            --input "${{ runner.temp }}/bombadil-all" \
+            --output "${{ runner.temp }}/bombadil-summary" \
+            --step-summary "$GITHUB_STEP_SUMMARY" \
+            --strict
+      - if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: bombadil-feature-map-coverage
+          path: ${{ runner.temp }}/bombadil-summary/
+          retention-days: 14
