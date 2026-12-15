@@ -12,6 +12,8 @@ import { requiredVisits } from './coverage.js';
 const extensionRoot = resolve(fileURLToPath(new URL('../../extension', import.meta.url)));
 const STATIC_MIME = {
   '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.gz': 'application/gzip',
   '.png': 'image/png',
   '.svg': 'image/svg+xml',
   '.jpg': 'image/jpeg',
@@ -36,7 +38,7 @@ const { values: args } = parseArgs({ options: {
   output: { type: 'string' }, replay: { type: 'string' },
 } });
 const selected = args.case ? [args.case] : scenarios;
-if (!selected.every(name => scenarios.includes(name))) throw Error('Expected --case settings, panel or graph');
+if (!selected.every(name => scenarios.includes(name))) throw Error('Expected --case ' + scenarios.join(', '));
 if (!/^[1-9]\d*[smh]$/.test(args.time)) throw Error('Expected a time limit such as 45s or 5m');
 if (args.width && !/^[1-9]\d{1,3}$/.test(args.width)) throw Error('Invalid viewport width');
 const root = resolve(args.output || tmpdir());

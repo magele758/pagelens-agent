@@ -19,7 +19,9 @@ const estimate = (from, to, seconds, at) => from + (to - from) *
 const el = (tag, text, cls) => Object.assign(document.createElement(tag), { textContent: text, ...(cls && { className: cls }) });
 
 export function bindTemuHosted({ getTargetTab, onBack }) {
+  const hostedDraftKey = "pagelens.temuHosted.draft.v1";
   const dialog = el("dialog", "", "pod-dialog hosted-dialog");
+  dialog.id = "temu-hosted-dialog";
   dialog.setAttribute("aria-label", "Temu 全托管");
   dialog.innerHTML = `
     <header class="pod-header"><button type="button" class="pod-icon" data-action="back" aria-label="返回工作流">←</button>
@@ -38,7 +40,7 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
         </div>
         <label class="field">本地输出目录<input name="root" placeholder="/Users/…/Desktop/跨境/全托管" required></label>
         <details class="hosted-terms" data-ui="pricing"></details>
-        <details class="hosted-terms">
+        <details class="hosted-terms" data-ui="seller-terms">
           <summary>商品经营参数</summary>
           <p class="hint">实时选品缺少卖家数据时，使用以下参数。金额单位为人民币，重量为千克，尺寸为厘米。</p>
           <div class="pod-grid">${Object.entries(sellerTermLabels).map(([key, label]) =>
@@ -112,11 +114,45 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
   let config;
   let state;
   let sending = false;
+  let unsavedDraft = null;
+  let openingProduct = false;
   let dailyState;
   let renderedDaily;
   let timer;
   let progressRun;
   let progress = 0;
+
+  function snapshotFormDraft() {
+    return {
+      dataSource: field("dataSource").value === "demo" ? "demo" : "geekbi",
+      keywords: field("keywords").value.split(/\r?\n/u),
+      count: field("count").value,
+      skcs: field("skcs").value,
+      minutes: field("minutes").value,
+      marginPct: field("marginPct").value,
+      root: field("root").value,
+      approved: field("approved").checked === true,
+      sellerDefaults: Object.fromEntries(Object.keys(sellerTermLabels).map(key => [key, field("term-" + key).value])),
+    };
+  }
+
+  function persistDraft() {
+    unsavedDraft = snapshotFormDraft();
+    void chrome.storage?.local?.set?.({ [hostedDraftKey]: unsavedDraft }).catch?.(() => {});
+  }
+
+  function clearDraft() {
+    unsavedDraft = null;
+    void chrome.storage?.local?.remove?.(hostedDraftKey).catch?.(() => {});
+  }
+
+  for (const eventName of ["input", "change"]) {
+    form.addEventListener(eventName, event => {
+      const name = event.target?.name;
+      if (!name || name === "forceDaily" || name === "resetDemo") return;
+      persistDraft();
+    });
+  }
 
   function tick() {
     const bar = ui("progress");
@@ -202,6 +238,7 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
     const waitingLogin = state?.status === "waiting-login";
     action("stop").disabled = sending || (!running && !waitingLogin && !config?.enabled);
     action("open-login").hidden = !waitingLogin;
+    action("open-login").disabled = sending;
     action("resume-login").hidden = !waitingLogin;
     action("resume-login").disabled = sending;
     if (state?.shops?.shopee?.name) ui("shop-name").textContent = state.shops.shopee.name;
@@ -256,13 +293,16 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
         if (platform === "temu" && row.folder && state?.output && item.status !== "waiting-review-slot") {
           const button = el("button", Number.isInteger(item.tabId) ? "打开 Temu 表单" : "用本地资料重新填表", "secondary");
           button.type = "button";
+          button.disabled = running || sending || openingProduct;
           const runId = state.id;
           button.onclick = async () => {
+            if (openingProduct || sending || running) return;
+            openingProduct = true;
             button.disabled = true;
             try {
               await call({type:"pl.hosted.openTemuProduct",runId,folder:row.folder});
             } catch(error) { ui("error").textContent = error.message; }
-            finally {button.disabled = false;}
+            finally { openingProduct = false; render(); }
           };
           card.append(button);
           continue;
@@ -271,7 +311,11 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
         if (Number.isInteger(item.tabId) || /^\d+$/u.test(id || "")) {
           const button = el("button", "打开 " + title, "secondary");
           button.type = "button";
+          button.disabled = openingProduct;
           button.onclick = async () => {
+            if (openingProduct) return;
+            openingProduct = true;
+            button.disabled = true;
             try {
               const savedUrl = /^\d+$/u.test(id || "") &&
                 /^\d+$/u.test(config?.shopId || "") ? `https://seller.shopee.cn/portal/mtsku/${id}?cnsc_shop_id=${config.shopId}` : null;
@@ -285,6 +329,7 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
                 throw new Error("该工作标签已关闭或已离开商品表单。");
               }
             } catch (error) { ui("error").textContent = error.message; }
+            finally { openingProduct = false; render(); }
           };
           card.append(button);
         }
@@ -322,6 +367,7 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
     event.preventDefault();
     if (sending) return;
     sending = true;
+    const submittedDraft = unsavedDraft;
     ui("error").textContent = "";
     render();
     try {
@@ -342,14 +388,21 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
         config: { ...data, keywords: data.keywords.split(/\r?\n/u), sellerDefaults: Object.fromEntries(Object.keys(sellerTermLabels).map(key => [key, field("term-" + key).value])), approved: field("approved").checked } });
       field("forceDaily").checked = false;
       field("resetDemo").checked = false;
+      if (unsavedDraft === submittedDraft) clearDraft();
     } catch (error) { ui("error").textContent = error.message; }
     finally { sending = false; await refresh(); }
   });
   action("open-login").onclick = async () => {
+    if (sending) return;
+    sending = true;
+    ui("error").textContent = "";
+    render();
     try { await call({ type: "pl.hosted.openLogin" }); }
     catch (error) { ui("error").textContent = error.message; }
+    finally { sending = false; render(); }
   };
   action("resume-login").onclick = async () => {
+    if (sending) return;
     sending = true;
     ui("error").textContent = "";
     render();
@@ -358,11 +411,16 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
     finally { sending = false; await refresh(); }
   };
   action("stop").onclick = async () => {
+    if (sending) return;
+    sending = true;
+    ui("error").textContent = "";
+    render();
     try { await call({ type: "pl.hosted.stop" }); }
     catch (error) { ui("error").textContent = error.message; }
-    finally { await refresh(); }
+    finally { sending = false; await refresh(); }
   };
   for (const platform of ["temu", "shopee", "both"]) action(platform).onclick = async () => {
+    if (sending) return;
     sending = true;
     ui("error").textContent = "";
     render();
@@ -379,30 +437,35 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
     field("keywords").closest("label").hidden = demo;
     field("keywords").required = !demo;
     field("resetDemo").closest("label").hidden = !demo;
-    form.querySelector(".hosted-terms").hidden = demo;
+    ui("seller-terms").hidden = demo;
   }
   field("dataSource").onchange = updateSource;
   action("close").onclick = () => dialog.close();
   action("back").onclick = () => { dialog.close(); onBack?.(); };
   return async () => {
     await refresh();
-    const reports = await chrome.storage.local.get([dailyStateKey,campaignKey]);
+    const reports = await chrome.storage.local.get([dailyStateKey, campaignKey, hostedDraftKey]);
     dailyState = reports[dailyStateKey];
     campaignData = reports[campaignKey];
+    const storedDraft = reports[hostedDraftKey];
+    const activeDraft = unsavedDraft || (storedDraft && typeof storedDraft === "object" && !Array.isArray(storedDraft) ? storedDraft : null);
+    const sourceValues = activeDraft || config;
     const tab = await getTargetTab?.();
     ui("shop-name").textContent = state?.shops?.shopee?.name || "运行时自动识别";
     void call({ type: "pl.hosted.shop", windowId: tab?.windowId }).then(shop => {
       if (shop?.name) ui("shop-name").textContent = shop.name;
     }).catch(() => {});
-    field("keywords").value = (config?.keywords || hostedKeywords).join("\n");
+    field("keywords").value = (Array.isArray(sourceValues?.keywords) ? sourceValues.keywords : hostedKeywords).join("\n");
     for (const [key, value] of Object.entries({ root: "", count: 2, skcs: 2, minutes: 20, marginPct: 20 })) {
-      const saved = config?.[key] ?? value;
-      field(key).value = key === "skcs" ? Math.min(2, saved) : saved;
+      const saved = sourceValues?.[key] ?? value;
+      field(key).value = key === "skcs" && saved !== "" ? Math.min(2, Number(saved)) : saved;
     }
-    field("dataSource").value = config?.dataSource === "demo" ? "demo" : "geekbi";
+    field("dataSource").value = sourceValues?.dataSource === "demo" ? "demo" : "geekbi";
     updateSource();
-    field("approved").checked = config?.approved === true;
-    for (const key of Object.keys(sellerTermLabels)) field("term-" + key).value = config?.sellerDefaults?.[key] ?? "";
+    field("approved").checked = sourceValues?.approved === true;
+    field("forceDaily").checked = false;
+    field("resetDemo").checked = false;
+    for (const key of Object.keys(sellerTermLabels)) field("term-" + key).value = sourceValues?.sellerDefaults?.[key] ?? "";
     if (!dialog.open) dialog.showModal();
     void renderHistory();
     timer ||= setInterval(tick, 500);

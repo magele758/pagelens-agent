@@ -14,6 +14,7 @@ import { findTemuBatchResumeTabs, runTemuBatchPrefill, TEMU_BATCH_LIMIT } from "
 
 const startUrl = "https://agentseller.temu.com/goods/create/category";
 const sitePreference = "pagelens.temu.listingSite";
+const draftPreference = "pagelens.temu.listingDraft.v1";
 const defaultOrigin = { country: "中国大陆", region: "浙江省" };
 // Snapshot of the seller's Step 1 options. Replay verifies the choice against the current store.
 const knownSites = [
@@ -47,6 +48,7 @@ export function bindTemuListingPanel({
   activateTab = tabId => chrome.tabs.update(tabId, { active: true }),
 }) {
   const dialog = document.createElement("dialog");
+  dialog.id = "temu-listing-dialog";
   dialog.className = "temu-listing-dialog";
   dialog.setAttribute("aria-labelledby", "temu-listing-title");
   dialog.innerHTML = `
@@ -128,11 +130,49 @@ export function bindTemuListingPanel({
   let notesTimer;
   let directoryRequest;
   let run;
+  let notesByProduct = {};
+
+  function loadDraft() {
+    try {
+      const raw = document.defaultView.localStorage.getItem(draftPreference);
+      const parsed = raw ? JSON.parse(raw) : null;
+      return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function saveDraft() {
+    try {
+      document.defaultView.localStorage.setItem(draftPreference, JSON.stringify({
+        directoryPath: find("directory-path").value,
+        notesByProduct,
+      }));
+    } catch { /* The draft remains available in the current panel. */ }
+  }
+
+  function currentProductKey(index = productIndex) {
+    if (!products.length) return "__standalone__";
+    const item = products[index];
+    const scope = directoryRoot || "dir";
+    const id = item?.folder || item?.title || String(index);
+    return `${scope}::${id}`;
+  }
 
   try {
     const saved = document.defaultView.localStorage.getItem(sitePreference);
     if (knownSites.includes(saved)) chosenSite = saved;
   } catch { /* The preference remains available in the current panel. */ }
+  const initialDraft = loadDraft();
+  if (initialDraft.notesByProduct && typeof initialDraft.notesByProduct === "object" && !Array.isArray(initialDraft.notesByProduct)) {
+    notesByProduct = { ...initialDraft.notesByProduct };
+  }
+  if (typeof initialDraft.directoryPath === "string" && initialDraft.directoryPath) {
+    find("directory-path").value = initialDraft.directoryPath;
+  }
+  if (typeof notesByProduct.__standalone__ === "string" && notesByProduct.__standalone__) {
+    notes.value = notesByProduct.__standalone__;
+  }
 
   function tell(text, error = false) {
     message.textContent = text;
@@ -362,7 +402,12 @@ export function bindTemuListingPanel({
     const { mainImages, detailImages, variantImages, sizeChartImagePath } = product.input;
     const hasImages = mainImages.length + detailImages.length + variantImages.length > 0 || Boolean(sizeChartImagePath);
     find("upload-option").hidden = !hasImages;
-    if (!hasImages) upload.checked = false;
+    upload.checked = false;
+    const savedNote = notesByProduct[currentProductKey(index)];
+    notes.value = typeof savedNote === "string" ? savedNote : "";
+    resultDetail.textContent = "";
+    resultDetail.hidden = true;
+    issues.replaceChildren();
     tell("");
     void recommend();
   }
@@ -385,6 +430,8 @@ export function bindTemuListingPanel({
       const name = result.directoryName || result.root?.split(/[/\\]/u).filter(Boolean).at(-1) || "本地目录";
       directorySummary.textContent = products.length === 1 ? products[0].title : `${name} · ${products.length} 件商品`;
       upload.checked = false;
+      resultDetail.textContent = "";
+      resultDetail.hidden = true;
       issues.replaceChildren();
       batchResults.replaceChildren();
       batchResults.hidden = true;
@@ -398,18 +445,21 @@ export function bindTemuListingPanel({
         setOrigin(defaultOrigin);
         find("upload-option").hidden = true;
         upload.checked = false;
+        notes.value = typeof notesByProduct.__standalone__ === "string" ? notesByProduct.__standalone__ : "";
         tell("该目录没有可读取的商品资料。可以更换目录或填写商品描述。", true);
       }
       renderIssues(result.issues.map(item => `${item.folder}：${item.error}`));
     } catch (error) {
       if (pending.open && dialog.open) tell(error.message, true);
     } finally {
-      directoryRequest = undefined;
-      action("choose").disabled = false;
-      action("read-directory").disabled = false;
-      syncRunButton();
-      action("choose").querySelector("span").textContent = products.length ? "更换商品目录" : "选择商品目录";
-      if (message.textContent === "正在读取商品目录…") tell("");
+      if (directoryRequest === pending) {
+        directoryRequest = undefined;
+        action("choose").disabled = false;
+        action("read-directory").disabled = false;
+        syncRunButton();
+        action("choose").querySelector("span").textContent = products.length ? "更换商品目录" : "选择商品目录";
+        if (message.textContent === "正在读取商品目录…") tell("");
+      }
     }
   }
 
@@ -424,7 +474,10 @@ export function bindTemuListingPanel({
     });
   });
 
+  find("directory-path").addEventListener("input", saveDraft);
   notes.addEventListener("input", () => {
+    notesByProduct[currentProductKey()] = notes.value;
+    saveDraft();
     if (!manualCategory) {
       categoryRequest?.abort();
       updateCategory(undefined);
@@ -621,7 +674,13 @@ export function bindTemuListingPanel({
     for (const control of [site, category, country, region, productItem]) control.close();
     clearTimeout(categoryTimer);
     clearTimeout(notesTimer);
-    if (directoryRequest) directoryRequest.open = false;
+    if (directoryRequest) {
+      directoryRequest.open = false;
+      directoryRequest = undefined;
+      action("choose").disabled = false;
+      action("read-directory").disabled = false;
+      syncRunButton();
+    }
     categoryRequest?.abort();
     run?.abort();
   }

@@ -5,7 +5,7 @@ import { build, transform } from 'esbuild';
 import { observeCoverage } from './coverage.js';
 import { settingsFixture } from './settings-fixture.mjs';
 
-export const scenarios = ['settings', 'panel', 'graph'];
+export const scenarios = ['settings', 'panel', 'graph', 'xhs', 'marketplace'];
 const sidepanel = new URL('../../extension/sidepanel/', import.meta.url);
 const MIME_BY_EXT = {
   '.svg': 'image/svg+xml',
@@ -49,7 +49,7 @@ async function inlineStylesheet(href) {
 }
 
 export async function productionStylesheets(name) {
-  if (name !== 'panel' && name !== 'graph') throw Error('Unknown stylesheet scenario: ' + name);
+  if (!['panel', 'graph', 'xhs', 'marketplace'].includes(name)) throw Error('Unknown stylesheet scenario: ' + name);
   const dom = new JSDOM(await readFile(new URL(name === 'graph' ? 'graph.html' : 'index.html', sidepanel), 'utf8'));
   try {
     return readStylesheetHrefs(dom.window.document);
@@ -64,6 +64,7 @@ export async function browserFixture(name) {
   const graph = name === 'graph';
   const dom = new JSDOM(await readFile(new URL(graph ? 'graph.html' : 'index.html', sidepanel), 'utf8'));
   const { document } = dom.window;
+  document.documentElement.dataset.bombadilScenario = name;
   const styles = readStylesheetHrefs(document);
   for (const node of document.querySelectorAll('script, link')) node.remove();
   for (const file of styles) {

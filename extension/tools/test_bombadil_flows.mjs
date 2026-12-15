@@ -4,7 +4,9 @@ import { JSDOM, VirtualConsole } from 'jsdom';
 import { instrumentedFixture } from '../../scripts/bombadil/browser-fixture.mjs';
 import { requiredVisits } from '../../scripts/bombadil/coverage.js';
 import { readGraph } from '../../scripts/bombadil/graph-state.js';
+import { readMarketplace } from '../../scripts/bombadil/marketplace-state.js';
 import { readPanel } from '../../scripts/bombadil/panel-state.js';
+import { readXhs } from '../../scripts/bombadil/xhs-state.js';
 
 async function mount(html, width) {
   const errors = [];
@@ -14,10 +16,16 @@ async function mount(html, width) {
     url: 'https://fixture.invalid/', runScripts: 'dangerously', pretendToBeVisual: true, virtualConsole,
     beforeParse(w) {
       w.navigator.sendBeacon = path => { visits.add(path.split('/').pop()); return true; };
-      Object.assign(w, { innerWidth: width, TextEncoder, TextDecoder, structuredClone, ReadableStream, Response });
+      Object.assign(w, {
+        innerWidth: width, TextEncoder, TextDecoder, structuredClone, ReadableStream, Response,
+        CompressionStream, DecompressionStream,
+      });
       w.HTMLElement.prototype.scrollIntoView = () => {};
       w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
-      w.HTMLDialogElement.prototype.close = function () { this.open = false; };
+      w.HTMLDialogElement.prototype.close = function () {
+        this.open = false;
+        this.dispatchEvent(new w.Event('close'));
+      };
     },
   });
   return { dom, document: dom.window.document, errors, visits };
@@ -284,3 +292,328 @@ try {
   await until(() => requiredVisits.graph.every(v => visits.has(v)), 'missing graph coverage: ' + [...visits]);
   console.log('Passed graph topic, source, domain, related-topic and empty-state checks.');
 } finally { dom.window.close(); }
+
+// P1 deterministic fixed regression 1: Xiaohongshu offline outreach (lead switch invalidation & zero real sends)
+{
+  const { document, dom, errors, visits } = await mount(await instrumentedFixture('xhs'), 400);
+  const state = () => readXhs({ document });
+  const check = (label) => {
+    const s = state();
+    for (const key of ['zeroRealSend', 'noStaleLeadCopyLeak', 'draftButtonMatchesSelection', 'sensitiveGuardAgrees', 'liveSendGuardAgrees']) {
+      assert.ok(s[key], label + ' / ' + key + ' ' + JSON.stringify(s));
+    }
+    assert.deepEqual(errors, []);
+    return s;
+  };
+  try {
+    await until(() => state().ready && document.querySelector('#workflow-shortcuts [data-workflow="xhs-lead-discovery"]'), 'boot xhs fixture');
+    document.querySelector('#workflow-shortcuts [data-workflow="xhs-lead-discovery"]').click();
+    await until(() => state().dialogOpen && state().leadsReady, 'open xhs lead dialog');
+    check('xhs opened');
+
+    field(document, 'xhs-channel', 'dm');
+    document.getElementById('xhs-lead-select-0').click();
+    document.getElementById('xhs-run-outreach').click();
+    await until(() => state().hasDraftButton && state().previewText.includes('LeadA专属理由') && state().previewText.includes('单次点击偏贵'), 'Lead A DM preview');
+    check('Lead A DM preview');
+
+    document.getElementById('xhs-fill-dm-draft').click();
+    await until(() => !state().hasDraftButton && state().previewText.includes('预填回执') && state().telemetry.draftPrefillCount === 1, 'Lead A draft prefilled');
+    check('Lead A draft prefilled');
+
+    // Switch Lead A -> Lead B: old prefill receipt, copy, follow-up, and reason must immediately vanish
+    document.getElementById('xhs-lead-select-0').click();
+    document.getElementById('xhs-lead-select-1').click();
+    assert.equal(state().previewVisible, false, 'Lead A preview must clear immediately on switching to Lead B');
+    assert.equal(state().previewText, '', 'Lead A preview text must be empty after switching to Lead B');
+    check('Lead B invalidated old Lead A receipt');
+
+    document.getElementById('xhs-run-outreach').click();
+    await until(() => state().hasDraftButton && state().previewText.includes('LeadB专属理由') && state().previewText.includes('逐项核对规格'), 'Lead B DM refreshed');
+    assert.equal(state().previewText.includes('LeadA专属理由'), false, 'Lead B preview must not contain Lead A reason');
+    check('Lead B DM refreshed');
+
+    // Custom edit for Lead A -> switch to Lead B -> old custom preview immediately invalidated
+    document.getElementById('xhs-lead-select-1').click();
+    document.getElementById('xhs-lead-select-0').click();
+    field(document, 'xhs-templates', 'LeadA定制演练文案：{nickname}，可以一起复盘广告投放吗？');
+    document.getElementById('xhs-run-outreach').click();
+    await until(() => state().previewVisible && state().previewText.includes('LeadA定制演练文案'), 'Lead A custom preview');
+    document.getElementById('xhs-lead-select-0').click();
+    document.getElementById('xhs-lead-select-1').click();
+    assert.equal(state().previewVisible, false, 'Custom Lead A preview must clear when switching to Lead B');
+    check('Lead A custom preview invalidated on switch');
+
+    // Sensitive word strictly blocks outreach
+    field(document, 'xhs-templates', '加微信私聊详情，发你报价单');
+    assert.equal(state().safetyError, true);
+    assert.equal(state().runDisabled, true);
+    check('Sensitive word blocked');
+
+    // Cooldown lead (Lead C) blocked without draft action
+    field(document, 'xhs-templates', '你好，看到你在关注这个话题。你最希望解决哪个具体问题？');
+    document.getElementById('xhs-lead-select-1').click();
+    document.getElementById('xhs-lead-select-2').click();
+    document.getElementById('xhs-run-outreach').click();
+    await until(() => state().previewVisible && state().previewText.includes('冷却') && !state().hasDraftButton, 'Lead C cooldown blocked');
+    check('Cooldown lead blocked');
+
+    // Live send toggle without explicit confirm blocks execution and resets cleanly
+    document.getElementById('xhs-lead-select-2').click();
+    document.getElementById('xhs-lead-select-0').click();
+    document.getElementById('xhs-real-send-toggle').click();
+    assert.equal(state().runDisabled, true, 'Live toggle without confirm must disable submit');
+    check('Live toggle guarded');
+    document.getElementById('xhs-real-send-toggle').click();
+    assert.equal(state().execModeDisabled, true);
+    assert.equal(state().execMode, 'prefill_only');
+    check('Live toggle reset');
+
+    await until(() => requiredVisits.xhs.every(v => visits.has(v)), 'missing xhs coverage: ' + [...visits]);
+    console.log('Passed P1 XHS offline lead-switch invalidation and zero-send rehearsal checks.');
+  } finally {
+    document.getElementById('xhs-lead-dialog')?.close();
+    dom.window.close();
+  }
+}
+
+// P1 deterministic fixed regression 2: TikTok / Shopee / Temu offline SKU binding, form restoration, duplicate-submit lock
+{
+  const { document, dom, errors, visits } = await mount(await instrumentedFixture('marketplace'), 400);
+  const state = () => readMarketplace({ document });
+  const check = (label) => {
+    const s = state();
+    for (const key of ['zeroExternalFetch', 'dialogAgrees', 'boundSkusValid', 'temuNotesIsolated', 'noDuplicateSubmits']) {
+      assert.ok(s[key], label + ' / ' + key + ' ' + JSON.stringify(s));
+    }
+    assert.deepEqual(errors, []);
+    return s;
+  };
+  const activate = id => document.dispatchEvent(new dom.window.CustomEvent('fixture-activate-tab', { detail: id }));
+  const openCatalogPlatform = (platformId, workflowId) => {
+    const dialog = document.getElementById('workflow-catalog-dialog');
+    if (!dialog.open) document.getElementById('btn-ptc-flow').click();
+    dialog.querySelector(`#workflow-platform button[data-platform="${platformId}"]`).click();
+    dialog.querySelector(`[data-workflow="${workflowId}"]`).click();
+  };
+  const pickTemuOption = async (containerId, label) => {
+    const container = document.getElementById(containerId);
+    container.querySelector('.temu-select-trigger').click();
+    await delay(20);
+    const opt = [...container.querySelectorAll('.temu-select-option')].find(btn => btn.textContent.trim() === label);
+    assert.ok(opt, `missing option ${label} in ${containerId}`);
+    opt.click();
+  };
+  try {
+    await until(() => state().ready, 'boot marketplace fixture');
+
+    // 1. Product Capture & Library SKU save
+    activate(20);
+    await until(() => document.querySelector('#workflow-shortcuts [data-workflow="product-capture"]'), 'Amazon shortcut');
+    document.querySelector('#workflow-shortcuts [data-workflow="product-capture"]').click();
+    await until(() => state().captureOpen && state().captureSummary.includes('SKU 2'), 'capture Amazon SKUs');
+    const saveBtn = document.getElementById('product-capture-save');
+    saveBtn.click();
+    saveBtn.click();
+    await until(() => state().captureStatus.includes('已保存到插件商品库') && state().telemetry.productSaveCount === 1, 'saved product once');
+    check('product library saved');
+    document.getElementById('product-capture-close').click();
+
+    // 2. Shopee valid SKU binding + rapid triple-click dedup
+    activate(19);
+    await until(() => state().fixtureTabId === 19, 'Shopee seller tab');
+    openCatalogPlatform('shopee', 'product-listing');
+    await until(() => state().ptcOpen, 'open Shopee listing dialog');
+    document.getElementById('ptc-load-directory').click();
+    await until(() => state().ptcJobsText.includes('Shopee Linen Shirt'), 'load valid Shopee dir');
+    field(document, 'ptc-batch-concurrency', '4');
+    const ptcStart = document.getElementById('ptc-batch-start');
+    ptcStart.click();
+    ptcStart.click();
+    ptcStart.click();
+    assert.equal(ptcStart.disabled, true, 'Shopee submit button must disable immediately on click');
+    await until(() => state().ptcStatus.includes('已创建 1/1') && state().telemetry.shopeeSubmitCount === 1, 'Shopee created strictly once');
+    assert.deepEqual(state().telemetry.boundSkus.shopee, ['Red M:SHP-RED-M:129:12', 'Blue L:SHP-BLUE-L:139:8']);
+    check('Shopee SKU bound and deduped');
+
+    // 3. Shopee bad SKU blocked
+    field(document, 'ptc-manual-directory', '/offline/shopee-bad-sku');
+    document.getElementById('ptc-load-manual-directory').click();
+    await until(() => state().ptcJobsText.includes('Shopee Bad SKU Shirt'), 'load bad Shopee SKU dir');
+    document.getElementById('ptc-batch-start').click();
+    await until(() => state().ptcJobsText.includes('未找到唯一匹配的 SKU 行') && state().telemetry.shopeeBlockedSkuCount >= 1, 'Shopee bad SKU blocked');
+    assert.equal(state().telemetry.shopeeSubmitCount, 1, 'Bad SKU must never increment Shopee submit count');
+    check('Shopee bad SKU blocked');
+
+    // 4. Shopee form restoration across close -> platform switch -> reopen
+    field(document, 'ptc-manual-directory', '/offline/shopee-restored');
+    field(document, 'ptc-batch-concurrency', '6');
+    document.getElementById('ptc-back').click();
+    document.querySelector('#workflow-platform button[data-platform="temu"]').click();
+    openCatalogPlatform('shopee', 'product-listing');
+    await until(() => state().ptcOpen && state().ptcManual === '/offline/shopee-restored' && state().ptcConcurrency === '6', 'Shopee form restored');
+    check('Shopee form restored');
+    document.getElementById('ptc-close').click();
+
+    // 5 & 6. Temu Listing multi-product notes isolation + form restoration
+    activate(21);
+    await until(() => state().fixtureTabId === 21, 'Temu seller tab');
+    openCatalogPlatform('temu', 'temu-product-listing');
+    await until(() => state().temuOpen, 'open Temu listing dialog');
+    document.querySelector('#temu-listing-dialog [data-action="choose"]').click();
+    await until(() => state().temuDirectorySummary.includes('3 件商品') && state().temuCategory.includes('运动杯'), 'load Temu multi dir');
+    field(document, 'temu-product-notes', 'SKU:BOTTLE-BLK-500 专属备注');
+    await pickTemuOption('temu-product-item', 'Temu Yoga Mat');
+    await until(() => state().temuProduct === 'Temu Yoga Mat' && state().temuNotes === '', 'Temu Product B clean notes');
+    check('Temu Product B isolated');
+    field(document, 'temu-product-notes', 'SKU:MAT-GRN-6MM 专属备注');
+    await pickTemuOption('temu-product-item', 'Temu Insulated Bottle');
+    await until(() => state().temuProduct === 'Temu Insulated Bottle' && state().temuNotes === 'SKU:BOTTLE-BLK-500 专属备注', 'Temu Product A notes restored');
+    await pickTemuOption('temu-listing-site', '加拿大站');
+    document.querySelector('#temu-listing-dialog [data-action="back"]').click();
+    document.querySelector('#workflow-platform button[data-platform="shopee"]').click();
+    openCatalogPlatform('temu', 'temu-product-listing');
+    await until(() => state().temuOpen && state().temuSite === '加拿大站' && state().temuNotes === 'SKU:BOTTLE-BLK-500 专属备注', 'Temu form restored');
+    check('Temu form restored');
+
+    // 7. Temu Listing valid SKU binding + rapid triple-click dedup
+    await until(() => state().temuCategory.includes('运动杯') && !state().temuRunDisabled, 'Temu ready to run');
+    const temuRun = document.querySelector('#temu-listing-dialog [data-action="run"]');
+    temuRun.click();
+    temuRun.click();
+    temuRun.click();
+    assert.equal(temuRun.disabled, true, 'Temu run button must disable immediately on click');
+    await until(() => !state().temuStopVisible && state().telemetry.temuSubmitCount === 1, 'Temu prefilled strictly once');
+    assert.equal(state().telemetry.boundSkus.temu.length, 2);
+    check('Temu SKU bound and deduped');
+
+    // 8. Temu Listing bad SKU blocked
+    await pickTemuOption('temu-product-item', 'Temu Bad SKU Mug');
+    await until(() => state().temuProduct === 'Temu Bad SKU Mug' && state().temuCategory.includes('运动杯') && !state().temuRunDisabled, 'Temu Bad SKU ready');
+    document.querySelector('#temu-listing-dialog [data-action="run"]').click();
+    await until(() => !state().temuStopVisible && state().telemetry.temuBlockedSkuCount >= 1 && state().temuIssuesText.includes('SKU'), 'Temu bad SKU blocked');
+    assert.equal(state().telemetry.temuSubmitCount, 1, 'Bad SKU must not increment Temu submit count');
+    check('Temu bad SKU blocked');
+    document.querySelector('#temu-listing-dialog [data-action="close"]').click();
+
+    // 9 & 10. Temu Hosted form restoration + rapid triple-click dedup
+    openCatalogPlatform('temu', 'temu-hosted');
+    await until(() => state().hostedOpen, 'open Temu hosted dialog');
+    const hostedForm = document.querySelector('#temu-hosted-dialog form');
+    const setHosted = (name, value) => {
+      const el = hostedForm.elements.namedItem(name);
+      el.value = value;
+      el.dispatchEvent(new dom.window.Event('input', { bubbles: true }));
+    };
+    setHosted('marginPct', '35');
+    setHosted('root', '/offline/hosted-restored');
+    setHosted('term-price', '99');
+    document.querySelector('#temu-hosted-dialog [data-action="back"]').click();
+    document.querySelector('#workflow-platform button[data-platform="tiktok-shop"]').click();
+    openCatalogPlatform('temu', 'temu-hosted');
+    await until(() => state().hostedOpen && state().hostedMargin === '35' && state().hostedRoot === '/offline/hosted-restored' && state().hostedPrice === '99', 'Temu hosted form restored');
+    check('Temu hosted form restored');
+    const hostedApproved = hostedForm.elements.namedItem('approved');
+    hostedApproved.checked = true;
+    hostedApproved.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    const hostedRunBtn = document.querySelector('#temu-hosted-dialog button[type="submit"][value="run"]');
+    hostedRunBtn.click();
+    hostedRunBtn.click();
+    hostedRunBtn.click();
+    assert.equal(hostedRunBtn.disabled, true, 'Temu hosted run button must disable immediately');
+    await until(() => state().telemetry.hostedRunCount === 1 && state().hostedDetail.includes('离线托管完成'), 'Temu hosted ran strictly once');
+    check('Temu hosted deduped');
+    document.querySelector('#temu-hosted-dialog [data-action="close"]').click();
+
+    // 11 & 12. TikTok MX SKU binding / switch / bad SKU blocked / dedup submit + MX approval cancel dedup
+    activate(24);
+    await until(() => document.querySelector('#workflow-shortcuts [data-workflow="tiktok-mx-draft"]'), 'TikTok MX seller shortcut');
+    document.querySelector('#workflow-shortcuts [data-workflow="tiktok-mx-draft"]').click();
+    await until(() => state().composerValue.startsWith('使用「TikTok 墨西哥商品草稿」'), 'TikTok MX prefilled without auto-send');
+    field(document, 'input', '使用「TikTok 墨西哥商品草稿」 [TIKTOK-MX:VALID-A]');
+    document.getElementById('btn-send').click();
+    await until(() => state().msgsText.includes('[TIKTOK-MX:BOUND:A]') && !state().sendIsStop, 'TikTok MX Product A SKU bound');
+    assert.equal(state().telemetry.boundSkus.tiktok.length, 2);
+
+    field(document, 'input', '使用「TikTok 墨西哥商品草稿」 [TIKTOK-MX:VALID-B]');
+    document.getElementById('btn-send').click();
+    await until(() => state().msgsText.includes('[TIKTOK-MX:BOUND:B]') && !state().sendIsStop, 'TikTok MX Product B SKU bound');
+    assert.deepEqual(state().telemetry.boundSkus.tiktok, ['JP-B1:Negro / 500ml:299:14']);
+
+    field(document, 'input', '使用「TikTok 墨西哥商品草稿」 [TIKTOK-MX:BAD-SKU]');
+    document.getElementById('btn-send').click();
+    await until(() => state().msgsText.includes('[TIKTOK-MX:SKU-BLOCKED]') && !state().sendIsStop && state().telemetry.tiktokBlockedSkuCount >= 1, 'TikTok MX bad SKU blocked');
+    assert.equal(state().telemetry.tiktokSubmitCount, 0);
+
+    field(document, 'input', '使用「TikTok 墨西哥商品草稿」 [TIKTOK-MX:SUBMIT:draft-01]');
+    document.getElementById('btn-send').click();
+    await until(() => state().msgsText.includes('[TIKTOK-MX:SUBMITTED:draft-01]') && !state().sendIsStop, 'TikTok MX draft submitted once');
+    field(document, 'input', '使用「TikTok 墨西哥商品草稿」 [TIKTOK-MX:SUBMIT:draft-01]');
+    document.getElementById('btn-send').click();
+    await until(() => state().msgsText.includes('[TIKTOK-MX:DEDUP:draft-01]') && !state().sendIsStop, 'TikTok MX duplicate submit blocked');
+    assert.equal(state().telemetry.tiktokSubmitCount, 1);
+
+    document.getElementById('btn-settings').click();
+    document.getElementById('settings-tab-advanced').click();
+    document.querySelector('#settings-group-mx-approval > summary').click();
+    await until(() => document.querySelector('#mx-approval-pending button'), 'MX approval watch loaded');
+    const stopWatchBtn = document.querySelector('#mx-approval-pending button');
+    stopWatchBtn.click();
+    stopWatchBtn.click();
+    stopWatchBtn.click();
+    await until(() => state().mxPendingCount === 0 && state().telemetry.mxApprovalCancelCount === 1, 'MX approval cancelled strictly once');
+    check('TikTok MX deduped');
+
+    await until(() => requiredVisits.marketplace.every(v => visits.has(v)), 'missing marketplace coverage: ' + [...visits]);
+
+    // Verify localStorage draft persistence survives a fresh sidepanel mount (reload recovery)
+    const persistedShopee = dom.window.localStorage.getItem('pagelens.shopee.listingDraft.v1');
+    const persistedTemuSite = dom.window.localStorage.getItem('pagelens.temu.listingSite');
+    const persistedTemuDraft = dom.window.localStorage.getItem('pagelens.temu.listingDraft.v1');
+    assert.ok(persistedShopee && persistedTemuSite === '加拿大站' && persistedTemuDraft, 'drafts persisted to localStorage');
+    const reloadDom = new JSDOM(await instrumentedFixture('marketplace'), {
+      url: 'https://fixture.invalid/', runScripts: 'dangerously', pretendToBeVisual: true,
+      beforeParse(w) {
+        w.navigator.sendBeacon = () => true;
+        Object.assign(w, {
+          innerWidth: 400, TextEncoder, TextDecoder, structuredClone, ReadableStream, Response,
+          CompressionStream, DecompressionStream,
+        });
+        w.HTMLElement.prototype.scrollIntoView = () => {};
+        w.HTMLDialogElement.prototype.showModal = function () { this.open = true; };
+        w.HTMLDialogElement.prototype.close = function () { this.open = false; this.dispatchEvent(new w.Event('close')); };
+        w.localStorage.setItem('pagelens.shopee.listingDraft.v1', persistedShopee);
+        w.localStorage.setItem('pagelens.temu.listingSite', persistedTemuSite);
+        w.localStorage.setItem('pagelens.temu.listingDraft.v1', persistedTemuDraft);
+      },
+    });
+    try {
+      const rdoc = reloadDom.window.document;
+      await until(() => readMarketplace({ document: rdoc }).ready, 'boot reloaded marketplace panel');
+      rdoc.getElementById('btn-ptc-flow').click();
+      rdoc.querySelector('#workflow-platform button[data-platform="shopee"]').click();
+      rdoc.querySelector('#workflow-catalog-dialog [data-workflow="product-listing"]').click();
+      await until(() => rdoc.getElementById('ptc-flow-dialog')?.open, 'reloaded Shopee dialog');
+      assert.equal(rdoc.getElementById('ptc-manual-directory').value, '/offline/shopee-restored');
+      assert.equal(rdoc.getElementById('ptc-batch-concurrency').value, '6');
+      rdoc.getElementById('ptc-back').click();
+      rdoc.querySelector('#workflow-platform button[data-platform="temu"]').click();
+      rdoc.querySelector('#workflow-catalog-dialog [data-workflow="temu-product-listing"]').click();
+      await until(() => rdoc.getElementById('temu-listing-dialog')?.open, 'reloaded Temu dialog');
+      assert.equal(rdoc.getElementById('temu-listing-site-value').textContent, '加拿大站');
+      rdoc.querySelector('#temu-listing-dialog [data-action="choose"]').click();
+      await until(() => rdoc.getElementById('temu-product-notes').value === 'SKU:BOTTLE-BLK-500 专属备注', 'reloaded Temu Product A notes');
+    } finally {
+      reloadDom.window.document.getElementById('temu-listing-dialog')?.close();
+      reloadDom.window.document.getElementById('ptc-flow-dialog')?.close();
+      reloadDom.window.close();
+    }
+
+    console.log('Passed P1 marketplace offline SKU binding, form restoration, reload persistence, and duplicate-submit prevention checks.');
+  } finally {
+    document.getElementById('temu-hosted-dialog')?.close();
+    document.getElementById('temu-listing-dialog')?.close();
+    document.getElementById('ptc-flow-dialog')?.close();
+    dom.window.close();
+  }
+}

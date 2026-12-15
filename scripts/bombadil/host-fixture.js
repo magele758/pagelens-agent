@@ -1,22 +1,47 @@
 import { activeEpochStorageKey, activeWindowStorageKey, INDEX_KEY, itemKey, normalizeSession, PROCESS_EPOCH_KEY, toSummary } from '../../extension/lib/sessions.js';
 import { CLIPPINGS_STORAGE_KEY } from '../../extension/lib/clippings.js';
+import {
+  createMarketplaceController,
+  createMarketplaceSeed,
+  createXhsController,
+  handleXhsDmModelCompletion,
+  installOfflineIdbShim,
+  serveOfflineTemuTaxonomy,
+  XHS_LAST_REPORT_KEY,
+  XHS_MARKETING_GOAL_KEY,
+  XHS_OUTREACH_LEDGER_KEY,
+} from './offline-marketplace-fixture.js';
+
+const scenario = document.documentElement?.dataset?.bombadilScenario || 'panel';
+const isXhsScenario = scenario === 'xhs';
+const isMarketplaceScenario = scenario === 'marketplace';
 
 const tabs = ['video', 'article'].map((kind, i) => ({
-  id: 17 + i, windowId: 1, title: 'Fixture ' + kind, url: 'https://fixture.invalid/' + kind,
+  id: 17 + i, windowId: 1, title: 'Fixture ' + kind, url: 'https://fixture.invalid/' + kind, status: 'complete',
 }));
 tabs.push(
-  { id: 19, windowId: 1, title: 'Fixture Shopee seller', url: 'https://seller.shopee.cn/portal/marketing?cnsc_shop_id=42' },
-  { id: 20, windowId: 1, title: 'Fixture Amazon product', url: 'https://www.amazon.com/dp/B07MW4YRY9' },
-  { id: 21, windowId: 1, title: 'Fixture Temu seller', url: 'https://agentseller.temu.com/' },
-  { id: 22, windowId: 1, title: 'Fixture Temu product', url: 'https://www.temu.com/ca/example-g-607461633310534.html' },
+  { id: 19, windowId: 1, title: 'Fixture Shopee seller', url: 'https://seller.shopee.cn/portal/marketing?cnsc_shop_id=42', status: 'complete' },
+  { id: 20, windowId: 1, title: 'Fixture Amazon product', url: 'https://www.amazon.com/dp/B07MW4YRY9', status: 'complete' },
+  { id: 21, windowId: 1, title: 'Fixture Temu seller', url: isMarketplaceScenario ? 'https://agentseller.temu.com/goods/list' : 'https://agentseller.temu.com/', status: 'complete' },
+  { id: 22, windowId: 1, title: 'Fixture Temu product', url: 'https://www.temu.com/ca/example-g-607461633310534.html', status: 'complete' },
+  { id: 23, windowId: 1, title: 'Fixture 小红书发现页', url: 'https://www.xiaohongshu.com/explore', status: 'complete' },
+  { id: 24, windowId: 1, title: 'Fixture TikTok MX seller', url: 'https://seller.tiktokshopglobalselling.com/product/manage', status: 'complete' },
 );
 const disposableTabs = new Map();
 let nextHitlTabId = 9000;
+let nextVirtualTabId = 7000;
 const hitlRequests = new Map();
 const pendingAlphaHitlWaiters = new Set();
 
-let tab = tabs[0];
-let tabAddressGranted = false;
+let tab = isXhsScenario
+  ? tabs.find(t => t.id === 23)
+  : isMarketplaceScenario
+    ? tabs.find(t => t.id === 19)
+    : tabs[0];
+let anchorTab = tab;
+let tabAddressGranted = isXhsScenario || isMarketplaceScenario;
+let xhsCtrl = null;
+let marketplaceCtrl = null;
 
 function syncFixtureDataset() {
   const root = document.documentElement;
@@ -24,11 +49,14 @@ function syncFixtureDataset() {
   root.dataset.fixtureTabId = String(tab.id);
   root.dataset.fixtureTabAddressGranted = tabAddressGranted ? '1' : '0';
   root.dataset.fixtureHitl = JSON.stringify([...hitlRequests.values()]);
+  if (xhsCtrl) root.dataset.fixtureXhs = JSON.stringify(xhsCtrl.telemetry);
+  if (marketplaceCtrl) root.dataset.fixtureMarketplace = JSON.stringify(marketplaceCtrl.telemetry);
 }
 
-function tabMetadata() {
-  if (tab.id !== 22 || tabAddressGranted) return tab;
-  return { id: tab.id, windowId: tab.windowId };
+function tabMetadata(entry = tab) {
+  const active = entry.id === tab.id;
+  if (entry.id !== 22 || tabAddressGranted) return { ...entry, active };
+  return { id: entry.id, windowId: entry.windowId, active };
 }
 
 const activations = new Set();
@@ -36,6 +64,7 @@ document.addEventListener('fixture-activate-tab', event => {
   const next = tabs.find(t => t.id === event.detail);
   if (!next || next === tab) return;
   tab = next;
+  anchorTab = next;
   syncFixtureDataset();
   for (const listen of activations) listen({ tabId: tab.id, windowId: 1 });
 });
@@ -55,6 +84,9 @@ const clips = [
 ].map(({ topics, domains, ...clip }) => ({ ...clip, topicIndex: { version: 1, topics, domains }, note: clip.title }));
 
 const listeners = new Set();
+function notifyStorageChanged(changes, area = 'local') {
+  for (const listener of listeners) listener(changes, area);
+}
 function storageArea(area, data) {
   return {
     async get(keys) {
@@ -64,22 +96,53 @@ function storageArea(area, data) {
     async set(values) {
       const changes = {};
       for (const [key, value] of Object.entries(values)) {
+        if (area === 'local' && xhsCtrl) {
+          if (key === XHS_OUTREACH_LEDGER_KEY) {
+            xhsCtrl.telemetry.ledgerWriteCount += 1;
+            syncFixtureDataset();
+          }
+          if (key === XHS_LAST_REPORT_KEY && Array.isArray(value?.leads) &&
+              value.leads.some(lead => Array.isArray(lead?.crmPendingOutcomes) && lead.crmPendingOutcomes.length)) {
+            xhsCtrl.telemetry.crmOutcomeWriteCount += 1;
+            syncFixtureDataset();
+          }
+        }
         changes[key] = { oldValue: data[key], newValue: value };
         data[key] = JSON.parse(JSON.stringify(value));
       }
-      for (const listener of listeners) listener(changes, area);
+      notifyStorageChanged(changes, area);
     },
     async remove(keys) { for (const key of [].concat(keys)) delete data[key]; },
   };
 }
 
 const local = {
-  settings: { text: { baseUrl: 'https://model.invalid', model: 'fixture', apiKey: 'fixture' } },
+  settings: {
+    text: { baseUrl: 'https://model.invalid', model: 'fixture', apiKey: 'fixture' },
+    ...(isMarketplaceScenario ? { skillsEnabled: true } : {}),
+  },
   [INDEX_KEY]: sessions.map(toSummary), [activeWindowStorageKey(1)]: 'Alpha', [activeEpochStorageKey(1)]: 'fixture-process',
   [CLIPPINGS_STORAGE_KEY]: clips, ...Object.fromEntries(sessions.map(s => [itemKey(s.id), s])),
 };
+if (isXhsScenario) {
+  xhsCtrl = createXhsController(syncFixtureDataset);
+  local[XHS_LAST_REPORT_KEY] = structuredClone(xhsCtrl.xhsSeed.report);
+  local[XHS_OUTREACH_LEDGER_KEY] = structuredClone(xhsCtrl.xhsSeed.ledger);
+  local[XHS_MARKETING_GOAL_KEY] = xhsCtrl.xhsSeed.goal;
+}
+if (isMarketplaceScenario) {
+  Object.assign(local, createMarketplaceSeed());
+  marketplaceCtrl = createMarketplaceController({ local, syncDataset: syncFixtureDataset, notifyStorageChanged });
+  installOfflineIdbShim(key => {
+    if (String(key || '').startsWith('captured-product:')) {
+      marketplaceCtrl.telemetry.productSaveCount += 1;
+      syncFixtureDataset();
+    }
+  });
+}
 const event = { addListener() {}, removeListener() {} };
 const runtimeListeners = new Set();
+const tabUpdatedListeners = new Set();
 document.addEventListener('fixture-runtime-message', ({ detail }) => {
   for (const listener of runtimeListeners) listener(detail.message, { id: 'fixture' }, detail.respond);
 });
@@ -87,34 +150,102 @@ document.addEventListener('fixture-runtime-message', ({ detail }) => {
 Object.assign(globalThis.chrome ??= {}, {
   storage: { local: storageArea('local', local), session: storageArea('session', { [PROCESS_EPOCH_KEY]: 'fixture-process' }),
     onChanged: { addListener(fn) { listeners.add(fn); }, removeListener(fn) { listeners.delete(fn); } } },
-  windows: { getCurrent: async () => ({ id: 1 }), getAll: async () => [{ id: 1 }], onCreated: event, onRemoved: event },
+  windows: {
+    getCurrent: async () => ({ id: 1 }),
+    getAll: async () => [{ id: 1 }],
+    update: async () => ({ id: 1, focused: true }),
+    onCreated: event,
+    onRemoved: event,
+    onFocusChanged: event,
+  },
   tabs: {
-    get: async id => tabs.find(t => t.id === id) || disposableTabs.get(id),
-    query: async () => [tabMetadata()],
+    get: async id => {
+      const found = tabs.find(t => t.id === id) || disposableTabs.get(id);
+      return found ? tabMetadata(found) : undefined;
+    },
+    query: async query => {
+      if ((isXhsScenario || isMarketplaceScenario) && query && !query.active && Number.isInteger(query.windowId)) {
+        return [...tabs, ...disposableTabs.values()]
+          .filter(t => t.windowId === query.windowId)
+          .map(t => tabMetadata(t));
+      }
+      return [tabMetadata()];
+    },
+    ...((isXhsScenario || isMarketplaceScenario) ? {
+      create: async ({ url, windowId = 1, active = true } = {}) => {
+        const id = ++nextVirtualTabId;
+        const created = {
+          id,
+          windowId,
+          url: url || 'about:blank',
+          title: 'Fixture virtual tab',
+          status: 'complete',
+          documentId: `vdoc-${id}`,
+        };
+        disposableTabs.set(id, created);
+        if (active) {
+          tab = created;
+          syncFixtureDataset();
+        }
+        return tabMetadata(created);
+      },
+      update: async (id, patch = {}) => {
+        const target = tabs.find(t => t.id === id) || disposableTabs.get(id);
+        if (!target) throw new Error('No tab with id: ' + id);
+        if (patch.url) {
+          target.url = patch.url;
+          target.documentId = `vdoc-${id}-${Date.now()}`;
+        }
+        if (patch.active) {
+          tab = target;
+          syncFixtureDataset();
+        }
+        return tabMetadata(target);
+      },
+    } : {}),
     remove: async id => {
-      const req = hitlRequests.get(Number(id));
+      const targetId = Number(id);
+      const req = hitlRequests.get(targetId);
       if (req) {
         req.execCount += 1;
         syncFixtureDataset();
       }
-      disposableTabs.delete(Number(id));
+      disposableTabs.delete(targetId);
+      if (tab?.id === targetId) {
+        tab = anchorTab || tabs[0];
+        syncFixtureDataset();
+        for (const listen of activations) listen({ tabId: tab.id, windowId: tab.windowId });
+      }
     },
     onActivated: { addListener(fn) { activations.add(fn); } },
-    onUpdated: event,
+    onUpdated: { addListener(fn) { tabUpdatedListeners.add(fn); }, removeListener(fn) { tabUpdatedListeners.delete(fn); } },
   },
   permissions: {
-    contains: async query => !query?.permissions?.includes('tabs') || tabAddressGranted,
+    contains: async query => {
+      if (isXhsScenario || isMarketplaceScenario) return true;
+      return !query?.permissions?.includes('tabs') || tabAddressGranted;
+    },
     request: async query => {
+      if (isXhsScenario || isMarketplaceScenario) return true;
       if (JSON.stringify(query) !== '{"permissions":["tabs"]}') return false;
       tabAddressGranted = true;
       syncFixtureDataset();
       return true;
     },
   },
-  scripting: { executeScript: async ({ target }) => {
+  scripting: { executeScript: async ({ target, func, args }) => {
     const source = tabs.find(t => t.id === target.tabId) || disposableTabs.get(target.tabId);
-    return [{ result: { ...source, video: source === tabs[0] ? { duration: 120, currentTime: 0 } : null,
-      videoIsPrimary: source === tabs[0] } }];
+    if (xhsCtrl) {
+      const xhsReply = xhsCtrl.executeScript({ tab: source, func, args });
+      if (xhsReply) return xhsReply;
+    }
+    if (marketplaceCtrl) {
+      const marketReply = await marketplaceCtrl.executeScript({ tab: source, func, args });
+      if (marketReply) return marketReply;
+    }
+    return [{ frameId: 0, documentId: source?.documentId || `doc-${target.tabId}`,
+      result: { ...source, video: source === tabs[0] ? { duration: 120, currentTime: 0 } : null,
+        videoIsPrimary: source === tabs[0] } }];
   } },
   runtime: { id: 'fixture',
     onMessage: { addListener(fn) { runtimeListeners.add(fn); }, removeListener(fn) { runtimeListeners.delete(fn); } },
@@ -122,8 +253,14 @@ Object.assign(globalThis.chrome ??= {}, {
       const clean = String(path || '').replace(/^\/+/, '');
       return globalThis.location?.hostname === '127.0.0.1' ? '/ext/' + clean : 'https://extension.invalid/' + clean;
     },
-    getManifest: () => ({ optional_permissions: ['tabs'] }),
-    sendMessage: async () => ({ ok: false, error: 'Service unavailable in fixture' }) },
+    getManifest: () => ({ optional_permissions: ['tabs', 'nativeMessaging'] }),
+    sendMessage: async message => {
+      if (marketplaceCtrl) {
+        const reply = await marketplaceCtrl.handleRuntimeMessage(message);
+        if (reply != null) return reply;
+      }
+      return { ok: false, error: 'Service unavailable in fixture' };
+    } },
 });
 
 const encoder = new TextEncoder();
@@ -285,10 +422,27 @@ function parseTabIdFromTurn(toolMsg, assistantToolMsg) {
   return match ? Number(match[1]) : null;
 }
 
-// Offline-only model endpoint mock for parallel streaming & HITL verification; all other origins stay blocked.
+// Offline-only model & built-in taxonomy mock; all other origins stay strictly blocked.
 globalThis.fetch = async (url, options = {}) => {
   const target = String(url || '');
+  if (isMarketplaceScenario) {
+    const taxonomyResponse = serveOfflineTemuTaxonomy(target);
+    if (taxonomyResponse) return taxonomyResponse;
+  }
   if (!target.startsWith('https://model.invalid/')) {
+    const isExtensionAsset = target.startsWith('https://extension.invalid/') ||
+      target.startsWith('/ext/') ||
+      /^https?:\/\/127\.0\.0\.1:\d+\/ext\//.test(target);
+    if (!isExtensionAsset) {
+      if (xhsCtrl) {
+        xhsCtrl.telemetry.externalFetchCount += 1;
+        syncFixtureDataset();
+      }
+      if (marketplaceCtrl) {
+        marketplaceCtrl.telemetry.externalFetchCount += 1;
+        syncFixtureDataset();
+      }
+    }
     throw new Error('Offline UI fixture');
   }
   let body = {};
@@ -299,6 +453,13 @@ globalThis.fetch = async (url, options = {}) => {
   }
   const messages = Array.isArray(body.messages) ? body.messages : [];
   const sysText = extractText(messages[0]?.content);
+  const { userText, toolMsg, assistantToolMsg } = findLastTurnContext(messages);
+
+  // Offline XHS single-lead DM suggestion completion (non-streaming JSON)
+  if (!body.stream && isXhsScenario) {
+    const dmResponse = handleXhsDmModelCompletion(sysText, userText);
+    if (dmResponse) return dmResponse;
+  }
 
   // Guardrail security audit call (non-streaming JSON completion)
   if (!body.stream || sysText.includes('AI Security Guardrail')) {
@@ -321,7 +482,27 @@ globalThis.fetch = async (url, options = {}) => {
     };
   }
 
-  const { userText, toolMsg, assistantToolMsg } = findLastTurnContext(messages);
+  // Offline TikTok MX commerce & locked submission verification: [TIKTOK-MX:VALID-A|VALID-B|BAD-SKU|SUBMIT:<id>]
+  const tiktokMatch = isMarketplaceScenario && userText.match(/\[TIKTOK-MX:([A-Za-z0-9:_-]+)\]/);
+  if (tiktokMatch && marketplaceCtrl) {
+    const outcome = marketplaceCtrl.runTiktokMxOffline(tiktokMatch[1]);
+    return createAbortableSse(options.signal, api => {
+      if (outcome.delayed) {
+        api.after(15, () => {
+          api.push({ choices: [{ delta: { content: '[TIKTOK-MX:PROCESSING] 正在核对墨西哥草稿 SKU 并提交… ' }, finish_reason: null }] });
+        });
+        api.after(160, () => {
+          api.push({ choices: [{ delta: { content: outcome.commit() }, finish_reason: 'stop' }] });
+          api.close();
+        });
+      } else {
+        api.after(15, () => {
+          api.push({ choices: [{ delta: { content: outcome.reply }, finish_reason: 'stop' }] });
+          api.close();
+        });
+      }
+    });
+  }
 
   // 1. Offline HITL privileged tool flow: [HITL:Alpha] / [HITL:Beta]
   const hitlMatch = userText.match(/\[HITL:([A-Za-z0-9_-]+)\]/);
