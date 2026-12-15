@@ -13,6 +13,7 @@ import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCO
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
+const SAVED_WORKBENCHES = 'pl.crossBorderWorker.savedWorkbenches';
 const JOURNAL = 'pl.crossBorderWorker.journal';
 const STATUS = 'pl.crossBorderWorker.status';
 const tokenFormat = /^[A-Za-z0-9._~-]{24,700}$/u;
@@ -102,6 +103,11 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
       signal: signal ? AbortSignal.any([deadline, signal]) : deadline,
     }, { workbenchUrl, timeout, ...(source && { source }) });
     if (!response.ok) {
+      if (route === 'pair' && response.status === 409) {
+        const failure = await response.json().catch(() => null);
+        if (failure?.error === '当前账号已达到插件设备数上限。')
+          throw platformAccountError('platform-account-device-limit');
+      }
       let message = '任务服务请求失败（HTTP ' + response.status + '）。';
       const inventoryUpload = route === 'inventory-snapshot';
       if ((gatewaySession && response.status === 401) || inventoryUpload) {
@@ -353,7 +359,7 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     try {
       await running;
       if (disconnect) {
-        await storage.remove([CONFIG, JOURNAL, STATUS]);
+        await storage.remove([CONFIG, JOURNAL, STATUS, SAVED_WORKBENCHES]);
         await clearAlarm();
         connected = false;
         return { paired: false };
@@ -438,17 +444,51 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     return promise;
   }
 
+  // Only the active CONFIG polls for tasks. Saved devices are candidates, never
+  // proof of identity. Verify each token on its original gateway before reuse.
+  async function resumeWorkbench(saved, connection, sender, scope, previous) {
+    for (const row of saved) {
+      const config = row?.config;
+      if (config?.workbenchTransport !== 'content-script' || config.base !== connection.base ||
+          config.workbenchUrl !== connection.workbenchUrl || sameConnection(config, previous) ||
+          !config.deviceId || !tokenFormat.test(config.token || '') ||
+          (row.scope && !matchesPlatformAccountScope(row.scope, scope))) continue;
+      try {
+        if (matchesPlatformAccountScope(await pairedScope(config, sender), scope)) return config;
+      } catch (error) {
+        if (error?.code !== 'platform-account-pairing') throw error;
+      }
+    }
+  }
+
+  async function pairWorkbench(sender, browserScope, connection) {
+    const { userId, tenantId, identify } = browserScope;
+    const { code, workerUrl } = await post(connection, 'workbench-pair', { userId, tenantId, identify },
+      { timeout: 18000, source: sender });
+    if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,160}$/u.test(code)) throw platformAccountError('platform-account-pairing');
+    await requireWorkbenchScope(sender, browserScope);
+    const name = '本机 Chrome';
+    const { token, deviceId } = await post(connection, 'pair', { code, deviceName: name }, { source: sender });
+    if (!tokenFormat.test(token || '') || typeof deviceId !== 'string' || !deviceId)
+      throw platformAccountError('platform-account-pairing');
+    const loopbackMediaBase = loopbackMediaWorkerBase(workerUrl, sender.page.origin);
+    const config = { ...connection, name, deviceId, token, mediaOrigins: [], ...(loopbackMediaBase && { loopbackMediaBase }) };
+    if (!matchesPlatformAccountScope(await pairedScope(config, sender), browserScope))
+      throw platformAccountError('platform-account-identity');
+    return config;
+  }
+
   async function connectWorkbench(sender, automatic = false) {
     if (!contentWorkbench) throw platformAccountError('platform-account-unavailable');
     const browserScope = await requireWorkbenchScope(sender);
     const state = await current();
     const previous = state[CONFIG];
+    let previousScope;
     if (previous) {
       if (automatic) {
         checkPlatformAccountPairing(previous, sender.page);
         if (previous.workbenchTransport !== 'content-script') return;
       }
-      let previousScope;
       try {
         checkPlatformAccountPairing(previous, sender.page);
         previousScope = await pairedScope(previous, sender);
@@ -464,7 +504,8 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
         return accountOverview(await requireConnection(previous), sender, browserScope);
       }
     }
-    if (automatic && state[JOURNAL]) throw platformAccountError('platform-account-busy');
+    if (state[JOURNAL] && (automatic || state[JOURNAL].deviceId === previous?.deviceId))
+      throw platformAccountError('platform-account-busy');
     if (pairing || running && !receiving || temuLogin.isSwitching())
       throw platformAccountError('platform-account-busy');
     pairing = true;
@@ -473,28 +514,30 @@ export function createCrossBorderWorker({ storage, fetcher = fetch, execute, set
     try {
       await running;
       await requireConnection(previous);
+      if (previous && (await current())[JOURNAL]?.deviceId === previous.deviceId)
+        throw platformAccountError('platform-account-busy');
       await requireWorkbenchScope(sender, browserScope);
       await contentWorkbench.register(sender);
-      const { origin } = sender.page;
       const connection = contentConnection(sender.page);
-      const { userId, tenantId, identify } = browserScope;
-      const { code, workerUrl } = await post(connection, 'workbench-pair', { userId, tenantId, identify },
-        { timeout: 18000, source: sender });
-      if (typeof code !== 'string' || !/^[A-Za-z0-9_-]{5,160}$/u.test(code)) throw platformAccountError('platform-account-pairing');
+      const stored = (await storage.get(SAVED_WORKBENCHES))[SAVED_WORKBENCHES];
+      const saved = Array.isArray(stored) ? stored : [];
+      const restored = await resumeWorkbench(saved, connection, sender, browserScope, previous);
+      const config = restored || await pairWorkbench(sender, browserScope, connection);
       await requireWorkbenchScope(sender, browserScope);
-      const name = '本机 Chrome';
-      const { token, deviceId } = await post(connection, 'pair', { code, deviceName: name }, { source: sender });
-      if (!tokenFormat.test(token || '') || typeof deviceId !== 'string' || !deviceId)
-        throw platformAccountError('platform-account-pairing');
-      const loopbackMediaBase = loopbackMediaWorkerBase(workerUrl, origin);
-      const config = { ...connection, name, deviceId, token, mediaOrigins: [], ...(loopbackMediaBase && { loopbackMediaBase }) };
-      if (!matchesPlatformAccountScope(await pairedScope(config, sender), browserScope))
-        throw platformAccountError('platform-account-identity');
+      // Migrate an existing pre-upgrade connection even when its tab is closed.
+      if (previous?.workbenchTransport === 'content-script' &&
+          (previous.base !== connection.base || previousScope) &&
+          !saved.some(row => sameConnection(row?.config, previous)))
+        saved.unshift({ config: previous, scope: previousScope });
+      const others = saved.filter(row => row?.config && !sameConnection(row.config, config) &&
+        !(row.config.base === config.base && matchesPlatformAccountScope(row.scope, browserScope)));
+      // Save a verified device even if loading the local account directory fails.
+      await storage.set({ [SAVED_WORKBENCHES]: [{ config, scope: browserScope }, ...others].slice(0, 12) });
       const overview = await accountOverview(config, sender, browserScope);
       await setAlarm();
       await requireConnection(previous);
       await requireWorkbenchScope(sender, browserScope);
-      await storage.set({ [CONFIG]: config, [JOURNAL]: null, [STATUS]: { deviceName: name, status: 'paired' } });
+      await storage.set({ [CONFIG]: config, [JOURNAL]: null, [STATUS]: { deviceName: config.name, status: 'paired' } });
       return overview;
     } finally {
       pairing = false;
