@@ -231,12 +231,24 @@ test("rejects invalid UTF-8 and an unmasked client frame", testOptions, async (t
 test("disconnects a peer that trickles an incomplete frame", testOptions, async (t) => {
   const { url } = await createFixture(t, { acceptOptions: { frameTimeoutMs: 75 } });
   const socket = await openRawSocket(url);
-  const closed = nextEvent(socket, "close");
+  socket.on("error", (err) => {
+    if (err?.code !== "ECONNRESET" && err?.code !== "EPIPE") throw err;
+  });
+  const closed = new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("timed out waiting for close")), 3_000);
+    socket.once("close", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
   socket.resume();
   socket.write(Buffer.from([0x81, 0xfe, 0xff, 0xff, 0x12, 0x34, 0x56, 0x78]));
-  const trickle = setInterval(() => socket.write(Buffer.from([0])), 10);
+  const trickle = setInterval(() => {
+    if (!socket.destroyed && socket.writable) socket.write(Buffer.from([0]));
+  }, 10);
   t.after(() => clearInterval(trickle));
   await closed;
+  clearInterval(trickle);
 });
 
 test("disconnects a peer that leaves a fragmented message open", testOptions, async (t) => {
