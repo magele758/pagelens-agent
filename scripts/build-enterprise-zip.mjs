@@ -15,6 +15,11 @@ import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateRawSync } from "node:zlib";
 import { FLOW_SCHEMA_VERSION_MAX } from "../extension/lib/flow-release/contract.js";
+import {
+  ENTERPRISE_ELEVATED_PERMISSIONS,
+  hostPatternFromUrl,
+  mergeHostPermissions,
+} from "../extension/lib/workflow-host-permissions.js";
 
 const SAFE_EXTENSION_PAGES_CSP = "script-src 'self'; object-src 'self'";
 const SCRIPT_DIRECTIVES = new Set(["script-src", "script-src-elem", "script-src-attr", "default-src"]);
@@ -158,47 +163,21 @@ function ensureEnterpriseCsp(manifest) {
 }
 
 function gatewayHostPermission(baseUrl) {
-  // Chrome 的 host_permissions 不能带端口。origin 会写成 :21006，扩展会直接拒绝加载。
-  // protocol//hostname/* 匹配该主机上的所有端口。
-  const raw = String(baseUrl ?? "").trim();
-  if (!raw) return "";
-  let url;
-  try {
-    url = new URL(raw);
-  } catch {
-    return "";
-  }
-  if (url.protocol !== "http:" && url.protocol !== "https:") return "";
-  const hostname = String(url.hostname || "");
-  if (!hostname || hostname === "*") return "";
-  const host = hostname.includes(":") ? `[${hostname}]` : hostname;
-  return `${url.protocol}//${host}/*`;
+  const pattern = hostPatternFromUrl(baseUrl);
+  return /^https?:\/\//.test(pattern ?? "") ? pattern : null;
 }
 
 function mergeGatewayHostPermission(manifest, baseUrl) {
   const pattern = gatewayHostPermission(baseUrl);
-  if (!pattern || pattern === "<all_urls>") return;
+  if (!pattern) return;
   const current = manifest.host_permissions;
-  if (current == null) {
-    manifest.host_permissions = [pattern];
-    return;
-  }
-  if (!Array.isArray(current)) fail("host_permissions 必须是字符串数组");
-  const merged = [];
-  const seen = new Set();
-  for (const item of current) {
-    const value = String(item);
-    if (seen.has(value)) continue;
-    seen.add(value);
-    merged.push(value);
-  }
-  if (!seen.has(pattern)) merged.push(pattern);
-  manifest.host_permissions = merged;
+  if (current != null && !Array.isArray(current)) fail("host_permissions 必须是字符串数组");
+  manifest.host_permissions = mergeHostPermissions([current, [pattern]]);
 }
 
 function mergeGatewayWorkbenchPattern(manifest, baseUrl) {
   const hostPattern = gatewayHostPermission(baseUrl);
-  if (!hostPattern || hostPattern === "<all_urls>") return;
+  if (!hostPattern) return;
   const workbenchPattern = hostPattern.replace(/\/\*$/, "/ai-shop-cross-country*");
   if (Array.isArray(manifest.content_scripts)) {
     for (const script of manifest.content_scripts) {
@@ -221,16 +200,23 @@ export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl,
   const key = normalizeManifestKey(manifestKey);
   manifest.key = key.base64;
   manifest.incognito = "not_allowed";
+  // 企业工作流可以在没有用户手势的情况下从 Service Worker 执行。
+  const elevatedPermissions = uiProfile === "merchant"
+    ? ENTERPRISE_ELEVATED_PERMISSIONS
+    : ENTERPRISE_ELEVATED_PERMISSIONS.filter((permission) => manifest.optional_permissions?.includes(permission));
+  if (elevatedPermissions.length) {
+    manifest.permissions = [...new Set([...(manifest.permissions || []), ...elevatedPermissions])];
+    if (manifest.optional_permissions) {
+      manifest.optional_permissions = manifest.optional_permissions.filter(
+        (permission) => !elevatedPermissions.includes(permission),
+      );
+    }
+  }
   if (uiProfile === "merchant") {
     manifest.name = MERCHANT_BRAND_NAME;
     if (manifest.action && typeof manifest.action === "object") {
       manifest.action.default_title = MERCHANT_BRAND_NAME;
     }
-    // A dispatched search runs in a service worker, outside a user gesture.
-    // Declare the local helper and storefront at install time for merchants only.
-    const required = ["cookies", "nativeMessaging"];
-    manifest.permissions = [...new Set([...(manifest.permissions || []), ...required])];
-    manifest.optional_permissions = manifest.optional_permissions?.filter(p => !required.includes(p));
     for (const origin of ["https://www.temu.com", "https://temu.com"]) {
       mergeGatewayHostPermission(manifest, origin);
     }
