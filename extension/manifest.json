@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "chrome-auto-agent",
-  "version": "0.12.24",
+  "version": "0.12.29",
   "minimum_chrome_version": "116",
   "description": "侧栏页面 Agent：读网页/PDF/视频，并用 Chrome 扩展 API 作为工具。",
   "icons": {
@@ -96,6 +96,7 @@
     "https://docs.qq.com/*",
     "https://*.feishu.cn/*",
     "https://allinone.uban360.com/*",
+    "https://seller-mx.tiktok.com/*",
     "https://seller-us.tiktok.com/*",
     "https://seller-uk.tiktok.com/*",
     "https://seller-sg.tiktokshop.com/*",

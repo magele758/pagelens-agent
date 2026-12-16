@@ -125,8 +125,8 @@ export function operateTiktokSellerData({
   const outsideDataRows = node => node && !node.closest(outsideTable) && !node.querySelector(outsideTable);
   const cellSelector = "th,td,[role='columnheader'],[role='rowheader'],[role='cell'],[role='gridcell']";
   const headingSelector = "h1,h2,h3,h4,[role='heading'],[class*='pageTitle'],[class*='page-title']";
-  const emptyPattern = /暂无订单|找到\s*0\s*个订单|你的促销活动列表为空|目前暂无任何内容|列表为空|暂无(?:数据|记录|商品|活动|结果)|\bNo\s+(?:data|orders|results)\b|总行数[：:]\s*0(?![\d,])/iu;
-  const ordersPrivate = /买家|收货|收件|联系方式|地址|邮编|电话|手机|邮箱|Buyer|Recipient|Customer|Shipping address|Address|Phone|Email/iu;
+  const emptyPattern = /你尚未报名任何活动|暂无订单|找到\s*0\s*个订单|你的促销活动列表为空|目前暂无任何内容|列表为空|暂无(?:数据|记录|商品|活动|结果)|\bNo\s+(?:data|orders|results)\b|总行数[：:]\s*0(?![\d,])/iu;
+  const ordersPrivate = /客户|顾客|联系人|Cliente|Comprador|Dirección|Correo|Teléfono|买家|收货|收件|联系方式|地址|邮编|电话|手机|邮箱|Buyer|Recipient|Customer|Shipping address|Address|Phone|Email/iu;
   const financePrivate = /支付账户|银行卡|银行账号|收款账号|收款人|支付对象|Bank|Account\s*number|Card\s*number|Payment\s*account|Payout\s*account|Payee|Beneficiary|Recipient|IBAN|CLABE|Routing\s*number|Tax\s*ID|\bRFC\b/iu;
   const privateLabel = kind === "orders" ? ordersPrivate : kind === "finance" ? financePrivate : null;
   const operationLabel = /^(?:行选择|勾选|选择|操作|订单操作|操作人|Actions?|Select)$/iu;
@@ -168,6 +168,30 @@ export function operateTiktokSellerData({
       }
     }
     return grid;
+  }
+
+  // Only inspect the item's own cell/card. Adjacent cells can contain avatars or action icons.
+  function productImages(containers, single = false) {
+    const urls = new Set();
+    for (const container of containers) {
+      for (const image of query(container, "img")) {
+        if (image.closest(tableSelector) !== container.closest(tableSelector) ||
+            image.closest("[class*='avatar' i],[role='presentation'],[data-icon]")) continue;
+        for (const source of [image.currentSrc, image.getAttribute("data-src"), image.getAttribute("data-original"), image.src]) {
+          if (!source || source.length > 4096) continue;
+          try {
+            const src = new URL(source, location.href);
+            if (src.protocol === "https:" && !src.username && !src.password && !src.port &&
+                /\.(?:ibyteimg|tiktokcdn|tiktokcdn-us|tiktokcdn-eu)\.com$/iu.test(src.hostname)) {
+              if (single) return { thumbnailUrl: src.href };
+              urls.add(src.href);
+              break;
+            }
+          } catch { /* ignore placeholders while the seller page hydrates */ }
+        }
+      }
+    }
+    return urls.size ? { productImageUrls: [...urls] } : {};
   }
 
   function productFields(fields) {
@@ -321,7 +345,15 @@ export function operateTiktokSellerData({
       used.add(key);
       return { key };
     });
+    const productLabel = /^(?:订单商品|商品(?:信息|图片|名称|详情|图)?|产品(?:信息|图片)?|SKU|(?:Products?|Items?)(?: info| information| details| name| image)?|Productos?|Artículos?|(?:Información|Imagen|Detalles) del producto)$/iu;
+    const imageColumns = columns.flatMap(({ key }, index) => {
+      if (!key || kind === "finance") return [];
+      const label = kind === "products" ? key.split(" / ").at(-1) : key;
+      return productLabel.test(normalized(label)) ? [index] : [];
+    });
     for (const [index, row] of bodyGrid.entries()) {
+      // Never collect a photo from a merged product/customer or product/action cell.
+      const suppressed = new Set(row.filter((cell, i) => cell && !columns[i].key));
       let fields;
       if (!privateLabel && name === "GMV 拆解" && !headings.length) {
         const cells = [...body[index].children].filter(cell => cell.matches("td") && visible(cell));
@@ -329,7 +361,6 @@ export function operateTiktokSellerData({
       }
       // A spanning cell may share its content with a suppressed column.
       if (!fields) {
-        const suppressed = new Set(row.filter((cell, index) => cell && !columns[index].key));
         const entries = columns.flatMap(({ key }, index) =>
           key ? [[key, suppressed.has(row[index]) ? "" : text(row[index]).slice(0, 4000)]] : []);
         if (!entries.some(([, value]) => value)) continue;
@@ -340,11 +371,29 @@ export function operateTiktokSellerData({
         break;
       }
       if (kind === "products") productFields(fields);
-      records.push({ table: name, fields });
+      const imageCells = imageColumns.map(i => row[i]).filter(cell =>
+        cell && !suppressed.has(cell) && row.indexOf(cell) === row.lastIndexOf(cell));
+      const image = productImages(imageCells, kind === "products");
+      records.push({ table: name, fields, ...image });
     }
     if (body.length > rowLimit + 1 && records.length === rowLimit) truncated = true;
   }
   if (truncated) warnings.push("单页超过 500 行，仅保留前 500 行。");
+
+  if (kind === "products" && url.pathname === "/product/opportunity" && !records.length) {
+    for (const action of query(main, "button,[role=button]")) {
+      if (!displayed(action) || !/^(添加同款商品|Add similar product|Añadir producto similar)$/iu.test(text(action))) continue;
+      const card = action.closest(".core-grid-item,article") || action.parentElement;
+      const lines = visibleLines(card, "button,[role=button]");
+      const index = lines.findIndex(line => /^(?:[<>]?[\d.,]+[kKmM万]?\+?\s*(?:销量|sold|ventas))$/iu.test(line));
+      if (index < 1) continue;
+      records.push({ table: "商机中心", ...productImages([card], true), fields: {
+        商品名称: lines[index - 1].slice(0, 320), 销量: lines[index],
+        竞争情况: lines[index + 1] || "", 推荐理由: lines.slice(0, index - 1).join(" · ").slice(0, 160),
+      } });
+      if (records.length >= 500) break;
+    }
+  }
 
   const campaignLabels = {
     活动名称: "活动名称",
@@ -478,8 +527,8 @@ export function operateTiktokSellerData({
       const key = JSON.stringify(record);
       if (unique.has(key)) continue;
       unique.add(key);
-      if (records.length === 100) {
-        warnings.push("活动卡片超过 100 条，仅保留前 100 条。");
+      if (records.length === 500) {
+        warnings.push("活动卡片超过 500 条，仅保留前 500 条。");
         break;
       }
       records.push(record);
@@ -536,6 +585,17 @@ export function operateTiktokSellerData({
     const leadingAmount = new RegExp(`^(${valuePart})\\s*(\\S.*)$`, "iu");
     const key = name => name.replace(/^全部订单$/u, "全部").replace(/^24\s*/u, "24 ")
       .replace(/^SKU\s*/iu, "SKU ").replace(/\s*\/\s*/u, "/");
+    // MX Compass splits currency, integer and decimals, with comparison badges beside them.
+    if (kind === "marketing") {
+      for (const card of query(main, ".pcm-smc").filter(displayed)) {
+        const title = query(card, ".pcm-smc-title")[0];
+        const value = query(card, ".pcm-smc-value-content")[0];
+        if (!title || !value) continue;
+        const name = text(title);
+        const number = text(value).replace(/\s+/gu, "");
+        if (label.test(name) && amount.test(number)) stats[key(name)] ??= number;
+      }
+    }
     if (kind === "finance") {
       for (const title of query(main, ".tabs-title").filter(displayed)) {
         const name = text(title);
@@ -639,7 +699,7 @@ export function operateTiktokSellerData({
       if (destination.origin !== url.origin || destination.pathname !== url.pathname ||
           destination.hash !== url.hash || destination.username || destination.password) return false;
       const current = new URL(url.href);
-      for (const param of ["page", "pageNum", "pageNo", "pageIndex", "currentPage", "current", "pn", "cursor", "page_num", "page_size"]) {
+      for (const param of ["page", "pageNum", "pageNo", "pageIndex", "currentPage", "current", "pn", "cursor", "page_num", "page_index", "page_size"]) {
         current.searchParams.delete(param);
         destination.searchParams.delete(param);
       }
@@ -663,7 +723,9 @@ export function operateTiktokSellerData({
   const nextButtons = candidates.filter(node => !candidates.some(other => node !== other && node.contains(other)))
     .filter(node => candidates.every(ancestor => ancestor === node || !ancestor.contains(node) || safePaginationTarget(ancestor)) &&
       safePaginationTarget(node));
-  const pageKey = JSON.stringify([page, records.length, records.slice(0, 2), records.at(-1)]);
+  // Lazy images and rotating CDN signatures must not look like a page change.
+  const pageKey = JSON.stringify([page, records.length, records.slice(0, 2), records.at(-1)],
+    (key, value) => key === "thumbnailUrl" || key === "productImageUrls" ? undefined : value);
   const next = distinctPages.length < 2 && nextButtons.length === 1;
 
   if (action === "next-page") {
@@ -685,8 +747,14 @@ export function operateTiktokSellerData({
 
   const sectionHeadings = [...new Set(query(main, headingSelector).filter(outsideDataRows)
     .map(text).filter(value => value && !privateLabel?.test(normalized(value))))].slice(0, 20);
-  const partial = !next && total != null && records.length > 0 && records.length < total;
+  const sizeText = query(main, pagerSelector).map(text).join(" ");
+  const pageSize = Number(sizeText.match(/(\d+)\s*\/\s*(?:页|page|página)/iu)?.[1]);
+  const expectedRows = total != null && pageSize && page
+    ? Math.min(pageSize, Math.max(0, total - (page - 1) * pageSize))
+    : !next && (!page || page === 1) ? total : null;
+  const partial = expectedRows != null && records.length > 0 && records.length < expectedRows;
   const virtualScroll = {
+    expectedRows,
     canScroll: Boolean(scrollTarget && scrollTarget.maxScroll > 0 && partial),
     scrollTop: scrollTarget?.scrollTop || 0,
     maxScroll: scrollTarget?.maxScroll || 0,
@@ -695,7 +763,7 @@ export function operateTiktokSellerData({
   };
   if (!suppressVirtualWarning && partial &&
       (scrollTarget?.maxScroll > 0 || primaryTable?.closest(".core-table,.core-table-container,.core-table-content-inner"))) {
-    warnings.push(`当前读取 ${records.length} / ${total} 条，列表可能使用虚拟滚动。`);
+    warnings.push(`当前读取 ${records.length} / ${expectedRows} 条，列表可能使用虚拟滚动。`);
   }
   return {
     ok: true, title: document.title, shop, sectionHeadings, records, filters, stats, overview,

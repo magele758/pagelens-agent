@@ -103,9 +103,9 @@ assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...OPTIONAL
 assert.deepEqual([...(manifest.host_permissions || [])].sort(), [...INSTALL_HOSTS].sort());
 assert.equal(INSTALL_API.length, 11);
 assert.equal(OPTIONAL_API.length, 15);
-assert.equal(WORKFLOW_HOST_PERMISSIONS.length, 57);
+assert.equal(WORKFLOW_HOST_PERMISSIONS.length, 58);
 assert.equal(CORE_WORKFLOW_HOST_PERMISSIONS.length, 32);
-assert.equal(TIKTOK_REGIONAL_HOST_PERMISSIONS.length, 6);
+assert.equal(TIKTOK_REGIONAL_HOST_PERMISSIONS.length, 7);
 assert.equal(AMAZON_HOST_PERMISSIONS.length, 19);
 for (const pattern of manifest.host_permissions) {
   assert.equal(isValidMv3HostPattern(pattern), true, pattern);
