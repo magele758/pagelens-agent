@@ -244,16 +244,47 @@ assert(/未能抽取/.test(errCtx), "pdf error in context");
   );
   assert(/缺少目标站点权限/.test(deniedPack.pdfError || ""), "enrichPackWithPdf records clear permission hint");
 
-  // Redirect from an authorized origin to an unauthorized origin reports permission error for the redirected host.
-  let redirectErr = null;
+  // 1) Normal same-origin or authorized redirects use default redirect:"follow" and never fail with manual opaqueredirect.
+  const followCalls = [];
+  const followedBytes = await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (target, init) => {
+    followCalls.push({ target, redirect: init?.redirect });
+    assert(init?.redirect === undefined || init?.redirect === "follow", "normal PDF fetch uses follow redirects");
+    return okPdfResponse(fixture);
+  }, undefined, {
+    async contains() { return true; },
+  });
+  assert(followedBytes.byteLength === fixture.byteLength && followCalls.length === 1, "authorized redirect succeeds in one follow fetch");
+
+  // 2) Real Chrome opaqueredirect (no Location header) after follow fails reports PERMISSION_REQUIRED pointing at redirect target, not source.
+  let opaqueErr = null;
   const redirectPerms = {
     async contains(query) {
       return query.origins?.[0] === "https://arxiv.org/*";
     },
   };
   try {
-    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (target) => {
-      if (target === "https://arxiv.org/pdf/2512.24601") {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (_target, init) => {
+      if (init?.redirect === "manual") {
+        return {
+          ok: false,
+          status: 0,
+          type: "opaqueredirect",
+          headers: { get: () => null },
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    }, undefined, redirectPerms);
+  } catch (err) {
+    opaqueErr = err;
+  }
+  assert(opaqueErr?.code === "PERMISSION_REQUIRED", "opaqueredirect after follow failure returns PERMISSION_REQUIRED");
+  assert(/重定向目标站点/.test(opaqueErr?.message || ""), "opaqueredirect message identifies redirect target");
+
+  // 3) Readable 302 Location probe names the unauthorized redirected host.
+  let redirectErr = null;
+  try {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (_target, init) => {
+      if (init?.redirect === "manual") {
         return {
           ok: false,
           status: 302,
@@ -267,6 +298,17 @@ assert(/未能抽取/.test(errCtx), "pdf error in context");
   }
   assert(redirectErr?.code === "PERMISSION_REQUIRED", "redirect to unauthorized host returns PERMISSION_REQUIRED");
   assert(/cdn\.unauth\.example/.test(redirectErr?.message || ""), "error names the redirected host");
+
+  // 4) Genuine network error on an authorized non-redirecting host preserves the original error.
+  let netErr = null;
+  try {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async () => {
+      throw new TypeError("Failed to fetch");
+    }, undefined, redirectPerms);
+  } catch (err) {
+    netErr = err;
+  }
+  assert(netErr?.code !== "PERMISSION_REQUIRED" && /Failed to fetch/.test(netErr?.message || ""), "genuine network error preserved");
 }
 
 console.log("ok pdf");

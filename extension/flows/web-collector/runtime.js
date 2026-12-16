@@ -501,12 +501,28 @@ function packResult({ url, finalUrl, title, extractMode, data, truncated, maxCha
  */
 export function extractPageSnapshot(spec) {
   const expectedOrigin = typeof spec?.expectedOrigin === "string" ? spec.expectedOrigin : "";
+  const expectedUrl = typeof spec?.expectedUrl === "string" ? spec.expectedUrl : "";
   const finalUrl = String(location.href || "");
-  if (expectedOrigin) {
-    let actualOrigin = "";
-    try { actualOrigin = new URL(finalUrl).origin; } catch { actualOrigin = String(location.origin || ""); }
-    if (actualOrigin !== expectedOrigin) {
+  if (expectedOrigin || expectedUrl) {
+    let parsedActual = null;
+    try { parsedActual = new URL(finalUrl); } catch { parsedActual = null; }
+    const actualOrigin = parsedActual ? parsedActual.origin : String(location.origin || "");
+    if (expectedOrigin && actualOrigin !== expectedOrigin) {
       return { originMismatch: true, finalUrl, title: "", data: "", truncated: false };
+    }
+    if (expectedUrl) {
+      let actualComparable = finalUrl.split("#")[0];
+      if (parsedActual) actualComparable = `${parsedActual.origin}${parsedActual.pathname}${parsedActual.search}`;
+      let expectedComparable = expectedUrl.split("#")[0];
+      try {
+        const parsedExpected = new URL(expectedUrl);
+        expectedComparable = `${parsedExpected.origin}${parsedExpected.pathname}${parsedExpected.search}`;
+      } catch {
+        // Keep raw fallback string.
+      }
+      if (actualComparable !== expectedComparable) {
+        return { urlMismatch: true, finalUrl, title: "", data: "", truncated: false };
+      }
     }
   }
   const mode = spec && spec.extractMode;
@@ -583,6 +599,7 @@ export async function runWebPageCollector(params, opts = {}) {
   const tabs = opts.tabs ?? globalThis.chrome?.tabs;
   const scripting = opts.scripting ?? globalThis.chrome?.scripting;
   const permissions = opts.permissions ?? globalThis.chrome?.permissions;
+  const webNavigation = opts.webNavigation ?? globalThis.chrome?.webNavigation;
   const wait = opts.wait ?? defaultWait;
   const signal = opts.signal ?? null;
   const headless = opts.headless === true;
@@ -650,9 +667,26 @@ export async function runWebPageCollector(params, opts = {}) {
         verifiedUrl = postAuthUrl;
       }
     }
-    const target = typeof targetTab?.documentId === "string" && targetTab.documentId
-      ? { tabId, documentIds: [targetTab.documentId] }
-      : { tabId };
+    const comparableUrl = (urlObj) => `${urlObj.origin}${urlObj.pathname}${urlObj.search}`;
+    let documentId = "";
+    if (typeof webNavigation?.getFrame === "function") {
+      try {
+        const frame = await webNavigation.getFrame({ tabId, frameId: 0 });
+        if (frame?.url) {
+          const frameUrl = verifyDestination(frame.url);
+          if (comparableUrl(frameUrl) !== comparableUrl(verifiedUrl)) {
+            throw new WebCollectorError("页面在采集前发生跳转，已中止采集。", { code: "redirect_changed" });
+          }
+        }
+        if (typeof frame?.documentId === "string" && frame.documentId) {
+          documentId = frame.documentId;
+        }
+      } catch (err) {
+        if (err instanceof WebCollectorError) throw err;
+        documentId = "";
+      }
+    }
+    const target = documentId ? { tabId, documentIds: [documentId] } : { tabId };
     const injected = await scripting.executeScript({
       target,
       func: extractPageSnapshot,
@@ -663,11 +697,12 @@ export async function runWebPageCollector(params, opts = {}) {
         maxLinks: normalized.maxLinks,
         maxTableRows: normalized.maxTableRows,
         expectedOrigin: verifiedUrl.origin,
+        expectedUrl: comparableUrl(verifiedUrl),
       }],
     });
     const snapshot = readInjection(injected) || {};
-    if (snapshot.originMismatch === true) {
-      throw new WebCollectorError("页面在采集前发生跨源跳转，已中止提取。", { code: "redirect_changed" });
+    if (snapshot.originMismatch === true || snapshot.urlMismatch === true) {
+      throw new WebCollectorError("页面在采集前发生跳转，已中止提取。", { code: "redirect_changed" });
     }
     const finalUrl = String(snapshot.finalUrl || verifiedUrl.href || normalized.url);
     const finalCheck = validateCollectorUrl(finalUrl, paramsCap);

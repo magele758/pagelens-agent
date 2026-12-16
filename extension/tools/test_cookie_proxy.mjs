@@ -207,7 +207,9 @@ setPermissionPrompter(() => false);
     operation: "set",
     value: "theme=dark; sid=super-secret-cookie-value",
   }]);
-  assert.equal(added.condition.urlFilter, `|${TARGET_URL}|`);
+  assert.equal(added.condition.regexFilter, `^${TARGET_URL.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&")}$`);
+  assert.equal(added.condition.isUrlFilterCaseSensitive, true);
+  assert.equal(added.condition.urlFilter, undefined);
   assert.deepEqual(added.condition.resourceTypes, ["xmlhttprequest", "other"]);
   assert.deepEqual(dnr.calls.at(-1).removeRuleIds, [added.id]);
   assert.deepEqual(activeCookieProxyRuleIds(), []);
@@ -394,19 +396,44 @@ setPermissionPrompter(() => false);
   );
   assert.equal(headerValue(fallbackSeen.headers, "X-Forwarded-Cookie"), "theme=dark; sid=super-secret-cookie-value");
 
-  // DNR rule scopes initiatorDomains to the extension ID when runtime.id is available.
+  // DNR rule scopes initiatorDomains to the extension ID, escapes * / ^, and enforces exact case sensitivity.
   const scopedDnr = createDnr();
   const scopedEnv = chromeFor({ rows: sessionRows(), dnr: scopedDnr });
   scopedEnv.chromeApi.runtime = { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+  const specialTarget = "http://127.0.0.1:8811/api/ModelProxy/v1?tag=a*b^c";
   await fetchWithCookieProxy(
     { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
-    TARGET_URL,
+    specialTarget,
     {},
     { ...scopedEnv, fetchImpl: async () => new Response("scoped") },
   );
   const scopedRule = scopedDnr.calls.find((call) => call.addRules.length)?.addRules[0];
-  assert.equal(scopedRule.condition.urlFilter, `|${TARGET_URL}|`);
+  assert.equal(scopedRule.condition.urlFilter, undefined);
+  assert.equal(scopedRule.condition.isUrlFilterCaseSensitive, true);
   assert.deepEqual(scopedRule.condition.initiatorDomains, ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+  const matcher = new RegExp(scopedRule.condition.regexFilter);
+  assert.equal(matcher.test(specialTarget), true);
+  assert.equal(matcher.test("http://127.0.0.1:8811/api/modelproxy/v1?tag=a*b^c"), false, "case-sensitive regex rejects different case");
+  assert.equal(matcher.test("http://127.0.0.1:8811/api/ModelProxy/v1?tag=aZZZb/c"), false, "escaped * and ^ are never wildcards");
+
+  // Single-label intranet cross-origin targets MUST still check host permissions.
+  const intranetBlocked = chromeFor({ rows: sessionRows(), dnr: createDnr() });
+  const intranetQueries = [];
+  intranetBlocked.permissionsApi.contains = async (query) => {
+    intranetQueries.push(query);
+    if (query.permissions) return true;
+    return query.origins?.[0] === "https://tango.example.com/*";
+  };
+  await assert.rejects(
+    fetchWithCookieProxy(
+      { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+      "http://intranet/v1/chat/completions",
+      {},
+      { ...intranetBlocked, fetchImpl: () => assert.fail("unauthorized single-label intranet host must not fetch") },
+    ),
+    /未授予权限/,
+  );
+  assert.ok(intranetQueries.some((q) => q.origins?.[0] === "http://intranet/*"), "single-label intranet host is queried");
 
   // Cross-origin target host permission is still enforced even when declarativeNetRequest API is absent.
   const noDnrBlocked = chromeFor({ rows: sessionRows() });
@@ -422,6 +449,28 @@ setPermissionPrompter(() => false);
       { ...noDnrBlocked, fetchImpl: () => assert.fail("unauthorized cross-origin target must not fetch without DNR") },
     ),
     /未授予权限/,
+  );
+
+  // Remote cross-origin targets fail closed when DNR is absent or rule installation fails (X-Forwarded-Cookie is loopback-only).
+  const remoteNoDnr = chromeFor({ rows: sessionRows() });
+  await assert.rejects(
+    fetchWithCookieProxy(
+      { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+      "https://remote-llm.example.net/v1/chat/completions",
+      {},
+      { ...remoteNoDnr, fetchImpl: () => assert.fail("remote cross-origin target must not receive X-Forwarded-Cookie without DNR") },
+    ),
+    /declarativeNetRequestWithHostAccess/,
+  );
+  const remoteFailingDnr = chromeFor({ rows: sessionRows(), dnr: failing });
+  await assert.rejects(
+    fetchWithCookieProxy(
+      { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+      "https://remote-llm.example.net/v1/chat/completions",
+      {},
+      { ...remoteFailingDnr, fetchImpl: () => assert.fail("remote cross-origin target must fail closed when DNR install fails") },
+    ),
+    /declarativeNetRequestWithHostAccess/,
   );
 }
 

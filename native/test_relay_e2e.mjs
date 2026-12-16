@@ -846,7 +846,14 @@ test("machine-route 401 and -702 fall back through the leader proxy across an in
   const storageA = createMemoryStorage();
   const storageB = createMemoryStorage();
   const leaderA = createLeader({ daemon, baseUrl, scope: SCOPE_A, storage: storageA });
-  const followerB = createFollower({ daemon, storage: storageB });
+  const followerB = createFollower({
+    daemon,
+    storage: storageB,
+    executor: async (params, opts) => ({
+      collectedFrom: params.url,
+      verifiedSelector: opts.remotePayload.selectors.title,
+    }),
+  });
   try {
     leaderA.storage = storageA;
     leaderA.spki = signedRelease.spki;
@@ -878,6 +885,13 @@ test("machine-route 401 and -702 fall back through the leader proxy across an in
       () => cloud.calls.some(call => call.path === "/api/identity" && call.edition === SCOPE_A_OTHER_EDITION.edition),
       "leader gateway identity in industry 88",
     );
+    // Shared daemon status MUST broadcast the Leader's updated edition (0-88) to paired Followers.
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      return status.connected && status.mode === "leader_proxy" && status.scope?.edition === SCOPE_A_OTHER_EDITION.edition
+        ? status
+        : null;
+    }, "follower B scope edition updated to industry 88");
 
     cloud.enqueue(SCOPE_A, {
       taskId: "plt_e2e_proxy",
@@ -901,6 +915,41 @@ test("machine-route 401 and -702 fall back through the leader proxy across an in
     assert.equal(report.relayFrame, false);
     assert.equal(report.userId, SCOPE_A.userId);
     assert.deepEqual(report.result, { extracted: true, tool: "extract_page" });
+
+    // Also run a real signed Flow task across the industry switch and verify Flow cache is keyed strictly under 0-88, never 0-6.
+    cloud.enqueue(SCOPE_A, {
+      taskId: "plt_e2e_proxy_flow",
+      flowId: "web-page-collector",
+      leaseToken: "lease_e2e_proxy_flow",
+      capabilityKind: "flow",
+      targetDeviceId: paired.deviceId,
+      params: { url: "https://example.com/cross-industry" },
+    });
+    const flowReport = await waitFor(
+      () => cloud.reports.find(entry => entry.taskId === "plt_e2e_proxy_flow") || null,
+      "leader proxy flow report",
+    );
+    assert.equal(flowReport.status, "succeeded");
+    assert.equal(flowReport.deviceId, paired.deviceId);
+    assert.equal(
+      cloud.calls.some(call => call.path === "/api/pagelens/flows/resolve"
+        && call.industryCode === "88" && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      true,
+    );
+    assert.equal(
+      cloud.calls.some(call => call.path === "/api/pagelens/flows/payload"
+        && call.industryCode === "88" && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      true,
+    );
+    const decisionStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.decisions);
+    const decisionKeys = Object.keys(decisionStore?.byFlow || {});
+    const cacheStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.cache);
+    const cacheKeys = Object.keys(cacheStore?.latest || {});
+    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true, "flow decision cache keyed under current edition");
+    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A.edition)), false, "stale edition decision cache must never be poisoned");
+    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true, "flow payload cache keyed under current edition");
+    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A.edition)), false, "stale edition payload cache must never be poisoned");
+
     const crossIndustryPoll = cloud.calls.find(call => call.path === pollRoute
       && call.deviceId === paired.deviceId && call.industryCode === "88");
     assert.equal(crossIndustryPoll?.edition, SCOPE_A_OTHER_EDITION.edition);
@@ -909,6 +958,7 @@ test("machine-route 401 and -702 fall back through the leader proxy across an in
     const followerStatus = await followerB.client.getStatus();
     assert.equal(followerStatus.paired, true);
     assert.equal(followerStatus.deviceId, paired.deviceId);
+    assert.equal(followerStatus.scope?.edition, SCOPE_A_OTHER_EDITION.edition);
     assert.equal(followerStatus.browserCount, 2);
     assert.equal(cloud.calls.some(call => call.path === "/api/pagelens/relays/stream"), true);
     assert.equal(cloud.reports.some(entry => entry.path.startsWith("/api/pagelens/relays/tasks/")), false);
@@ -1293,7 +1343,14 @@ test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch,
     fetchImpl: leaderFetch,
     createWebSocket: spyLeaderSocket,
   });
-  const followerB = createFollower({ daemon, storage: storageB });
+  const followerB = createFollower({
+    daemon,
+    storage: storageB,
+    executor: async (params, opts) => ({
+      collectedFrom: params.url,
+      verifiedSelector: opts.remotePayload.selectors.title,
+    }),
+  });
 
   try {
     leaderA.storage = storageA;

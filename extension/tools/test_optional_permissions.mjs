@@ -14,6 +14,7 @@ import {
   isAllowedPermissionQuery,
   mountPermissionPrompt,
   originPatternFromUrl,
+  requireHostUrl,
   resetPermissionPrompter,
   setPermissionPrompter,
 } from "../lib/optional-permissions.js";
@@ -423,9 +424,38 @@ function fakeApi(contains) {
     assert.equal(scripts, 0, "tabs permission query failure must fail closed and never speculate activeTab");
     assert.equal(originPatternFromUrl("https://*.example.com/api"), null);
     assert.equal(originPatternFromUrl("https://foo*.example.com/api"), null);
+    assert.equal(originPatternFromUrl("http://intranet/api"), "http://intranet/*");
+    assert.notEqual(await requireHostUrl("https://*.example.com/api", { interactive: false }), "");
   } finally {
     delete globalThis.chrome;
     resetPermissionPrompter();
+  }
+}
+
+{
+  // Partial permissions API (missing contains or missing request) must fail closed before executeScript.
+  for (const [label, permissions] of [
+    ["missing contains", { async request() { return false; } }],
+    ["missing request with tabs withheld", { async contains(query) { return Boolean(query.permissions?.includes("tabs")); } }],
+  ]) {
+    let scripts = 0;
+    globalThis.chrome = {
+      permissions,
+      tabs: { get: async () => ({ id: 241, active: true, url: "https://x.test/a" }) },
+      scripting: {
+        async executeScript() {
+          scripts += 1;
+          return [{ result: "must-not-run" }];
+        },
+      },
+    };
+    try {
+      await assert.rejects(inject(241, () => "x", [], { interactive: false }), { code: "PAGE_ACCESS_DENIED" }, label);
+      assert.equal(scripts, 0, `${label} must fail closed before executeScript`);
+    } finally {
+      delete globalThis.chrome;
+      resetPermissionPrompter();
+    }
   }
 }
 

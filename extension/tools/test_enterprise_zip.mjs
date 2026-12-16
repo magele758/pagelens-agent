@@ -132,12 +132,15 @@ function assertUnpackedMatchesZip(unpackedDir, entries) {
 }
 
 function assertEnterprisePermissions(manifest, source) {
-  const expectedRequired = new Set([...source.permissions, ...ENTERPRISE_ELEVATED_PERMISSIONS]);
+  const promoted = ENTERPRISE_ELEVATED_PERMISSIONS.filter((permission) =>
+    source.optional_permissions?.includes(permission),
+  );
+  const expectedRequired = new Set([...(source.permissions || []), ...promoted]);
   assert.deepEqual(new Set(manifest.permissions), expectedRequired);
   assert.equal(manifest.permissions.length, expectedRequired.size, "必需权限应去重");
   assert.deepEqual(
     manifest.optional_permissions,
-    source.optional_permissions.filter((permission) => !ENTERPRISE_ELEVATED_PERMISSIONS.includes(permission)),
+    (source.optional_permissions || []).filter((permission) => !promoted.includes(permission)),
   );
 }
 
@@ -943,6 +946,12 @@ test("merchant 客户版写入 ui-profile.json 并生成可直接拖入的单层
     assert.equal(bundleEntries.some(({ name }) => name.endsWith('安装说明.txt') || name.startsWith('跨境助手/')), false);
     assert.deepEqual(JSON.parse(entry(bundleEntries, 'manifest.json').data.toString('utf8')), manifest);
     assertEnterprisePermissions(manifest, source);
+    assert.equal(manifest.permissions.includes("tabs"), false, "merchant 构建不给未声明 tabs 的合成夹具新增权限");
+    assert.equal(
+      manifest.permissions.includes("declarativeNetRequestWithHostAccess"),
+      false,
+      "merchant 构建不给未声明 DNR 的合成夹具新增权限",
+    );
     execFileSync("unzip", ["-tqq", built.merchantBundlePath], { stdio: "pipe" });
 
     assert.ok(built.merchantBundleMetaPath);
@@ -975,6 +984,9 @@ test("merchant 保留本地工作台，并为网关工作台添加去重的无�
       uiProfile: "merchant",
     });
     assertEnterprisePermissions(manifest, source);
+    for (const permission of ENTERPRISE_ELEVATED_PERMISSIONS) {
+      assert.equal(manifest.permissions.includes(permission), true, `真实清单 merchant 应包含 ${permission}`);
+    }
     const hosts = new Set([...workbenchHosts, gateway]);
     const expectedHostPermissions = new Set([
       ...WORKFLOW_HOST_PERMISSIONS,

@@ -936,6 +936,7 @@ export function createRelayClient(deps = {}) {
         reportFields = await flowTasks.executeDispatchedTask(task, {
           relayClient: api,
           relayScope: daemonStatus.scope,
+          getRelayScope: () => daemonStatus.scope,
           relayBaseUrl: daemonStatus.baseUrl,
           signal: controller.signal,
           reportViaRelay: true,
@@ -1776,9 +1777,11 @@ export function createRelayClient(deps = {}) {
       operation,
       body: rawObject(body),
     });
+    const verifiedScope = normalizeScopeTuple(reply?.verifiedScope);
     return {
       status: Number(reply?.status) || 502,
       body: rawObject(reply?.body),
+      ...(verifiedScope ? { verifiedScope } : {}),
     };
   }
 

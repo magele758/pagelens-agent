@@ -813,7 +813,7 @@ class RelayDaemon {
     const key = reported && scopeKey(reported);
     const bound = session.pairBinding;
     const probe = session.authProbe;
-    if (probe && (!loggedIn || probe.key !== key || probe.baseUrl !== reportedUrl)) {
+    if (probe && (!loggedIn || probe.key !== key || probe.scope.edition !== reported?.edition || probe.baseUrl !== reportedUrl)) {
       session.authProbe = null;
       this.cancelPeerRequests(session);
     }
@@ -829,7 +829,8 @@ class RelayDaemon {
     const state = session.scopeState;
     if (!loggedIn) {
       this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
-    } else if (session.loggedIn && state && scopeKey(state.scope) === key && state.baseUrl === reportedUrl) {
+    } else if (session.loggedIn && state && scopeKey(state.scope) === key && state.baseUrl === reportedUrl &&
+        session.verifiedScope?.edition === reported.edition) {
       this.attachScope(session, state, true);
     } else {
       if (!session.authProbe) {
@@ -856,8 +857,10 @@ class RelayDaemon {
       if (!Number.isInteger(status) || status < 200 || status >= 300 ||
           body?.ok === false || data.ok === false || body?.success === false || data.success === false ||
           body?.error || data.error || authRejected(status, body) ||
-          !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key) return false;
-      this.attachScope(session, this.scopeFor(candidate), true);
+          !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key ||
+          verified.edition !== identity.edition) return false;
+      session.verifiedScope = verified;
+      this.attachScope(session, this.scopeFor({ scope: verified, baseUrl: candidate.baseUrl }), true);
       return true;
     } finally {
       if (session.authProbe === candidate) session.authProbe = null;
@@ -919,6 +922,7 @@ class RelayDaemon {
       if (revoked) state.mode = "revoked";
       else if (hasLiveToken(selected.value)) {
         state.token = selected.value.relayToken;
+        state.tokenScope = selected.binding.scope;
         state.expiresAt = selected.value.expiresAt;
         state.mode = "relay_token";
       }
@@ -934,7 +938,7 @@ class RelayDaemon {
     let state = this.scopes.get(key);
     if (!state) {
       state = {
-        scope: binding.scope, baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
+        scope: binding.scope, tokenScope: null, baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
         mode: "waiting", nextMint: 0, nextStream: 0, cancelled: new Map(),
       };
       this.scopes.set(key, state);
@@ -942,10 +946,26 @@ class RelayDaemon {
     return state;
   }
 
+  activeScopeOf(state, mode = state?.mode) {
+    if (!state) return null;
+    if (mode === "relay_token" && state.token && state.tokenScope) return state.tokenScope;
+    if (state.leader?.verifiedScope) return state.leader.verifiedScope;
+    return state.scope;
+  }
+
+  syncActiveScope(state) {
+    const next = this.activeScopeOf(state);
+    if (!next || state.scope.edition === next.edition) return false;
+    state.scope = next;
+    this.broadcastStatus(state);
+    return true;
+  }
+
   attachScope(session, state, loggedIn) {
     const previous = session.scopeState;
     const loginChanged = session.loggedIn !== loggedIn;
     session.loggedIn = loggedIn;
+    if (!loggedIn) session.verifiedScope = null;
     if (previous !== state) {
       if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
       session.scopeState = state;
@@ -1001,8 +1021,11 @@ class RelayDaemon {
   }
 
   setMode(state, mode) {
-    if (state.mode === mode) return;
+    const nextScope = this.activeScopeOf(state, mode);
+    const scopeChanged = Boolean(nextScope && state.scope.edition !== nextScope.edition);
+    if (state.mode === mode && !scopeChanged) return;
     state.mode = mode;
+    if (scopeChanged) state.scope = nextScope;
     this.broadcastStatus(state);
     for (const session of state.members) this.queuePoll(session);
   }
@@ -1014,8 +1037,11 @@ class RelayDaemon {
       - Number(DESKTOP_VENDORS.has(a.device.browserVendor)) || a.connectedAt - b.connectedAt);
     const previous = state.leader;
     state.leader = candidates[0];
-    if (previous !== state.leader) {
-      if (previous && state.minting?.leader === previous) {
+    const nextScope = this.activeScopeOf(state);
+    const scopeChanged = Boolean(nextScope && state.scope.edition !== nextScope.edition);
+    if (scopeChanged) state.scope = nextScope;
+    if (previous !== state.leader || scopeChanged) {
+      if (previous !== state.leader && previous && state.minting?.leader === previous) {
         for (const request of this.requests.values()) {
           if (request.session === previous && request.state === state && request.type === MSG.AUTH_RELAY_TOKEN_GRANTED) {
             request.finish(null);
@@ -1023,9 +1049,9 @@ class RelayDaemon {
         }
         state.minting = null;
       }
-      if (state.leader && !state.token) state.nextMint = 0;
+      if (previous !== state.leader && state.leader && !state.token) state.nextMint = 0;
       this.broadcastStatus(state);
-      if (state.mode !== "relay_token") {
+      if (previous !== state.leader && state.mode !== "relay_token") {
         for (const session of state.members) this.queuePoll(session);
       }
     }
@@ -1075,8 +1101,10 @@ class RelayDaemon {
           [...this.scopes.values()].some(other => other !== state && other.token === relayToken) ||
           credential?.relayId !== relayId || credential?.machineId !== machineId ||
           !Number.isFinite(expiresAt) || expiresAt <= this.now()) throw fail("mint_unavailable");
-      this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, relayToken, expiresAt });
+      leader.verifiedScope = claimedScope;
+      this.store.writeVault(state.vault, { scope: claimedScope, baseUrl: state.baseUrl, relayToken, expiresAt });
       state.token = relayToken;
+      state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
       this.setMode(state, "relay_token");
       this.openStream(state);
@@ -1108,6 +1136,7 @@ class RelayDaemon {
       if (state.token && state.expiresAt <= now) {
         state.stream?.abort();
         state.token = null;
+        state.tokenScope = null;
         state.nextMint = 0;
         this.setMode(state, "waiting");
       }
@@ -1211,6 +1240,7 @@ class RelayDaemon {
     if (state.mode === "revoked") return;
     state.stream?.abort();
     state.token = null;
+    state.tokenScope = null;
     try {
       this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, revoked: true });
     } finally {
@@ -1229,6 +1259,7 @@ class RelayDaemon {
     if (state.mode === "revoked") return revoked();
     const token = state.token;
     if (state.mode === "relay_token" && token) {
+      const tokenScope = state.tokenScope ?? state.scope;
       const route = operation === "report" ? RELAY_ROUTES.report(taskId) : RELAY_ROUTES[operation];
       const response = await this.directRequest(state, route, token, body);
       if (state.mode === "revoked") return revoked();
@@ -1236,7 +1267,9 @@ class RelayDaemon {
         this.revokeScope(state);
         return revoked();
       }
-      if (state.token !== token || !response.gatewayRejected) return response;
+      if (state.token !== token || !response.gatewayRejected) {
+        return { ...response, verifiedScope: tokenScope };
+      }
       this.fallback(state, token);
     }
     const route = operation === "poll" ? FLOW_TASK_ROUTES.poll
@@ -1293,9 +1326,11 @@ class RelayDaemon {
     if (!verified || scopeKey(verified) !== scopeKey(state.scope)) {
       return { status: 403, body: { ok: false, code: "proxy_scope_mismatch" } };
     }
+    leader.verifiedScope = verified;
+    this.syncActiveScope(state);
     const status = Number(reply.status);
     if (!Number.isInteger(status) || status < 200 || status > 599) return null;
-    return { status, body: object(reply.body), retryAfter: text(reply.retryAfter) || null };
+    return { status, body: object(reply.body), retryAfter: text(reply.retryAfter) || null, verifiedScope: verified };
   }
 
   pollBody(session, state) {
@@ -1444,7 +1479,12 @@ class RelayDaemon {
       accountSlot: session.device.accountSlot, account_slot: session.device.accountSlot,
     });
     if (session.scopeState === state && session.generation === generation) {
-      this.send(session, MSG.UPSTREAM_RESPONSE, { requestId, status: response.status, body: response.body });
+      this.send(session, MSG.UPSTREAM_RESPONSE, {
+        requestId,
+        status: response.status,
+        body: response.body,
+        ...(response.verifiedScope ? { verifiedScope: response.verifiedScope } : {}),
+      });
     }
   }
 }

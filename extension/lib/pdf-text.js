@@ -174,38 +174,64 @@ async function isMissingHostPermission(url, permissionsApi = globalThis.chrome?.
   }
 }
 
-const MAX_PDF_REDIRECTS = 5;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+async function probeRedirectFailure(url, fetchImpl, signal, permissionsApi) {
+  if (typeof permissionsApi?.contains !== "function") return null;
+  for (const init of [
+    { method: "HEAD", redirect: "manual", signal },
+    { redirect: "manual", signal },
+  ]) {
+    let probe;
+    try {
+      probe = await fetchImpl(url, init);
+    } catch {
+      return null;
+    }
+    if (probe?.type === "opaqueredirect") {
+      return Object.assign(
+        new Error(
+          `PDF 请求从 ${hostnameOf(url) || url} 重定向后被拒绝，可能是重定向目标站点缺少访问权限，请确认并授权目标站点后重试`,
+        ),
+        { code: "PERMISSION_REQUIRED" },
+      );
+    }
+    const location = REDIRECT_STATUSES.has(probe?.status) ? probe.headers?.get?.("location") : null;
+    try {
+      await probe?.body?.cancel?.();
+    } catch {
+      /* ignore */
+    }
+    if (location) {
+      let next;
+      try {
+        next = new URL(location, url);
+      } catch {
+        return null;
+      }
+      if (["http:", "https:"].includes(next.protocol) && (await isMissingHostPermission(next.href, permissionsApi))) {
+        const host = hostnameOf(next.href) || next.href;
+        return Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
+          code: "PERMISSION_REQUIRED",
+        });
+      }
+      return null;
+    }
+    if (init.method === "HEAD" && (probe?.status === 405 || probe?.status === 501)) continue;
+    return null;
+  }
+  return null;
+}
 
 export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsApi = globalThis.chrome?.permissions) {
   signal?.throwIfAborted();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), PDF_FETCH_MS);
-  let currentUrl = String(url || "");
   let responseReceived = false;
   try {
     const fetchSignal = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
-    let res = null;
-    for (let hop = 0; hop <= MAX_PDF_REDIRECTS; hop += 1) {
-      responseReceived = false;
-      res = await fetchImpl(currentUrl, { signal: fetchSignal, redirect: "manual" });
-      if (res?.type === "opaqueredirect") {
-        throw Object.assign(
-          new Error(`PDF 请求重定向到未授权站点（${hostnameOf(currentUrl) || currentUrl}），请授权目标站点后重试`),
-          { code: "PERMISSION_REQUIRED" },
-        );
-      }
-      const location = REDIRECT_STATUSES.has(res?.status) ? res.headers?.get?.("location") : null;
-      if (location) {
-        if (hop >= MAX_PDF_REDIRECTS) throw new Error("PDF 重定向次数过多");
-        const next = new URL(location, currentUrl);
-        if (!["http:", "https:"].includes(next.protocol)) throw new Error("PDF 重定向协议无效");
-        currentUrl = next.href;
-        continue;
-      }
-      responseReceived = true;
-      break;
-    }
+    const res = await fetchImpl(url, { signal: fetchSignal });
+    responseReceived = true;
     if (!res?.ok) throw new Error(`PDF HTTP ${res?.status ?? 0}`);
     const len = Number(res.headers.get("content-length") || 0);
     if (len > PDF_MAX_BYTES) throw new Error("PDF 太大");
@@ -217,12 +243,19 @@ export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsA
     signal?.throwIfAborted();
     if (err?.code === "PERMISSION_REQUIRED") throw err;
     if (err?.name === "AbortError") throw new Error("PDF 下载超时");
-    if (!responseReceived && (await isMissingHostPermission(currentUrl, permissionsApi))) {
-      const host = hostnameOf(currentUrl) || currentUrl;
-      throw Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
-        code: "PERMISSION_REQUIRED",
-        cause: err,
-      });
+    if (!responseReceived) {
+      if (await isMissingHostPermission(url, permissionsApi)) {
+        const host = hostnameOf(url) || url;
+        throw Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
+          code: "PERMISSION_REQUIRED",
+          cause: err,
+        });
+      }
+      const redirectErr = await probeRedirectFailure(url, fetchImpl, signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal, permissionsApi);
+      if (redirectErr) {
+        redirectErr.cause = err;
+        throw redirectErr;
+      }
     }
     throw err;
   } finally {

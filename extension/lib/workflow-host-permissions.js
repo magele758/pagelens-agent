@@ -146,7 +146,6 @@ export function isValidMv3HostPattern(pattern) {
   }
   const labels = host.split(".");
   if (wildcard && labels.length < 2) return false;
-  if (!wildcard && labels.length === 1 && host.toLowerCase() !== "localhost") return false;
   return labels.every((label) => HOST_LABEL_RE.test(label));
 }
 

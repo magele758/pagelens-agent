@@ -600,7 +600,8 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
   }
 
   const afterScope = after.verifiedScope;
-  if (!scopesEqual(beforeScope, afterScope) || (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+  if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
+      (req.scope != null && !scopesEqual(afterScope, req.scope))) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
@@ -715,7 +716,8 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
   }
 
   const afterScope = after.verifiedScope;
-  if (!scopesEqual(beforeScope, afterScope) || (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+  if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
+      (req.scope != null && !scopesEqual(afterScope, req.scope))) {
     return {
       ok: false,
       requestId,

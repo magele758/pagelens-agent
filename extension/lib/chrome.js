@@ -271,7 +271,9 @@ async function gateScriptInjection(tabId, options = {}) {
   const interactive = options.interactive !== false;
   const tab = await readableTab(tabId, { ...options, interactive });
   const passive = await ensureOptionalAccess({ url: tab.url, interactive: false, tabId });
-  if (passive.granted) return { tab, tryActiveTab: false };
+  if (passive.granted && (!passive.skipped || !globalThis.chrome?.permissions)) {
+    return { tab, tryActiveTab: false };
+  }
   // url on the active tab is visible without the tabs permission only because Chrome granted activeTab.
   // Holding tabs makes every URL visible, including sites whose access is still withheld.
   const tryActiveTab = tab.active === true && !(await hasTabsPermission());

@@ -138,7 +138,17 @@ export async function requireOptionalFeature(permission, deps = {}) {
 
 export async function requireHostUrl(url, deps = {}) {
   const originPattern = originPatternFromUrl(url);
-  if (!originPattern) return "";
+  if (!originPattern) {
+    try {
+      const parsed = new URL(String(url || ""));
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        return "目标站点地址无效，无法校验站点权限。";
+      }
+    } catch {
+      // Non-URL / empty values do not require host permission checks.
+    }
+    return "";
+  }
   const result = await ensureOptionalAccess({ originPattern, url, ...deps });
   if (result.skipped || result.granted || result.required) return "";
   return result.message || "未授予权限。";
@@ -339,6 +349,16 @@ function prepare(opts) {
   }
   const originPattern = opts.originPattern || (opts.url ? originPatternFromUrl(opts.url) : "");
   if (!permission && !originPattern) {
+    if (opts.url) {
+      try {
+        const parsed = new URL(String(opts.url));
+        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+          return { immediate: true, result: { granted: false, message: "目标站点地址无效，无法校验站点权限。" } };
+        }
+      } catch {
+        // Non-URL values do not require host permission checks.
+      }
+    }
     return { immediate: true, result: { granted: true, skipped: true, reason: "" } };
   }
   const query = {};
@@ -393,9 +413,15 @@ async function containsPermission(api, query) {
 }
 
 async function runAccess(prepared, opts) {
-  const api = opts.permissionsApi || globalThis.chrome?.permissions;
-  if (typeof api?.contains !== "function" || typeof api?.request !== "function") {
+  const api = opts.permissionsApi !== undefined ? opts.permissionsApi : globalThis.chrome?.permissions;
+  if (!api) {
+    if (opts.strict === true) {
+      return { granted: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
+    }
     return { granted: true, skipped: true, reason: prepared.reason };
+  }
+  if (typeof api.contains !== "function") {
+    return { granted: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
   }
   watchRevokes(api);
   if (prepared.cacheable && grantedKeys.has(prepared.key)) {
@@ -404,7 +430,7 @@ async function runAccess(prepared, opts) {
   // The native request must start in the original control's click handler.
   // Chrome resolves an existing grant without prompting again.
   if (opts.userGesture && opts.interactive !== false && !opts.prompt && !prompterOverride &&
-      prepared.query.origins?.[0] !== "file://*/*") {
+      typeof api.request === "function" && prepared.query.origins?.[0] !== "file://*/*") {
     try {
       if (await api.request(prepared.query)) {
         if (prepared.cacheable) grantedKeys.add(prepared.key);
@@ -442,6 +468,9 @@ async function runAccess(prepared, opts) {
     } catch {
       // Older or restricted browser configurations use the existing side panel prompt.
     }
+  }
+  if (typeof api.request !== "function") {
+    return { granted: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
   }
 
   let didRequest = false;

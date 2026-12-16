@@ -527,34 +527,71 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
   );
   assert.equal(midInjected, 0);
 
-  // 3) documentId and expectedOrigin are forwarded to executeScript; originMismatch aborts before DOM extraction.
+  // 3) Real Chrome MV3 webNavigation.getFrame supplies documentId; expectedOrigin + expectedUrl are passed to executeScript.
   const docBound = collectorDeps(t);
-  docBound.tabs.get = async id => ({ id, status: "complete", url: PUBLIC, documentId: "doc-exact-42" });
+  docBound.tabs.get = async id => ({ id, status: "complete", url: PUBLIC });
   let capturedCall = null;
   docBound.scripting.executeScript = async call => {
     capturedCall = call;
     return [{ result: { originMismatch: true, finalUrl: "https://other.example/x", title: "", data: "", truncated: false } }];
   };
   await assert.rejects(
-    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, docBound.opts),
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+      ...docBound.opts,
+      webNavigation: {
+        async getFrame({ tabId, frameId }) {
+          assert.equal(tabId, 41);
+          assert.equal(frameId, 0);
+          return { url: PUBLIC, documentId: "doc-exact-42" };
+        },
+      },
+    }),
     err => err?.code === "redirect_changed",
   );
   assert.deepEqual(capturedCall.target, { tabId: 41, documentIds: ["doc-exact-42"] });
   assert.equal(capturedCall.args[0].expectedOrigin, "https://example.com");
+  assert.equal(capturedCall.args[0].expectedUrl, PUBLIC);
 
-  // 4) extractPageSnapshot checks expectedOrigin before reading DOM.
-  const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>sensitive</p></body>", { url: "https://other.example/secret" });
-  const prev = { document: globalThis.document, location: globalThis.location };
-  globalThis.document = dom.window.document;
-  globalThis.location = dom.window.location;
-  try {
-    const res = extractPageSnapshot({ extractMode: "text", maxChars: 100, expectedOrigin: "https://example.com" });
-    assert.equal(res.originMismatch, true);
-    assert.equal(res.data, "");
-    assert.equal(res.title, "");
-  } finally {
-    globalThis.document = prev.document;
-    globalThis.location = prev.location;
-    dom.window.close();
+  // 4) Production { tabId } target without webNavigation still aborts same-origin path swap BEFORE touching DOM.
+  const sameOriginSwap = collectorDeps(t);
+  sameOriginSwap.tabs.get = async id => ({ id, status: "complete", url: PUBLIC });
+  let swapCall = null;
+  sameOriginSwap.scripting.executeScript = async call => {
+    swapCall = call;
+    return [{ result: { urlMismatch: true, finalUrl: "https://example.com/private/secret", title: "", data: "", truncated: false } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, sameOriginSwap.opts),
+    err => err?.code === "redirect_changed",
+  );
+  assert.deepEqual(swapCall.target, { tabId: 41 });
+  assert.equal(swapCall.args[0].expectedUrl, PUBLIC);
+
+  // 5) extractPageSnapshot checks expectedOrigin and expectedUrl BEFORE reading any DOM properties.
+  for (const [label, actualUrl, spec, expectedFlag] of [
+    ["cross-origin swap", "https://other.example/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "originMismatch"],
+    ["same-origin path swap", "https://example.com/private/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "urlMismatch"],
+  ]) {
+    const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>sensitive</p></body>", { url: actualUrl });
+    const prev = { document: globalThis.document, location: globalThis.location };
+    let domRead = false;
+    globalThis.document = new Proxy(dom.window.document, {
+      get() {
+        domRead = true;
+        throw new Error(`DOM must not be read on ${label}`);
+      },
+    });
+    globalThis.location = dom.window.location;
+    try {
+      const res = extractPageSnapshot({ extractMode: "text", maxChars: 100, ...spec });
+      assert.equal(res[expectedFlag], true, label);
+      assert.equal(domRead, false, `${label} must abort before DOM access`);
+      assert.equal(res.data, "");
+      assert.equal(res.title, "");
+    } finally {
+      globalThis.document = prev.document;
+      globalThis.location = prev.location;
+      dom.window.close();
+    }
   }
 });

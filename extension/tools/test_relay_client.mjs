@@ -719,7 +719,6 @@ test("leader proxy and token mint share an account across industries and reject 
       if (url === `${GATEWAY}/api/identity`) return jsonResponse(currentScope);
       assert.equal(init.method, "POST");
       targetPosts++;
-      currentScope = SCOPE_INDUSTRY_88;
       if (url === `${GATEWAY}/api/pagelens/relays/issue`) {
         return jsonResponse({ relayToken: "plr_industry_switch", credential: {} }, 201);
       }
@@ -741,10 +740,11 @@ test("leader proxy and token mint share an account across industries and reject 
   const identity = await fetchIdentity(SCOPE_INDUSTRY_88);
   assert.equal(identity.ok, true);
   assert.deepEqual(identity.verifiedScope, SCOPE_INDUSTRY_6);
+  // Steady cross-industry request: daemon passes SCOPE_INDUSTRY_6 while browser is in SCOPE_INDUSTRY_88.
+  currentScope = SCOPE_INDUSTRY_88;
   const poll = await proxyPoll(SCOPE_INDUSTRY_6);
   assert.equal(poll.ok, true);
   assert.deepEqual(poll.verifiedScope, SCOPE_INDUSTRY_88);
-  currentScope = SCOPE_INDUSTRY_6;
   const mint = await mintToken(SCOPE_INDUSTRY_6);
   assert.equal(mint.ok, true);
   assert.equal(mint.relayToken, "plr_industry_switch");
@@ -2400,4 +2400,70 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
   } finally {
     await pairedClient.disconnect({ keepEnabled: false });
   }
+});
+
+test("relay flow execution rejects mid-flight edition shift via verifiedScope and never poisons stale edition cache", async () => {
+  const storage = createMemoryStorage();
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: false,
+    baseUrl: GATEWAY,
+    deviceId: "pl-edition-guard-01",
+    accountSlot: "slot-edition-guard",
+    trustedPublicKeys: {},
+  });
+  const poller = createFlowTaskPoller({
+    storage,
+    fetchImpl: async () => assert.fail("must not direct-fetch during relay execution"),
+    resolveFlowExecutor: () => async () => assert.fail("mismatched edition must never execute flow"),
+    resolveFlowEntry: () => ({ id: "web-page-collector", sideEffect: "read" }),
+  });
+  const relayStub = {
+    async fetchUpstreamOperation(operation) {
+      assert.equal(operation, "resolve");
+      return {
+        status: 200,
+        verifiedScope: SCOPE_INDUSTRY_88,
+        body: {
+          ok: true,
+          flows: [{ flow_id: "web-page-collector", decision: "allow", release: { content_sha256: "a".repeat(64) } }],
+        },
+      };
+    },
+  };
+  const outcome = await poller.executeDispatchedTask(
+    { taskId: "t-edition-shift", flowId: "web-page-collector", leaseToken: "lease-1", capabilityKind: "flow", params: {} },
+    {
+      relayClient: relayStub,
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => SCOPE_INDUSTRY_6,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.errorCode, "identity_changed");
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.decisions), undefined);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.cache), undefined);
+
+  // Leader proxy also rejects mid-POST edition switches on the same request.
+  let checks = 0;
+  const midSwitch = await executeLeaderProxyFetch(
+    {
+      requestId: "mid-edition-switch",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/resolve",
+      scope: SCOPE_INDUSTRY_6,
+      body: {},
+    },
+    {
+      allowedBaseUrl: GATEWAY,
+      getIdentity: async () => (++checks === 1 ? SCOPE_INDUSTRY_6 : SCOPE_INDUSTRY_88),
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    },
+  );
+  assert.equal(midSwitch.ok, false);
+  assert.equal(midSwitch.status, 403);
+  assert.equal(midSwitch.code, "proxy_scope_mismatch");
+  assert.equal(midSwitch.verifiedScope, null);
 });

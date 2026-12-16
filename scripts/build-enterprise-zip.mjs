@@ -201,10 +201,10 @@ export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl,
   const key = normalizeManifestKey(manifestKey);
   manifest.key = key.base64;
   manifest.incognito = "not_allowed";
-  // 企业工作流可以在没有用户手势的情况下从 Service Worker 执行。
-  const elevatedPermissions = uiProfile === "merchant"
-    ? ENTERPRISE_ELEVATED_PERMISSIONS
-    : ENTERPRISE_ELEVATED_PERMISSIONS.filter((permission) => manifest.optional_permissions?.includes(permission));
+  // 企业工作流可以在没有用户手势的情况下从 Service Worker 执行；仅提升源清单已声明的可选权限。
+  const elevatedPermissions = ENTERPRISE_ELEVATED_PERMISSIONS.filter((permission) =>
+    manifest.optional_permissions?.includes(permission),
+  );
   if (elevatedPermissions.length) {
     manifest.permissions = [...new Set([...(manifest.permissions || []), ...elevatedPermissions])];
     if (manifest.optional_permissions) {

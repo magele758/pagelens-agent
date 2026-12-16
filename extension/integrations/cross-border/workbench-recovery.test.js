@@ -198,7 +198,12 @@ test('marker and recovery enforce exact origin + port for default and dynamic ho
     return { markers: markers.length, listeners, ready };
   };
 
-  const allowedDynamic = ['https://aio-test.uban360.com', 'https://10.2.31.10:21006'];
+  const allowedDynamic = [
+    'https://aio-test.uban360.com',
+    'https://10.2.31.10:21006',
+    'https://10.2.31.12:21009',
+    'https://[::1]:8443',
+  ];
   assert.deepEqual(
     await runMarker('https://aio-test.uban360.com', ['https://aio-test.uban360.com/ai-shop-cross-country*'], allowedDynamic),
     { markers: 1, listeners: 1, ready: 1 },
@@ -207,13 +212,26 @@ test('marker and recovery enforce exact origin + port for default and dynamic ho
     await runMarker('https://10.2.31.10:21006', ['https://10.2.31.10/ai-shop-cross-country*'], allowedDynamic),
     { markers: 1, listeners: 1, ready: 1 },
   );
-  // Lookalike ports on production, staging, and dynamic hosts must NEVER install listeners or markers.
+  // Explicitly configured alternate port on a pinned default host and IPv6 HTTPS workbench both activate via SW check.
+  assert.deepEqual(
+    await runMarker('https://10.2.31.12:21009', ['https://10.2.31.12/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 1, listeners: 1, ready: 1 },
+  );
+  assert.deepEqual(
+    await runMarker('https://[::1]:8443', ['https://[::1]/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 1, listeners: 1, ready: 1 },
+  );
+  // Unconfigured lookalike ports on default, dynamic, and IPv6 hosts must NEVER install listeners or markers.
   assert.deepEqual(
     await runMarker('https://allinone.uban360.com:8443', ['https://allinone.uban360.com/ai-shop-cross-country*'], allowedDynamic),
     { markers: 0, listeners: 0, ready: 0 },
   );
   assert.deepEqual(
     await runMarker('https://10.2.31.12:21007', ['https://10.2.31.12/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 0, listeners: 0, ready: 0 },
+  );
+  assert.deepEqual(
+    await runMarker('https://[::1]:8444', ['https://[::1]/ai-shop-cross-country*'], allowedDynamic),
     { markers: 0, listeners: 0, ready: 0 },
   );
   assert.deepEqual(

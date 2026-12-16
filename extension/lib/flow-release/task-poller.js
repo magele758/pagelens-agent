@@ -471,10 +471,15 @@ export function createFlowTaskPoller(deps = {}) {
    * 确保零登录从节点浏览器绝不降级 Ed25519 验签，且严格绑定 Daemon 已验真的 scope 与 baseUrl，
    * 避免误用从节点本地其他账号 Cookie 导致跨账号缓存污染或直连超时。
    */
-  function createRelayFlowReleaseClient(relay, relayScope, relayBaseUrl) {
+  function createRelayFlowReleaseClient(relay, relayScope, relayBaseUrl, getRelayScope = null) {
     if (deps.flowReleaseClient) return deps.flowReleaseClient;
     if (!relay || typeof relay.fetchUpstreamOperation !== "function") return flowReleaseClient;
-    const scopeIdentity = formatRelayScopeIdentity(relayScope);
+    let verifiedResponseIdentity = null;
+    const readCurrentIdentity = () => {
+      if (verifiedResponseIdentity) return verifiedResponseIdentity;
+      const liveScope = typeof getRelayScope === "function" ? getRelayScope() : null;
+      return formatRelayScopeIdentity(liveScope ?? relayScope);
+    };
     const fallbackBase = String(relayBaseUrl || "").trim().replace(/\/+$/, "");
 
     const client = createFlowReleaseClient({
@@ -489,7 +494,7 @@ export function createFlowTaskPoller(deps = {}) {
           allowUnverifiedDev: false,
         };
       },
-      getIdentity: async () => scopeIdentity,
+      getIdentity: async () => readCurrentIdentity(),
       getShellVersion: () => shellVersion(),
       fetchImpl: async (url, init = {}) => {
         const target = String(url || "");
@@ -504,6 +509,8 @@ export function createFlowTaskPoller(deps = {}) {
             }
           }
           const res = await relay.fetchUpstreamOperation(match[1], body);
+          const responseIdentity = formatRelayScopeIdentity(res?.verifiedScope);
+          if (responseIdentity) verifiedResponseIdentity = responseIdentity;
           return new Response(JSON.stringify(res?.body ?? {}), {
             status: Number(res?.status) || 502,
             headers: { "Content-Type": "application/json" },
@@ -797,7 +804,12 @@ export function createFlowTaskPoller(deps = {}) {
           errorMessage: "本机中继未就绪，拒绝通过浏览器 Cookie 回退拉取流程。",
         }, reportViaRelay);
       }
-      activeReleaseClient = createRelayFlowReleaseClient(activeRelay, opts.relayScope, opts.relayBaseUrl);
+      activeReleaseClient = createRelayFlowReleaseClient(
+        activeRelay,
+        opts.relayScope,
+        opts.relayBaseUrl,
+        opts.getRelayScope,
+      );
     }
 
     let prepared;

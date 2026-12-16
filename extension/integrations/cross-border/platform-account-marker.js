@@ -5,9 +5,8 @@
   if (![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
   const manifestDeclaresDynamicHttpsHost = () => {
     if (protocol !== 'https:' || !hostname) return false;
-    const lowerHost = hostname.toLowerCase();
-    // Pinned default hosts must strictly match their exact default origin & port above.
-    if (lowerHost === 'allinone.uban360.com' || lowerHost === '10.2.31.12') return false;
+    const rawHost = hostname.toLowerCase();
+    const normalizedHost = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
     let manifest;
     try { manifest = chrome.runtime?.getManifest?.(); } catch { return false; }
     if (!manifest || typeof manifest !== 'object') return false;
@@ -18,8 +17,8 @@
         : []),
     ];
     return patterns.some(pattern => {
-      const match = /^https:\/\/([^/:*\s]+)\/ai-shop-cross-country\*?$/iu.exec(String(pattern || ''));
-      return Boolean(match && match[1].toLowerCase() === lowerHost);
+      const match = /^https:\/\/(\[[0-9a-f:]+\]|[^/:*\s]+)\/ai-shop-cross-country\*?$/iu.exec(String(pattern || ''));
+      return Boolean(match && match[1].toLowerCase() === normalizedHost);
     });
   };
   const exactDefaultAllowed = origin === 'https://allinone.uban360.com' ||

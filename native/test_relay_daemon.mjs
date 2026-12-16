@@ -914,6 +914,7 @@ test("shares token, paired devices and fallback proxy across editions of the sam
   const shared = await follower.waitFor(TYPE.STATUS_UPDATE, (entry) => entry.mode === "relay_token" && entry.browserCount === 2);
   assert.equal(shared.paired, true);
   assert.equal(shared.isAuthLeader, false);
+  assert.deepEqual(shared.scope, otherEdition);
   assert.equal(local.daemon.scopes.size, 1);
   assert.equal(follower.messages.some((entry) => entry.type === TYPE.AUTH_MINT_RELAY_TOKEN), false);
 
@@ -923,12 +924,26 @@ test("shares token, paired devices and fallback proxy across editions of the sam
   const response = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (entry) => entry.requestId === requestId);
   assert.equal(response.status, 200);
   assert.deepEqual(response.body, { ok: true });
+  assert.deepEqual(response.verifiedScope, otherEdition);
   const keys = proxied.find(({ path }) => path === "/api/pagelens/flows/keys");
-  assert.deepEqual(keys.scope, company);
+  assert.deepEqual(keys.scope, otherEdition);
   assert.equal(keys.body.deviceId, follower.welcome.deviceId);
   assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.keys && entry.token === token), true);
+
+  // When the Leader switches edition in leader_proxy mode, daemon re-verifies and broadcasts the updated edition.
+  const statusBeforeSwitch = follower.messages.length;
+  reportLogin(leader, cloud, company);
+  const switchedStatus = await until(
+    () => follower.messages.slice(statusBeforeSwitch).find(
+      (entry) => entry.type === TYPE.STATUS_UPDATE && entry.mode === "leader_proxy" && entry.scope?.edition === company.edition,
+    ),
+    "follower status updated with new Leader edition",
+  );
+  assert.deepEqual(switchedStatus.scope, company);
+
   await leader.disconnect();
-  await mode(follower, "leader_proxy", true);
+  const promoted = await mode(follower, "leader_proxy", true);
+  assert.deepEqual(promoted.scope, otherEdition);
 });
 
 test("delivers scoped SSE tasks with no Leader and uses encrypted credentials for direct poll, report and flows", testOptions, async (t) => {
