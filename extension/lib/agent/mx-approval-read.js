@@ -27,12 +27,14 @@ async function observe(productId, expectedUrl, since, expiresAt) {
 
 async function scanOpenLists(productId, browser, since, expiresAt, signal) {
   const unavailable = { productId, status: "unreadable", verified: false };
-  if (typeof browser?.permissions?.contains === "function") {
+  if (browser?.permissions) {
     let granted = false;
-    try {
-      granted = await browser.permissions.contains({ origins: [manage.origin + "/*"] }) === true;
-    } catch {
-      granted = false;
+    if (typeof browser.permissions.contains === "function") {
+      try {
+        granted = await browser.permissions.contains({ origins: [manage.origin + "/*"] }) === true;
+      } catch {
+        granted = false;
+      }
     }
     if (!granted) {
       return { productId, status: "permission_required", code: "PERMISSION_REQUIRED", verified: false };

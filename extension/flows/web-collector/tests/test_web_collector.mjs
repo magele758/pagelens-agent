@@ -596,9 +596,10 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
     }
   }
 
-  // 6) Interactive mode without permissions.contains fails closed instead of assuming granted.
+  // 6) Interactive mode without permissions.contains fails closed even when request() would return true.
   const noContains = collectorDeps(t);
   let opened = 0;
+  let requestedWithoutContains = 0;
   noContains.tabs.create = async () => {
     opened += 1;
     return { id: 99, status: "complete", url: PUBLIC };
@@ -607,13 +608,38 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
     () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
       ...noContains.opts,
       headless: false,
-      permissions: { async request() { return false; } },
+      permissions: { async request() { requestedWithoutContains += 1; return true; } },
     }),
-    err => err?.code === "permission_denied" || err?.code === "missing_permission",
+    err => err?.code === "missing_permission",
   );
   assert.equal(opened, 0);
+  assert.equal(requestedWithoutContains, 0);
 
-  // 7) Cancellation during webNavigation.getFrame aborts BEFORE scripting.executeScript runs.
+  // 7) When tab is reloading (status:"loading" or pendingUrl) right before injection, abort BEFORE executeScript.
+  for (const [label, tabPatch] of [
+    ["reloading status", { status: "loading", url: PUBLIC }],
+    ["pendingUrl navigation", { status: "complete", url: PUBLIC, pendingUrl: PUBLIC }],
+  ]) {
+    const reloading = collectorDeps(t);
+    let readsCount = 0;
+    let reloadInjected = 0;
+    reloading.tabs.get = async id => {
+      readsCount += 1;
+      return readsCount === 1 ? { id, status: "complete", url: PUBLIC } : { id, ...tabPatch };
+    };
+    reloading.scripting.executeScript = async () => {
+      reloadInjected += 1;
+      return [{ result: { title: "leak", finalUrl: PUBLIC, data: "leak" } }];
+    };
+    await assert.rejects(
+      () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, reloading.opts),
+      err => err?.code === "redirect_changed",
+      label,
+    );
+    assert.equal(reloadInjected, 0, `${label} must abort before executeScript`);
+  }
+
+  // 8) Cancellation during webNavigation.getFrame aborts BEFORE scripting.executeScript runs.
   const abortedDuringFrame = collectorDeps(t);
   const ctrl = new AbortController();
   let abortedInjected = 0;

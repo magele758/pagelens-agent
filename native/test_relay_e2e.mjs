@@ -941,14 +941,17 @@ test("machine-route 401 and -702 fall back through the leader proxy across an in
         && call.industryCode === "88" && call.edition === SCOPE_A_OTHER_EDITION.edition),
       true,
     );
+    const cachedEditions = (keys) => keys.map(k => {
+      const scopePart = k.split("\u0000")[0];
+      const [, , identityJson] = JSON.parse(scopePart);
+      return JSON.parse(identityJson)[4];
+    });
     const decisionStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.decisions);
-    const decisionKeys = Object.keys(decisionStore?.byFlow || {});
+    const decisionEditions = cachedEditions(Object.keys(decisionStore?.byFlow || {}));
     const cacheStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.cache);
-    const cacheKeys = Object.keys(cacheStore?.latest || {});
-    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true, "flow decision cache keyed under current edition");
-    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A.edition)), false, "stale edition decision cache must never be poisoned");
-    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true, "flow payload cache keyed under current edition");
-    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A.edition)), false, "stale edition payload cache must never be poisoned");
+    const cacheEditions = cachedEditions(Object.keys(cacheStore?.latest || {}));
+    assert.deepEqual(decisionEditions, [SCOPE_A_OTHER_EDITION.edition], "flow decision cache keyed strictly under current edition");
+    assert.deepEqual(cacheEditions, [SCOPE_A_OTHER_EDITION.edition], "flow payload cache keyed strictly under current edition");
 
     const crossIndustryPoll = cloud.calls.find(call => call.path === pollRoute
       && call.deviceId === paired.deviceId && call.industryCode === "88");
@@ -1048,14 +1051,17 @@ test("active relay_token rotates to the new edition when Leader switches industr
         && call.edition === SCOPE_A_OTHER_EDITION.edition),
       true,
     );
+    const cachedEditions = (keys) => keys.map(k => {
+      const scopePart = k.split("\u0000")[0];
+      const [, , identityJson] = JSON.parse(scopePart);
+      return JSON.parse(identityJson)[4];
+    });
     const decisionStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.decisions);
-    const decisionKeys = Object.keys(decisionStore?.byFlow || {});
+    const decisionEditions = cachedEditions(Object.keys(decisionStore?.byFlow || {}));
     const cacheStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.cache);
-    const cacheKeys = Object.keys(cacheStore?.latest || {});
-    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true);
-    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A.edition)), false);
-    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true);
-    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A.edition)), false);
+    const cacheEditions = cachedEditions(Object.keys(cacheStore?.latest || {}));
+    assert.deepEqual(decisionEditions, [SCOPE_A_OTHER_EDITION.edition]);
+    assert.deepEqual(cacheEditions, [SCOPE_A_OTHER_EDITION.edition]);
   } finally {
     await stopBrowser(followerB);
     await stopBrowser(leaderA);

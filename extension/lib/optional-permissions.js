@@ -71,7 +71,7 @@ const CHROME_NAMESPACE = {
 };
 
 const TITLE = "需要授权";
-const inflight = new Map();
+let inflightByApi = new WeakMap();
 const grantedKeys = new Set();
 const deniedKeys = new Set();
 const watchedApis = new WeakSet();
@@ -107,12 +107,21 @@ export function resetPermissionPrompter() {
   prompterOverride = null;
   grantedKeys.clear();
   deniedKeys.clear();
-  inflight.clear();
+  inflightByApi = new WeakMap();
 }
 
 export function ensureOptionalAccess(opts = {}) {
   const prepared = prepare(opts);
   if (prepared.immediate) return Promise.resolve(prepared.result);
+  const api = opts.permissionsApi !== undefined ? opts.permissionsApi : globalThis.chrome?.permissions;
+  if (!api || typeof api.contains !== "function" || typeof api.request !== "function") {
+    return runAccess(prepared, opts);
+  }
+  let inflight = inflightByApi.get(api);
+  if (!inflight) {
+    inflight = new Map();
+    inflightByApi.set(api, inflight);
+  }
   const direct = opts.userGesture && opts.interactive !== false;
   const directKey = JSON.stringify([prepared.key, "direct"]);
   const key = direct ? directKey : JSON.stringify([
@@ -137,7 +146,11 @@ export async function requireOptionalFeature(permission, deps = {}) {
 }
 
 function isHttpLikeUrl(raw) {
-  return /^https?:/iu.test(String(raw || "").trim());
+  // Align with WHATWG basic URL parser preprocessing: strip leading/trailing C0+space and all ASCII tab/newline.
+  const normalized = String(raw || "")
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/gu, "")
+    .replace(/[\t\r\n]+/gu, "");
+  return /^https?:/iu.test(normalized);
 }
 
 export async function requireHostUrl(url, deps = {}) {
@@ -401,7 +414,7 @@ function failureMessage(prepared, err) {
 
 async function containsPermission(api, query) {
   try {
-    return Boolean(await api?.contains?.(query));
+    return (await api?.contains?.(query)) === true;
   } catch {
     return false;
   }

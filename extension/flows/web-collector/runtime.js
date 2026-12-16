@@ -314,13 +314,17 @@ async function ensureHostPermission(url, { permissions, headless }) {
   if (!pattern) {
     throw new WebCollectorError("目标地址无法构造站点权限模式。", { code: "invalid_url" });
   }
+  if (typeof permissions?.contains !== "function") {
+    throw new WebCollectorError(
+      headless ? "无头模式缺少目标网站访问权限，已跳过授权弹窗。" : "缺少目标网站访问权限。",
+      { code: "missing_permission" },
+    );
+  }
   let granted = false;
-  if (typeof permissions?.contains === "function") {
-    try {
-      granted = await permissions.contains({ origins: [pattern] }) === true;
-    } catch {
-      granted = false;
-    }
+  try {
+    granted = await permissions.contains({ origins: [pattern] }) === true;
+  } catch {
+    granted = false;
   }
   if (granted) return;
   if (headless || typeof permissions?.request !== "function") {
@@ -637,13 +641,20 @@ export async function runWebPageCollector(params, opts = {}) {
     throwIfAborted(signal);
     const initialUrl = new URL(normalized.url);
     const hasTabReadApi = typeof tabs?.get === "function" || typeof tabs?.query === "function";
-    const readyTab = await readTab(tabs, tabId);
-    const currentUrl = readyTab?.url || "";
-    if (!currentUrl) {
-      if (hasTabReadApi) {
-        throw new WebCollectorError("无法确认当前标签页地址，已中止采集。", { code: "missing_permission" });
+    const readSettledTab = async (missingMsg) => {
+      const checkedBeforeRead = (opts.now ?? Date.now)();
+      const snapshotTab = await readTab(tabs, tabId);
+      const urlText = snapshotTab?.url || "";
+      if (!urlText) {
+        if (hasTabReadApi) throw new WebCollectorError(missingMsg, { code: "missing_permission" });
+        return { tab: snapshotTab, urlText: "", checkedBeforeRead };
       }
-    }
+      if (snapshotTab?.status === "loading" || snapshotTab?.pendingUrl) {
+        throw new WebCollectorError("页面正在重新加载或跳转，已中止采集。", { code: "redirect_changed" });
+      }
+      return { tab: snapshotTab, urlText, checkedBeforeRead };
+    };
+    const firstRead = await readSettledTab("无法确认当前标签页地址，已中止采集。");
     const verifyDestination = rawUrl => {
       const check = validateCollectorUrl(rawUrl, paramsCap);
       if (!check.ok) {
@@ -651,26 +662,22 @@ export async function runWebPageCollector(params, opts = {}) {
       }
       return new URL(check.url);
     };
-    let targetTab = readyTab;
-    let verifiedUrl = currentUrl ? verifyDestination(currentUrl) : initialUrl;
+    let verifiedUrl = firstRead.urlText ? verifyDestination(firstRead.urlText) : initialUrl;
+    let maxDocumentTimeOrigin = firstRead.checkedBeforeRead;
     if (verifiedUrl.origin !== initialUrl.origin) {
       await ensureHostPermission(verifiedUrl, { permissions, headless });
       throwIfAborted(signal);
       if (hasTabReadApi) {
-        const postAuthTab = await readTab(tabs, tabId);
-        if (!postAuthTab?.url) {
-          throw new WebCollectorError("授权后无法确认当前标签页地址，已中止采集。", { code: "missing_permission" });
-        }
-        const postAuthUrl = verifyDestination(postAuthTab.url);
+        const postAuthRead = await readSettledTab("授权后无法确认当前标签页地址，已中止采集。");
+        const postAuthUrl = verifyDestination(postAuthRead.urlText);
         if (postAuthUrl.origin !== verifiedUrl.origin) {
           throw new WebCollectorError("授权期间页面再次跨源跳转，已中止采集。", { code: "redirect_changed" });
         }
-        targetTab = postAuthTab;
         verifiedUrl = postAuthUrl;
+        maxDocumentTimeOrigin = postAuthRead.checkedBeforeRead;
       }
     }
     const comparableUrl = (urlObj) => `${urlObj.origin}${urlObj.pathname}${urlObj.search}`;
-    const maxDocumentTimeOrigin = (opts.now ?? Date.now)();
     let documentId = "";
     if (typeof webNavigation?.getFrame === "function") {
       try {

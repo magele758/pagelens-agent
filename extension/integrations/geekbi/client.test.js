@@ -64,4 +64,16 @@ test("rejects with GEEKBI_PERMISSION_REQUIRED before consuming quota or fetching
   const second = await client.call(settings, "search", { keyword: "lamp" });
   assert.equal(second.cached, true);
   assert.equal(fetched, 1);
+
+  // Partial permissions object missing contains MUST fail closed instead of skipping permission check.
+  const partialClient = createGeekbiClient({
+    storage: memoryStorage(),
+    now: () => 1_700_000_000_000,
+    permissions: {},
+    fetcher: async () => assert.fail("partial permissions object must fail closed before fetching"),
+  });
+  await assert.rejects(
+    () => partialClient.call(settings, "search", { keyword: "desk" }),
+    err => err?.code === "GEEKBI_PERMISSION_REQUIRED",
+  );
 });

@@ -476,25 +476,23 @@ export function createFlowTaskPoller(deps = {}) {
     if (!relay || typeof relay.fetchUpstreamOperation !== "function") return flowReleaseClient;
     const identityKeyOf = (id) => (id ? JSON.stringify([id.tenantId, id.userId, id.identify, id.edition]) : "");
     const readLiveIdentity = () => {
-      const liveScope = typeof getRelayScope === "function" ? getRelayScope() : null;
-      return formatRelayScopeIdentity(liveScope ?? relayScope);
-    };
-    const initialIdentity = readLiveIdentity();
-    let observedMismatchIdentity = null;
-    let identityMissing = false;
-    const noteMismatch = (responseIdentity, liveIdentity) => {
-      if (responseIdentity && identityKeyOf(responseIdentity) !== identityKeyOf(initialIdentity)) {
-        observedMismatchIdentity = responseIdentity;
-      } else if (liveIdentity && identityKeyOf(liveIdentity) !== identityKeyOf(initialIdentity)) {
-        observedMismatchIdentity = liveIdentity;
-      } else {
-        identityMissing = true;
+      if (typeof getRelayScope === "function") {
+        return formatRelayScopeIdentity(getRelayScope());
       }
+      return formatRelayScopeIdentity(relayScope);
     };
+    let pinnedIdentity = null;
+    let identityChanged = false;
+    let identityMissing = false;
     const readCurrentIdentity = () => {
       if (identityMissing) return null;
-      if (observedMismatchIdentity) return observedMismatchIdentity;
-      return readLiveIdentity();
+      if (identityChanged) {
+        throw Object.assign(new Error("Relay identity changed"), { code: "identity_changed" });
+      }
+      const live = readLiveIdentity();
+      if (!live) return null;
+      if (!pinnedIdentity) pinnedIdentity = live;
+      return live;
     };
     const fallbackBase = String(relayBaseUrl || "").trim().replace(/\/+$/, "");
 
@@ -529,38 +527,31 @@ export function createFlowTaskPoller(deps = {}) {
           const status = Number(res?.status) || 502;
           const responseIdentity = formatRelayScopeIdentity(res?.verifiedScope);
           const liveNow = readLiveIdentity();
-          const expectedNow = readCurrentIdentity();
           if (status >= 200 && status < 300) {
             if (!responseIdentity) {
               identityMissing = true;
-              if (operation === "keys") {
-                return new Response(JSON.stringify({ ok: false, code: "identity_unavailable" }), {
-                  status: 403,
-                  headers: { "Content-Type": "application/json" },
-                });
-              }
-            } else if (
-              !expectedNow ||
+              return new Response(JSON.stringify({ ok: false, code: "identity_unavailable" }), {
+                status: operation === "keys" ? 403 : 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (
+              !pinnedIdentity ||
               !liveNow ||
-              identityKeyOf(responseIdentity) !== identityKeyOf(expectedNow) ||
-              identityKeyOf(responseIdentity) !== identityKeyOf(liveNow) ||
-              identityKeyOf(responseIdentity) !== identityKeyOf(initialIdentity)
+              identityKeyOf(responseIdentity) !== identityKeyOf(pinnedIdentity) ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(liveNow)
             ) {
-              noteMismatch(responseIdentity, liveNow);
-              if (operation === "keys") {
-                return new Response(JSON.stringify({ ok: false, code: "identity_changed" }), {
-                  status: 403,
-                  headers: { "Content-Type": "application/json" },
-                });
-              }
+              identityChanged = true;
+              return new Response(JSON.stringify({ ok: false, code: "identity_changed" }), {
+                status: operation === "keys" ? 403 : 200,
+                headers: { "Content-Type": "application/json" },
+              });
             }
           } else if (
             responseIdentity &&
-            (!expectedNow ||
-              identityKeyOf(responseIdentity) !== identityKeyOf(expectedNow) ||
-              identityKeyOf(responseIdentity) !== identityKeyOf(initialIdentity))
+            (!pinnedIdentity || identityKeyOf(responseIdentity) !== identityKeyOf(pinnedIdentity))
           ) {
-            noteMismatch(responseIdentity, liveNow);
+            identityChanged = true;
           }
           return new Response(JSON.stringify(res?.body ?? {}), {
             status,

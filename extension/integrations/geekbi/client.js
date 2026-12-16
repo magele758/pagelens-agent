@@ -25,12 +25,14 @@ export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now, p
 
   async function assertHostAccess() {
     const api = resolvePermissions();
-    if (typeof api?.contains !== "function") return;
+    if (!api) return;
     let granted = false;
-    try {
-      granted = (await api.contains({ origins: [origin + "/*"] })) === true;
-    } catch {
-      granted = false;
+    if (typeof api.contains === "function") {
+      try {
+        granted = (await api.contains({ origins: [origin + "/*"] })) === true;
+      } catch {
+        granted = false;
+      }
     }
     if (!granted) {
       throw Object.assign(

@@ -1367,3 +1367,66 @@ for (const [label, route] of [["SSE", RELAY_ROUTES.stream], ["machine poll", REL
     assert.equal(cloud.requests.length, cloudRequests);
   });
 }
+
+test("edition rotation proactively closes old SSE stream, cancels old leases, rejects stale reports, and clears persisted old token", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const editionA = { ...scope("rotate-company"), edition: "0-6" };
+  const editionB = { ...editionA, edition: "0-88" };
+  const tokenA = "plr_mock-rotate-06";
+  const accountA = cloud.addAccount(tokenA, local.info.relayId);
+
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  sendLoginReport(leader, cloud, editionA);
+  const idA = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === IDENTITY_PATH);
+  replyToIdentity(leader, idA, editionA);
+  const mintA = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  replyToMint(leader, mintA, local, tokenA, editionA);
+  await mode(leader, "relay_token", true);
+  await until(() => accountA.streams.size === 1, "initial 0-6 SSE stream opened");
+
+  const credential = await pairWithLeader(local, leader);
+  const follower = await connectBrowser(t, local, credential);
+  follower.send({ type: TYPE.STATUS_UPDATE, device: { deviceName: "Rotate Follower", browserVendor: "chrome" } });
+  await mode(follower, "relay_token", false);
+  await waitForRegistration(local, cloud, tokenA, follower.welcome.deviceId);
+
+  // Give follower an active lease under edition 0-6.
+  const leaseA = taskFor(follower.welcome.deviceId);
+  cloud.enqueue(tokenA, leaseA);
+  cloud.emit(tokenA, "task.available", { targetDeviceId: follower.welcome.deviceId });
+  await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === leaseA.taskId);
+
+  // Now Leader switches to edition 0-88 (and re-mint is NOT answered yet so no new stream opens).
+  sendLoginReport(leader, cloud, editionB);
+  const idB = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === IDENTITY_PATH && m.requestId !== idA.requestId);
+  replyToIdentity(leader, idB, editionB);
+
+  // 1) Daemon proactively closes the old 0-6 SSE stream and cancels the old 0-6 lease BEFORE any new stream exists.
+  await Promise.all([
+    until(() => accountA.streams.size === 0, "daemon proactively closed old 0-6 SSE stream"),
+    follower.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === leaseA.taskId),
+    leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN, (message) => message.requestId !== mintA.requestId),
+  ]);
+
+  // 2) Submitting a report for the cancelled old-edition lease is rejected with 403 invalid_task_lease.
+  const lateReportId = randomUUID();
+  follower.send({
+    type: TYPE.TASK_REPORT,
+    requestId: lateReportId,
+    taskId: leaseA.taskId,
+    body: { leaseToken: leaseA.leaseToken, status: "succeeded", result: { stale: true } },
+  });
+  const lateReply = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (message) => message.requestId === lateReportId);
+  assert.equal(lateReply.status, 403);
+  assert.equal(lateReply.body.code, "invalid_task_lease");
+
+  // 3) Restart daemon before a new token is minted: vault MUST NOT resurrect the old 0-6 token.
+  await local.daemon.close();
+  const restarted = await startDaemon(local.directory);
+  const restoredFollower = await connectBrowser(t, restarted, { ...credential, authSeq: follower.welcome.authSeq });
+  const restoredStatus = await restoredFollower.waitFor(TYPE.STATUS_UPDATE);
+  assert.notEqual(restoredStatus.mode, "relay_token", "restarted daemon must not resurrect stale 0-6 token from vault");
+  assert.equal(restoredStatus.scope?.edition, editionB.edition);
+  assert.equal(accountA.streams.size, 0);
+});

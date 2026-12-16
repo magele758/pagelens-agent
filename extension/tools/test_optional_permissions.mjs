@@ -426,16 +426,57 @@ function fakeApi(contains) {
     assert.equal(originPatternFromUrl("https://foo*.example.com/api"), null);
     assert.equal(originPatternFromUrl("http://intranet/api"), "http://intranet/*");
     assert.notEqual(await requireHostUrl("https://*.example.com/api", { interactive: false }), "");
-    for (const malformed of ["https://bad:port/x", "http://", "https://[broken"]) {
-      assert.notEqual(await requireHostUrl(malformed, { interactive: false }), "", `requireHostUrl rejects ${malformed}`);
+    for (const malformed of [
+      "https://bad:port/x",
+      "http://",
+      "https://[broken",
+      "\x01https://bad:port/x",
+      "ht\ttps://bad:port/x",
+      " \nhttps://[broken",
+    ]) {
+      assert.notEqual(await requireHostUrl(malformed, { interactive: false }), "", `requireHostUrl rejects ${JSON.stringify(malformed)}`);
       const access = await ensureOptionalAccess({ url: malformed, interactive: false });
-      assert.equal(access.granted, false, `ensureOptionalAccess rejects ${malformed}`);
+      assert.equal(access.granted, false, `ensureOptionalAccess rejects ${JSON.stringify(malformed)}`);
       assert.equal(access.skipped, undefined);
     }
   } finally {
     delete globalThis.chrome;
     resetPermissionPrompter();
   }
+}
+
+{
+  // Partial API (missing request) must never reuse another API's in-flight promise, and truthy non-boolean contains must not grant.
+  let releaseFirst;
+  const firstApi = {
+    async contains() {
+      await new Promise((resolve) => { releaseFirst = resolve; });
+      return true;
+    },
+    async request() {
+      return true;
+    },
+  };
+  const secondPartialApi = {
+    async contains() {
+      return "yes"; // Non-boolean truthy value MUST NOT pass strict === true check!
+    },
+  };
+  const firstPending = ensureOptionalAccess({
+    url: "https://share-guard.example/page",
+    interactive: false,
+    permissionsApi: firstApi,
+  });
+  const secondResult = await ensureOptionalAccess({
+    url: "https://share-guard.example/page",
+    interactive: false,
+    permissionsApi: secondPartialApi,
+  });
+  assert.equal(secondResult.granted, false, "partial API with non-boolean truthy contains must fail closed and not share inflight");
+  assert.equal(secondResult.apiIncomplete, true);
+  releaseFirst();
+  assert.equal((await firstPending).granted, true);
+  resetPermissionPrompter();
 }
 
 {

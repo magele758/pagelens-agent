@@ -2575,6 +2575,89 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
   assert.equal(blockedOffline.errorCode, "identity_changed");
   assert.equal(executorCalls, 1, "stale 0-6 offline cache must NOT execute after STATUS_UPDATE switched edition");
 
+  // If Relay disconnects (getRelayScope() returns null) and payload fails, offline fallback MUST NOT fall back to stale relayScope.
+  liveScope = SCOPE_INDUSTRY_6;
+  const disconnectedOffline = await offlinePoller.executeDispatchedTask(
+    { taskId: "t-disconnected-offline", flowId: "web-page-collector", leaseToken: "lease-disc", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  unchanged: false,
+                  release: signed.envelope,
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          liveScope = null;
+          return { status: 503, body: { ok: false, code: "relay_disconnected" } };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => liveScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(disconnectedOffline.status, "failed");
+  assert.equal(disconnectedOffline.errorCode, "identity_unavailable");
+  assert.equal(executorCalls, 1, "disconnected relay must not serve stale relayScope offline cache");
+
+  // If edition shifts during async offline storage reads inside degradeOffline, admission is blocked before execution.
+  let asyncSwitchScope = SCOPE_INDUSTRY_6;
+  let storageGetCalls = 0;
+  const racingStorage = {
+    async get(key) {
+      const val = await offlineStorage.get(key);
+      if (key === FLOW_RELEASE_STORAGE_KEYS.cache && ++storageGetCalls === 1) {
+        // Edition switches AFTER degradeOffline entered and read cache, BEFORE admission!
+        asyncSwitchScope = SCOPE_INDUSTRY_88;
+      }
+      return val;
+    },
+    async set(key, value) { return offlineStorage.set(key, value); },
+    async remove(key) { return offlineStorage.remove(key); },
+  };
+  const racingPoller = createFlowTaskPoller({
+    storage: racingStorage,
+    fetchImpl: async () => assert.fail("must not direct-fetch"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: {
+      "web-page-collector": async () => {
+        executorCalls += 1;
+        return { ok: true };
+      },
+    },
+  });
+  const asyncOfflineBlocked = await racingPoller.executeDispatchedTask(
+    { taskId: "t-async-offline-race", flowId: "web-page-collector", leaseToken: "lease-race", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation() {
+          return { status: 503, body: { ok: false, code: "leader_unavailable" } };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => asyncSwitchScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(asyncOfflineBlocked.status, "failed");
+  assert.equal(asyncOfflineBlocked.errorCode, "identity_changed");
+  assert.equal(executorCalls, 1, "edition change during async offline read must block admission");
+
   // Leader proxy also rejects mid-POST edition switches on the same request.
   let checks = 0;
   const midSwitch = await executeLeaderProxyFetch(
