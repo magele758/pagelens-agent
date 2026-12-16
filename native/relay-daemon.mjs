@@ -801,9 +801,9 @@ class RelayDaemon {
     if (cleanPreferred && this.isRevokedDeviceId(next, cleanPreferred)) {
       throw fail("device_revoked", 410);
     }
-    let deviceId = cleanPreferred && DEVICE_ID.test(cleanPreferred) && !next.credentials[cleanPreferred]
+    let deviceId = cleanPreferred && DEVICE_ID.test(cleanPreferred) && !Object.hasOwn(next.credentials, cleanPreferred)
       ? cleanPreferred : "";
-    while (!deviceId || next.credentials[deviceId] || this.isRevokedDeviceId(next, deviceId)) {
+    while (!deviceId || Object.hasOwn(next.credentials, deviceId) || this.isRevokedDeviceId(next, deviceId)) {
       deviceId = `pl-${randomUUID()}`;
     }
     const record = { browserToken: randomBytes(32).toString("base64url"), confirmedAuthSeq: 1, extensionId, ...enrollmentInfo };
@@ -824,7 +824,7 @@ class RelayDaemon {
     if (this.isRevokedDeviceId(current, preferredId)) {
       throw fail("device_revoked", 410);
     }
-    if (current.revokedOverflow === true && preferredId && !current.credentials[preferredId]) {
+    if (current.revokedOverflow === true && preferredId && !Object.hasOwn(current.credentials, preferredId)) {
       throw fail("device_revoked", 410);
     }
     const pendingDeviceRevocations = this.prunePendingRevocations(current.pendingDeviceRevocations);
@@ -2620,12 +2620,8 @@ class RelayDaemon {
       const response = await this.proxyRequest(state, first, request, { expectedEdition, editionAware: isFlowOp });
       if (state.mode === "revoked") return revoked();
       if (response && !isLeaderSessionAuthError(response.status, response.body)) return guardFlowResponse(response);
-      const demotedSelfUnpaired = Boolean(
-        response && session && first === session && !first.pairBinding && first.scopeState === state,
-      );
-      if (demotedSelfUnpaired) {
-        if (!deferSelfDemote) this.attachScope(first, null, false);
-        return { ...guardFlowResponse(response), ...(deferSelfDemote ? { demoteSelfOnReply: true } : {}) };
+      if (deferSelfDemote && response && session && first === session && !first.pairBinding && first.scopeState === state) {
+        return { ...guardFlowResponse(response), demoteSelfOnReply: true };
       }
       if (response && first.scopeState === state) {
         this.attachScope(first, first.pairBinding ? state : null, false);

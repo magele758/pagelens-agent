@@ -2864,6 +2864,75 @@ test("R4: native AuthLeader self-401 delivers 401 before demotion even with stan
   assert.deepEqual(pairedReply.body, { ok: true, keys: ["paired-standby-ok"] });
 });
 
+test("R5: unpaired native AuthLeader TASK_REPORT 401 forwards completion through standby Leader", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = scope("r5-leader-report-standby-401");
+
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(leader, cloud, company, { browserVendor: "chrome" });
+  const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  leader.send({ type: TYPE.AUTH_RELAY_TOKEN_GRANTED, requestId: mint.requestId, error: "mint_disabled" });
+  await mode(leader, "leader_proxy", true);
+
+  const altLeader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(altLeader, cloud, company, { browserVendor: "other" });
+  await mode(altLeader, "leader_proxy", false);
+
+  const leased = taskFor(leader.welcome.deviceId, { flowId: "web-page-collector" });
+  reportDevice(leader);
+  const pollFetch = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === "/api/pagelens/flows/tasks/poll" && m.body?.deviceId === leader.welcome.deviceId,
+  );
+  leader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: pollFetch.requestId,
+    status: 200,
+    verifiedScope: company,
+    body: { ok: true, task: leased },
+  });
+  const dispatched = await leader.waitFor(TYPE.TASK_DISPATCH, (m) => m.task?.taskId === leased.taskId);
+  assert.equal(dispatched.task.leaseToken, leased.leaseToken);
+
+  const reportReqId = randomUUID();
+  const reportPath = `/api/pagelens/flows/tasks/${leased.taskId}/report`;
+  leader.send({
+    type: TYPE.TASK_REPORT,
+    requestId: reportReqId,
+    taskId: leased.taskId,
+    body: { leaseToken: leased.leaseToken, status: "succeeded", result: { ok: true, count: 42 } },
+  });
+  const leaderReportProxy = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === reportPath);
+  leader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: leaderReportProxy.requestId,
+    status: 401,
+    verifiedScope: null,
+    body: { message: "Unauthorized" },
+  });
+
+  // Standby Leader must receive and forward the completed TASK_REPORT to the gateway.
+  const standbyReportProxy = await altLeader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === reportPath);
+  assert.equal(standbyReportProxy.body?.deviceId, leader.welcome.deviceId);
+  assert.equal(standbyReportProxy.body?.leaseToken, leased.leaseToken);
+  assert.equal(standbyReportProxy.body?.status, "succeeded");
+  assert.deepEqual(standbyReportProxy.body?.result, { ok: true, count: 42 });
+  altLeader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: standbyReportProxy.requestId,
+    status: 200,
+    verifiedScope: company,
+    body: { ok: true, delivered: true },
+  });
+
+  await mode(altLeader, "leader_proxy", true);
+  await mode(leader, "waiting", false);
+  const leaderSession = local.daemon.activeByDeviceId.get(leader.welcome.deviceId);
+  assert.equal(leaderSession.loggedIn, false);
+  assert.equal(leaderSession.scopeState, null);
+});
+
 test("D6: continuous 0-0 <-> 0-6 <-> 1 switching with slow old-edition mintToken race and 8 rounds of SSE drop and reconnect", testOptions, async (t) => {
   let currentTime = Date.now();
   const local = await fixture(t, { now: () => currentTime, pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
@@ -3704,6 +3773,12 @@ test("R4: revocation overflow allows blank bootstrap, rejects non-active bootstr
 
   const blankProfileId = `pl-${randomUUID()}`;
   const rejectedIds = [consumed.deviceId, expiring.deviceId, blankProfileId];
+  for (const protoProp of ["constructor", "toString", "hasOwnProperty"]) {
+    const protoBoot = await signedControlCall(restarted, "bootstrap", { extensionId: EXTENSION_ID, deviceId: protoProp });
+    assert.equal(protoBoot.status, 410);
+    assert.equal(protoBoot.json.ok, false);
+    assert.equal(protoBoot.json.code, "device_revoked");
+  }
   for (const deviceId of rejectedIds) {
     const boot = await signedControlCall(restarted, "bootstrap", { extensionId: EXTENSION_ID, deviceId });
     assert.equal(boot.status, 410);

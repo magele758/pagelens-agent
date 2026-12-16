@@ -4902,6 +4902,200 @@ test("stopRevoked aborts cleanly if a new device and relay token install right b
   assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
 });
 
+test("R5: stopRevoked followed immediately by queued reconnect on the shared device lock never overwrites RELAY_STATUS or emits stale revoked events", async () => {
+  const storage = createMemoryStorage();
+  const oldId = "pl-r5-queued-old-device";
+  const newId = "pl-r5-queued-new-device";
+  const oldToken = "old-r5-queued-token";
+  const relayId = "plr_host_r5_queued_reconnect";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: oldId,
+    deviceGeneration: 1,
+  });
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, oldId);
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: oldToken,
+    authSeq: 1,
+  }, storage);
+
+  const originalSet = storage.set.bind(storage);
+  let reconnectQueued = false;
+  let reconnectPromise = null;
+  storage.set = async (key, value) => {
+    const res = await originalSet(key, value);
+    // Queue the real reconnectDevice() lock critical section immediately while stopRevoked holds the device lock.
+    if (!reconnectQueued && key === FLOW_RELEASE_STORAGE_KEYS.revokedState) {
+      reconnectQueued = true;
+      reconnectPromise = withFlowReleaseDeviceLock(async () => {
+        const saved = (await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)) || {};
+        await originalSet(FLOW_RELEASE_STORAGE_KEYS.config, {
+          ...saved,
+          deviceId: newId,
+          deviceGeneration: 2,
+        });
+        await originalSet(FLOW_RELEASE_STORAGE_KEYS.deviceId, newId);
+        await originalSet(RELAY_STATUS_STORAGE_KEY, null);
+        await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      });
+    }
+    return res;
+  };
+
+  const statusEvents = [];
+  const stateEvents = [];
+  const relayEvents = [];
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    alarms: { async create() {}, async clear() {} },
+    onStatusChange(snap) { statusEvents.push(snap); },
+    onStateChange(event) { stateEvents.push(event); },
+    flowTasks: { onRelayStateChanged(event) { relayEvents.push(event); } },
+  });
+
+  const result = await client.onDeviceRevoked({ deviceId: oldId, reason: "device_revoked", scope: "device" });
+  assert.equal(reconnectQueued, true);
+  await reconnectPromise;
+
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), newId);
+  assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, newId);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(await storage.get(RELAY_STATUS_STORAGE_KEY), null,
+    "stopRevoked must never overwrite RELAY_STATUS_STORAGE_KEY after queued reconnect clears it");
+  assert.equal(result.deviceId, newId);
+  assert.notEqual(result.state, "revoked");
+  assert.equal(result.revoked, undefined);
+  assert.equal(statusEvents.some((snap) => snap.state === "revoked" || snap.revoked === true), false);
+  assert.equal(stateEvents.some((event) => event.mode === "revoked" || event.deviceRevoked === true), false);
+  assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked === true), false);
+});
+
+test("R5: blank-profile RelayClient native bootstrap omits deviceId and succeeds 200 on an overflowed RelayDaemon while evicted deviceId gets 410", async (t) => {
+  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pagelens-r5-overflow-client-"));
+  const daemon = createRelayDaemon({
+    privateDir,
+    port: 0,
+    allowedExtensionIds: [EXT_ID],
+    maxRevokedDeviceIds: 2,
+    pollIntervalMs: 60_000,
+    fallbackPollIntervalMs: 60_000,
+  });
+  const info = await daemon.start();
+  t.after(async () => {
+    await daemon.close().catch(() => {});
+    rmSync(privateDir, { recursive: true, force: true });
+  });
+
+  // Trigger revokedOverflow=true by revoking > maxRevokedDeviceIds devices.
+  const evicted = await requestRelayControl("bootstrap", { extensionId: EXT_ID }, { privateDir });
+  assert.equal(evicted.ok, true);
+  daemon.revokeDevice({ deviceId: evicted.deviceId, reason: "device_revoked" });
+  for (let i = 0; i < 3; i += 1) {
+    const extra = await requestRelayControl("bootstrap", { extensionId: EXT_ID }, { privateDir });
+    assert.equal(extra.ok, true);
+    daemon.revokeDevice({ deviceId: extra.deviceId, reason: "device_revoked" });
+  }
+  assert.equal(daemon.store.devices.revokedOverflow, true);
+  assert.equal(Object.hasOwn(daemon.store.devices.revokedDeviceIds, evicted.deviceId), false);
+
+  const makeRealWsFactory = () => (wsUrl) => connectWebSocket(wsUrl, { headers: { origin: EXT_ORIGIN } });
+  const localHealthFetch = async (url, init = {}) => {
+    const target = String(url);
+    if (target.startsWith(`http://127.0.0.1:${info.port}/`)) {
+      const headers = new Headers(init.headers || {});
+      headers.set("Origin", EXT_ORIGIN);
+      return globalThis.fetch(target, { ...init, headers });
+    }
+    if (target === `${GATEWAY}/api/identity`) return jsonResponse({ error: "login_required" }, 401);
+    throw new Error(`unexpected fetch: ${target}`);
+  };
+
+  // 1) Brand-new blank profile (no stored deviceId) succeeds 200 and authenticates on overflowed daemon.
+  const blankStorage = createMemoryStorage();
+  await saveRelayConfig({ enabled: true }, blankStorage);
+  const blankNativeCalls = [];
+  const blankClient = createRelayClient({
+    storage: blankStorage,
+    sessionStorage: createMemoryStorage(),
+    ports: [info.port],
+    fetchImpl: localHealthFetch,
+    createWebSocket: makeRealWsFactory(),
+    nativeSend: async (msg) => {
+      blankNativeCalls.push(msg);
+      const booted = await requestRelayControl("bootstrap", {
+        extensionId: EXT_ID,
+        ...(msg.deviceId ? { deviceId: msg.deviceId } : {}),
+      }, { privateDir });
+      return {
+        op: "relay.bootstrap",
+        ...booted,
+        ...(booted?.ok === false && booted?.code === "device_revoked" ? { status: 410 } : {}),
+      };
+    },
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  t.after(async () => {
+    await blankClient.disconnect({ keepEnabled: false }).catch(() => {});
+  });
+  const blankConnect = await blankClient.connect();
+  assert.equal(blankConnect.ok, true);
+  assert.equal(blankNativeCalls.length, 1);
+  assert.equal(Object.hasOwn(blankNativeCalls[0], "deviceId"), false,
+    "blank profile must omit deviceId during native bootstrap");
+  await waitFor(async () => (await blankClient.getStatus()).authenticated);
+  const blankStatus = await blankClient.getStatus();
+  assert.equal(blankStatus.authenticated, true);
+  assert.notEqual(blankStatus.state, "revoked");
+  assert.match(blankStatus.deviceId, /^pl-[a-f0-9-]{36}$/u);
+  assert.equal(await blankStorage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+
+  // 2) Old profile carrying an evicted revoked deviceId sends its persisted deviceId and receives 410.
+  const evictedStorage = createMemoryStorage();
+  await evictedStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: evicted.deviceId });
+  await evictedStorage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, evicted.deviceId);
+  await saveRelayConfig({ enabled: true }, evictedStorage);
+  const evictedNativeCalls = [];
+  const evictedClient = createRelayClient({
+    storage: evictedStorage,
+    sessionStorage: createMemoryStorage(),
+    ports: [info.port],
+    fetchImpl: localHealthFetch,
+    createWebSocket: makeRealWsFactory(),
+    nativeSend: async (msg) => {
+      evictedNativeCalls.push(msg);
+      const booted = await requestRelayControl("bootstrap", {
+        extensionId: EXT_ID,
+        ...(msg.deviceId ? { deviceId: msg.deviceId } : {}),
+      }, { privateDir });
+      return {
+        op: "relay.bootstrap",
+        ...booted,
+        ...(booted?.ok === false && booted?.code === "device_revoked" ? { status: 410 } : {}),
+      };
+    },
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  t.after(async () => {
+    await evictedClient.disconnect({ keepEnabled: false }).catch(() => {});
+  });
+  const evictedConnect = await evictedClient.connect();
+  assert.deepEqual(evictedConnect, { ok: false, code: "device_revoked" });
+  assert.equal(evictedNativeCalls.length, 1);
+  assert.equal(evictedNativeCalls[0].deviceId, evicted.deviceId);
+  const evictedMarker = await evictedStorage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+  assert.equal(evictedMarker?.revoked, true);
+  assert.equal(evictedMarker?.revokedDeviceId, evicted.deviceId);
+});
+
 test("C5: onAlarm() backoff discipline across all 5 states and concurrent connect() lock prevents duplicate port scans/sockets", { timeout: 15_000 }, async () => {
   // 1. daemon_unavailable (10 ports + armed reconnectTimer) -> skips with ZERO 10-port scans
   {

@@ -787,10 +787,10 @@ export function createRelayClient(deps = {}) {
     return normalizeRevokedState(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState));
   }
 
-  async function buildStatusSnapshot({ restoreRevocation = true, flowConfig: storedFlowConfig } = {}) {
+  async function buildStatusSnapshot({ restoreRevocation = true, flowConfig: storedFlowConfig, persistedOnly = false } = {}) {
     const [config, flowConfig, storedRevocation] = await Promise.all([
       loadRelayConfig(storage),
-      storedFlowConfig ?? readFlowConfig(),
+      storedFlowConfig ?? readFlowConfig({ persistedOnly }),
       restoreRevocation ? readRelayRevocation() : null,
     ]);
     const revoked = revocation || storedRevocation;
@@ -823,12 +823,12 @@ export function createRelayClient(deps = {}) {
     };
   }
 
-  function persistStatusSnapshot(gen) {
+  function persistStatusSnapshot(gen, { notify = true, flowConfig } = {}) {
     const run = statusWriteChain.then(async () => {
-      const snap = await buildStatusSnapshot({ restoreRevocation: false });
+      const snap = await buildStatusSnapshot({ restoreRevocation: false, flowConfig, persistedOnly: true });
       if (gen !== socketGeneration) return snap;
       await storage.set(RELAY_STATUS_STORAGE_KEY, snap).catch(() => {});
-      if (gen === socketGeneration) {
+      if (notify && gen === socketGeneration) {
         try {
           onStatusChange?.(snap);
         } catch {}
@@ -932,16 +932,17 @@ export function createRelayClient(deps = {}) {
     let staleRevocation = false;
     const rollbackStale = async () => {
       staleRevocation = true;
-      revocation = priorRevocation;
-      intentionallyStopped = priorIntentionallyStopped;
-      lastError = priorLastError;
-      pollerAggregating = priorPollerAggregating;
+      if (gen === socketGeneration) {
+        revocation = priorRevocation;
+        intentionallyStopped = priorIntentionallyStopped;
+        lastError = priorLastError;
+        pollerAggregating = priorPollerAggregating;
+      }
       activeConfig = await loadRelayConfig(storage);
       return buildStatusSnapshot();
     };
-    const isSameRevocationTarget = async ({ store, current }) => {
+    const isRevocationStillCurrent = async (store = storage) => {
       if (gen !== socketGeneration) return false;
-      if (current.browserToken && current.browserToken !== expectedBrowserToken) return false;
       const [storedId, rawConfig, rawRevocation] = await Promise.all([
         store.get(FLOW_RELEASE_STORAGE_KEYS.deviceId),
         store.get(FLOW_RELEASE_STORAGE_KEYS.config),
@@ -955,10 +956,15 @@ export function createRelayClient(deps = {}) {
       }
       return true;
     };
+    const isSameRevocationTarget = async ({ store, current }) => {
+      if (current.browserToken && current.browserToken !== expectedBrowserToken) return false;
+      return isRevocationStillCurrent(store);
+    };
     const run = (async () => {
       let clearedConfig = null;
-      // Hold the shared device lock across revocation persistence and relay credential clearing,
-      // and re-verify inside the relay storage lock before mutating relay credentials.
+      let persistedSnapshot = null;
+      // Hold the shared device lock across revocation persistence, relay credential clearing,
+      // and status snapshot persistence so a queued reconnect cannot interleave before writes finish.
       const shared = await persistDeviceRevocation({
         storage,
         deviceId: event.deviceId || undefined,
@@ -967,33 +973,41 @@ export function createRelayClient(deps = {}) {
         gatewayBase: revokedGateway,
         generation: gen,
         revokedAt: now(),
-        afterPersist: async () => {
+        afterPersist: async (persisted) => {
           clearedConfig = await clearRelayCredentials(storage, {
             keepEnabled: false,
             isCurrent: isSameRevocationTarget,
           });
+          if (!clearedConfig) return;
+          if (persisted) {
+            revocation.deviceId = persisted.revokedDeviceId;
+            event.deviceId = persisted.revokedDeviceId;
+            event.gatewayBase = persisted.gatewayBase;
+          }
+          activeConfig = clearedConfig;
+          await Promise.all([clearKeepaliveAlarm(), leaseWriteChain]);
+          persistedSnapshot = await persistStatusSnapshot(gen, { notify: false, flowConfig });
         },
       });
-      if ((expectedDeviceId && shared == null) || clearedConfig == null) {
+      if ((expectedDeviceId && shared == null) || clearedConfig == null || !persistedSnapshot) {
         return rollbackStale();
       }
-      if (shared) {
-        revocation.deviceId = shared.revokedDeviceId;
-        event.deviceId = shared.revokedDeviceId;
-        event.gatewayBase = shared.gatewayBase;
+      // If a queued reconnect ran right after the shared device lock released, skip stale notifications.
+      if (!(await isRevocationStillCurrent(storage))) {
+        return rollbackStale();
       }
-      activeConfig = clearedConfig;
-      await Promise.all([clearKeepaliveAlarm(), leaseWriteChain]);
-      return persistStatusSnapshot(gen);
+      if (gen === socketGeneration) {
+        try {
+          onStatusChange?.(persistedSnapshot);
+        } catch {}
+        try {
+          deps.onStateChange?.(event);
+        } catch {}
+        if (notifyPoller) void notifyPollerRelayState(event);
+      }
+      return persistedSnapshot;
     })();
     stopPromise = run;
-    void run.then(() => {
-      if (staleRevocation) return;
-      try {
-        deps.onStateChange?.(event);
-      } catch {}
-      if (notifyPoller) void notifyPollerRelayState(event);
-    }).catch(() => {});
     void run.finally(() => {
       if (stopPromise === run) stopPromise = null;
     }).catch(() => {});
@@ -1646,10 +1660,8 @@ export function createRelayClient(deps = {}) {
     const sharedRevocation = await readSharedRevocation();
     if (sharedRevocation || !isConnectAttempt(attemptGen)) return null;
     const tokenBefore = config?.browserToken || "";
-    const [bootstrapDeviceId, flowConfig] = await Promise.all([
-      ensureLocalDeviceId(attemptGen),
-      readFlowConfig(),
-    ]);
+    const flowConfig = await readFlowConfig({ persistedOnly: true });
+    const bootstrapDeviceId = isValidDeviceId(flowConfig.deviceId) ? flowConfig.deviceId : "";
     if (!isConnectAttempt(attemptGen)) return null;
     const probe = await probeGatewayAuth(configuredLocalBaseUrl(flowConfig), flowConfig, sessionAbort.signal);
     if (!isConnectAttempt(attemptGen) || await readSharedRevocation() || !isConnectAttempt(attemptGen)) return null;
