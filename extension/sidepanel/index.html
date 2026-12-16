@@ -567,6 +567,16 @@
                 <label class="field" for="flow-release-device-name">浏览器名称
                   <input id="flow-release-device-name" type="text" spellcheck="false" autocomplete="off" maxlength="80" placeholder="如：办公室 Mac / AdsPower-01" />
                 </label>
+                <div class="field">
+                  <label for="flow-release-industry-code">Bot 所属行业</label>
+                  <div class="flow-release-dev-actions" style="align-items:flex-end">
+                    <select id="flow-release-industry-code" aria-describedby="flow-release-industry-hint" style="min-width:0;flex:1 1 175px">
+                      <option value="">不指定（沿用网关默认）</option>
+                    </select>
+                    <button class="compact secondary" type="button" id="btn-flow-release-load-industries" disabled>加载行业</button>
+                  </div>
+                  <p class="hint" id="flow-release-industry-hint" role="status">连接网关后加载行业，选择与 Bot 工作台相同的行业并保存设备标识。</p>
+                </div>
                 <label class="field" for="flow-release-account-slot">账号槽位
                   <input id="flow-release-account-slot" type="text" spellcheck="false" autocomplete="off" maxlength="80" placeholder="如：主号 / 环境01" />
                 </label>

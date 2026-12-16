@@ -46,7 +46,7 @@ import {
   listBridgeCapabilities,
 } from "./bridge-executor.js";
 import { fetchGatewayIdentity } from "../flow-release/client.js";
-import { FLOW_RELEASE_STORAGE_KEYS } from "../flow-release/contract.js";
+import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders } from "../flow-release/contract.js";
 import {
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
@@ -524,6 +524,7 @@ export function createRelayClient(deps = {}) {
     return {
       enabled: Boolean(saved.enabled && saved.baseUrl),
       baseUrl: normalizeProxyBaseUrl(saved.baseUrl),
+      industryCode: saved.industryCode,
       deviceId: clampString(saved.deviceId || storedDeviceId, 80),
       deviceName: normalizeDeviceName(saved.deviceName || storedDeviceName),
       accountSlot: clampString(saved.accountSlot, FLOW_TASK_DEFAULTS.maxAccountSlotLen),
@@ -599,13 +600,22 @@ export function createRelayClient(deps = {}) {
     return (await configuredLocalBaseUrl()) || normalizeProxyBaseUrl(daemonStatus.baseUrl);
   }
 
+  // Only gateway requests use the browser's selected Tengo industry. Do not
+  // forward this header to the loopback daemon or accept it from a relay task.
+  async function gatewayFetch() {
+    const { industryCode } = await readFlowConfig();
+    if (!industryCode) return fetchImpl;
+    const headers = industryHeaders(industryCode);
+    return (url, init) => fetchImpl(url, { ...init, headers: { ...init?.headers, ...headers } });
+  }
+
   async function probeGatewayAuth(baseUrl) {
     const cleanBase = normalizeProxyBaseUrl(baseUrl);
     if (!cleanBase) return { loggedIn: false, baseUrl: "", scope: null };
     try {
       const identity = typeof deps.getIdentity === "function"
         ? await deps.getIdentity(cleanBase)
-        : await fetchGatewayIdentity(cleanBase, fetchImpl);
+        : await fetchGatewayIdentity(cleanBase, await gatewayFetch());
       const scope = normalizeScopeTuple(identity);
       if (scope) return { loggedIn: true, baseUrl: cleanBase, scope };
       return { loggedIn: false, baseUrl: cleanBase, scope: null };
@@ -813,7 +823,7 @@ export function createRelayClient(deps = {}) {
       return;
     }
     const res = await executeLeaderMintRelayToken(msg, {
-      fetchImpl,
+      fetchImpl: await gatewayFetch(),
       allowedBaseUrl,
       getIdentity: deps.getIdentity,
     });
@@ -862,7 +872,7 @@ export function createRelayClient(deps = {}) {
       return;
     }
     const res = await executeLeaderProxyFetch(msg, {
-      fetchImpl,
+      fetchImpl: await gatewayFetch(),
       allowedBaseUrl,
       getIdentity: deps.getIdentity,
     });

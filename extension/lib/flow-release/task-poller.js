@@ -7,13 +7,15 @@
  */
 
 import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
-import { FLOW_RELEASE_STORAGE_KEYS } from "./contract.js";
+import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders } from "./contract.js";
+import { runXhsRemoteTask } from "../../flows/xiaohongshu/remote-task.js";
 import { runWebPageCollector } from "../../flows/web-collector/runtime.js";
 import {
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
   FLOW_RELEASE_TASK_POLLING_KEY,
   mergeFlowReleaseSettings,
+  XHS_PILOT_FLOW_ID,
 } from "./index.js";
 import {
   computeJitteredDelay,
@@ -46,6 +48,12 @@ const DEFAULT_WEB_COLLECTOR_ENTRY = Object.freeze({
 
 const remoteFlowRegistry = new Map([
   [WEB_COLLECTOR_FLOW_ID, { ...DEFAULT_WEB_COLLECTOR_ENTRY }],
+  [XHS_PILOT_FLOW_ID, {
+    executor: runXhsRemoteTask,
+    title: "小红书热点话题获客",
+    sideEffect: "read",
+    requiresLeader: false,
+  }],
 ]);
 
 function normalizeFlowMeta(flowId, meta = {}) {
@@ -58,7 +66,7 @@ function normalizeFlowMeta(flowId, meta = {}) {
 }
 
 /**
- * 动态注册远程 Flow 执行器（默认已注册 web-page-collector）。
+ * 动态注册远程 Flow 执行器（默认已注册网页采集和小红书获客）。
  * 返回撤销函数，便于按需卸载或测试隔离。
  */
 export function registerRemoteFlowExecutor(flowId, fn, meta = {}) {
@@ -235,6 +243,21 @@ function readNextPollMs(json, fallback) {
   const raw = json?.nextPollAfterMs ?? json?.next_poll_after_ms ?? fallback;
   const value = Number(raw);
   return Number.isFinite(value) ? value : fallback;
+}
+
+// The gateway can send an error envelope with HTTP 200 and even a null task.
+function gatewayError(response, json, invalidResponse) {
+  const envelopes = [json, json?.data];
+  if (response?.status === 401 || response?.status === 403 ||
+      envelopes.some(body => String(body?.code ?? "").trim() === "-702")) return "auth_required";
+  if (!response?.ok || response.status >= 500) {
+    const code = typeof json?.code === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(json.code) ? " " + json.code : "";
+    return `http_${response?.status || "network"}${code}`;
+  }
+  if (!json || typeof json !== "object" || Array.isArray(json) ||
+      envelopes.some(body => body?.ok === false || body?.success === false || body?.error ||
+        /^-\d+$/.test(String(body?.code ?? "").trim()))) return invalidResponse;
+  return "";
 }
 
 function readTask(json) {
@@ -434,7 +457,7 @@ export function createFlowTaskPoller(deps = {}) {
   const flowReleaseClient = deps.flowReleaseClient ?? createFlowReleaseClient({
     storage,
     getConfig: () => loadConfig(),
-    getIdentity: baseUrl => fetchGatewayIdentity(baseUrl, fetchImpl),
+    getIdentity: (baseUrl, code) => fetchGatewayIdentity(baseUrl, fetchImpl, code),
     getShellVersion: () => shellVersion(),
     fetchImpl: (url, init = {}) => {
       const next = { ...init };
@@ -620,14 +643,14 @@ export function createFlowTaskPoller(deps = {}) {
     return memoryInstanceId;
   }
 
-  async function postJson(url, body) {
+  async function postJson(url, body, industryCode) {
     if (typeof fetchImpl !== "function") throw new Error("fetch 不可用");
     const init = {
       method: "POST",
       credentials: "include",
       cache: "no-store",
       redirect: "error",
-      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      headers: { Accept: "application/json", "Content-Type": "application/json", ...industryHeaders(industryCode) },
       body: JSON.stringify(body),
     };
     if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(10_000);
@@ -687,11 +710,13 @@ export function createFlowTaskPoller(deps = {}) {
     if (body.result != null) body.result = clampResult(body.result, maxResultBytes);
     const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.report(task.taskId)}`;
     try {
-      await postJson(url, body);
-    } catch (error) {
-      await writeStatus({ lastError: error?.message || "report_failed" });
+      const response = await postJson(url, body, config.industryCode);
+      const json = await response?.json?.().catch(() => null);
+      return gatewayError(response, json, "invalid_report_response") ||
+        (json?.ok === true || json?.data?.ok === true ? "" : "invalid_report_response");
+    } catch {
+      return "network";
     }
-    return body;
   }
 
   async function finishTaskReport(config, task, fields, reportViaRelay) {
@@ -704,8 +729,15 @@ export function createFlowTaskPoller(deps = {}) {
       errorCode: fields.status === "succeeded" ? null : (rawCode ? rawCode.slice(0, 120) : "execution_failed"),
       errorMessage: fields.status === "succeeded" ? null : (rawMsg ? rawMsg.slice(0, 1000) : "任务执行失败"),
     };
-    if (!reportViaRelay) {
-      await reportTask(config, task, normalized);
+    const reportError = reportViaRelay ? "" : await reportTask(config, task, normalized);
+    if (reportError) {
+      // The executor already ran. Do not re-run it or send a second failure report.
+      await writeStatus({
+        state: reportError === "auth_required" ? "auth_required" : "backoff",
+        lastTask: { taskId: task.taskId, flowId: task.flowId, status: "report_failed", at: now() },
+        lastError: reportError,
+      });
+      return { status: "report_failed", errorCode: reportError };
     }
     await writeStatus({
       state: isRelayAggregating() ? "relay_connected" : "idle",
@@ -902,7 +934,7 @@ export function createFlowTaskPoller(deps = {}) {
         supportedFlows: listSupportedFlows(),
         capabilities: listPollerCapabilities(),
         busy,
-      });
+      }, config.industryCode);
     } catch (error) {
       await backoff(error?.message || "network");
       return { ok: false, code: "network" };
@@ -916,19 +948,21 @@ export function createFlowTaskPoller(deps = {}) {
       await schedule(wait, { minMs: wait, maxMs: Math.max(FLOW_TASK_DEFAULTS.maxPollMs, wait) });
       return { ok: false, code: "rate_limited" };
     }
-    if (response?.status === 401 || response?.status === 403) {
+    const json = await response?.json?.().catch(() => null);
+    const error = gatewayError(response, json, "invalid_poll_response");
+    if (error === "auth_required") {
       failureStreak = 0;
       await writeStatus({ state: "auth_required", lastPollAt: now(), lastError: "auth_required" });
       await schedule(FLOW_TASK_DEFAULTS.authBackoffMs);
       return { ok: false, code: "auth_required" };
     }
-    if (!response || response.status >= 500 || response.ok !== true) {
-      await backoff(`http_${response?.status || "network"}`);
-      return { ok: false, code: "http" };
+    if (error ||
+        !["nextPollAfterMs", "next_poll_after_ms", "task", "tasks", "assignment", "deviceIdConflict"].some(key => Object.hasOwn(json, key))) {
+      await backoff(error || "invalid_poll_response");
+      return { ok: false, code: error.startsWith("http_") ? "http" : "invalid_poll_response" };
     }
     failureStreak = 0;
-    const json = await response.json?.().catch(() => null);
-    if (json?.deviceIdConflict === true) {
+    if (json.deviceIdConflict === true) {
       await healDeviceConflict(config, json);
       await schedule(CONFLICT_REPOLL_MS);
       return { ok: true, healed: true };
@@ -944,11 +978,19 @@ export function createFlowTaskPoller(deps = {}) {
       await schedule(nextDelay);
       return { ok: true, busy: true };
     }
+    let outcome;
     busy = true;
     try {
-      await executeTask(config, task);
+      outcome = await executeTask(config, task);
     } finally {
       busy = false;
+    }
+    if (outcome.status === "report_failed") {
+      if (!isRelayAggregating()) {
+        if (outcome.errorCode === "auth_required") await schedule(FLOW_TASK_DEFAULTS.authBackoffMs);
+        else await backoff(outcome.errorCode);
+      }
+      return { ok: false, code: "report_failed", task: task.taskId };
     }
     if (!isRelayAggregating()) {
       await schedule(nextDelay);

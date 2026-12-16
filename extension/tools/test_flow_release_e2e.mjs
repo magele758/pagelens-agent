@@ -30,7 +30,7 @@ const MANAGED_FLOW_IDS = [
   "xhs-lead-discovery", "web-page-collector", "daily-operations",
 ];
 
-function mount(t, { defaults, request, seedDevice = true, permissions, identity } = {}) {
+function mount(t, { defaults, request, seedDevice = true, permissions, identity, industries } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", error => errors.push(error));
   const dom = new JSDOM(html, {
@@ -79,6 +79,9 @@ function mount(t, { defaults, request, seedDevice = true, permissions, identity 
             const route = String(url).split("?")[0].split("/").at(-1);
             const body = init?.body ? JSON.parse(init.body) : undefined;
             return request?.(route, body, init);
+          }
+          if (String(url) === `${GATEWAY}/api/identity/editions`) {
+            return industries?.(init);
           }
           if (String(url) === `${GATEWAY}/api/identity`) {
             if (typeof identity === "function") return identity(init);
@@ -868,6 +871,71 @@ test("locked enterprise card saves device identity and reads the bot task poller
   await until(() => poller.textContent.includes("adspower") && poller.textContent.includes("web-page-collector"), "poller status");
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.status"), true);
+  view.chrome.runtime.sendMessage = async () => ({ state: "backoff", lastError: "http_400 invalid_device" });
+  await until(() => !byId("btn-flow-release-poll-now").disabled, "previous check finished");
+  byId("btn-flow-release-poll-now").click();
+  await until(() => poller.textContent.includes("HTTP 400 invalid_device"), "failed poll exposes diagnostic code");
+});
+
+test("Bot industry loads on demand, preserves a saved code, and resyncs only when changed", async t => {
+  let loads = 0;
+  const catalogs = [];
+  const { byId, ready } = mount(t, {
+    defaults: { enabled: true, locked: true, baseUrl: GATEWAY, industryCode: "77" },
+    industries() {
+      if (++loads === 1) return new Response(null, { status: 503 });
+      return Response.json({ editions: [
+        { value: "0-88", label: "智能制造" },
+        { value: "0-99", label: "已停用", enabled: false },
+      ] });
+    },
+    identity: init => Response.json({
+      tenantId: "acme", userId: "123", identify: 1,
+      clientType: init.headers["x-industry-code"] ? `0-${init.headers["x-industry-code"]}` : "0",
+    }),
+    request(route, body, init) {
+      if (route === "catalog") catalogs.push(init.headers["x-industry-code"]);
+      return Response.json({ ok: true, flows: [] });
+    },
+  });
+  await until(ready, "Bot industry settings");
+  byId("btn-settings").click();
+  const select = byId("flow-release-industry-code");
+  const load = byId("btn-flow-release-load-industries");
+  const save = byId("btn-flow-release-save-device");
+  const account = byId("block-flow-release").querySelector("[data-flow-release=account]");
+  const storage = select.ownerDocument.defaultView.chrome.storage.local;
+  const readCode = async () => (await storage.get(FLOW_RELEASE_STORAGE_KEYS.config))[FLOW_RELEASE_STORAGE_KEYS.config].industryCode;
+  await until(() => select.value === "77" && account.textContent.includes("acme:123:1:0-77"), "restore without requesting industry list");
+  assert.equal(loads, 0);
+  assert.equal(select.options[0].value, "");
+  assert.equal(select.closest("#flow-release-dev-form"), null);
+  const initialCalls = catalogs.length;
+  save.click();
+  await until(() => !save.disabled, "save before loading");
+  assert.equal(await readCode(), "77");
+  assert.equal(catalogs.length, initialCalls);
+  load.click();
+  await until(() => !load.disabled, "industry list error");
+  assert.match(byId("flow-release-industry-hint").textContent, /503/);
+  assert.equal(select.value, "77");
+  load.click();
+  await until(() => !load.disabled, "industry list retry");
+  assert.equal(select.value, "77");
+  assert.equal(select.querySelector('[value="88"]').textContent, "智能制造");
+  assert.equal(select.querySelector('[value="99"]'), null);
+  select.value = "88";
+  save.click();
+  await until(() => !save.disabled && account.textContent.includes("acme:123:1:0-88"), "industry sync");
+  assert.equal(await readCode(), "88");
+  assert.equal(catalogs.at(-1), "88");
+  assert.equal(select.value, "88");
+  select.value = "";
+  save.click();
+  await until(() => !save.disabled && account.textContent.includes("acme:123:1:0"), "restore gateway default");
+  assert.equal(await readCode(), "");
+  assert.equal(catalogs.at(-1), undefined);
+  assert.equal(loads, 2);
 });
 
 test("XHS collection accepts the new enterprise user's first decision and retains the previous user's replay guard", async t => {

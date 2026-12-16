@@ -175,6 +175,7 @@ test("storage keys match the task contract and locked profiles keep their own na
     assert.equal(status.shellVersion, "0.12.2");
     assert.equal(status.browserVendor, detectBrowserVendor());
     assert.equal(status.browserProfileHint, detectBrowserProfileHint());
+    await assert.rejects(release.saveConfig({ industryCode: "6\nX-Other: bad" }), /行业码/);
     const beforeConnect = messages.length;
     const connected = await release.connectGateway({ signingKeys: { "alpha-key": "pub" }, fetchKeys: false });
     assert.equal(connected.ok, true);
@@ -199,7 +200,9 @@ test("storage keys match the task contract and locked profiles keep their own na
     assert.equal(messages.at(-1)?.type, "pl.flowTasks.configChanged");
     assert.equal(memory.get(FLOW_RELEASE_DEVICE_NAME_KEY), "Fingerprint 01");
     assert.equal(memory.get(FLOW_RELEASE_TASK_POLLING_KEY), false);
+    await release.saveConfig({ industryCode: "88" });
     const again = await release.getStatus();
+    assert.equal(again.industryCode, "88");
     assert.equal(again.deviceName, "Fingerprint 01");
     assert.equal(again.taskPollingEnabled, false);
     assert.equal(again.deviceId, "pl-custom-device");
@@ -431,9 +434,15 @@ test("429 honors Retry-After with a 60s floor, and 401/403 back off for five min
   assert.equal(floored.lastAlarm().info.delayInMinutes, 1);
   assert.equal((await floored.poller.getStatus()).nextPollAt, floored.clock.now + 60_000);
 
-  for (const statusCode of [401, 403]) {
+  for (const response of [
+    jsonResponse({ error: "login" }, 401),
+    jsonResponse({ error: "login" }, 403),
+    jsonResponse({ code: -702 }),
+    jsonResponse({ code: -702, task: null }),
+    jsonResponse({ data: { code: "-702" }, nextPollAfterMs: 15_000 }),
+  ]) {
     const auth = await createHarness({
-      onFetch: () => jsonResponse({ error: "login" }, statusCode),
+      onFetch: () => response,
     });
     await seed(auth);
     const result = await auth.poller.poll();
@@ -442,6 +451,25 @@ test("429 honors Retry-After with a 60s floor, and 401/403 back off for five min
     assert.equal(auth.armed().length, 0);
     assert.equal(auth.lastAlarm().info.delayInMinutes, FLOW_TASK_DEFAULTS.authBackoffMs / 60_000);
     assert.equal((await auth.poller.getStatus()).nextPollAt, auth.clock.now + FLOW_TASK_DEFAULTS.authBackoffMs);
+  }
+});
+
+test("poll reports gateway errors instead of showing a false idle heartbeat", async () => {
+  for (const [response, error] of [
+    [new Response("<html>login</html>"), "invalid_poll_response"],
+    [jsonResponse({ ok: false, task: null }), "invalid_poll_response"],
+    [jsonResponse({ success: false, task: null }), "invalid_poll_response"],
+    [jsonResponse({ code: -701, task: null }), "invalid_poll_response"],
+    [jsonResponse({ data: { error: "gateway error" }, task: null }), "invalid_poll_response"],
+    [jsonResponse({ code: "invalid_device", message: "not for display" }, 400), "http_400 invalid_device"],
+    [jsonResponse({ code: "unexpected text!" }, 502), "http_502"],
+  ]) {
+    const h = await createHarness({ onFetch: () => response });
+    await seed(h);
+    assert.equal((await h.poller.poll()).ok, false);
+    const status = await h.poller.getStatus();
+    assert.equal(status.state, "backoff");
+    assert.equal(status.lastError, error);
   }
 });
 
@@ -560,7 +588,7 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
       },
     },
     onFetch: (call) => {
-      if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+      if (call.url.endsWith("/report")) return jsonResponse({ ok: true, task: { taskId: "task-9", status: "succeeded" } });
       return jsonResponse({
         nextPollAfterMs: 15_000,
         task: {
@@ -574,7 +602,7 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   });
   await seed(h);
   const result = await h.poller.poll();
-  assert.equal(result.task, "task-9");
+  assert.deepEqual(result, { ok: true, task: "task-9" });
   assert.equal(h.polls().length, 1);
   assertShortPost(h.polls()[0]);
   assert.equal(h.polls()[0].url, `${GATEWAY}/api/pagelens/flows/tasks/poll`);
@@ -585,7 +613,7 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(h.polls()[0].body.shellVersion, "0.12.2");
   assert.equal(h.polls()[0].body.browserVendor, "chrome");
   assert.equal(h.polls()[0].body.browserProfileHint, detectBrowserProfileHint(h.navigator));
-  assert.deepEqual(h.polls()[0].body.supportedFlows, ["web-page-collector"]);
+  assert.deepEqual(h.polls()[0].body.supportedFlows, ["web-page-collector", "xhs-lead-discovery"]);
   assert.equal(h.polls()[0].body.busy, false);
   assert.deepEqual(seen.prepare, { flowId: "web-page-collector", options: { requireWrite: false } });
   assert.deepEqual(seen.params, { url: "https://example.com/item", extractMode: "text" });
@@ -609,6 +637,36 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(report.body.browserVendor, "chrome");
   assert.equal((await h.poller.getStatus()).lastTask.status, "succeeded");
   assert.equal(h.armed()[0].ms, 15_000);
+});
+
+test("a rejected or lost report never records success or repeats the execution", async () => {
+  for (const [respond, error] of [
+    [() => jsonResponse({ ok: false, code: "lease_mismatch" }, 409), "http_409 lease_mismatch"],
+    [() => jsonResponse({}), "invalid_report_response"],
+    [() => jsonResponse({ ok: false }), "invalid_report_response"],
+    [() => jsonResponse({ ok: true, data: { success: false } }), "invalid_report_response"],
+    [() => jsonResponse({ code: -702 }), "auth_required"],
+    [() => new Response("<html>login</html>"), "invalid_report_response"],
+    [() => { throw new Error("offline"); }, "network"],
+  ]) {
+    let runs = 0;
+    const task = { taskId: "task-9", flowId: "web-page-collector", leaseToken: "lease-9" };
+    const h = await createHarness({
+      onFetch: call => call.url.endsWith("/report") ? respond() : jsonResponse({ ok: true, task }),
+      flowReleaseClient: { async prepareFlowExecution() { return { allowed: true, mode: "remote" }; } },
+      executors: { "web-page-collector": async () => { runs++; return {}; } },
+    });
+    await seed(h);
+    assert.deepEqual(await h.poller.poll(), { ok: false, code: "report_failed", task: task.taskId });
+    const status = await h.poller.getStatus();
+    assert.equal(status.lastTask.status, "report_failed");
+    assert.equal(status.lastError, error);
+    assert.equal(status.state, error === "auth_required" ? "auth_required" : "backoff");
+    assert.ok(status.nextPollAt > h.clock.now);
+    assert.equal(runs, 1);
+    assert.equal(h.reports().length, 1);
+    assert.equal(h.reports()[0].body.status, "succeeded");
+  }
 });
 
 test("oversized collector results are clamped to 256 KiB before report", async () => {
@@ -907,8 +965,14 @@ test("default flowReleaseClient wiring enforces /api/identity before executing p
   assert.equal(reports()[1].body.status, "failed");
   assert.equal(reports()[1].body.errorCode, "identity_unavailable");
 
+  assert.ok(calls.every(call => !call.init.headers["x-industry-code"]));
+  await local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...SAVED, industryCode: "88" });
+  const scopedStart = calls.length;
   identityMode = "valid";
   await poller.pollNow();
+  for (const {url, init} of calls.slice(scopedStart)) {
+    assert.equal(init.headers["x-industry-code"], "88", url);
+  }
   assert.equal(runs.length, 1);
   assert.deepEqual(runs[0].params, { url: "https://example.com/item" });
   assert.deepEqual(runs[0].opts, {
@@ -1283,4 +1347,123 @@ test("relay waiting/revoked preserves direct short polling, leader_proxy/relay_t
   assert.equal(missingRelayResult.status, "failed");
   assert.equal(missingRelayResult.errorCode, "relay_not_connected");
   assert.deepEqual(noCookieCalls, []);
+});
+
+test("XHS direct and relay dispatch share a verified, capped, read-only background collector", async t => {
+  const flowId = "xhs-lead-discovery";
+  const task = {
+    taskId: "xhs-1", flowId, leaseToken: "lease-xhs",
+    params: {
+      keywords: ["AI 工具"], maxNotes: 8, minComments: 0, maxScrollRounds: 0,
+      tabId: 55, url: "https://example.invalid", useModel: true, autoUploadCrm: true,
+      request: { autoUploadCrm: true, tabId: 55 },
+    },
+  };
+  const previous = globalThis.chrome;
+  t.after(() => { globalThis.chrome = previous; });
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => {
+    clock += ms;
+    queueMicrotask(fn);
+  });
+  const created = [];
+  const removed = [];
+  const reports = [];
+  let authorized = true;
+  let loginRequired = false;
+  let redirected = false;
+  const notes = ["note001", "note002"].map(noteId => ({
+    noteId, url: `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=private`,
+    title: "AI 工具 private-title", authorName: "private-author", authorId: "author001",
+    likes: 1000, comments: 10, commentsKnown: true,
+  }));
+  globalThis.chrome = {
+    permissions: {
+      async contains({ origins }) {
+        assert.deepEqual(origins, ["https://www.xiaohongshu.com/*"]);
+        return authorized;
+      },
+      async request() { assert.fail("background tasks must not prompt for permission"); },
+    },
+    tabs: {
+      async create(options) {
+        assert.equal(options.active, false);
+        assert.equal(new URL(options.url).origin, "https://www.xiaohongshu.com");
+        assert.equal(new URL(options.url).searchParams.get("keyword"), "AI 工具");
+        const tab = { ...options, id: 71 + created.length, status: "complete" };
+        created.push(tab);
+        return tab;
+      },
+      async get(id) { return created.find(tab => tab.id === id); },
+      async remove(id) { removed.push(id); },
+    },
+    scripting: {
+      async executeScript({ target, args: [arg] }) {
+        assert.equal(target.tabId, created.at(-1).id);
+        if (redirected) {
+          assert.notEqual(created.at(-1).url, "https://example.invalid");
+          created.at(-1).url = "https://example.invalid";
+        }
+        if (loginRequired) return [{ result: { riskSignal: { kind: "login", code: "XHS_LOGIN_REQUIRED" } } }];
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes, loggedIn: true } }];
+        return [{ result: {
+          modalOpen: arg.action !== "close-note",
+          note: notes.find(note => note.noteId === arg.expectedNoteId),
+          comments: [{ nickname: "private-user", userId: "user12345", text: "求教程 private-comment" }],
+        } }];
+      },
+    },
+    storage: { local: {
+      async get() { return {}; },
+      async set(values) { reports.push(values["pagelens.xhs.lastReport.v1"]); },
+    } },
+  };
+  let release = { allowed: true, mode: "remote", payload: { limits: { maxNotes: 2 } }, paramsCap: { maxNotes: 1 } };
+  const h = await createHarness({
+    flowReleaseClient: {
+      async prepareFlowExecution(id, options) {
+        assert.equal(id, flowId);
+        assert.deepEqual(options, { requireWrite: false });
+        return release;
+      },
+    },
+    onFetch: call => jsonResponse(call.url.endsWith("/report") ? { ok: true } : { task }),
+  });
+  await seed(h);
+  await h.poller.poll();
+  const meta = await h.poller.getDeviceMetadata();
+  assert.ok(meta.supportedFlows.includes(flowId));
+  for (const payload of [meta, h.polls()[0].body]) {
+    assert.ok(payload.capabilities.some(cap => cap.kind === "flow" && cap.id === flowId && cap.sideEffect === "read"));
+  }
+  const direct = h.reports()[0].body;
+  assert.equal(direct.status, "succeeded", direct.errorMessage);
+  assert.equal(direct.result.scannedNotes, 2);
+  assert.equal(direct.result.detailedNotes, 1);
+  assert.equal(direct.result.leadsCount, 2);
+  assert.equal(direct.result.autoUploadCrm, false);
+  assert.doesNotMatch(JSON.stringify(direct.result), /private|xsec_token|user12345/);
+  assert.equal(reports[0].leads.length, 2);
+  assert.equal(reports[0].crmUpload, undefined);
+  assert.equal(reports[0].aiAnalysis, undefined);
+  release = { allowed: true, mode: "remote", payload: { limits: { maxNotes: 1 } }, paramsCap: { maxNotes: 2 } };
+  const relay = await h.poller.executeDispatchedTask(task);
+  assert.equal(relay.status, "succeeded", relay.errorMessage);
+  assert.equal(relay.result.detailedNotes, 1);
+  assert.equal(h.reports().length, 1, "relay reports do not go through the direct route");
+  loginRequired = true;
+  const login = await h.poller.executeDispatchedTask(task);
+  assert.equal(login.status, "failed");
+  assert.equal(login.errorCode, "XHS_LOGIN_REQUIRED");
+  loginRequired = false;
+  redirected = true;
+  assert.equal((await h.poller.executeDispatchedTask(task)).errorCode, "xhs_tab_changed");
+  authorized = false;
+  assert.equal((await h.poller.executeDispatchedTask(task)).errorCode, "missing_permission");
+  release = { allowed: false, mode: "remote", decision: "verify_fail" };
+  assert.equal((await h.poller.executeDispatchedTask(task)).errorCode, "verify_fail");
+  assert.equal(created.length, 4);
+  assert.deepEqual(removed, [71, 72, 73], "leave the redirected tab alone");
 });

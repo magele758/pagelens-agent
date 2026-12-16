@@ -133,6 +133,12 @@ export function gatewayOriginPattern(baseUrl) {
   return `${url.protocol}//${host}/*`;
 }
 
+export function industryHeaders(code) {
+  if (code == null || code === "") return {};
+  if (typeof code !== "string" || !/^[0-9]{1,8}$/.test(code)) throw new Error("行业码必须是 1 到 8 位数字");
+  return { "x-industry-code": code };
+}
+
 export function normalizeFlowReleaseConfig(raw = {}) {
   const obj = raw && typeof raw === "object" ? raw : {};
   const baseUrl = String(obj.baseUrl || "").trim().replace(/\/+$/, "");
@@ -146,6 +152,7 @@ export function normalizeFlowReleaseConfig(raw = {}) {
   }
   return {
     enabled: Boolean(obj.enabled && baseUrl),
+    ...(obj.industryCode ? { industryCode: obj.industryCode } : {}),
     // 显式 false 才是可编辑。缺省字段在这里仍是 false；发行包是否锁定要看原始 JSON 的 locked !== false。
     locked: obj.locked === false ? false : Boolean(obj.locked),
     baseUrl,

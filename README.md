@@ -48,7 +48,7 @@ python3 extension/tools/mock_llm.py
 
 ---
 
-当前版本 **0.12.21**（Manifest V3，主界面是 Side Panel，不是弹窗）。
+当前版本 **0.12.22**（Manifest V3，主界面是 Side Panel，不是弹窗）。
 
 
 ## 设计初衷

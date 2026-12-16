@@ -1,6 +1,6 @@
 import { chromeLocalStorageAdapter } from "./cache.js";
 import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
-import { FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
+import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders, gatewayOriginPattern, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
 import { detectBrowserProfileHint, detectBrowserVendor, FLOW_TASK_STORAGE_KEYS, normalizeDeviceName } from "./task-contract.js";
 
 export { gatewayOriginPattern };
@@ -17,9 +17,9 @@ const AUTH_CONNECT = "未登录公司网关，请先点击「打开管理台 / �
 const LOCKED = "当前企业发行包已锁定网关配置。";
 const NO_SIGNING_KEYS = "未能从公司网关获取可用的签名公钥，请确认网关已配置活跃公钥后再连接。";
 const CONFIG_FIELDS = Object.freeze([
-  "enabled", "baseUrl", "deviceId", "accountSlot", "deviceName", "taskPollingEnabled", "trustedPublicKeys", "allowUnverifiedDev",
+  "enabled", "baseUrl", "deviceId", "accountSlot", "deviceName", "industryCode", "taskPollingEnabled", "trustedPublicKeys", "allowUnverifiedDev",
 ]);
-const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot", "deviceName", "taskPollingEnabled"]);
+const UNLOCKED_WHEN_PACKAGED = new Set(["deviceId", "accountSlot", "deviceName", "industryCode", "taskPollingEnabled"]);
 const FORBIDDEN_KEY_IDS = new Set(["__proto__", "prototype", "constructor"]);
 
 // 小红书试点只做只读获客与 CRM 入库。旧版触达额度、档位和开关一律丢弃，只保留 maxNotes 等只读上限。
@@ -76,6 +76,7 @@ export function mergeFlowReleaseSettings({
   const merged = locked
     ? {
         ...packagedObj,
+        industryCode: savedObj.industryCode ?? packagedObj.industryCode ?? "",
         ...(typeof savedObj.deviceId === "string" && savedObj.deviceId.trim() ? { deviceId: savedObj.deviceId.trim() } : {}),
         ...(typeof savedObj.accountSlot === "string" && savedObj.accountSlot.trim() ? { accountSlot: savedObj.accountSlot.trim() } : {}),
         deviceName,
@@ -271,9 +272,9 @@ export async function createSidepanelFlowRelease() {
     }
   }
 
-  async function fetchCurrentIdentity(baseUrl) {
+  async function fetchCurrentIdentity(baseUrl, industryCode) {
     lastIdentity = null;
-    lastIdentity = await fetchGatewayIdentity(baseUrl, fetchImpl);
+    lastIdentity = await fetchGatewayIdentity(baseUrl, fetchImpl, industryCode);
     return lastIdentity;
   }
 
@@ -291,6 +292,7 @@ export async function createSidepanelFlowRelease() {
       baseUrl: config.baseUrl,
       deviceId: config.deviceId,
       accountSlot: config.accountSlot,
+      industryCode: config.industryCode || "",
       deviceName: merged.deviceName || "",
       taskPollingEnabled: merged.taskPollingEnabled === true,
       browserVendor: detectBrowserVendor(),
@@ -306,6 +308,10 @@ export async function createSidepanelFlowRelease() {
     const current = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
     const base = rawObject(current);
     const next = { ...patch };
+    if (Object.hasOwn(next, "industryCode")) {
+      industryHeaders(next.industryCode);
+      if (next.industryCode !== base.industryCode) lastIdentity = null;
+    }
     if (Object.hasOwn(next, "deviceName")) {
       next.deviceName = normalizeDeviceName(next.deviceName);
       await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, next.deviceName);
@@ -400,6 +406,22 @@ export async function createSidepanelFlowRelease() {
     },
     getStatus: statusOf,
     saveConfig,
+    async listIndustries() {
+      const config = normalizeFlowReleaseConfig(await readConfig());
+      if (!config.enabled || !config.baseUrl || !(await hostPermissionGranted(config.baseUrl))) {
+        throw new Error("请先授权并连接公司网关。");
+      }
+      const response = await fetchImpl(`${config.baseUrl}/api/identity/editions`, {
+        method: "GET", credentials: "include", cache: "no-store", redirect: "error",
+        headers: { Accept: "application/json" }, signal: AbortSignal.timeout(10000),
+      });
+      if (!response.ok) throw new Error(`无法读取行业列表（HTTP ${response.status}）。`);
+      const body = await response.json();
+      const rows = body?.editions ?? body?.data?.editions;
+      if (!Array.isArray(rows)) throw new Error("请检查 Tengo 登录状态后重试。");
+      return rows.filter(row => row?.enabled !== false && /^0-[0-9]{1,8}$/.test(row?.value))
+        .map(row => ({ code: row.value.slice(2), label: String(row.label || row.value).slice(0, 80) }));
+    },
     async reportFlowEvent(event, info) {
       try {
         return await client.reportFlowEvent(event, info);
@@ -447,7 +469,7 @@ export async function createSidepanelFlowRelease() {
         notifyFlowTaskConfigChanged();
         return { ok: true, status: await statusOf() };
       }
-      await persistConfig({ enabled: true, baseUrl: target, trustedPublicKeys });
+      await persistConfig({ enabled: true, baseUrl: target, trustedPublicKeys, ...(target !== current.baseUrl ? { industryCode: "" } : {}) });
       liveEnabled = true;
       notifyFlowTaskConfigChanged();
       return { ok: true, status: await statusOf() };
@@ -516,7 +538,7 @@ export async function createSidepanelFlowRelease() {
         }
         return { ...result, flows: [], message: CATALOG_UNAVAILABLE };
       }
-      const identity = await fetchCurrentIdentity(config.baseUrl).catch(() => null);
+      const identity = await fetchCurrentIdentity(config.baseUrl, config.industryCode).catch(() => null);
       const enriched = identity ? { ...result, identity } : result;
       if (!enriched.shellUpdate?.required) return enriched;
       return {

@@ -8,6 +8,7 @@
 
 import {
   compareSemver,
+  industryHeaders,
   FLOW_RELEASE_STORAGE_KEYS,
   FLOW_SCHEMA_VERSION_MAX,
   normalizeFlowReleaseConfig,
@@ -308,7 +309,7 @@ function normalizeIdentity(raw) {
   return { tenantId, userId, identify, edition, scope: [tenantId, userId, identify, edition].join(":") };
 }
 
-export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch) {
+export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch, industryCode) {
   const cleanBase = String(baseUrl || "").trim().replace(/\/+$/, "");
   if (!cleanBase || typeof fetchImpl !== "function") return null;
   const init = {
@@ -316,7 +317,7 @@ export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch
     credentials: "include",
     cache: "no-store",
     redirect: "error",
-    headers: { Accept: "application/json" },
+    headers: { Accept: "application/json", ...industryHeaders(industryCode) },
   };
   if (typeof globalThis.AbortSignal?.timeout === "function") init.signal = globalThis.AbortSignal.timeout(5_000);
   const response = await fetchImpl(`${cleanBase}/api/identity`, init);
@@ -393,7 +394,7 @@ export function createFlowReleaseClient(options = {}) {
     if (!options.getIdentity) return null;
     let identity;
     try {
-      identity = normalizeIdentity(await options.getIdentity(config.baseUrl));
+      identity = normalizeIdentity(await options.getIdentity(config.baseUrl, config.industryCode));
     } catch (error) {
       if (error?.code === "auth_required") return denial(error.code, AUTH_REQUIRED_MESSAGE);
     }
@@ -412,6 +413,7 @@ export function createFlowReleaseClient(options = {}) {
       "Content-Type": "application/json",
       ...(config.headers || {}),
       ...extraHeaders,
+      ...industryHeaders(config.industryCode),
     };
     let response;
     try {
@@ -910,7 +912,7 @@ export function getDefaultFlowReleaseClient() {
     defaultClient = createFlowReleaseClient({
       storage,
       getConfig: () => loadFlowReleaseConfig(storage),
-      getIdentity: fetchGatewayIdentity,
+      getIdentity: (baseUrl, code) => fetchGatewayIdentity(baseUrl, globalThis.fetch, code),
       getShellVersion: () => textOf(globalThis.chrome?.runtime?.getManifest?.()?.version),
     });
   }

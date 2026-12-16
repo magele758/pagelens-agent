@@ -161,7 +161,7 @@ export async function openXhsWorkflowTab({
   }
 
   const usable = Number.isInteger(tab?.id) && (tab.active === true || allowInactive === true);
-  const wantActive = !(allowInactive === true && tab?.active === false);
+  const wantActive = !(allowInactive === true && (!tab || tab.active === false));
   const matched = usable && matchesPage(tab, accept);
   const reuseInPlace = matched && (!navigateIfMatched || sameLocation(tab.url, href));
   let target;
