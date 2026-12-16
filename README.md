@@ -195,11 +195,11 @@ node native/install-native-host.mjs --extension-id <扩展ID>
 
 登录、支付、下单仍然要你说清楚才做。不会自己去买东西或改密码。
 
-操作过的标签会进一个橙色 **任务分组**，名字类似 `PL · 你的问题`，方便辨认。说「把这批关掉」会关掉这一组。点「新」开下一场对话，再操作会开新组。
+普通 `open_tab` 默认不分组。只有多页批量自动化显式传入 `taskGroup: true` 时，从第二个相关任务页起才会建立临时任务分组（标题类似 `PL · 你的问题`）。任务结束后自动解组并保留页面。说「把这批关掉」可提前关闭该组。
 
-可以直接提出整体任务，例如「比较这两份报告，分别核对样本量、成功率，再给出结论」，并附上两个网址。PageLens 会判断是否适合并行，自己拆分任务、为每项分工新开后台窗口，并在当前对话收齐结果后汇总。一次最多派发七项。简单任务可以直接完成，工作窗口保留供核对来源。需要查看进度或失败原因时，可展开「窗口协作」。
+可以直接提出整体任务，例如「比较这两份报告，分别核对样本量、成功率，再给出结论」，并附上两个网址。PageLens 会判断是否适合并行，自己拆分任务、为每项分工新开后台窗口，并在当前对话收齐结果后汇总。一次最多派发七项。简单任务可以直接完成。并行调研工作窗口默认在任务完成后自动清理（`researchWindowCleanup: "auto"`）；如需保留工作窗口以便核对来源，可在设置「调研完成后处理」中切为保留模式（`keep`）。需要查看进度或失败原因时，可展开「窗口协作」。
 
-要同时做两项任务，在侧栏说「新开一个独立的 Chrome 窗口」，或点「历史会话 → 新建任务窗口」。在新窗口的 PageLens 侧栏开始第二项任务。两个窗口各自保存当前对话、管理自己的标签组。切换前台窗口时，两项任务仍在各自窗口打开标签；同一窗口已有 Agent 任务运行时，再次发送会提示窗口正忙。
+同一窗口内也可以点会话栏的 **「+」** 开启多个并行会话，同时流式运行。忙状态按单个会话隔离（`SESSION_BUSY`）：同一会话执行中再次发送，才会提示当前会话正忙，并引导新建并行会话。也可以新开独立 Chrome 窗口分头运行：在侧栏说「新开一个独立的 Chrome 窗口」，或点「历史会话 → 新建任务窗口」，在新窗口的 PageLens 侧栏开始第二项任务。两个窗口各自保存当前对话、管理自己的标签组；切换前台窗口时，两项任务仍在各自窗口打开标签。
 
 在侧栏顶部展开 **窗口协作** 可以看到本窗口编号。选择接收窗口，输入内容，点 **发消息** 即可给对方留言。点 **委派任务**，对方窗口的 PageLens 会在后台使用该窗口的标签执行。任务结果、窗口占用、失败或取消状态会自动显示在发起窗口。目标窗口保持打开即可，侧栏可以收起。同一次浏览器会话内，重新打开侧栏可以查看近期来信和任务记录。
 
@@ -254,7 +254,7 @@ Chrome 不允许扩展随便互调。你机器上目前接得上的只有：
 
 工作流站点在安装时预授权，不是每进一个已列入的站再点一次。当前是 **58** 条仅 https、无端口的匹配模式（核心工作流 32、TikTok 区域 7、Amazon 19），与 `extension/manifest.json` 的 `host_permissions` 及 `extension/lib/workflow-host-permissions.js` 逐条对齐。`<all_urls>` 与本机回环不在这份清单里。其余站点按需申请。入口与控件见 [产品功能地图](docs/feature-map.md)。
 
-- **小红书**：热点话题获客只做只读采集和受控 CRM 入库。面板不提供私信、评论触达、草稿预填或真实发送；「标记已留资」和单独重试 CRM 只更新 CRM 标签与同步状态，不向小红书写消息。
+- **小红书**：热点话题获客只读取公开笔记与评论并筛选线索；侧栏可按设置把有价值用户去重写入自配的 ai-agent-node CRM。中继（Relay）路径下发的 `xhs-lead-discovery` 只读采集并回传统计，不调用模型、不上传 CRM。本机直连已验权轮询（`reportViaRelay: false`，且当前浏览器已完成身份核验、非离线降级）仅在本机事先显式保存授权配置后，才按本机设置调用网关模型，并把合格线索上传到同一账号的 CRM；远端请求不能凭空开启 CRM 或更换端点，写入前会再次核验授权与本机设置。面板、直连 Bot 与 Relay 后台均不提供私信、评论触达、草稿预填或真实发送。「标记已留资」和单独重试 CRM 同步只更新 CRM 标签与同步状态，不向小红书写入消息（见 `extension/flows/xiaohongshu/README.md`）。
 - **TikTok Shop**：商品、活动、营销、订单与资金是卖家中心的只读运营数据，可导出 JSON/CSV。墨西哥卖家中心另支持草稿、调价、提审、下架和标题更新，操作发生在已登录的卖家页。
 - **本机多浏览器中继与设备**：设置 → 基础配置 → 版本与远程工作流可开启本机多浏览器中继，在同一账号下共享登录。「断开并移除设备」会清理本机设备 ID 与中继凭据。服务端返回 `410 device_revoked`，或推送 `device.revoked` / `relay.revoked` 时，停止轮询并阻止旧设备自动复活。
 
@@ -287,7 +287,7 @@ python3 extension/tools/mock_llm.py
 
 侧栏是常规交互的编排中心（显式开启的外部委派与远程定时采集等高级能力可由 `sw.js` 后台调度），日常 `sw.js` 负责开栏与右键选区。常规对话的模型与工具在 side panel 里跑，本机能力走 Native Host，没有独立后端；密钥和对话在本机。
 
-主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。侧栏生产循环传入 `maxTurns: 0`（不设轮次上限）；未传入时库默认最多 12 轮，委派任务默认最多 12 步。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回，配合 **Micro-Compact** 与 **Safe Session Cut** 控制上下文。构建：`npm run bundle:agent-loop`。
+主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。侧栏生产循环传入 `maxTurns: 0`（不设轮次上限）；未传入时库默认最多 12 轮，委派任务默认最多 12 步。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回。生产侧栏的上下文裁剪走打包内核的折叠预算微压缩与可见窗口裁剪（`extension/sidepanel/agent-loop.js` → `extension/vendor/agent-loop-mini.mjs`）；`extension/lib/agent/context.js` 另保留独立的 `safeSessionCut` 辅助。构建：`npm run bundle:agent-loop`。
 
 #### 上下文治理与长输出拦截（Tool Output Guardian）
 
@@ -300,11 +300,11 @@ python3 extension/tools/mock_llm.py
 2. **Agentic 搜索与分页召回**：
    - 提供核心常驻工具 `search_tool_artifact`（支持关键词与正则表达式，在已载入的归档正文上做纯 JS 词法扫描）与 `read_tool_page`（按页翻阅指定分卷）。
    - **无需引入外部 Embedding 模型配置**，零外部网络请求，精准匹配代码、报错、参数和文字。
-3. **Micro-Compact 微压缩**：
-   - 历史迭代中已消费的旧 tool 结果在下一轮自动收拢为单行 Stub 标记（保留 tool call 和 artifact 引用句柄，剔除长正文），释放注意力与上下文预算。
-4. **Safe Session Cut 安全会话截断**：
-   - 多轮超长对话（≥14 轮且超出预算）时，保留首轮 User 任务意图（防目标漂移）与最近的活跃交互窗口，安全裁剪中间冗余轮次。
-   - 严格遵循 `tool_calls` 与 `tool` 结果成对裁剪（Tool Wave 原子性规则），杜绝 OpenAI 协议报错；底层 IndexedDB 始终保留全量无损历史，删除会话时级联清理对应 Artifacts。
+3. **折叠预算微压缩与可见窗口裁剪**（生产侧栏）：
+   - 打包内核 `@mage-ai-lab/agent-loop/mini` 在发给模型前做折叠预算微压缩：已消费的旧 tool 结果收拢为占位，超长结果再按硬上限裁短。超出历史 token 预算时，按可见窗口裁到闭合的 `tool_calls` / `tool` 波次。
+4. **`safeSessionCut` 辅助**（`extension/lib/agent/context.js`，不在上述生产内核路径里）：
+   - 消息数 `>= 14` 且超出预算时，保留首条用户消息与尾部活跃窗口，按 `tool_calls` / `tool` 成对边界裁剪中间记录。
+   - 持久化有上限：单条消息正文截断上限 `100,000` 字符（`MAX_TEXT`），运行检查点里的 tool 正文另截到 `12,000` 字符（`MAX_TOOL_CONTENT`）；运行中检查点保留最近 `80` 条规范化消息（`MAX_RUN_MESSAGES`）；本地最多保留 `200` 个会话（`MAX_SESSIONS`）。删除会话时级联清理对应 Artifacts。
 
 工具分两层：
 
