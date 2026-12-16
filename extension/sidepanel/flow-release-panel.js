@@ -1,3 +1,4 @@
+import { FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import { getActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { countVisibleRemoteFlows, formatShellUpdateNotice } from "./workflow-catalog.js";
 
@@ -303,6 +304,7 @@ function formatPollerStatus(raw) {
     // Never render arbitrary gateway responses or failed request URLs.
     if (/^http_\d{3}(?: [a-zA-Z0-9_-]{1,48})?$/.test(code)) reason = code.replace("http_", "HTTP ");
     else if (code === "rate_limited") reason = "请求过于频繁，请等待自动重试";
+    else if (code === "invalid_report_response") reason = "任务回执未确认，请先查询原任务状态";
     else if (code === "invalid_poll_response") reason = "任务接口未返回有效心跳，请检查网关和登录状态";
     else reason = "无法连接任务接口，请检查网络和网关授权";
   }
@@ -338,6 +340,9 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   const disconnectButton = root.querySelector("#btn-flow-release-disconnect");
   const keys = root.querySelector("[data-flow-release=keys]");
   const deviceNameInput = root.querySelector("#flow-release-device-name");
+  const industrySelect = root.querySelector("#flow-release-industry-code");
+  const loadIndustriesButton = root.querySelector("#btn-flow-release-load-industries");
+  const industryHint = root.querySelector("#flow-release-industry-hint");
   const accountSlotInput = root.querySelector("#flow-release-account-slot");
   const saveDeviceButton = root.querySelector("#btn-flow-release-save-device");
   const pollingInput = root.querySelector("#flow-release-task-polling");
@@ -372,6 +377,9 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   let knownVersion = "";
   let unlocked = false;
   let savedBase = "";
+  let savedIndustry = null;
+  let industryGateway = "";
+  let industryLabels = new Map();
   let fallbackDeviceName = "";
   let fallbackAccountSlot = "";
   let lastRelaySnapshot = null;
@@ -660,7 +668,63 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     renderUpdateBox(result?.shellUpdate, result?.shellVersion || knownVersion);
   }
 
+  function showIndustryOptions(selected) {
+    if (!industrySelect) return;
+    // The saved code can be valid even before the list is loaded or when the gateway is offline.
+    const choices = new Map(industryLabels);
+    for (const code of [savedIndustry, selected]) {
+      if (code && !choices.has(code)) choices.set(code, `行业代码 ${code}`);
+    }
+    industrySelect.options.length = 1;
+    for (const [code, label] of choices) {
+      const option = doc.createElement("option");
+      option.value = code;
+      option.textContent = label;
+      industrySelect.append(option);
+    }
+    industrySelect.value = selected;
+  }
+
+  function renderIndustry(current) {
+    if (!industrySelect || !loadIndustriesButton) return;
+    const gateway = current?.enabled ? current.baseUrl || "" : "";
+    const code = String(current?.industryCode ?? "").trim();
+    if (industryGateway !== gateway || savedIndustry !== code) {
+      if (industryGateway !== gateway) industryLabels.clear();
+      industryGateway = gateway;
+      savedIndustry = code;
+      showIndustryOptions(code);
+    }
+    loadIndustriesButton.disabled = !gateway || typeof flowRelease.listIndustries !== "function";
+  }
+
+  loadIndustriesButton?.addEventListener("click", async () => {
+    if (loadIndustriesButton.disabled || !industrySelect) return;
+    const gateway = industryGateway;
+    loadIndustriesButton.disabled = true;
+    text(industryHint, "正在加载可用行业…");
+    try {
+      const rows = await flowRelease.listIndustries();
+      if (destroyed || gateway !== industryGateway) return;
+      const choices = new Map();
+      for (const item of rows) {
+        const code = String(item?.code ?? "").trim();
+        if (code) choices.set(code, String(item.label || code));
+      }
+      industryLabels = choices;
+      showIndustryOptions(industrySelect.value);
+      text(industryHint, choices.size
+        ? "选择与 Bot 工作台相同的行业，再点「保存设备标识」。"
+        : "当前账号没有可选行业，已保留原设置。");
+    } catch (error) {
+      if (!destroyed && gateway === industryGateway) text(industryHint, error?.message || "行业加载失败，请确认网关已登录后重试。");
+    } finally {
+      if (!destroyed && gateway === industryGateway) loadIndustriesButton.disabled = false;
+    }
+  });
+
   function renderDeviceIdentity(current) {
+    renderIndustry(current);
     fallbackDeviceName = clampText(current?.deviceName, 80);
     fallbackAccountSlot = clampText(current?.accountSlot, 80);
     if (deviceNameInput && doc?.activeElement !== deviceNameInput) {
@@ -774,6 +838,9 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   const storageEvents = getChrome()?.storage?.onChanged;
   const handleStorageChanged = (changes, areaName) => {
     if (destroyed || areaName !== "local") return;
+    if (changes?.[FLOW_TASK_STORAGE_KEYS.status]?.newValue) {
+      text(pollerLine, formatPollerStatus(changes[FLOW_TASK_STORAGE_KEYS.status].newValue));
+    }
     if (!changes || !Object.hasOwn(changes, RELAY_STATUS_STORAGE_KEY)) return;
     const prevConnected = lastRelaySnapshot?.connected === true;
     renderRelayStatus(changes[RELAY_STATUS_STORAGE_KEY]?.newValue);
@@ -1031,15 +1098,23 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       return;
     }
     saveDeviceButton.disabled = true;
+    const industryCode = industrySelect?.value ?? "";
+    const industryChanged = savedIndustry !== null && savedIndustry !== industryCode;
     setStatus("正在保存设备标识…");
     try {
       await flowRelease.saveConfig({
         deviceName: deviceNameInput?.value || "",
         accountSlot: String(accountSlotInput?.value || "").trim(),
+        ...(industryChanged || savedIndustry ? { industryCode } : {}),
         taskPollingEnabled: pollingInput?.checked === true,
       });
       setStatus("已保存设备标识。");
-      await showStatus({ keepStatus: true });
+      if (industryChanged) {
+        text(industryHint, "已保存行业。");
+        await refreshAfterChange("已保存设备标识。");
+      } else {
+        await showStatus({ keepStatus: true });
+      }
     } catch (error) {
       setStatus(error?.message || "保存设备标识失败", "alert");
     } finally {

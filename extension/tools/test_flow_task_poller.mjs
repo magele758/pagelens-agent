@@ -175,6 +175,7 @@ test("storage keys match the task contract and locked profiles keep their own na
     assert.equal(status.shellVersion, "0.12.2");
     assert.equal(status.browserVendor, detectBrowserVendor());
     assert.equal(status.browserProfileHint, detectBrowserProfileHint());
+    await assert.rejects(release.saveConfig({ industryCode: "6\nX-Other: bad" }), /行业码/);
     const beforeConnect = messages.length;
     const connected = await release.connectGateway({ signingKeys: { "alpha-key": "pub" }, fetchKeys: false });
     assert.equal(connected.ok, true);
@@ -199,7 +200,9 @@ test("storage keys match the task contract and locked profiles keep their own na
     assert.equal(messages.at(-1)?.type, "pl.flowTasks.configChanged");
     assert.equal(memory.get(FLOW_RELEASE_DEVICE_NAME_KEY), "Fingerprint 01");
     assert.equal(memory.get(FLOW_RELEASE_TASK_POLLING_KEY), false);
+    await release.saveConfig({ industryCode: "88" });
     const again = await release.getStatus();
+    assert.equal(again.industryCode, "88");
     assert.equal(again.deviceName, "Fingerprint 01");
     assert.equal(again.taskPollingEnabled, false);
     assert.equal(again.deviceId, "pl-custom-device");
@@ -431,9 +434,15 @@ test("429 honors Retry-After with a 60s floor, and 401/403 back off for five min
   assert.equal(floored.lastAlarm().info.delayInMinutes, 1);
   assert.equal((await floored.poller.getStatus()).nextPollAt, floored.clock.now + 60_000);
 
-  for (const statusCode of [401, 403]) {
+  for (const response of [
+    jsonResponse({ error: "login" }, 401),
+    jsonResponse({ error: "login" }, 403),
+    jsonResponse({ code: -702 }),
+    jsonResponse({ code: -702, task: null }),
+    jsonResponse({ data: { code: "-702" }, nextPollAfterMs: 15_000 }),
+  ]) {
     const auth = await createHarness({
-      onFetch: () => jsonResponse({ error: "login" }, statusCode),
+      onFetch: () => response,
     });
     await seed(auth);
     const result = await auth.poller.poll();
@@ -449,7 +458,9 @@ test("poll reports gateway errors instead of showing a false idle heartbeat", as
   for (const [response, error] of [
     [new Response("<html>login</html>"), "invalid_poll_response"],
     [jsonResponse({ ok: false, task: null }), "invalid_poll_response"],
-    [jsonResponse({ code: -702 }), "invalid_poll_response"],
+    [jsonResponse({ success: false, task: null }), "invalid_poll_response"],
+    [jsonResponse({ code: -701, task: null }), "invalid_poll_response"],
+    [jsonResponse({ data: { error: "gateway error" }, task: null }), "invalid_poll_response"],
     [jsonResponse({ code: "invalid_device", message: "not for display" }, 400), "http_400 invalid_device"],
     [jsonResponse({ code: "unexpected text!" }, 502), "http_502"],
   ]) {
@@ -577,7 +588,7 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
       },
     },
     onFetch: (call) => {
-      if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+      if (call.url.endsWith("/report")) return jsonResponse({ ok: true, task: { taskId: "task-9", status: "succeeded" } });
       return jsonResponse({
         nextPollAfterMs: 15_000,
         task: {
@@ -591,7 +602,7 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   });
   await seed(h);
   const result = await h.poller.poll();
-  assert.equal(result.task, "task-9");
+  assert.deepEqual(result, { ok: true, task: "task-9" });
   assert.equal(h.polls().length, 1);
   assertShortPost(h.polls()[0]);
   assert.equal(h.polls()[0].url, `${GATEWAY}/api/pagelens/flows/tasks/poll`);
@@ -626,6 +637,36 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(report.body.browserVendor, "chrome");
   assert.equal((await h.poller.getStatus()).lastTask.status, "succeeded");
   assert.equal(h.armed()[0].ms, 15_000);
+});
+
+test("a rejected or lost report never records success or repeats the execution", async () => {
+  for (const [respond, error] of [
+    [() => jsonResponse({ ok: false, code: "lease_mismatch" }, 409), "http_409 lease_mismatch"],
+    [() => jsonResponse({}), "invalid_report_response"],
+    [() => jsonResponse({ ok: false }), "invalid_report_response"],
+    [() => jsonResponse({ ok: true, data: { success: false } }), "invalid_report_response"],
+    [() => jsonResponse({ code: -702 }), "auth_required"],
+    [() => new Response("<html>login</html>"), "invalid_report_response"],
+    [() => { throw new Error("offline"); }, "network"],
+  ]) {
+    let runs = 0;
+    const task = { taskId: "task-9", flowId: "web-page-collector", leaseToken: "lease-9" };
+    const h = await createHarness({
+      onFetch: call => call.url.endsWith("/report") ? respond() : jsonResponse({ ok: true, task }),
+      flowReleaseClient: { async prepareFlowExecution() { return { allowed: true, mode: "remote" }; } },
+      executors: { "web-page-collector": async () => { runs++; return {}; } },
+    });
+    await seed(h);
+    assert.deepEqual(await h.poller.poll(), { ok: false, code: "report_failed", task: task.taskId });
+    const status = await h.poller.getStatus();
+    assert.equal(status.lastTask.status, "report_failed");
+    assert.equal(status.lastError, error);
+    assert.equal(status.state, error === "auth_required" ? "auth_required" : "backoff");
+    assert.ok(status.nextPollAt > h.clock.now);
+    assert.equal(runs, 1);
+    assert.equal(h.reports().length, 1);
+    assert.equal(h.reports()[0].body.status, "succeeded");
+  }
 });
 
 test("oversized collector results are clamped to 256 KiB before report", async () => {
@@ -924,8 +965,14 @@ test("default flowReleaseClient wiring enforces /api/identity before executing p
   assert.equal(reports()[1].body.status, "failed");
   assert.equal(reports()[1].body.errorCode, "identity_unavailable");
 
+  assert.ok(calls.every(call => !call.init.headers["x-industry-code"]));
+  await local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...SAVED, industryCode: "88" });
+  const scopedStart = calls.length;
   identityMode = "valid";
   await poller.pollNow();
+  for (const {url, init} of calls.slice(scopedStart)) {
+    assert.equal(init.headers["x-industry-code"], "88", url);
+  }
   assert.equal(runs.length, 1);
   assert.deepEqual(runs[0].params, { url: "https://example.com/item" });
   assert.deepEqual(runs[0].opts, {
