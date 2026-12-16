@@ -520,9 +520,10 @@ export async function runXhsLeadDiscovery({
   tab, keywords, sort = "general", criteria = {}, signal, onProgress, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random,
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
-  categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null,
+  categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null, background = false,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
+  if (background && !tab) ctx.allowInactive = true;
   return withXhsLock(signal, async () => {
     const effectiveAutoTag = autoTagKeywords !== false;
     const parsedCategoryTags = parseCategoryTags(categoryTags);

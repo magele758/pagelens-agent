@@ -445,6 +445,23 @@ test("429 honors Retry-After with a 60s floor, and 401/403 back off for five min
   }
 });
 
+test("poll reports gateway errors instead of showing a false idle heartbeat", async () => {
+  for (const [response, error] of [
+    [new Response("<html>login</html>"), "invalid_poll_response"],
+    [jsonResponse({ ok: false, task: null }), "invalid_poll_response"],
+    [jsonResponse({ code: -702 }), "invalid_poll_response"],
+    [jsonResponse({ code: "invalid_device", message: "not for display" }, 400), "http_400 invalid_device"],
+    [jsonResponse({ code: "unexpected text!" }, 502), "http_502"],
+  ]) {
+    const h = await createHarness({ onFetch: () => response });
+    await seed(h);
+    assert.equal((await h.poller.poll()).ok, false);
+    const status = await h.poller.getStatus();
+    assert.equal(status.state, "backoff");
+    assert.equal(status.lastError, error);
+  }
+});
+
 test("5xx and network failures use exponential backoff and reset after a success", async () => {
   let n = 0;
   const h = await createHarness({
@@ -585,7 +602,7 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(h.polls()[0].body.shellVersion, "0.12.2");
   assert.equal(h.polls()[0].body.browserVendor, "chrome");
   assert.equal(h.polls()[0].body.browserProfileHint, detectBrowserProfileHint(h.navigator));
-  assert.deepEqual(h.polls()[0].body.supportedFlows, ["web-page-collector"]);
+  assert.deepEqual(h.polls()[0].body.supportedFlows, ["web-page-collector", "xhs-lead-discovery"]);
   assert.equal(h.polls()[0].body.busy, false);
   assert.deepEqual(seen.prepare, { flowId: "web-page-collector", options: { requireWrite: false } });
   assert.deepEqual(seen.params, { url: "https://example.com/item", extractMode: "text" });
@@ -1283,4 +1300,123 @@ test("relay waiting/revoked preserves direct short polling, leader_proxy/relay_t
   assert.equal(missingRelayResult.status, "failed");
   assert.equal(missingRelayResult.errorCode, "relay_not_connected");
   assert.deepEqual(noCookieCalls, []);
+});
+
+test("XHS direct and relay dispatch share a verified, capped, read-only background collector", async t => {
+  const flowId = "xhs-lead-discovery";
+  const task = {
+    taskId: "xhs-1", flowId, leaseToken: "lease-xhs",
+    params: {
+      keywords: ["AI 工具"], maxNotes: 8, minComments: 0, maxScrollRounds: 0,
+      tabId: 55, url: "https://example.invalid", useModel: true, autoUploadCrm: true,
+      request: { autoUploadCrm: true, tabId: 55 },
+    },
+  };
+  const previous = globalThis.chrome;
+  t.after(() => { globalThis.chrome = previous; });
+  let clock = Date.now();
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(globalThis, "setTimeout", (fn, ms) => {
+    clock += ms;
+    queueMicrotask(fn);
+  });
+  const created = [];
+  const removed = [];
+  const reports = [];
+  let authorized = true;
+  let loginRequired = false;
+  let redirected = false;
+  const notes = ["note001", "note002"].map(noteId => ({
+    noteId, url: `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=private`,
+    title: "AI 工具 private-title", authorName: "private-author", authorId: "author001",
+    likes: 1000, comments: 10, commentsKnown: true,
+  }));
+  globalThis.chrome = {
+    permissions: {
+      async contains({ origins }) {
+        assert.deepEqual(origins, ["https://www.xiaohongshu.com/*"]);
+        return authorized;
+      },
+      async request() { assert.fail("background tasks must not prompt for permission"); },
+    },
+    tabs: {
+      async create(options) {
+        assert.equal(options.active, false);
+        assert.equal(new URL(options.url).origin, "https://www.xiaohongshu.com");
+        assert.equal(new URL(options.url).searchParams.get("keyword"), "AI 工具");
+        const tab = { ...options, id: 71 + created.length, status: "complete" };
+        created.push(tab);
+        return tab;
+      },
+      async get(id) { return created.find(tab => tab.id === id); },
+      async remove(id) { removed.push(id); },
+    },
+    scripting: {
+      async executeScript({ target, args: [arg] }) {
+        assert.equal(target.tabId, created.at(-1).id);
+        if (redirected) {
+          assert.notEqual(created.at(-1).url, "https://example.invalid");
+          created.at(-1).url = "https://example.invalid";
+        }
+        if (loginRequired) return [{ result: { riskSignal: { kind: "login", code: "XHS_LOGIN_REQUIRED" } } }];
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes, loggedIn: true } }];
+        return [{ result: {
+          modalOpen: arg.action !== "close-note",
+          note: notes.find(note => note.noteId === arg.expectedNoteId),
+          comments: [{ nickname: "private-user", userId: "user12345", text: "求教程 private-comment" }],
+        } }];
+      },
+    },
+    storage: { local: {
+      async get() { return {}; },
+      async set(values) { reports.push(values["pagelens.xhs.lastReport.v1"]); },
+    } },
+  };
+  let release = { allowed: true, mode: "remote", payload: { limits: { maxNotes: 2 } }, paramsCap: { maxNotes: 1 } };
+  const h = await createHarness({
+    flowReleaseClient: {
+      async prepareFlowExecution(id, options) {
+        assert.equal(id, flowId);
+        assert.deepEqual(options, { requireWrite: false });
+        return release;
+      },
+    },
+    onFetch: call => jsonResponse(call.url.endsWith("/report") ? { ok: true } : { task }),
+  });
+  await seed(h);
+  await h.poller.poll();
+  const meta = await h.poller.getDeviceMetadata();
+  assert.ok(meta.supportedFlows.includes(flowId));
+  for (const payload of [meta, h.polls()[0].body]) {
+    assert.ok(payload.capabilities.some(cap => cap.kind === "flow" && cap.id === flowId && cap.sideEffect === "read"));
+  }
+  const direct = h.reports()[0].body;
+  assert.equal(direct.status, "succeeded", direct.errorMessage);
+  assert.equal(direct.result.scannedNotes, 2);
+  assert.equal(direct.result.detailedNotes, 1);
+  assert.equal(direct.result.leadsCount, 2);
+  assert.equal(direct.result.autoUploadCrm, false);
+  assert.doesNotMatch(JSON.stringify(direct.result), /private|xsec_token|user12345/);
+  assert.equal(reports[0].leads.length, 2);
+  assert.equal(reports[0].crmUpload, undefined);
+  assert.equal(reports[0].aiAnalysis, undefined);
+  release = { allowed: true, mode: "remote", payload: { limits: { maxNotes: 1 } }, paramsCap: { maxNotes: 2 } };
+  const relay = await h.poller.executeDispatchedTask(task);
+  assert.equal(relay.status, "succeeded", relay.errorMessage);
+  assert.equal(relay.result.detailedNotes, 1);
+  assert.equal(h.reports().length, 1, "relay reports do not go through the direct route");
+  loginRequired = true;
+  const login = await h.poller.executeDispatchedTask(task);
+  assert.equal(login.status, "failed");
+  assert.equal(login.errorCode, "XHS_LOGIN_REQUIRED");
+  loginRequired = false;
+  redirected = true;
+  assert.equal((await h.poller.executeDispatchedTask(task)).errorCode, "xhs_tab_changed");
+  authorized = false;
+  assert.equal((await h.poller.executeDispatchedTask(task)).errorCode, "missing_permission");
+  release = { allowed: false, mode: "remote", decision: "verify_fail" };
+  assert.equal((await h.poller.executeDispatchedTask(task)).errorCode, "verify_fail");
+  assert.equal(created.length, 4);
+  assert.deepEqual(removed, [71, 72, 73], "leave the redirected tab alone");
 });

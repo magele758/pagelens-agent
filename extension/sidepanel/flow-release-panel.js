@@ -95,6 +95,7 @@ function keyLabel(current) {
 
 const POLLER_STATE_LABELS = {
   idle: "空闲",
+  polling: "正在连接",
   disabled: "未开启",
   backoff: "退避等待",
   auth_required: "需要登录",
@@ -296,7 +297,16 @@ function formatPollerStatus(raw) {
   const last = task?.flowId
     ? `${task.flowId}${task.status ? `/${task.status}` : ""}`
     : "—";
-  return `轮询 ${state} · 浏览器 ${vendor} · 下次 ${next} · 最近任务 ${last}`;
+  let reason = "";
+  if (status.state === "backoff") {
+    const code = String(status.lastError || "");
+    // Never render arbitrary gateway responses or failed request URLs.
+    if (/^http_\d{3}(?: [a-zA-Z0-9_-]{1,48})?$/.test(code)) reason = code.replace("http_", "HTTP ");
+    else if (code === "rate_limited") reason = "请求过于频繁，请等待自动重试";
+    else if (code === "invalid_poll_response") reason = "任务接口未返回有效心跳，请检查网关和登录状态";
+    else reason = "无法连接任务接口，请检查网络和网关授权";
+  }
+  return `轮询 ${state}${reason ? "（" + reason + "）" : ""} · 浏览器 ${vendor} · 下次 ${next} · 最近任务 ${last}`;
 }
 
 export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flowTasks, relay, clock } = {}) {

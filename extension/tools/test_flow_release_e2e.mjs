@@ -868,6 +868,10 @@ test("locked enterprise card saves device identity and reads the bot task poller
   await until(() => poller.textContent.includes("adspower") && poller.textContent.includes("web-page-collector"), "poller status");
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.status"), true);
+  view.chrome.runtime.sendMessage = async () => ({ state: "backoff", lastError: "http_400 invalid_device" });
+  await until(() => !byId("btn-flow-release-poll-now").disabled, "previous check finished");
+  byId("btn-flow-release-poll-now").click();
+  await until(() => poller.textContent.includes("HTTP 400 invalid_device"), "failed poll exposes diagnostic code");
 });
 
 test("XHS collection accepts the new enterprise user's first decision and retains the previous user's replay guard", async t => {

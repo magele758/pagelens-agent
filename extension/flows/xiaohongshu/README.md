@@ -39,6 +39,13 @@ node tools/agent-inbox.mjs wait JOB_ID --timeout 300000
 
 省略目标、标签或自动上传开关时使用本机已保存设置。完整参数和回执字段见[文件 inbox 说明](../../../docs/agent-inbox.md#小红书线索采集xhs_collect_leads)。
 
+## Bot 远程只读采集
+
+1. 首次使用时，在 Chrome 中允许扩展访问 `https://www.xiaohongshu.com/*`，并在同一浏览器登录小红书。可在流程面板点「读取当前页热点」完成站点授权。设置中连接网关并勾选「接收 Bot 远程定时任务」。
+2. 在普通 Bot 私聊中用 `pagelens_list_devices` 核对设备在线，再用 `pagelens_list_capabilities` 确认该设备声明了 `xhs-lead-discovery`。直连设备可在兼容模式下按 ID 派发，启用中继时可在员工设定中单独绑定浏览器与授权此 Flow。
+3. 用 `pagelens_dispatch_flow` 指定 `targetDeviceId` 和 `flowId: "xhs-lead-discovery"`。小样本测试参数为 `params: {"keywords":["AI工具"],"maxNotes":1,"minLikes":0,"minComments":0,"maxScrollRounds":0}`。同名顶层筛选条件优先于 `criteria`。最多 5 个关键词，每次最多 8 篇，签名规则可进一步限制数量。
+4. 用 `pagelens_query_task` 按任务 ID 核对回执。检查成功状态、已读详情数 `detailedNotes` 和线索数 `leadsCount`。发现页扫描数可能大于打开详情上限。登录或验证提示会中止任务。插件在独立后台标签执行，关闭模型分析和 CRM 上传，Bot 收到汇总，明细保存在插件的上次采集报告中。
+
 ## 采集边界
 
 - 阅读节奏只影响打开笔记、停留和滚动，不产生站内消息。

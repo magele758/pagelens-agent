@@ -8,12 +8,14 @@
 
 import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
 import { FLOW_RELEASE_STORAGE_KEYS } from "./contract.js";
+import { runXhsRemoteTask } from "../../flows/xiaohongshu/remote-task.js";
 import { runWebPageCollector } from "../../flows/web-collector/runtime.js";
 import {
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
   FLOW_RELEASE_TASK_POLLING_KEY,
   mergeFlowReleaseSettings,
+  XHS_PILOT_FLOW_ID,
 } from "./index.js";
 import {
   computeJitteredDelay,
@@ -46,6 +48,12 @@ const DEFAULT_WEB_COLLECTOR_ENTRY = Object.freeze({
 
 const remoteFlowRegistry = new Map([
   [WEB_COLLECTOR_FLOW_ID, { ...DEFAULT_WEB_COLLECTOR_ENTRY }],
+  [XHS_PILOT_FLOW_ID, {
+    executor: runXhsRemoteTask,
+    title: "小红书热点话题获客",
+    sideEffect: "read",
+    requiresLeader: false,
+  }],
 ]);
 
 function normalizeFlowMeta(flowId, meta = {}) {
@@ -58,7 +66,7 @@ function normalizeFlowMeta(flowId, meta = {}) {
 }
 
 /**
- * 动态注册远程 Flow 执行器（默认已注册 web-page-collector）。
+ * 动态注册远程 Flow 执行器（默认已注册网页采集和小红书获客）。
  * 返回撤销函数，便于按需卸载或测试隔离。
  */
 export function registerRemoteFlowExecutor(flowId, fn, meta = {}) {
@@ -923,12 +931,20 @@ export function createFlowTaskPoller(deps = {}) {
       return { ok: false, code: "auth_required" };
     }
     if (!response || response.status >= 500 || response.ok !== true) {
-      await backoff(`http_${response?.status || "network"}`);
+      const body = await response?.json?.().catch(() => null);
+      const code = typeof body?.code === "string" && /^[a-zA-Z0-9_-]{1,48}$/.test(body.code) ? " " + body.code : "";
+      await backoff(`http_${response?.status || "network"}${code}`);
       return { ok: false, code: "http" };
     }
-    failureStreak = 0;
     const json = await response.json?.().catch(() => null);
-    if (json?.deviceIdConflict === true) {
+    // Some gateways return a login page or an error envelope with HTTP 200.
+    if (!json || typeof json !== "object" || Array.isArray(json) || json.ok === false ||
+        !["nextPollAfterMs", "next_poll_after_ms", "task", "tasks", "assignment", "deviceIdConflict"].some(key => Object.hasOwn(json, key))) {
+      await backoff("invalid_poll_response");
+      return { ok: false, code: "invalid_poll_response" };
+    }
+    failureStreak = 0;
+    if (json.deviceIdConflict === true) {
       await healDeviceConflict(config, json);
       await schedule(CONFLICT_REPOLL_MS);
       return { ok: true, healed: true };
