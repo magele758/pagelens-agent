@@ -584,6 +584,7 @@ export function createRelayClient(deps = {}) {
         deviceId,
       },
     });
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
   }
 
   async function buildDeviceMetadata() {
@@ -964,7 +965,8 @@ export function createRelayClient(deps = {}) {
       let clearedConfig = null;
       let persistedSnapshot = null;
       // Hold the shared device lock across revocation persistence, relay credential clearing,
-      // and status snapshot persistence so a queued reconnect cannot interleave before writes finish.
+      // status snapshot persistence, and synchronous revocation notifications so every observer
+      // receives the revocation strictly before any queued reconnect can install a new deviceId.
       const shared = await persistDeviceRevocation({
         storage,
         deviceId: event.deviceId || undefined,
@@ -987,23 +989,19 @@ export function createRelayClient(deps = {}) {
           activeConfig = clearedConfig;
           await Promise.all([clearKeepaliveAlarm(), leaseWriteChain]);
           persistedSnapshot = await persistStatusSnapshot(gen, { notify: false, flowConfig });
+          if (gen === socketGeneration) {
+            try {
+              onStatusChange?.(persistedSnapshot);
+            } catch {}
+            try {
+              deps.onStateChange?.(event);
+            } catch {}
+            if (notifyPoller) void notifyPollerRelayState(event);
+          }
         },
       });
       if ((expectedDeviceId && shared == null) || clearedConfig == null || !persistedSnapshot) {
         return rollbackStale();
-      }
-      // If a queued reconnect ran right after the shared device lock released, skip stale notifications.
-      if (!(await isRevocationStillCurrent(storage))) {
-        return rollbackStale();
-      }
-      if (gen === socketGeneration) {
-        try {
-          onStatusChange?.(persistedSnapshot);
-        } catch {}
-        try {
-          deps.onStateChange?.(event);
-        } catch {}
-        if (notifyPoller) void notifyPollerRelayState(event);
       }
       return persistedSnapshot;
     })();
@@ -1677,6 +1675,24 @@ export function createRelayClient(deps = {}) {
       res = { code: error?.code, status: error?.status };
     }
     if (!isConnectAttempt(attemptGen)) return null;
+    if ((res?.code === "device_revoked" || Number(res?.status) === 410) && res?.overflow === true
+        && bootstrapDeviceId && !config?.relayId && !config?.browserToken && !(Number(config?.authSeq) > 0)) {
+      const localUnenrolled = String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim();
+      if (!isConnectAttempt(attemptGen)) return null;
+      if (localUnenrolled === bootstrapDeviceId) {
+        await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
+        const freshRequest = {
+          op: "relay.bootstrap",
+          ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
+        };
+        try {
+          res = await nativeSendImpl(freshRequest, { interactive: false, timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+        } catch (error) {
+          res = { code: error?.code, status: error?.status };
+        }
+        if (!isConnectAttempt(attemptGen)) return null;
+      }
+    }
     if (res?.code === "device_revoked" || Number(res?.status) === 410) {
       await stopRevoked({
         deviceId: bootstrapDeviceId,
@@ -1687,6 +1703,7 @@ export function createRelayClient(deps = {}) {
       return null;
     }
     if (!res || res.ok !== true || !res.browserToken || !isValidPort(res.port)) return null;
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
 
     // 避免并发 disconnect/pair 在 bootstrap 耗时期间被旧状态覆盖
     const latest = await loadRelayConfig(storage);

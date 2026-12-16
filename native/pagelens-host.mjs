@@ -819,6 +819,7 @@ export async function bootstrapRelay(req, opts = {}) {
       op: "relay.bootstrap",
       ...(result?.code ? { code: result.code } : {}),
       ...(result?.code === "device_revoked" ? { status: 410 } : {}),
+      ...(result?.overflow === true ? { overflow: true } : {}),
       error: publicError(result?.error || result?.code),
     };
   }

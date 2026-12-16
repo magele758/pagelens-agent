@@ -577,6 +577,7 @@ export function createFlowTaskPoller(deps = {}) {
       if (merged.enabled && !merged.deviceId) {
         merged.deviceId = createDeviceId();
         await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, merged.deviceId);
+        await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, merged.deviceId);
       }
       merged.allowUnverifiedDev = false;
       return merged;

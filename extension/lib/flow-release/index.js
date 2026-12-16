@@ -221,6 +221,7 @@ export async function persistDeviceRevocation({
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
     }
     await storage.remove(FLOW_RELEASE_STORAGE_KEYS.deviceId);
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId);
     await clearDeviceScopedCache(revokedDeviceId, storage);
     const normalized = normalizeRevokedState(persisted);
     if (typeof afterPersist === "function") {
@@ -378,6 +379,7 @@ export async function createSidepanelFlowRelease() {
     if (createMissing && merged.enabled && !merged.deviceId && !merged.revokedState) {
       const deviceId = createDeviceId();
       await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, deviceId);
       merged.deviceId = deviceId;
     }
     return merged;
@@ -655,6 +657,7 @@ export async function createSidepanelFlowRelease() {
           deviceGeneration: latest.deviceGeneration + 1,
         },
         [FLOW_RELEASE_DEVICE_ID_KEY]: nextId,
+        [FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId]: nextId,
         ...(relayRevoked ? { [RELAY_STATUS_STORAGE_KEY]: null } : {}),
       });
       await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);

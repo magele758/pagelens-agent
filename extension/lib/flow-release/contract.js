@@ -8,6 +8,7 @@ export const FLOW_RELEASE_STORAGE_KEYS = Object.freeze({
   decisions: "pagelens.flowRelease.decisions.v1",
   keys: "pagelens.flowRelease.keys.v1",
   deviceId: "pagelens.flowRelease.deviceId.v1",
+  localUnenrolledDeviceId: "pagelens.flowRelease.localUnenrolledDeviceId.v1",
   revokedState: "pagelens.flowRelease.revokedState.v1",
 });
 

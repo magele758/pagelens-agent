@@ -9,7 +9,11 @@ import test from "node:test";
 import { createMemoryStorage, withFlowReleaseDeviceLock } from "../lib/flow-release/cache.js";
 import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
 import { encodeBase64, hashPayload } from "../lib/flow-release/verify.js";
-import { FLOW_RELEASE_DEVICE_ID_KEY, FLOW_RELEASE_DEVICE_NAME_KEY } from "../lib/flow-release/index.js";
+import {
+  createSidepanelFlowRelease,
+  FLOW_RELEASE_DEVICE_ID_KEY,
+  FLOW_RELEASE_DEVICE_NAME_KEY,
+} from "../lib/flow-release/index.js";
 import { FLOW_TASK_POLL_ALARM, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import {
   createFlowTaskPoller,
@@ -52,6 +56,7 @@ import {
   RELAY_WS_PING_INTERVAL_MS,
 } from "../lib/relay/client.js";
 import { createRelayDaemon, requestRelayControl } from "../../native/relay-daemon.mjs";
+import { bootstrapRelay } from "../../native/pagelens-host.mjs";
 import { connectWebSocket } from "../../native/relay-ws.mjs";
 
 const GATEWAY = "https://gateway.example";
@@ -4902,81 +4907,168 @@ test("stopRevoked aborts cleanly if a new device and relay token install right b
   assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
 });
 
-test("R5: stopRevoked followed immediately by queued reconnect on the shared device lock never overwrites RELAY_STATUS or emits stale revoked events", async () => {
-  const storage = createMemoryStorage();
-  const oldId = "pl-r5-queued-old-device";
-  const newId = "pl-r5-queued-new-device";
-  const oldToken = "old-r5-queued-token";
-  const relayId = "plr_host_r5_queued_reconnect";
-  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
-    enabled: true,
-    baseUrl: GATEWAY,
-    deviceId: oldId,
-    deviceGeneration: 1,
+test("R6: stopRevoked fires all three callbacks strictly inside the shared device lock before queued real reconnectDevice() installs a new deviceId", async (t) => {
+  const backing = new Map();
+  const asyncChromeLocal = {
+    async get(keys) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      if (keys == null) return Object.fromEntries(backing);
+      const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : Object.keys(keys);
+      const out = {};
+      for (const k of list) {
+        if (backing.has(k)) out[k] = backing.get(k);
+      }
+      return out;
+    },
+    async set(obj) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      for (const [k, v] of Object.entries(obj || {})) backing.set(k, v);
+    },
+    async remove(keys) {
+      await new Promise((resolve) => setTimeout(resolve, 1));
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) backing.delete(k);
+    },
+  };
+  const oldId = "pl-r6-queued-old-device";
+  const oldToken = "old-r6-queued-token";
+  const relayId = "plr_host_r6_queued_reconnect";
+  await asyncChromeLocal.set({
+    [FLOW_RELEASE_STORAGE_KEYS.config]: {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId: oldId,
+      deviceGeneration: 1,
+    },
+    [FLOW_RELEASE_STORAGE_KEYS.deviceId]: oldId,
   });
-  await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, oldId);
   await saveRelayConfig({
     enabled: true,
     port: 47821,
     relayId,
     browserToken: oldToken,
     authSeq: 1,
-  }, storage);
+  }, asyncChromeLocal);
 
-  const originalSet = storage.set.bind(storage);
-  let reconnectQueued = false;
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  globalThis.chrome = {
+    runtime: {
+      id: EXT_ID,
+      getURL: (p) => `chrome-extension://${EXT_ID}/${p}`,
+      getManifest: () => ({ version: "0.12.29" }),
+      sendMessage: async () => ({ ok: true }),
+    },
+    storage: { local: asyncChromeLocal },
+    permissions: { contains: async () => true, request: async () => true },
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("flow-release-defaults.json")) return jsonResponse({}, 404);
+    throw new Error(`unexpected fetch: ${url}`);
+  };
+  t.after(() => {
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  });
+
+  const sidepanelFlow = await createSidepanelFlowRelease();
+  const timeline = [];
+  let newInstalledId = "";
   let reconnectPromise = null;
-  storage.set = async (key, value) => {
-    const res = await originalSet(key, value);
-    // Queue the real reconnectDevice() lock critical section immediately while stopRevoked holds the device lock.
-    if (!reconnectQueued && key === FLOW_RELEASE_STORAGE_KEYS.revokedState) {
+  let reconnectQueued = false;
+  const originalSet = asyncChromeLocal.set.bind(asyncChromeLocal);
+  asyncChromeLocal.set = async (obj) => {
+    const res = await originalSet(obj);
+    if (!reconnectQueued && obj && Object.hasOwn(obj, FLOW_RELEASE_STORAGE_KEYS.revokedState)) {
       reconnectQueued = true;
-      reconnectPromise = withFlowReleaseDeviceLock(async () => {
-        const saved = (await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)) || {};
-        await originalSet(FLOW_RELEASE_STORAGE_KEYS.config, {
-          ...saved,
-          deviceId: newId,
-          deviceGeneration: 2,
-        });
-        await originalSet(FLOW_RELEASE_STORAGE_KEYS.deviceId, newId);
-        await originalSet(RELAY_STATUS_STORAGE_KEY, null);
-        await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      reconnectPromise = sidepanelFlow.reconnectDevice({ baseUrl: GATEWAY }).then((outcome) => {
+        newInstalledId = outcome.deviceId;
+        timeline.push({ kind: "reconnect.done", deviceId: outcome.deviceId });
+        return outcome;
       });
+    }
+    if (obj && Object.hasOwn(obj, FLOW_RELEASE_STORAGE_KEYS.deviceId) && obj[FLOW_RELEASE_STORAGE_KEYS.deviceId] !== oldId) {
+      timeline.push({ kind: "reconnect.installed", deviceId: obj[FLOW_RELEASE_STORAGE_KEYS.deviceId] });
     }
     return res;
   };
 
-  const statusEvents = [];
-  const stateEvents = [];
-  const relayEvents = [];
+  const sockets = [];
   const client = createRelayClient({
-    storage,
+    storage: asyncChromeLocal,
     sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    fetchImpl: async () => jsonResponse({ ok: true, protocolVersion: 1, relayId }),
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
     alarms: { async create() {}, async clear() {} },
-    onStatusChange(snap) { statusEvents.push(snap); },
-    onStateChange(event) { stateEvents.push(event); },
-    flowTasks: { onRelayStateChanged(event) { relayEvents.push(event); } },
+    onStatusChange(snap) {
+      if (snap?.state === "revoked" || snap?.revoked === true) {
+        timeline.push({ kind: "onStatusChange", deviceId: snap.deviceId, state: snap.state });
+      }
+    },
+    onStateChange(event) {
+      if (event?.mode === "revoked" || event?.deviceRevoked === true) {
+        timeline.push({ kind: "onStateChange", deviceId: event.deviceId, mode: event.mode });
+      }
+    },
+    flowTasks: {
+      onRelayStateChanged(event) {
+        if (event?.mode === "revoked" || event?.deviceRevoked === true) {
+          timeline.push({ kind: "onRelayStateChanged", deviceId: event.deviceId, mode: event.mode });
+        }
+      },
+    },
+  });
+  t.after(async () => {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
   });
 
-  const result = await client.onDeviceRevoked({ deviceId: oldId, reason: "device_revoked", scope: "device" });
-  assert.equal(reconnectQueued, true);
-  await reconnectPromise;
+  // Authenticate over mock WS so DEVICE_REVOKED invokes stopRevoked with notifyPoller: true.
+  const conn = await client.connect();
+  assert.equal(conn.ok, true);
+  const ws = sockets.at(-1);
+  const nonce = "r6-linearizable-nonce";
+  ws.serverOpen();
+  ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
+  const auth = await waitFor(() => ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+  ws.serverSend({
+    type: RELAY_MESSAGE_TYPES.WELCOME,
+    deviceId: oldId,
+    relayId,
+    authSeq: 2,
+    serverHmac: await signWelcomeHmac(oldToken, nonce, auth.clientNonce, relayId, oldId),
+  });
+  await waitFor(async () => (await client.getStatus()).authenticated);
 
-  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), newId);
-  assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, newId);
-  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
-  assert.equal(await storage.get(RELAY_STATUS_STORAGE_KEY), null,
-    "stopRevoked must never overwrite RELAY_STATUS_STORAGE_KEY after queued reconnect clears it");
-  assert.equal(result.deviceId, newId);
-  assert.notEqual(result.state, "revoked");
-  assert.equal(result.revoked, undefined);
-  assert.equal(statusEvents.some((snap) => snap.state === "revoked" || snap.revoked === true), false);
-  assert.equal(stateEvents.some((event) => event.mode === "revoked" || event.deviceRevoked === true), false);
-  assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked === true), false);
+  ws.serverSend({ type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED, deviceId: oldId, relayId, reason: "device_revoked" });
+  await waitFor(() => reconnectQueued);
+  const reconnectOutcome = await reconnectPromise;
+  await waitFor(() => timeline.some((e) => e.kind === "reconnect.done"));
+
+  assert.equal(reconnectOutcome.ok, true);
+  assert.ok(newInstalledId && newInstalledId !== oldId);
+  assert.equal(backing.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), newInstalledId);
+  assert.equal(backing.get(FLOW_RELEASE_STORAGE_KEYS.config)?.deviceId, newInstalledId);
+  assert.equal(backing.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(backing.get(RELAY_STATUS_STORAGE_KEY), null,
+    "stopRevoked must never overwrite RELAY_STATUS_STORAGE_KEY after reconnectDevice clears it");
+
+  const installIndex = timeline.findIndex((e) => e.kind === "reconnect.installed");
+  assert.ok(installIndex >= 3, `expected all 3 revoked callbacks before reconnect install, got ${JSON.stringify(timeline)}`);
+  const callbackKindsBeforeInstall = timeline.slice(0, installIndex).map((e) => e.kind);
+  assert.deepEqual(callbackKindsBeforeInstall, ["onStatusChange", "onStateChange", "onRelayStateChanged"]);
+  const revokedAfterInstall = timeline.slice(installIndex + 1).filter(
+    (e) => e.kind === "onStatusChange" || e.kind === "onStateChange" || e.kind === "onRelayStateChanged",
+  );
+  assert.deepEqual(revokedAfterInstall, [], "zero stale revoked callbacks may fire after new deviceId is installed");
 });
 
-test("R5: blank-profile RelayClient native bootstrap omits deviceId and succeeds 200 on an overflowed RelayDaemon while evicted deviceId gets 410", async (t) => {
-  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pagelens-r5-overflow-client-"));
+test("R6: blank and enterprise first-time Relay bootstrap succeed 200 on an overflowed RelayDaemon while evicted deviceId gets 410", async (t) => {
+  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pagelens-r6-overflow-client-"));
   const daemon = createRelayDaemon({
     privateDir,
     port: 0,
@@ -5014,6 +5106,10 @@ test("R5: blank-profile RelayClient native bootstrap omits deviceId and succeeds
     if (target === `${GATEWAY}/api/identity`) return jsonResponse({ error: "login_required" }, 401);
     throw new Error(`unexpected fetch: ${target}`);
   };
+  const hostNativeSend = (calls) => async (msg) => {
+    calls.push(msg);
+    return bootstrapRelay(msg, { privateDir, callerExtensionId: EXT_ID });
+  };
 
   // 1) Brand-new blank profile (no stored deviceId) succeeds 200 and authenticates on overflowed daemon.
   const blankStorage = createMemoryStorage();
@@ -5025,18 +5121,7 @@ test("R5: blank-profile RelayClient native bootstrap omits deviceId and succeeds
     ports: [info.port],
     fetchImpl: localHealthFetch,
     createWebSocket: makeRealWsFactory(),
-    nativeSend: async (msg) => {
-      blankNativeCalls.push(msg);
-      const booted = await requestRelayControl("bootstrap", {
-        extensionId: EXT_ID,
-        ...(msg.deviceId ? { deviceId: msg.deviceId } : {}),
-      }, { privateDir });
-      return {
-        op: "relay.bootstrap",
-        ...booted,
-        ...(booted?.ok === false && booted?.code === "device_revoked" ? { status: 410 } : {}),
-      };
-    },
+    nativeSend: hostNativeSend(blankNativeCalls),
     alarms: { async create() {}, async clear() {} },
     runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
     navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
@@ -5056,7 +5141,83 @@ test("R5: blank-profile RelayClient native bootstrap omits deviceId and succeeds
   assert.match(blankStatus.deviceId, /^pl-[a-f0-9-]{36}$/u);
   assert.equal(await blankStorage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
 
-  // 2) Old profile carrying an evicted revoked deviceId sends its persisted deviceId and receives 410.
+  // 2) Brand-new Enterprise profile opens Settings (creating local deviceId) and then enables Relay on overflowed daemon.
+  const entMap = new Map();
+  const entChromeLocal = {
+    async get(keys) {
+      if (keys == null) return Object.fromEntries(entMap);
+      const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : Object.keys(keys);
+      const out = {};
+      for (const k of list) if (entMap.has(k)) out[k] = entMap.get(k);
+      return out;
+    },
+    async set(obj) {
+      for (const [k, v] of Object.entries(obj || {})) entMap.set(k, v);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) entMap.delete(k);
+    },
+  };
+  const prevChrome = globalThis.chrome;
+  const prevFetch = globalThis.fetch;
+  globalThis.chrome = {
+    runtime: {
+      id: EXT_ID,
+      getURL: (p) => `chrome-extension://${EXT_ID}/${p}`,
+      getManifest: () => ({ version: "0.12.29" }),
+    },
+    storage: { local: entChromeLocal },
+    permissions: { contains: async () => true, request: async () => true },
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("flow-release-defaults.json")) {
+      return jsonResponse({ enabled: true, locked: true, baseUrl: GATEWAY });
+    }
+    throw new Error(`unexpected enterprise fetch: ${url}`);
+  };
+  let entInitialDeviceId = "";
+  try {
+    const entFlow = await createSidepanelFlowRelease();
+    const entStatusBefore = await entFlow.getStatus();
+    entInitialDeviceId = entStatusBefore.deviceId;
+    assert.match(entInitialDeviceId, /^pl-[a-f0-9-]{36}$/u);
+    assert.equal(entMap.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), entInitialDeviceId);
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+  const entNativeCalls = [];
+  const entClient = createRelayClient({
+    storage: entChromeLocal,
+    sessionStorage: createMemoryStorage(),
+    ports: [info.port],
+    fetchImpl: localHealthFetch,
+    createWebSocket: makeRealWsFactory(),
+    nativeSend: hostNativeSend(entNativeCalls),
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  t.after(async () => {
+    await entClient.disconnect({ keepEnabled: false }).catch(() => {});
+  });
+  const entEnabled = await entClient.setEnabled(true);
+  assert.notEqual(entEnabled.state, "revoked");
+  await waitFor(async () => (await entClient.getStatus()).authenticated);
+  const entStatusAfter = await entClient.getStatus();
+  assert.equal(entStatusAfter.authenticated, true);
+  assert.notEqual(entStatusAfter.state, "revoked");
+  assert.match(entStatusAfter.deviceId, /^pl-[a-f0-9-]{36}$/u);
+  assert.notEqual(entStatusAfter.deviceId, entInitialDeviceId,
+    "overflow fallback must adopt the daemon-minted UUID");
+  assert.equal(entMap.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(entMap.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), undefined);
+  assert.equal(entNativeCalls.length, 2);
+  assert.equal(entNativeCalls[0].deviceId, entInitialDeviceId);
+  assert.equal(Object.hasOwn(entNativeCalls[1], "deviceId"), false);
+
+  // 3) Old profile carrying an evicted revoked deviceId sends its persisted deviceId and receives 410.
   const evictedStorage = createMemoryStorage();
   await evictedStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: evicted.deviceId });
   await evictedStorage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, evicted.deviceId);
@@ -5068,18 +5229,7 @@ test("R5: blank-profile RelayClient native bootstrap omits deviceId and succeeds
     ports: [info.port],
     fetchImpl: localHealthFetch,
     createWebSocket: makeRealWsFactory(),
-    nativeSend: async (msg) => {
-      evictedNativeCalls.push(msg);
-      const booted = await requestRelayControl("bootstrap", {
-        extensionId: EXT_ID,
-        ...(msg.deviceId ? { deviceId: msg.deviceId } : {}),
-      }, { privateDir });
-      return {
-        op: "relay.bootstrap",
-        ...booted,
-        ...(booted?.ok === false && booted?.code === "device_revoked" ? { status: 410 } : {}),
-      };
-    },
+    nativeSend: hostNativeSend(evictedNativeCalls),
     alarms: { async create() {}, async clear() {} },
     runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
     navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },

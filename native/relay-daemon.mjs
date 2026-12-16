@@ -743,7 +743,11 @@ class RelayDaemon {
       }
       throw fail("not_found", 404);
     } catch (error) {
-      reply(error.status ?? 500, { ok: false, code: error.status ? error.code : "relay_error" });
+      reply(error.status ?? 500, {
+        ok: false,
+        code: error.status ? error.code : "relay_error",
+        ...(error.status && error.overflow === true ? { overflow: true } : {}),
+      });
     }
   }
 
@@ -825,7 +829,7 @@ class RelayDaemon {
       throw fail("device_revoked", 410);
     }
     if (current.revokedOverflow === true && preferredId && !Object.hasOwn(current.credentials, preferredId)) {
-      throw fail("device_revoked", 410);
+      throw Object.assign(fail("device_revoked", 410), { overflow: true });
     }
     const pendingDeviceRevocations = this.prunePendingRevocations(current.pendingDeviceRevocations);
     const next = { ...current, credentials: { ...current.credentials }, pendingDeviceRevocations };
