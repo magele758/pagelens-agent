@@ -890,8 +890,19 @@ export function createRelayClient(deps = {}) {
     }
   }
 
-  async function handleTaskDispatch(msg) {
-    if (!authenticated) return;
+  function abortActiveTasks(targetGen = null) {
+    for (const entry of activeTasks.values()) {
+      if (targetGen == null || entry.generation === targetGen) {
+        entry.cancelled = true;
+        try {
+          entry.controller.abort();
+        } catch {}
+      }
+    }
+  }
+
+  async function handleTaskDispatch(msg, dispatchGeneration = socketGeneration) {
+    if (!authenticated || dispatchGeneration !== socketGeneration) return;
     const raw = rawObject(msg?.task);
     const taskId = clampString(raw.taskId || raw.task_id || raw.id, 160);
     const flowId = clampString(raw.flowId || raw.flow_id, 160);
@@ -910,14 +921,17 @@ export function createRelayClient(deps = {}) {
       capabilityKind,
       params,
     };
-    const dispatchGeneration = socketGeneration;
     const controller = new AbortController();
     const entry = { task, controller, cancelled: false, generation: dispatchGeneration };
     activeTasks.set(taskId, entry);
-    await persistActiveLeases();
 
-    let reportFields;
+    let reportFields = null;
+    let executed = false;
     try {
+      await persistActiveLeases();
+      if (entry.cancelled || controller.signal.aborted || socketGeneration !== dispatchGeneration) {
+        return;
+      }
       if (capabilityKind === "bridge") {
         const res = await bridgeExecutor.execute(flowId, params, {
           taskId,
@@ -952,6 +966,7 @@ export function createRelayClient(deps = {}) {
           errorMessage: `未注册远程任务执行器：${flowId}`,
         };
       }
+      executed = true;
     } catch (error) {
       reportFields = {
         status: "failed",
@@ -959,12 +974,16 @@ export function createRelayClient(deps = {}) {
         errorCode: clampString(error?.code || "execution_failed", 64) || "execution_failed",
         errorMessage: clampString(error?.message || "任务执行失败", 1000) || "任务执行失败",
       };
+      executed = true;
     } finally {
-      activeTasks.delete(taskId);
+      if (activeTasks.get(taskId) === entry) {
+        activeTasks.delete(taskId);
+      }
       await persistActiveLeases();
     }
 
-    if (entry.cancelled || controller.signal.aborted) return;
+    if (!executed || entry.cancelled || controller.signal.aborted) return;
+    if (socketGeneration !== dispatchGeneration) return;
     if (!socket || socket.readyState !== 1 || !authenticated) return;
     const status = reportFields?.status === "succeeded" ? "succeeded" : "failed";
     sendJson({
@@ -1311,7 +1330,7 @@ export function createRelayClient(deps = {}) {
         if (!authenticated) return;
         void lifecycleChain.then(() => {
           if (gen !== socketGeneration || !authenticated) return;
-          return handleTaskDispatch(msg);
+          return handleTaskDispatch(msg, gen);
         }).catch(() => {});
         break;
       }
@@ -1393,6 +1412,8 @@ export function createRelayClient(deps = {}) {
       clearReconnectTimer();
       clearHandshakeTimer();
       clearSessionAuthState();
+      recentCancelledTasks.clear();
+      abortActiveTasks();
       rejectAllPending("relay_reconnecting", "正在重新连接本机中继");
       socketGeneration += 1;
       const oldSocket = socket;
@@ -1493,6 +1514,7 @@ export function createRelayClient(deps = {}) {
 
       // 关闭旧连接
       if (socket) {
+        abortActiveTasks();
         socket.close(1000, "reconnect");
         socket = null;
       }
@@ -1534,12 +1556,7 @@ export function createRelayClient(deps = {}) {
           socket = null;
           daemonStatus = defaultDaemonStatus();
           recentCancelledTasks.clear();
-          for (const entry of activeTasks.values()) {
-            if (entry.generation === gen) {
-              entry.cancelled = true;
-              entry.controller.abort();
-            }
-          }
+          abortActiveTasks(gen);
           rejectAllPending("relay_disconnected", `本机中继断开 (${code}${reason ? `: ${reason}` : ""})`);
 
           syncPollerAggregation();
@@ -1602,6 +1619,7 @@ export function createRelayClient(deps = {}) {
     clearHandshakeTimer();
     clearSessionAuthState();
     recentCancelledTasks.clear();
+    abortActiveTasks();
     rejectAllPending("relay_stopped", "本机中继已关闭");
     socketGeneration += 1;
     const prev = socket;

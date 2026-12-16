@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
@@ -750,6 +751,7 @@ test("restores edition-keyed vaults and applies legacy revocation only at its ga
   await waitForRegistration(restored, otherCloud, otherToken, otherBrowser.welcome.deviceId);
   assert.equal(restored.daemon.store.readVault(canonicalName).relayToken, token);
   assert.equal(restored.daemon.store.readVault(otherCanonicalName).relayToken, otherToken);
+  assert.equal(fs.existsSync(join(restored.daemon.store.dir, legacyName)), false, "migrated legacy vault must be removed from disk");
   assert.equal(restored.daemon.scopes.size, 2);
   await until(() => account.streams.size, "restored legacy SSE stream");
 
@@ -1421,26 +1423,185 @@ test("edition rotation proactively closes old SSE stream, cancels old leases, re
   assert.equal(lateReply.status, 403);
   assert.equal(lateReply.body.code, "invalid_task_lease");
 
-  // 3) Even when writeVault throws during clearStaleToken while stale 0-6 token is on disk,
-  // clearStaleToken removes the stale vault file directly so immediate restart without tick() NEVER revives 0-6 token.
+  // 3) Migrated legacy edition-keyed vault files + writeVault/rmSync failure + staleVaultPending retry + stopServer cleanup:
+  //    Restart MUST NEVER resurrect an obsolete edition token from either canonical or leftover legacy vault files.
   const state = [...local.daemon.scopes.values()][0];
+  const accountKey = [editionA.tenantId, editionA.userId, editionA.identify].join("|");
+  const legacyVaultA = `relay-auth.${createHash("sha256").update(`${accountKey}|${editionA.edition}`).digest("hex")}.vault`;
   const origWriteVault = local.daemon.store.writeVault.bind(local.daemon.store);
-  // Seed the stale 0-6 token back onto disk to simulate an un-cleaned vault before a writeVault failure.
+  const origRmSync = fs.rmSync;
+  // Seed BOTH canonical vault and a leftover legacy edition-keyed vault for 0-6 on disk.
   origWriteVault(state.vault, { scope: editionA, baseUrl: state.baseUrl, relayToken: tokenA, expiresAt: Date.now() + 60_000 });
+  origWriteVault(legacyVaultA, { scope: editionA, baseUrl: state.baseUrl, relayToken: tokenA, expiresAt: Date.now() + 60_000 });
+  // Case 3a: writeVault throws AND rmSync throws -> staleVaultPending stays true until disk recovers.
   local.daemon.store.writeVault = () => {
     throw new Error("transient disk error");
   };
+  fs.rmSync = () => {
+    throw new Error("transient unlink error");
+  };
   state.token = tokenA;
   state.tokenScope = editionA;
-  local.daemon.clearStaleToken(state, editionB);
-  assert.equal(state.staleVaultPending, false, "fallback unlink removes stale vault file immediately");
-  local.daemon.store.writeVault = origWriteVault;
-
-  // 4) Restart daemon immediately without tick() or new mint: vault MUST NOT resurrect the old 0-6 token.
+  try {
+    local.daemon.clearStaleToken(state, editionB);
+    assert.equal(state.staleVaultPending, true, "when both writeVault and rmSync fail, staleVaultPending must remain true for retry/stopServer");
+  } finally {
+    fs.rmSync = origRmSync;
+  }
+  // Case 3b: writeVault STILL fails, rmSync recovers -> stopServer() flushes staleVaultPending and removes BOTH canonical and legacy files.
   await local.daemon.close();
+  local.daemon.store.writeVault = origWriteVault;
+  assert.equal(state.staleVaultPending, false, "stopServer must flush staleVaultPending and delete canonical + legacy vaults");
+  assert.equal(fs.existsSync(join(local.daemon.store.dir, legacyVaultA)), false, "legacy edition vault must be deleted");
+
+  // 4) Restart daemon immediately without tick() or new mint: vault MUST NOT resurrect the old 0-6 token or edition.
   const restarted = await startDaemon(local.directory);
   const restoredFollower = await connectBrowser(t, restarted, { ...credential, authSeq: follower.welcome.authSeq });
   const restoredStatus = await restoredFollower.waitFor(TYPE.STATUS_UPDATE);
   assert.notEqual(restoredStatus.mode, "relay_token", "restarted daemon must not resurrect stale 0-6 token from vault");
   assert.equal(accountA.streams.size, 0);
+});
+
+test("concurrent leader_proxy polls across edition shift keep new-edition leases and ignore delayed stale-edition responses", testOptions, async (t) => {
+  const local = await fixture(t);
+  const cloud = await mockCloud(t);
+  const editionA = { ...scope("concurrent-poll-shift"), edition: "0-6" };
+  const editionB = { ...editionA, edition: "0-88" };
+  const editionC = { ...editionA, edition: "0-99" };
+
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  sendLoginReport(leader, cloud, editionA);
+  const idA = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === IDENTITY_PATH);
+  replyToIdentity(leader, idA, editionA);
+  const mintA = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  // Decline mint so daemon operates in leader_proxy mode.
+  leader.send({ type: TYPE.AUTH_RELAY_TOKEN_GRANTED, requestId: mintA.requestId, error: "mint_disabled" });
+  await mode(leader, "leader_proxy", true);
+
+  const cred1 = await pairWithLeader(local, leader);
+  const cred2 = await pairWithLeader(local, leader);
+
+  const follower1 = await connectBrowser(t, local, cred1);
+  const follower2 = await connectBrowser(t, local, cred2);
+
+  // Stop periodic tick interference during deterministic concurrent poll ordering.
+  clearInterval(local.daemon.timer);
+  reportDevice(follower1);
+  reportDevice(follower2);
+
+  // Collect the two concurrent follower poll proxy requests initiated while daemon still records editionA ("0-6").
+  const poll1 = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower1.welcome.deviceId,
+  );
+  const poll2 = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower2.welcome.deviceId,
+  );
+  const state = [...local.daemon.scopes.values()][0];
+  assert.equal(state.scope.edition, "0-6");
+
+  // Both concurrent polls were executed by Leader on editionB ("0-88") and claimed valid tasks.
+  const taskB1 = {
+    taskId: "task-b-1",
+    flowId: "web-page-collector",
+    leaseToken: "lease-b-1",
+    capabilityKind: "flow",
+    params: {},
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  const taskB2 = {
+    taskId: "task-b-2",
+    flowId: "web-page-collector",
+    leaseToken: "lease-b-2",
+    capabilityKind: "flow",
+    params: {},
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: poll1.requestId, status: 200, verifiedScope: editionB, body: { ok: true, task: taskB1 } });
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: poll2.requestId, status: 200, verifiedScope: editionB, body: { ok: true, task: taskB2 } });
+
+  const [disp1, disp2] = await Promise.all([
+    follower1.waitFor(TYPE.TASK_DISPATCH),
+    follower2.waitFor(TYPE.TASK_DISPATCH),
+  ]);
+  assert.deepEqual([disp1.task.taskId, disp2.task.taskId].sort(), ["task-b-1", "task-b-2"]);
+  assert.equal(state.scope.edition, "0-88");
+  // Neither valid B lease should have triggered a spurious release report.
+  assert.equal(
+    leader.messages.filter((m) => m.type === TYPE.UPSTREAM_FETCH && m.path?.includes("/report")).length,
+    0,
+    "second concurrent B poll must NOT be falsely released as stale",
+  );
+
+  // Drain any auto-queued busy polls from the edition shift, then clear leases for the reverse delayed-poll scenario (0-88 -> 0-99).
+  const f1Session = [...state.members].find((s) => s.deviceId === follower1.welcome.deviceId);
+  const f2Session = [...state.members].find((s) => s.deviceId === follower2.welcome.deviceId);
+  for (const session of state.members) session.lease = null;
+  for (const m of leader.messages) {
+    if (m.type === TYPE.UPSTREAM_FETCH && m.path === FLOW_TASK_ROUTES.poll && m.body?.busy) {
+      leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: m.requestId, status: 200, verifiedScope: editionB, body: { ok: true } });
+    }
+  }
+  await until(() => !f1Session.polling && !f2Session.polling, "followers idle after editionB shift");
+  const seenPollIds = new Set(leader.messages.filter((m) => m.type === TYPE.UPSTREAM_FETCH).map((m) => m.requestId));
+  local.daemon.pollSession(f1Session);
+  local.daemon.pollSession(f2Session);
+  const pollSlowB = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower1.welcome.deviceId && !m.body?.busy && !seenPollIds.has(m.requestId),
+  );
+  const pollFastC = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower2.welcome.deviceId && !m.body?.busy && !seenPollIds.has(m.requestId),
+  );
+
+  // Poll 2 (editionC "0-99") returns FIRST -> rotates state to 0-99 and dispatches taskC to follower2.
+  const taskC = {
+    taskId: "task-c-live",
+    flowId: "web-page-collector",
+    leaseToken: "lease-c-live",
+    capabilityKind: "flow",
+    params: {},
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: pollFastC.requestId, status: 200, verifiedScope: editionC, body: { ok: true, task: taskC } });
+  const dispC = await follower2.waitFor(TYPE.TASK_DISPATCH, (m) => m.task?.taskId === "task-c-live");
+  assert.equal(dispC.task.taskId, "task-c-live");
+  assert.equal(state.scope.edition, "0-99");
+
+  // Now delayed Poll 1 (editionB "0-88") arrives AFTER daemon already moved to 0-99.
+  leader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: pollSlowB.requestId,
+    status: 200,
+    verifiedScope: editionB,
+    body: {
+      ok: true,
+      task: {
+        taskId: "task-b-delayed",
+        flowId: "web-page-collector",
+        leaseToken: "lease-b-delayed",
+        capabilityKind: "flow",
+        params: {},
+        leaseExpiresAt: Date.now() + 60_000,
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Delayed 0-88 response must NEVER revert state to 0-88, must NEVER cancel follower2's 0-99 task,
+  // and must NEVER dispatch stale task-b-delayed to follower1.
+  assert.equal(state.scope.edition, "0-99", "delayed old-edition response must not revert current edition");
+  assert.equal(f2Session.lease?.taskId, "task-c-live", "active new-edition lease must stay intact");
+  assert.equal(
+    follower2.messages.some((m) => m.type === TYPE.TASK_CANCEL && m.taskId === "task-c-live"),
+    false,
+    "active new-edition task must not be cancelled by delayed old-edition poll",
+  );
+  assert.equal(
+    follower1.messages.some((m) => m.type === TYPE.TASK_DISPATCH && m.task?.taskId === "task-b-delayed"),
+    false,
+    "stale old-edition task must not be dispatched",
+  );
 });

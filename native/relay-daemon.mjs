@@ -470,7 +470,10 @@ class RelayDaemon {
     clearInterval(this.timer);
     this.shutdown.abort();
     for (const state of this.scopes.values()) {
-      if (state.staleVaultPending && !state.token) this.clearStaleToken(state, state.scope);
+      if (state.staleVaultPending) {
+        if (!state.token) this.clearStaleToken(state, state.scope);
+        else this.removeLegacyVaults(state);
+      }
     }
     for (const request of this.requests.values()) request.finish(null);
     for (const socket of this.sockets) socket.destroy();
@@ -863,6 +866,7 @@ class RelayDaemon {
           !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key ||
           verified.edition !== identity.edition) return false;
       session.verifiedScope = verified;
+      session.scopeEpoch = (session.scopeEpoch ?? 0) + 1;
       this.attachScope(session, this.scopeFor({ scope: verified, baseUrl: candidate.baseUrl }), true);
       return true;
     } finally {
@@ -907,7 +911,7 @@ class RelayDaemon {
       const legacyKey = `${scopeKey(binding.scope)}|${binding.scope.edition}`;
       if (!canonical && name !== scopeVaultName(legacyKey)) throw fail("invalid_scoped_vault");
       if (!byAccount.has(key)) byAccount.set(key, []);
-      byAccount.get(key).push({ binding, canonical, value });
+      byAccount.get(key).push({ name, binding, canonical, value });
     }
     const now = this.now();
     const hasLiveToken = value => typeof value.relayToken === "string" && TOKEN.test(value.relayToken)
@@ -933,6 +937,12 @@ class RelayDaemon {
         const payload = revoked ? { revoked: true } : { relayToken: state.token, expiresAt: state.expiresAt };
         this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, ...payload });
       }
+      for (const entry of entries) {
+        if (!entry.canonical) state.legacyVaults.add(entry.name);
+      }
+      if (state.legacyVaults.size > 0 && !this.removeLegacyVaults(state)) {
+        state.staleVaultPending = true;
+      }
     }
   }
 
@@ -942,7 +952,7 @@ class RelayDaemon {
     if (!state) {
       state = {
         scope: binding.scope, tokenScope: null, editionEpoch: 0, staleVaultPending: false,
-        baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
+        legacyVaults: new Set(), baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
         mode: "waiting", nextMint: 0, nextStream: 0, cancelled: new Map(),
       };
       this.scopes.set(key, state);
@@ -957,7 +967,42 @@ class RelayDaemon {
     return state.scope;
   }
 
+  discoverLegacyVaults(state, extraEdition = null) {
+    const key = scopeStateKey(state);
+    if (extraEdition) {
+      state.legacyVaults.add(scopeVaultName(`${scopeKey(state.scope)}|${extraEdition}`));
+    }
+    try {
+      for (const { name, value } of this.store.scopeVaults()) {
+        if (name === state.vault) continue;
+        const binding = enrollment(value);
+        if (binding.scope && scopeStateKey(binding) === key) {
+          state.legacyVaults.add(name);
+        }
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  removeLegacyVaults(state, extraEdition = null) {
+    const scanned = this.discoverLegacyVaults(state, extraEdition);
+    let allRemoved = scanned;
+    for (const legacyName of [...state.legacyVaults]) {
+      try {
+        fs.rmSync(path.join(this.store.dir, legacyName), { force: true });
+        state.legacyVaults.delete(legacyName);
+      } catch {
+        allRemoved = false;
+      }
+    }
+    if (allRemoved && state.token) state.staleVaultPending = false;
+    return allRemoved;
+  }
+
   clearStaleToken(state, targetScope = state.scope) {
+    const staleEdition = state.tokenScope?.edition ?? null;
     const tokenMismatch = Boolean(state.token && state.tokenScope && targetScope && state.tokenScope.edition !== targetScope.edition);
     if (!tokenMismatch && !state.staleVaultPending) return false;
     if (tokenMismatch) {
@@ -969,6 +1014,7 @@ class RelayDaemon {
       state.expiresAt = 0;
     }
     if (!state.token) {
+      let canonicalCleared = false;
       try {
         this.store.writeVault(state.vault, {
           scope: targetScope,
@@ -976,15 +1022,17 @@ class RelayDaemon {
           relayToken: null,
           expiresAt: 0,
         });
-        state.staleVaultPending = false;
+        canonicalCleared = true;
       } catch {
         try {
           fs.rmSync(path.join(this.store.dir, state.vault), { force: true });
-          state.staleVaultPending = false;
+          canonicalCleared = true;
         } catch {
-          state.staleVaultPending = true;
+          canonicalCleared = false;
         }
       }
+      const legacyCleared = this.removeLegacyVaults(state, staleEdition);
+      state.staleVaultPending = !(canonicalCleared && legacyCleared);
     }
     return tokenMismatch;
   }
@@ -1089,22 +1137,26 @@ class RelayDaemon {
     state.leader = candidates[0];
     // If the active Leader has verified a different edition than the cached relay_token,
     // rotate out of the stale token (in memory and on disk) so STATUS_UPDATE, SSE, vault, and upstream follow the new edition.
+    let rotatedToken = false;
     if (state.token && state.tokenScope && state.leader?.verifiedScope &&
         state.leader.verifiedScope.edition !== state.tokenScope.edition) {
-      this.clearStaleToken(state, state.leader.verifiedScope);
-      state.editionEpoch += 1;
+      rotatedToken = this.clearStaleToken(state, state.leader.verifiedScope);
       if (state.mode === "relay_token") {
         state.nextMint = 0;
         state.mode = "waiting";
       } else {
         state.nextMint = Math.max(state.nextMint, this.now() + 60_000);
       }
-    } else if (state.staleVaultPending && !state.token) {
-      this.clearStaleToken(state, state.scope);
+    } else if (state.staleVaultPending) {
+      if (!state.token) this.clearStaleToken(state, state.scope);
+      else this.removeLegacyVaults(state);
     }
     const modeChanged = state.mode !== previousMode;
     const nextScope = this.activeScopeOf(state);
     const scopeChanged = this.applyScopeEdition(state, nextScope);
+    if (rotatedToken && !scopeChanged) {
+      state.editionEpoch += 1;
+    }
     if (previous !== state.leader || scopeChanged || modeChanged) {
       if (previous !== state.leader && previous && state.minting?.leader === previous) {
         for (const request of this.requests.values()) {
@@ -1167,8 +1219,9 @@ class RelayDaemon {
           credential?.relayId !== relayId || credential?.machineId !== machineId ||
           !Number.isFinite(expiresAt) || expiresAt <= this.now()) throw fail("mint_unavailable");
       leader.verifiedScope = claimedScope;
+      leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
       this.store.writeVault(state.vault, { scope: claimedScope, baseUrl: state.baseUrl, relayToken, expiresAt });
-      state.staleVaultPending = false;
+      state.staleVaultPending = !this.removeLegacyVaults(state);
       state.token = relayToken;
       state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
@@ -1199,7 +1252,10 @@ class RelayDaemon {
     const now = this.now();
     for (const state of this.scopes.values()) {
       if (state.mode === "revoked") continue;
-      if (state.staleVaultPending && !state.token) this.clearStaleToken(state, state.scope);
+      if (state.staleVaultPending) {
+        if (!state.token) this.clearStaleToken(state, state.scope);
+        else this.removeLegacyVaults(state);
+      }
       if (state.token && state.expiresAt <= now) {
         state.stream?.abort();
         state.token = null;
@@ -1310,6 +1366,7 @@ class RelayDaemon {
     state.tokenScope = null;
     try {
       this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, revoked: true });
+      this.removeLegacyVaults(state);
     } finally {
       for (const session of state.members) {
         this.cancelPeerRequests(session);
@@ -1403,6 +1460,8 @@ class RelayDaemon {
     if (expectedEdition && leader.verifiedScope?.edition && leader.verifiedScope.edition !== expectedEdition) {
       return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
     }
+    const requestEpoch = state.editionEpoch;
+    const requestLeaderEpoch = leader.scopeEpoch ?? 0;
     const reply = await this.requestPeer(leader, state, MSG.UPSTREAM_FETCH, MSG.UPSTREAM_RESPONSE, request);
     if (!reply || leader.scopeState !== state || !leader.loggedIn) return null;
     const verified = normalizeScope(reply.verifiedScope);
@@ -1412,8 +1471,23 @@ class RelayDaemon {
     if (expectedEdition && verified.edition !== expectedEdition) {
       return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
     }
-    leader.verifiedScope = verified;
-    const syncedThisCall = this.syncActiveScope(state);
+    let staleEdition = false;
+    if (verified.edition !== state.scope.edition) {
+      if (state.editionEpoch === requestEpoch && (leader.scopeEpoch ?? 0) === requestLeaderEpoch) {
+        leader.verifiedScope = verified;
+        leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
+        this.syncActiveScope(state);
+      } else {
+        // Delayed response from an earlier edition after a newer transition already advanced the scope:
+        // never revert state.scope or cancel tasks leased on the newer edition.
+        staleEdition = true;
+      }
+    } else if (leader.verifiedScope?.edition !== verified.edition
+        && state.editionEpoch === requestEpoch
+        && (leader.scopeEpoch ?? 0) === requestLeaderEpoch) {
+      leader.verifiedScope = verified;
+      leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
+    }
     const status = Number(reply.status);
     if (!Number.isInteger(status) || status < 200 || status > 599) return null;
     return {
@@ -1421,7 +1495,7 @@ class RelayDaemon {
       body: object(reply.body),
       retryAfter: text(reply.retryAfter) || null,
       verifiedScope: verified,
-      syncedThisCall,
+      staleEdition,
     };
   }
 
@@ -1467,9 +1541,14 @@ class RelayDaemon {
     const pollEdition = state.scope.edition;
     const response = await this.upstream(state, "poll", pollBody);
     const responseEdition = response.verifiedScope?.edition || pollEdition;
-    const expectedEpoch = pollEpoch + (response.syncedThisCall ? 1 : 0);
     if (session.scopeState !== state || session.generation !== generation || this.shutdown.signal.aborted) return;
-    const stalePoll = state.editionEpoch !== expectedEpoch || responseEdition !== state.scope.edition;
+    const validPoll = !response.staleEdition
+      && responseEdition === state.scope.edition
+      && (
+        state.editionEpoch === pollEpoch
+        || (state.editionEpoch === pollEpoch + 1 && responseEdition !== pollEdition)
+      );
+    const stalePoll = !validPoll;
     if (stalePoll) {
       // If a task was claimed on the current edition right across an ABA epoch shift, release it cleanly instead of orphaning it.
       const staleResult = scopedResult(response.body);

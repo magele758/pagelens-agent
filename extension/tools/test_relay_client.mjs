@@ -2773,3 +2773,201 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
   assert.equal(midSwitch.code, "proxy_scope_mismatch");
   assert.equal(midSwitch.verifiedScope, null);
 });
+
+test("real RelayClient isolates forceReconnect and post-cleanup disconnect across same-tuple reconnects", { timeout: 10_000 }, async () => {
+  const baseStorage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  const relayId = "plr_host_22222222-2222-4222-8222-222222222222";
+  const browserToken = "secret-browser-token-gen-isolation";
+  const deviceId = "pl-chrome-gen-iso-001";
+  let authSeq = 5;
+
+  await baseStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId,
+    deviceName: "Gen Iso Chrome",
+    accountSlot: "slot-gen-iso",
+  });
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken,
+    authSeq,
+  }, baseStorage);
+
+  let leaseWriteHook = null;
+  let leaseRemoveHook = null;
+  const storage = {
+    async get(key) {
+      return baseStorage.get(key);
+    },
+    async set(key, value) {
+      if (key === RELAY_LEASES_STORAGE_KEY && typeof leaseWriteHook === "function") {
+        const hook = leaseWriteHook;
+        leaseWriteHook = null;
+        await hook(value);
+      }
+      return baseStorage.set(key, value);
+    },
+    async remove(key) {
+      if (key === RELAY_LEASES_STORAGE_KEY && typeof leaseRemoveHook === "function") {
+        const hook = leaseRemoveHook;
+        leaseRemoveHook = null;
+        await hook();
+      }
+      return baseStorage.remove(key);
+    },
+  };
+
+  let bridgeCalls = 0;
+  let onTaskDispatchCalls = 0;
+  const client = createRelayClient({
+    storage,
+    sessionStorage,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36", platform: "MacIntel" },
+    fetchImpl: async (url) => {
+      const target = String(url);
+      if (target === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (target === `${GATEWAY}/api/identity`) {
+        return jsonResponse(SCOPE_INDUSTRY_6);
+      }
+      return new Response("not found", { status: 404 });
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+    bridgeExecutor: {
+      async execute() {
+        bridgeCalls += 1;
+        return { ok: true, result: { leaked: true } };
+      },
+    },
+    onTaskDispatch: async () => {
+      onTaskDispatchCalls += 1;
+      return { status: "succeeded", result: { done: true } };
+    },
+  });
+
+  async function authenticateSocket(ws) {
+    ws.serverOpen();
+    const nonce = `nonce-${sockets.length}`;
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    const authResp = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    authSeq += 1;
+    const serverHmac = await signWelcomeHmac(browserToken, nonce, authResp.clientNonce, relayId, deviceId);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      relayId,
+      machineId: "plm-11111111-1111-4111-8111-111111111111",
+      deviceId,
+      authSeq,
+      serverHmac,
+    });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK));
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "relay_token",
+      relayMode: "relay_token",
+      isAuthLeader: true,
+      paired: false,
+      browserCount: 1,
+      scope: SCOPE_INDUSTRY_6,
+      baseUrl: GATEWAY,
+    });
+    await flushMicrotasks();
+  }
+
+  // 1) Force reconnect while an old Bridge task is awaiting persistActiveLeases(), then reconnect on the SAME 4-tuple.
+  assert.equal((await client.connect()).ok, true);
+  const ws1 = sockets[0];
+  await authenticateSocket(ws1);
+
+  let releasePreExecLeaseWrite;
+  const preExecLeasePaused = new Promise((resolve) => {
+    leaseWriteHook = async () => {
+      resolve();
+      await new Promise((r) => { releasePreExecLeaseWrite = r; });
+    };
+  });
+
+  ws1.serverSend({
+    type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+    task: {
+      taskId: "t-force-reconnect-bridge",
+      flowId: "read_dom",
+      leaseToken: "lease-force-reconnect",
+      capabilityKind: "bridge",
+      params: {},
+    },
+  });
+  await preExecLeasePaused;
+
+  assert.equal((await client.connect({ forceReconnect: true })).ok, true);
+  const ws2 = sockets[1];
+  await authenticateSocket(ws2);
+
+  releasePreExecLeaseWrite();
+  await flushMicrotasks(12);
+  assert.equal(bridgeCalls, 0, "forceReconnect before execution must prevent old bridge task from starting on same-tuple reconnect");
+  assert.equal(
+    ws2.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length,
+    0,
+    "old bridge task must never report over the new socket",
+  );
+
+  // 2) Ordinary disconnect during finally persistActiveLeases() cleanup (after activeTasks.delete) + same-tuple reconnect.
+  let releaseCleanupLeaseRemove;
+  let cleanupPauseArmed = false;
+  const cleanupLeasePaused = new Promise((resolve) => {
+    leaseRemoveHook = async () => {
+      cleanupPauseArmed = true;
+      resolve();
+      await new Promise((r) => { releaseCleanupLeaseRemove = r; });
+    };
+  });
+
+  ws2.serverSend({
+    type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+    task: {
+      taskId: "t-disconnect-during-cleanup",
+      flowId: "custom-flow",
+      leaseToken: "lease-cleanup-race",
+      capabilityKind: "custom",
+      params: {},
+    },
+  });
+  await cleanupLeasePaused;
+  assert.equal(cleanupPauseArmed, true);
+  assert.equal(onTaskDispatchCalls, 1);
+
+  // Socket closes after task finished and was deleted from activeTasks, before finally persistActiveLeases resolves.
+  ws2.close(1006, "network_drop");
+  await flushMicrotasks();
+  assert.equal((await client.connect()).ok, true);
+  const ws3 = sockets[2];
+  await authenticateSocket(ws3);
+
+  releaseCleanupLeaseRemove();
+  await flushMicrotasks(12);
+  assert.equal(
+    ws3.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length,
+    0,
+    "disconnect during post-execution cleanup must never send stale TASK_REPORT over new socket",
+  );
+
+  await client.disconnect();
+});

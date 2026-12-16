@@ -689,4 +689,29 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
     err => err?.code === "aborted",
   );
   assert.equal(abortedInjected, 0);
+
+  // 9) When webNavigation.getFrame IS available, missing/empty/error/throwing documentId fails closed BEFORE executeScript (never falls back to tabId).
+  for (const [label, getFrameImpl] of [
+    ["null frame", async () => null],
+    ["missing documentId", async () => ({ url: PUBLIC })],
+    ["errorOccurred frame", async () => ({ url: PUBLIC, documentId: "doc-err", errorOccurred: true })],
+    ["getFrame throws", async () => { throw new Error("frame lookup failed"); }],
+    ["frame URL mismatch", async () => ({ url: "https://example.com/private/replaced", documentId: "doc-other" })],
+  ]) {
+    const strictNav = collectorDeps(t);
+    let strictInjected = 0;
+    strictNav.scripting.executeScript = async () => {
+      strictInjected += 1;
+      return [{ result: { title: "leak", finalUrl: PUBLIC, data: "leak" } }];
+    };
+    await assert.rejects(
+      () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+        ...strictNav.opts,
+        webNavigation: { getFrame: getFrameImpl },
+      }),
+      err => err?.code === "redirect_changed",
+      label,
+    );
+    assert.equal(strictInjected, 0, `${label} must fail closed without touching DOM`);
+  }
 });

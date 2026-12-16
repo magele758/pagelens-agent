@@ -673,22 +673,24 @@ export async function runWebPageCollector(params, opts = {}) {
     const comparableUrl = (urlObj) => `${urlObj.origin}${urlObj.pathname}${urlObj.search}`;
     let documentId = "";
     if (typeof webNavigation?.getFrame === "function") {
+      let frame;
       try {
-        const frame = await webNavigation.getFrame({ tabId, frameId: 0 });
-        throwIfAborted(signal);
-        if (frame?.url) {
-          const frameUrl = verifyDestination(frame.url);
-          if (comparableUrl(frameUrl) !== comparableUrl(verifiedUrl)) {
-            throw new WebCollectorError("页面在采集前发生跳转，已中止采集。", { code: "redirect_changed" });
-          }
-        }
-        if (typeof frame?.documentId === "string" && frame.documentId) {
-          documentId = frame.documentId;
-        }
+        frame = await webNavigation.getFrame({ tabId, frameId: 0 });
       } catch (err) {
         if (err instanceof WebCollectorError || err?.name === "AbortError") throw err;
-        documentId = "";
+        throw new WebCollectorError("无法确认当前页面文档标识，已中止采集。", { code: "redirect_changed" });
       }
+      throwIfAborted(signal);
+      if (!frame || frame.errorOccurred === true || typeof frame.documentId !== "string" || !frame.documentId) {
+        throw new WebCollectorError("无法确认当前页面文档标识，已中止采集。", { code: "redirect_changed" });
+      }
+      if (frame.url) {
+        const frameUrl = verifyDestination(frame.url);
+        if (comparableUrl(frameUrl) !== comparableUrl(verifiedUrl)) {
+          throw new WebCollectorError("页面在采集前发生跳转，已中止采集。", { code: "redirect_changed" });
+        }
+      }
+      documentId = frame.documentId;
     }
     throwIfAborted(signal);
     const target = documentId ? { tabId, documentIds: [documentId] } : { tabId };
