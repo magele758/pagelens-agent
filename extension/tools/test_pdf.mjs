@@ -201,4 +201,48 @@ assert(/Hello PageLens/.test(ctx), "context has pdf text");
 const errCtx = packToContext({ title: "X", url: "https://www.alphaxiv.org/abs/1", pdfError: "PDF HTTP 404" });
 assert(/未能抽取/.test(errCtx), "pdf error in context");
 
+{
+  let permErr = null;
+  const checked = [];
+  const deniedPermissions = {
+    async contains(query) {
+      checked.push(query);
+      return false;
+    },
+  };
+  try {
+    await fetchPdfBytes("https://arxiv.org:443/pdf/2512.24601", async () => {
+      throw new TypeError("Failed to fetch");
+    }, undefined, deniedPermissions);
+  } catch (err) {
+    permErr = err;
+  }
+  assert(permErr?.code === "PERMISSION_REQUIRED", "missing host permission produces PERMISSION_REQUIRED");
+  assert(/缺少目标站点权限/.test(permErr?.message || ""), "clear permission error message");
+  assert(checked.length === 1 && checked[0].origins[0] === "https://arxiv.org/*", "permission query strips port");
+
+  // HTTP error responses must not be misclassified as missing host permissions.
+  let httpErr = null;
+  try {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async () => ({
+      ok: false,
+      status: 404,
+      headers: { get: () => "text/plain" },
+    }), undefined, deniedPermissions);
+  } catch (err) {
+    httpErr = err;
+  }
+  assert(httpErr?.code !== "PERMISSION_REQUIRED" && /PDF HTTP 404/.test(httpErr?.message || ""), "HTTP 404 preserved");
+
+  const deniedPack = await enrichPackWithPdf(
+    { url: "https://arxiv.org/pdf/2512.24601", hostname: "arxiv.org", text: "" },
+    {
+      disableWorker: true,
+      permissionsApi: deniedPermissions,
+      fetchImpl: async () => { throw new TypeError("Failed to fetch"); },
+    },
+  );
+  assert(/缺少目标站点权限/.test(deniedPack.pdfError || ""), "enrichPackWithPdf records clear permission hint");
+}
+
 console.log("ok pdf");

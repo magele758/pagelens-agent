@@ -413,3 +413,75 @@ test("blocks redirect to private host before executeScript runs and still closes
   assert.equal(injected, 0);
   assert.deepEqual(harness.removed, [41]);
 });
+
+test("strips explicit ports when requesting host permissions", async t => {
+  const harness = collectorDeps(t);
+  const checked = [];
+  const requested = [];
+  const granted = new Set();
+  harness.permissions.contains = async query => {
+    checked.push(query);
+    return query.origins.every(origin => granted.has(origin));
+  };
+  harness.permissions.request = async query => {
+    requested.push(query);
+    for (const origin of query.origins) granted.add(origin);
+    return true;
+  };
+  harness.tabs.get = async id => ({ id, status: "complete", url: "https://example.com:8443/article" });
+  harness.scripting.executeScript = async () => [{
+    result: { title: "Port Page", finalUrl: "https://example.com:8443/article", data: "正文", truncated: false },
+  }];
+  const result = await runWebPageCollector({ url: "https://example.com:8443/article", waitMs: 0 }, {
+    ...harness.opts,
+    headless: false,
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(checked, [{ origins: ["https://example.com/*"] }]);
+  assert.deepEqual(requested, [{ origins: ["https://example.com/*"] }]);
+});
+
+test("re-checks host permission after cross-origin redirect before executeScript", async t => {
+  const redirected = "https://target.example/final";
+  const harness = collectorDeps(t);
+  const granted = new Set(["https://example.com/*"]);
+  const requested = [];
+  let injected = 0;
+  harness.permissions.contains = async query => query.origins.every(origin => granted.has(origin));
+  harness.permissions.request = async query => {
+    requested.push(query);
+    return false;
+  };
+  harness.tabs.get = async id => ({ id, status: "complete", url: redirected });
+  harness.scripting.executeScript = async () => {
+    injected += 1;
+    return [{ result: { title: "Target", finalUrl: redirected, data: "正文", truncated: false } }];
+  };
+
+  // Headless mode fails closed with missing_permission and never injects or prompts.
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: true }),
+    err => err?.code === "missing_permission",
+  );
+  assert.equal(injected, 0);
+  assert.deepEqual(requested, []);
+
+  // Interactive mode prompts for the redirected origin; denial blocks injection with permission_denied.
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: false }),
+    err => err?.code === "permission_denied",
+  );
+  assert.equal(injected, 0);
+  assert.deepEqual(requested, [{ origins: ["https://target.example/*"] }]);
+
+  // Interactive grant permits extraction on the redirected origin.
+  harness.permissions.request = async query => {
+    requested.push(query);
+    for (const origin of query.origins) granted.add(origin);
+    return true;
+  };
+  const ok = await runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: false });
+  assert.equal(ok.ok, true);
+  assert.equal(injected, 1);
+  assert.equal(ok.finalUrl, redirected);
+});

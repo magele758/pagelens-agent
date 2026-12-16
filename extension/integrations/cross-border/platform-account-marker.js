@@ -2,9 +2,28 @@
   const edition = '0-6';
   const workbenchPath = '/ai-shop-cross-country';
   const { origin, pathname, protocol, hostname, port } = location;
+  const manifestAllowsHttpsHost = () => {
+    if (protocol !== 'https:' || !hostname) return false;
+    if (hostname.toLowerCase() === '10.2.31.12' && port !== '21006') return false;
+    let manifest;
+    try { manifest = chrome.runtime?.getManifest?.(); } catch { return false; }
+    if (!manifest || typeof manifest !== 'object') return false;
+    const patterns = [
+      ...(Array.isArray(manifest.externally_connectable?.matches) ? manifest.externally_connectable.matches : []),
+      ...(Array.isArray(manifest.content_scripts)
+        ? manifest.content_scripts.flatMap(script => Array.isArray(script?.matches) ? script.matches : [])
+        : []),
+    ];
+    const targetHost = hostname.toLowerCase();
+    return patterns.some(pattern => {
+      const match = /^https:\/\/([^/:*\s]+)\/ai-shop-cross-country\*?$/iu.exec(String(pattern || ''));
+      return Boolean(match && match[1].toLowerCase() === targetHost);
+    });
+  };
   const allowed = origin === 'https://allinone.uban360.com' ||
     origin === 'https://10.2.31.12:21006' ||
-    (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012');
+    (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012') ||
+    manifestAllowsHttpsHost();
   if (!allowed || ![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
 
   // Install recovery can race the static document_idle script.

@@ -5,7 +5,7 @@ const MAX_FINISHED = 100;
 const EXACT_ID = /^\d{12,22}$/;
 const PUBLISH_STATES = ["active", "under_review", "inactive", "attention", "rejected", "deleted"];
 const EDITED_STATES = ["active", "inactive"];
-const READ_UNAVAILABLE = ["no_page", "unreadable", "access_disabled", "stale_page"];
+const READ_UNAVAILABLE = ["no_page", "unreadable", "access_disabled", "permission_required", "stale_page"];
 
 function exactId(value) {
   return typeof value === "string" && EXACT_ID.test(value);

@@ -3,6 +3,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { merchantWorkbench, preferredWorkbench, recoverWorkbenches, refreshIdleWorkbench, workbenchOrigins } from './workbench-recovery.js';
+import { resetConfiguredWorkbenchOrigins, setConfiguredWorkbenchOrigins } from './platform-account-bridge.js';
 
 const test2 = 'https://10.2.31.12:21006';
 const prod = 'https://allinone.uban360.com';
@@ -162,4 +163,52 @@ test('serialized reload reads an ordinary account panel with the composer in an 
     assert.equal(reloads, 1);
     assert.ok(Number(sessionStorage.getItem('kj.bot.reopen-platform-accounts')) > 0);
   } finally { window.close(); }
+});
+
+test('marker and recovery admit manifest/configured test1 and dev origins while still rejecting lookalike ports', async t => {
+  t.after(() => resetConfiguredWorkbenchOrigins());
+  const script = readFileSync(new URL('./platform-account-marker.js', import.meta.url), 'utf8');
+  const runMarker = (targetOrigin, matches) => {
+    let ready = 0;
+    const markers = [];
+    const scope = vm.createContext({
+      location: new URL(targetOrigin + page),
+      chrome: {
+        runtime: {
+          id: 'b'.repeat(32),
+          getManifest: () => ({ externally_connectable: { matches } }),
+          onMessage: { addListener() {} },
+          async sendMessage() { ready++; },
+        },
+      },
+      document: {
+        createElement: () => ({ dataset: {} }),
+        head: { querySelectorAll: () => [], append: el => markers.push(el) },
+      },
+    });
+    vm.runInContext(script, scope);
+    return { markers: markers.length, ready };
+  };
+
+  assert.deepEqual(
+    runMarker('https://aio-test.uban360.com', ['https://aio-test.uban360.com/ai-shop-cross-country*']),
+    { markers: 1, ready: 1 },
+  );
+  assert.deepEqual(
+    runMarker('https://10.2.31.10:21006', ['https://10.2.31.10/ai-shop-cross-country*']),
+    { markers: 1, ready: 1 },
+  );
+  assert.deepEqual(
+    runMarker('https://10.2.31.12:21007', ['https://10.2.31.12/ai-shop-cross-country*']),
+    { markers: 0, ready: 0 },
+  );
+  assert.deepEqual(
+    runMarker('https://evil.example', ['https://aio-test.uban360.com/ai-shop-cross-country*']),
+    { markers: 0, ready: 0 },
+  );
+
+  setConfiguredWorkbenchOrigins(['https://aio-test.uban360.com', 'https://10.2.31.10:21006']);
+  assert.equal((await merchantWorkbench(merchant('https://aio-test.uban360.com')))?.origin, 'https://aio-test.uban360.com');
+  assert.equal((await merchantWorkbench(merchant('https://10.2.31.10:21006')))?.origin, 'https://10.2.31.10:21006');
+  assert.equal(await merchantWorkbench(merchant('https://10.2.31.12:21007')), null);
 });

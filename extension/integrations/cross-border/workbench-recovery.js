@@ -1,8 +1,10 @@
 import { loadUiProfile } from '../../lib/ui-profile.js';
-import { isWorkbenchPage } from './platform-account-bridge.js';
+import { isWorkbenchPage, loadConfiguredWorkbenchOrigins } from './platform-account-bridge.js';
 
-export async function merchantWorkbench(profile = loadUiProfile()) {
-  const config = await profile;
+export async function merchantWorkbench(profile) {
+  const fromPackage = profile === undefined;
+  if (fromPackage) await loadConfiguredWorkbenchOrigins();
+  const config = await (fromPackage ? loadUiProfile() : profile);
   if (!config?.isMerchant) return null;
   try {
     const page = new URL(config.workbenchUrl);

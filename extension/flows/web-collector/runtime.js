@@ -4,6 +4,7 @@ import {
   WEB_COLLECTOR_LIMITS,
   WEB_COLLECTOR_MODES,
 } from "../../lib/flow-release/task-contract.js";
+import { hostPatternFromUrl } from "../../lib/workflow-host-permissions.js";
 
 const FORBIDDEN_SELECTOR_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const SELECTOR_KEY = /^[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
@@ -305,11 +306,14 @@ function defaultWait(ms, signal) {
 }
 
 function originPattern(url) {
-  return `${url.protocol}//${url.host}/*`;
+  return hostPatternFromUrl(url);
 }
 
 async function ensureHostPermission(url, { permissions, headless }) {
   const pattern = originPattern(url);
+  if (!pattern) {
+    throw new WebCollectorError("目标地址无法构造站点权限模式。", { code: "invalid_url" });
+  }
   let granted = false;
   if (typeof permissions?.contains === "function") {
     try {
@@ -609,6 +613,20 @@ export async function runWebPageCollector(params, opts = {}) {
       const readyCheck = validateCollectorUrl(readyTab.url, paramsCap);
       if (!readyCheck.ok) {
         throw new WebCollectorError(`页面跳转目标被拒绝：${readyCheck.error}`, { code: readyCheck.code });
+      }
+    }
+    const initialUrl = new URL(normalized.url);
+    const activeUrl = readyTab?.url || tab?.url || "";
+    if (activeUrl) {
+      let redirected = null;
+      try {
+        redirected = new URL(activeUrl);
+      } catch {
+        redirected = null;
+      }
+      if (redirected && redirected.origin !== initialUrl.origin) {
+        await ensureHostPermission(redirected, { permissions, headless });
+        throwIfAborted(signal);
       }
     }
     const injected = await scripting.executeScript({
