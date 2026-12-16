@@ -469,6 +469,9 @@ class RelayDaemon {
   async stopServer() {
     clearInterval(this.timer);
     this.shutdown.abort();
+    for (const state of this.scopes.values()) {
+      if (state.staleVaultPending && !state.token) this.clearStaleToken(state, state.scope);
+    }
     for (const request of this.requests.values()) request.finish(null);
     for (const socket of this.sockets) socket.destroy();
     if (this.server?.listening) await new Promise(resolve => this.server.close(resolve));
@@ -975,7 +978,12 @@ class RelayDaemon {
         });
         state.staleVaultPending = false;
       } catch {
-        state.staleVaultPending = true;
+        try {
+          fs.rmSync(path.join(this.store.dir, state.vault), { force: true });
+          state.staleVaultPending = false;
+        } catch {
+          state.staleVaultPending = true;
+        }
       }
     }
     return tokenMismatch;
@@ -1405,7 +1413,7 @@ class RelayDaemon {
       return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
     }
     leader.verifiedScope = verified;
-    this.syncActiveScope(state);
+    const syncedThisCall = this.syncActiveScope(state);
     const status = Number(reply.status);
     if (!Number.isInteger(status) || status < 200 || status > 599) return null;
     return {
@@ -1413,7 +1421,7 @@ class RelayDaemon {
       body: object(reply.body),
       retryAfter: text(reply.retryAfter) || null,
       verifiedScope: verified,
-      epochAfterSync: state.editionEpoch,
+      syncedThisCall,
     };
   }
 
@@ -1459,7 +1467,7 @@ class RelayDaemon {
     const pollEdition = state.scope.edition;
     const response = await this.upstream(state, "poll", pollBody);
     const responseEdition = response.verifiedScope?.edition || pollEdition;
-    const expectedEpoch = response.epochAfterSync ?? pollEpoch;
+    const expectedEpoch = pollEpoch + (response.syncedThisCall ? 1 : 0);
     if (session.scopeState !== state || session.generation !== generation || this.shutdown.signal.aborted) return;
     const stalePoll = state.editionEpoch !== expectedEpoch || responseEdition !== state.scope.edition;
     if (stalePoll) {
@@ -1510,7 +1518,7 @@ class RelayDaemon {
         await this.upstream(state, "report", {
           deviceId: session.deviceId, leaseToken, status: "failed",
           errorCode: cannotExecute ? "capability_forbidden" : "device_unavailable",
-        }, taskId);
+        }, taskId, { expectedEdition: responseEdition });
       }
       return;
     }

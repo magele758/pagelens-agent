@@ -910,8 +910,9 @@ export function createRelayClient(deps = {}) {
       capabilityKind,
       params,
     };
+    const dispatchGeneration = socketGeneration;
     const controller = new AbortController();
-    const entry = { task, controller, cancelled: false };
+    const entry = { task, controller, cancelled: false, generation: dispatchGeneration };
     activeTasks.set(taskId, entry);
     await persistActiveLeases();
 
@@ -936,7 +937,7 @@ export function createRelayClient(deps = {}) {
         reportFields = await flowTasks.executeDispatchedTask(task, {
           relayClient: api,
           relayScope: daemonStatus.scope,
-          getRelayScope: () => daemonStatus.scope,
+          getRelayScope: () => (socketGeneration === dispatchGeneration ? daemonStatus.scope : null),
           relayBaseUrl: daemonStatus.baseUrl,
           signal: controller.signal,
           reportViaRelay: true,
@@ -1533,6 +1534,12 @@ export function createRelayClient(deps = {}) {
           socket = null;
           daemonStatus = defaultDaemonStatus();
           recentCancelledTasks.clear();
+          for (const entry of activeTasks.values()) {
+            if (entry.generation === gen) {
+              entry.cancelled = true;
+              entry.controller.abort();
+            }
+          }
           rejectAllPending("relay_disconnected", `本机中继断开 (${code}${reason ? `: ${reason}` : ""})`);
 
           syncPollerAggregation();

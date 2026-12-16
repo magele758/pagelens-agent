@@ -527,16 +527,6 @@ export function extractPageSnapshot(spec) {
       }
     }
   }
-  const maxTimeOrigin = Number(spec?.maxDocumentTimeOrigin);
-  if (Number.isFinite(maxTimeOrigin)) {
-    const pagePerfNow = typeof performance?.now === "function" ? performance.now() : Number.NaN;
-    const docWallCreated = Number.isFinite(pagePerfNow)
-      ? Date.now() - pagePerfNow
-      : (typeof performance?.timeOrigin === "number" ? performance.timeOrigin : Number.NaN);
-    if (Number.isFinite(docWallCreated) && docWallCreated > maxTimeOrigin) {
-      return { documentReloaded: true, finalUrl, title: "", data: "", truncated: false };
-    }
-  }
   const mode = spec && spec.extractMode;
   const maxChars = Math.max(0, Number(spec && spec.maxChars) || 0);
   const maxLinks = Math.max(0, Number(spec && spec.maxLinks) || 0);
@@ -648,17 +638,16 @@ export async function runWebPageCollector(params, opts = {}) {
     const initialUrl = new URL(normalized.url);
     const hasTabReadApi = typeof tabs?.get === "function" || typeof tabs?.query === "function";
     const readSettledTab = async (missingMsg) => {
-      const checkedBeforeRead = (opts.now ?? Date.now)();
       const snapshotTab = await readTab(tabs, tabId);
       const urlText = snapshotTab?.url || "";
       if (!urlText) {
         if (hasTabReadApi) throw new WebCollectorError(missingMsg, { code: "missing_permission" });
-        return { tab: snapshotTab, urlText: "", checkedBeforeRead };
+        return { tab: snapshotTab, urlText: "" };
       }
       if (snapshotTab?.status === "loading" || snapshotTab?.pendingUrl) {
         throw new WebCollectorError("页面正在重新加载或跳转，已中止采集。", { code: "redirect_changed" });
       }
-      return { tab: snapshotTab, urlText, checkedBeforeRead };
+      return { tab: snapshotTab, urlText };
     };
     const firstRead = await readSettledTab("无法确认当前标签页地址，已中止采集。");
     const verifyDestination = rawUrl => {
@@ -669,7 +658,6 @@ export async function runWebPageCollector(params, opts = {}) {
       return new URL(check.url);
     };
     let verifiedUrl = firstRead.urlText ? verifyDestination(firstRead.urlText) : initialUrl;
-    let maxDocumentTimeOrigin = firstRead.checkedBeforeRead;
     if (verifiedUrl.origin !== initialUrl.origin) {
       await ensureHostPermission(verifiedUrl, { permissions, headless });
       throwIfAborted(signal);
@@ -680,7 +668,6 @@ export async function runWebPageCollector(params, opts = {}) {
           throw new WebCollectorError("授权期间页面再次跨源跳转，已中止采集。", { code: "redirect_changed" });
         }
         verifiedUrl = postAuthUrl;
-        maxDocumentTimeOrigin = postAuthRead.checkedBeforeRead;
       }
     }
     const comparableUrl = (urlObj) => `${urlObj.origin}${urlObj.pathname}${urlObj.search}`;
@@ -716,12 +703,11 @@ export async function runWebPageCollector(params, opts = {}) {
         maxTableRows: normalized.maxTableRows,
         expectedOrigin: verifiedUrl.origin,
         expectedUrl: comparableUrl(verifiedUrl),
-        ...(documentId ? {} : { maxDocumentTimeOrigin }),
       }],
     });
     const snapshot = readInjection(injected) || {};
-    if (snapshot.originMismatch === true || snapshot.urlMismatch === true || snapshot.documentReloaded === true) {
-      throw new WebCollectorError("页面在采集前发生跳转或重新加载，已中止提取。", { code: "redirect_changed" });
+    if (snapshot.originMismatch === true || snapshot.urlMismatch === true) {
+      throw new WebCollectorError("页面在采集前发生跳转，已中止提取。", { code: "redirect_changed" });
     }
     const finalUrl = String(snapshot.finalUrl || verifiedUrl.href || normalized.url);
     const finalCheck = validateCollectorUrl(finalUrl, paramsCap);

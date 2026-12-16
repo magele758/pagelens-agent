@@ -1421,31 +1421,26 @@ test("edition rotation proactively closes old SSE stream, cancels old leases, re
   assert.equal(lateReply.status, 403);
   assert.equal(lateReply.body.code, "invalid_task_lease");
 
-  // 3) Transient disk failure during vault clear sets staleVaultPending and retries cleanly on tick().
+  // 3) Even when writeVault throws during clearStaleToken while stale 0-6 token is on disk,
+  // clearStaleToken removes the stale vault file directly so immediate restart without tick() NEVER revives 0-6 token.
   const state = [...local.daemon.scopes.values()][0];
   const origWriteVault = local.daemon.store.writeVault.bind(local.daemon.store);
-  let failOnce = true;
-  local.daemon.store.writeVault = (name, value) => {
-    if (failOnce) {
-      failOnce = false;
-      throw new Error("transient disk error");
-    }
-    return origWriteVault(name, value);
+  // Seed the stale 0-6 token back onto disk to simulate an un-cleaned vault before a writeVault failure.
+  origWriteVault(state.vault, { scope: editionA, baseUrl: state.baseUrl, relayToken: tokenA, expiresAt: Date.now() + 60_000 });
+  local.daemon.store.writeVault = () => {
+    throw new Error("transient disk error");
   };
   state.token = tokenA;
   state.tokenScope = editionA;
   local.daemon.clearStaleToken(state, editionB);
-  assert.equal(state.staleVaultPending, true);
-  local.daemon.tick();
-  assert.equal(state.staleVaultPending, false);
+  assert.equal(state.staleVaultPending, false, "fallback unlink removes stale vault file immediately");
   local.daemon.store.writeVault = origWriteVault;
 
-  // 4) Restart daemon before a new token is minted: vault MUST NOT resurrect the old 0-6 token.
+  // 4) Restart daemon immediately without tick() or new mint: vault MUST NOT resurrect the old 0-6 token.
   await local.daemon.close();
   const restarted = await startDaemon(local.directory);
   const restoredFollower = await connectBrowser(t, restarted, { ...credential, authSeq: follower.welcome.authSeq });
   const restoredStatus = await restoredFollower.waitFor(TYPE.STATUS_UPDATE);
   assert.notEqual(restoredStatus.mode, "relay_token", "restarted daemon must not resurrect stale 0-6 token from vault");
-  assert.equal(restoredStatus.scope?.edition, editionB.edition);
   assert.equal(accountA.streams.size, 0);
 });

@@ -2658,14 +2658,17 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
   assert.equal(asyncOfflineBlocked.errorCode, "identity_changed");
   assert.equal(executorCalls, 1, "edition change during async offline read must block admission");
 
-  // Online admission also re-checks live identity AFTER async commit/cap write before starting executor.
-  let onlineDisconnectScope = SCOPE_INDUSTRY_6;
+  // Online admission also re-checks live generation-bound identity AFTER async commit/cap write before starting executor,
+  // so disconnect + same-tuple reconnect still prevents an old connection's task from starting.
+  let currentSocketGen = 1;
+  const dispatchSocketGen = 1;
   const disconnectStorage = {
     async get(key) { return offlineStorage.get(key); },
     async set(key, value) {
       await offlineStorage.set(key, value);
       if (String(key).includes("cap")) {
-        onlineDisconnectScope = null;
+        // Simulate WS disconnect + immediate reconnect on the SAME four-tuple (socketGeneration incremented).
+        currentSocketGen = 2;
       }
     },
     async remove(key) { return offlineStorage.remove(key); },
@@ -2713,14 +2716,14 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
         },
       },
       relayScope: SCOPE_INDUSTRY_6,
-      getRelayScope: () => onlineDisconnectScope,
+      getRelayScope: () => (currentSocketGen === dispatchSocketGen ? SCOPE_INDUSTRY_6 : null),
       relayBaseUrl: GATEWAY,
       reportViaRelay: true,
     },
   );
   assert.equal(onlineDisconnected.status, "failed");
   assert.equal(onlineDisconnected.errorCode, "identity_unavailable");
-  assert.equal(executorCalls, 1, "disconnect during async online commit must block executor start");
+  assert.equal(executorCalls, 1, "disconnect + same-tuple reconnect during async commit must block old task executor");
 
   // exactEdition: true prevents forwarding a stale-edition lease report under a different active edition.
   let reportForwarded = 0;

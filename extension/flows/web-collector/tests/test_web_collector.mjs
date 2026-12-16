@@ -567,11 +567,10 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
   assert.deepEqual(swapCall.target, { tabId: 41 });
   assert.equal(swapCall.args[0].expectedUrl, PUBLIC);
 
-  // 5) extractPageSnapshot checks expectedOrigin, expectedUrl, and maxDocumentTimeOrigin BEFORE reading any DOM properties.
+  // 5) extractPageSnapshot checks expectedOrigin and expectedUrl BEFORE reading any DOM properties.
   for (const [label, actualUrl, spec, expectedFlag] of [
     ["cross-origin swap", "https://other.example/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "originMismatch"],
     ["same-origin path swap", "https://example.com/private/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "urlMismatch"],
-    ["same-URL document reload", PUBLIC, { expectedOrigin: "https://example.com", expectedUrl: PUBLIC, maxDocumentTimeOrigin: 1 }, "documentReloaded"],
   ]) {
     const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>sensitive</p></body>", { url: actualUrl });
     const prev = { document: globalThis.document, location: globalThis.location };
@@ -596,43 +595,29 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
     }
   }
 
-  // Forward system clock step: even when performance.timeOrigin lags behind maxDocumentTimeOrigin,
-  // Date.now() - performance.now() still detects a freshly reloaded document before touching DOM.
+  // Forward system clock step without navigation must NEVER falsely reject a settled page.
   {
-    const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>reloaded</p></body>", { url: PUBLIC });
+    const dom = new JSDOM("<!doctype html><title>Settled</title><body><p>valid text</p></body>", { url: PUBLIC });
     const prev = {
       document: globalThis.document,
       location: globalThis.location,
       dateNow: Date.now,
-      perfDesc: Object.getOwnPropertyDescriptor(globalThis, "performance"),
     };
-    let domRead = false;
-    globalThis.document = new Proxy(dom.window.document, {
-      get() {
-        domRead = true;
-        throw new Error("DOM must not be read after clock-stepped reload");
-      },
-    });
+    globalThis.document = dom.window.document;
     globalThis.location = dom.window.location;
-    Date.now = () => 2_000_050;
-    Object.defineProperty(globalThis, "performance", {
-      configurable: true,
-      value: { timeOrigin: 1_500_000, now: () => 5 },
-    });
+    Date.now = () => prev.dateNow() + 3_600_000;
     try {
-      const res = extractPageSnapshot({
+      const okRes = extractPageSnapshot({
         extractMode: "text",
         maxChars: 100,
         expectedOrigin: "https://example.com",
         expectedUrl: PUBLIC,
-        maxDocumentTimeOrigin: 2_000_000,
       });
-      assert.equal(res.documentReloaded, true);
-      assert.equal(domRead, false);
-      assert.equal(res.data, "");
+      assert.equal(okRes.originMismatch, undefined);
+      assert.equal(okRes.urlMismatch, undefined);
+      assert.equal(okRes.data, "valid text");
     } finally {
       Date.now = prev.dateNow;
-      if (prev.perfDesc) Object.defineProperty(globalThis, "performance", prev.perfDesc);
       globalThis.document = prev.document;
       globalThis.location = prev.location;
       dom.window.close();
