@@ -215,16 +215,28 @@ export async function fetchWithCookieProxy(model, targetUrl, init = {}, deps = {
   if (sameOrigin) fetchInit.credentials = "include";
   if (!cookieHeader) return fetchImpl(targetUrl, fetchInit);
 
+  const permissionDeps = { ...deps, permissionsApi: deps.permissionsApi || deps.chromeApi?.permissions };
   const dnr = (deps.chromeApi || globalThis.chrome)?.declarativeNetRequest;
   let release = null;
   if (typeof dnr?.updateSessionRules === "function") {
-    try {
-      release = await acquireRule(dnr, targetUrl, cookieHeader);
-    } catch {
-      release = null;
+    if (!sameOrigin) {
+      const targetDenied = await requireHostUrl(targetUrl, { ...permissionDeps, interactive: false });
+      if (targetDenied) throw new Error(targetDenied);
+    }
+    const dnrDenied = await requireOptionalFeature("declarativeNetRequestWithHostAccess", {
+      ...permissionDeps,
+      interactive: false,
+    });
+    if (!dnrDenied) {
+      try {
+        release = await acquireRule(dnr, targetUrl, cookieHeader);
+      } catch {
+        release = null;
+      }
     }
   }
-  if (!sameOrigin || !release) headers[COOKIE_PROXY_HEADER] = cookieHeader;
+  // A registered session rule already sets Cookie. The custom header is only the no-DNR fallback.
+  if (!release) headers[COOKIE_PROXY_HEADER] = cookieHeader;
 
   try {
     return await fetchImpl(targetUrl, fetchInit);

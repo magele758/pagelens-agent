@@ -3,7 +3,10 @@
  * 显式点击时若 Chrome 仍未授予，直接申请；后台网站访问仍可走工具栏站点授权。
  * 文件网址和用户脚本开关不能靠清单打开。
  * debugger 不能放进 optional_permissions，Chrome 会拒绝加载扩展。
+ * 站点模式与 manifest host_permissions 一样不能带端口。
  */
+
+import { hostPatternFromUrl } from "./workflow-host-permissions.js";
 
 const INSTALL_PERMISSIONS = new Set([
   "activeTab",
@@ -79,17 +82,7 @@ let promptPending = 0;
 let listenerInstalled = false;
 
 export function originPatternFromUrl(url) {
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-    return `${parsed.protocol}//${parsed.host}/*`;
-  }
-  if (parsed.protocol === "file:") return "file://*/*";
-  return null;
+  return hostPatternFromUrl(url);
 }
 
 export function permissionForChromeMethod(method) {
@@ -511,11 +504,10 @@ function watchRevokes(api) {
 function isSpecificOrigin(origin) {
   if (origin === "file://*/*") return true;
   if (!/^https?:\/\/[^/*?#@]+\/\*$/u.test(origin)) return false;
-  try {
-    return originPatternFromUrl(origin) === origin;
-  } catch {
-    return false;
-  }
+  const host = origin.slice(origin.indexOf("://") + 3, -2);
+  // Bracketed IPv6 is the only host that may contain ":". A numeric port is not a legal MV3 pattern.
+  if (host.includes(":") && !(host.startsWith("[") && host.endsWith("]"))) return false;
+  return originPatternFromUrl(origin) === origin;
 }
 
 function isUserVisibleDocument() {

@@ -17,6 +17,13 @@ import {
   resetPermissionPrompter,
   setPermissionPrompter,
 } from "../lib/optional-permissions.js";
+import {
+  AMAZON_HOST_PERMISSIONS,
+  CORE_WORKFLOW_HOST_PERMISSIONS,
+  TIKTOK_REGIONAL_HOST_PERMISSIONS,
+  WORKFLOW_HOST_PERMISSIONS,
+  isValidMv3HostPattern,
+} from "../lib/workflow-host-permissions.js";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const manifest = JSON.parse(readFileSync(resolve(root, "extension/manifest.json"), "utf8"));
@@ -53,6 +60,7 @@ const INSTALL_API = [
   "alarms",
   "contextMenus",
   "debugger",
+  "declarativeNetRequestWithHostAccess",
   "offscreen",
   "scripting",
   "sidePanel",
@@ -60,20 +68,12 @@ const INSTALL_API = [
   "unlimitedStorage",
   "webNavigation",
 ];
-const INSTALL_HOSTS = [
-  "https://agentseller.temu.com/*",
-  "https://agentseller-eu.temu.com/*",
-  "https://agentseller-us.temu.com/*",
-  "https://seller.kuajingmaihuo.com/*",
-  "https://docs.qq.com/*",
-  "https://*.feishu.cn/*",
-];
+const INSTALL_HOSTS = WORKFLOW_HOST_PERMISSIONS;
 const OPTIONAL_API = [
   "bookmarks",
   "clipboardRead",
   "clipboardWrite",
   "cookies",
-  "declarativeNetRequestWithHostAccess",
   "downloads",
   "favicon",
   "history",
@@ -100,6 +100,21 @@ assert.equal(manifest.name, "chrome-auto-agent");
 assert.deepEqual([...manifest.permissions].sort(), [...INSTALL_API].sort());
 assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...OPTIONAL_API].sort());
 assert.deepEqual([...(manifest.host_permissions || [])].sort(), [...INSTALL_HOSTS].sort());
+assert.equal(INSTALL_API.length, 11);
+assert.equal(OPTIONAL_API.length, 15);
+assert.equal(WORKFLOW_HOST_PERMISSIONS.length, 57);
+assert.equal(CORE_WORKFLOW_HOST_PERMISSIONS.length, 32);
+assert.equal(TIKTOK_REGIONAL_HOST_PERMISSIONS.length, 6);
+assert.equal(AMAZON_HOST_PERMISSIONS.length, 19);
+for (const pattern of manifest.host_permissions) {
+  assert.equal(isValidMv3HostPattern(pattern), true, pattern);
+}
+assert.equal(manifest.host_permissions.includes("<all_urls>"), false);
+assert.equal(manifest.host_permissions.includes("http://127.0.0.1/*"), false);
+assert.equal(manifest.host_permissions.includes("http://localhost/*"), false);
+for (const pattern of ["https://*.amazon.*/*", "https://seller-*.tiktok.com/*", "https://example.com:8443/*"]) {
+  assert.equal(isValidMv3HostPattern(pattern), false, pattern);
+}
 assert.ok(TEMU_LOGIN_ACCESS.origins.every(origin => manifest.host_permissions.includes(origin)));
 assert.ok(TEMU_LOGIN_ACCESS.permissions.every(permission => manifest.permissions.includes(permission)));
 assert.deepEqual([...(manifest.optional_host_permissions || [])].sort(), [...PREVIOUS_HOSTS].sort());
@@ -111,10 +126,15 @@ for (const name of ["tts", "tabCapture"]) {
 }
 
 assert.equal(originPatternFromUrl("https://example.com/a?q=1"), "https://example.com/*");
-assert.equal(originPatternFromUrl("https://example.com:8443/a"), "https://example.com:8443/*");
+assert.equal(originPatternFromUrl("https://example.com:8443/a"), "https://example.com/*");
+assert.equal(originPatternFromUrl("https://10.2.31.12:21006/aipaas-cgw"), "https://10.2.31.12/*");
+assert.equal(originPatternFromUrl("http://127.0.0.1:8811/v1"), "http://127.0.0.1/*");
+assert.equal(originPatternFromUrl("http://[::1]:8811/v1"), "http://[::1]/*");
 assert.equal(originPatternFromUrl("http://news.example/path"), "http://news.example/*");
 assert.equal(originPatternFromUrl("file:///tmp/a.pdf"), "file://*/*");
 assert.equal(originPatternFromUrl("chrome://extensions"), null);
+assert.equal(isAllowedPermissionQuery({ origins: ["https://example.com:8443/*"] }), false);
+assert.equal(isAllowedPermissionQuery({ origins: ["http://[::1]/*"] }), true);
 
 function fakeApi(contains) {
   const requests = [];
@@ -231,6 +251,175 @@ function fakeApi(contains) {
     assert.equal(await inject(12, () => "page read", [], { interactive: false }), "page read");
     assert.deepEqual(checks, [{ origins: ["https://seller.shopee.cn/*"] }]);
     assert.deepEqual(api.requests, [], "authorized tabs do not need a second global tabs permission");
+  } finally {
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  const checks = [];
+  const requests = [];
+  let scripts = 0;
+  globalThis.chrome = {
+    permissions: {
+      async contains(query) {
+        checks.push(query);
+        return false;
+      },
+      async request(query) {
+        requests.push(query);
+        return false;
+      },
+      async addHostAccessRequest(request) {
+        requests.push(request);
+      },
+    },
+    tabs: { get: async () => ({ id: 21, active: true, url: "https://news.example/story" }) },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        return [{ result: "active read" }];
+      },
+    },
+  };
+  try {
+    assert.equal(await inject(21, () => "active read", [], { interactive: true }), "active read");
+    assert.equal(scripts, 1, "proven activeTab injects before a host prompt");
+    assert.deepEqual(requests, [], "proven activeTab does not prompt");
+    assert.deepEqual(checks, [
+      { origins: ["https://news.example/*"] },
+      { permissions: ["tabs"] },
+    ]);
+  } finally {
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  const requests = [];
+  let scripts = 0;
+  globalThis.chrome = {
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request() {
+        return false;
+      },
+      async addHostAccessRequest(request) {
+        requests.push(request);
+      },
+    },
+    tabs: { get: async () => ({ id: 22, active: true, url: "https://news.example/story" }) },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        throw new Error("Cannot access contents of the page. Extension manifest must request permission to access the respective host.");
+      },
+    },
+  };
+  try {
+    await assert.rejects(inject(22, () => "x"), (err) => {
+      assert.equal(err.code, "PAGE_ACCESS_DENIED");
+      assert.match(err.message, /Chrome 工具栏/);
+      return true;
+    });
+    assert.equal(scripts, 1, "activeTab denial is attempted once");
+    assert.deepEqual(requests, [{ tabId: 22, pattern: "https://news.example/*" }]);
+  } finally {
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  let scripts = 0;
+  globalThis.chrome = {
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request() {
+        return false;
+      },
+    },
+    tabs: { get: async () => ({ id: 23, active: true, url: "https://news.example/story" }) },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        throw new Error("unexpected boom");
+      },
+    },
+  };
+  try {
+    await assert.rejects(inject(23, () => "x"), /unexpected boom/);
+    assert.equal(scripts, 1);
+  } finally {
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  const requests = [];
+  let scripts = 0;
+  globalThis.chrome = {
+    permissions: {
+      async contains(query) {
+        return Boolean(query.permissions?.includes("tabs"));
+      },
+      async request() {
+        return false;
+      },
+      async addHostAccessRequest(request) {
+        requests.push(request);
+      },
+    },
+    tabs: { get: async () => ({ id: 24, active: true, url: "https://x.test/a" }) },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        return [{ result: "withheld" }];
+      },
+    },
+  };
+  try {
+    await assert.rejects(inject(24, () => "x", [], { interactive: false }), (err) => {
+      assert.equal(err.code, "PAGE_ACCESS_DENIED");
+      return true;
+    });
+    assert.equal(scripts, 0, "tabs permission plus withheld site access must not inject");
+    assert.deepEqual(requests, []);
+  } finally {
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  let scripts = 0;
+  globalThis.chrome = {
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request() {
+        return false;
+      },
+    },
+    tabs: { get: async () => ({ id: 25, active: false, url: "https://news.example/story" }) },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        return [{ result: "background" }];
+      },
+    },
+  };
+  try {
+    await assert.rejects(inject(25, () => "x", [], { interactive: false }), { code: "PAGE_ACCESS_DENIED" });
+    assert.equal(scripts, 0, "a background tab is not treated as activeTab");
   } finally {
     delete globalThis.chrome;
     resetPermissionPrompter();

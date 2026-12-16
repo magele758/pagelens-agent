@@ -194,7 +194,7 @@ setPermissionPrompter(() => false);
   assert.equal(await response.text(), "ok");
   assert.equal(original.get("Authorization"), "Bearer local", "caller headers stay intact");
   assert.equal(headerValue(seen.headers, "Authorization"), undefined);
-  assert.equal(headerValue(seen.headers, "X-Forwarded-Cookie"), "theme=dark; sid=super-secret-cookie-value");
+  assert.equal(headerValue(seen.headers, "X-Forwarded-Cookie"), undefined, "a registered DNR rule does not also send the fallback header");
   assert.equal(headerValue(seen.headers, "X-Title"), "PageLens");
   const rule = cookieRules(dnr.rules)[0];
   assert.equal(rule, undefined, "rule is removed after fetch");
@@ -318,6 +318,81 @@ setPermissionPrompter(() => false);
   assert.equal(headerValue(seen.headers, "X-Forwarded-Cookie"), "theme=dark; sid=super-secret-cookie-value");
   assert.equal(headerValue(seen.headers, "Authorization"), undefined);
   assert.deepEqual(activeCookieProxyRuleIds(), []);
+}
+
+{
+  const dnr = createDnr();
+  const env = chromeFor({ rows: sessionRows(), dnr });
+  const queried = [];
+  const originalContains = env.permissionsApi.contains;
+  env.permissionsApi.contains = async (query) => {
+    queried.push(query);
+    if (query.permissions?.includes("declarativeNetRequestWithHostAccess")) return true;
+    if (query.origins?.[0] === "http://127.0.0.1/*") return true;
+    return originalContains(query);
+  };
+  let duringFetch = 0;
+  let seen = null;
+  await fetchWithCookieProxy(
+    { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+    TARGET_URL,
+    {},
+    {
+      ...env,
+      fetchImpl: async (_url, init) => {
+        duringFetch = cookieRules(dnr.rules).length;
+        seen = init;
+        return new Response("ruled");
+      },
+    },
+  );
+  assert.equal(duringFetch, 1, "granted DNR installs the session rule before fetch");
+  const added = dnr.calls.find((call) => call.addRules.length)?.addRules[0];
+  assert.deepEqual(added.action.requestHeaders, [{
+    header: "Cookie",
+    operation: "set",
+    value: "theme=dark; sid=super-secret-cookie-value",
+  }]);
+  assert.equal(headerValue(seen.headers, "X-Forwarded-Cookie"), undefined, "granted DNR does not fall back to a missing Cookie header");
+  assert.ok(queried.some((query) => query.origins?.[0] === "http://127.0.0.1/*"), "cross-origin DNR checks the port-stripped target");
+  assert.equal(queried.some((query) => query.origins?.[0] === "http://127.0.0.1:8811/*"), false);
+  assert.deepEqual(activeCookieProxyRuleIds(), []);
+
+  const blocked = chromeFor({ rows: sessionRows(), dnr: createDnr() });
+  blocked.permissionsApi.contains = async (query) => {
+    if (query.permissions) return true;
+    return query.origins?.[0] === "https://tango.example.com/*";
+  };
+  await assert.rejects(
+    fetchWithCookieProxy(
+      { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+      TARGET_URL,
+      {},
+      { ...blocked, fetchImpl: () => assert.fail("unauthorized target must not be fetched") },
+    ),
+    /未授予权限/,
+  );
+  assert.deepEqual(blocked.chromeApi.declarativeNetRequest.calls, []);
+
+  const failing = createDnr();
+  failing.updateSessionRules = async () => {
+    throw new Error("dnr unavailable");
+  };
+  const fallbackEnv = chromeFor({ rows: sessionRows(), dnr: failing });
+  let fallbackSeen = null;
+  await fetchWithCookieProxy(
+    { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+    TARGET_URL,
+    {},
+    {
+      ...fallbackEnv,
+      fetchImpl: async (_url, init) => {
+        fallbackSeen = init;
+        return new Response("fallback");
+      },
+    },
+  );
+  assert.equal(headerValue(fallbackSeen.headers, "X-Forwarded-Cookie"), "theme=dark; sid=super-secret-cookie-value");
 }
 
 {
