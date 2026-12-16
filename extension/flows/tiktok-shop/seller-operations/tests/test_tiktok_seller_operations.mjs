@@ -489,6 +489,19 @@ test("page state recognizes the promotion management empty message", () => {
   });
 });
 
+test("MX Compass keeps split decimal values and zero visitors separate from comparisons", () => {
+  withTiktokSellerPage({ url: sellerOrigin + "/compass/data-overview?shop_region=MX", kind: "marketing", markup: `
+    <div class="pcm-smc"><div class="pcm-smc-title">GMV</div>
+      <div class="pcm-smc-value-content"><span>MX$</span> 162,000 <span>.30</span></div>+18%</div>
+    <div class="pcm-smc"><div class="pcm-smc-title">商品访客数</div>
+      <div class="pcm-smc-value-content">0</div>-</div>
+  ` }, read => {
+    const { stats } = read();
+    assert.equal(stats.GMV, "MX$162,000.30");
+    assert.equal(stats.商品访客数, "0");
+  });
+});
+
 test("page state keeps dash and zero KPIs and reads the headerless GMV table", () => {
   withTiktokSellerPage({ url: sellerOrigin + "/compass/data-overview?shop_region=MX", kind: "marketing", markup: `
     <h1>数据罗盘</h1>
@@ -1494,5 +1507,74 @@ test("runtime rejects explicit shop_region switch during pagination", async () =
     if (prevChrome) Object.defineProperty(globalThis, "chrome", prevChrome);
     else delete globalThis.chrome;
     dom.window.close();
+  }
+});
+
+test("empty MX campaign management table does not become a campaign card", async () => {
+  await withRuntimeSellerPage({ url: sellerOrigin + "/promotion/campaign-tools/management?shop_region=MX", markup: `
+    <h1>营销活动</h1><div>暂无活动</div>
+    <table><thead><tr><th>活动</th><th>活动时间(GMT-6)</th></tr></thead>
+    <tbody><tr><td colspan="2">你尚未报名任何活动。</td></tr></tbody></table>
+  ` }, async (dom, tab) => {
+    const page = runSellerScript(dom, operateTiktokSellerData, [{ kind: "campaigns", expectedUrl: tab.url }]);
+    assert.deepEqual(page.records, []);
+    assert.match(page.emptyMessage, /暂无活动|尚未报名/);
+  });
+});
+
+test("MX opportunity cards expose demand and competition without clicking the add button", async () => {
+  const url = "https://seller-mx.tiktok.com/product/opportunity?shop_region=MX";
+  assert.equal(canReadTiktokSellerData(url, "products"), true);
+  await withRuntimeSellerPage({ url, markup: `
+    <article><img src="https://p16-oec-va.ibyteimg.com/items/123.jpeg"><p>推荐</p><div>Taza blanca</div><div>6k+ 销量</div><div>无竞争对手</div><button>添加同款商品</button></article>
+  ` }, async (dom, tab) => {
+    let clicks = 0;
+    dom.window.document.addEventListener("click", () => clicks++);
+    const snapshot = runSellerScript(dom, operateTiktokSellerData, [{ kind: "products", expectedUrl: tab.url }]);
+    assert.equal(snapshot.records[0].fields.商品名称, "Taza blanca");
+    assert.equal(snapshot.records[0].fields.销量, "6k+ 销量");
+    assert.equal(snapshot.records[0].thumbnailUrl, "https://p16-oec-va.ibyteimg.com/items/123.jpeg");
+    assert.equal(clicks, 0);
+  });
+});
+
+test("product image URL belongs to its product or SKU cell, never an adjacent control or a hidden row", () => {
+  const src = "https://p16-oec-sg.ibyteimg.com/tos/test.jpeg?dr=1&from=2";
+  for (const [path, heading] of [["manage", "商品"], ["stock", "SKU"]]) {
+    withTiktokSellerPage({ url: sellerOrigin + "/product/" + path, markup: `
+      <table><thead><tr><th>操作</th><th>${heading}</th></tr></thead><tbody>
+        <tr><td><img src="${src}x"></td><td><img hidden src="${src}y"><img src="data:," data-src="${src}">A ID:1739160579505030834</td></tr>
+        <tr class="core-table-expand-content"><td colspan="2"><img src="${src}">展开</td></tr>
+        <tr><td><img src="${src}"></td><td>B ID:1739160579505096370<img src="https://evilibyteimg.com/s.jpeg"></td></tr>
+      </tbody></table>` }, read => {
+      const { records } = read();
+      assert.equal(records.length, 2);
+      assert.equal(records[0].thumbnailUrl, src);
+      assert.equal(records[1].thumbnailUrl, undefined);
+      assert.ok(!JSON.stringify(records[0].fields).includes("https://"));
+    });
+  }
+});
+
+test("orders only expose distinct item photos, preserving signed URLs and skipping merged or private cells", () => {
+  const base = "https://p16-oec-sg.ibyteimg.com/";
+  for (const label of ["商品", "Products", "Artículos"]) {
+    withTiktokSellerPage({ url: ordersToShipUrl, kind: "orders", markup: `
+      <table><thead><tr><th>订单</th><th>客户</th><th>${label}</th><th>操作</th></tr></thead><tbody>
+        <tr><td>A</td><td>private<img src="${base}buyer"></td>
+          <td>3 件商品<img src="${base}a?sig=1&amp;x=2"><img src="${base}a?sig=1&amp;x=2">
+          <img data-src="${base}b"><img hidden src="${base}hidden"><img src="https://example.net/other"></td>
+          <td><img src="${base}action"></td></tr>
+        <tr><td>B</td><td colspan="2">private<img src="${base}buyer"></td><td></td></tr>
+        <tr><td>C</td><td></td><td><img src="${base}c"></td><td></td></tr>
+      </tbody></table>` }, read => {
+      const snapshot = read();
+      assert.equal(snapshot.records.length, 3);
+      assert.deepEqual(snapshot.records[0].productImageUrls, [base + "a?sig=1&x=2", base + "b"]);
+      assert.equal(snapshot.records[1].productImageUrls, undefined);
+      assert.deepEqual(snapshot.records[2].productImageUrls, [base + "c"]);
+      assert.doesNotMatch(JSON.stringify(snapshot.records), /private|buyer|action|hidden|example.net/);
+      assert.ok(!snapshot.pageKey.includes(base));
+    });
   }
 });

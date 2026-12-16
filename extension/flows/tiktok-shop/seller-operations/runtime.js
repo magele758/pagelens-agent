@@ -8,7 +8,7 @@ const VIRTUAL_SCROLL_LIMIT = 30;
 const PLACEHOLDER_METRIC = /^[-—–]{1,2}$/u;
 const VIRTUAL_PARTIAL_WARNING = /仅读取到\s*\d+\s*\/\s*\d+\s*条记录|虚拟列表|虚拟滚动/u;
 const PAGING_PARAMS = [
-  "page", "pageNum", "pageNo", "pageIndex", "currentPage", "current", "pn", "cursor", "page_num", "page_size",
+  "page", "pageNum", "pageNo", "pageIndex", "currentPage", "current", "pn", "cursor", "page_num", "page_index", "page_size",
 ];
 const LOGIN_ERROR = "请先在 Chrome 登录 TikTok Shop 卖家中心后重试。";
 
@@ -125,22 +125,42 @@ async function collectVirtualPage(target, kind, snapshot, expectedShop) {
   function addRows(rows) {
     let added = 0;
     for (const row of rows || []) {
-      const key = JSON.stringify([row.table, row.fields?.["商品 ID"] || row.fields]);
-      if (merged.has(key)) continue;
-      merged.set(key, row);
+      // Different orders may reference the very same product.
+      const productId = kind === "products" && row.fields?.["商品 ID"];
+      const key = JSON.stringify([row.table, productId || row.fields]);
+      const previous = merged.get(key);
+      if (previous) {
+        if (!previous.thumbnailUrl && row.thumbnailUrl) previous.thumbnailUrl = row.thumbnailUrl;
+        if (row.productImageUrls?.length > (previous.productImageUrls?.length || 0)) {
+          previous.productImageUrls = row.productImageUrls;
+        }
+        continue;
+      }
+      merged.set(key, { ...row });
       added++;
     }
     return added;
   }
   addRows(snapshot.records);
 
+  const expectedRows = snapshot.virtualScroll.expectedRows ?? snapshot.total;
   let atEnd = Boolean(snapshot.virtualScroll.atEnd);
   let idleSteps = 0;
   let didScroll = false;
   try {
+    if (initialTop > 0) {
+      const start = await inject(target, operateTiktokSellerData, { kind, action: "scroll", scrollTop: 0, expectedShop });
+      if (start?.ok && start.moved) {
+        didScroll = true;
+        await waitForTiktok(target.signal, 200);
+        const first = await inject(target, operateTiktokSellerData, { kind, expectedShop, suppressVirtualWarning: true });
+        if (first?.ok) addRows(first.records);
+        atEnd = false;
+      }
+    }
     for (
       let step = 0;
-      step < VIRTUAL_SCROLL_LIMIT && (!snapshot.total || merged.size < snapshot.total) && !atEnd && idleSteps < 3;
+      step < VIRTUAL_SCROLL_LIMIT && (!expectedRows || merged.size < expectedRows) && !atEnd && idleSteps < 3;
       step++
     ) {
       target.signal?.throwIfAborted();
@@ -154,9 +174,15 @@ async function collectVirtualPage(target, kind, snapshot, expectedShop) {
         kind, action: "read", expectedShop, suppressVirtualWarning: true,
       });
       if (!chunk?.ok) break;
-      const added = addRows(chunk.records);
-      idleSteps = added === 0 ? idleSteps + 1 : 0;
+      let added = addRows(chunk.records);
       atEnd = Boolean(chunk.virtualScroll?.atEnd ?? scrolled.atEnd);
+      // IntersectionObserver can render the last window later than the scroll event.
+      if (atEnd && merged.size < expectedRows) {
+        await waitForTiktok(target.signal, 600);
+        const last = await inject(target, operateTiktokSellerData, { kind, expectedShop, suppressVirtualWarning: true });
+        if (last?.ok) added += addRows(last.records);
+      }
+      idleSteps = added === 0 ? idleSteps + 1 : 0;
     }
   } finally {
     if (didScroll && !target.signal?.aborted) {
@@ -171,8 +197,8 @@ async function collectVirtualPage(target, kind, snapshot, expectedShop) {
     const filtered = warnings.filter(warning => !VIRTUAL_PARTIAL_WARNING.test(warning));
     warnings.length = 0;
     warnings.push(...filtered);
-    if ((!snapshot.page || snapshot.page === 1) && !snapshot.next && merged.size < snapshot.total) {
-      warnings.push(`当前页仅读取到 ${merged.size} / ${snapshot.total} 条记录，可能受页面虚拟列表限制。`);
+    if (merged.size < expectedRows) {
+      warnings.push(`当前页仅读取到 ${merged.size} / ${expectedRows} 条记录，请让商家后台窗口保持可见后重试。`);
     }
   }
   return { ...snapshot, records: [...merged.values()], warnings };
@@ -186,6 +212,7 @@ export async function readTiktokSellerData({ tab, kind, allPages = false, opened
   const first = await collectVirtualPage(target, kind, firstRaw, firstRaw.shop);
   const records = [];
   const pageKeys = new Set();
+  const campaignKeys = new Set();
   const warnings = [...(first.warnings || [])];
   const firstFilters = JSON.stringify(first.filters);
   let page = first;
@@ -193,7 +220,14 @@ export async function readTiktokSellerData({ tab, kind, allPages = false, opened
   function append() {
     pages++;
     pageKeys.add(page.pageKey);
-    records.push(...page.records.map(row => ({ ...row, page: page.page || pages })));
+    for (const row of page.records) {
+      if (kind === "campaigns" && row.table === "活动" && row.fields?.["活动名称"]) {
+        const key = JSON.stringify(row.fields);
+        if (campaignKeys.has(key)) continue;
+        campaignKeys.add(key);
+      }
+      records.push({ ...row, page: page.page || pages });
+    }
     onProgress?.({ pages, count: records.length });
   }
   append();

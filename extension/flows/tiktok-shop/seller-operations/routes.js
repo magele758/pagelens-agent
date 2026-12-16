@@ -5,6 +5,7 @@ const LOGIN_PATH = /^\/(?:account\/(?:login|register|sign-?in)|login|passport\/l
 const SHOP_REGION = /^[A-Z]{2,4}$/u;
 
 const DATA_ALIASES = new Map([
+  ["/product/opportunity", "products"],
   ["/product/optimizer", "products"],
   ["/promotion/campaign-tools/calendar", "campaigns"],
   ["/promotion/marketing-tools/tool-choose", "campaigns"],

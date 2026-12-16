@@ -27,6 +27,7 @@ export const WORKFLOW_HOST_PERMISSION_GROUPS = Object.freeze({
     "https://*.tiktokcdn.eu/*",
   ]),
   tiktokRegional: Object.freeze([
+    "https://seller-mx.tiktok.com/*",
     "https://seller-us.tiktok.com/*",
     "https://seller-uk.tiktok.com/*",
     "https://seller-sg.tiktokshop.com/*",

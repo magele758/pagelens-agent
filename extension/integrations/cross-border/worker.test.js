@@ -25,7 +25,7 @@ const workbenchUrl = workbenchOrigin + '/workspace/bot';
 const workbenchTab = workbenchUrl + '/?view=tools#/market';
 const directWorker = 'https://worker.example/api/worker';
 
-function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow } = {}) {
+function fixture({ api, fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow } = {}) {
   const state = { [configKey]: { base: 'http://127.0.0.1:5188/api/worker', deviceId: 'device', name: 'Browser', token } };
   let timer;
   let alarmCleared = 0;
@@ -36,7 +36,7 @@ function fixture({ fetcher, execute, focusTab, now, temuLogin, readWorkbenchScop
       async set(values) { Object.assign(state, structuredClone(values)); },
       async remove(keys) { for (const key of [keys].flat()) delete state[key]; },
     },
-    fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow,
+    api, fetcher, execute, focusTab, now, temuLogin, readWorkbenchScope, contentWorkbench, loginPermissionFlow,
     schedule(run, delay) { return timer = { run, delay }; },
     unschedule(current) { if (timer === current) timer = undefined; },
     interval(run, delay) { intervals.set(delay, run); return delay; },
@@ -1139,4 +1139,20 @@ test('dynamic workbench origins merge ui-profile and flow-release defaults witho
   // Unconfigured hosts and lookalike ports remain strictly blocked.
   assert.equal(platformAccountSender(senderFor('https://evil.example')), null);
   assert.equal(platformAccountSender(senderFor('https://10.2.31.12:21007')), null);
+});
+
+test('TikTok Shop reads only from a paired workbench with matching identity, independent of Temu login', async () => {
+  let calls = 0;
+  let current = { ...browserIdentity, tenantId: 'different' };
+  const { worker } = fixture({
+    api: { tabs: { query: async () => { calls++; return []; } } },
+    fetcher: async () => json({ scope: browserIdentity }),
+    readWorkbenchScope: async () => current,
+  });
+  const command = { action: 'tiktok-shop', operation: 'shops' };
+  await assert.rejects(worker.managePlatformAccounts(command, actualSource), { code: 'platform-account-identity' });
+  assert.equal(calls, 0);
+  current = browserIdentity;
+  assert.deepEqual(await worker.managePlatformAccounts(command, actualSource), { shops: [] });
+  assert.equal(calls, 1);
 });

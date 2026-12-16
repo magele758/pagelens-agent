@@ -1,3 +1,4 @@
+import { tiktokCommand } from './tiktok-shop.js';
 import { isTencentWorksheetName } from '../../flows/temu/hosted/pricing/online.js';
 
 export const PLATFORM_ACCOUNT_MESSAGE = 'pl.crossBorder.platform-accounts';
@@ -411,6 +412,8 @@ export function platformAccountRequest(input) {
     throw platformAccountError('platform-account-invalid');
   const { action } = input;
   switch (action) {
+    case 'tiktok-shop':
+      return { action, payload: tiktokCommand(input) };
     case 'local-inventory-query':
       return { action, payload: localInventoryPayload(input) };
     case 'workbook-sources':

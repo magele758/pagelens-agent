@@ -330,7 +330,7 @@ test("夹具包可复现，并且不带测试文件", async () => {
 test("源清单仅预授权注册表中的工作流站点，并将 DNR 声明为必需权限", () => {
   const source = JSON.parse(readFileSync(repoPath("extension/manifest.json"), "utf8"));
   assert.deepEqual(source.host_permissions, WORKFLOW_HOST_PERMISSIONS);
-  assert.equal(new Set(source.host_permissions).size, 57);
+  assert.equal(new Set(source.host_permissions).size, 58);
   for (const pattern of source.host_permissions) {
     assert.ok(isValidMv3HostPattern(pattern), pattern);
   }
