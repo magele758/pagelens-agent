@@ -28,7 +28,7 @@ python3 extension/tools/mock_llm.py
 
 在「新增服务商」里选预设 **「本地 Mock（开发）」**（地址 `http://127.0.0.1:18787/v1`，密钥填 `local`，模型 ID 填 `mock-text`；如需测试截图看图，可勾选「图片理解使用当前文本模型」，或在保存后的服务商卡片中先手动添加 `mock-vision` 再在图片理解模型中选择）并点 **「添加并扫描」**（首次连接未授权的 `127.0.0.1` 时，先在 PageLens 的「需要授权」对话框点「授权」，再在 Chrome 权限弹窗中点允许；由于 `mock_llm.py` 未实现 `GET /v1/models`，扫描会报错，属预期现象，手填的 `mock-text` 仍会正常保存并勾选），回到对话即可零密钥体验侧栏读页与流式响应。
 
-> 开发者如需修改源码或跑全量回归，再执行 `npm install && npm test`（全量 241 个扩展单测约 90 秒）。
+> 开发者如需修改源码或跑全量回归，再执行 `npm install && npm test`（`scripts/run-tests.mjs` 当前发现 250 个扩展单测文件）。
 
 ## 实机演示与体验证明
 
@@ -250,6 +250,14 @@ Chrome 不允许扩展随便互调。你机器上目前接得上的只有：
 
 其它扩展没有对外通道，不会假装能调。
 
+### 平台工作流
+
+工作流站点在安装时预授权，不是每进一个已列入的站再点一次。当前是 **58** 条仅 https、无端口的匹配模式（核心工作流 32、TikTok 区域 7、Amazon 19），与 `extension/manifest.json` 的 `host_permissions` 及 `extension/lib/workflow-host-permissions.js` 逐条对齐。`<all_urls>` 与本机回环不在这份清单里。其余站点按需申请。入口与控件见 [产品功能地图](docs/feature-map.md)。
+
+- **小红书**：热点话题获客只做只读采集和受控 CRM 入库。面板不提供私信、评论触达、草稿预填或真实发送；「标记已留资」和单独重试 CRM 只更新 CRM 标签与同步状态，不向小红书写消息。
+- **TikTok Shop**：商品、活动、营销、订单与资金是卖家中心的只读运营数据，可导出 JSON/CSV。墨西哥卖家中心另支持草稿、调价、提审、下架和标题更新，操作发生在已登录的卖家页。
+- **本机多浏览器中继与设备**：设置 → 基础配置 → 版本与远程工作流可开启本机多浏览器中继，在同一账号下共享登录。「断开并移除设备」会清理本机设备 ID 与中继凭据。服务端返回 `410 device_revoked`，或推送 `device.revoked` / `relay.revoked` 时，停止轮询并阻止旧设备自动复活。
+
 ---
 
 ## 进阶配置与可选能力
@@ -261,7 +269,7 @@ Chrome 不允许扩展随便互调。你机器上目前接得上的只有：
 3. **Skill 目录**：另选本机 skill 根目录（只读扫描 `SKILL.md`，不要与文稿文件夹选成同一个）。
 4. **本机 Shell**：需要 skill 执行本地 CLI 时，再按上文「本机 Shell」安装 Native Host。
 
-权限说明：安装时保留侧栏、存储、脚本注入、调试器（可信输入）。书签、历史、下载、cookie、通知、剪贴板、标签网址、标签组、用户脚本、本机助手和具体网站，在第一次用到对应功能时单独询问并说明原因。已经授予过的安装会继续可用，不会再次弹窗。
+权限说明：安装期授予侧栏、存储、脚本注入、调试器、活动标签、右键菜单、离屏文档、闹钟、网页导航、无限存储与 `declarativeNetRequestWithHostAccess`，以及上文 58 条工作流主机模式。`<all_urls>`、`http://*/*`、`https://*/*`、`file://*/*` 只留在可选主机权限里。书签、历史、下载、cookie、通知、剪贴板、标签网址（`tabs`）、标签组、用户脚本、本机助手等可选权限，在第一次用到时单独询问。未预授权且读不到当前标签地址时，`addHostAccessRequest({ tabId })` 只在 Chrome 工具栏申请当前站点，不弹出全局 `tabs`；已经读到网址时再附加去掉端口的单主机模式（`https://主机/*`）。已经授予过的权限不会再次弹窗。
 
 本地免密钥 Mock 服务可随时独立启动：
 
@@ -279,18 +287,18 @@ python3 extension/tools/mock_llm.py
 
 侧栏是常规交互的编排中心（显式开启的外部委派与远程定时采集等高级能力可由 `sw.js` 后台调度），日常 `sw.js` 负责开栏与右键选区。常规对话的模型与工具在 side panel 里跑，本机能力走 Native Host，没有独立后端；密钥和对话在本机。
 
-主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。最多 12 轮。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回，配合 **Micro-Compact** 与 **Safe Session Cut** 控制上下文。构建：`npm run bundle:agent-loop`。
+主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。侧栏生产循环传入 `maxTurns: 0`（不设轮次上限）；未传入时库默认最多 12 轮，委派任务默认最多 12 步。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回，配合 **Micro-Compact** 与 **Safe Session Cut** 控制上下文。构建：`npm run bundle:agent-loop`。
 
 #### 上下文治理与长输出拦截（Tool Output Guardian）
 
 浏览器侧栏没有独立后端与重量级向量库，当工具返回超长内容（如整页抓取、大量历史记录、API 报错日志）时，容易反复撑爆上下文甚至导致模型遗忘前文任务。PageLens 采用纯本地、零配置的治理机制：
 
 1. **长返回拦截与归档（Tool Output Guardian）**：
-   - 工具执行返回超过 1800 字符时，自动拦截并存入 `ArtifactStore`（L1 内存快表 + L2 IndexedDB `pagelens-data` 双层持久化）。
-   - 向上下文注入紧凑的结构化引导卡片（Handle 句柄、总字数、分卷页数及前 450 字符前瞻预览），保护上下文窗口。
+   - 工具执行返回超过 6000 字符时，自动拦截并存入 `ArtifactStore`（L1 内存快表 + L2 IndexedDB `pagelens-data` 双层持久化）。
+   - 向上下文注入紧凑的结构化引导卡片（Handle 句柄、总字数、分卷页数及前 900 字符前瞻预览），保护上下文窗口。
    - 内置安全白名单防止检索工具递归拦截。
 2. **Agentic 搜索与分页召回**：
-   - 提供核心常驻工具 `search_tool_artifact`（支持关键词与正则表达式，纯 JS 内存快速词法扫描，单次匹配 < 2ms）与 `read_tool_page`（按页翻阅指定分卷）。
+   - 提供核心常驻工具 `search_tool_artifact`（支持关键词与正则表达式，在已载入的归档正文上做纯 JS 词法扫描）与 `read_tool_page`（按页翻阅指定分卷）。
    - **无需引入外部 Embedding 模型配置**，零外部网络请求，精准匹配代码、报错、参数和文字。
 3. **Micro-Compact 微压缩**：
    - 历史迭代中已消费的旧 tool 结果在下一轮自动收拢为单行 Stub 标记（保留 tool call 和 artifact 引用句柄，剔除长正文），释放注意力与上下文预算。
