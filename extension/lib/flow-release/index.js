@@ -1,11 +1,27 @@
-import { chromeLocalStorageAdapter } from "./cache.js";
-import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
-import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders, gatewayOriginPattern, normalizeFlowReleaseConfig, parseSemver } from "./contract.js";
-import { detectBrowserProfileHint, detectBrowserVendor, FLOW_TASK_STORAGE_KEYS, normalizeDeviceName } from "./task-contract.js";
+import { RELAY_STATUS_STORAGE_KEY } from "../relay/identity.js";
+import { chromeLocalStorageAdapter, clearDeviceScopedCache, withFlowReleaseDeviceLock } from "./cache.js";
+import { createFlowReleaseClient, fetchGatewayIdentity, normalizeDeviceGeneration } from "./client.js";
+import {
+  DEVICE_REVOKED_CODE,
+  DEVICE_REVOKED_ERROR,
+  FLOW_RELEASE_STORAGE_KEYS,
+  gatewayOriginPattern,
+  industryHeaders,
+  normalizeFlowReleaseConfig,
+  normalizeRevokedState,
+  parseSemver,
+} from "./contract.js";
+import {
+  detectBrowserProfileHint,
+  detectBrowserVendor,
+  FLOW_RELEASE_MESSAGES,
+  FLOW_TASK_STORAGE_KEYS,
+  normalizeDeviceName,
+} from "./task-contract.js";
 
-export { gatewayOriginPattern };
+export { gatewayOriginPattern, withFlowReleaseDeviceLock };
 export const XHS_PILOT_FLOW_ID = "xhs-lead-discovery";
-export const FLOW_RELEASE_DEVICE_ID_KEY = "pagelens.flowRelease.deviceId.v1";
+export const FLOW_RELEASE_DEVICE_ID_KEY = FLOW_RELEASE_STORAGE_KEYS.deviceId;
 export const FLOW_RELEASE_DEVICE_NAME_KEY = FLOW_TASK_STORAGE_KEYS.deviceName;
 export const FLOW_RELEASE_TASK_POLLING_KEY = FLOW_TASK_STORAGE_KEYS.taskPollingEnabled;
 const CATALOG_UNAVAILABLE = "暂时无法读取远程工作流目录，请检查网关连接后重试。";
@@ -16,6 +32,7 @@ const PERMISSION_REQUIRED = "尚未授权访问公司网关，请点击「授权
 const AUTH_CONNECT = "未登录公司网关，请先点击「打开管理台 / 登录」登录后再点连接。";
 const LOCKED = "当前企业发行包已锁定网关配置。";
 const NO_SIGNING_KEYS = "未能从公司网关获取可用的签名公钥，请确认网关已配置活跃公钥后再连接。";
+const DEVICE_REVOKED_MESSAGE = "当前设备已被移除或撤销，请重新连接。";
 const CONFIG_FIELDS = Object.freeze([
   "enabled", "baseUrl", "deviceId", "accountSlot", "deviceName", "industryCode", "taskPollingEnabled", "trustedPublicKeys", "allowUnverifiedDev",
 ]);
@@ -36,9 +53,22 @@ function xhsPilotCap(paramsCap) {
   return cap;
 }
 
+function randomDeviceId() {
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i += 1) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  return `pl-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 function createDeviceId() {
   const uuid = globalThis.crypto?.randomUUID?.();
-  return uuid ? `pl-${uuid}` : `pl-${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+  return uuid ? `pl-${uuid}` : randomDeviceId();
 }
 
 function shellUpgradeMessage(update) {
@@ -64,9 +94,11 @@ export function mergeFlowReleaseSettings({
   storedDeviceId = "",
   storedDeviceName = "",
   storedPolling,
+  storedRevokedState,
 } = {}) {
   const packagedObj = rawObject(packaged);
   const savedObj = rawObject(saved);
+  const revokedState = normalizeRevokedState(storedRevokedState);
   const locked = Boolean(normalizeFlowReleaseConfig(packagedObj).enabled && packagedObj.locked !== false);
   const deviceName = normalizeDeviceName(
     typeof savedObj.deviceName === "string"
@@ -93,7 +125,10 @@ export function mergeFlowReleaseSettings({
         },
         allowUnverifiedDev: false,
       };
-  if (!String(merged.deviceId || "").trim()) {
+  delete merged.revokedState;
+  if (revokedState) {
+    merged.deviceId = "";
+  } else if (!String(merged.deviceId || "").trim()) {
     const stored = typeof storedDeviceId === "string" ? storedDeviceId.trim() : "";
     if (stored) merged.deviceId = stored;
   }
@@ -102,25 +137,121 @@ export function mergeFlowReleaseSettings({
   return {
     ...merged,
     ...normalized,
+    ...(revokedState ? { revokedState } : {}),
+    deviceGeneration: normalizeDeviceGeneration(savedObj.deviceGeneration),
     deviceName,
     taskPollingEnabled: normalized.enabled ? pollingSource !== false : false,
     lockedByPackagedDefaults: locked,
   };
 }
 
-function notifyFlowTaskConfigChanged() {
+async function sendBackground(message) {
   try {
-    const send = globalThis.chrome?.runtime?.sendMessage;
-    if (typeof send !== "function") return;
-    const result = send({ type: "pl.flowTasks.configChanged" });
-    if (result && typeof result.catch === "function") result.catch(() => {});
+    return await globalThis.chrome?.runtime?.sendMessage?.(message);
   } catch {
-    // 侧栏通知 SW 失败时，下一轮 alarm 仍会读到已保存的配置。
+    return null;
   }
+}
+
+function notifyFlowTaskConfigChanged() {
+  void sendBackground({ type: "pl.flowTasks.configChanged" });
+}
+
+async function notifyDeviceChange(type, details, relayType) {
+  const coordinated = await sendBackground({ ...details, type });
+  const relay = relayType ? await sendBackground({
+    ...details,
+    type: relayType,
+    flowDeviceChange: true,
+    coordinatedByFlowTasks: coordinated?.ok === true,
+  }) : null;
+  return { coordinated, relay };
+}
+
+function daemonCleanupOf(reply) {
+  const result = reply?.value ?? reply;
+  if (typeof result?.daemonUnregistered !== "boolean" && typeof result?.daemonPending !== "boolean" &&
+      typeof result?.daemonRunning !== "boolean") return null;
+  return {
+    unregistered: result.daemonUnregistered === true,
+    pending: result.daemonPending === true,
+    daemonRunning: result.daemonRunning ?? null,
+  };
+}
+
+export async function persistDeviceRevocation({
+  storage, deviceId, reason, scope, serverRemoval, gatewayBase, generation, requestGeneration, revokedAt = Date.now(), afterPersist,
+} = {}) {
+  return withFlowReleaseDeviceLock(async () => {
+    const [saved, storedId, rawRevocation] = await Promise.all([
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState),
+    ]);
+    const savedConfig = rawObject(saved);
+    if (requestGeneration !== undefined && requestGeneration !== normalizeDeviceGeneration(savedConfig.deviceGeneration)) {
+      return null;
+    }
+    const prior = normalizeRevokedState(rawRevocation);
+    const activeId = String(savedConfig.deviceId || storedId || "").trim();
+    const revokedDeviceId = String(deviceId || prior?.revokedDeviceId || activeId || "").trim();
+    const expectedId = prior ? prior.revokedDeviceId : activeId;
+    const activeDeviceChanged = deviceId === "" && !prior && Boolean(activeId);
+    if (activeDeviceChanged || (expectedId && revokedDeviceId !== expectedId)) return null;
+    const result = normalizeRevokedState({
+      revoked: true,
+      revokedAt: prior?.revokedAt ?? revokedAt,
+      revokedDeviceId,
+      reason: reason === "device_removed" ? reason : prior?.reason || reason,
+      scope: prior?.scope === "device" ? prior.scope : scope || prior?.scope,
+      gatewayBase: prior?.gatewayBase || gatewayBase || savedConfig.baseUrl,
+      generation: Math.max(prior?.generation || 0, Number(generation) || 1),
+      serverRemoval: serverRemoval || rawRevocation?.serverRemoval,
+    });
+    // A missing HTTP response has no status. The shared normalizer coerces literal null to zero.
+    const { httpStatus, ...removal } = result.serverRemoval || {};
+    const hasHttpStatus = Number.isFinite(httpStatus) && httpStatus > 0;
+    const persisted = result.serverRemoval
+      ? { ...result, serverRemoval: hasHttpStatus ? result.serverRemoval : removal }
+      : result;
+    // Persist the terminal marker before releasing any stored identity.
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.revokedState, persisted);
+    if (Object.hasOwn(savedConfig, "deviceId")) {
+      const { deviceId: obsoleteId, ...next } = savedConfig;
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
+    }
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.deviceId);
+    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId);
+    await clearDeviceScopedCache(revokedDeviceId, storage);
+    const normalized = normalizeRevokedState(persisted);
+    if (typeof afterPersist === "function") {
+      await afterPersist(normalized);
+    }
+    return normalized;
+  });
+}
+
+function revokedFailure(revokedState) {
+  return {
+    ok: false,
+    deviceRevoked: true,
+    code: DEVICE_REVOKED_CODE,
+    error: DEVICE_REVOKED_ERROR,
+    status: null,
+    deviceId: revokedState.revokedDeviceId,
+    reason: revokedState.reason,
+    message: DEVICE_REVOKED_MESSAGE,
+  };
 }
 
 function canonicalBase(raw) {
   return String(raw ?? "").trim().replace(/\/+$/, "");
+}
+
+function sameConnection(left, right) {
+  return left.deviceId === right.deviceId && left.baseUrl === right.baseUrl &&
+    left.deviceGeneration === right.deviceGeneration &&
+    (left.industryCode || "") === (right.industryCode || "");
 }
 
 function isRevokedKeyStatus(status) {
@@ -228,13 +359,14 @@ export async function createSidepanelFlowRelease() {
   let liveEnabled = false;
   let lastIdentity = null;
 
-  async function readConfig() {
-    const [packagedRaw, savedRaw, storedDeviceId, storedDeviceName, storedPolling] = await Promise.all([
+  async function readConfigUnlocked({ createMissing = true } = {}) {
+    const [packagedRaw, savedRaw, storedDeviceId, storedDeviceName, storedPolling, storedRevokedState] = await Promise.all([
       defaults,
       storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
       storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
       storage.get(FLOW_RELEASE_DEVICE_NAME_KEY),
       storage.get(FLOW_RELEASE_TASK_POLLING_KEY),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState),
     ]);
     const merged = mergeFlowReleaseSettings({
       packaged: packagedRaw,
@@ -242,16 +374,19 @@ export async function createSidepanelFlowRelease() {
       storedDeviceId,
       storedDeviceName,
       storedPolling,
+      storedRevokedState,
     });
-    if (merged.enabled && !merged.deviceId) {
-      let deviceId = typeof storedDeviceId === "string" ? storedDeviceId.trim() : "";
-      if (!deviceId) {
-        deviceId = createDeviceId();
-        await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
-      }
+    if (createMissing && merged.enabled && !merged.deviceId && !merged.revokedState) {
+      const deviceId = createDeviceId();
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, deviceId);
+      await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
       merged.deviceId = deviceId;
     }
     return merged;
+  }
+
+  function readConfig(options) {
+    return withFlowReleaseDeviceLock(() => readConfigUnlocked(options));
   }
 
   async function isLockedByPackagedDefaults() {
@@ -272,22 +407,25 @@ export async function createSidepanelFlowRelease() {
     }
   }
 
-  async function fetchCurrentIdentity(baseUrl, industryCode) {
+  async function fetchCurrentIdentity(baseUrl, industryCode, options) {
     lastIdentity = null;
-    lastIdentity = await fetchGatewayIdentity(baseUrl, fetchImpl, industryCode);
-    return lastIdentity;
+    const before = await readConfig();
+    if (before.revokedState || before.baseUrl !== baseUrl || (before.industryCode || "") !== (industryCode || "")) return null;
+    const identity = await fetchGatewayIdentity(baseUrl, fetchImpl, industryCode, options);
+    const after = await readConfig();
+    if (after.revokedState || !sameConnection(after, before)) return null;
+    lastIdentity = { deviceId: after.deviceId, value: identity };
+    return identity;
   }
 
   async function statusOf() {
-    const raw = rawObject(await defaults);
-    const packaged = normalizeFlowReleaseConfig(raw);
     const merged = await readConfig();
     const config = normalizeFlowReleaseConfig(merged);
     liveEnabled = config.enabled;
     const manifestVersion = typeof runtime.getManifest === "function" ? String(runtime.getManifest()?.version || "").trim() : "";
     return {
       enabled: config.enabled,
-      lockedByPackagedDefaults: Boolean(packaged.enabled && raw.locked !== false),
+      lockedByPackagedDefaults: merged.lockedByPackagedDefaults,
       shellVersion: manifestVersion,
       baseUrl: config.baseUrl,
       deviceId: config.deviceId,
@@ -297,38 +435,55 @@ export async function createSidepanelFlowRelease() {
       taskPollingEnabled: merged.taskPollingEnabled === true,
       browserVendor: detectBrowserVendor(),
       browserProfileHint: detectBrowserProfileHint(),
-      identity: config.enabled ? lastIdentity : null,
+      identity: config.enabled && !merged.revokedState && lastIdentity?.deviceId === config.deviceId
+        ? lastIdentity.value
+        : null,
+      revokedState: merged.revokedState ?? null,
       trustedKeyIds: Object.keys(config.trustedPublicKeys).sort(),
       hasHostPermission: await hostPermissionGranted(config.baseUrl),
       opsUrl: config.baseUrl ? `${config.baseUrl}/ai-agent-web/ops` : "",
     };
   }
 
-  async function persistConfig(patch) {
-    const current = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
-    const base = rawObject(current);
-    const next = { ...patch };
-    if (Object.hasOwn(next, "industryCode")) {
-      industryHeaders(next.industryCode);
-      if (next.industryCode !== base.industryCode) lastIdentity = null;
-    }
-    if (Object.hasOwn(next, "deviceName")) {
-      next.deviceName = normalizeDeviceName(next.deviceName);
-      await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, next.deviceName);
-    }
-    if (Object.hasOwn(next, "taskPollingEnabled")) {
-      next.taskPollingEnabled = next.taskPollingEnabled !== false;
-      await storage.set(FLOW_RELEASE_TASK_POLLING_KEY, next.taskPollingEnabled);
-    }
-    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...base, ...next });
-    if (Object.hasOwn(next, "deviceId")) {
-      const deviceId = String(next.deviceId || "").trim();
-      if (deviceId) await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
-    }
-    const merged = await readConfig();
-    const normalized = normalizeFlowReleaseConfig(merged);
-    liveEnabled = normalized.enabled;
-    return normalized;
+  async function persistConfig(patch, expectedConnection) {
+    return withFlowReleaseDeviceLock(async () => {
+      if (expectedConnection) {
+        const current = await readConfigUnlocked({ createMissing: false });
+        if (current.revokedState || current.lockedByPackagedDefaults || !sameConnection(current, expectedConnection)) {
+          return normalizeFlowReleaseConfig(current);
+        }
+      }
+      const [current, rawRevocation] = await Promise.all([
+        storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+        storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState),
+      ]);
+      const base = { ...rawObject(current) };
+      const next = { ...patch };
+      if (normalizeRevokedState(rawRevocation)) {
+        delete next.deviceId;
+        delete base.deviceId;
+      }
+      if (Object.hasOwn(next, "industryCode")) {
+        industryHeaders(next.industryCode);
+        if (next.industryCode !== base.industryCode) lastIdentity = null;
+      }
+      if (Object.hasOwn(next, "deviceName")) {
+        next.deviceName = normalizeDeviceName(next.deviceName);
+        await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, next.deviceName);
+      }
+      if (Object.hasOwn(next, "taskPollingEnabled")) {
+        next.taskPollingEnabled = next.taskPollingEnabled !== false;
+        await storage.set(FLOW_RELEASE_TASK_POLLING_KEY, next.taskPollingEnabled);
+      }
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...base, ...next });
+      if (Object.hasOwn(next, "deviceId")) {
+        const deviceId = String(next.deviceId || "").trim();
+        if (deviceId) await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+      }
+      const normalized = normalizeFlowReleaseConfig(await readConfigUnlocked());
+      liveEnabled = normalized.enabled;
+      return normalized;
+    });
   }
 
   async function fetchActiveSigningKeys(cleanBase) {
@@ -378,8 +533,141 @@ export async function createSidepanelFlowRelease() {
     getConfig: readConfig,
     getIdentity: fetchCurrentIdentity,
     getShellVersion: () => runtime.getManifest().version,
-    fetchImpl: (url, init) => fetchImpl(url, { ...init, signal: AbortSignal.timeout(10_000) }),
+    fetchImpl,
+    async onDeviceRevoked({ deviceId, reason, requestGeneration, reportedDeviceId }) {
+      const revokedState = await markDeviceRevoked({ deviceId, reason, requestGeneration });
+      if (!revokedState) return false;
+      await notifyDeviceChange(FLOW_RELEASE_MESSAGES.REMOVE_DEVICE, {
+        deviceId: revokedState.revokedDeviceId,
+        reason: revokedState.reason,
+        scope: revokedState.scope,
+        gatewayBase: revokedState.gatewayBase,
+        revokedState,
+        requestGeneration,
+        ...(reportedDeviceId ? { reportedDeviceId } : {}),
+        unregister: false,
+      });
+      const current = await readConfig({ createMissing: false });
+      return current.deviceGeneration === requestGeneration;
+    },
   });
+
+  async function markDeviceRevoked({ deviceId, reason, scope = "device", serverRemoval, gatewayBase, requestGeneration } = {}) {
+    const current = await readConfig({ createMissing: false });
+    const revokedState = await persistDeviceRevocation({
+      storage,
+      deviceId: deviceId ?? current.revokedState?.revokedDeviceId ?? current.deviceId,
+      reason,
+      scope,
+      serverRemoval,
+      gatewayBase: gatewayBase || current.baseUrl,
+      requestGeneration,
+    });
+    if (revokedState) lastIdentity = null;
+    return revokedState;
+  }
+
+  async function removeDevice({ signal } = {}) {
+    const current = await readConfig({ createMissing: false });
+    const { deviceId, baseUrl } = current;
+    let serverRemoval = current.revokedState?.serverRemoval ?? {
+      remoteRemoved: false,
+      outcome: "offline",
+      httpStatus: null,
+      message: "未能连接网关移除设备。",
+    };
+    if (deviceId && baseUrl) {
+      try {
+        const deletionClient = createFlowReleaseClient({ getConfig: current, fetchImpl });
+        serverRemoval = await deletionClient.deleteDevice({ deviceId, signal });
+      } catch (error) {
+        serverRemoval = { ...serverRemoval, message: error?.message || serverRemoval.message };
+      }
+    }
+    const revokedState = await markDeviceRevoked({
+      deviceId: deviceId || current.revokedState?.revokedDeviceId || "",
+      reason: "device_removed",
+      scope: "device",
+      serverRemoval,
+      gatewayBase: baseUrl,
+      requestGeneration: current.deviceGeneration,
+    });
+    let daemonCleanup = null;
+    if (revokedState) {
+      const { coordinated, relay } = await notifyDeviceChange(FLOW_RELEASE_MESSAGES.REMOVE_DEVICE, {
+        deviceId: revokedState.revokedDeviceId,
+        gatewayBase: revokedState.gatewayBase,
+        reason: revokedState.reason,
+        scope: revokedState.scope,
+        revokedState,
+        serverRemoval,
+        requestGeneration: current.deviceGeneration,
+        clearVaultIfLast: true,
+        // Return the daemon receipt through the serialized Flow Tasks RPC.
+        cleanupDaemon: true,
+        unregister: false,
+      }, "pl.relay.unregister");
+      daemonCleanup = daemonCleanupOf(coordinated) ?? daemonCleanupOf(relay);
+    }
+    return {
+      ok: Boolean(revokedState),
+      localCleared: Boolean(revokedState),
+      remoteRemoved: serverRemoval.remoteRemoved === true,
+      outcome: serverRemoval.outcome,
+      httpStatus: serverRemoval.httpStatus ?? null,
+      receipt: serverRemoval.receipt ?? null,
+      message: serverRemoval.message || "",
+      revokedState,
+      ...(daemonCleanup ? { daemonCleanup } : {}),
+    };
+  }
+
+  async function reconnectDevice({ baseUrl, userGesture = true } = {}) {
+    const current = await readConfig({ createMissing: false });
+    const requested = canonicalBase(baseUrl);
+    const locked = current.lockedByPackagedDefaults;
+    const target = locked ? current.baseUrl : requested || current.baseUrl;
+    if (!locked && target) {
+      if (!gatewayOriginPattern(target)) return { ok: false, code: "invalid_url", message: INVALID_URL };
+      if (userGesture) {
+        const permission = await requestGatewayHostPermission(target);
+        if (!permission.ok) return { ok: false, code: "permission_denied", message: PERMISSION_DENIED };
+      } else if (!await hostPermissionGranted(target)) {
+        return { ok: false, code: "permission_required", message: PERMISSION_REQUIRED };
+      }
+    }
+    const deviceId = await withFlowReleaseDeviceLock(async () => {
+      const latest = await readConfigUnlocked({ createMissing: false });
+      const relayStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+      const relayRevoked = relayStatus?.state === "revoked" || relayStatus?.revoked === true;
+      const previousIds = [latest.deviceId, latest.revokedState?.revokedDeviceId, relayRevoked && relayStatus.deviceId];
+      let nextId = createDeviceId();
+      if (previousIds.includes(nextId)) nextId = randomDeviceId();
+      if (previousIds.includes(nextId)) return "";
+      const saved = rawObject(await storage.get(FLOW_RELEASE_STORAGE_KEYS.config));
+      const gatewayPatch = !locked && target
+        ? { enabled: true, baseUrl: target, ...(target !== latest.baseUrl ? { industryCode: "" } : {}) }
+        : {};
+      // Install the new identity and retire the old Relay snapshot in the same write.
+      await chromeStorage.local.set({
+        [FLOW_RELEASE_STORAGE_KEYS.config]: {
+          ...saved,
+          ...gatewayPatch,
+          deviceId: nextId,
+          deviceGeneration: latest.deviceGeneration + 1,
+        },
+        [FLOW_RELEASE_DEVICE_ID_KEY]: nextId,
+        [FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId]: nextId,
+        ...(relayRevoked ? { [RELAY_STATUS_STORAGE_KEY]: null } : {}),
+      });
+      await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      lastIdentity = null;
+      return nextId;
+    });
+    if (!deviceId) return { ok: false, code: "device_id_conflict", message: "无法生成新设备标识，请重试。" };
+    await notifyDeviceChange(FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE, { deviceId }, "pl.relay.reconnect");
+    return { ok: true, deviceId, status: await statusOf() };
+  }
 
   async function saveConfig(patch) {
     const locked = await isLockedByPackagedDefaults();
@@ -404,8 +692,13 @@ export async function createSidepanelFlowRelease() {
     get enabled() {
       return liveEnabled;
     },
+    readConfig,
+    getState: statusOf,
     getStatus: statusOf,
     saveConfig,
+    markDeviceRevoked,
+    removeDevice,
+    reconnectDevice,
     async listIndustries() {
       const config = normalizeFlowReleaseConfig(await readConfig());
       if (!config.enabled || !config.baseUrl || !(await hostPermissionGranted(config.baseUrl))) {
@@ -482,24 +775,28 @@ export async function createSidepanelFlowRelease() {
       notifyFlowTaskConfigChanged();
       return { ok: true, status: await statusOf() };
     },
-    async refreshSigningKeys() {
-      const result = await client.refreshSigningKeys();
-      if (result?.ok && result.keys && typeof result.keys === "object") {
+    async refreshSigningKeys(options) {
+      const current = await readConfig();
+      const result = await client.refreshSigningKeys(options);
+      if (result?.ok && !current.lockedByPackagedDefaults) {
         const trustedPublicKeys = plainKeys(result.keys);
-        if (Object.keys(trustedPublicKeys).length) await persistConfig({ trustedPublicKeys });
+        if (Object.keys(trustedPublicKeys).length) await persistConfig({ trustedPublicKeys }, current);
       }
       return result;
     },
-    async fetchCatalog() {
+    async fetchCatalog(options) {
+      let merged;
       let config;
       try {
-        config = normalizeFlowReleaseConfig(await readConfig());
+        merged = await readConfig();
+        config = normalizeFlowReleaseConfig(merged);
         liveEnabled = config.enabled;
       } catch {
         return liveEnabled
           ? { mode: "remote", flows: [], message: CONFIG_CHANGED }
           : { mode: "local" };
       }
+      if (merged.revokedState) return { ...revokedFailure(merged.revokedState), mode: "remote", flows: [] };
       if (!config.enabled) {
         if (await isLockedByPackagedDefaults()) return { mode: "remote", flows: [], message: CONFIG_CHANGED };
         return { mode: "local" };
@@ -519,12 +816,13 @@ export async function createSidepanelFlowRelease() {
           return { mode: "remote", ok: false, flows: [], code: "permission_required", message: PERMISSION_REQUIRED };
         }
       }
-      const result = await client.fetchCatalog();
+      const result = await client.fetchCatalog(options);
       if (result.mode === "local") {
         if (await isLockedByPackagedDefaults()) return { mode: "remote", flows: [], message: CONFIG_CHANGED };
         return result;
       }
       if (!result.ok) {
+        if (result.deviceRevoked) return { ...result, mode: "remote", flows: [], message: DEVICE_REVOKED_MESSAGE };
         if (result.code === "auth_required") {
           lastIdentity = null;
           return {
@@ -538,7 +836,12 @@ export async function createSidepanelFlowRelease() {
         }
         return { ...result, flows: [], message: CATALOG_UNAVAILABLE };
       }
-      const identity = await fetchCurrentIdentity(config.baseUrl, config.industryCode).catch(() => null);
+      const identity = await fetchCurrentIdentity(config.baseUrl, config.industryCode, options).catch(() => null);
+      const current = await readConfig();
+      if (current.revokedState) return { ...revokedFailure(current.revokedState), mode: "remote", flows: [] };
+      if (!sameConnection(current, merged)) {
+        return { mode: "remote", ok: false, flows: [], message: CONFIG_CHANGED };
+      }
       const enriched = identity ? { ...result, identity } : result;
       if (!enriched.shellUpdate?.required) return enriched;
       return {
@@ -550,14 +853,17 @@ export async function createSidepanelFlowRelease() {
       };
     },
     async prepareWorkflow(flowId, options) {
+      let merged;
       let config;
       try {
-        config = normalizeFlowReleaseConfig(await readConfig());
+        merged = await readConfig();
+        config = normalizeFlowReleaseConfig(merged);
         liveEnabled = config.enabled;
       } catch {
         if (liveEnabled || await isLockedByPackagedDefaults()) return { allowed: false, message: CONFIG_CHANGED };
         return { mode: "local", allowed: true, payload: null, paramsCap: null };
       }
+      if (merged.revokedState) return { ...revokedFailure(merged.revokedState), mode: "remote", allowed: false };
       if (!config.enabled) {
         if (await isLockedByPackagedDefaults()) return { allowed: false, message: CONFIG_CHANGED };
         return { mode: "local", allowed: true, payload: null, paramsCap: null };

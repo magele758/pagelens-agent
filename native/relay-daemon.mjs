@@ -10,7 +10,7 @@ import { fileURLToPath } from "node:url";
 import { acceptWebSocket, MAX_FRAME_BYTES } from "./relay-ws.mjs";
 import {
   BRIDGE_ACT_TOOLS, BRIDGE_READ_TOOLS, RELAY_CONTENT_TYPE, RELAY_MESSAGE_TYPES as MSG,
-  RELAY_PORTS, encodeRelayFrame,
+  RELAY_PORTS, buildDeviceRevokedHmacPayload, encodeRelayFrame,
 } from "../extension/lib/relay/protocol.js";
 import { FLOW_TASK_ROUTES, RELAY_ROUTES } from "../extension/lib/flow-release/task-contract.js";
 
@@ -23,17 +23,35 @@ const SCOPED_VAULT = /^relay-auth\.([a-f0-9]{64})\.vault$/u;
 const HTTP_BODY_LIMIT = 16 * 1024;
 const VAULT_LIMIT = 8 * 1024 * 1024;
 const MAX_DEVICES = 10_000;
+const MAX_PENDING_REVOCATIONS = 1_000;
+const MAX_REVOKED_DEVICE_IDS = 10_000;
+const DEVICE_VAULT_RETRY_MS = 1_000;
+const PENDING_REVOCATION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const PENDING_UNREGISTERS_FILE = "relay-pending-unregisters.json";
+const PENDING_UNREGISTERS_LOCK = "relay-pending-unregisters.lock";
+const PENDING_UNREGISTERS_DRAINING = /^relay-pending-unregisters\.[a-f0-9-]{36}\.draining$/u;
+const PENDING_UNREGISTERS_LIMIT = 1024 * 1024;
+const MALFORMED_LOCK_STALE_MS = 30_000;
+const INVALID_UNREGISTER_CODES = new Set(["invalid_extension", "invalid_device_id", "forbidden_extension", "device_auth_required"]);
 const PAIR_TTL = 120_000;
 const TICKET_TTL = 600_000;
 const PAIR_LOCK = 60_000;
 const DESKTOP_VENDORS = new Set(["chrome", "chromium", "edge", "brave", "arc", "vivaldi", "opera"]);
-const FLOW_OPERATIONS = new Set(["resolve", "payload", "keys"]);
-const CREDENTIAL_OPERATIONS = new Set(["bootstrap", "pair-code", "batch-ticket"]);
+const FLOW_OPERATIONS = new Set(["catalog", "resolve", "payload", "keys"]);
+const CREDENTIAL_OPERATIONS = new Set(["bootstrap", "pair-code", "batch-ticket", "unregister-device", "revoke-local"]);
+const EDITION_CHANGED = Symbol("edition_changed");
+const staleEditionReply = () => ({ status: 409, body: { ok: false, code: "stale_edition", retryable: true } });
+const SSE_BACKOFF_BASE_MS = 1_000;
+const SSE_BACKOFF_MAX_MS = 30_000;
+const SSE_BACKOFF_JITTER = 0.15;
+const LEADER_PROXY_MAX_ERROR_BACKOFF_MS = 60_000;
 const COOKIE_FIELD = /^(?:(?:set|cgw)[-_ ]?)?cookies?2?$/iu;
 const HEX_SHA256 = /^[a-f0-9]{64}$/iu;
 const CLIENT_TIMEOUT_MS = 7_000;
 const SSE_IDLE_MS = 60_000;
 const MAX_REQUESTS_PER_SESSION = 16;
+const MAX_CANCELLED_PROXY_TARGETS = 512;
+const CANCELLED_PROXY_TARGET_TTL_MS = 30_000;
 const MAX_RESULT_BYTES = 256 * 1024;
 
 const object = value => value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -44,6 +62,27 @@ const privateDirectory = () => process.env.PAGELENS_RELAY_PRIVATE_DIR ?? path.jo
 const fail = (code, status = 400) => Object.assign(new Error(code), { code, status });
 const safeHex = (received, expected) => typeof received === "string" && HEX_SHA256.test(received)
   && timingSafeEqual(Buffer.from(received, "hex"), expected);
+const safeTextEqual = (received, expected) => {
+  if (typeof received !== "string" || typeof expected !== "string" || !received || !expected) return false;
+  const a = Buffer.from(received, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && timingSafeEqual(a, b);
+};
+const verifyDeviceUnregisterProof = (expectedSecret, deviceId, body) => {
+  if (typeof expectedSecret !== "string" || !expectedSecret) return false;
+  const expectedMac = createHmac("sha256", expectedSecret).update(`unregister:${deviceId}`).digest();
+  const rawProof = typeof body?.proof === "string" ? body.proof.trim() : "";
+  if (safeHex(rawProof, expectedMac)) return true;
+  const rawToken = typeof body?.browserToken === "string" ? body.browserToken.trim() : "";
+  if (safeTextEqual(rawToken, expectedSecret)) return true;
+  return false;
+};
+const verifyDeviceRevokeProof = (secret, deviceId, body) => {
+  if (typeof secret !== "string" || !secret) return false;
+  const proof = typeof body.proof === "string" ? body.proof.trim() : "";
+  const expected = createHmac("sha256", secret).update(`revoke_local:${deviceId}`).digest();
+  return safeHex(proof, expected) || safeTextEqual(proof, secret) || verifyDeviceUnregisterProof(secret, deviceId, body);
+};
 const proofHex = (secret, message) => createHmac("sha256", secret).update(message).digest("hex");
 const confirmedSequence = record => record.confirmedAuthSeq ?? record.authSeq;
 
@@ -90,6 +129,18 @@ function writePrivate(file, bytes, { exclusive = false } = {}) {
   }
 }
 
+function readPendingUnregisters(file) {
+  const raw = readOptional(file, PENDING_UNREGISTERS_LIMIT);
+  if (!raw) return [];
+  try {
+    const entries = JSON.parse(raw.toString("utf8"));
+    return Array.isArray(entries) ? entries : [];
+  } catch (error) {
+    if (error instanceof SyntaxError) return [];
+    throw error;
+  }
+}
+
 function readOrCreate(file, generate, maxBytes) {
   const prior = readOptional(file, maxBytes);
   if (prior) return prior;
@@ -101,48 +152,90 @@ function readOrCreate(file, generate, maxBytes) {
   return readPrivate(file, maxBytes);
 }
 
+function validPid(pid) {
+  return Number.isInteger(pid) && pid > 0 && pid <= 0x7fff_ffff;
+}
+
 function ownerAlive(pid) {
-  if (!Number.isSafeInteger(pid) || pid < 1) return false;
+  if (!validPid(pid)) return false;
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
     if (error.code === "ESRCH") return false;
+    if (error.code === "EPERM") return true;
     throw error;
   }
 }
 
-function acquireLock(lockFile) {
-  const owner = JSON.stringify({ pid: process.pid, nonce: randomUUID() });
-  for (;;) {
+function readLock(lockFile) {
+  let fd;
+  try {
+    fd = fs.openSync(lockFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch (error) {
+    if (error.code === "ENOENT") return null;
+    throw error;
+  }
+  let stat;
+  let raw;
+  try {
+    stat = fs.fstatSync(fd);
+    verifyPrivateStat(stat, 0o600);
+    if (!stat.isFile() || stat.size > 512) throw fail("unsafe_private_storage");
+    raw = fs.readFileSync(fd, "utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+  let record;
+  const trimmed = raw.trim();
+  if (/^\d+$/u.test(trimmed)) {
+    record = { pid: Number(trimmed) };
+  } else {
     try {
-      writePrivate(lockFile, owner, { exclusive: true });
+      record = object(JSON.parse(trimmed));
+    } catch {
+      record = {};
+    }
+  }
+  const identity = hash(JSON.stringify([stat.dev, stat.ino, stat.ctimeMs, stat.mtimeMs, stat.size, raw]));
+  return { ...record, identity, mtimeMs: stat.mtimeMs };
+}
+
+export function acquireLock(lockFile) {
+  const owner = JSON.stringify({ pid: process.pid, nonce: randomUUID(), createdAt: Date.now() });
+  for (;;) {
+    const existing = readLock(lockFile);
+    if (!existing) {
+      try {
+        writePrivate(lockFile, owner, { exclusive: true });
+      } catch (error) {
+        if (error.code !== "EEXIST") throw error;
+        continue;
+      }
       return () => {
         if (String(readOptional(lockFile, 512)) === owner) fs.unlinkSync(lockFile);
       };
-    } catch (error) {
-      if (error.code !== "EEXIST") throw error;
-      const existing = readOptional(lockFile, 512)?.toString();
-      if (!existing) continue;
-      const stale = JSON.parse(existing);
-      if (ownerAlive(stale.pid)) throw fail("relay_already_running");
-      if (!/^[a-f0-9-]{36}$/u.test(stale.nonce)) throw fail("invalid_relay_lock");
-      // Contenders reaping the same dead owner must never unlink its successor's lock.
-      const finishReaping = acquireLock(`${lockFile}.reap-${stale.nonce}`);
-      try {
-        if (readOptional(lockFile, 512)?.toString() === existing) {
-          fs.unlinkSync(lockFile);
-        }
-      } finally {
-        finishReaping();
-      }
+    }
+    if (validPid(existing.pid)) {
+      if (ownerAlive(existing.pid)) throw fail("relay_already_running");
+    } else if (Date.now() - existing.mtimeMs <= MALFORMED_LOCK_STALE_MS) {
+      throw fail("invalid_relay_lock");
+    }
+    const reaperId = /^[a-f0-9-]{36}$/u.test(existing.nonce) ? existing.nonce : existing.identity;
+    // Contenders reaping the same dead owner must never unlink its successor's lock.
+    const finishReaping = acquireLock(`${lockFile}.reap-${reaperId}`);
+    try {
+      if (readLock(lockFile)?.identity === existing.identity) fs.unlinkSync(lockFile);
+    } finally {
+      finishReaping();
     }
   }
 }
 
 class RelayStore {
-  constructor(dir) {
+  constructor(dir, maxRevokedDeviceIds) {
     this.dir = dir;
+    this.maxRevokedDeviceIds = maxRevokedDeviceIds;
     const key = readOrCreate(path.join(dir, "local.key"), () => randomBytes(32), 32);
     if (key.length !== 32) throw fail("invalid_local_key");
     this.key = key;
@@ -150,11 +243,23 @@ class RelayStore {
       .toString().trim();
     if (!/^plm-[a-f0-9-]{36}$/iu.test(this.machineId)) throw fail("invalid_machine_id");
     this.devices = this.readVault("relay-devices.vault") ?? {
-      relayId: `plr_host_${randomUUID()}`, credentials: {}, grants: {}, failures: 0, lockedUntil: 0,
+      relayId: `plr_host_${randomUUID()}`, credentials: {}, grants: {}, pendingDeviceRevocations: {}, revokedDeviceIds: {}, failures: 0, lockedUntil: 0,
     };
+    if (!this.devices.pendingDeviceRevocations || typeof this.devices.pendingDeviceRevocations !== "object" || Array.isArray(this.devices.pendingDeviceRevocations)) {
+      this.devices.pendingDeviceRevocations = {};
+    }
+    const revokedIds = Object.fromEntries(Object.entries(object(this.devices.revokedDeviceIds))
+      .filter(([id, ts]) => DEVICE_ID.test(id) && Number.isFinite(ts) && ts >= 0));
+    if (this.devices.revokedOverflow !== true) {
+      for (const [devId, entry] of Object.entries(this.devices.pendingDeviceRevocations)) {
+        if (DEVICE_ID.test(devId) && !Object.hasOwn(revokedIds, devId)) {
+          revokedIds[devId] = Number.isFinite(entry?.revokedAt) && entry.revokedAt > 0 ? entry.revokedAt : Date.now();
+        }
+      }
+    }
     if (!/^plr_host_[a-f0-9-]{36}$/iu.test(this.devices.relayId)) throw fail("invalid_device_vault");
     this.relayId = this.devices.relayId;
-    this.saveDevices(this.devices);
+    this.saveDevices({ ...this.devices, revokedDeviceIds: revokedIds });
   }
 
   readVault(name) {
@@ -176,9 +281,22 @@ class RelayStore {
     writePrivate(path.join(this.dir, name), Buffer.concat([iv, cipher.getAuthTag(), encrypted]));
   }
 
-  saveDevices(next) {
+  boundDeviceRevocations(next) {
+    if (next.revokedDeviceIds !== this.devices.revokedDeviceIds) {
+      const entries = Object.entries(next.revokedDeviceIds);
+      if (entries.length > this.maxRevokedDeviceIds) {
+        entries.sort((a, b) => a[1] - b[1]);
+        next = { ...next, revokedOverflow: true, revokedDeviceIds: Object.fromEntries(entries.slice(-this.maxRevokedDeviceIds)) };
+      }
+    }
+    return next;
+  }
+
+  saveDevices(next = this.devices) {
+    next = this.boundDeviceRevocations(next);
     this.writeVault("relay-devices.vault", next);
     this.devices = next;
+    this.devicesNeedSave = false;
   }
 
   scopeVaults() {
@@ -312,16 +430,76 @@ function scopedResult(value) {
   return object(value?.data ?? value);
 }
 
-function authRejected(status, value) {
-  return status === 401 || status === 403 || [value?.code, scopedResult(value).code].some(code => String(code) === "-702");
+function errorCodesOf(body) {
+  const codes = new Set();
+  if (!body || typeof body !== "object" || Array.isArray(body)) return codes;
+  const data = body.data && typeof body.data === "object" && !Array.isArray(body.data) ? body.data : null;
+  for (const candidate of [body.code, body.error, data?.code, data?.error]) {
+    if (typeof candidate === "string" || (typeof candidate === "number" && Number.isFinite(candidate))) {
+      const normalized = String(candidate).trim().toLowerCase();
+      if (normalized) codes.add(normalized);
+    }
+  }
+  return codes;
 }
 
-function relayUnauthorized(status, body) {
-  return status === 401 && body?.code === "relay_unauthorized";
+function isRelayRevokedResponse(status, body, { isRelayEndpoint = true } = {}) {
+  const code = Number(status);
+  const codes = errorCodesOf(body);
+  if ((code === 401 || code === 403 || code === 410) &&
+      (codes.has("relay_unauthorized") || codes.has("relay_revoked") || codes.has("invalid_relay_token"))) {
+    return true;
+  }
+  if (isRelayEndpoint && code === 410 && !codes.has("device_revoked")) {
+    return true;
+  }
+  if (isRelayEndpoint && (code === 401 || code === 403) && body === null) {
+    return true;
+  }
+  return false;
 }
 
-function gatewayRejected(status, body) {
-  return authRejected(status, body) || (body === null && [301, 302, 303, 307, 308].includes(status));
+function isDeviceRevokedResponse(status, body, { isDeviceEndpoint = true } = {}) {
+  const code = Number(status);
+  const codes = errorCodesOf(body);
+  if (codes.has("device_revoked")) {
+    return true;
+  }
+  const explicitRelayRevoked = codes.has("relay_unauthorized") || codes.has("relay_revoked") || codes.has("invalid_relay_token");
+  if (code === 410 && isDeviceEndpoint && !explicitRelayRevoked) {
+    return true;
+  }
+  return false;
+}
+
+function deviceRevokedReason(body) {
+  const codes = errorCodesOf(body);
+  if (codes.has("device_revoked")) return "device_revoked";
+  const raw = text(body?.code) || text(body?.error);
+  if (raw && raw.toLowerCase() !== "invalid_upstream_response") return raw;
+  return "device_revoked";
+}
+
+function isLeaderSessionAuthError(status, body) {
+  const code = Number(status);
+  const codes = errorCodesOf(body);
+  if (code === 410 || codes.has("device_revoked") || codes.has("relay_revoked") ||
+      codes.has("relay_unauthorized") || codes.has("invalid_relay_token")) {
+    return false;
+  }
+  if (code === 401) return true;
+  return codes.has("-702") || codes.has("auth_required") || codes.has("identity_unavailable");
+}
+
+function gatewayRejected(status, body, { isRelayEndpoint = false } = {}) {
+  if (isRelayRevokedResponse(status, body, { isRelayEndpoint }) ||
+      isDeviceRevokedResponse(status, body, { isDeviceEndpoint: !isRelayEndpoint })) {
+    return false;
+  }
+  const code = Number(status);
+  const codes = errorCodesOf(body);
+  return code === 401 || code === 403 || codes.has("-702") ||
+    (body === null && [301, 302, 303, 307, 308].includes(code));
 }
 
 function boundedResult(result) {
@@ -396,14 +574,18 @@ class RelayDaemon {
     this.fallbackPollIntervalMs = positiveOption(opts.fallbackPollIntervalMs, 2_000);
     this.upstreamTimeoutMs = positiveOption(opts.upstreamTimeoutMs, CLIENT_TIMEOUT_MS);
     this.maxConnections = positiveOption(opts.maxConnections, 200, 200);
+    this.maxRevokedDeviceIds = positiveOption(opts.maxRevokedDeviceIds, MAX_REVOKED_DEVICE_IDS, MAX_REVOKED_DEVICE_IDS);
     this.now = opts.now ?? Date.now;
     this.fetch = opts.fetchImpl ?? globalThis.fetch;
     this.bearerOnly = opts.tokenCarrier === "bearer";
     this.sockets = new Set();
     this.sessions = new Set();
     this.activeByDeviceId = new Map();
+    this.lastScopeByDeviceId = new Map();
     this.scopes = new Map();
     this.requests = new Map();
+    this.cancelledProxyTargets = new Map();
+    this.nextDeviceVaultRetry = Infinity;
     this.shutdown = new AbortController();
     this.generation = 0;
   }
@@ -422,8 +604,9 @@ class RelayDaemon {
       verifyPrivateStat(stat, 0o700);
       if (!stat.isDirectory()) throw fail("unsafe_private_storage");
       this.release = acquireLock(path.join(this.dir, "relay.lock"));
-      this.store = new RelayStore(this.dir);
+      this.store = new RelayStore(this.dir, this.maxRevokedDeviceIds);
       this.restoreScopes();
+      this.drainPendingUnregisters();
       const server = this.server = createServer({
         headersTimeout: 5_000, requestTimeout: 10_000, connectionsCheckingInterval: 1_000,
         keepAliveTimeout: 1_000,
@@ -450,6 +633,7 @@ class RelayDaemon {
       const port = server.address().port;
       this.discovery = Object.freeze({ port, pid: process.pid, relayId: this.store.relayId, machineId: this.store.machineId });
       writePrivate(path.join(this.dir, "relay.json"), JSON.stringify(this.discovery) + "\n");
+      this.drainPendingUnregisters();
       this.timer = setInterval(() => this.tick(), Math.min(250, this.pollIntervalMs, this.fallbackPollIntervalMs)).unref();
       this.tick();
       return { ...this.discovery };
@@ -469,13 +653,18 @@ class RelayDaemon {
   async stopServer() {
     clearInterval(this.timer);
     this.shutdown.abort();
+    if (this.nextDeviceVaultRetry !== Infinity) this.persistDeviceRevocations();
     for (const state of this.scopes.values()) {
+      state.upstreamAbort?.abort("relay_closed");
       if (state.staleVaultPending) {
-        if (!state.token) this.clearStaleToken(state, state.scope);
+        if (state.mode === "revoked") this.deleteScopeVaults(state);
+        else if (!state.token) this.clearStaleToken(state, state.scope);
         else this.removeLegacyVaults(state);
       }
     }
+    for (const session of this.sessions) session.upstreamAbort?.abort("relay_closed");
     for (const request of this.requests.values()) request.finish(null);
+    this.cancelledProxyTargets.clear();
     for (const socket of this.sockets) socket.destroy();
     if (this.server?.listening) await new Promise(resolve => this.server.close(resolve));
     try {
@@ -554,13 +743,19 @@ class RelayDaemon {
       }
       throw fail("not_found", 404);
     } catch (error) {
-      reply(error.status ?? 500, { ok: false, code: error.status ? error.code : "relay_error" });
+      reply(error.status ?? 500, {
+        ok: false,
+        code: error.status ? error.code : "relay_error",
+        ...(error.status && error.overflow === true ? { overflow: true } : {}),
+      });
     }
   }
 
   credentialOperation(action, body, binding) {
     if (action === "bootstrap") return this.bootstrap(body);
     if (action === "pair-code") return this.createPairCode(body, binding);
+    if (action === "unregister-device") return this.unregisterDeviceControl(body);
+    if (action === "revoke-local") return this.revokeLocalControl(body);
     return this.createBatchTicket(body, binding);
   }
 
@@ -568,10 +763,53 @@ class RelayDaemon {
     if (!this.discovery || this.shutdown.signal.aborted) throw fail("relay_unavailable", 503);
   }
 
+  prunePendingRevocations(raw) {
+    const now = this.now();
+    const entries = Object.entries(object(raw)).filter(([, entry]) => {
+      const item = object(entry);
+      return typeof item.browserToken === "string" && item.browserToken.length > 0 &&
+        typeof item.extensionId === "string" &&
+        Number.isFinite(item.revokedAt) && (now - item.revokedAt) < PENDING_REVOCATION_TTL_MS;
+    });
+    if (entries.length > MAX_PENDING_REVOCATIONS) {
+      entries.sort((a, b) => a[1].revokedAt - b[1].revokedAt);
+      entries.splice(0, entries.length - MAX_PENDING_REVOCATIONS);
+    }
+    return Object.fromEntries(entries);
+  }
+
+  addPendingRevocation(raw, deviceId, entry) {
+    const pruned = this.prunePendingRevocations(raw);
+    const entries = Object.entries(pruned).filter(([id]) => id !== deviceId);
+    if (entries.length >= MAX_PENDING_REVOCATIONS) {
+      entries.sort((a, b) => (a[1]?.revokedAt ?? 0) - (b[1]?.revokedAt ?? 0));
+      entries.splice(0, entries.length - MAX_PENDING_REVOCATIONS + 1);
+    }
+    const nextPending = Object.fromEntries(entries);
+    nextPending[deviceId] = entry;
+    return nextPending;
+  }
+
+  isRevokedDeviceId(devices, deviceId) {
+    if (typeof deviceId !== "string" || !deviceId) return false;
+    const revoked = object(devices?.revokedDeviceIds);
+    if (Object.hasOwn(revoked, deviceId)) return true;
+    const pending = object(devices?.pendingDeviceRevocations);
+    if (Object.hasOwn(pending, deviceId)) return true;
+    return false;
+  }
+
   addCredential(next, extensionId, enrollmentInfo, preferredId) {
     if (Object.keys(next.credentials).length >= MAX_DEVICES) throw fail("device_capacity", 503);
-    const deviceId = typeof preferredId === "string" && DEVICE_ID.test(preferredId) && !next.credentials[preferredId]
-      ? preferredId : `pl-${randomUUID()}`;
+    const cleanPreferred = typeof preferredId === "string" ? preferredId.trim() : "";
+    if (cleanPreferred && this.isRevokedDeviceId(next, cleanPreferred)) {
+      throw fail("device_revoked", 410);
+    }
+    let deviceId = cleanPreferred && DEVICE_ID.test(cleanPreferred) && !Object.hasOwn(next.credentials, cleanPreferred)
+      ? cleanPreferred : "";
+    while (!deviceId || Object.hasOwn(next.credentials, deviceId) || this.isRevokedDeviceId(next, deviceId)) {
+      deviceId = `pl-${randomUUID()}`;
+    }
     const record = { browserToken: randomBytes(32).toString("base64url"), confirmedAuthSeq: 1, extensionId, ...enrollmentInfo };
     next.credentials[deviceId] = record;
     return { deviceId, browserToken: record.browserToken, authSeq: record.confirmedAuthSeq };
@@ -586,8 +824,16 @@ class RelayDaemon {
     this.assertRunning();
     if (!this.extensionAllowed(body.extensionId)) throw fail("invalid_extension", 403);
     const current = this.store.devices;
-    const next = { ...current, credentials: { ...current.credentials } };
-    const credentials = this.addCredential(next, body.extensionId, { nativeBootstrap: true }, body.deviceId);
+    const preferredId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+    if (this.isRevokedDeviceId(current, preferredId)) {
+      throw fail("device_revoked", 410);
+    }
+    if (current.revokedOverflow === true && preferredId && !Object.hasOwn(current.credentials, preferredId)) {
+      throw Object.assign(fail("device_revoked", 410), { overflow: true });
+    }
+    const pendingDeviceRevocations = this.prunePendingRevocations(current.pendingDeviceRevocations);
+    const next = { ...current, credentials: { ...current.credentials }, pendingDeviceRevocations };
+    const credentials = this.addCredential(next, body.extensionId, { nativeBootstrap: true }, preferredId);
     this.store.saveDevices(next);
     return this.publicCredentials(credentials);
   }
@@ -631,8 +877,20 @@ class RelayDaemon {
       this.store.saveDevices({ ...current, failures, lockedUntil: locked ? now + PAIR_LOCK : 0 });
       throw locked ? fail("pair_locked", 429) : fail("invalid_pair_credential", 403);
     }
-    const next = { ...current, credentials: { ...current.credentials }, grants: { ...current.grants }, failures: 0, lockedUntil: 0 };
-    const credentials = this.addCredential(next, extensionId, { scope: grant.scope, baseUrl: grant.baseUrl }, body.deviceId);
+    const preferredId = typeof body.deviceId === "string" ? body.deviceId.trim() : "";
+    if (this.isRevokedDeviceId(current, preferredId)) {
+      throw fail("device_revoked", 410);
+    }
+    const next = {
+      ...current,
+      credentials: { ...current.credentials },
+      grants: { ...current.grants },
+      pendingDeviceRevocations: this.prunePendingRevocations(current.pendingDeviceRevocations),
+      failures: 0,
+      lockedUntil: 0,
+    };
+    const credentials = this.addCredential(next, extensionId, { scope: grant.scope, baseUrl: grant.baseUrl },
+      current.revokedOverflow === true ? "" : preferredId);
     if (grant.maxUses === 1) delete next.grants[digest];
     else next.grants[digest] = { ...grant, maxUses: grant.maxUses - 1 };
     this.store.saveDevices(next);
@@ -650,16 +908,22 @@ class RelayDaemon {
     if (!ws) return;
     const session = {
       ws, extensionId: caller.id, nonce: randomBytes(32).toString("base64url"), connectedAt: ++this.generation,
-      device: metadata({}), nextPoll: 0, inFlight: 0, nextPing: this.now() + 25_000, awaitingPong: false,
+      device: metadata({}), nextPoll: 0, pollFailures: 0, inFlight: 0, nextPing: this.now() + 25_000, awaitingPong: false,
+      upstreamAbort: new AbortController(),
     };
     this.sessions.add(session);
     const deadline = setTimeout(() => ws.close(1008, "auth_timeout"), this.authTimeoutMs).unref();
     ws.on("pong", () => { session.awaitingPong = false; });
     ws.once("close", () => {
       clearTimeout(deadline);
+      if (session.closeTimer) {
+        clearTimeout(session.closeTimer);
+        session.closeTimer = null;
+      }
       this.depart(session);
     });
     ws.on("message", raw => {
+      if (session.closing) return;
       let message;
       try {
         message = parseObject(raw);
@@ -693,6 +957,26 @@ class RelayDaemon {
     }
   }
 
+  closeSessionNow(session, code, reason) {
+    session.closing = true;
+    if (session.closeTimer) {
+      clearTimeout(session.closeTimer);
+      session.closeTimer = null;
+    }
+    if (session.ws.readyState !== 1) return;
+    session.ws.close(code, reason);
+  }
+
+  scheduleSessionClose(session, code, reason, delayMs = 50) {
+    session.closing = true;
+    if (session.closeTimer) clearTimeout(session.closeTimer);
+    if (session.ws.readyState !== 1) return;
+    session.closeTimer = setTimeout(() => {
+      session.closeTimer = null;
+      session.ws.close(code, reason);
+    }, delayMs).unref();
+  }
+
   authenticate(session, message) {
     const { type, deviceId, authSeq, hmac, clientNonce = "" } = message;
     const instanceId = text(message.instanceId);
@@ -701,6 +985,40 @@ class RelayDaemon {
         !Number.isSafeInteger(authSeq) || authSeq < 0) throw fail("auth_failed");
     const current = this.store.devices;
     const record = current.credentials[deviceId];
+    if (!record) {
+      const pendingMap = this.prunePendingRevocations(current.pendingDeviceRevocations);
+      const pendingRevoked = pendingMap[deviceId];
+      if (pendingRevoked) {
+        const expectedPending = createHmac("sha256", pendingRevoked.browserToken).update(session.nonce).digest();
+        if (!safeHex(hmac, expectedPending) || pendingRevoked.extensionId !== session.extensionId) {
+          throw fail("auth_failed");
+        }
+        const { relayId } = this.discovery;
+        const serverHmac = clientNonce
+          ? proofHex(pendingRevoked.browserToken, buildDeviceRevokedHmacPayload(session.nonce, clientNonce, relayId, deviceId))
+          : undefined;
+        const sent = this.send(session, MSG.DEVICE_REVOKED, {
+          deviceId,
+          ...(pendingRevoked.browserId ? { browserId: pendingRevoked.browserId } : {}),
+          relayId,
+          reason: pendingRevoked.reason || "device_revoked",
+          ...(serverHmac ? { serverHmac } : {}),
+        });
+        if (sent) {
+          const nextPending = { ...pendingMap };
+          delete nextPending[deviceId];
+          this.store.saveDevices({
+            ...current,
+            pendingDeviceRevocations: nextPending,
+            revokedDeviceIds: { ...current.revokedDeviceIds, [deviceId]: this.now() },
+          });
+        }
+        this.sessions.delete(session);
+        session.nonce = null;
+        this.scheduleSessionClose(session, 1000, "device_revoked");
+        return;
+      }
+    }
     const secret = record?.browserToken ?? this.store.key;
     const expected = createHmac("sha256", secret).update(session.nonce).digest();
     const confirmed = record && confirmedSequence(record);
@@ -722,6 +1040,7 @@ class RelayDaemon {
       active.ws.close(1000, "reconnected");
     }
     session.deviceId = credentials.deviceId;
+    session.browserToken = credentials.browserToken ?? record.browserToken;
     session.instanceId = instanceId;
     session.authSeq = credentials.authSeq;
     session.pendingAuthSeq = credentials.authSeq + 1;
@@ -741,7 +1060,7 @@ class RelayDaemon {
     if (!Number.isSafeInteger(authSeq) || authSeq !== session.pendingAuthSeq) return;
     const current = this.store.devices;
     const record = current.credentials[session.deviceId];
-    if (authSeq !== confirmedSequence(record) + 1) return;
+    if (!record || authSeq !== confirmedSequence(record) + 1) return;
     const confirmed = { ...record, confirmedAuthSeq: authSeq };
     delete confirmed.authSeq;
     const credentials = { ...current.credentials, [session.deviceId]: confirmed };
@@ -781,6 +1100,8 @@ class RelayDaemon {
         if (pending?.session === session && pending.state === session.scopeState &&
             pending.generation === session.generation && pending.type === message.type) {
           pending.finish(message);
+        } else if (!pending && message.type === MSG.UPSTREAM_RESPONSE) {
+          this.handleCancelledProxyResponse(session, message);
         }
         break;
       }
@@ -792,6 +1113,12 @@ class RelayDaemon {
         break;
       case MSG.UPSTREAM_FETCH:
         this.runSessionRequest(session, message, () => this.browserFetch(session, message));
+        break;
+      case MSG.UNREGISTER_DEVICE:
+        this.unregisterDeviceSession(session, message);
+        break;
+      case MSG.REVOKE_LOCAL_CREDENTIALS:
+        this.revokeLocalSession(session, message);
         break;
     }
   }
@@ -840,9 +1167,13 @@ class RelayDaemon {
       this.attachScope(session, state, true);
     } else {
       if (!session.authProbe) {
-        this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
-        const candidate = { scope: reported, baseUrl: reportedUrl, key };
+        const previous = session.loggedIn ? state : probe?.switchingFrom;
+        const switchingFrom = previous?.baseUrl === reportedUrl && scopeKey(previous.scope) === key &&
+          (previous.scope.edition !== reported.edition || probe?.switchingFrom === previous) ? previous : null;
+        const candidate = { scope: reported, baseUrl: reportedUrl, key, switchingFrom };
+        switchingFrom?.editionProbes.add(candidate);
         session.authProbe = candidate;
+        this.attachScope(session, bound ? this.scopeFor(bound) : null, false, switchingFrom ? EDITION_CHANGED : null);
         candidate.result = this.verifyLogin(session, candidate);
       }
       if (!await session.authProbe.result) throw fail("scope_not_verified", 403);
@@ -862,14 +1193,45 @@ class RelayDaemon {
       const identity = normalizeScope({ ...object(body), ...data });
       if (!Number.isInteger(status) || status < 200 || status >= 300 ||
           body?.ok === false || data.ok === false || body?.success === false || data.success === false ||
-          body?.error || data.error || authRejected(status, body) ||
+          body?.error || data.error || isLeaderSessionAuthError(status, body) ||
           !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key ||
           verified.edition !== identity.edition) return false;
       session.verifiedScope = verified;
       session.scopeEpoch = (session.scopeEpoch ?? 0) + 1;
-      this.attachScope(session, this.scopeFor({ scope: verified, baseUrl: candidate.baseUrl }), true);
+      const binding = { scope: verified, baseUrl: candidate.baseUrl };
+      const key = scopeStateKey(binding);
+      let carryPending = false;
+      let carryLegacy = null;
+      const existing = this.scopes.get(key);
+      if (existing && existing.mode === "revoked" && existing.members.size === 0) {
+        this.deleteScopeVaults(existing);
+        if (existing.staleVaultPending) {
+          carryPending = true;
+          carryLegacy = new Set(existing.legacyVaults);
+        }
+        this.scopes.delete(key);
+      }
+      const nextState = this.scopeFor(binding);
+      if (carryPending) {
+        nextState.staleVaultPending = true;
+        for (const name of carryLegacy) nextState.legacyVaults.add(name);
+      }
+      this.lastScopeByDeviceId.set(session.deviceId, key);
+      const current = this.store.devices;
+      const record = current.credentials[session.deviceId];
+      if (record?.nativeBootstrap && record.lastScopeKey !== key) {
+        this.store.saveDevices({
+          ...current,
+          credentials: {
+            ...current.credentials,
+            [session.deviceId]: { ...record, lastScopeKey: key },
+          },
+        });
+      }
+      this.attachScope(session, nextState, true);
       return true;
     } finally {
+      candidate.switchingFrom?.editionProbes.delete(candidate);
       if (session.authProbe === candidate) session.authProbe = null;
     }
   }
@@ -952,8 +1314,9 @@ class RelayDaemon {
     if (!state) {
       state = {
         scope: binding.scope, tokenScope: null, editionEpoch: 0, staleVaultPending: false,
-        legacyVaults: new Set(), baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
-        mode: "waiting", nextMint: 0, nextStream: 0, cancelled: new Map(),
+        legacyVaults: new Set(), baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(), editionProbes: new Set(),
+        mode: "waiting", nextMint: 0, nextStream: 0, streamFailures: 0, cancelled: new Map(),
+        upstreamAbort: new AbortController(),
       };
       this.scopes.set(key, state);
     }
@@ -1037,11 +1400,116 @@ class RelayDaemon {
     return tokenMismatch;
   }
 
+  deleteScopeVaults(state, extraEdition = null) {
+    let canonicalCleared = false;
+    try {
+      fs.rmSync(path.join(this.store.dir, state.vault), { force: true });
+      canonicalCleared = true;
+    } catch {
+      try {
+        this.store.writeVault(state.vault, {
+          scope: state.scope,
+          baseUrl: state.baseUrl,
+          relayToken: null,
+          expiresAt: 0,
+        });
+        canonicalCleared = true;
+      } catch {
+        canonicalCleared = false;
+      }
+    }
+    const legacyCleared = this.removeLegacyVaults(state, extraEdition);
+    state.staleVaultPending = !(canonicalCleared && legacyCleared);
+    return !state.staleVaultPending;
+  }
+
+  pauseIdleStream(state) {
+    if (!state) return;
+    state.stream?.abort();
+    state.stream = null;
+    state.nextStream = 0;
+    state.streamFailures = 0;
+  }
+
+  cancelMintRequest(state, minting) {
+    if (!minting) return;
+    for (const req of this.requests.values()) {
+      if (req.session === minting.leader && req.state === state && req.type === MSG.AUTH_RELAY_TOKEN_GRANTED) {
+        req.finish(null);
+      }
+    }
+  }
+
+  countRemainingSiblings(stateOrKey, excludeDeviceId = null) {
+    if (!stateOrKey) return 0;
+    const targetKey = typeof stateOrKey === "string" ? stateOrKey : scopeStateKey(stateOrKey);
+    const state = typeof stateOrKey === "string" ? (this.scopes.get(stateOrKey) ?? null) : stateOrKey;
+    const siblingIds = new Set();
+    if (state) {
+      for (const member of state.members) {
+        if (member.deviceId && member.deviceId !== excludeDeviceId) {
+          siblingIds.add(member.deviceId);
+        }
+      }
+    }
+    for (const [devId, record] of Object.entries(this.store.devices.credentials)) {
+      if (devId === excludeDeviceId || siblingIds.has(devId)) continue;
+      const active = this.activeByDeviceId.get(devId);
+      if (active) {
+        if (active.scopeState) {
+          if (scopeStateKey(active.scopeState) === targetKey) siblingIds.add(devId);
+          continue;
+        }
+        // Online WS session temporarily detached (e.g. loggedIn: false without switching to another verified account):
+        // fall through to verify persisted scope / lastScopeKey ownership.
+      }
+      if (this.credentialScopeKey(devId, record) === targetKey) siblingIds.add(devId);
+    }
+    return siblingIds.size;
+  }
+
+  credentialScopeKey(deviceId, record) {
+    if (record?.nativeBootstrap) return this.lastScopeByDeviceId.get(deviceId) ?? record.lastScopeKey ?? null;
+    return record?.scope && record.baseUrl ? scopeStateKey(record) : null;
+  }
+
+  hasHealthySiblingCredentials(stateKey, excludeDeviceId = null) {
+    return this.countRemainingSiblings(stateKey, excludeDeviceId) > 0;
+  }
+
+  handleScopeBecameEmpty(state, { clearVaultIfNoSiblings = true, remainingSiblings = null, vaultAlreadyCleared = false } = {}) {
+    if (!state || state.members.size > 0) return false;
+    this.pauseIdleStream(state);
+    if (state.minting) {
+      this.cancelMintRequest(state, state.minting);
+      state.minting = null;
+    }
+    state.leader = null;
+    const siblings = remainingSiblings == null ? this.countRemainingSiblings(state) : remainingSiblings;
+    if (!clearVaultIfNoSiblings || siblings > 0) return false;
+    const staleEdition = state.tokenScope?.edition ?? null;
+    state.token = null;
+    state.tokenScope = null;
+    state.expiresAt = 0;
+    state.nextStream = 0;
+    state.mode = "waiting";
+    if (!vaultAlreadyCleared) this.deleteScopeVaults(state, staleEdition);
+    if (!state.staleVaultPending) {
+      this.scopes.delete(scopeStateKey(state));
+    }
+    return true;
+  }
+
   applyScopeEdition(state, nextScope) {
     if (!nextScope || state.scope.edition === nextScope.edition) return false;
     this.clearStaleToken(state, nextScope);
     state.scope = nextScope;
     state.editionEpoch += 1;
+    if (state.minting) {
+      this.cancelMintRequest(state, state.minting);
+      state.minting = null;
+    }
+    state.nextMint = 0;
     for (const session of state.members) {
       if (session.lease && session.lease.edition !== nextScope.edition) {
         this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
@@ -1059,7 +1527,7 @@ class RelayDaemon {
     return true;
   }
 
-  attachScope(session, state, loggedIn) {
+  attachScope(session, state, loggedIn, cancelReason = null) {
     const previous = session.scopeState;
     const loginChanged = session.loggedIn !== loggedIn;
     session.loggedIn = loggedIn;
@@ -1072,14 +1540,19 @@ class RelayDaemon {
       session.nextPoll = 0;
       if (previous) {
         previous.members.delete(session);
-        this.cancelPeerRequests(session);
+        this.cancelPeerRequests(session, cancelReason);
+        if (previous.members.size === 0) this.pauseIdleStream(previous);
         this.elect(previous);
         this.broadcastStatus(previous);
       }
       state?.members.add(session);
-    } else if (loginChanged && !loggedIn) this.cancelPeerRequests(session);
+    } else if (loginChanged && !loggedIn) this.cancelPeerRequests(session, cancelReason);
     if (state) {
       this.elect(state);
+      if (state.mode === "relay_token" && state.token && state.expiresAt > this.now() &&
+          state.members.size > 0 && !state.stream && this.now() >= state.nextStream) {
+        this.openStream(state);
+      }
       if (previous !== state) this.broadcastStatus(state);
       if (previous !== state || loginChanged || this.now() >= session.nextPoll) this.pollSession(session);
     }
@@ -1094,6 +1567,7 @@ class RelayDaemon {
     state?.members.delete(session);
     this.cancelPeerRequests(session);
     if (state) {
+      if (state.members.size === 0) this.pauseIdleStream(state);
       this.elect(state);
       this.broadcastStatus(state);
     }
@@ -1159,14 +1633,12 @@ class RelayDaemon {
     }
     if (previous !== state.leader || scopeChanged || modeChanged) {
       if (previous !== state.leader && previous && state.minting?.leader === previous) {
-        for (const request of this.requests.values()) {
-          if (request.session === previous && request.state === state && request.type === MSG.AUTH_RELAY_TOKEN_GRANTED) {
-            request.finish(null);
-          }
-        }
+        this.cancelMintRequest(state, state.minting);
         state.minting = null;
       }
-      if (previous !== state.leader && state.leader && !state.token) state.nextMint = 0;
+      if (previous !== state.leader && state.leader && !state.token && state.mode !== "leader_proxy") {
+        state.nextMint = 0;
+      }
       this.broadcastStatus(state);
       if ((previous !== state.leader || modeChanged) && state.mode !== "relay_token") {
         for (const session of state.members) this.queuePoll(session);
@@ -1177,7 +1649,7 @@ class RelayDaemon {
     }
   }
 
-  requestPeer(session, binding, type, responseType, fields) {
+  requestPeer(session, binding, type, responseType, fields, { editionAware = false, proxyTarget = null } = {}) {
     const requestId = randomUUID();
     return new Promise(resolve => {
       const finish = value => {
@@ -1186,29 +1658,101 @@ class RelayDaemon {
         resolve(value);
       };
       const timer = setTimeout(() => finish(null), this.upstreamTimeoutMs).unref();
-      this.requests.set(requestId, { session, state: session.scopeState, generation: session.generation, type: responseType, finish });
+      this.requests.set(requestId, {
+        session, state: session.scopeState, generation: session.generation,
+        type: responseType, finish, editionAware, proxyTarget,
+      });
       if (!this.send(session, type, { requestId, baseUrl: binding.baseUrl, scope: binding.scope, ...fields })) finish(null);
     });
   }
 
-  cancelPeerRequests(session) {
-    for (const request of this.requests.values()) {
-      if (request.session === session) request.finish(null);
+  cancelPeerRequests(session, reason = null) {
+    for (const [requestId, request] of this.requests) {
+      if (request.session !== session) continue;
+      if (request.proxyTarget && request.state.mode !== "revoked") {
+        if (this.cancelledProxyTargets.size >= MAX_CANCELLED_PROXY_TARGETS) {
+          this.cancelledProxyTargets.delete(this.cancelledProxyTargets.keys().next().value);
+        }
+        this.cancelledProxyTargets.set(requestId, {
+          ...request.proxyTarget, state: request.state, leaderSessionId: session.connectedAt,
+          expiresAt: this.now() + CANCELLED_PROXY_TARGET_TTL_MS,
+        });
+      }
+      request.finish(request.editionAware ? reason : null);
+    }
+  }
+
+  handleCancelledProxyResponse(session, message) {
+    const target = this.cancelledProxyTargets.get(message.requestId);
+    if (!target) return;
+    if (target.expiresAt <= this.now()) {
+      this.cancelledProxyTargets.delete(message.requestId);
+      return;
+    }
+    if (target.leaderSessionId !== session.connectedAt) return;
+    this.cancelledProxyTargets.delete(message.requestId);
+    const { deviceId, browserId, state } = target;
+    const status = Number(message.status);
+    if (state.mode === "revoked" || !Number.isInteger(status) || status < 200 || status > 599) return;
+    if (isRelayRevokedResponse(status, message.body, { isRelayEndpoint: false })) {
+      if (this.scopes.get(scopeStateKey(state)) === state) {
+        const codes = errorCodesOf(message.body);
+        const reason = codes.has("relay_unauthorized") ? "relay_unauthorized"
+          : codes.has("invalid_relay_token") ? "invalid_relay_token" : "relay_revoked";
+        this.revokeScope(state, { reason });
+      }
+    } else if (isDeviceRevokedResponse(status, message.body)) {
+      this.revokeDevice({ deviceId, browserId, state, reason: "device_revoked" });
     }
   }
 
   async mintToken(state) {
     const leader = state.leader;
+    if (!leader) return;
     const { relayId, machineId } = this.discovery;
-    const minting = { leader };
+    const mintEdition = state.scope.edition;
+    const mintEpoch = state.editionEpoch;
+    const mintLeaderEpoch = leader.scopeEpoch ?? 0;
+    const minting = { leader, edition: mintEdition, epoch: mintEpoch };
     state.minting = minting;
+    let shouldPollMembers = false;
     try {
       const response = await this.requestPeer(leader, state, MSG.AUTH_MINT_RELAY_TOKEN, MSG.AUTH_RELAY_TOKEN_GRANTED, {
         method: "POST", path: RELAY_ROUTES.issue,
         body: { relayId, machineId, deviceId: leader.deviceId, title: `${os.hostname()} · PageLens` },
         relayId, machineId,
       });
-      if (this.shutdown.signal.aborted || state.mode === "revoked" || state.minting !== minting) return;
+      if (this.shutdown.signal.aborted || state.mode === "revoked" ||
+          state.minting !== minting ||
+          state.editionEpoch !== mintEpoch ||
+          state.scope.edition !== mintEdition ||
+          (leader.scopeEpoch ?? 0) !== mintLeaderEpoch) {
+        return;
+      }
+      const mintStatus = Number(response?.status);
+      const innerBody = object(response?.body);
+      const mintCodes = new Set([...errorCodesOf(response), ...errorCodesOf(innerBody)]);
+      const hasDeviceRevoked = mintCodes.has("device_revoked");
+      const relayRevokedCode = mintCodes.has("relay_unauthorized") ? "relay_unauthorized"
+        : mintCodes.has("invalid_relay_token") ? "invalid_relay_token"
+        : mintCodes.has("relay_revoked") ? "relay_revoked"
+        : "";
+      const effectiveMintStatus = Number.isFinite(mintStatus) && mintStatus > 0
+        ? mintStatus
+        : (hasDeviceRevoked ? 410 : (relayRevokedCode ? 403 : 0));
+      const probeBody = {
+        code: hasDeviceRevoked ? "device_revoked" : (relayRevokedCode || innerBody.code || response?.code),
+        error: hasDeviceRevoked ? "device_revoked" : (relayRevokedCode || innerBody.error || response?.error),
+        ...(innerBody.data && typeof innerBody.data === "object" ? { data: innerBody.data } : {}),
+      };
+      if (isRelayRevokedResponse(effectiveMintStatus, probeBody, { isRelayEndpoint: true })) {
+        this.revokeScope(state, { reason: relayRevokedCode || "relay_revoked" });
+        return;
+      }
+      if (isDeviceRevokedResponse(effectiveMintStatus, probeBody, { isDeviceEndpoint: false })) {
+        this.revokeDevice({ deviceId: leader.deviceId, state, reason: "device_revoked" });
+        return;
+      }
       const { relayToken, credential } = response ?? {};
       const expiresAt = typeof credential?.expiresAt === "number" ? credential.expiresAt : Date.parse(credential?.expiresAt);
       const claimedScope = normalizeScope(response?.verifiedScope);
@@ -1225,16 +1769,26 @@ class RelayDaemon {
       state.token = relayToken;
       state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
+      state.streamFailures = 0;
+      state.nextStream = 0;
+      state.minting = null;
+      shouldPollMembers = true;
       this.setMode(state, "relay_token");
       this.openStream(state);
     } catch {
-      if (state.minting === minting && state.mode !== "revoked") {
+      if (state.minting === minting && state.mode !== "revoked" &&
+          state.editionEpoch === mintEpoch && state.scope.edition === mintEdition) {
         state.nextMint = this.now() + 60_000;
+        state.minting = null;
+        shouldPollMembers = true;
         this.setMode(state, "leader_proxy");
       }
     } finally {
       if (state.minting === minting) {
         state.minting = null;
+        shouldPollMembers = true;
+      }
+      if (shouldPollMembers && state.mode !== "revoked") {
         for (const session of state.members) this.pollSession(session);
       }
     }
@@ -1242,29 +1796,49 @@ class RelayDaemon {
 
   fallback(state, token) {
     if (state.token !== token || state.mode !== "relay_token") return;
-    state.stream?.abort();
+    this.pauseIdleStream(state);
+    const staleEdition = state.tokenScope?.edition ?? null;
+    state.token = null;
+    state.tokenScope = null;
+    state.expiresAt = 0;
+    state.nextMint = Math.max(state.nextMint ?? 0, this.now() + 60_000);
+    this.deleteScopeVaults(state, staleEdition);
     this.setMode(state, "leader_proxy");
     for (const session of state.members) this.pollSession(session);
   }
 
   tick() {
     if (this.shutdown.signal.aborted) return;
+    if (this.pendingUnregisterRetry || fs.existsSync(path.join(this.dir, PENDING_UNREGISTERS_FILE))) {
+      try {
+        this.drainPendingUnregisters();
+      } catch {}
+    }
     const now = this.now();
-    for (const state of this.scopes.values()) {
-      if (state.mode === "revoked") continue;
+    if (now >= this.nextDeviceVaultRetry) this.persistDeviceRevocations();
+    for (const [key, state] of [...this.scopes.entries()]) {
+      if (state.mode === "revoked") {
+        if (state.staleVaultPending && this.deleteScopeVaults(state) && state.members.size === 0) {
+          this.scopes.delete(key);
+        }
+        continue;
+      }
       if (state.staleVaultPending) {
         if (!state.token) this.clearStaleToken(state, state.scope);
         else this.removeLegacyVaults(state);
       }
       if (state.token && state.expiresAt <= now) {
-        state.stream?.abort();
+        this.pauseIdleStream(state);
         state.token = null;
         state.tokenScope = null;
+        state.expiresAt = 0;
         state.nextMint = 0;
         this.setMode(state, "waiting");
       }
       this.elect(state);
-      if (state.mode === "relay_token" && !state.stream && now >= state.nextStream) this.openStream(state);
+      if (state.mode === "relay_token" && state.members.size > 0 && !state.stream && now >= state.nextStream) {
+        this.openStream(state);
+      }
       for (const [taskId, deadline] of state.cancelled) {
         if (deadline <= now) state.cancelled.delete(taskId);
       }
@@ -1290,7 +1864,7 @@ class RelayDaemon {
   }
 
   async openStream(state) {
-    if (state.stream || this.shutdown.signal.aborted || state.mode !== "relay_token") return;
+    if (state.stream || this.shutdown.signal.aborted || state.mode !== "relay_token" || state.members.size === 0) return;
     const stream = new AbortController();
     state.stream = stream;
     const token = state.token;
@@ -1299,35 +1873,74 @@ class RelayDaemon {
       deadline = setTimeout(() => stream.abort(), SSE_IDLE_MS).unref();
     };
     let deadline = setTimeout(() => stream.abort(), this.upstreamTimeoutMs).unref();
-    const current = () => state.token === token && state.mode === "relay_token" && !stream.signal.aborted;
+    const current = () => state.token === token && state.mode === "relay_token" &&
+      state.members.size > 0 && !stream.signal.aborted;
+    let response = null;
+    let retryAfterMs = 0;
     try {
-      const response = await this.fetch(state.baseUrl + RELAY_ROUTES.stream, {
+      const streamSignals = [this.shutdown.signal, stream.signal];
+      if (state.upstreamAbort?.signal) streamSignals.push(state.upstreamAbort.signal);
+      response = await this.fetch(state.baseUrl + RELAY_ROUTES.stream, {
         method: "GET", redirect: "manual", credentials: "omit", cache: "no-store",
         headers: { accept: "text/event-stream", authorization: `Bearer ${token}` },
-        signal: AbortSignal.any([this.shutdown.signal, stream.signal]),
+        signal: AbortSignal.any(streamSignals),
       });
       if (!current()) return;
+      const rawRetry = response.headers.get("retry-after");
+      if (rawRetry != null) {
+        const parsed = Number.isFinite(Number(rawRetry))
+          ? Number(rawRetry) * 1000
+          : Date.parse(rawRetry) - this.now();
+        if (Number.isFinite(parsed) && parsed > 0) retryAfterMs = Math.min(parsed, 600_000);
+      }
       const contentType = response.headers.get("content-type") ?? "";
       if (!response.ok || !/^text\/event-stream(?:\s*;|$)/iu.test(contentType)) {
-        const body = await readSized(response.body, HTTP_BODY_LIMIT).then(parseObject).catch(() => null);
-        if (state.token !== token || state.mode === "revoked") return;
-        if (relayUnauthorized(response.status, body)) this.revokeScope(state);
-        else if (gatewayRejected(response.status, body)) this.fallback(state, token);
+        const body = await readSized(response.body, HTTP_BODY_LIMIT).then(parseObject).catch(() => {
+          void response?.body?.cancel?.().catch(() => {});
+          return null;
+        });
+        if (state.token !== token || state.mode === "revoked" || stream.signal.aborted || this.shutdown.signal.aborted) return;
+        if (isRelayRevokedResponse(response.status, body, { isRelayEndpoint: true })) {
+          const codes = errorCodesOf(body);
+          const reason = codes.has("relay_unauthorized") ? "relay_unauthorized"
+            : codes.has("invalid_relay_token") ? "invalid_relay_token"
+            : response.status === 401 && body === null ? "relay_unauthorized"
+            : "relay_revoked";
+          this.revokeScope(state, { reason });
+        } else if (gatewayRejected(response.status, body, { isRelayEndpoint: true })) {
+          this.fallback(state, token);
+        }
         return;
       }
       if (!response.body) return;
       resetDeadline();
-      await readEvents(response.body, resetDeadline, (name, value) => {
+      await readEvents(response.body, () => {
+        state.streamFailures = 0;
+        resetDeadline();
+      }, (name, value) => {
         if (current()) this.streamEvent(state, name, value);
       });
     } catch {
-      // A failed SSE transport reconnects while periodic scoped polling continues.
+      // A failed SSE transport reconnects with exponential backoff while scoped polling continues.
     } finally {
       clearTimeout(deadline);
       stream.abort();
+      void response?.body?.cancel?.().catch(() => {});
       if (state.stream === stream) {
         state.stream = null;
-        state.nextStream = this.now() + 1_000;
+        if (state.mode === "revoked") {
+          state.nextStream = Infinity;
+        } else if (state.members.size === 0) {
+          state.nextStream = 0;
+          state.streamFailures = 0;
+        } else {
+          const attempt = state.streamFailures ?? 0;
+          const baseDelay = Math.min(SSE_BACKOFF_MAX_MS, SSE_BACKOFF_BASE_MS * (2 ** Math.min(attempt, 5)));
+          const jitterFactor = 1 + ((Math.random() * 2) - 1) * SSE_BACKOFF_JITTER;
+          const backoffMs = Math.max(250, Math.round(Math.min(SSE_BACKOFF_MAX_MS, baseDelay * jitterFactor)));
+          state.streamFailures = Math.min(attempt + 1, 10);
+          state.nextStream = this.now() + Math.max(backoffMs, retryAfterMs);
+        }
       }
     }
   }
@@ -1336,7 +1949,14 @@ class RelayDaemon {
     if (data.relayId != null && data.relayId !== this.discovery.relayId) return;
     const target = text(data.targetDeviceId);
     if (name === "relay.revoked") {
-      this.revokeScope(state);
+      this.revokeScope(state, { reason: text(data.reason) || "relay_revoked" });
+    } else if (name === "device.revoked") {
+      const deviceId = text(data.deviceId ?? data.targetDeviceId ?? data.device_id);
+      const browserId = text(data.browserId ?? data.browser_id);
+      const reason = text(data.reason) || "device_revoked";
+      if (deviceId || browserId) {
+        this.revokeDevice({ deviceId, browserId, state, reason });
+      }
     } else if (name === "task.available") {
       for (const session of state.members) {
         if (!target || session.deviceId === target) {
@@ -1359,42 +1979,632 @@ class RelayDaemon {
     }
   }
 
-  revokeScope(state) {
-    if (state.mode === "revoked") return;
-    state.stream?.abort();
-    state.token = null;
-    state.tokenScope = null;
+  persistDeviceRevocations() {
+    this.nextDeviceVaultRetry = Infinity;
+    if (!this.store.devicesNeedSave) return;
     try {
-      this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, revoked: true });
-      this.removeLegacyVaults(state);
-    } finally {
-      for (const session of state.members) {
-        this.cancelPeerRequests(session);
-        if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
-        session.lease = null;
-      }
-      state.leader = null;
-      this.setMode(state, "revoked");
+      this.store.saveDevices();
+    } catch {
+      this.nextDeviceVaultRetry = this.now() + DEVICE_VAULT_RETRY_MS;
     }
   }
 
-  async upstream(state, operation, body, taskId, { expectedEdition = null } = {}) {
+  revokeScope(state, { reason = "relay_revoked", replyTo = null } = {}) {
+    if (!state || (state.mode === "revoked" && state.upstreamAbort.signal.aborted)) return;
+    const targetKey = scopeStateKey(state);
+    const staleEdition = state.tokenScope?.edition ?? null;
+    const minting = state.minting;
+    state.mode = "revoked";
+    state.token = null;
+    state.tokenScope = null;
+    state.expiresAt = 0;
+    state.minting = null;
+    state.leader = null;
+    state.nextStream = Infinity;
+    state.streamFailures = 0;
+    state.upstreamAbort?.abort("relay_revoked");
+    state.stream?.abort();
+    state.stream = null;
+    this.cancelMintRequest(state, minting);
+    this.deleteScopeVaults(state, staleEdition);
+    const vaultCleared = !state.staleVaultPending;
+
+    const sessions = new Set(state.members);
+    for (const session of this.activeByDeviceId.values()) {
+      if (this.sessionBelongsToScope(session, targetKey)) sessions.add(session);
+    }
+    const onlineDeviceIds = new Set();
+    for (const session of sessions) {
+      onlineDeviceIds.add(session.deviceId);
+      session.upstreamAbort?.abort(reason);
+      this.cancelPeerRequests(session);
+      if (session.lease) {
+        this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId, reason });
+        session.lease = null;
+      }
+      session.pollAgain = false;
+      session.nextPoll = Infinity;
+      session.generation = (session.generation ?? 0) + 1;
+      this.send(session, MSG.RELAY_REVOKED, { relayId: this.discovery.relayId, reason, scope: state.scope });
+      this.sendStatus(session, { mode: "revoked", isAuthLeader: false });
+      if (replyTo && replyTo.session === session && replyTo.requestId) {
+        this.send(session, MSG.UPSTREAM_RESPONSE, {
+          requestId: replyTo.requestId,
+          status: 200,
+          ok: true,
+          vaultCleared,
+          body: { ok: true, vaultCleared },
+        });
+      }
+      state.members.delete(session);
+      session.scopeState = null;
+      session.loggedIn = false;
+      session.verifiedScope = null;
+      if (this.activeByDeviceId.get(session.deviceId) === session) {
+        this.activeByDeviceId.delete(session.deviceId);
+      }
+      this.sessions.delete(session);
+      this.closeSessionNow(session, 1000, "relay_revoked");
+    }
+
+    const current = this.store.devices;
+    const credentials = { ...current.credentials };
+    const grants = { ...current.grants };
+    let pendingDeviceRevocations = this.prunePendingRevocations(current.pendingDeviceRevocations);
+    const revokedDeviceIds = { ...current.revokedDeviceIds };
+    const revokedAt = this.now();
+    let devicesChanged = false;
+    for (const [deviceId, record] of Object.entries(current.credentials)) {
+      if (onlineDeviceIds.has(deviceId)) {
+        delete pendingDeviceRevocations[deviceId];
+      } else {
+        if (this.activeByDeviceId.has(deviceId) || this.credentialScopeKey(deviceId, record) !== targetKey) continue;
+        pendingDeviceRevocations = this.addPendingRevocation(pendingDeviceRevocations, deviceId, {
+          browserToken: record.browserToken, extensionId: record.extensionId, reason, revokedAt, scopeKey: targetKey,
+        });
+      }
+      delete credentials[deviceId];
+      revokedDeviceIds[deviceId] = revokedAt;
+      this.lastScopeByDeviceId.delete(deviceId);
+      devicesChanged = true;
+    }
+    for (const [digest, grant] of Object.entries(grants)) {
+      if (grant?.scope && grant?.baseUrl && scopeStateKey(grant) === targetKey) {
+        delete grants[digest];
+        devicesChanged = true;
+      }
+    }
+
+    if (devicesChanged) {
+      this.store.devices = this.store.boundDeviceRevocations({
+        ...current, credentials, grants, pendingDeviceRevocations, revokedDeviceIds,
+      });
+      this.store.devicesNeedSave = true;
+    }
+    if (devicesChanged) this.persistDeviceRevocations();
+    if (!state.staleVaultPending && this.scopes.get(targetKey) === state) this.scopes.delete(targetKey);
+  }
+
+  sessionBelongsToScope(session, targetKey) {
+    if (!session || !targetKey) return false;
+    if (session.scopeState) return scopeStateKey(session.scopeState) === targetKey;
+    const record = session.deviceId ? this.store.devices.credentials[session.deviceId] : null;
+    if (!record) return false;
+    if (!record.nativeBootstrap && record.scope && record.baseUrl) {
+      return scopeStateKey({ scope: record.scope, baseUrl: record.baseUrl }) === targetKey;
+    }
+    if (record.nativeBootstrap) {
+      const knownKey = this.lastScopeByDeviceId.get(session.deviceId) ?? record.lastScopeKey ?? null;
+      return knownKey === targetKey;
+    }
+    return false;
+  }
+
+  findMemberForRevocation(state, deviceId, browserId) {
+    const targetKey = state ? scopeStateKey(state) : null;
+    const matchesTarget = (session) => {
+      if (deviceId) {
+        if (session.deviceId !== deviceId) return false;
+        const sessionBrowserId = text(session.browserId);
+        if (browserId && sessionBrowserId && sessionBrowserId !== browserId) return false;
+        return true;
+      }
+      if (browserId) {
+        const sessionBrowserId = text(session.browserId);
+        return sessionBrowserId ? sessionBrowserId === browserId : (session.deviceId === browserId || session.instanceId === browserId);
+      }
+      return false;
+    };
+    const primary = state ? state.members : this.sessions;
+    for (const session of primary) {
+      if (matchesTarget(session)) return session;
+    }
+    if (state && targetKey) {
+      for (const session of this.sessions) {
+        if (session.scopeState != null) continue;
+        if (matchesTarget(session) && this.sessionBelongsToScope(session, targetKey)) {
+          return session;
+        }
+      }
+    }
+    return null;
+  }
+
+  revokeDevice({ deviceId = "", browserId = "", state = null, reason = "device_revoked" } = {}) {
+    const cleanDeviceId = text(deviceId);
+    const cleanBrowserId = text(browserId);
+    const cleanReason = text(reason) || "device_revoked";
+    if (!cleanDeviceId && !cleanBrowserId) return { revoked: false };
+
+    const session = this.findMemberForRevocation(state, cleanDeviceId, cleanBrowserId);
+    if (session) {
+      const targetState = state ?? session.scopeState;
+      const resolvedDeviceId = session.deviceId;
+      const resolvedBrowserId = cleanBrowserId || resolvedDeviceId;
+      session.upstreamAbort?.abort(cleanReason || "device_revoked");
+      this.cancelPeerRequests(session);
+      if (session.lease) {
+        this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId, reason: cleanReason });
+        session.lease = null;
+      }
+      session.pollAgain = false;
+      session.nextPoll = Infinity;
+      session.generation = (session.generation ?? 0) + 1;
+      this.send(session, MSG.DEVICE_REVOKED, {
+        deviceId: resolvedDeviceId,
+        browserId: resolvedBrowserId,
+        relayId: this.discovery.relayId,
+        reason: cleanReason,
+      });
+
+      const current = this.store.devices;
+      const nextCredentials = { ...current.credentials };
+      delete nextCredentials[resolvedDeviceId];
+      const nextPending = this.prunePendingRevocations(current.pendingDeviceRevocations);
+      delete nextPending[resolvedDeviceId];
+      this.store.saveDevices({
+        ...current,
+        credentials: nextCredentials,
+        pendingDeviceRevocations: nextPending,
+        revokedDeviceIds: { ...current.revokedDeviceIds, [resolvedDeviceId]: this.now() },
+      });
+      this.lastScopeByDeviceId.delete(resolvedDeviceId);
+
+      if (this.activeByDeviceId.get(resolvedDeviceId) === session) {
+        this.activeByDeviceId.delete(resolvedDeviceId);
+      }
+      this.sessions.delete(session);
+      session.scopeState = null;
+      session.loggedIn = false;
+      session.verifiedScope = null;
+      targetState?.members.delete(session);
+      this.scheduleSessionClose(session, 1000, "device_revoked");
+
+      let vaultCleared = false;
+      if (targetState) {
+        if (targetState.members.size > 0) {
+          this.elect(targetState);
+          this.broadcastStatus(targetState);
+        } else {
+          vaultCleared = this.handleScopeBecameEmpty(targetState, { clearVaultIfNoSiblings: true });
+        }
+      }
+      return { revoked: true, online: true, deviceId: resolvedDeviceId, vaultCleared };
+    }
+
+    // Cross-scope and online-session guard: never fall back to offline deletion for an active device.
+    const targetDeviceId = cleanDeviceId || cleanBrowserId;
+    if (this.activeByDeviceId.has(targetDeviceId)) {
+      return { revoked: false };
+    }
+
+    const current = this.store.devices;
+    const record = current.credentials[targetDeviceId];
+    if (!record) return { revoked: false };
+
+    if (state) {
+      const targetKey = scopeStateKey(state);
+      if (!record.nativeBootstrap && record.scope && record.baseUrl) {
+        if (scopeStateKey({ scope: record.scope, baseUrl: record.baseUrl }) !== targetKey) {
+          return { revoked: false };
+        }
+      } else if (record.nativeBootstrap) {
+        const knownKey = this.lastScopeByDeviceId.get(targetDeviceId) ?? record.lastScopeKey ?? null;
+        if (knownKey && knownKey !== targetKey) {
+          return { revoked: false };
+        }
+      }
+    }
+
+    const knownOfflineKey = !record.nativeBootstrap && record.scope && record.baseUrl
+      ? scopeStateKey({ scope: record.scope, baseUrl: record.baseUrl })
+      : (this.lastScopeByDeviceId.get(targetDeviceId) ?? record.lastScopeKey ?? null);
+    const nextCredentials = { ...current.credentials };
+    delete nextCredentials[targetDeviceId];
+    const nextPending = this.addPendingRevocation(current.pendingDeviceRevocations, targetDeviceId, {
+      browserToken: record.browserToken,
+      extensionId: record.extensionId,
+      reason: cleanReason,
+      revokedAt: this.now(),
+      ...(cleanBrowserId ? { browserId: cleanBrowserId } : {}),
+      ...(knownOfflineKey ? { scopeKey: knownOfflineKey } : {}),
+    });
+    this.store.saveDevices({
+      ...current,
+      credentials: nextCredentials,
+      pendingDeviceRevocations: nextPending,
+      revokedDeviceIds: { ...current.revokedDeviceIds, [targetDeviceId]: this.now() },
+    });
+    this.lastScopeByDeviceId.delete(targetDeviceId);
+
+    const affectedState = state ?? (knownOfflineKey ? this.scopes.get(knownOfflineKey) ?? null : null);
+    let vaultCleared = false;
+    if (affectedState && affectedState.members.size === 0) {
+      vaultCleared = this.handleScopeBecameEmpty(affectedState, { clearVaultIfNoSiblings: true });
+    }
+    return { revoked: true, online: false, deviceId: targetDeviceId, vaultCleared };
+  }
+
+  unregisterDeviceSession(session, message) {
+    if (message.deviceId != null) {
+      const requestedId = text(message.deviceId);
+      if (!requestedId || requestedId !== session.deviceId) {
+        throw fail("forbidden_device_target", 403);
+      }
+    }
+    const clearVaultIfLast = message.clearVaultIfLast !== false;
+    const deviceId = session.deviceId;
+    const current = this.store.devices;
+    const record = current.credentials[deviceId] ?? null;
+    let state = session.scopeState;
+    if (!state && record) {
+      if (!record.nativeBootstrap && record.scope && record.baseUrl) {
+        state = this.scopes.get(scopeStateKey({ scope: record.scope, baseUrl: record.baseUrl })) ?? null;
+      } else if (record.nativeBootstrap) {
+        const knownKey = this.lastScopeByDeviceId.get(deviceId) ?? record.lastScopeKey ?? null;
+        if (knownKey) state = this.scopes.get(knownKey) ?? null;
+      }
+    }
+    session.upstreamAbort?.abort("device_unregistered");
+    this.cancelPeerRequests(session);
+    if (session.lease) {
+      this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId, reason: "device_unregistered" });
+      session.lease = null;
+    }
+    session.pollAgain = false;
+    session.nextPoll = Infinity;
+    session.generation = (session.generation ?? 0) + 1;
+
+    const nextCredentials = { ...current.credentials };
+    delete nextCredentials[deviceId];
+    const nextPending = this.prunePendingRevocations(current.pendingDeviceRevocations);
+    delete nextPending[deviceId];
+    this.store.saveDevices({ ...current, credentials: nextCredentials, pendingDeviceRevocations: nextPending });
+    this.lastScopeByDeviceId.delete(deviceId);
+
+    if (this.activeByDeviceId.get(deviceId) === session) {
+      this.activeByDeviceId.delete(deviceId);
+    }
+    this.sessions.delete(session);
+    session.scopeState = null;
+    session.loggedIn = false;
+    session.verifiedScope = null;
+    state?.members.delete(session);
+
+    let vaultCleared = false;
+    let remainingSiblings = 0;
+    if (state) {
+      remainingSiblings = this.countRemainingSiblings(state);
+      if (state.members.size > 0) {
+        this.elect(state);
+        this.broadcastStatus(state);
+      } else {
+        vaultCleared = this.handleScopeBecameEmpty(state, {
+          clearVaultIfNoSiblings: clearVaultIfLast,
+          remainingSiblings,
+        });
+      }
+    } else if (clearVaultIfLast && Object.keys(nextCredentials).length === 0) {
+      for (const orphan of [...this.scopes.values()]) {
+        if (orphan.members.size === 0) {
+          if (this.handleScopeBecameEmpty(orphan, { clearVaultIfNoSiblings: true, remainingSiblings: 0 })) {
+            vaultCleared = true;
+          }
+        }
+      }
+    }
+
+    const requestId = text(message.requestId);
+    if (requestId) {
+      this.send(session, MSG.UPSTREAM_RESPONSE, {
+        requestId,
+        status: 200,
+        ok: true,
+        unregistered: true,
+        vaultCleared,
+        remainingSiblings,
+        body: { ok: true, unregistered: true, vaultCleared, remainingSiblings },
+      });
+    }
+    this.scheduleSessionClose(session, 1000, "device_unregistered");
+  }
+
+  revokeLocalSession(session, message) {
+    const state = session.scopeState;
+    if (!state || state.leader !== session || session.loggedIn !== true || state.mode === "revoked") {
+      throw fail("leader_required", 403);
+    }
+    if (message.scope != null) {
+      const requested = normalizeScope(message.scope);
+      if (!requested || scopeKey(requested) !== scopeKey(state.scope)) {
+        throw fail("scope_mismatch", 403);
+      }
+    }
+    if (message.baseUrl != null) {
+      const requestedUrl = baseUrlOf(message.baseUrl);
+      if (!requestedUrl || requestedUrl !== state.baseUrl) {
+        throw fail("scope_mismatch", 403);
+      }
+    }
+    const requestId = text(message.requestId);
+    this.revokeScope(state, {
+      reason: text(message.reason) || "local_revoked",
+      ...(requestId ? { replyTo: { session, requestId } } : {}),
+    });
+  }
+
+  withPendingUnregisterLock(operation) {
+    let release;
+    try {
+      release = acquireLock(path.join(this.dir, PENDING_UNREGISTERS_LOCK));
+    } catch (error) {
+      if (error.code === "relay_already_running" || error.code === "invalid_relay_lock") {
+        return false;
+      }
+      throw error;
+    }
+    try {
+      operation();
+      return true;
+    } finally {
+      release();
+    }
+  }
+
+  drainPendingUnregisters() {
+    const candidates = fs.readdirSync(this.dir).sort().filter(name => PENDING_UNREGISTERS_DRAINING.test(name))
+      .map(name => path.join(this.dir, name));
+    let pendingRetry = false;
+    const queueFile = path.join(this.dir, PENDING_UNREGISTERS_FILE);
+    if (fs.existsSync(queueFile)) {
+      this.withPendingUnregisterLock(() => {
+        const stat = fs.lstatSync(queueFile, { throwIfNoEntry: false });
+        if (!stat) return;
+        verifyPrivateStat(stat, 0o600);
+        if (!stat.isFile() || stat.size > PENDING_UNREGISTERS_LIMIT) throw fail("unsafe_private_storage");
+        const drainingFile = path.join(this.dir, `relay-pending-unregisters.${randomUUID()}.draining`);
+        fs.renameSync(queueFile, drainingFile);
+        candidates.push(drainingFile);
+      });
+    }
+    for (const file of candidates) {
+      try {
+        const retry = [];
+        for (const entry of readPendingUnregisters(file)) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+          try {
+            this.executeUnregisterDevice(entry, { requireRunning: false });
+          } catch (error) {
+            if (!INVALID_UNREGISTER_CODES.has(error.code)) retry.push(entry);
+          }
+        }
+        if (retry.length === 0) {
+          fs.rmSync(file, { force: true });
+          continue;
+        }
+        // Keep the draining file until the retry queue commits, including if the host is enqueuing.
+        writePrivate(file, JSON.stringify(retry));
+        const requeued = this.withPendingUnregisterLock(() => {
+          const entries = new Map();
+          for (const entry of [...retry, ...readPendingUnregisters(queueFile)]) {
+            const key = JSON.stringify([entry?.extensionId, entry?.deviceId, entry?.proof, entry?.browserToken]);
+            entries.set(key, entry);
+          }
+          const merged = JSON.stringify([...entries.values()]);
+          if (Buffer.byteLength(merged) > PENDING_UNREGISTERS_LIMIT) throw fail("pending_queue_full");
+          writePrivate(queueFile, merged);
+          fs.rmSync(file, { force: true });
+        });
+        if (!requeued) pendingRetry = true;
+      } catch {
+        pendingRetry = true;
+      }
+    }
+    this.pendingUnregisterRetry = pendingRetry;
+  }
+
+  unregisterDeviceControl(body = {}) {
+    return this.executeUnregisterDevice(body, { requireRunning: true });
+  }
+
+  executeUnregisterDevice(body = {}, { requireRunning = true } = {}) {
+    if (requireRunning) this.assertRunning();
+    if (!this.extensionAllowed(body.extensionId)) throw fail("invalid_extension", 403);
+    const deviceId = text(body.deviceId);
+    if (!DEVICE_ID.test(deviceId)) throw fail("invalid_device_id", 400);
+    const clearVaultIfLast = body.clearVaultIfLast !== false;
+
+    const current = this.store.devices;
+    const session = this.activeByDeviceId.get(deviceId) ?? null;
+    const record = current.credentials[deviceId] ?? null;
+    const pendingMap = this.prunePendingRevocations(current.pendingDeviceRevocations);
+    const pending = pendingMap[deviceId] ?? null;
+
+    if ((session && session.extensionId !== body.extensionId) ||
+        (record && record.extensionId !== body.extensionId) ||
+        (pending && pending.extensionId !== body.extensionId)) {
+      throw fail("forbidden_extension", 403);
+    }
+
+    const expectedSecret = record?.browserToken ?? pending?.browserToken ?? session?.browserToken;
+    if (session || record || pending) {
+      if (!verifyDeviceUnregisterProof(expectedSecret, deviceId, body)) throw fail("device_auth_required", 403);
+    } else {
+      const hasProofInput = (typeof body.proof === "string" && HEX_SHA256.test(body.proof.trim())) ||
+        (typeof body.browserToken === "string" && body.browserToken.trim().length > 0);
+      if (!hasProofInput) throw fail("device_auth_required", 403);
+    }
+
+    if (!session && !record && !pending) {
+      return { ok: true, unregistered: false, alreadyAbsent: true, deviceId, vaultCleared: false, remainingSiblings: 0 };
+    }
+
+    const targetKey = this.credentialScopeKey(deviceId, record);
+    const state = session?.scopeState ?? this.scopes.get(targetKey) ?? null;
+    const nextCredentials = { ...current.credentials };
+    delete nextCredentials[deviceId];
+    delete pendingMap[deviceId];
+
+    const remainingSiblings = state ? this.countRemainingSiblings(state, deviceId) : 0;
+    let vaultsToClear = [];
+    if (clearVaultIfLast && remainingSiblings === 0) {
+      if (state) vaultsToClear = [state];
+      else if (Object.keys(nextCredentials).length === 0) {
+        vaultsToClear = [...this.scopes.values()].filter(scope => scope.members.size === 0);
+      }
+    }
+    // Retain the credential and its verified scope until any last-device vault cleanup has committed.
+    for (const scope of vaultsToClear) {
+      if (!this.deleteScopeVaults(scope, scope.tokenScope?.edition)) throw fail("unregister_vault_unavailable", 503);
+    }
+    this.store.saveDevices({ ...current, credentials: nextCredentials, pendingDeviceRevocations: pendingMap });
+    this.lastScopeByDeviceId.delete(deviceId);
+
+    if (session) {
+      session.upstreamAbort?.abort("device_unregistered");
+      this.cancelPeerRequests(session);
+      if (session.lease) {
+        this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId, reason: "device_unregistered" });
+        session.lease = null;
+      }
+      session.pollAgain = false;
+      session.nextPoll = Infinity;
+      session.generation = (session.generation ?? 0) + 1;
+      this.send(session, MSG.DEVICE_REVOKED, {
+        deviceId,
+        browserId: deviceId,
+        relayId: this.discovery.relayId,
+        reason: "device_unregistered",
+      });
+      this.activeByDeviceId.delete(deviceId);
+      this.sessions.delete(session);
+      session.scopeState = null;
+      session.loggedIn = false;
+      session.verifiedScope = null;
+      state?.members.delete(session);
+      this.scheduleSessionClose(session, 1000, "device_unregistered");
+    }
+
+    for (const scope of vaultsToClear) {
+      this.handleScopeBecameEmpty(scope, { remainingSiblings: 0, vaultAlreadyCleared: true });
+    }
+    if (state?.members.size > 0) {
+      this.elect(state);
+      this.broadcastStatus(state);
+    } else if (state && !vaultsToClear.includes(state)) {
+      this.handleScopeBecameEmpty(state, { clearVaultIfNoSiblings: false });
+    }
+
+    return { ok: true, unregistered: true, deviceId, vaultCleared: vaultsToClear.length > 0, remainingSiblings };
+  }
+
+  revokeLocalControl(body = {}) {
+    this.assertRunning();
+    const deviceId = text(body.deviceId);
+    const record = DEVICE_ID.test(deviceId) ? this.store.devices.credentials[deviceId] : null;
+    if (!record || !this.extensionAllowed(body.extensionId) || record.extensionId !== body.extensionId ||
+        !verifyDeviceRevokeProof(record.browserToken, deviceId, body)) {
+      throw fail("device_auth_required", 403);
+    }
+
+    const session = this.activeByDeviceId.get(deviceId);
+    const targetKey = session?.scopeState ? scopeStateKey(session.scopeState) : this.credentialScopeKey(deviceId, record);
+    let binding = null;
+    if (body.scope != null || body.baseUrl != null) {
+      binding = enrollment(body);
+      if (scopeStateKey(binding) !== targetKey) throw fail("leader_required", 403);
+    }
+
+    const reason = text(body.reason) || "local_revoked";
+    let state = targetKey ? this.scopes.get(targetKey) : null;
+    const isLeader = state && session && state.leader === session && session.loggedIn === true &&
+      session.verifiedScope && session.ws.readyState === 1 && !session.closing;
+    if (targetKey && !isLeader && this.hasHealthySiblingCredentials(targetKey, deviceId)) {
+      throw fail("leader_required", 403);
+    }
+    if (!state && targetKey) {
+      binding ??= record.scope && record.baseUrl ? record : Object.values(this.store.devices.grants)
+        .find(grant => grant?.scope && grant?.baseUrl && scopeStateKey(grant) === targetKey);
+      if (binding) state = this.scopeFor(binding);
+    }
+    if (state) {
+      this.revokeScope(state, { reason });
+      return { ok: true, revoked: true, vaultCleared: !state.staleVaultPending };
+    }
+    const result = this.revokeDevice({ deviceId, reason });
+    return { ok: true, revoked: result.revoked, vaultCleared: result.vaultCleared ?? false };
+  }
+
+  async upstream(state, operation, body, taskId, {
+    expectedEdition = null, session = null, reqEpoch = null, reqEdition = null, deferSelfDemote = false,
+  } = {}) {
     const revoked = () => ({ status: 403, body: { ok: false, code: "relay_revoked" } });
     const leaseMismatch = () => ({ status: 403, body: { ok: false, code: "invalid_task_lease" } });
     if (state.mode === "revoked") return revoked();
+    const isFlowOp = FLOW_OPERATIONS.has(operation);
+    const capturedEpoch = reqEpoch ?? state.editionEpoch;
+    const capturedEdition = reqEdition ?? state.scope?.edition ?? null;
+    const guardFlowResponse = (res) => {
+      if (!isFlowOp || !res) return res;
+      if (isDeviceRevokedResponse(res.status, res.body) ||
+          isRelayRevokedResponse(res.status, res.body, { isRelayEndpoint: false })) return res;
+      const editionUnavailable = state.editionEpoch !== capturedEpoch || state.editionProbes.size > 0;
+      if (res.body?.code === "edition_changed" || (res.body?.code === "leader_unavailable" && editionUnavailable)) {
+        return staleEditionReply();
+      }
+      const is2xx = Number.isInteger(res.status) && res.status >= 200 && res.status < 300;
+      if (!is2xx) return res;
+      const verifiedEdition = res.verifiedScope?.edition ?? null;
+      if (res.staleEdition === true ||
+          state.editionEpoch !== capturedEpoch ||
+          (capturedEdition != null && state.scope?.edition !== capturedEdition) ||
+          (verifiedEdition != null && capturedEdition != null && verifiedEdition !== capturedEdition)) {
+        return staleEditionReply();
+      }
+      return res;
+    };
     const token = state.token;
     if (state.mode === "relay_token" && token) {
       const tokenScope = state.tokenScope ?? state.scope;
       if (expectedEdition && tokenScope?.edition !== expectedEdition) return leaseMismatch();
-      const route = operation === "report" ? RELAY_ROUTES.report(taskId) : RELAY_ROUTES[operation];
-      const response = await this.directRequest(state, route, token, body);
+      const route = operation === "report"
+        ? RELAY_ROUTES.report(taskId)
+        : (RELAY_ROUTES[operation] ?? (FLOW_OPERATIONS.has(operation) ? `/api/pagelens/relays/flows/${operation}` : ""));
+      const response = await this.directRequest(state, route, token, body, { session });
       if (state.mode === "revoked") return revoked();
-      if (state.token === token && relayUnauthorized(response.status, response.body)) {
-        this.revokeScope(state);
+      if (state.token === token && isRelayRevokedResponse(response.status, response.body, { isRelayEndpoint: false })) {
+        const codes = errorCodesOf(response.body);
+        const reason = codes.has("relay_unauthorized") ? "relay_unauthorized"
+          : codes.has("invalid_relay_token") ? "invalid_relay_token"
+          : "relay_revoked";
+        this.revokeScope(state, { reason });
         return revoked();
       }
-      if (state.token !== token || !response.gatewayRejected) {
+      if (isDeviceRevokedResponse(response.status, response.body, { isDeviceEndpoint: true })) {
         return { ...response, verifiedScope: tokenScope };
+      }
+      if (state.token !== token || !response.gatewayRejected) {
+        return guardFlowResponse({ ...response, verifiedScope: tokenScope });
       }
       this.fallback(state, token);
     }
@@ -1411,9 +2621,12 @@ class RelayDaemon {
       if (expectedEdition && first.verifiedScope?.edition && first.verifiedScope.edition !== expectedEdition) {
         return leaseMismatch();
       }
-      const response = await this.proxyRequest(state, first, request, { expectedEdition });
+      const response = await this.proxyRequest(state, first, request, { expectedEdition, editionAware: isFlowOp });
       if (state.mode === "revoked") return revoked();
-      if (response && !authRejected(response.status, response.body)) return response;
+      if (response && !isLeaderSessionAuthError(response.status, response.body)) return guardFlowResponse(response);
+      if (deferSelfDemote && response && session && first === session && !first.pairBinding && first.scopeState === state) {
+        return { ...guardFlowResponse(response), demoteSelfOnReply: true };
+      }
       if (response && first.scopeState === state) {
         this.attachScope(first, first.pairBinding ? state : null, false);
       }
@@ -1421,50 +2634,85 @@ class RelayDaemon {
         if (expectedEdition && state.leader.verifiedScope?.edition && state.leader.verifiedScope.edition !== expectedEdition) {
           return leaseMismatch();
         }
-        const retried = await this.proxyRequest(state, state.leader, request, { expectedEdition });
+        const retried = await this.proxyRequest(state, state.leader, request, { expectedEdition, editionAware: isFlowOp });
         if (state.mode === "revoked") return revoked();
-        if (retried) return retried;
+        if (retried) return guardFlowResponse(retried);
       }
-      if (response) return response;
+      if (response) return guardFlowResponse(response);
     }
+    if (isFlowOp && (state.editionEpoch !== capturedEpoch || state.editionProbes.size > 0)) return staleEditionReply();
     return { status: 503, body: { ok: false, code: "leader_unavailable" } };
   }
 
-  async directRequest(state, route, token, body) {
+  async directRequest(state, route, token, body, { session = null } = {}) {
     const headers = { accept: "application/json", "content-type": RELAY_CONTENT_TYPE };
     if (this.bearerOnly) {
       headers.authorization = `Bearer ${token}`;
       headers["content-type"] = "application/json";
     }
+    const signals = [this.shutdown.signal, AbortSignal.timeout(this.upstreamTimeoutMs)];
+    if (state?.upstreamAbort?.signal) signals.push(state.upstreamAbort.signal);
+    if (session?.upstreamAbort?.signal) signals.push(session.upstreamAbort.signal);
     try {
       const response = await this.fetch(state.baseUrl + route, {
         method: "POST", redirect: "manual", credentials: "omit", cache: "no-store", headers,
         body: this.bearerOnly ? JSON.stringify(body) : encodeRelayFrame(token, body),
-        signal: AbortSignal.any([this.shutdown.signal, AbortSignal.timeout(this.upstreamTimeoutMs)]),
+        signal: AbortSignal.any(signals),
       });
-      const json = await readSized(response.body, MAX_FRAME_BYTES)
-        .then(parseObject).then(cookieFree).catch(() => null);
+      let json = null;
+      try {
+        json = cookieFree(parseObject(await readSized(response.body, MAX_FRAME_BYTES)));
+      } catch {
+        void response?.body?.cancel?.().catch(() => {});
+      }
+      if (this.shutdown.signal.aborted || state?.upstreamAbort?.signal?.aborted || session?.upstreamAbort?.signal?.aborted) {
+        return { status: 502, body: { ok: false, code: "upstream_unavailable" }, gatewayRejected: false };
+      }
       return {
         status: response.status,
         body: json ?? { ok: false, code: "invalid_upstream_response" },
         retryAfter: response.headers.get("retry-after"),
-        gatewayRejected: gatewayRejected(response.status, json),
+        gatewayRejected: gatewayRejected(response.status, json, { isRelayEndpoint: false }),
       };
     } catch {
       return { status: 502, body: { ok: false, code: "upstream_unavailable" } };
     }
   }
 
-  async proxyRequest(state, leader, request, { expectedEdition = null } = {}) {
+  async proxyRequest(state, leader, request, { expectedEdition = null, editionAware = false } = {}) {
     if (!leader.loggedIn || leader.scopeState !== state) return null;
     if (expectedEdition && leader.verifiedScope?.edition && leader.verifiedScope.edition !== expectedEdition) {
       return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
     }
     const requestEpoch = state.editionEpoch;
     const requestLeaderEpoch = leader.scopeEpoch ?? 0;
-    const reply = await this.requestPeer(leader, state, MSG.UPSTREAM_FETCH, MSG.UPSTREAM_RESPONSE, request);
-    if (!reply || leader.scopeState !== state || !leader.loggedIn) return null;
+    const deviceId = request.body.deviceId;
+    const proxyTarget = DEVICE_ID.test(deviceId)
+      ? { deviceId, browserId: this.activeByDeviceId.get(deviceId)?.browserId ?? deviceId } : null;
+    const reply = await this.requestPeer(leader, state, MSG.UPSTREAM_FETCH, MSG.UPSTREAM_RESPONSE, request, { editionAware, proxyTarget });
+    if (reply === EDITION_CHANGED) return staleEditionReply();
+    if (!reply) return null;
+    const status = Number(reply.status);
+    if (!Number.isInteger(status) || status < 200 || status > 599) return null;
+    const body = object(reply.body);
+    const retryAfter = text(reply.retryAfter) || null;
     const verified = normalizeScope(reply.verifiedScope);
+    if (isDeviceRevokedResponse(status, body) || isRelayRevokedResponse(status, body, { isRelayEndpoint: false })) {
+      return { status, body, retryAfter, verifiedScope: verified };
+    }
+    if (leader.scopeState !== state || !leader.loggedIn) return null;
+    if (reply.verifiedScope == null) {
+      if (status >= 300) {
+        return {
+          status,
+          body,
+          retryAfter,
+          verifiedScope: null,
+          staleEdition: false,
+        };
+      }
+      return { status: 403, body: { ok: false, code: "proxy_scope_mismatch" } };
+    }
     if (!verified || scopeKey(verified) !== scopeKey(state.scope)) {
       return { status: 403, body: { ok: false, code: "proxy_scope_mismatch" } };
     }
@@ -1488,12 +2736,10 @@ class RelayDaemon {
       leader.verifiedScope = verified;
       leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
     }
-    const status = Number(reply.status);
-    if (!Number.isInteger(status) || status < 200 || status > 599) return null;
     return {
       status,
-      body: object(reply.body),
-      retryAfter: text(reply.retryAfter) || null,
+      body,
+      retryAfter,
       verifiedScope: verified,
       staleEdition,
     };
@@ -1517,8 +2763,8 @@ class RelayDaemon {
 
   pollSession(session) {
     const state = session.scopeState;
-    if (this.shutdown.signal.aborted || !state || state.mode === "revoked" || session.polling ||
-        !session.advertised ||
+    if (this.shutdown.signal.aborted || !this.sessions.has(session) || !state || state.mode === "revoked" ||
+        session.polling || !session.advertised ||
         session.ws.readyState !== 1 || (state.mode !== "relay_token" && !state.leader) ||
         (state.mode === "waiting" && state.minting)) return;
     session.polling = true;
@@ -1528,7 +2774,8 @@ class RelayDaemon {
       .catch(() => {})
       .finally(() => {
         session.polling = false;
-        if (session.pollAgain || session.generation !== generation || session.scopeState !== state) {
+        if (this.sessions.has(session) && session.scopeState &&
+            (session.pollAgain || session.generation !== generation || session.scopeState !== state)) {
           session.pollAgain = false;
           session.nextPoll = 0;
           this.pollSession(session);
@@ -1539,9 +2786,17 @@ class RelayDaemon {
   async doPoll(session, state, generation, pollBody) {
     const pollEpoch = state.editionEpoch;
     const pollEdition = state.scope.edition;
-    const response = await this.upstream(state, "poll", pollBody);
+    const response = await this.upstream(state, "poll", pollBody, undefined, { session });
     const responseEdition = response.verifiedScope?.edition || pollEdition;
     if (session.scopeState !== state || session.generation !== generation || this.shutdown.signal.aborted) return;
+    if (isDeviceRevokedResponse(response.status, response.body, { isDeviceEndpoint: true })) {
+      this.revokeDevice({
+        deviceId: session.deviceId,
+        state,
+        reason: deviceRevokedReason(response.body),
+      });
+      return;
+    }
     const validPoll = !response.staleEdition
       && responseEdition === state.scope.edition
       && (
@@ -1558,7 +2813,7 @@ class RelayDaemon {
       if (staleTaskId && staleLease && responseEdition === state.scope.edition && state.mode !== "revoked") {
         await this.upstream(state, "report", {
           deviceId: session.deviceId, leaseToken: staleLease, status: "failed", errorCode: "device_unavailable",
-        }, staleTaskId, { expectedEdition: responseEdition });
+        }, staleTaskId, { expectedEdition: responseEdition, session });
       }
       return;
     }
@@ -1568,12 +2823,22 @@ class RelayDaemon {
     const delayBase = proxy ? this.fallbackPollIntervalMs : this.pollIntervalMs;
     const rawRetry = response.retryAfter;
     const retryAfter = rawRetry == null ? 0 : Number.isFinite(Number(rawRetry)) ? Number(rawRetry) * 1000 : Date.parse(rawRetry) - this.now();
+    const retryAfterMs = Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : 0;
     // Legacy idle polling is minute-scale. The local proxy needs a short cadence without SSE,
-    // but must honor gateway backoff on failed/rate-limited polls.
+    // but must honor gateway backoff and exponentially back off on repeated poll errors.
+    const pollFailed = response.status >= 300 || response.body.ok === false || result.ok === false;
     const delayHint = (!proxy || response.status >= 300) && Number.isFinite(delay) ? Math.min(delay, 600_000) : 0;
-    session.nextPoll = this.now() + Math.max(delayBase, delayHint,
-      Number.isFinite(retryAfter) ? Math.max(0, retryAfter) : 0);
-    if (response.status >= 300 || response.body.ok === false || result.ok === false || state.mode === "revoked") return;
+    if (pollFailed) {
+      session.pollFailures = Math.min((session.pollFailures ?? 0) + 1, 8);
+      const errorBackoff = proxy
+        ? Math.min(LEADER_PROXY_MAX_ERROR_BACKOFF_MS, delayBase * (2 ** session.pollFailures))
+        : delayBase;
+      session.nextPoll = this.now() + Math.max(delayBase, errorBackoff, delayHint, retryAfterMs);
+      return;
+    }
+    session.pollFailures = 0;
+    session.nextPoll = this.now() + Math.max(delayBase, delayHint, retryAfterMs);
+    if (state.mode === "revoked") return;
     if (result.deviceIdConflict === true) {
       this.rebindCloudConflict(session);
       return;
@@ -1597,7 +2862,7 @@ class RelayDaemon {
         await this.upstream(state, "report", {
           deviceId: session.deviceId, leaseToken, status: "failed",
           errorCode: cannotExecute ? "capability_forbidden" : "device_unavailable",
-        }, taskId, { expectedEdition: responseEdition });
+        }, taskId, { expectedEdition: responseEdition, session });
       }
       return;
     }
@@ -1620,18 +2885,29 @@ class RelayDaemon {
     const previous = session.deviceId;
     const current = this.store.devices;
     const record = current.credentials[previous];
-    const credentials = this.rebindCredential(session, record, session.pairBinding);
+    if (!record) return;
+    const knownScopeKey = this.lastScopeByDeviceId.get(previous) ?? record.lastScopeKey
+      ?? (session.scopeState ? scopeStateKey(session.scopeState) : null);
+    const enrollmentInfo = session.pairBinding
+      ?? { nativeBootstrap: record.nativeBootstrap === true, ...(knownScopeKey ? { lastScopeKey: knownScopeKey } : {}) };
+    const next = { ...current, credentials: { ...current.credentials } };
+    const credentials = this.addCredential(next, session.extensionId, enrollmentInfo);
     const proof = this.rebindProof(record.browserToken, credentials.deviceId);
     if (!this.send(session, MSG.IDENTITY_REBIND, { ...this.publicCredentials(credentials), ...proof })) return;
+    delete next.credentials[previous];
+    this.store.saveDevices(next);
     if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
     session.lease = null;
     session.lastCloudRebind = this.now();
     session.deviceId = credentials.deviceId;
+    session.browserToken = credentials.browserToken;
     session.authSeq = credentials.authSeq;
     session.pendingAuthSeq = null;
     session.generation++;
     this.activeByDeviceId.delete(previous);
     this.activeByDeviceId.set(session.deviceId, session);
+    this.lastScopeByDeviceId.delete(previous);
+    if (knownScopeKey) this.lastScopeByDeviceId.set(session.deviceId, knownScopeKey);
     this.cancelPeerRequests(session);
   }
 
@@ -1655,8 +2931,19 @@ class RelayDaemon {
       errorMessage: text(body.errorMessage, 1000) || null,
       deviceName: session.device.deviceName, accountSlot: session.device.accountSlot,
       extensionId: session.extensionId, shellVersion: session.device.shellVersion, browserVendor: session.device.browserVendor,
-    }, taskId, { expectedEdition });
+    }, taskId, { expectedEdition, session });
     if (session.scopeState !== state || session.generation !== generation) return;
+    if (isDeviceRevokedResponse(response.status, response.body, { isDeviceEndpoint: true })) {
+      if (text(message.requestId)) {
+        this.send(session, MSG.UPSTREAM_RESPONSE, { requestId: message.requestId, status: response.status, body: response.body });
+      }
+      this.revokeDevice({
+        deviceId: session.deviceId,
+        state,
+        reason: deviceRevokedReason(response.body),
+      });
+      return;
+    }
     if (state.editionEpoch !== reportEpoch || (expectedEdition && state.scope?.edition && state.scope.edition !== expectedEdition)) {
       if (text(message.requestId)) {
         this.send(session, MSG.UPSTREAM_RESPONSE, {
@@ -1679,19 +2966,55 @@ class RelayDaemon {
     const requestId = text(message.requestId);
     const state = session.scopeState;
     const generation = session.generation;
+    const deviceId = session.deviceId;
     if (!requestId || !state || !FLOW_OPERATIONS.has(message.operation)) throw fail("upstream_operation_forbidden", 403);
+    const reqEpoch = state.editionEpoch;
+    const reqEdition = state.scope?.edition ?? null;
     const { scope, tenantId, userId, identify, edition, headers, ...body } = object(message.body);
     const response = await this.upstream(state, message.operation, {
-      ...body, deviceId: session.deviceId, device_id: session.deviceId,
+      ...body, deviceId, device_id: deviceId,
       accountSlot: session.device.accountSlot, account_slot: session.device.accountSlot,
-    });
-    if (session.scopeState === state && session.generation === generation) {
+    }, undefined, { session, reqEpoch, reqEdition, deferSelfDemote: true });
+    const isDeviceRevoked = isDeviceRevokedResponse(response.status, response.body, { isDeviceEndpoint: true });
+    const isStaleEdition = response.status === 409 && response.body?.code === "stale_edition";
+    const sameSession = session.scopeState === state && session.generation === generation;
+    const editionTransition = (isStaleEdition || isDeviceRevoked) && !session.closing &&
+      this.activeByDeviceId.get(session.deviceId) === session &&
+      (session.scopeState === state || session.authProbe?.switchingFrom === state);
+    if (sameSession || editionTransition) {
+      const is2xx = Number.isInteger(response.status) && response.status >= 200 && response.status < 300;
+      const stale = is2xx && !isDeviceRevoked && (
+        response.staleEdition === true ||
+        state.editionEpoch !== reqEpoch ||
+        (reqEdition != null && state.scope?.edition !== reqEdition) ||
+        (response.verifiedScope?.edition != null && reqEdition != null && response.verifiedScope.edition !== reqEdition)
+      );
+      if (stale) {
+        this.send(session, MSG.UPSTREAM_RESPONSE, {
+          requestId,
+          status: 409,
+          body: { ok: false, code: "stale_edition", retryable: true },
+        });
+        return;
+      }
       this.send(session, MSG.UPSTREAM_RESPONSE, {
         requestId,
         status: response.status,
         body: response.body,
         ...(response.verifiedScope ? { verifiedScope: response.verifiedScope } : {}),
       });
+      if (response.demoteSelfOnReply && session.scopeState === state) {
+        this.attachScope(session, null, false);
+      }
+      if (isDeviceRevoked) {
+        this.revokeDevice({
+          deviceId,
+          state,
+          reason: deviceRevokedReason(response.body),
+        });
+      }
+    } else if (response.demoteSelfOnReply && session.scopeState === state) {
+      this.attachScope(session, null, false);
     }
   }
 }

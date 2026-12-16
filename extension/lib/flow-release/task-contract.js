@@ -18,6 +18,13 @@ export const FLOW_TASK_ROUTES = Object.freeze({
   poll: "/api/pagelens/flows/tasks/poll",
   report: (taskId) => `/api/pagelens/flows/tasks/${encodeURIComponent(String(taskId || ""))}/report`,
   devices: "/api/pagelens/flows/devices",
+  deleteDevice: (deviceId) => `/api/pagelens/devices/${encodeURIComponent(String(deviceId || ""))}`,
+});
+
+export const FLOW_RELEASE_MESSAGES = Object.freeze({
+  REMOVE_DEVICE: "pl.flowTasks.removeDevice",
+  RECONNECT_DEVICE: "pl.flowTasks.reconnectDevice",
+  DEVICE_REVOKED: "pl.flowTasks.deviceRevoked",
 });
 
 export const RELAY_ROUTES = Object.freeze({

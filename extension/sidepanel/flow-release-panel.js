@@ -1,4 +1,5 @@
-import { FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
+import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
+import { FLOW_RELEASE_MESSAGES, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import { getActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { countVisibleRemoteFlows, formatShellUpdateNotice } from "./workflow-catalog.js";
 
@@ -311,6 +312,86 @@ function formatPollerStatus(raw) {
   return `轮询 ${state}${reason ? "（" + reason + "）" : ""} · 浏览器 ${vendor} · 下次 ${next} · 最近任务 ${last}`;
 }
 
+const REVOKED_BANNER_TEXT = "当前设备已被移除或撤销，已清理本地凭据；如需继续使用请点击重新连接。";
+const REVOKED_DEVICE_TEXT = "设备 ID：未分配（已撤销/已清理）";
+const REVOKED_POLLER_TEXT = "设备已撤销，已停止轮询";
+
+function asRevokedState(value) {
+  if (!value || typeof value !== "object" || value.revoked !== true) return null;
+  return value;
+}
+
+function removalSources(result) {
+  const receipt = result?.receipt
+    || result?.serverRemoval?.receipt
+    || result?.revokedState?.serverRemoval?.receipt
+    || null;
+  return [receipt, result, result?.serverRemoval, result?.revokedState?.serverRemoval]
+    .filter(item => item && typeof item === "object");
+}
+
+function removalCount(result, names) {
+  for (const source of removalSources(result)) {
+    for (const name of names) {
+      const value = source[name];
+      if (Array.isArray(value)) return value.length;
+      if (typeof value === "number" && Number.isFinite(value)) return Math.max(0, Math.trunc(value));
+      if (typeof value === "string" && value.trim() && Number.isFinite(Number(value))) {
+        return Math.max(0, Math.trunc(Number(value)));
+      }
+    }
+  }
+  return 0;
+}
+
+function removalOutcome(result) {
+  return String(
+    result?.outcome
+    || result?.serverRemoval?.outcome
+    || result?.revokedState?.serverRemoval?.outcome
+    || "",
+  ).trim();
+}
+
+function remoteRemovedFlag(result) {
+  if (result?.remoteRemoved === false || result?.serverRemoval?.remoteRemoved === false) return false;
+  if (result?.revokedState?.serverRemoval?.remoteRemoved === false) return false;
+  if (result?.remoteRemoved === true || result?.serverRemoval?.remoteRemoved === true) return true;
+  return null;
+}
+
+function formatDaemonCleanupMessage(cleanup) {
+  if (cleanup?.unregistered === true) return "本机中继守护进程已注销该设备。";
+  if (cleanup?.unregistered !== false) return "";
+  if (cleanup.pending !== true) return "本机中继守护进程清理未确认。";
+  if (cleanup.daemonRunning === false) return "本机中继守护进程未运行，已登记待注销队列，将在下次启动时自动清理。";
+  return "本机中继设备已登记待注销队列，将在守护进程下次启动时自动清理。";
+}
+
+function formatRemoveDeviceMessage(result) {
+  const outcome = removalOutcome(result);
+  const daemonNotice = formatDaemonCleanupMessage(result?.daemonCleanup);
+  const credentials = daemonNotice ? "浏览器本地凭据" : "本机凭据";
+  if (outcome === "deleted") {
+    const tokens = removalCount(result, ["revokedTokenCount", "revokedTokens", "tokensRevoked", "revokedTokenIds"]);
+    const tasks = removalCount(result, ["cancelledTaskCount", "canceledTaskCount", "cancelledTasks", "canceledTasks", "tasksCancelled", "tasksCanceled", "cancelledTaskIds"]);
+    const bindings = removalCount(result, ["cleanedBotBindingCount", "clearedBindingCount", "clearedBindings", "bindingsCleared", "bindingIds"]);
+    return `已从服务端移除设备并清理${credentials}（吊销令牌 ${tokens} / 取消任务 ${tasks} / 清理绑定 ${bindings}）。${daemonNotice}`;
+  }
+  if (outcome === "already_absent") {
+    return `服务端已无该设备记录，已清理${credentials}并停止轮询。${daemonNotice}`;
+  }
+  if (remoteRemovedFlag(result) === false) {
+    const reason = clampText(
+      result?.reason || result?.message || result?.error || result?.serverRemoval?.message || "未知原因",
+      80,
+    ) || "未知原因";
+    return `服务端离线或暂无法删除远端记录（${reason}），已停止轮询并彻底清理${credentials}。${daemonNotice}`;
+  }
+  if (daemonNotice && result?.ok !== false) return `已停止轮询并清理${credentials}。${daemonNotice}`;
+  return "";
+}
+
 export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flowTasks, relay, clock } = {}) {
   if (!root || !flowRelease) return;
   const doc = root.ownerDocument || globalThis.document;
@@ -338,6 +419,9 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   const baseInput = root.querySelector("#flow-release-base-url");
   const connectButton = root.querySelector("#btn-flow-release-connect");
   const disconnectButton = root.querySelector("#btn-flow-release-disconnect");
+  const revokedBanner = root.querySelector("[data-flow-release=revoked-banner]");
+  const removeDeviceButton = root.querySelector("#btn-flow-release-remove-device");
+  const reconnectButton = root.querySelector("#btn-flow-release-reconnect");
   const keys = root.querySelector("[data-flow-release=keys]");
   const deviceNameInput = root.querySelector("#flow-release-device-name");
   const industrySelect = root.querySelector("#flow-release-industry-code");
@@ -392,6 +476,74 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   let batchTicketTimer = null;
   let relayToggleInFlight = false;
   let destroyed = false;
+  let lastConfig = null;
+  let lastPollerStatus = null;
+  let storedRevokedState = null;
+
+  function activeRevokedState(current) {
+    return asRevokedState(current?.revokedState) || asRevokedState(storedRevokedState);
+  }
+
+  function isDeviceRevoked(current, poller = lastPollerStatus) {
+    if (activeRevokedState(current)) return true;
+    return Boolean(poller && typeof poller === "object" && poller.state === "revoked");
+  }
+
+  function hasGatewayConfig(current) {
+    return Boolean(String(
+      current?.baseUrl
+      || current?.revokedState?.gatewayBase
+      || storedRevokedState?.gatewayBase
+      || "",
+    ).trim());
+  }
+
+  function isLockedPack(current) {
+    return current?.lockedByPackagedDefaults === true || current?.locked === true;
+  }
+
+  function revokedBannerText(current) {
+    const reason = clampText(activeRevokedState(current)?.reason, 120);
+    if (!reason || reason === "device_revoked" || reason === "DEVICE_REVOKED") return REVOKED_BANNER_TEXT;
+    return `当前设备已被移除或撤销（${reason}），已清理本地凭据；如需继续使用请点击重新连接。`;
+  }
+
+  function applyDeviceLifecycle(current = lastConfig) {
+    const revoked = isDeviceRevoked(current);
+    const enabled = Boolean(current?.enabled);
+    if (revokedBanner) {
+      revokedBanner.hidden = !revoked;
+      if (revoked) text(revokedBanner, revokedBannerText(current));
+    }
+    if (removeDeviceButton) removeDeviceButton.hidden = !(enabled && !revoked);
+    if (reconnectButton) reconnectButton.hidden = !(revoked && (hasGatewayConfig(current) || isLockedPack(current)));
+    if (revoked) {
+      text(device, REVOKED_DEVICE_TEXT);
+      text(pollerLine, REVOKED_POLLER_TEXT);
+    } else if (current) {
+      text(device, `设备 ID：${current.deviceId || "—"}`);
+      if (pollerLine?.textContent === REVOKED_POLLER_TEXT && lastPollerStatus?.state !== "revoked") {
+        text(pollerLine, formatPollerStatus(lastPollerStatus));
+      }
+    }
+  }
+
+  async function loadStoredRevokedState() {
+    try {
+      const storage = getChrome()?.storage?.local;
+      if (typeof storage?.get !== "function") return;
+      const key = FLOW_RELEASE_STORAGE_KEYS.revokedState;
+      const bag = await storage.get(key);
+      if (!bag || typeof bag !== "object") return;
+      if (Object.hasOwn(bag, key)) {
+        storedRevokedState = asRevokedState(bag[key]);
+        return;
+      }
+      if (bag.revoked === true) storedRevokedState = bag;
+    } catch {
+      /* storage is optional in fixtures */
+    }
+  }
 
   function renderUpdateBox(shellUpdate, shellVersion) {
     const notice = formatShellUpdateNotice(shellUpdate, shellVersion || knownVersion);
@@ -756,10 +908,20 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   }
 
   async function refreshPoller() {
-    text(pollerLine, formatPollerStatus(await sendFlowTask("pl.flowTasks.status")));
+    const raw = await sendFlowTask("pl.flowTasks.status");
+    const parsed = unwrapRuntimeMessage(raw);
+    if (parsed && typeof parsed === "object") lastPollerStatus = parsed;
+    if (isDeviceRevoked(lastConfig, lastPollerStatus)) {
+      text(pollerLine, REVOKED_POLLER_TEXT);
+      applyDeviceLifecycle(lastConfig);
+      return;
+    }
+    text(pollerLine, formatPollerStatus(raw));
+    applyDeviceLifecycle(lastConfig);
   }
 
   function renderConnection(current) {
+    lastConfig = current || null;
     const enabled = Boolean(current?.enabled);
     unlocked = current?.lockedByPackagedDefaults !== true;
     knownVersion = current?.shellVersion || knownVersion;
@@ -790,9 +952,11 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
         opsLink.removeAttribute("href");
       }
     }
+    applyDeviceLifecycle(current);
   }
 
   async function showStatus({ keepStatus = false } = {}) {
+    await loadStoredRevokedState();
     const manifestVersion = typeof getChrome()?.runtime?.getManifest === "function"
       ? String(getChrome().runtime.getManifest()?.version || "").trim()
       : "";
@@ -839,7 +1003,15 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   const handleStorageChanged = (changes, areaName) => {
     if (destroyed || areaName !== "local") return;
     if (changes?.[FLOW_TASK_STORAGE_KEYS.status]?.newValue) {
-      text(pollerLine, formatPollerStatus(changes[FLOW_TASK_STORAGE_KEYS.status].newValue));
+      const next = changes[FLOW_TASK_STORAGE_KEYS.status].newValue;
+      const parsed = unwrapRuntimeMessage(next);
+      if (parsed && typeof parsed === "object") lastPollerStatus = parsed;
+      text(pollerLine, isDeviceRevoked(lastConfig, lastPollerStatus) ? REVOKED_POLLER_TEXT : formatPollerStatus(next));
+      applyDeviceLifecycle(lastConfig);
+    }
+    if (changes && Object.hasOwn(changes, FLOW_RELEASE_STORAGE_KEYS.revokedState)) {
+      storedRevokedState = asRevokedState(changes[FLOW_RELEASE_STORAGE_KEYS.revokedState]?.newValue);
+      applyDeviceLifecycle(lastConfig);
     }
     if (!changes || !Object.hasOwn(changes, RELAY_STATUS_STORAGE_KEY)) return;
     const prevConnected = lastRelaySnapshot?.connected === true;
@@ -850,6 +1022,21 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   };
   if (typeof storageEvents?.addListener === "function") {
     storageEvents.addListener(handleStorageChanged);
+  }
+
+  const runtimeEvents = getChrome()?.runtime?.onMessage;
+  const handleRuntimeMessage = (message) => {
+    if (destroyed || message?.type !== FLOW_RELEASE_MESSAGES.DEVICE_REVOKED) return;
+    const incoming = asRevokedState(message.revokedState) || asRevokedState(message);
+    storedRevokedState = incoming || {
+      revoked: true,
+      reason: clampText(message?.reason || message?.error || "", 120) || "device_revoked",
+      gatewayBase: String(message?.gatewayBase || lastConfig?.baseUrl || "").trim(),
+    };
+    applyDeviceLifecycle(lastConfig);
+  };
+  if (typeof runtimeEvents?.addListener === "function") {
+    runtimeEvents.addListener(handleRuntimeMessage);
   }
 
   relayEnabledInput?.addEventListener("change", async () => {
@@ -1141,6 +1328,82 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       pollNowButton.disabled = false;
     }
   });
+  removeDeviceButton?.addEventListener("click", async () => {
+    if (busy) return;
+    if (typeof flowRelease.removeDevice !== "function") return;
+    busy = true;
+    removeDeviceButton.disabled = true;
+    setStatus("正在断开并移除设备…");
+    try {
+      const result = await flowRelease.removeDevice();
+      if (result?.localCleared === false) {
+        setStatus("浏览器设备已更新，未清理当前设备的本地凭据。", "alert");
+        return;
+      }
+      const message = formatRemoveDeviceMessage(result);
+      if (!message) {
+        if (result?.ok === false) {
+          setStatus(result.message || result.error || "移除设备失败", "alert");
+          return;
+        }
+      }
+      const notice = message || "已停止轮询并清理本机凭据。";
+      const tone = remoteRemovedFlag(result) === false || result?.daemonCleanup?.unregistered === false ? "alert" : "ok";
+      const snapshot = asRevokedState(result?.revokedState) || {
+        revoked: true,
+        reason: clampText(result?.reason || result?.error || "", 120) || "device_revoked",
+        gatewayBase: String(result?.gatewayBase || lastConfig?.baseUrl || storedRevokedState?.gatewayBase || "").trim(),
+        ...(result?.serverRemoval ? { serverRemoval: result.serverRemoval } : {}),
+      };
+      storedRevokedState = snapshot;
+      try {
+        if (result?.status) renderConnection(result.status);
+        await refreshAfterChange();
+      } catch {
+        /* view refresh is best-effort after the removal call returns */
+      }
+      if (!isDeviceRevoked(lastConfig, lastPollerStatus)) {
+        storedRevokedState = snapshot;
+        applyDeviceLifecycle(lastConfig);
+      }
+      setStatus(notice, tone);
+    } catch (error) {
+      setStatus(error?.message || "移除设备失败", "alert");
+    } finally {
+      busy = false;
+      removeDeviceButton.disabled = false;
+    }
+  });
+  reconnectButton?.addEventListener("click", async () => {
+    if (busy) return;
+    if (typeof flowRelease.reconnectDevice !== "function") return;
+    busy = true;
+    reconnectButton.disabled = true;
+    setStatus("正在重新连接…");
+    try {
+      const result = await flowRelease.reconnectDevice({ userGesture: true });
+      if (result?.ok === false) {
+        setStatus(result.message || result.error || "重新连接失败", "alert");
+        return;
+      }
+      storedRevokedState = asRevokedState(result?.revokedState);
+      try {
+        if (result?.status) renderConnection(result.status);
+        await refreshAfterChange();
+      } catch {
+        /* catalog sync is best-effort after a new device id is issued */
+      }
+      if (result?.revokedState?.revoked === true) storedRevokedState = result.revokedState;
+      else storedRevokedState = null;
+      applyDeviceLifecycle(lastConfig);
+      setStatus("已生成新设备 ID 并重新连接", "ok");
+    } catch (error) {
+      setStatus(error?.message || "重新连接失败", "alert");
+    } finally {
+      busy = false;
+      reconnectButton.disabled = false;
+    }
+  });
   disconnectButton?.addEventListener("click", async () => {
     if (busy) return;
     if (typeof flowRelease.disconnectGateway !== "function") {
@@ -1177,6 +1440,9 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       doc?.removeEventListener("pagelens-flow-catalog", handleCatalogEvent);
       if (typeof storageEvents?.removeListener === "function") {
         storageEvents.removeListener(handleStorageChanged);
+      }
+      if (typeof runtimeEvents?.removeListener === "function") {
+        runtimeEvents.removeListener(handleRuntimeMessage);
       }
     },
   };

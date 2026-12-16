@@ -30,7 +30,7 @@ const MANAGED_FLOW_IDS = [
   "xhs-lead-discovery", "web-page-collector", "daily-operations",
 ];
 
-function mount(t, { defaults, request, seedDevice = true, permissions, identity, industries } = {}) {
+function mount(t, { defaults, request, deleteDevice, seedDevice = true, initialStorage, permissions, identity, industries } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", error => errors.push(error));
   const dom = new JSDOM(html, {
@@ -60,6 +60,7 @@ function mount(t, { defaults, request, seedDevice = true, permissions, identity,
               } : {}),
               [XHS_LAST_REPORT_KEY]: { leads: [{ userId: "fixture-lead", nickname: "样例用户", tier: "high" }] },
             });
+            if (initialStorage) void storage.local.set(initialStorage);
           },
         },
         permissions: {
@@ -79,6 +80,9 @@ function mount(t, { defaults, request, seedDevice = true, permissions, identity,
             const route = String(url).split("?")[0].split("/").at(-1);
             const body = init?.body ? JSON.parse(init.body) : undefined;
             return request?.(route, body, init);
+          }
+          if (deleteDevice && String(url).startsWith(`${GATEWAY}/api/pagelens/devices/`)) {
+            return deleteDevice(String(url), init);
           }
           if (String(url) === `${GATEWAY}/api/identity/editions`) {
             return industries?.(init);
@@ -101,6 +105,9 @@ function mount(t, { defaults, request, seedDevice = true, permissions, identity,
     catalog: byId("workflow-catalog-dialog"),
     selectPlatform: id => byId("workflow-platform").querySelector(`[data-platform="${id}"]`).click(),
     activateTab: id => document.dispatchEvent(new dom.window.CustomEvent("fixture-activate-tab", { detail: id })),
+    broadcast: message => document.dispatchEvent(new dom.window.CustomEvent("fixture-runtime-message", {
+      detail: { message, respond() {} },
+    })),
     ready: () => document.documentElement.dataset.pagelensWired === "1",
   };
 }

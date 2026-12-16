@@ -26,7 +26,7 @@ import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
 import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flows/daily-operations/runtime.js";
 import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
 import { installFlowTaskPoller } from "./lib/flow-release/task-poller.js";
-import { FLOW_TASK_POLL_ALARM } from "./lib/flow-release/task-contract.js";
+import { FLOW_RELEASE_MESSAGES, FLOW_TASK_POLL_ALARM } from "./lib/flow-release/task-contract.js";
 import { installRelayClient, RELAY_KEEPALIVE_ALARM } from "./lib/relay/client.js";
 
 applyOptionalLocalSettings().catch(() => {});
@@ -113,6 +113,31 @@ chrome.runtime.onStartup.addListener(() => {
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
+let flowDeviceChanges = Promise.resolve();
+
+function coordinateFlowDeviceChange(msg) {
+  const change = flowDeviceChanges.then(async () => {
+    if (msg.coordinatedByFlowTasks === true) return { skipped: true };
+    if (msg.type === FLOW_RELEASE_MESSAGES.REMOVE_DEVICE || msg.type === "pl.relay.unregister") {
+      const state = await flowTasks.removeDevice(msg);
+      const revokedDeviceId = state?.revokedState?.revokedDeviceId || "";
+      if (state?.state === "revoked" && msg.unregister !== false && (!msg.deviceId || msg.deviceId === revokedDeviceId)) {
+        await relayClient.unregisterAndDisconnect?.({
+          deviceId: revokedDeviceId,
+          clearVaultIfLast: msg.clearVaultIfLast !== false,
+        });
+      }
+      return state;
+    }
+
+    return flowTasks.reconnectDevice(msg, {
+      beforePolling: () => relayClient.clearRevokedAndReconnect?.(),
+    });
+  });
+  flowDeviceChanges = change.catch(() => {});
+  return change;
+}
+
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === OPEN_FULL_TAB_MSG) {
     if (!isExtensionPanelSender(_sender)) return false;
@@ -175,9 +200,19 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (!isExtensionPanelSender(_sender)) return false;
     flowTasks.handleMessage(msg)
       .then((value) => {
-        if (msg?.type === "pl.flowTasks.configChanged") relayClient.onConfigChanged().catch(() => {});
+        if (msg?.type === "pl.flowTasks.configChanged" && value?.state !== "revoked") {
+          relayClient.onConfigChanged().catch(() => {});
+        }
         sendResponse({ ok: true, value });
       })
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
+  if (msg?.type === FLOW_RELEASE_MESSAGES.REMOVE_DEVICE || msg?.type === FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE ||
+      (msg?.flowDeviceChange === true && (msg.type === "pl.relay.unregister" || msg.type === "pl.relay.reconnect"))) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    coordinateFlowDeviceChange(msg)
+      .then(value => sendResponse({ ok: true, value }))
       .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }

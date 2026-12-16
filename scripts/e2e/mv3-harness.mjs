@@ -492,7 +492,10 @@ export async function startLocalFixtureServer(pages = DEFAULT_FIXTURE_PAGES) {
       return full;
     },
     async close() {
-      await new Promise((done) => server.close(() => done()));
+      await new Promise((done) => {
+        server.close(() => done());
+        server.closeAllConnections?.();
+      });
     },
   };
 }

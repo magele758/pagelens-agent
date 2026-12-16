@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { JSDOM, VirtualConsole } from "jsdom";
+import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
+import { FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import {
   bindFlowReleasePanel,
   formatRelayRoleLabel,
@@ -61,6 +63,7 @@ function mountPanel(t, {
   flowStatus = {},
   onMessage,
   pollerStatus = { state: "idle", browserVendor: "chrome", nextPollAt: 0, lastTask: null },
+  storedValues = {},
   clock = createFakeClock(),
 } = {}) {
   const jsdomErrors = [];
@@ -96,7 +99,7 @@ function mountPanel(t, {
         set: async (payload) => {
           storageSetCalls.push(payload);
         },
-        get: async () => ({}),
+        get: async (key) => Object.hasOwn(storedValues, key) ? { [key]: storedValues[key] } : {},
       },
       onChanged: {
         addListener: (fn) => storageListeners.add(fn),
@@ -363,6 +366,76 @@ test("renders all relay states, roles, upstream modes, browser counts, and devic
   assert.equal(formatRelayRoleLabel({ connected: true, role: "follower" }), "共享登录从节点");
   assert.equal(formatRelayUpstreamModeLabel({ connected: true, mode: "waiting" }), "等待主浏览器登录");
 });
+
+for (const lockedByPackagedDefaults of [false, true]) {
+  const pack = lockedByPackagedDefaults ? "enterprise locked pack" : "developer mode";
+  test(`${pack} syncs device lifecycle controls with local revocation and poller storage`, async (t) => {
+    const oldDeviceId = "pl-device-001";
+    const revokedState = {
+      revoked: true,
+      reason: "DEVICE_REVOKED",
+      revokedDeviceId: oldDeviceId,
+      gatewayBase: "https://gw.example.com/ai-agent-node",
+    };
+    const revokedKey = FLOW_RELEASE_STORAGE_KEYS.revokedState;
+    const ctx = mountPanel(t, { flowStatus: { lockedByPackagedDefaults, deviceId: oldDeviceId } });
+    await flushMicrotasks();
+
+    const devForm = ctx.q("#flow-release-dev-form");
+    const banner = ctx.q("[data-flow-release=revoked-banner]");
+    const removeButton = ctx.q("#btn-flow-release-remove-device");
+    const reconnectButton = ctx.q("#btn-flow-release-reconnect");
+    const pollerLine = ctx.q("[data-flow-release=poller]");
+    const deviceLine = ctx.q("[data-flow-release=device]");
+    for (const control of [banner, removeButton, reconnectButton]) {
+      assert.equal(devForm.contains(control), false);
+    }
+    assert.equal(devForm.hidden, lockedByPackagedDefaults);
+    assert.equal(banner.hidden, true);
+    assert.equal(removeButton.hidden, false);
+    assert.equal(reconnectButton.hidden, true);
+    assert.match(deviceLine.textContent, new RegExp(oldDeviceId));
+
+    const revokedChange = { [revokedKey]: { newValue: revokedState } };
+    ctx.emitStorageChange(revokedChange, "session");
+    assert.equal(banner.hidden, true);
+    ctx.emitStorageChange(revokedChange);
+    assert.equal(banner.hidden, false);
+    assert.match(banner.textContent, /移除或撤销.*重新连接/);
+    assert.equal(removeButton.hidden, true);
+    assert.equal(reconnectButton.hidden, false);
+    assert.match(deviceLine.textContent, /未分配/);
+    assert.doesNotMatch(deviceLine.textContent, new RegExp(oldDeviceId));
+
+    ctx.emitStorageChange({
+      [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { state: "relay_connected", browserVendor: "chrome" } },
+    });
+    assert.equal(pollerLine.textContent, "设备已撤销，已停止轮询");
+    assert.equal(banner.hidden, false);
+    assert.equal(removeButton.hidden, true);
+    assert.equal(reconnectButton.hidden, false);
+
+    const reopened = mountPanel(t, {
+      flowStatus: { lockedByPackagedDefaults, enabled: false, baseUrl: "", deviceId: "" },
+      storedValues: { [revokedKey]: revokedState },
+    });
+    await flushMicrotasks();
+    assert.equal(reopened.q("#flow-release-dev-form").hidden, lockedByPackagedDefaults);
+    assert.equal(reopened.q("[data-flow-release=revoked-banner]").hidden, false);
+    assert.equal(reopened.q("#btn-flow-release-remove-device").hidden, true);
+    assert.equal(reopened.q("#btn-flow-release-reconnect").hidden, false);
+    assert.match(reopened.q("[data-flow-release=poller]").textContent, /已停止轮询/);
+
+    reopened.emitStorageChange({ [revokedKey]: { oldValue: revokedState } });
+    assert.equal(reopened.q("[data-flow-release=revoked-banner]").hidden, true);
+    assert.equal(reopened.q("#btn-flow-release-remove-device").hidden, true);
+    assert.equal(reopened.q("#btn-flow-release-reconnect").hidden, true);
+    assert.deepEqual(ctx.storageSetCalls, []);
+    assert.deepEqual(reopened.storageSetCalls, []);
+    assert.deepEqual(ctx.jsdomErrors, []);
+    assert.deepEqual(reopened.jsdomErrors, []);
+  });
+}
 
 test("relay switch sends pl.relay.setEnabled, refreshes status, and reverts on error", async (t) => {
   let relayState = {

@@ -4,7 +4,7 @@ import {
   getActiveRemoteCatalogSnapshot,
 } from "../flows/catalog-gate.js";
 import { shortcutsForPage } from "../flows/workflow-context.js";
-import { requireOptionalFeature } from "../lib/optional-permissions.js";
+import { requestTabHostAccess, requireOptionalFeature } from "../lib/optional-permissions.js";
 import { $ } from "./dom.js";
 import { hubPanel } from "./hub-panel.js";
 import { hubDisplayName, isSafeHttpUrl } from "./hub-task-card.js";
@@ -42,8 +42,10 @@ function paintWorkflowShortcuts(tab, hubMatch) {
   if (!root) return;
   const { platform, page, features: pageFeatures } = shortcutsForPage(tab?.url);
   const features = filterShortcutFeatures(pageFeatures, getActiveRemoteCatalogSnapshot());
-  const canIdentify = Number.isInteger(tab?.id) && !tab.url &&
-    chrome.runtime.getManifest?.().optional_permissions?.includes("tabs");
+  const canIdentify = Number.isInteger(tab?.id) && !tab.url && (
+    typeof chrome.permissions?.addHostAccessRequest === "function"
+    || chrome.runtime.getManifest?.().optional_permissions?.includes("tabs")
+  );
   const visible = features.length > 0 || canIdentify || Boolean(hubMatch);
   const baseKey = canIdentify
     ? `${tab.id}:${IDENTIFY_TAB}`
@@ -173,9 +175,21 @@ export function bindWorkflowShortcuts({ getTargetTab, handlers, onTabAccess, fin
     const target = root.dataset.target;
     try {
       if (button.dataset.workflow === IDENTIFY_TAB) {
+        if (typeof chrome.permissions?.addHostAccessRequest === "function") {
+          const tab = await getTargetTab();
+          if (tab?.url) {
+            await onTabAccess({ interactive: true });
+            return;
+          }
+          if (Number.isInteger(tab?.id)) {
+            const guidance = await requestTabHostAccess(tab.id, { interactive: true });
+            if (status) status.textContent = guidance || "";
+          }
+          return;
+        }
         const denied = await requireOptionalFeature("tabs", { userGesture: true });
         if (denied) throw new Error(denied);
-        await onTabAccess();
+        await onTabAccess({ interactive: true });
         return;
       }
       const tab = await getTargetTab();

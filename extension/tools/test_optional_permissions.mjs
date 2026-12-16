@@ -2,8 +2,10 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { JSDOM } from "jsdom";
+import { build, transform } from "esbuild";
+import { JSDOM, VirtualConsole } from "jsdom";
 import { captureTab, chromeCall, inject, runJsInTab } from "../lib/chrome.js";
+import { bindWorkflowShortcuts, renderWorkflowShortcuts } from "../sidepanel/workflow-shortcuts.js";
 import { runJs } from "../lib/agent/page-fns.js";
 import { acquireCookiesApi } from "../lib/agent/cookie-tools.js";
 import { TEMU_LOGIN_ACCESS } from "../integrations/cross-border/temu-login-permission.js";
@@ -1053,6 +1055,573 @@ function fakeApi(contains) {
   assert.equal(allowed.ok, true);
   assert.equal(requests.length, 0, "granted history is not requested again");
   resetPermissionPrompter();
+}
+
+const TOOLBAR_SITE_GUIDANCE = "无法读取当前标签地址。请在 Chrome 工具栏允许 PageLens 访问当前网站后重试。";
+const ZHIHU_URL = "https://www.zhihu.com/question/123";
+const ZHIHU_ORIGIN = "https://www.zhihu.com/*";
+const PREAUTHORIZED_PAGES = [
+  ["https://docs.qq.com/doc/xxx", "https://docs.qq.com/*", "腾讯文档正文 DOC_QQ_BODY"],
+  ["https://www.xiaohongshu.com/explore", "https://www.xiaohongshu.com/*", "小红书发现页正文 XHS_EXPLORE_BODY"],
+];
+
+function spyConsoleError() {
+  const errors = [];
+  const original = console.error;
+  console.error = (...args) => {
+    errors.push(args.map((item) => String(item)).join(" "));
+    original(...args);
+  };
+  return {
+    errors,
+    restore() {
+      console.error = original;
+    },
+  };
+}
+
+function mountShortcutDocument() {
+  const dom = new JSDOM(`<!doctype html><body>
+    <section id="workflow-shortcuts" hidden>
+      <span id="workflow-shortcut-site"></span>
+      <div id="workflow-shortcut-items"></div>
+      <p id="workflow-shortcut-status" role="status"></p>
+    </section>
+  </body>`);
+  const previous = globalThis.document;
+  globalThis.document = dom.window.document;
+  return {
+    document: dom.window.document,
+    restore() {
+      if (previous === undefined) delete globalThis.document;
+      else globalThis.document = previous;
+      dom.window.close();
+    },
+  };
+}
+
+async function clickIdentifyTab() {
+  const button = document.querySelector('#workflow-shortcuts [data-workflow="identify-tab"]');
+  assert.ok(button, "missing identify-tab shortcut");
+  const uncaught = [];
+  const onUncaught = (error) => uncaught.push(error);
+  process.on("unhandledRejection", onUncaught);
+  try {
+    button.click();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(uncaught, [], "identify-tab must not reject out of the click handler");
+  } finally {
+    process.off("unhandledRejection", onUncaught);
+  }
+}
+
+{
+  resetPermissionPrompter();
+  const requests = [];
+  const checks = [];
+  const consoleErrors = spyConsoleError();
+  const pages = PREAUTHORIZED_PAGES.map(([url, origin, body], index) => ({
+    id: index + 11,
+    url,
+    origin,
+    body,
+  }));
+  const pageById = new Map(pages.map((page) => [page.id, page]));
+  globalThis.chrome = {
+    permissions: {
+      async contains(query) {
+        checks.push(query);
+        if (query.permissions?.includes("tabs")) return false;
+        const origin = query.origins?.[0];
+        return manifest.host_permissions.includes(origin);
+      },
+      async request(query) {
+        requests.push(query);
+        return false;
+      },
+    },
+    tabs: {
+      async get(id) {
+        const page = pageById.get(id);
+        return { id, active: false, url: page.url };
+      },
+    },
+    scripting: {
+      async executeScript({ target }) {
+        return [{ result: pageById.get(target.tabId).body }];
+      },
+    },
+  };
+  try {
+    for (const page of pages) {
+      assert.equal(manifest.host_permissions.includes(page.origin), true, page.origin);
+      assert.equal(await inject(page.id, () => document.body.innerText, [], { interactive: false }), page.body, page.url);
+    }
+    assert.deepEqual(requests, [], "preauthorized hosts do not call permissions.request");
+    assert.equal(checks.some((query) => query.permissions?.includes("tabs")), false, "preauthorized reads do not ask for tabs");
+    assert.deepEqual(checks, pages.map((page) => ({ origins: [page.origin] })));
+    assert.deepEqual(consoleErrors.errors, []);
+  } finally {
+    consoleErrors.restore();
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  resetPermissionPrompter();
+  const requests = [];
+  let scripts = 0;
+  const consoleErrors = spyConsoleError();
+  globalThis.chrome = {
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request(query) {
+        requests.push(query);
+        return false;
+      },
+    },
+    tabs: {
+      async get() {
+        return { id: 41, active: false, url: ZHIHU_URL };
+      },
+    },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        return [{ result: "must-not-read" }];
+      },
+    },
+  };
+  const uncaught = [];
+  const onUncaught = (error) => uncaught.push(error);
+  process.on("unhandledRejection", onUncaught);
+  try {
+    await assert.rejects(inject(41, () => document.body.innerText), (err) => {
+      assert.equal(err.code, "PAGE_ACCESS_DENIED");
+      assert.match(err.message, /^未授予权限。/);
+      assert.match(err.message, /www\.zhihu\.com/);
+      return true;
+    });
+    assert.equal(scripts, 0, "denied zhihu host access does not inject");
+    assert.deepEqual(requests, [], "a declined site prompt does not leave a Chrome permission request");
+    assert.equal(requests.some((query) => query.permissions?.includes("tabs")), false);
+    assert.deepEqual(uncaught, []);
+    assert.deepEqual(consoleErrors.errors, []);
+  } finally {
+    process.off("unhandledRejection", onUncaught);
+    consoleErrors.restore();
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  resetPermissionPrompter();
+  const requests = [];
+  const checks = [];
+  const consoleErrors = spyConsoleError();
+  const body = "知乎问题正文 ZHIHU_GRANTED_BODY";
+  globalThis.chrome = {
+    permissions: {
+      async contains(query) {
+        checks.push(query);
+        if (query.permissions?.includes("tabs")) return false;
+        return query.origins?.[0] === ZHIHU_ORIGIN;
+      },
+      async request(query) {
+        requests.push(query);
+        return false;
+      },
+    },
+    tabs: {
+      async get() {
+        return { id: 42, active: false, url: ZHIHU_URL };
+      },
+    },
+    scripting: {
+      async executeScript() {
+        return [{ result: body }];
+      },
+    },
+  };
+  try {
+    assert.equal(manifest.host_permissions.includes(ZHIHU_ORIGIN), false);
+    assert.equal(await inject(42, () => document.body.innerText, [], { interactive: false }), body);
+    assert.deepEqual(requests, [], "a single-site zhihu grant does not call permissions.request");
+    assert.equal(checks.some((query) => query.permissions?.includes("tabs")), false);
+    assert.deepEqual(checks, [{ origins: [ZHIHU_ORIGIN] }]);
+    assert.deepEqual(consoleErrors.errors, []);
+  } finally {
+    consoleErrors.restore();
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  resetPermissionPrompter();
+  const hostRequests = [];
+  const permissionRequests = [];
+  const tabAccess = [];
+  const shortcuts = mountShortcutDocument();
+  globalThis.chrome = {
+    runtime: {
+      getManifest: () => ({ optional_permissions: ["tabs"] }),
+    },
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request(query) {
+        permissionRequests.push(query);
+        return false;
+      },
+      async addHostAccessRequest(request) {
+        hostRequests.push(request);
+      },
+    },
+  };
+  try {
+    const tab = { id: 43 };
+    bindWorkflowShortcuts({
+      getTargetTab: async () => tab,
+      handlers: {},
+      onTabAccess: async (options) => tabAccess.push(options),
+    });
+    renderWorkflowShortcuts(tab, { skipHubLookup: true });
+    await clickIdentifyTab();
+    assert.deepEqual(hostRequests, [{ tabId: 43 }], "identify-tab asks Chrome for this tab only");
+    assert.equal(document.getElementById("workflow-shortcut-status").textContent, TOOLBAR_SITE_GUIDANCE);
+    assert.deepEqual(permissionRequests, [], "toolbar site access must not request the tabs permission");
+    assert.deepEqual(tabAccess, []);
+  } finally {
+    shortcuts.restore();
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  resetPermissionPrompter();
+  const permissionRequests = [];
+  const tabAccess = [];
+  const shortcuts = mountShortcutDocument();
+  globalThis.chrome = {
+    runtime: {
+      getManifest: () => ({ optional_permissions: ["tabs"] }),
+    },
+    permissions: {
+      async contains() {
+        return false;
+      },
+      async request(query) {
+        permissionRequests.push(query);
+        return false;
+      },
+    },
+  };
+  try {
+    const tab = { id: 44 };
+    bindWorkflowShortcuts({
+      getTargetTab: async () => tab,
+      handlers: {},
+      onTabAccess: async (options) => tabAccess.push(options),
+    });
+    renderWorkflowShortcuts(tab, { skipHubLookup: true });
+    await clickIdentifyTab();
+    assert.deepEqual(permissionRequests, [{ permissions: ["tabs"] }]);
+    assert.equal(
+      document.getElementById("workflow-shortcut-status").textContent,
+      "未授予权限。需要读取标签的网址和标题，才能知道要操作哪个页面。",
+    );
+    assert.match(document.getElementById("workflow-shortcut-status").textContent, /未授予权限/);
+    assert.deepEqual(tabAccess, []);
+  } finally {
+    shortcuts.restore();
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+async function inlineSidepanelStyles(document) {
+  const links = [...document.querySelectorAll('link[rel~="stylesheet"][href]')];
+  for (const link of links) {
+    const href = link.getAttribute("href");
+    const file = resolve(root, "extension/sidepanel", href);
+    let raw = "";
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      link.remove();
+      continue;
+    }
+    const { code } = await transform(raw, { loader: "css", target: "chrome100" });
+    const style = document.createElement("style");
+    style.textContent = code
+      .replace(/@font-face\s*\{[^}]*\}/gi, "")
+      .replace(/url\(\s*(['"]?)(?!data:|https?:|#|blob:)[^)'"]*\1\s*\)/gi, "none");
+    link.replaceWith(style);
+  }
+}
+
+async function bundleSidepanelIife(specifier) {
+  const sidepanelDir = resolve(root, "extension/sidepanel");
+  const bundled = await build({
+    stdin: {
+      resolveDir: sidepanelDir,
+      contents: `import '${specifier}';`,
+    },
+    define: { "import.meta.url": "location.href" },
+    external: ["../vendor/pdfjs/pdf.min.mjs"],
+    bundle: true,
+    write: false,
+    format: "iife",
+    platform: "browser",
+    target: "es2022",
+    logLevel: "silent",
+  });
+  return bundled.outputFiles[0].text;
+}
+
+function permissionListenerSet(uncaught) {
+  const listeners = new Set();
+  return {
+    addListener(fn) {
+      if (typeof fn === "function") listeners.add(fn);
+    },
+    removeListener(fn) {
+      listeners.delete(fn);
+    },
+    hasListeners() {
+      return listeners.size > 0;
+    },
+    emit(info) {
+      for (const fn of [...listeners]) {
+        try {
+          const result = fn(info);
+          if (result && typeof result.then === "function") result.catch((err) => uncaught.push(err?.stack || String(err)));
+        } catch (err) {
+          uncaught.push(err?.stack || String(err));
+        }
+      }
+    },
+  };
+}
+
+async function untilDom(check, label, timeoutMs = 8000) {
+  const started = Date.now();
+  let last = "";
+  while (Date.now() - started < timeoutMs) {
+    last = await check();
+    if (last) return last;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.fail(`${label}${last ? `: ${last}` : ""}`);
+}
+
+{
+  // Drive production sidepanel/app.js, not a hand-bound shortcut stub.
+  // A stripped Zhihu tab plus toolbar grant/revoke must round-trip through the
+  // listeners app.js registers on chrome.permissions.
+  resetPermissionPrompter();
+  const uncaught = [];
+  const onRejection = (reason) => uncaught.push(reason?.stack || reason?.message || String(reason));
+  process.on("unhandledRejection", onRejection);
+  const ZHIHU_BODY = "知乎问题正文 ZHIHU_PAGE_BODY";
+  const TAB_ID = 77;
+  let hostGranted = false;
+  let scriptReads = 0;
+  const permissionRequests = [];
+  const hostRequests = [];
+  const onAdded = permissionListenerSet(uncaught);
+  const onRemoved = permissionListenerSet(uncaught);
+  const jsdomErrors = [];
+  const consoleLines = [];
+  const virtualConsole = new VirtualConsole();
+  for (const level of ["log", "info", "warn", "error"]) {
+    virtualConsole.on(level, (...args) => {
+      consoleLines.push(`${level}: ${args.map((item) => item?.stack || String(item)).join(" ")}`);
+    });
+  }
+  virtualConsole.on("jsdomError", (err) => {
+    const message = err?.message || String(err);
+    if (/not implemented|Could not load link|loading CSS/i.test(message)) return;
+    jsdomErrors.push(message);
+  });
+  let dom;
+  try {
+    const [hostBundle, appBundle] = await Promise.all([
+      bundleSidepanelIife("../../scripts/bombadil/host-fixture.js"),
+      bundleSidepanelIife("./app.js"),
+    ]);
+    const html = readFileSync(resolve(root, "extension/sidepanel/index.html"), "utf8");
+    const shell = new JSDOM(html);
+    await inlineSidepanelStyles(shell.window.document);
+    for (const node of shell.window.document.querySelectorAll("script, link")) node.remove();
+    const hostScript = shell.window.document.createElement("script");
+    hostScript.textContent = hostBundle;
+    shell.window.document.body.append(hostScript);
+    dom = new JSDOM(shell.serialize(), {
+      url: "https://fixture.invalid/sidepanel/index.html",
+      pretendToBeVisual: true,
+      runScripts: "dangerously",
+      virtualConsole,
+      beforeParse(browser) {
+        Object.assign(browser, {
+          TextEncoder,
+          TextDecoder,
+          structuredClone,
+          ReadableStream,
+          Response,
+        });
+        browser.navigator.locks = {
+          request: async (_name, options, fn) => (fn || options)({ name: "lock" }),
+        };
+        browser.HTMLElement.prototype.scrollIntoView = () => {};
+        browser.HTMLDialogElement.prototype.showModal = function showModal() {
+          this.open = true;
+        };
+        browser.HTMLDialogElement.prototype.close = function closeDialog() {
+          this.open = false;
+          this.dispatchEvent(new browser.Event("close"));
+        };
+      },
+    });
+    shell.window.close();
+    const { window } = dom;
+    const { document, chrome } = window;
+    window.addEventListener("error", (event) => {
+      uncaught.push(event.error?.stack || event.message || "window error");
+    });
+    window.addEventListener("unhandledrejection", (event) => {
+      uncaught.push(event.reason?.stack || event.reason?.message || String(event.reason));
+    });
+
+    function zhihuTab() {
+      const tab = { id: TAB_ID, windowId: 1, active: true, status: "complete" };
+      if (hostGranted) {
+        tab.url = ZHIHU_URL;
+        tab.title = "知乎问题";
+      }
+      return tab;
+    }
+
+    const originalGet = chrome.tabs.get.bind(chrome.tabs);
+    chrome.tabs.get = async (id) => (id === TAB_ID ? zhihuTab() : originalGet(id));
+    chrome.tabs.query = async () => [zhihuTab()];
+    chrome.permissions = {
+      async contains(query) {
+        if (query?.permissions?.includes("tabs")) return false;
+        if (query?.origins?.[0] === ZHIHU_ORIGIN) return hostGranted;
+        return false;
+      },
+      async request(query) {
+        permissionRequests.push({
+          permissions: query?.permissions ? [...query.permissions] : undefined,
+          origins: query?.origins ? [...query.origins] : undefined,
+        });
+        return false;
+      },
+      async addHostAccessRequest(request) {
+        hostRequests.push({
+          tabId: request?.tabId,
+          ...(request?.pattern ? { pattern: String(request.pattern) } : {}),
+        });
+      },
+      async getAll() {
+        return { permissions: [], origins: hostGranted ? [ZHIHU_ORIGIN] : [] };
+      },
+      onAdded,
+      onRemoved,
+    };
+    chrome.scripting.executeScript = async () => {
+      scriptReads += 1;
+      if (!hostGranted) {
+        throw new Error("Cannot access contents of the page. Extension manifest must request permission to access the respective host.");
+      }
+      return [{
+        frameId: 0,
+        result: {
+          text: ZHIHU_BODY,
+          title: "知乎问题",
+          url: ZHIHU_URL,
+          hostname: "www.zhihu.com",
+          quotes: [],
+          kind: "generic",
+        },
+      }];
+    };
+
+    const appScript = document.createElement("script");
+    appScript.textContent = appBundle;
+    document.body.append(appScript);
+
+    await untilDom(
+      () => document.documentElement.dataset.pagelensWired === "1",
+      `production sidebar did not wire (${document.getElementById("model-line")?.textContent || "no model line"})`,
+    );
+    assert.equal(
+      onAdded.hasListeners(),
+      true,
+      `app.js must register permissions.onAdded\n${document.getElementById("model-line")?.textContent || ""}\n${consoleLines.slice(-12).join("\n")}`,
+    );
+    assert.equal(onRemoved.hasListeners(), true, "app.js must register permissions.onRemoved");
+
+    const identify = await untilDom(
+      () => document.querySelector("#workflow-shortcuts [data-workflow='identify-tab']"),
+      "identify-tab was not rendered for a stripped zhihu tab",
+    );
+    assert.equal(scriptReads, 0, "stripped zhihu tab must not be read before a grant");
+    identify.click();
+    await untilDom(
+      () => document.getElementById("workflow-shortcut-status")?.textContent === TOOLBAR_SITE_GUIDANCE,
+      `toolbar guidance missing: ${document.getElementById("workflow-shortcut-status")?.textContent || ""}`,
+    );
+    assert.deepEqual(hostRequests, [{ tabId: TAB_ID }], "identify-tab asks Chrome for this tab only");
+    assert.equal(scriptReads, 0, "toolbar request must not read the page");
+    assert.equal(
+      permissionRequests.some((query) => query?.permissions?.includes("tabs")),
+      false,
+      "identify-tab must not request the tabs permission",
+    );
+
+    hostGranted = true;
+    onAdded.emit({ origins: [ZHIHU_ORIGIN] });
+    const grantedNote = await untilDom(() => {
+      const note = document.getElementById("compose-note")?.textContent || "";
+      const hidden = !document.querySelector("#workflow-shortcuts [data-workflow='identify-tab']");
+      return hidden && note.includes("zhihu.com") && note.includes(`${ZHIHU_BODY.length} 字`) ? note : "";
+    }, "onAdded did not refresh the granted zhihu page into the context chip");
+    assert.match(grantedNote, new RegExp(`${ZHIHU_BODY.length}\\s*字`));
+    assert.ok(scriptReads >= 1, "onAdded refresh must read the zhihu page");
+    assert.equal(document.body.textContent.includes(ZHIHU_BODY), false, "raw page body stays out of the sidebar");
+
+    const readsAfterGrant = scriptReads;
+    hostGranted = false;
+    onRemoved.emit({ origins: [ZHIHU_ORIGIN] });
+    await untilDom(() => {
+      const button = document.querySelector("#workflow-shortcuts [data-workflow='identify-tab']");
+      const note = document.getElementById("compose-note")?.textContent || "";
+      return button && !note.includes(`${ZHIHU_BODY.length} 字`) ? note || "cleared" : "";
+    }, "onRemoved did not clear the page pack and restore identify-tab");
+    assert.equal(document.body.textContent.includes(ZHIHU_BODY), false);
+    assert.equal(scriptReads, readsAfterGrant, "revocation must not inject into the page");
+    assert.equal(
+      permissionRequests.some((query) => query?.permissions?.includes("tabs")),
+      false,
+      "grant and revoke must not request the tabs permission",
+    );
+    assert.deepEqual((await chrome.permissions.getAll()).permissions, []);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.deepEqual(uncaught, [], "permission round-trip left an uncaught exception");
+    assert.deepEqual(jsdomErrors, []);
+  } finally {
+    process.off("unhandledRejection", onRejection);
+    dom?.window.close();
+  }
 }
 
 console.log("PASS optional permissions");

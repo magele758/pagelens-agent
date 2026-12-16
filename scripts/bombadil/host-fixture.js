@@ -157,6 +157,20 @@ if (isMarketplaceScenario) {
   });
 }
 const event = { addListener() {}, removeListener() {} };
+function permissionListenerSet() {
+  const listeners = new Set();
+  return {
+    addListener(fn) {
+      if (typeof fn === 'function') listeners.add(fn);
+    },
+    removeListener(fn) {
+      listeners.delete(fn);
+    },
+    hasListeners() {
+      return listeners.size > 0;
+    },
+  };
+}
 const runtimeListeners = new Set();
 const tabUpdatedListeners = new Set();
 document.addEventListener('fixture-runtime-message', ({ detail }) => {
@@ -248,6 +262,10 @@ Object.assign(globalThis.chrome ??= {}, {
       syncFixtureDataset();
       return true;
     },
+    // Production sidepanel/app.js registers these during boot. Do not emit them
+    // from request(); tabAddressGranted stays the only grant signal for Temu.
+    onAdded: permissionListenerSet(),
+    onRemoved: permissionListenerSet(),
   },
   scripting: { executeScript: async ({ target, func, args }) => {
     const source = tabs.find(t => t.id === target.tabId) || disposableTabs.get(target.tabId);

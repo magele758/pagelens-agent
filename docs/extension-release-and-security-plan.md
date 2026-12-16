@@ -48,6 +48,8 @@
 
 **activeTab 优先。** 注入前先静默检查持久主机权限。若未授予，且当前标签 `tab.active === true`、未持有全局 `tabs`、但 `chrome.tabs.get` 已返回非空 `tab.url`，则先直接 `scripting.executeScript`：成功即视为本轮 `activeTab` 临时访问，不再弹出重复的站点授权。仅当注入因缺少主机权限被拒绝时，才回落交互申请并返回 `PAGE_ACCESS_DENIED`。已持有 `tabs` 因而能看见网址、但站点仍被扣留时，禁止试注入。非活动标签同样直接走主机权限申请。 [注入实现](../extension/lib/chrome.js)
 
+**最小站点权限。** 未列入安装期 57 域的站点仍按需申请，不借机申请全局 `tabs`。读不到当前标签地址时，侧栏只调用 `chrome.permissions.addHostAccessRequest({ tabId })`，不带 origin pattern，也不申请 `<all_urls>`；状态写在 `#workflow-shortcut-status`，引导用户在 Chrome 工具栏允许当前网站。用户允许后，`chrome.permissions.onAdded` 调用 `refreshTab()` 再读当前页。当时已经有网址的，直接走交互式读取，不再发这次申请。需要明确主机时，`addHostAccessRequest` 另带去掉端口的 pattern，例如 `https://www.zhihu.com/*`。 [快捷入口](../extension/sidepanel/workflow-shortcuts.js) · [权限实现](../extension/lib/optional-permissions.js)
+
 公共构建剔除卖家登录和密码接收、真实触达、开放式脚本执行、开发重载、PTC、跨境工作台、Agent Hub、外部桥接、Langfuse/JEV 和本机命令。清单设置 `incognito: "not_allowed"`。无权限、PDF 无法读取或页面受限时给可理解的原因，并支持用户手动粘贴文本。公共版工具结果仅用于阅读和呈现，网页与模型输出都作为不可信输入处理。 [无痕清单选项](https://developer.chrome.com/docs/extensions/reference/manifest/incognito)
 
 ## 3. 数据流与发布前隐私契约
@@ -160,6 +162,14 @@ Chrome Web Store 允许远程功能开关、A/B 配置与服务端数据处理�
 ### 8.3 小红书试点
 
 先在真实受管 Profile 把单一的 `xhs-lead-discovery` 接入目录、快捷入口、能力清单和固定槽位，使用只读与 `dry_run` 演练。验证两个 Profile 不串身份、授权变更可见、重复操作只记一次。服务端维护跨账号的目标去重、冷却与配额，本地台账仅作缓存与回执辅助。预填作为独立能力开通。真实发送默认关闭，需在相关平台允许的范围内，完成槽位隔离、用户确认、全局去重、在线许可、回读审计和紧急撤销实测后单独放行。 [小红书多账号设计](xiaohongshu-multi-account-design.md) · [按需下发试点研究](release-research/04-dynamic-workflow-delivery.md)
+
+### 8.4 设备撤销与中继撤销
+
+设备撤销是终态，不是「断开连接」。`#btn-flow-release-disconnect` 只切回本地模式。移除和重新连接在 `#flow-release-dev-form` 之外：`#btn-flow-release-remove-device` 调用 `flowRelease.removeDevice()`，`#btn-flow-release-reconnect` 调用 `flowRelease.reconnectDevice({ userGesture: true })`。撤销标记写入 `pagelens.flowRelease.revokedState.v1` 之后，才删除配置里的 `deviceId` 和独立设备 ID，并清掉该设备的目录缓存。标记还在时，缺省补设备 ID 不会把旧 ID 写回来，也不会新造一个。只有重新连接会清掉标记并生成与旧 ID、已撤销 ID 都不同的新 `deviceId`。
+
+**场景 A · `device.revoked`（单设备）。** 绑定该 `deviceId` 的目录、解析、载荷或轮询若收到 HTTP 410，且错误为 `device_revoked`，任务轮询把 generation 加一、中止进行中的请求、清掉闹钟和 session 里的 `instanceId`，状态改为 `revoked`，并向侧栏发送 `pl.flowTasks.deviceRevoked`。协议事件名 `device.revoked` 表示同一设备级语义。用户点「断开并移除设备」时，扩展 best-effort `DELETE /api/pagelens/devices/:deviceId`（Cookie，并带 `x-industry-code`）。404 或 410 表示远端已经没有这台设备，记为 `already_absent` 且 `remoteRemoved: true`。2xx 且回执 `ok === true`、`deleted === true`、`deviceId` 一致时，才记为 `deleted`，回执含撤销令牌数、取消任务数、清理绑定数和关闭的 SSE 数。401、403 或业务码 `-702` 是 `auth_required`，远端不算已删除。无论 DELETE 成功、已不存在还是离线，本地都写入原因 `device_removed` 的撤销标记，并通知守护进程注销；`clearVaultIfLast` 仅在这是该 vault 的最后一台设备时清掉守护进程保险库。此路径的 410 不是「停轮询的直接信号」，停轮询来自随后写入的本地终态。
+
+**场景 B · `relay.revoked`（中继范围）。** 守护进程订阅 `GET /api/pagelens/relays/stream`。SSE 事件名为 `relay.revoked` 且 `relayId` 匹配时调用 `revokeScope`：中止 SSE、丢掉 Relay Token、把 vault 写成 `revoked: true`、取消在途租约，并把模式设为 `revoked`。扩展看到 `mode === "revoked"` 后，以 scope `relay`、reason `relay_revoked` 进入同一终态，停止短轮询并清理凭据，不自动重铸 `deviceId`。`device.revoked` 与 `relay.revoked` 的差别是范围：前者只结束这一台设备，后者结束整个中继作用域的令牌。两条路都不在终态下自动复活旧设备。
 
 ## 9. Wave 3 · ZIP 动态工作流与节点发布平台
 

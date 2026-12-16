@@ -83,6 +83,14 @@ function buildSeededSessions(fixture) {
   };
 }
 
+function watchConsoleWarnings(emitter, source, bucket) {
+  if (!emitter || typeof emitter.on !== 'function') return;
+  emitter.on('console', (msg) => {
+    if (msg.type() !== 'warning') return;
+    bucket.push({ source, text: msg.text() });
+  });
+}
+
 async function readSidePanelState(sidePanel) {
   return sidePanel.evaluate(() => ({
     surface: document.documentElement.dataset.surface || '',
@@ -224,6 +232,8 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
   // SW message routing, chrome.storage.local persistence & cross-page broadcast.
   // ---------------------------------------------------------------------------
   let unmodifiedSession = null;
+  let phase1Fixture = null;
+  const phase1Panels = [];
   try {
     unmodifiedSession = await launchMv3ExtensionContext({
       extensionDir: EXTENSION_DIR,
@@ -233,7 +243,7 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
     chromiumExecutable = unmodifiedSession.chromiumExecutable;
     chromiumSource = unmodifiedSession.chromiumSource;
 
-    const { context, serviceWorker, extensionId, tracker } = unmodifiedSession;
+    const { context, serviceWorker, extensionId, browserCdp, tracker } = unmodifiedSession;
     const activePages = [];
 
     await runScenarioStep(
@@ -265,6 +275,21 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
           'least-privilege-default-permissions',
           !swRuntime.permissions.includes('tabs') && !swRuntime.origins.includes(LOOPBACK_HOST_PATTERN),
           `permissions=${swRuntime.permissions.join(',')}`,
+        );
+        check(
+          'install-hosts-include-preauthorized-sites',
+          swRuntime.origins.includes('https://docs.qq.com/*')
+            && swRuntime.origins.includes('https://www.xiaohongshu.com/*'),
+          swRuntime.origins.filter((origin) => /docs\.qq\.com|xiaohongshu\.com/.test(origin)).join(','),
+        );
+        check(
+          'install-hosts-exclude-loopback-wildcards-and-zhihu',
+          !swRuntime.origins.includes(LOOPBACK_HOST_PATTERN)
+            && !swRuntime.origins.includes('<all_urls>')
+            && !swRuntime.origins.includes('http://*/*')
+            && swRuntime.origins.every((origin) => !String(origin).includes('zhihu.com'))
+            && !swRuntime.permissions.includes('tabs'),
+          `origins=${swRuntime.origins.join(',')}`,
         );
 
         const panelUrl = `chrome-extension://${extensionId}/sidepanel/index.html?mode=tab`;
@@ -402,9 +427,283 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
       },
     );
 
+    // Unpreauthorized loopback must fail closed: same shape as a site that is
+    // not in the install host list (for example zhihu.com). identify-tab uses
+    // addHostAccessRequest, a non-blocking toolbar request, so the click must
+    // not open a modal permission bubble or ask for the tabs permission.
+    phase1Fixture = await startLocalFixtureServer();
+    const phase1Warnings = [];
+    await runScenarioStep(
+        scenarios,
+        {
+          id: 'unpreauthorized-origin-fail-closed',
+          title: '未改清单时本机回环未预授权，侧栏挂载但不读取页面正文',
+          mode: 'unmodified-extension',
+          outputDir,
+          getCaptureTargets: () => ({ pages: activePages, sidePanels: phase1Panels }),
+        },
+        async ({ check }) => {
+          const errorsBefore = tracker.snapshot();
+          watchConsoleWarnings(serviceWorker, 'service-worker', phase1Warnings);
+          await serviceWorker.evaluate(async (settings) => {
+            await chrome.storage.local.set({ settings });
+          }, buildOfflineModelSettings(phase1Fixture.port));
+
+          const tabsBefore = await serviceWorker.evaluate(async () => {
+            const wins = await chrome.windows.getAll({ populate: true });
+            return wins.flatMap((win) => (win.tabs || []).map((tab) => tab.id));
+          });
+          const alphaPage = await context.newPage();
+          activePages.push(alphaPage);
+          watchConsoleWarnings(alphaPage, 'alpha', phase1Warnings);
+          await alphaPage.goto(phase1Fixture.url('/alpha'), { waitUntil: 'load' });
+          const alphaTab = await waitUntil(async () => {
+            const wins = await serviceWorker.evaluate(async () => {
+              const all = await chrome.windows.getAll({ populate: true });
+              return all.flatMap((win) => (win.tabs || []).map((tab) => ({ id: tab.id, windowId: win.id })));
+            });
+            return wins.find((tab) => !tabsBefore.includes(tab.id)) || null;
+          }, { timeoutMs: 8_000, label: 'unpreauthorized alpha tab id' });
+
+          const gesturePage = await context.newPage();
+          activePages.push(gesturePage);
+          watchConsoleWarnings(gesturePage, 'gesture', phase1Warnings);
+          const panelUrl = `chrome-extension://${extensionId}/sidepanel/index.html?mode=tab`;
+          await gesturePage.goto(panelUrl, { waitUntil: 'load' });
+          await gesturePage.waitForFunction(() => document.documentElement.dataset.pagelensWired === '1', { timeout: 15_000 });
+          const gestureTab = await gesturePage.evaluate(async () => {
+            const tab = await chrome.tabs.getCurrent();
+            return { id: tab?.id ?? null, windowId: tab?.windowId ?? null };
+          });
+          check('gesture-tab-same-window-as-alpha', gestureTab.windowId === alphaTab.windowId, JSON.stringify({ gestureTab, alphaTab }));
+
+          await serviceWorker.evaluate(async (tabId) => {
+            await chrome.tabs.update(tabId, { active: true });
+          }, alphaTab.id);
+
+          const sidePanel = await openNativeSidePanel({
+            gesturePage,
+            browserCdp,
+            extensionId,
+            windowId: alphaTab.windowId,
+            tracker,
+          });
+          phase1Panels.push(sidePanel);
+
+          const permission = await serviceWorker.evaluate(async () => ({
+            containsLoopback: await chrome.permissions.contains({ origins: ['http://127.0.0.1/*'] }),
+            all: await chrome.permissions.getAll(),
+          }));
+          check('unpreauthorized-loopback-contains-false', permission.containsLoopback === false);
+          check(
+            'unpreauthorized-getall-still-least-privilege',
+            permission.all.origins?.includes('https://docs.qq.com/*')
+              && permission.all.origins?.includes('https://www.xiaohongshu.com/*')
+              && !permission.all.origins?.includes('http://127.0.0.1/*')
+              && !permission.all.origins?.includes('<all_urls>')
+              && !permission.all.origins?.includes('http://*/*')
+              && (permission.all.origins || []).every((origin) => !String(origin).includes('zhihu.com'))
+              && !(permission.all.permissions || []).includes('tabs'),
+          );
+
+          const panel = await sidePanel.evaluate((marker) => ({
+            wired: document.documentElement.dataset.pagelensWired || '',
+            permissionDialogs: document.querySelectorAll('.pl-permission').length,
+            text: document.body?.innerText || '',
+            leaked: (document.body?.innerText || '').includes(marker),
+          }), 'ALPHA_OFFLINE_MARKER_01');
+          check('unpreauthorized-sidepanel-wired', panel.wired === '1', JSON.stringify(panel));
+          check('unpreauthorized-no-permission-dialog', panel.permissionDialogs === 0, JSON.stringify(panel));
+          check('unpreauthorized-no-alpha-body-leak', panel.leaked === false, panel.text.slice(0, 500));
+
+          const identifyReady = await waitUntil(async () => sidePanel.evaluate(() => {
+            const addHostAccessRequest = typeof chrome.permissions?.addHostAccessRequest;
+            const button = document.querySelector('#workflow-shortcuts [data-workflow="identify-tab"]');
+            return addHostAccessRequest === 'function' && button ? { addHostAccessRequest } : null;
+          }), { timeoutMs: 8_000, label: 'identify-tab on unpreauthorized loopback tab' });
+          check(
+            'unpreauthorized-add-host-access-request-present',
+            identifyReady.addHostAccessRequest === 'function',
+          );
+          check('unpreauthorized-identify-tab-rendered', true);
+
+          // Forward to the real native bindings and only record JSON-safe facts.
+          // A thrown addHostAccessRequest still returns the same toolbar sentence,
+          // so the status text alone cannot prove Chromium accepted the call.
+          await sidePanel.evaluate(() => {
+            'use strict';
+            const permissions = globalThis.chrome?.permissions;
+            if (!permissions) throw new Error('chrome.permissions is missing in the side panel');
+
+            const probe = {
+              addHostCalls: [],
+              requestCalls: [],
+              resolved: [],
+              rejectedErrors: [],
+            };
+            globalThis.__mv3PermProbe = probe;
+
+            const snapshotArg = (value) => {
+              if (!value || typeof value !== 'object') {
+                return { invalid: true, type: value === null ? 'null' : typeof value };
+              }
+              const out = {};
+              for (const key of Object.keys(value)) {
+                const item = value[key];
+                if (item == null || typeof item === 'number' || typeof item === 'string' || typeof item === 'boolean') {
+                  out[key] = item;
+                } else if (Array.isArray(item)) {
+                  out[key] = item.filter((entry) => (
+                    entry == null || typeof entry === 'number' || typeof entry === 'string' || typeof entry === 'boolean'
+                  ));
+                }
+              }
+              return out;
+            };
+            const safeValue = (value) => {
+              if (value === undefined) return null;
+              if (value === null || typeof value === 'number' || typeof value === 'string' || typeof value === 'boolean') {
+                return value;
+              }
+              return null;
+            };
+            const recordRejection = (api, error) => {
+              probe.rejectedErrors.push({
+                api,
+                name: error?.name || 'Error',
+                message: error?.message || String(error),
+              });
+            };
+            const track = (api, native, args, calls) => {
+              calls.push(snapshotArg(args[0]));
+              let result;
+              try {
+                result = native.apply(permissions, args);
+              } catch (error) {
+                recordRejection(api, error);
+                throw error;
+              }
+              if (result && typeof result.then === 'function') {
+                return result.then((value) => {
+                  probe.resolved.push({ api, value: safeValue(value) });
+                  return value;
+                }, (error) => {
+                  recordRejection(api, error);
+                  throw error;
+                });
+              }
+              probe.resolved.push({ api, value: safeValue(result) });
+              return result;
+            };
+            const install = (name, calls) => {
+              const native = permissions[name];
+              if (typeof native !== 'function') {
+                throw new Error(`chrome.permissions.${name} is not a function (${typeof native})`);
+              }
+              const wrapped = function mv3PermProbe(...args) {
+                return track(name, native, args, calls);
+              };
+              try {
+                permissions[name] = wrapped;
+              } catch {
+                Object.defineProperty(permissions, name, {
+                  configurable: true,
+                  writable: true,
+                  enumerable: true,
+                  value: wrapped,
+                });
+              }
+              if (permissions[name] !== wrapped) {
+                throw new Error(`chrome.permissions.${name} probe did not stick`);
+              }
+            };
+
+            install('addHostAccessRequest', probe.addHostCalls);
+            install('request', probe.requestCalls);
+          });
+
+          await sidePanel.evaluate(() => {
+            document.querySelector('#workflow-shortcuts [data-workflow="identify-tab"]').click();
+          });
+          const guided = await waitUntil(async () => {
+            const status = await sidePanel.evaluate(() => document.getElementById('workflow-shortcut-status')?.textContent || '');
+            return /工具栏/.test(status) && /当前网站/.test(status) ? status : null;
+          }, { timeoutMs: 8_000, label: 'identify-tab toolbar site guidance' });
+          const afterClick = await sidePanel.evaluate(async (marker) => {
+            const all = await chrome.permissions.getAll();
+            const probe = globalThis.__mv3PermProbe;
+            return {
+              permissions: all.permissions || [],
+              leaked: (document.body?.innerText || '').includes(marker),
+              permissionDialogs: document.querySelectorAll('.pl-permission').length,
+              permProbe: probe ? {
+                addHostCalls: probe.addHostCalls,
+                requestCalls: probe.requestCalls,
+                resolved: probe.resolved,
+                rejectedErrors: probe.rejectedErrors,
+              } : null,
+            };
+          }, 'ALPHA_OFFLINE_MARKER_01');
+          const swAfterClick = await serviceWorker.evaluate(async () => {
+            const all = await chrome.permissions.getAll();
+            return all.permissions || [];
+          });
+          const permProbe = afterClick.permProbe;
+          const addHostResolved = (permProbe?.resolved || []).filter((entry) => entry?.api === 'addHostAccessRequest');
+          // Measured on Chrome for Testing (playwright chromium-1208, --headless=new):
+          // addHostAccessRequest({ tabId }) runs once for the alpha tab, permissions.request
+          // is never called, and the native promise rejects with this exact message.
+          // permissions.getAll() still omits "tabs" and "http://127.0.0.1/*".
+          const nativeAlreadyHasHostAccess = 'Extension cannot add a host access request for a host it already has access to.';
+          check('identify-tab-toolbar-guidance', /Chrome 工具栏/.test(guided), guided);
+          check(
+            'identify-tab-click-still-no-tabs',
+            !afterClick.permissions.includes('tabs') && !swAfterClick.includes('tabs'),
+            JSON.stringify({ panel: afterClick.permissions, sw: swAfterClick }),
+          );
+          check(
+            'identify-tab-permissions-request-not-called',
+            Array.isArray(permProbe?.requestCalls) && permProbe.requestCalls.length === 0,
+            JSON.stringify(permProbe),
+          );
+          check(
+            'identify-tab-add-host-called-for-alpha-tab',
+            Array.isArray(permProbe?.addHostCalls)
+              && permProbe.addHostCalls.length >= 1
+              && permProbe.addHostCalls.every((call) => call?.tabId === alphaTab.id),
+            JSON.stringify({ alphaTabId: alphaTab.id, probe: permProbe }),
+          );
+          check(
+            'identify-tab-add-host-native-result',
+            permProbe?.rejectedErrors?.length === 1
+              && permProbe.rejectedErrors[0]?.api === 'addHostAccessRequest'
+              && permProbe.rejectedErrors[0]?.name === 'Error'
+              && permProbe.rejectedErrors[0]?.message === nativeAlreadyHasHostAccess
+              && addHostResolved.length === 0,
+            JSON.stringify(permProbe),
+          );
+          check('identify-tab-click-no-alpha-body-leak', afterClick.leaked === false, guided);
+          check('identify-tab-click-no-permission-dialog', afterClick.permissionDialogs === 0);
+
+          const errs = tracker.snapshot();
+          const fresh = (key) => errs[key].length - errorsBefore[key].length;
+          check('unpreauthorized-zero-page-errors', fresh('pageErrors') === 0, JSON.stringify(errs.pageErrors));
+          check('unpreauthorized-zero-sw-errors', fresh('swErrors') === 0, JSON.stringify(errs.swErrors));
+          check(
+            'unpreauthorized-zero-unexpected-console-errors',
+            fresh('unexpectedConsoleErrors') === 0,
+            JSON.stringify(errs.unexpectedConsoleErrors),
+          );
+          check('unpreauthorized-zero-unexpected-warnings', phase1Warnings.length === 0, JSON.stringify(phase1Warnings));
+          return { alphaTabId: alphaTab.id, windowId: alphaTab.windowId, permProbe };
+        },
+      );
+
     mergeErrors(tracker.snapshot());
   } finally {
+    for (const panel of phase1Panels) await panel.detach().catch(() => {});
     if (unmodifiedSession) await unmodifiedSession.close();
+    if (phase1Fixture) await phase1Fixture.close();
   }
 
   // ---------------------------------------------------------------------------
@@ -499,14 +798,60 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
         getCaptureTargets: () => ({ pages: [tabAlphaPage, tabBetaPage], sidePanels: [sidePanelA] }),
       },
       async ({ check }) => {
+        const loopbackWarnings = [];
+        watchConsoleWarnings(serviceWorker, 'service-worker', loopbackWarnings);
+        watchConsoleWarnings(tabAlphaPage, 'alpha', loopbackWarnings);
+        watchConsoleWarnings(tabBetaPage, 'beta', loopbackWarnings);
+        const errorsBefore = tracker.snapshot();
+
+        const granted = await serviceWorker.evaluate(async () => {
+          const all = await chrome.permissions.getAll();
+          return {
+            containsLoopback: await chrome.permissions.contains({ origins: ['http://127.0.0.1/*'] }),
+            containsTabs: await chrome.permissions.contains({ permissions: ['tabs'] }),
+            permissions: all.permissions || [],
+            origins: all.origins || [],
+          };
+        });
+        check('loopback-origin-contains-true', granted.containsLoopback === true && granted.origins.includes('http://127.0.0.1/*'));
+        check(
+          'loopback-still-no-tabs-permission',
+          granted.containsTabs === false && !granted.permissions.includes('tabs'),
+          granted.permissions.join(','),
+        );
+        const listenerState = await sidePanelA.evaluate(async () => {
+          const all = await chrome.permissions.getAll();
+          return {
+            onAdded: chrome.permissions.onAdded?.hasListeners?.() === true,
+            onRemoved: chrome.permissions.onRemoved?.hasListeners?.() === true,
+            permissions: all.permissions || [],
+          };
+        });
+        check(
+          'production-onAdded-onRemoved-listeners',
+          listenerState.onAdded === true && listenerState.onRemoved === true,
+          JSON.stringify(listenerState),
+        );
+        check(
+          'production-listeners-context-still-no-tabs',
+          !listenerState.permissions.includes('tabs'),
+          listenerState.permissions.join(','),
+        );
+
         const stateAlpha = await waitUntil(async () => {
           const s = await readSidePanelState(sidePanelA);
           return s.chipLabel.includes(DEFAULT_FIXTURE_PAGES['/alpha'].title) && parseCharCount(s.chipNote) > 30 ? s : null;
         }, { timeoutMs: 10_000, label: 'sidepanel A binding Alpha' });
 
         alphaChars = parseCharCount(stateAlpha.chipNote);
+        const alphaUi = await sidePanelA.evaluate(() => ({
+          permissionDialogs: document.querySelectorAll('.pl-permission').length,
+          identify: document.querySelector('#workflow-shortcuts [data-workflow="identify-tab"]') ? 1 : 0,
+        }));
         check('sidepanel-a-native-surface', stateAlpha.surface === 'sidepanel' && !stateAlpha.viewChatHidden);
         check('sidepanel-a-binds-alpha-title-and-body', stateAlpha.chipNote.includes('127.0.0.1') && alphaChars > 30, JSON.stringify(stateAlpha));
+        check('sidepanel-a-no-permission-dialog', alphaUi.permissionDialogs === 0);
+        check('sidepanel-a-no-identify-tab-button', alphaUi.identify === 0);
 
         // Switch active tab in Window A from Alpha -> Beta
         await serviceWorker.evaluate(async (tabId) => {
@@ -539,6 +884,23 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
           return !s.chipIsOff && s.chipLabel.includes(DEFAULT_FIXTURE_PAGES['/alpha'].title) && parseCharCount(s.chipNote) === alphaChars ? s : null;
         }, { timeoutMs: 10_000, label: 'sidepanel A auto-remounting Alpha after clear' });
         check('sidepanel-a-auto-remount-after-tab-switch', true, JSON.stringify(stateReattached));
+        const betaUi = await sidePanelA.evaluate(() => ({
+          permissionDialogs: document.querySelectorAll('.pl-permission').length,
+          identify: document.querySelector('#workflow-shortcuts [data-workflow="identify-tab"]') ? 1 : 0,
+          note: document.getElementById('compose-note')?.textContent || '',
+        }));
+        check('sidepanel-a-read-beta-without-permission-ui', betaChars > alphaChars && betaUi.permissionDialogs === 0 && betaUi.identify === 0, betaUi.note);
+
+        const errs = tracker.snapshot();
+        const fresh = (key) => errs[key].length - errorsBefore[key].length;
+        check('loopback-tab-context-zero-page-errors', fresh('pageErrors') === 0, JSON.stringify(errs.pageErrors));
+        check('loopback-tab-context-zero-sw-errors', fresh('swErrors') === 0, JSON.stringify(errs.swErrors));
+        check(
+          'loopback-tab-context-zero-unexpected-console-errors',
+          fresh('unexpectedConsoleErrors') === 0,
+          JSON.stringify(errs.unexpectedConsoleErrors),
+        );
+        check('loopback-tab-context-zero-unexpected-warnings', loopbackWarnings.length === 0, JSON.stringify(loopbackWarnings));
 
         return {
           windowAId: windowATabs.winAId,

@@ -6,10 +6,11 @@
  * - 所有上游请求固定使用 `{ credentials: "include", cache: "no-store", redirect: "error" }`。
  * - 只允许 9 条 PageLens 白名单路径与对应 HTTP 方法，拒绝 URL、查询串、片段、路径穿越与编码斜杠。
  * - 所有 POST 代理请求与 Relay Token 签发均在请求前后双次核验当前登录 scope，防止中途切换账号或登出。
- * - 请求体与响应体递归剥离 Cookie 相关字段。
+ * - 请求体与响应体递归剥离 Cookie 相关字段，POST 错误体也剥离凭据字段。
  */
 
 import { fetchGatewayIdentity } from "../flow-release/client.js";
+import { DEVICE_REVOKED_CODE, DEVICE_REVOKED_ERROR, isDeviceRevokedResponse } from "../flow-release/contract.js";
 
 export const LEADER_PROXY_ALLOWED_PATHS = Object.freeze([
   "/api/identity",
@@ -40,10 +41,13 @@ const TASK_REPORT_PATH_RE = /^\/api\/pagelens\/flows\/tasks\/([A-Za-z0-9._~%-]{1
 const ENCODED_SLASH_RE = /%(?:2f|5c)/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const COOKIE_FIELD_RE = /^(?:(?:set|cgw)[-_ ]?)?cookies?2?$/iu;
+const CREDENTIAL_FIELD_RE = /^(?:(?:proxy[-_ ]?)?authorization|credentials?|(?:(?:relay|browser|access|refresh|auth|id|session)[-_ ]?)?token|password|client[-_ ]?secret)$/iu;
 const RELAY_TOKEN_RE = /^plr_[A-Za-z0-9_-]+$/;
+const RELAY_REVOCATION_CODES = ["relay_revoked", "relay_unauthorized", "invalid_relay_token"];
 const MAX_COOKIE_STRIP_DEPTH = 48;
 const MAX_RETRY_AFTER_LEN = 128;
 const DEFAULT_TIMEOUT_MS = 6_000;
+const IDENTITY_TIMEOUT_MS = 5_000;
 
 function rawObject(value) {
   return value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -139,39 +143,49 @@ export function scopesEqual(a, b) {
 }
 
 export function stripCookieFields(value, depth = 0) {
+  return stripFields(value, key => COOKIE_FIELD_RE.test(key), depth);
+}
+
+function stripFields(value, isSensitiveField, depth = 0) {
   if (depth > MAX_COOKIE_STRIP_DEPTH) {
     const error = new Error("Payload nesting depth exceeded");
     error.code = "payload_too_deep";
     throw error;
   }
   if (Array.isArray(value)) {
-    if (typeof value[0] === "string" && COOKIE_FIELD_RE.test(value[0].trim())) return [];
-    return value.map((item) => stripCookieFields(item, depth + 1));
+    if (typeof value[0] === "string" && isSensitiveField(value[0].trim())) return [];
+    return value.map(item => stripFields(item, isSensitiveField, depth + 1));
   }
   if (!value || typeof value !== "object") return value;
-  if (typeof value.name === "string" && COOKIE_FIELD_RE.test(value.name.trim()) && Object.hasOwn(value, "value")) {
+  if (typeof value.name === "string" && isSensitiveField(value.name.trim()) && Object.hasOwn(value, "value")) {
     return {};
   }
-  const out = {};
+  const entries = [];
   for (const [key, item] of Object.entries(value)) {
-    if (COOKIE_FIELD_RE.test(key.trim())) continue;
-    out[key] = stripCookieFields(item, depth + 1);
+    if (isSensitiveField(key.trim())) continue;
+    entries.push([key, stripFields(item, isSensitiveField, depth + 1)]);
   }
-  return out;
+  return Object.fromEntries(entries);
 }
 
-function createTimeoutSignal(timeoutMs) {
-  const ms = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : DEFAULT_TIMEOUT_MS;
-  if (typeof globalThis.AbortSignal?.timeout === "function") {
-    return { signal: globalThis.AbortSignal.timeout(ms), cleanup: () => {} };
-  }
-  if (typeof globalThis.AbortController === "function") {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("timeout")), ms);
-    if (typeof timer?.unref === "function") timer.unref();
-    return { signal: controller.signal, cleanup: () => clearTimeout(timer) };
-  }
-  return { signal: undefined, cleanup: () => {} };
+function normalizedTimeout(timeoutMs) {
+  const ms = Number(timeoutMs);
+  return Number.isFinite(ms) && ms > 0 ? ms : DEFAULT_TIMEOUT_MS;
+}
+
+function createTimeoutSignal(timeoutMs, parentSignal) {
+  const controller = new AbortController();
+  const forwardAbort = () => controller.abort(parentSignal.reason);
+  if (parentSignal?.aborted) forwardAbort();
+  else parentSignal?.addEventListener("abort", forwardAbort, { once: true });
+  const timer = setTimeout(() => controller.abort(new Error("timeout")), timeoutMs);
+  return {
+    signal: controller.signal,
+    cleanup() {
+      clearTimeout(timer);
+      parentSignal?.removeEventListener("abort", forwardAbort);
+    },
+  };
 }
 
 function readRetryAfter(response) {
@@ -186,6 +200,7 @@ async function readJsonObject(response) {
     ? String(response.headers.get("content-type") || "")
     : "";
   if (contentType && /text\/html/i.test(contentType)) {
+    void response.body?.cancel?.().catch(() => {});
     return { parsed: false, json: null };
   }
   if (typeof response?.text === "function") {
@@ -214,6 +229,80 @@ async function readJsonObject(response) {
   return { parsed: false, json: null };
 }
 
+async function fetchWhitelistedResponse(url, init, fetchImpl, timeoutMs, parentSignal) {
+  const { signal, cleanup } = createTimeoutSignal(timeoutMs, parentSignal);
+  try {
+    signal.throwIfAborted();
+    const response = await fetchImpl(url, {
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      ...init,
+      signal,
+    });
+    if (!response) throw new Error("Upstream returned no response");
+
+    const retryAfter = readRetryAfter(response);
+    const status = Number.isInteger(response.status) ? response.status : (response.ok ? 200 : 502);
+    const httpOk = typeof response.ok === "boolean" ? response.ok : (status >= 200 && status < 300);
+    const { parsed, json } = await readJsonObject(response);
+    signal.throwIfAborted();
+    if (parsed) {
+      try {
+        const isPostError = init.method === "POST"
+          && (!httpOk || isGatewayRejected(json) || isDeviceRevokedResponse(null, json));
+        const body = isPostError
+          ? stripFields(json, key => COOKIE_FIELD_RE.test(key) || CREDENTIAL_FIELD_RE.test(key))
+          : stripCookieFields(json);
+        return { status, httpOk, retryAfter, validJson: true, body };
+      } catch {
+        // A body that cannot be safely sanitized is invalid for forwarding.
+      }
+    }
+    return { status, httpOk, retryAfter, validJson: false, body: { ok: false, code: "invalid_upstream_response" } };
+  } finally {
+    cleanup();
+  }
+}
+
+function upstreamErrorCode(body) {
+  return typeof body.code === "string" && body.code.trim() ? body.code : "";
+}
+
+function findRevocationCode(body, ...codes) {
+  return [body?.code, body?.error, body?.data?.code, body?.data?.error]
+    .find(value => typeof value === "string" && codes.includes(value.trim().toLowerCase()));
+}
+
+function revocationBody(code) {
+  return { ok: false, code, error: code };
+}
+
+function isLeaderDeviceRevocation(status, body, isDeviceEndpoint) {
+  return isDeviceRevokedResponse(null, body) || (status === 410 && isDeviceEndpoint
+    && !findRevocationCode(body, ...RELAY_REVOCATION_CODES));
+}
+
+function normalizeDeviceRevocation(response, scopeStayedCurrent) {
+  // A 2xx response may include business data from a different login.
+  const body = scopeStayedCurrent || response.status >= 400 ? response.body : {};
+  return {
+    ...response,
+    ok: false,
+    status: response.status >= 400 ? response.status : 410,
+    code: DEVICE_REVOKED_CODE,
+    body: { ...body, ok: false, code: DEVICE_REVOKED_CODE, error: DEVICE_REVOKED_ERROR },
+    verifiedScope: null,
+    ...(!scopeStayedCurrent ? { refreshAuthReport: true } : {}),
+  };
+}
+
+function matchesAfterScope(before, after, request) {
+  return scopesEqual(before, after) && before.edition === after.edition
+    && (request.scope == null || (scopesEqual(after, request.scope)
+      && (request.exactEdition !== true || after.edition === request.scope.edition)));
+}
+
 function unwrapIdentityPayload(body) {
   if (!isPlainObject(body)) return null;
   if (isPlainObject(body.data)) return { ...body, ...body.data };
@@ -231,11 +320,14 @@ function isGatewayRejected(body) {
   return false;
 }
 
-async function resolveCurrentScope(cleanBaseUrl, fetchImpl, getIdentity) {
+async function resolveCurrentScope(cleanBaseUrl, fetchImpl, getIdentity, timeoutMs, parentSignal) {
+  const { signal, cleanup } = createTimeoutSignal(Math.min(timeoutMs, IDENTITY_TIMEOUT_MS), parentSignal);
   try {
+    signal.throwIfAborted();
     const rawIdentity = typeof getIdentity === "function"
-      ? await getIdentity(cleanBaseUrl)
-      : await fetchGatewayIdentity(cleanBaseUrl, fetchImpl);
+      ? await getIdentity(cleanBaseUrl, { signal })
+      : await fetchGatewayIdentity(cleanBaseUrl, (url, init) => fetchImpl(url, { ...init, signal }));
+    signal.throwIfAborted();
     const verifiedScope = normalizeScopeTuple(rawIdentity);
     if (!verifiedScope) {
       return {
@@ -265,6 +357,8 @@ async function resolveCurrentScope(cleanBaseUrl, fetchImpl, getIdentity) {
       error: error?.message || "Unable to verify current browser identity",
       verifiedScope: null,
     };
+  } finally {
+    cleanup();
   }
 }
 
@@ -298,6 +392,8 @@ async function performWhitelistedPost({
   verifiedScope,
   fetchImpl,
   timeoutMs,
+  signal,
+  goneCode,
 }) {
   let cleanBody;
   try {
@@ -315,21 +411,27 @@ async function performWhitelistedPost({
     };
   }
 
-  const { signal, cleanup } = createTimeoutSignal(timeoutMs);
-  let response;
   try {
-    response = await fetchImpl(`${cleanBaseUrl}${path}`, {
+    const response = await fetchWhitelistedResponse(`${cleanBaseUrl}${path}`, {
       method: "POST",
-      credentials: "include",
-      cache: "no-store",
-      redirect: "error",
       headers: {
         Accept: "application/json",
         "Content-Type": "application/json",
       },
       body: JSON.stringify(cleanBody),
-      ...(signal ? { signal } : {}),
-    });
+    }, fetchImpl, timeoutMs, signal);
+    const { status, httpOk, retryAfter, validJson } = response;
+    const sanitizedBody = status === 410 && !validJson ? revocationBody(goneCode) : response.body;
+    const code = !httpOk || !validJson ? upstreamErrorCode(sanitizedBody) : "";
+    return {
+      ...(requestId ? { requestId } : {}),
+      ok: httpOk && validJson,
+      status,
+      ...(code ? { code } : {}),
+      verifiedScope,
+      body: sanitizedBody,
+      ...(retryAfter ? { retryAfter } : {}),
+    };
   } catch (error) {
     return {
       ...(requestId ? { requestId } : {}),
@@ -340,55 +442,15 @@ async function performWhitelistedPost({
       verifiedScope,
       body: { ok: false, code: "upstream_unavailable" },
     };
-  } finally {
-    cleanup();
   }
-
-  if (!response) {
-    return {
-      ...(requestId ? { requestId } : {}),
-      ok: false,
-      status: 502,
-      code: "upstream_unavailable",
-      error: "Upstream returned no response",
-      verifiedScope,
-      body: { ok: false, code: "upstream_unavailable" },
-    };
-  }
-
-  const retryAfter = readRetryAfter(response);
-  const status = Number.isInteger(response.status) ? response.status : (response.ok ? 200 : 502);
-  const httpOk = typeof response.ok === "boolean" ? response.ok : (status >= 200 && status < 300);
-  const { parsed, json } = await readJsonObject(response);
-  let sanitizedBody;
-  let validJson = false;
-  if (parsed) {
-    try {
-      sanitizedBody = stripCookieFields(json);
-      validJson = true;
-    } catch {
-      sanitizedBody = { ok: false, code: "invalid_upstream_response" };
-    }
-  } else {
-    sanitizedBody = { ok: false, code: "invalid_upstream_response" };
-  }
-
-  return {
-    ...(requestId ? { requestId } : {}),
-    ok: httpOk && validJson,
-    status,
-    ...(validJson ? {} : { code: "invalid_upstream_response" }),
-    verifiedScope,
-    body: sanitizedBody,
-    ...(retryAfter ? { retryAfter } : {}),
-  };
 }
 
 export async function executeLeaderProxyFetch(request, deps = {}) {
   const req = rawObject(request);
   const requestId = typeof req.requestId === "string" && req.requestId.trim() ? req.requestId.trim() : "";
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch;
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const timeoutMs = normalizedTimeout(deps.timeoutMs);
+  const { signal } = deps;
 
   const baseCheck = validateAllowedBaseUrl(req.baseUrl, deps.allowedBaseUrl ?? "");
   if (!baseCheck.ok) {
@@ -430,17 +492,12 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
   }
 
   if (method === "GET" && path === IDENTITY_PATH) {
-    const { signal, cleanup } = createTimeoutSignal(timeoutMs);
     let response;
     try {
-      response = await fetchImpl(`${baseCheck.cleanBaseUrl}${IDENTITY_PATH}`, {
+      response = await fetchWhitelistedResponse(`${baseCheck.cleanBaseUrl}${IDENTITY_PATH}`, {
         method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
         headers: { Accept: "application/json" },
-        ...(signal ? { signal } : {}),
-      });
+      }, fetchImpl, timeoutMs, signal);
     } catch (error) {
       return {
         ...(requestId ? { requestId } : {}),
@@ -451,37 +508,20 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
         verifiedScope: null,
         body: { ok: false, code: "upstream_unavailable" },
       };
-    } finally {
-      cleanup();
     }
 
-    if (!response) {
+    const { status, httpOk, retryAfter, validJson, body: sanitizedBody } = response;
+    if (!httpOk && validJson) {
+      const code = upstreamErrorCode(sanitizedBody) || (status === 401 || status === 403 ? "auth_required" : "");
       return {
         ...(requestId ? { requestId } : {}),
         ok: false,
-        status: 502,
-        code: "upstream_unavailable",
-        error: "Upstream returned no response",
+        status,
+        ...(code ? { code } : {}),
         verifiedScope: null,
-        body: { ok: false, code: "upstream_unavailable" },
+        body: sanitizedBody,
+        ...(retryAfter ? { retryAfter } : {}),
       };
-    }
-
-    const retryAfter = readRetryAfter(response);
-    const status = Number.isInteger(response.status) ? response.status : (response.ok ? 200 : 502);
-    const httpOk = typeof response.ok === "boolean" ? response.ok : (status >= 200 && status < 300);
-    const { parsed, json } = await readJsonObject(response);
-    let sanitizedBody;
-    let validJson = false;
-    if (parsed) {
-      try {
-        sanitizedBody = stripCookieFields(json);
-        validJson = true;
-      } catch {
-        sanitizedBody = { ok: false, code: "invalid_upstream_response" };
-      }
-    } else {
-      sanitizedBody = { ok: false, code: "invalid_upstream_response" };
     }
 
     const isAuthError = status === 401 || status === 403
@@ -545,7 +585,7 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
     };
   }
 
-  const before = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
+  const before = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity, timeoutMs, signal);
   if (!before.ok) {
     return {
       ...(requestId ? { requestId } : {}),
@@ -571,6 +611,7 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
     };
   }
 
+  const isDeviceEndpoint = path !== RELAY_ISSUE_PATH;
   const res = await performWhitelistedPost({
     requestId,
     cleanBaseUrl: baseCheck.cleanBaseUrl,
@@ -579,10 +620,26 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
     verifiedScope: beforeScope,
     fetchImpl,
     timeoutMs,
+    signal,
+    goneCode: isDeviceEndpoint ? DEVICE_REVOKED_ERROR : "relay_revoked",
   });
 
   // Re-verify browser identity after the target POST to prevent mid-request account switching or logout.
-  const after = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
+  const after = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity, timeoutMs, signal);
+  const afterScope = after.verifiedScope;
+  const scopeStayedCurrent = after.ok && matchesAfterScope(beforeScope, afterScope, req);
+  if (isLeaderDeviceRevocation(res.status, res.body, isDeviceEndpoint)) {
+    return normalizeDeviceRevocation(res, scopeStayedCurrent);
+  }
+  if (res.status === 410 || (!scopeStayedCurrent && (res.status === 401 || res.status === 403))) {
+    return {
+      ...res,
+      ok: false,
+      verifiedScope: null,
+      ...(!scopeStayedCurrent ? { refreshAuthReport: true } : {}),
+    };
+  }
+
   if (!after.ok) {
     const isAuthRequired = after.code === "auth_required";
     const code = isAuthRequired ? "auth_required" : "proxy_scope_mismatch";
@@ -599,9 +656,7 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
     };
   }
 
-  const afterScope = after.verifiedScope;
-  if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
-      (req.scope != null && (!scopesEqual(afterScope, req.scope) || (req.exactEdition === true && afterScope.edition !== req.scope.edition)))) {
+  if (!scopeStayedCurrent) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
@@ -624,6 +679,8 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
   const requestId = req.requestId;
   const method = req.method === undefined ? "POST" : (typeof req.method === "string" ? req.method.trim().toUpperCase() : "");
   const path = req.path === undefined ? RELAY_ISSUE_PATH : req.path;
+  const timeoutMs = normalizedTimeout(deps.timeoutMs);
+  const { signal } = deps;
 
   if (method !== "POST" || path !== RELAY_ISSUE_PATH) {
     return {
@@ -660,7 +717,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
     };
   }
 
-  const before = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
+  const before = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity, timeoutMs, signal);
   if (!before.ok) {
     return {
       ok: false,
@@ -698,11 +755,33 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
     body: postBody,
     verifiedScope: beforeScope,
     fetchImpl,
-    timeoutMs: deps.timeoutMs ?? DEFAULT_TIMEOUT_MS,
+    timeoutMs,
+    signal,
+    goneCode: "relay_revoked",
   });
 
   // Re-verify browser identity after the issue call to prevent mid-request account switching or logout.
-  const after = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity);
+  const after = await resolveCurrentScope(baseCheck.cleanBaseUrl, fetchImpl, deps.getIdentity, timeoutMs, signal);
+  const afterScope = after.verifiedScope;
+  const scopeStayedCurrent = after.ok && matchesAfterScope(beforeScope, afterScope, req);
+  if (isLeaderDeviceRevocation(res.status, res.body, false)) {
+    return normalizeDeviceRevocation({ ...res, requestId, error: DEVICE_REVOKED_ERROR }, scopeStayedCurrent);
+  }
+  const revocationCode = findRevocationCode(res.body, ...RELAY_REVOCATION_CODES);
+  const revoked = res.status === 410 || ((res.status === 401 || res.status === 403) && Boolean(revocationCode));
+  if (revoked || res.status === 401 || (scopeStayedCurrent && !res.ok)) {
+    return {
+      ok: false,
+      requestId,
+      status: res.status,
+      code: res.code || revocationCode || (revoked ? "relay_revoked" : "mint_failed"),
+      error: res.error || (typeof res.body?.error === "string" && res.body.error) || (typeof res.body?.message === "string" && res.body.message) || "Failed to mint relay token",
+      verifiedScope: null,
+      body: res.body,
+      ...(!scopeStayedCurrent ? { refreshAuthReport: true } : {}),
+    };
+  }
+
   if (!after.ok) {
     const code = after.code === "auth_required" ? "auth_required" : "proxy_scope_mismatch";
     return {
@@ -715,26 +794,13 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
     };
   }
 
-  const afterScope = after.verifiedScope;
-  if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
-      (req.scope != null && (!scopesEqual(afterScope, req.scope) || (req.exactEdition === true && afterScope.edition !== req.scope.edition)))) {
+  if (!scopeStayedCurrent) {
     return {
       ok: false,
       requestId,
       status: 403,
       code: "proxy_scope_mismatch",
       error: "Browser identity scope changed during relay token mint",
-      verifiedScope: null,
-    };
-  }
-
-  if (!res.ok) {
-    return {
-      ok: false,
-      requestId,
-      status: res.status,
-      code: res.code || (typeof res.body?.code === "string" && res.body.code) || "mint_failed",
-      error: res.error || (typeof res.body?.error === "string" && res.body.error) || (typeof res.body?.message === "string" && res.body.message) || "Failed to mint relay token",
       verifiedScope: null,
     };
   }
@@ -747,6 +813,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
       code: (typeof res.body?.code === "string" && res.body.code) || (typeof res.body?.data?.code === "string" && res.body.data.code) || "mint_rejected",
       error: (typeof res.body?.error === "string" && res.body.error) || (typeof res.body?.message === "string" && res.body.message) || "Gateway rejected relay token mint",
       verifiedScope: null,
+      body: res.body,
     };
   }
 
@@ -790,6 +857,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
   return {
     ok: true,
     requestId,
+    status: res.status,
     relayToken,
     credential,
     verifiedScope: afterScope,
