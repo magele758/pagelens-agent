@@ -558,7 +558,7 @@ test("CRM upload summary shows which account received the data", async t => {
       updated: 0,
       syncedIndices: [0, 1],
       items: [],
-      identity: { tenantId: "zhizaoye", userId: "2816446863325978743", identify: "1", edition: "0" },
+      identity: { tenantId: "demo-tenant", userId: "1000000000000004321", identify: "1", edition: "0" },
       crmUrl: "http://127.0.0.1:8811/ai-agent-web/crm",
       baseUrl: "http://127.0.0.1:8811",
     }),
@@ -566,7 +566,7 @@ test("CRM upload summary shows which account received the data", async t => {
   await open();
   byId("upload-crm").click();
   await t.waitFor(() => assert.match(byId("status").textContent, /已上传 2 位用户到 CRM/u));
-  assert.match(byId("status").textContent, /CRM 账号：zhizaoye · …8743（企业）/u);
+  assert.match(byId("status").textContent, /CRM 账号：demo-tenant · …4321（企业）/u);
 });
 
 test("expands the CRM address form when unset, then uploads after the address is saved", async t => {
@@ -1559,4 +1559,128 @@ test("legacy sent CRM outcomes never render or block retrying a queued contact_p
   assert.equal(saved.leads[0].crmContactProvidedAt, 1700000000002);
   assert.deepEqual(saved.leads[0].crmPendingOutcomes, []);
   assert.equal(byId("crm-retry-0"), null);
+});
+
+const botGateway = {
+  baseUrl: "https://gw.example/node", enabled: true, industryCode: "6", deviceId: "device-1",
+  identity: { tenantId: "shop", userId: "9990001", identify: "1", edition: "0-6" },
+};
+
+test("restores actual report search terms, keeps draft changes, and separates CRM controls offline", async t => {
+  const { byId, change } = mount(t);
+  let resolveSecond;
+  let first = true;
+  const saved = { ...aiReport, keywords: ["AI工具", "独立开发", "AI工具"] };
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: () => first ? saved : new Promise(resolve => { resolveSecond = resolve; }),
+  });
+  await open();
+  assert.equal(byId("keywords").value, "AI工具\n独立开发");
+  assert.equal(byId("marketing-goal").value, saved.marketingGoal);
+  assert.match(byId("report-criteria").textContent, /卖获客 SaaS.*AI工具、独立开发/su);
+  assert.equal(byId("auto-upload-crm").disabled, false);
+  assert.equal(byId("bot-auto-upload-crm").disabled, true);
+  assert.equal(byId("save-bot-settings").disabled, true);
+  change("marketing-goal", "询价的中小商家", "input");
+  byId("close").click();
+  first = false;
+  const opening = open();
+  await t.waitFor(() => assert.ok(resolveSecond));
+  change("keywords", "正在编辑", "input");
+  resolveSecond({ ...saved, keywords: ["新报告"] });
+  await opening;
+  assert.equal(byId("keywords").value, "正在编辑");
+  assert.equal(byId("marketing-goal").value, "询价的中小商家");
+  assert.match(byId("report-criteria").textContent, /实际搜索词　新报告/u);
+});
+
+test("Bot uploads are opt-in per account, require a goal and model, and can be revoked without saving other edits", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage({ [XHS_CRM_PREFS_KEY]: { autoUploadCrm: true } });
+  const { open } = bindCrmPanel({
+    storage, getCrmGatewayStatus: async () => botGateway,
+    loadReport: async () => ({ ...report, keywords: ["旧词"] }),
+  });
+  await open();
+  const save = byId("save-bot-settings");
+  const auto = byId("bot-auto-upload-crm");
+  const status = byId("bot-settings-status");
+  const key = () => Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
+  assert.equal(byId("auto-upload-crm").checked, true);
+  assert.equal(auto.checked, false);
+  assert.equal(auto.disabled, false);
+  assert.equal(byId("bot-upload-tier").disabled, true);
+  assert.match(byId("target-hint").textContent, /客户画像/u);
+  auto.click();
+  save.click();
+  assert.match(status.textContent, /获客目标/u);
+  assert.equal(key(), undefined);
+  change("marketing-goal", "跨境商家，有选品软件采购意向");
+  change("keywords", "", "input");
+  change("use-model", false);
+  save.click();
+  assert.match(status.textContent, /启用模型分析/u);
+  assert.equal(key(), undefined);
+  change("use-model", true);
+  assert.match(byId("target-hint").textContent, /按目标/u);
+  change("bot-upload-tier", "high_medium");
+  save.click();
+  await t.waitFor(() => assert.match(status.textContent, /已保存.*0-6.*高、中意向/u));
+  assert.deepEqual(storage.data[key()], {
+    version: 1, marketingGoal: "跨境商家，有选品软件采购意向",
+    keywords: [], useModel: true, autoUploadCrm: true, autoUploadTier: "high_medium",
+  });
+  byId("close").click();
+  await open();
+  assert.equal(auto.checked, true);
+  assert.equal(byId("bot-upload-tier").value, "high_medium");
+  assert.equal(byId("keywords").value, "", "an intentionally blank Bot query must not borrow the last report");
+  assert.match(byId("report-criteria").textContent, /旧词/u);
+  change("keywords", "编辑中", "input");
+  auto.click();
+  await t.waitFor(() => assert.equal(storage.data[key()].autoUploadCrm, false));
+  assert.deepEqual(storage.data[key()].keywords, []);
+  assert.equal(storage.data[XHS_CRM_PREFS_KEY].autoUploadCrm, true);
+});
+
+test("rejects changed workspace and failed storage writes without claiming Bot upload is on", async t => {
+  const { byId, change } = mount(t);
+  let active = botGateway;
+  const storage = memoryStorage();
+  const { open } = bindCrmPanel({ storage, getCrmGatewayStatus: async () => active });
+  await open();
+  const save = byId("save-bot-settings");
+  const status = byId("bot-settings-status");
+  active = { ...botGateway, accountSlot: "other" };
+  change("marketing-goal", "企业买家");
+  change("keywords", "客户询价");
+  change("bot-auto-upload-crm", true);
+  save.click();
+  await t.waitFor(() => assert.match(status.textContent, /切换/u));
+  assert.equal(byId("bot-auto-upload-crm").checked, false);
+  assert.equal(Object.keys(storage.data).length, 0);
+  active = botGateway;
+  storage.set = async () => { throw new Error("存储不可用"); };
+  change("bot-auto-upload-crm", true);
+  save.click();
+  await t.waitFor(() => assert.match(status.textContent, /存储不可用/u));
+  assert.equal(byId("bot-auto-upload-crm").checked, false);
+  assert.equal(status.hasAttribute("data-error"), true);
+});
+
+test("CRM links and manual imports keep the current gateway industry after a successful upload", async t => {
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({
+    getCrmGatewayStatus: async () => botGateway,
+    uploadToCrm: async request => {
+      assert.equal(request.flowReleaseStatus, botGateway);
+      return { ok: true, baseUrl: botGateway.baseUrl, created: 1, updated: 0, syncedIndices: [0] };
+    },
+  });
+  await open();
+  const link = byId("open-crm");
+  assert.equal(link.href, "https://gw.example/node/ai-agent-web/crm?industry=6");
+  byId("upload-crm").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /已上传 1 位/u));
+  assert.equal(link.href, "https://gw.example/node/ai-agent-web/crm?industry=6");
 });

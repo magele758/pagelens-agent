@@ -403,6 +403,7 @@ export function createFlowReleaseClient(options = {}) {
     const key = JSON.stringify([config.baseUrl, tenantId, userId, identify, edition]);
     if (scope.identityKey && scope.identityKey !== key) return denial("identity_changed");
     scope.identityKey = key;
+    scope.identity = identity;
     return null;
   }
 
@@ -575,6 +576,7 @@ export function createFlowReleaseClient(options = {}) {
     }
     return {
       scopeRevision,
+      ...(scope.identity ? { verifiedIdentity: scope.identity } : {}),
       mode: "remote",
       allowed: true,
       payload,

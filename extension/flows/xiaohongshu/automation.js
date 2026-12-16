@@ -180,6 +180,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
       scannedNotes: result.scannedNotes ?? 0,
       qualifiedNotes: result.qualifiedNotes ?? 0,
       summary: result.summary || {},
+      ...(result.aiAnalysis?.status ? { aiStatus: result.aiAnalysis.status } : {}),
       crmUpload: result.crmUpload || null,
       riskSignal: result.riskSignal || null,
       warnings: result.warnings || [],

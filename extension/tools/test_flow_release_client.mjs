@@ -258,6 +258,7 @@ test("workflow serials follow the gateway account without changing Bot routing",
     state.serial = 1;
     const switched = await prepare();
     assert.equal(switched.allowed, true, switched.reason);
+    assert.equal(switched.verifiedIdentity.scope, [identity.tenantId, identity.userId, identity.identify, identity.edition].join(":"));
     assert.equal(switched.fromCache, false);
     assert.equal((await prepare()).fromCache, true);
   }
@@ -780,8 +781,8 @@ test("carries flow-level serial and rollbackEpoch from ai-agent-node resolve sha
 
 test("gatewayOriginPattern strips the port and rejects non-http origins", () => {
   assert.equal(
-    gatewayOriginPattern("https://10.2.31.12:21006/aipaas-cgw/ai-agent-node"),
-    "https://10.2.31.12/*",
+    gatewayOriginPattern("https://192.0.2.12:21006/aipaas-cgw/ai-agent-node"),
+    "https://192.0.2.12/*",
   );
   assert.equal(gatewayOriginPattern("http://localhost:3000"), "http://localhost/*");
   assert.equal(gatewayOriginPattern("file:///tmp/pagelens.zip"), "");

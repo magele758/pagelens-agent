@@ -46,17 +46,41 @@ function panelMarkup(scoring, pacingProfiles) {
       <section aria-labelledby="xhs-collection-title">
         <h3 id="xhs-collection-title">热点话题与高质量笔记采集</h3>
         <label class="xhs-field">市场获客目标与目标客户画像
-          <textarea id="xhs-marketing-goal" rows="3" maxlength="1000" placeholder="例如：我们卖什么产品或服务；目标买家是谁、有哪些痛点；需要排除的人群（同行、代运营、广告号）" aria-label="市场获客目标与目标客户画像"></textarea>
+          <textarea id="xhs-marketing-goal" rows="3" maxlength="2400" placeholder="例如：我们卖什么产品或服务；目标买家是谁、有哪些痛点；需要排除的人群（同行、代运营、广告号）" aria-label="市场获客目标与目标客户画像"></textarea>
         </label>
-        <p class="xhs-muted">填写产品、适用人群和能解决的问题后，模型可据此建议搜索词并分析笔记。留空也能采集。</p>
+        <p class="xhs-muted">写明产品、客户痛点、购买信号和需要排除的人群，帮助模型区分潜在客户与同行。</p>
         <label class="xhs-field">关键词或话题
           <textarea id="xhs-keywords" rows="2" placeholder="AI工具, 独立开发, 效率神器" aria-label="关键词或话题" aria-describedby="xhs-keywords-hint"></textarea>
         </label>
-        <p id="xhs-keywords-hint" class="xhs-muted">以逗号或换行分隔。留空时从发现页选取热点。</p>
+        <p id="xhs-keywords-hint" class="xhs-muted">用逗号或换行分隔。留空时，手动采集读取热点，Bot 可按目标生成搜索词。</p>
         <div id="xhs-hot-topics" class="xhs-row" role="group" aria-label="发现页热点话题" hidden></div>
         <div class="xhs-row">
           <button id="xhs-fetch-topics" type="button" aria-label="读取当前页热点">读取当前页热点</button>
           <button id="xhs-suggest-keywords" type="button" aria-label="AI 建议搜索词">AI 建议搜索词</button>
+        </div>
+        <label class="xhs-check">
+          <input id="xhs-use-model" type="checkbox" aria-label="启用模型分析">启用模型分析
+        </label>
+        <div class="xhs-automation" role="group" aria-labelledby="xhs-automation-title">
+          <h3 id="xhs-automation-title">CRM 自动上传</h3>
+          <label class="xhs-check">
+            <input id="xhs-auto-upload-crm" type="checkbox" aria-label="采集完成后自动上传有价值用户到 CRM">手动采集完成后自动上传有价值用户
+          </label>
+          <label class="xhs-check">
+            <input id="xhs-bot-auto-upload-crm" type="checkbox" aria-describedby="xhs-bot-upload-hint">允许 Bot 按本机配置自动上传至同一账号 CRM
+          </label>
+          <div class="xhs-row">
+            <label class="xhs-field">Bot 入库条件
+              <select id="xhs-bot-upload-tier" aria-label="Bot 入库条件">
+                <option value="high">仅高意向</option>
+                <option value="high_medium">高意向和中意向</option>
+              </select>
+            </label>
+            <button type="button" id="xhs-save-bot-settings">保存 Bot 采集配置</button>
+          </div>
+          <p id="xhs-bot-upload-hint" class="xhs-muted">保存上方目标、搜索词、模型开关和 Bot 入库条件。Bot 可使用同一网关的模型，仅自动上传模型确认的匹配用户。</p>
+          <p id="xhs-target-hint" class="xhs-muted"></p>
+          <p id="xhs-bot-settings-status" aria-live="polite"></p>
         </div>
         <div class="xhs-grid">
           <label class="xhs-field">排序
@@ -86,9 +110,6 @@ function panelMarkup(scoring, pacingProfiles) {
           <select id="xhs-pacing" aria-label="阅读节奏" aria-describedby="xhs-pacing-hint"></select>
         </label>
         <p id="xhs-pacing-hint" class="xhs-muted">当前页模拟点击打开笔记，并按拟人阅读节奏停留、滚动（避免批量直跳链接触发风控）。</p>
-        <label class="xhs-check">
-          <input id="xhs-use-model" type="checkbox" aria-label="启用模型分析">启用模型分析
-        </label>
         <label class="xhs-field">分类标签（用于 CRM 关联搜索）
           <input id="xhs-category-tags" type="text" placeholder="例如：AI工具, 独立开发, 热点选题（逗号分隔）" aria-label="分类标签（用于 CRM 关联搜索）" autocomplete="off">
         </label>
@@ -98,9 +119,6 @@ function panelMarkup(scoring, pacingProfiles) {
             <input id="xhs-auto-tag-keywords" type="checkbox" aria-label="上报时自动附带关键词与话题标签">上报时自动附带关键词与话题标签
           </label>
         </div>
-        <label class="xhs-check">
-          <input id="xhs-auto-upload-crm" type="checkbox" aria-label="采集完成后自动上传有价值用户到 CRM">采集完成后自动上传有价值用户到 CRM
-        </label>
         <div class="xhs-row">
           <button id="xhs-collect" class="xhs-primary" type="button" aria-label="开始搜索并收集潜在用户">开始搜索并收集潜在用户</button>
           <button id="xhs-stop" type="button" aria-label="停止当前操作" hidden>停止</button>
@@ -109,6 +127,7 @@ function panelMarkup(scoring, pacingProfiles) {
       <section aria-labelledby="xhs-results-title">
         <h3 id="xhs-results-title">潜在用户列表与导出</h3>
         <p id="xhs-summary" class="xhs-caption"></p>
+        <p id="xhs-report-criteria" class="xhs-muted" hidden></p>
         <p id="xhs-status" role="status" aria-label="工作流状态"></p>
         <div id="xhs-ai-summary" role="region" aria-label="AI 市场洞察" hidden></div>
         <div class="xhs-row">
@@ -126,13 +145,13 @@ function panelMarkup(scoring, pacingProfiles) {
           <button id="xhs-select-all" type="button" aria-label="全选当前筛选结果">全选</button>
           <button id="xhs-invert-selection" type="button" aria-label="反选当前筛选结果">反选</button>
         </div>
-        <ul id="xhs-lead-list" aria-label="潜在用户列表"></ul>
         <div class="xhs-row">
           <button id="xhs-export-json" type="button" aria-label="导出 JSON">导出 JSON</button>
           <button id="xhs-export-csv" type="button" aria-label="导出 CSV">导出 CSV</button>
           <button id="xhs-upload-crm" class="xhs-primary" type="button" aria-label="上传有价值用户到 CRM (0)">上传有价值用户到 CRM (0)</button>
           <a id="xhs-open-crm" target="_blank" rel="noopener" hidden>打开 CRM</a>
         </div>
+        <ul id="xhs-lead-list" aria-label="潜在用户列表"></ul>
         <div class="xhs-row">
           <button id="xhs-crm-config-toggle" type="button" aria-expanded="false" aria-controls="xhs-crm-config">CRM 地址</button>
           <p id="xhs-crm-lock-hint" class="xhs-muted" hidden></p>
@@ -239,7 +258,7 @@ function connectPanel(deps, scoring) {
     collectTopics, discoverLeads, loadReport,
     suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
-    loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, reportRemoteEvent = null, crm } = deps;
+    loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm } = deps;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
   const { panel: p, dialog } = panelMarkup(scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
@@ -263,6 +282,14 @@ function connectPanel(deps, scoring) {
   let remoteRuleLabel = "";
   let lastRemoteRelease = null;
   let gatewayStatus = null;
+  let botGateway = null;
+  let botSettings = null;
+  let savingBot = false;
+  const botAuto = p["bot-auto-upload-crm"];
+  const botTier = p["bot-upload-tier"];
+  const saveBot = p["save-bot-settings"];
+  const botStatus = p["bot-settings-status"];
+  const edited = new Set();
   let crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
   const missingCrmUrlMessage = "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811 或公司网关地址。";
 
@@ -279,9 +306,12 @@ function connectPanel(deps, scoring) {
     try { return getSettings() ?? undefined; } catch { return undefined; }
   }
 
-  function setCrmLink(url) {
+  function crmPageUrl(baseUrl) {
+    return buildCrmPageUrl(baseUrl, crm.crmIndustryCode(baseUrl, gatewayStatus));
+  }
+
+  function setCrmLink(href) {
     const link = p["open-crm"];
-    const href = normalizeCrmBaseUrl(url);
     if (!href) {
       link.hidden = true;
       link.removeAttribute("href");
@@ -413,7 +443,7 @@ function connectPanel(deps, scoring) {
         settings: currentSettings(),
       });
       if (!stillOpen(current)) return;
-      crmResolved = { ...resolved, crmUrl: buildCrmPageUrl(resolved.baseUrl) };
+      crmResolved = { ...resolved, crmUrl: crmPageUrl(resolved.baseUrl) };
       paintCrmChrome();
     } catch {
       if (!stillOpen(current)) return;
@@ -426,7 +456,7 @@ function connectPanel(deps, scoring) {
   function rememberCrmResult(result) {
     if (!result?.crmUrl && !result?.baseUrl) return;
     const baseUrl = normalizeCrmBaseUrl(result.baseUrl) || crmResolved.baseUrl;
-    const crmUrl = normalizeCrmBaseUrl(result.crmUrl) || buildCrmPageUrl(baseUrl);
+    const crmUrl = crmPageUrl(baseUrl);
     crmResolved = {
       ...crmResolved,
       baseUrl,
@@ -544,7 +574,9 @@ function connectPanel(deps, scoring) {
 
   function renderControls() {
     const busy = Boolean(working);
-    const unavailable = busy || remoteGate || restoring || prechecking;
+    const unavailable = busy || remoteGate || restoring || prechecking || savingBot;
+    botAuto.disabled = saveBot.disabled = unavailable || !botSettings?.available;
+    botTier.disabled = botAuto.disabled || !botAuto.checked;
     p["fetch-topics"].disabled = p.collect.disabled = p["suggest-keywords"].disabled = unavailable;
     p.reanalyze.disabled = unavailable || !report;
     p.stop.hidden = !busy;
@@ -552,7 +584,7 @@ function connectPanel(deps, scoring) {
     for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
       p["include-authors"], p["intent-keywords"],
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
-      input.disabled = busy || remoteGate;
+      input.disabled = busy || remoteGate || savingBot;
     }
     for (const button of p["lead-list"].querySelectorAll("button")) button.disabled = unavailable;
     p["crm-base-url"].disabled = p["crm-save-url"].disabled = p["crm-config-toggle"].disabled = unavailable;
@@ -635,8 +667,11 @@ function connectPanel(deps, scoring) {
       if (permission !== true && !permission?.ok) throw new Error("请授予 CRM 网关访问权限。");
       signal.throwIfAborted();
       const result = await syncCrmOutcome({
-        baseUrl, signal, outcome: event,
-        lead: { userId: lead.userId, crmLeadId: lead.crmLeadId, crmBaseUrl: bound },
+        baseUrl, signal, outcome: event, flowReleaseStatus: gatewayStatus,
+        lead: {
+          userId: lead.userId, crmLeadId: lead.crmLeadId, crmBaseUrl: bound,
+          ...(lead.crmIndustryCode != null ? { crmIndustryCode: lead.crmIndustryCode } : {}),
+        },
       });
       if (!result?.ok) throw new Error(result?.error || "CRM 未确认同步。");
       lead.crmBaseUrl = bound;
@@ -702,6 +737,7 @@ function connectPanel(deps, scoring) {
 
   function addKeyword(keyword) {
     p.keywords.value = scoring.parseKeywordList([...scoring.parseKeywordList(p.keywords.value), keyword]).join("\n");
+    draftChanged(p.keywords);
     p.keywords.focus();
   }
 
@@ -741,6 +777,15 @@ function connectPanel(deps, scoring) {
   function showReport(value) {
     report = value;
     selected.clear();
+    const criteria = p["report-criteria"];
+    criteria.hidden = !report;
+    if (report) {
+      const goal = report.marketingGoal?.trim?.() || "未填写";
+      const terms = scoring.parseKeywordList(report.keywords).join("、") || "未指定";
+      const receipt = report.crmUpload;
+      const crmInfo = receipt?.ok ? crmSummary(receipt) : receipt?.message || "未自动上传 CRM";
+      criteria.textContent = `采集目标与画像　${goal}\n实际搜索词　${terms}\n${crmInfo}`;
+    }
     filter.value = leads().some(lead => lead.tier === "irrelevant") ? "qualified" : "all";
     renderAiSummary();
     if (report?.hotTopics?.length) {
@@ -873,6 +918,101 @@ function connectPanel(deps, scoring) {
         result.ok === false);
     },
   }));
+  // The form is a draft. Only an explicit save can authorize future remote uploads.
+  function botMessage(message, error = false) {
+    botStatus.textContent = message;
+    botStatus.toggleAttribute("data-error", error);
+  }
+
+  function renderTargetHint() {
+    const hint = p["target-hint"];
+    hint.textContent = !p["use-model"].checked ? "当前仅用规则评分。Bot 自动入库需要开启模型分析。"
+      : !p["marketing-goal"].value.trim() ? "请填写获客目标和客户画像，供模型判断意向。"
+      : !p.keywords.value.trim() ? "未填搜索词，Bot 将按目标建议搜索词。"
+      : "";
+    hint.hidden = !hint.textContent;
+  }
+
+  function draftChanged(field) {
+    edited.add(field);
+    renderTargetHint();
+    if (botSettings?.available) botMessage("配置有改动，请保存后供 Bot 使用。");
+  }
+
+  function botLabel() {
+    const label = crmIdentityLabel(botGateway?.identity);
+    const bucket = botGateway?.identity?.edition;
+    const target = [label, bucket].filter(Boolean).join(" · ");
+    const state = botSettings.autoUploadCrm
+      ? (botSettings.autoUploadTier === "high_medium" ? "自动上传高、中意向用户" : "仅自动上传高意向用户")
+      : "自动上传已关闭";
+    return [target, state].filter(Boolean).join(" · ");
+  }
+
+  async function persistBotSettings(revoke = false) {
+    if (!botSettings?.available || savingBot || restoring || working || !dialog.open) return;
+    const current = generation;
+    // Disabling uses the saved settings so that it never commits a partially edited draft.
+    const config = revoke ? { ...botSettings, autoUploadCrm: false } : {
+      marketingGoal: p["marketing-goal"].value.trim(),
+      keywords: scoring.parseKeywordList(p.keywords.value),
+      useModel: p["use-model"].checked,
+      autoUploadCrm: botAuto.checked,
+      autoUploadTier: botTier.value,
+    };
+    if (!revoke && (config.keywords.length > 5 || config.keywords.some(term => term.length > 100))) {
+      botMessage("Bot 最多保存 5 个搜索词，每个不超过 100 个字符。", true);
+      p.keywords.focus();
+      return;
+    }
+    if (config.autoUploadCrm && !config.marketingGoal) {
+      botMessage("自动上传需要获客目标与客户画像，请先填写。", true);
+      p["marketing-goal"].focus();
+      return;
+    }
+    if (config.autoUploadCrm && !config.useModel) {
+      botMessage("自动上传需要启用模型分析并确认用户意向。", true);
+      p["use-model"].focus();
+      return;
+    }
+    const target = botGateway;
+    savingBot = true;
+    botMessage("正在保存…");
+    renderControls();
+    try {
+      if (!revoke) {
+        const active = await getCrmGatewayStatus();
+        if (!stillOpen(current)) return;
+        if (bot.xhsBotSettingsKey(active) !== bot.xhsBotSettingsKey(target)) throw new Error("账号或行业已切换，请重新打开工作流。");
+      }
+      const saved = await bot.saveXhsBotSettings(target, config, storage);
+      if (!stillOpen(current)) return;
+      if (!saved?.available || saved.autoUploadCrm !== config.autoUploadCrm) throw new Error("未能保存 Bot 采集配置，请重试。");
+      botSettings = saved;
+      if (!revoke) edited.clear();
+      botMessage(revoke ? "已关闭 Bot 自动上传。" : `已保存 · ${botLabel()}`);
+    } catch (error) {
+      if (!stillOpen(current)) return;
+      botAuto.checked = botSettings.autoUploadCrm === true;
+      botMessage(error?.message || "未能保存 Bot 采集配置，请重试。", true);
+    } finally {
+      savingBot = false;
+      if (dialog.open) renderControls();
+    }
+  }
+
+  for (const input of [p["marketing-goal"], p.keywords, p["use-model"]]) {
+    input.addEventListener("change", () => draftChanged(input));
+    if (input.type !== "checkbox") input.addEventListener("input", () => draftChanged(input));
+  }
+  botTier.addEventListener("change", () => draftChanged(botTier));
+  botAuto.addEventListener("change", () => {
+    if (!botAuto.checked && botSettings?.autoUploadCrm) void persistBotSettings(true);
+    else draftChanged(botAuto);
+    renderControls();
+  });
+  saveBot.addEventListener("click", () => void persistBotSettings());
+
   async function persistGoal(goal) {
     try {
       await saveGoal?.(goal, storage);
@@ -881,7 +1021,9 @@ function connectPanel(deps, scoring) {
     }
   }
 
-  p["marketing-goal"].addEventListener("blur", () => void persistGoal(p["marketing-goal"].value.trim()));
+  p["marketing-goal"].addEventListener("blur", () => {
+    if (edited.has(p["marketing-goal"])) void persistGoal(p["marketing-goal"].value.trim());
+  });
   p["category-tags"].addEventListener("blur", () => void persistCrmPrefs());
   p["tags-from-keywords"].addEventListener("click", () => {
     if (p["tags-from-keywords"].disabled || working || restoring) return;
@@ -1182,24 +1324,54 @@ function connectPanel(deps, scoring) {
     status("");
     topics = [];
     suggestions.clear();
+    const draft = new Map([...edited].filter(field => field !== botAuto && field !== botTier)
+      .map(field => [field, field.type === "checkbox" ? field.checked : field.value]));
+    edited.clear();
+    botSettings = null;
+    botAuto.checked = false;
+    botTier.value = "high";
+    botMessage("正在读取当前账号的配置…");
     p["marketing-goal"].value = "";
+    p.keywords.value = "";
     p["category-tags"].value = "";
     p["auto-tag-keywords"].checked = true;
     p["auto-upload-crm"].checked = false;
     renderTopics();
     showReport(null);
     dialog.showModal();
-    const [saved, savedGoal, savedPrefs] = await Promise.allSettled([
+    const [saved, savedGoal, savedPrefs, savedBot] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
-      refreshCrmTarget(current),
+      refreshCrmTarget(current).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
     ]);
     if (stillOpen(current)) {
       restoring = false;
       const savedReport = saved.status === "fulfilled" ? saved.value : null;
       const goal = savedGoal.status === "fulfilled" && typeof savedGoal.value === "string" ? savedGoal.value.trim() : "";
-      p["marketing-goal"].value = goal || (typeof savedReport?.marketingGoal === "string" ? savedReport.marketingGoal : "");
+      const sameAccount = bot.xhsBotSettingsKey(botGateway) === bot.xhsBotSettingsKey(gatewayStatus);
+      botGateway = gatewayStatus;
+      botSettings = savedBot.status === "fulfilled" ? savedBot.value : null;
+      const configured = botSettings?.available && botSettings.configured;
+      const source = configured ? botSettings : savedReport;
+      const reportGoal = typeof savedReport?.marketingGoal === "string" ? savedReport.marketingGoal : "";
+      const restore = (field, value) => {
+        if (edited.has(field)) return;
+        if (sameAccount && draft.has(field)) {
+          value = draft.get(field);
+          edited.add(field);
+        }
+        if (field.type === "checkbox") field.checked = value;
+        else field.value = value;
+      };
+      restore(p["marketing-goal"], configured ? botSettings.marketingGoal : goal || reportGoal);
+      restore(p.keywords, scoring.parseKeywordList(source?.keywords).join("\n"));
+      restore(p["use-model"], configured ? botSettings.useModel : true);
+      botAuto.checked = configured && botSettings.autoUploadCrm === true;
+      botTier.value = configured ? botSettings.autoUploadTier : "high";
+      renderTargetHint();
+      botMessage(!botSettings?.available ? "请连接工作台并同步当前账号，再配置 Bot。"
+        : edited.size ? "配置有改动，请保存后供 Bot 使用。" : botLabel());
       const prefs = savedPrefs.status === "fulfilled" && savedPrefs.value && typeof savedPrefs.value === "object"
         ? savedPrefs.value
         : null;
@@ -1241,14 +1413,14 @@ export function bindXiaohongshuLeadPanel({
   let open;
   return async function openXiaohongshuLeadDiscovery() {
     if (!open) {
-      const [scoring, pacing, crm] = await Promise.all([
-        import("./scoring.js"), import("./human-pacing.js"), import("./crm-upload.js"),
+      const [scoring, pacing, crm, bot] = await Promise.all([
+        import("./scoring.js"), import("./human-pacing.js"), import("./crm-upload.js"), import("./bot-settings.js"),
       ]);
       open ??= connectPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads,
         loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
-        loadCrmPrefs, saveCrmPrefs, ensureCrmPermission, crm,
+        loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
       }, scoring);
     }
     return open();

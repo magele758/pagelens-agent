@@ -698,6 +698,10 @@ export async function runXhsLeadDiscovery({
         searchKeyword,
         aiScreening: card.aiScreening || null,
         note: { ...detail.note, url, searchKeyword },
+        // The visible sample can be shorter than the site's reported count.
+        // Re-ranking must not discard a qualified note just because we capped comments.
+        commentCount: detail.note.commentCount ?? (typeof detail.note.comments === "number"
+          ? detail.note.comments : card.commentCount ?? card.comments),
         comments: detail.comments || [],
       });
       topicLists.push(detail.hotTopics);

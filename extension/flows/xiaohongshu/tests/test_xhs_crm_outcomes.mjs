@@ -151,3 +151,22 @@ test("authentication failures, malformed responses and server errors fail withou
     assert.doesNotMatch(result.error, /不能上传/);
   }
 });
+
+test("industry-scoped outcome reads, writes and readback stay in the original bucket", async () => {
+  const crm = fixture();
+  const headers = [];
+  const sync = industryCode => crm.sync(contact, {
+    lead: { ...lead, crmIndustryCode: "6" },
+    flowReleaseStatus: { baseUrl, industryCode },
+    fetchFn: (url, init) => {
+      headers.push(init.headers["x-industry-code"]);
+      return crm.fetchFn(url, init);
+    },
+  });
+  assert.equal((await sync("7")).code, "identity_mismatch");
+  assert.equal((await sync("invalid")).code, "invalid_industry");
+  assert.equal((await sync("")).code, "identity_mismatch");
+  assert.deepEqual(headers, []);
+  assert.equal((await sync("6")).ok, true);
+  assert.deepEqual(headers, ["6", "6", "6"]);
+});
