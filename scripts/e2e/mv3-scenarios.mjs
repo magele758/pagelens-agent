@@ -232,6 +232,8 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
   // SW message routing, chrome.storage.local persistence & cross-page broadcast.
   // ---------------------------------------------------------------------------
   let unmodifiedSession = null;
+  let phase1Fixture = null;
+  const phase1Panels = [];
   try {
     unmodifiedSession = await launchMv3ExtensionContext({
       extensionDir: EXTENSION_DIR,
@@ -429,11 +431,9 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
     // not in the install host list (for example zhihu.com). identify-tab uses
     // addHostAccessRequest, a non-blocking toolbar request, so the click must
     // not open a modal permission bubble or ask for the tabs permission.
-    const phase1Fixture = await startLocalFixtureServer();
-    const phase1Panels = [];
+    phase1Fixture = await startLocalFixtureServer();
     const phase1Warnings = [];
-    try {
-      await runScenarioStep(
+    await runScenarioStep(
         scenarios,
         {
           id: 'unpreauthorized-origin-fail-closed',
@@ -698,14 +698,12 @@ export async function runAllMv3Scenarios({ headless = true, outputDir = '' } = {
           return { alphaTabId: alphaTab.id, windowId: alphaTab.windowId, permProbe };
         },
       );
-    } finally {
-      for (const panel of phase1Panels) await panel.detach().catch(() => {});
-      await phase1Fixture.close();
-    }
 
     mergeErrors(tracker.snapshot());
   } finally {
+    for (const panel of phase1Panels) await panel.detach().catch(() => {});
     if (unmodifiedSession) await unmodifiedSession.close();
+    if (phase1Fixture) await phase1Fixture.close();
   }
 
   // ---------------------------------------------------------------------------
