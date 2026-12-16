@@ -208,10 +208,14 @@ function openPermissionPrompt(doc, { title = TITLE, reason = "", query, request,
       return;
     }
     ensurePromptStyle(doc);
-    const overlay = doc.createElement("div");
+    // A body overlay is inert behind a workflow opened with showModal(), regardless of z-index.
+    const dialog = doc.createElement("dialog");
+    const native = typeof dialog.showModal === "function";
+    const overlay = native ? dialog : doc.createElement("div");
     overlay.className = "pl-permission";
     overlay.setAttribute("role", "dialog");
     overlay.setAttribute("aria-modal", "true");
+    overlay.setAttribute("aria-labelledby", "pl-permission-title");
     const card = doc.createElement("div");
     card.className = "pl-permission-card";
     const heading = doc.createElement("h2");
@@ -238,13 +242,27 @@ function openPermissionPrompt(doc, { title = TITLE, reason = "", query, request,
       if (closed) return;
       closed = true;
       permissionsApi?.onAdded?.removeListener?.(onAdded);
+      if (!native) doc.removeEventListener("keydown", onEscape, true);
+      if (overlay.open) overlay.close?.();
       overlay.remove();
       settle();
+    };
+    const cancel = () => close(() => resolve(false));
+    const onEscape = event => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      event.preventDefault();
+      event.stopPropagation();
+      cancel();
     };
     const onAdded = async () => {
       if (await containsPermission(permissionsApi, query)) close(() => resolve(true));
     };
-    deny.addEventListener("click", () => close(() => resolve(false)));
+    deny.addEventListener("click", cancel);
+    overlay.addEventListener("cancel", event => {
+      event.preventDefault();
+      cancel();
+    });
+    overlay.addEventListener("close", cancel);
     grant.addEventListener("click", () => {
       grant.disabled = true;
       let pending;
@@ -262,7 +280,21 @@ function openPermissionPrompt(doc, { title = TITLE, reason = "", query, request,
     actions.append(deny, grant);
     card.append(heading, body, note, actions);
     overlay.append(card);
-    doc.body.append(overlay);
+    if (native) {
+      doc.body.append(overlay);
+      try {
+        dialog.showModal();
+      } catch (error) {
+        close(() => reject(error));
+        return;
+      }
+    } else {
+      const workflows = doc.querySelectorAll("dialog[open]");
+      const parent = doc.activeElement?.closest("dialog[open]") || workflows[workflows.length - 1] || doc.body;
+      parent.append(overlay);
+      doc.addEventListener("keydown", onEscape, true);
+      deny.focus();
+    }
     permissionsApi?.onAdded?.addListener?.(onAdded);
     if (permissionsApi?.contains) void onAdded();
   });
@@ -525,6 +557,9 @@ function ensurePromptStyle(doc) {
   style.id = "pl-permission-style";
   style.textContent = `
     .pl-permission { position: fixed; inset: 0; z-index: 2147483646; background: rgba(28, 25, 23, 0.45); display: flex; align-items: flex-end; justify-content: center; padding: 16px; }
+    dialog.pl-permission { box-sizing: border-box; width: 100%; height: 100%; max-width: none; max-height: none; margin: 0; border: 0; }
+    dialog.pl-permission::backdrop { background: transparent; }
+    dialog.pl-permission:not([open]) { display: none; }
     .pl-permission-card { width: min(420px, 100%); background: var(--surface, #fff); color: var(--ink, #1c1917); border: 1px solid var(--line, #e6e1d8); border-radius: 14px; padding: 16px; box-shadow: 0 16px 40px rgba(28, 25, 23, 0.18); }
     .pl-permission-card h2 { margin: 0 0 8px; font-size: 15px; }
     .pl-permission-reason, .pl-permission-note { margin: 0 0 10px; }

@@ -41,9 +41,9 @@ node tools/agent-inbox.mjs wait JOB_ID --timeout 300000
 
 ## Bot 远程只读采集
 
-1. 首次使用时，在 Chrome 中允许扩展访问 `https://www.xiaohongshu.com/*`，并在同一浏览器登录小红书。可在流程面板点「读取当前页热点」完成站点授权。设置中连接网关并勾选「接收 Bot 远程定时任务」。
+1. 首次使用时，在 Chrome 中允许扩展访问 `https://www.xiaohongshu.com/*`，并在同一浏览器登录小红书。可在流程面板点「读取当前页热点」完成站点授权。在「设置 → 基础配置」连接网关，点「加载行业」，选择与 Bot 工作台左上角相同的行业后保存设备标识。确认账号的版本字段与工作台一致并勾选「接收 Bot 远程定时任务」。
 2. 在普通 Bot 私聊中用 `pagelens_list_devices` 核对设备在线，再用 `pagelens_list_capabilities` 确认该设备声明了 `xhs-lead-discovery`。直连设备可在兼容模式下按 ID 派发，启用中继时可在员工设定中单独绑定浏览器与授权此 Flow。
-3. 用 `pagelens_dispatch_flow` 指定 `targetDeviceId` 和 `flowId: "xhs-lead-discovery"`。小样本测试参数为 `params: {"keywords":["AI工具"],"maxNotes":1,"minLikes":0,"minComments":0,"maxScrollRounds":0}`。同名顶层筛选条件优先于 `criteria`。最多 5 个关键词，每次最多 8 篇，签名规则可进一步限制数量。
+3. 用 `pagelens_dispatch_flow` 指定 `targetDeviceId` 和 `flowId: "xhs-lead-discovery"`。小样本测试参数为 `params: {"keywords":["AI工具"],"maxNotes":1,"minLikes":0,"minComments":0,"maxScrollRounds":0}`。同名顶层筛选条件优先于 `criteria`。最多 5 个关键词，每次最多读取 8 篇详情，签名规则可进一步限制数量。`maxNotes` 限制读取详情的笔记数，搜索列表的扫描数和候选线索数可能更大。
 4. 用 `pagelens_query_task` 按任务 ID 核对回执。检查成功状态、已读详情数 `detailedNotes` 和线索数 `leadsCount`。发现页扫描数可能大于打开详情上限。登录或验证提示会中止任务。插件在独立后台标签执行，关闭模型分析和 CRM 上传，Bot 收到汇总，明细保存在插件的上次采集报告中。
 
 ## 采集边界

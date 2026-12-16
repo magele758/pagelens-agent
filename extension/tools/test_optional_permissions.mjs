@@ -502,6 +502,72 @@ function fakeApi(contains) {
 }
 
 {
+  const { window } = new JSDOM('<body><dialog id="xhs"></dialog></body>');
+  const doc = window.document;
+  const workflow = doc.getElementById("xhs");
+  // Model the native top layer, which jsdom does not implement.
+  const stack = [];
+  window.HTMLDialogElement.prototype.showModal = function () {
+    assert.ok(this.isConnected);
+    this.open = true;
+    stack.push(this);
+  };
+  window.HTMLDialogElement.prototype.close = function () {
+    assert.equal(stack.pop(), this);
+    this.open = false;
+    this.dispatchEvent(new window.Event("close"));
+  };
+  workflow.showModal();
+  const listeners = new Set();
+  const requests = [];
+  const query = { origins: ["https://www.xiaohongshu.com/*"] };
+  const prompt = () => mountPermissionPrompt(doc, {
+    query,
+    permissionsApi: { onAdded: {
+      addListener: fn => listeners.add(fn),
+      removeListener: fn => listeners.delete(fn),
+    } },
+    request(value) { requests.push(value); return true; },
+  });
+  for (const action of ["cancel", "close", "deny", "grant"]) {
+    const pending = prompt();
+    const overlay = doc.querySelector(".pl-permission");
+    assert.deepEqual(stack, [workflow, overlay], "grant prompt must be above the workflow");
+    assert.equal(listeners.size, 1);
+    assert.deepEqual(requests, []);
+    if (action === "cancel") overlay.dispatchEvent(new window.Event("cancel", { cancelable: true }));
+    else if (action === "close") overlay.close();
+    else overlay.querySelector(`[data-pl-permission-${action}]`).click();
+    assert.equal(await pending, action === "grant");
+    assert.deepEqual(stack, [workflow]);
+    assert.ok(workflow.open);
+    assert.equal(listeners.size, 0);
+    assert.equal(doc.querySelector(".pl-permission"), null);
+  }
+  assert.deepEqual(requests, [query], "only an explicit grant requests the single site");
+}
+
+{
+  const { window } = new JSDOM('<body><dialog open><button>读取当前页热点</button></dialog></body>');
+  const doc = window.document;
+  const workflow = doc.querySelector("dialog");
+  window.HTMLDialogElement.prototype.showModal = undefined;
+  window.HTMLDialogElement = undefined;
+  const pending = mountPermissionPrompt(doc, {
+    query: { origins: ["https://www.xiaohongshu.com/*"] },
+    request: () => assert.fail("Escape must not request access"),
+  });
+  const overlay = workflow.querySelector(".pl-permission");
+  assert.ok(overlay, "fallback stays inside the active dialog");
+  const escape = () => new window.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true });
+  assert.equal(overlay.dispatchEvent(escape()), false);
+  assert.equal(await pending, false);
+  assert.equal(doc.querySelector(".pl-permission"), null);
+  assert.ok(workflow.open);
+  assert.equal(workflow.dispatchEvent(escape()), true, "the escape handler was removed");
+}
+
+{
   const dom = new JSDOM("<!doctype html><body></body>");
   let granted = false;
   let requestCount = 0;
