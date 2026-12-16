@@ -251,7 +251,8 @@ function modelChoice(payload) {
 
 /** Offline completions for keyword suggestions and lead reanalysis. No DM copy. */
 export function handleXhsReadOnlyModelCompletion(sysText, userText) {
-  if (/建议站内搜索关键词/.test(sysText)) {
+  // Route by the response schema, not the wording of the marketing prompt.
+  if (/"keywords"\s*:\s*\[\s*\{\s*"keyword"/.test(sysText)) {
     return modelChoice({
       keywords: [{
         keyword: 'SKU表格核对',
