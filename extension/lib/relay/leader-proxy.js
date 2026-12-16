@@ -131,10 +131,11 @@ export function scopesEqual(a, b) {
   const left = normalizeScopeTuple(a);
   const right = normalizeScopeTuple(b);
   if (!left || !right) return false;
+  // Relay devices share a verified account across industries and product lines.
+  // Edition remains part of the wire scope as gateway metadata.
   return left.tenantId === right.tenantId
     && left.userId === right.userId
-    && left.identify === right.identify
-    && left.edition === right.edition;
+    && left.identify === right.identify;
 }
 
 export function stripCookieFields(value, depth = 0) {

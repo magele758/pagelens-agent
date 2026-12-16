@@ -182,7 +182,7 @@ class RelayStore {
   }
 
   scopeVaults() {
-    return fs.readdirSync(this.dir).filter(name => SCOPED_VAULT.test(name))
+    return fs.readdirSync(this.dir).filter(name => SCOPED_VAULT.test(name)).sort()
       .map(name => ({ name, value: this.readVault(name) }));
   }
 }
@@ -198,7 +198,16 @@ function normalizeScope(raw) {
 }
 
 function scopeKey(scope) {
-  return [scope.tenantId, scope.userId, scope.identify, scope.edition].join("|");
+  // Gateway editions can change with the selected industry for the same account.
+  return [scope.tenantId, scope.userId, scope.identify].join("|");
+}
+
+function scopeStateKey({ scope, baseUrl }) {
+  return JSON.stringify([baseUrl, scopeKey(scope)]);
+}
+
+function scopeVaultName(key) {
+  return `relay-auth.${hash(key)}.vault`;
 }
 
 function baseUrlOf(raw) {
@@ -414,17 +423,7 @@ class RelayDaemon {
       if (!stat.isDirectory()) throw fail("unsafe_private_storage");
       this.release = acquireLock(path.join(this.dir, "relay.lock"));
       this.store = new RelayStore(this.dir);
-      for (const { name, value } of this.store.scopeVaults()) {
-        const binding = enrollment(value);
-        const state = this.scopeFor(binding);
-        if (state.vault !== name) throw fail("invalid_scoped_vault");
-        if (value.revoked === true) state.mode = "revoked";
-        else if (TOKEN.test(value.relayToken) && Number.isFinite(value.expiresAt) && value.expiresAt > this.now()) {
-          state.token = value.relayToken;
-          state.expiresAt = value.expiresAt;
-          state.mode = "relay_token";
-        }
-      }
+      this.restoreScopes();
       const server = this.server = createServer({
         headersTimeout: 5_000, requestTimeout: 10_000, connectionsCheckingInterval: 1_000,
         keepAliveTimeout: 1_000,
@@ -835,8 +834,6 @@ class RelayDaemon {
     } else {
       if (!session.authProbe) {
         this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
-        const existing = this.scopes.get(key);
-        if (existing && existing.baseUrl !== reportedUrl) throw fail("scope_endpoint_mismatch", 403);
         const candidate = { scope: reported, baseUrl: reportedUrl, key };
         session.authProbe = candidate;
         candidate.result = this.verifyLogin(session, candidate);
@@ -894,13 +891,50 @@ class RelayDaemon {
     return changed;
   }
 
-  scopeFor({ scope, baseUrl }) {
-    const key = scopeKey(scope);
+  restoreScopes() {
+    const byAccount = new Map();
+    for (const { name, value } of this.store.scopeVaults()) {
+      const binding = enrollment(value);
+      if (!binding.scope) throw fail("invalid_scoped_vault");
+      const key = scopeStateKey(binding);
+      const canonical = name === scopeVaultName(key);
+      const legacyKey = `${scopeKey(binding.scope)}|${binding.scope.edition}`;
+      if (!canonical && name !== scopeVaultName(legacyKey)) throw fail("invalid_scoped_vault");
+      if (!byAccount.has(key)) byAccount.set(key, []);
+      byAccount.get(key).push({ binding, canonical, value });
+    }
+    const now = this.now();
+    const hasLiveToken = value => typeof value.relayToken === "string" && TOKEN.test(value.relayToken)
+      && Number.isFinite(value.expiresAt) && value.expiresAt > now;
+    for (const entries of byAccount.values()) {
+      const canonical = entries.find(entry => entry.canonical);
+      const latest = entries.reduce((best, entry) => hasLiveToken(entry.value)
+        && (!hasLiveToken(best.value) || entry.value.expiresAt > best.value.expiresAt) ? entry : best);
+      const preferred = canonical ?? latest;
+      const state = this.scopeFor(preferred.binding);
+      // A legacy revocation applies to every edition of the same account at this gateway.
+      const revoked = canonical?.value.revoked === true ? canonical
+        : entries.find(entry => entry.value.revoked === true);
+      const selected = revoked ?? preferred;
+      if (revoked) state.mode = "revoked";
+      else if (hasLiveToken(selected.value)) {
+        state.token = selected.value.relayToken;
+        state.expiresAt = selected.value.expiresAt;
+        state.mode = "relay_token";
+      }
+      if (!selected.canonical) {
+        const payload = revoked ? { revoked: true } : { relayToken: state.token, expiresAt: state.expiresAt };
+        this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, ...payload });
+      }
+    }
+  }
+
+  scopeFor(binding) {
+    const key = scopeStateKey(binding);
     let state = this.scopes.get(key);
-    if (state && state.baseUrl !== baseUrl) throw fail("scope_endpoint_mismatch", 403);
     if (!state) {
       state = {
-        scope, baseUrl, vault: `relay-auth.${hash(key)}.vault`, members: new Set(),
+        scope: binding.scope, baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
         mode: "waiting", nextMint: 0, nextStream: 0, cancelled: new Map(),
       };
       this.scopes.set(key, state);

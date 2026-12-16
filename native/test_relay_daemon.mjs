@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { createServer, request } from "node:http";
@@ -709,6 +709,74 @@ test("migrates a legacy auth sequence without trusting legacy native bootstrap s
   assert.equal((await mode(stale, "waiting", false)).scope, undefined);
 });
 
+test("restores edition-keyed vaults and applies legacy revocation only at its gateway", testOptions, async (t) => {
+  const local = await fixture(t);
+  const cloud = await mockCloud(t);
+  const otherCloud = await mockCloud(t);
+  const company = { ...scope("legacy-shared-company"), edition: "0-6" };
+  const otherEdition = { ...company, edition: "0-88" };
+  const otherGatewayScope = { ...company, edition: "0-42" };
+  const token = "plr_mock-legacy-vault-token";
+  const otherToken = "plr_mock-legacy-other-gateway-token";
+  const account = cloud.addAccount(token, local.info.relayId);
+  otherCloud.addAccount(otherToken, local.info.relayId);
+  const accountKey = [company.tenantId, company.userId, company.identify].join("|");
+  const vaultName = (key) => `relay-auth.${createHash("sha256").update(key).digest("hex")}.vault`;
+  const canonicalName = vaultName(JSON.stringify([cloud.baseUrl, accountKey]));
+  const otherCanonicalName = vaultName(JSON.stringify([otherCloud.baseUrl, accountKey]));
+  const legacyName = vaultName(`${accountKey}|${company.edition}`);
+  const binding = { scope: company, baseUrl: cloud.baseUrl };
+  const otherBinding = { scope: otherGatewayScope, baseUrl: otherCloud.baseUrl };
+  const grant = local.daemon.createPairCode({}, binding);
+  const otherGrant = local.daemon.createPairCode({}, otherBinding);
+  const { json: credential } = await pair(local, { code: grant.code });
+  const { json: otherCredential } = await pair(local, { code: otherGrant.code });
+  assert.equal(credential.ok, true);
+  assert.equal(otherCredential.ok, true);
+  local.daemon.store.writeVault(legacyName, { ...binding, relayToken: token, expiresAt: Date.now() + 60_000 });
+  local.daemon.store.writeVault(vaultName(`${accountKey}|${otherGatewayScope.edition}`), {
+    ...otherBinding, relayToken: otherToken, expiresAt: Date.now() + 60_000,
+  });
+  await local.daemon.close();
+
+  const restored = await startDaemon(local.directory);
+  const browser = await connectBrowser(t, restored, credential);
+  const otherBrowser = await connectBrowser(t, restored, otherCredential);
+  reportDevice(browser);
+  reportDevice(otherBrowser);
+  await mode(browser, "relay_token", false);
+  await mode(otherBrowser, "relay_token", false);
+  await waitForRegistration(restored, cloud, token, browser.welcome.deviceId);
+  await waitForRegistration(restored, otherCloud, otherToken, otherBrowser.welcome.deviceId);
+  assert.equal(restored.daemon.store.readVault(canonicalName).relayToken, token);
+  assert.equal(restored.daemon.store.readVault(otherCanonicalName).relayToken, otherToken);
+  assert.equal(restored.daemon.scopes.size, 2);
+  await until(() => account.streams.size, "restored legacy SSE stream");
+
+  // An earlier daemon could revoke a sibling edition while leaving the first token live on disk.
+  restored.daemon.store.writeVault(vaultName(`${accountKey}|${otherEdition.edition}`), {
+    ...binding, scope: otherEdition, revoked: true,
+  });
+  await restored.daemon.close();
+  const requestCount = cloud.requests.length;
+  const otherRequestCount = otherCloud.requests.length;
+  const afterRevocation = await startDaemon(local.directory);
+  const revoked = await connectBrowser(t, afterRevocation, { ...credential, authSeq: browser.welcome.authSeq });
+  const unaffected = await connectBrowser(t, afterRevocation, { ...otherCredential, authSeq: otherBrowser.welcome.authSeq });
+  reportDevice(revoked);
+  reportDevice(unaffected);
+  await mode(revoked, "revoked", false);
+  await mode(unaffected, "relay_token", false);
+  await waitForRegistration(afterRevocation, otherCloud, otherToken, unaffected.welcome.deviceId, otherRequestCount);
+  assert.deepEqual(afterRevocation.daemon.store.readVault(canonicalName), { ...binding, revoked: true });
+  const requestId = randomUUID();
+  revoked.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId });
+  const response = await revoked.waitFor(TYPE.UPSTREAM_RESPONSE, (entry) => entry.requestId === requestId);
+  assert.equal(response.status, 403);
+  assert.equal(response.body.code, "relay_revoked");
+  assert.equal(cloud.requests.length, requestCount);
+});
+
 function reportDevice(browser, device = {}) {
   browser.send({
     type: TYPE.STATUS_UPDATE,
@@ -814,12 +882,53 @@ test("requires identity proof on the reporting connection before sharing an exis
   const retry = await browser.waitFor(TYPE.UPSTREAM_FETCH, (message) => message.path === IDENTITY_PATH
     && message.requestId !== identity.requestId);
   const { edition, ...accountIdentity } = company;
-  replyToIdentity(browser, retry, company, { ...accountIdentity, clientType: edition });
+  const otherEdition = `${edition}-other-industry`;
+  replyToIdentity(browser, retry, { ...company, edition: otherEdition }, { ...accountIdentity, clientType: otherEdition });
   const verified = await mode(browser, "relay_token", false);
   assert.deepEqual(verified.scope, company);
   assert.equal(verified.paired, false);
   await browser.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === task.taskId);
   assert.equal(account.claims.get(task.taskId).deviceId, browser.welcome.deviceId);
+});
+
+test("shares token, paired devices and fallback proxy across editions of the same account", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = { ...scope("shared-company"), edition: "0-6" };
+  const otherEdition = { ...company, edition: "0-88" };
+  const token = "plr_mock-shared-editions";
+  const account = cloud.addAccount(token, local.info.relayId);
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  const proxied = proxyResponses(leader, otherEdition);
+  reportLogin(leader, cloud, company);
+  const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  assert.deepEqual(mint.scope, company);
+  replyToMint(leader, mint, local, token, otherEdition);
+  await mode(leader, "relay_token", true);
+
+  const follower = await connectBrowser(t, local, await pairWithLeader(local, leader));
+  reportLogin(follower, cloud, otherEdition);
+  await waitForRegistration(local, cloud, token, follower.welcome.deviceId);
+  await until(() => local.daemon.activeByDeviceId.get(follower.welcome.deviceId)?.loggedIn,
+    "same-account identity verification for the paired browser");
+  const shared = await follower.waitFor(TYPE.STATUS_UPDATE, (entry) => entry.mode === "relay_token" && entry.browserCount === 2);
+  assert.equal(shared.paired, true);
+  assert.equal(shared.isAuthLeader, false);
+  assert.equal(local.daemon.scopes.size, 1);
+  assert.equal(follower.messages.some((entry) => entry.type === TYPE.AUTH_MINT_RELAY_TOKEN), false);
+
+  account.denials.set(RELAY_ROUTES.keys, { status: 403, body: { ok: false, code: "gateway_forbidden" } });
+  const requestId = randomUUID();
+  follower.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId });
+  const response = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (entry) => entry.requestId === requestId);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { ok: true });
+  const keys = proxied.find(({ path }) => path === "/api/pagelens/flows/keys");
+  assert.deepEqual(keys.scope, company);
+  assert.equal(keys.body.deviceId, follower.welcome.deviceId);
+  assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.keys && entry.token === token), true);
+  await leader.disconnect();
+  await mode(follower, "leader_proxy", true);
 });
 
 test("delivers scoped SSE tasks with no Leader and uses encrypted credentials for direct poll, report and flows", testOptions, async (t) => {
@@ -1054,12 +1163,17 @@ test("rebinds a cloud-conflicted device on its open socket and resumes polling a
   assert.equal(reconnected.rebind, undefined);
 });
 
-for (const proof of ["missing", "mismatched"]) {
-  test(`rejects mint and proxy responses with ${proof} account proof`, testOptions, async (t) => {
+for (const [label, mismatch] of [
+  ["missing", null],
+  ["different-tenant", { tenantId: "other-tenant" }],
+  ["different-user", { userId: "other-user" }],
+  ["different-identity-type", { identify: "0" }],
+]) {
+  test(`rejects mint and proxy responses with ${label} account proof`, testOptions, async (t) => {
     const local = await fixture(t);
     const cloud = await mockCloud(t);
     const company = scope("proof-company");
-    const verifiedScope = proof === "mismatched" ? { ...company, edition: "personal" } : undefined;
+    const verifiedScope = mismatch ? { ...company, ...mismatch } : undefined;
     const token = "plr_mock_unverified_token";
     cloud.addAccount(token, local.info.relayId);
     const leader = await connectBrowser(t, local, localBootstrap(local));

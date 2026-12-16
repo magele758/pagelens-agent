@@ -33,6 +33,7 @@ import {
   executeLeaderMintRelayToken,
   executeLeaderProxyFetch,
   isAllowedLeaderProxyPath,
+  scopesEqual,
 } from "../lib/relay/leader-proxy.js";
 import {
   clampBridgeResult,
@@ -55,6 +56,8 @@ const EXT_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EXT_ORIGIN = `chrome-extension://${EXT_ID}`;
 const SCOPE_A = Object.freeze({ tenantId: "acme", userId: "9001", identify: "1", edition: "pro" });
 const SCOPE_B = Object.freeze({ tenantId: "acme", userId: "9002", identify: "1", edition: "pro" });
+const SCOPE_INDUSTRY_6 = Object.freeze({ ...SCOPE_A, edition: "0-6" });
+const SCOPE_INDUSTRY_88 = Object.freeze({ ...SCOPE_A, edition: "0-88" });
 
 function jsonResponse(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -705,6 +708,59 @@ test("leader-proxy enforces strict PageLens path whitelist, never forwards arbit
   });
   assert.equal(switchedMint.ok, false);
   assert.equal(switchedMint.code, "proxy_scope_mismatch");
+});
+
+test("leader proxy and token mint share an account across industries and reject every other account tuple", async () => {
+  let currentScope = SCOPE_INDUSTRY_6;
+  let targetPosts = 0;
+  const deps = {
+    allowedBaseUrl: GATEWAY,
+    async fetchImpl(url, init) {
+      if (url === `${GATEWAY}/api/identity`) return jsonResponse(currentScope);
+      assert.equal(init.method, "POST");
+      targetPosts++;
+      currentScope = SCOPE_INDUSTRY_88;
+      if (url === `${GATEWAY}/api/pagelens/relays/issue`) {
+        return jsonResponse({ relayToken: "plr_industry_switch", credential: {} }, 201);
+      }
+      assert.equal(url, `${GATEWAY}/api/pagelens/flows/tasks/poll`);
+      return jsonResponse({ ok: true });
+    },
+  };
+  const fetchIdentity = scope => executeLeaderProxyFetch({
+    baseUrl: GATEWAY, scope, method: "GET", path: "/api/identity",
+  }, deps);
+  const proxyPoll = scope => executeLeaderProxyFetch({
+    baseUrl: GATEWAY, scope, method: "POST", path: "/api/pagelens/flows/tasks/poll",
+  }, deps);
+  const mintToken = scope => executeLeaderMintRelayToken({ baseUrl: GATEWAY, scope }, deps);
+
+  assert.equal(scopesEqual(SCOPE_INDUSTRY_6, SCOPE_INDUSTRY_88), true);
+  assert.equal(scopesEqual(SCOPE_INDUSTRY_6, { ...SCOPE_INDUSTRY_88, edition: "" }), false);
+
+  const identity = await fetchIdentity(SCOPE_INDUSTRY_88);
+  assert.equal(identity.ok, true);
+  assert.deepEqual(identity.verifiedScope, SCOPE_INDUSTRY_6);
+  const poll = await proxyPoll(SCOPE_INDUSTRY_6);
+  assert.equal(poll.ok, true);
+  assert.deepEqual(poll.verifiedScope, SCOPE_INDUSTRY_88);
+  currentScope = SCOPE_INDUSTRY_6;
+  const mint = await mintToken(SCOPE_INDUSTRY_6);
+  assert.equal(mint.ok, true);
+  assert.equal(mint.relayToken, "plr_industry_switch");
+  assert.deepEqual(mint.verifiedScope, SCOPE_INDUSTRY_88);
+
+  for (const [field, value] of [["tenantId", "other"], ["userId", "9002"], ["identify", "0"]]) {
+    const wrongAccount = { ...SCOPE_INDUSTRY_6, [field]: value };
+    assert.equal(scopesEqual(currentScope, wrongAccount), false, field);
+    for (const execute of [fetchIdentity, proxyPoll, mintToken]) {
+      const result = await execute(wrongAccount);
+      assert.equal(result.status, 403, field);
+      assert.equal(result.code, "proxy_scope_mismatch", field);
+      assert.equal(result.verifiedScope, null, field);
+    }
+  }
+  assert.equal(targetPosts, 2, "mismatched accounts must not reach an upstream POST");
 });
 
 test("bridge-executor strictly enforces allowlist/denylist and clamps output to <= 256 KiB", async () => {
@@ -2257,9 +2313,12 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
   const pairedStorage = createMemoryStorage();
   const relayId = "plr_host_paired_heal";
   const token = "tok-paired-heal";
+  let pairedAccount = SCOPE_B;
+  const gatewayIndustries = [];
   await pairedStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
     enabled: true,
     baseUrl: GATEWAY,
+    industryCode: "88",
     deviceId: "pl-paired-heal-01",
     trustedPublicKeys: { "k1": "pub1" },
   });
@@ -2268,12 +2327,14 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
   const pairedClient = createRelayClient({
     storage: pairedStorage,
     sessionStorage: createMemoryStorage(),
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        assert.equal(new Headers(init?.headers).has("x-industry-code"), false);
         return jsonResponse({ ok: true, protocolVersion: 1, relayId });
       }
       if (String(url) === `${GATEWAY}/api/identity`) {
-        return jsonResponse(SCOPE_B);
+        gatewayIndustries.push(new Headers(init?.headers).get("x-industry-code"));
+        return jsonResponse(pairedAccount);
       }
       return jsonResponse({ ok: false }, 404);
     },
@@ -2314,6 +2375,28 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
     const reports = wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
     assert.equal(reports.length, 2, "client must immediately self-heal with loggedIn=false once paired=true detached status arrives");
     assert.equal(reports[1].loggedIn, false);
+
+    // Restored pairing in industry 6 accepts the same local account in industry 88.
+    pairedAccount = SCOPE_INDUSTRY_88;
+    const pairedStatus = {
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "leader_proxy",
+      paired: true,
+      scope: SCOPE_INDUSTRY_6,
+      baseUrl: GATEWAY,
+    };
+    wsPaired.serverSend(pairedStatus);
+    await flushMicrotasks(12);
+    assert.deepEqual((await pairedClient.reportAuthAndDevice()).scope, SCOPE_INDUSTRY_88);
+    const reportCount = wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length;
+    assert.equal(reportCount, 3);
+
+    // A repeated status from the original industry leaves that login report in effect.
+    wsPaired.serverSend(pairedStatus);
+    await flushMicrotasks(12);
+    assert.equal(wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length, reportCount);
+    assert.deepEqual(gatewayIndustries, ["88", "88", "88"]);
   } finally {
     await pairedClient.disconnect({ keepEnabled: false });
   }

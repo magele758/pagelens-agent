@@ -600,8 +600,9 @@ export function createRelayClient(deps = {}) {
     return (await configuredLocalBaseUrl()) || normalizeProxyBaseUrl(daemonStatus.baseUrl);
   }
 
-  // Only gateway requests use the browser's selected Tengo industry. Do not
-  // forward this header to the loopback daemon or accept it from a relay task.
+  // Gateway requests keep the browser's selected Tengo industry for routing
+  // and audit. This header comes only from local configuration and is never
+  // forwarded to loopback or accepted from a relay task.
   async function gatewayFetch() {
     const { industryCode } = await readFlowConfig();
     if (!industryCode) return fetchImpl;
@@ -635,9 +636,8 @@ export function createRelayClient(deps = {}) {
     const boundBaseUrl = normalizeProxyBaseUrl(daemonStatus.baseUrl);
     let message;
     if (probe.loggedIn && probe.scope && probe.baseUrl) {
-      // 仅当本浏览器是通过 scoped 配对码/批量票据绑定到某个租户 scope（paired=true）的从节点，
-      // 且本地恰好登着别的账号（或尚未收到/已脱绑 boundScope）时，保留原配对归属不上报冲突 scope；
-      // 原生 bootstrap 浏览器（paired=false）切换账号后立即提交新候选 scope。
+      // 已配对的浏览器按账号三元组和网关共享。行业或产品线变更后继续上报登录。
+      // 配对归属待确认或与当前登录冲突时，上报 loggedIn=false 保留原归属。
       if (
         daemonStatus.paired === true
         && (
