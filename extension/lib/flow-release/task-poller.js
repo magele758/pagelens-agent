@@ -471,10 +471,29 @@ export function createFlowTaskPoller(deps = {}) {
    * 确保零登录从节点浏览器绝不降级 Ed25519 验签，且严格绑定 Daemon 已验真的 scope 与 baseUrl，
    * 避免误用从节点本地其他账号 Cookie 导致跨账号缓存污染或直连超时。
    */
-  function createRelayFlowReleaseClient(relay, relayScope, relayBaseUrl) {
+  function createRelayFlowReleaseClient(relay, relayScope, relayBaseUrl, getRelayScope = null) {
     if (deps.flowReleaseClient) return deps.flowReleaseClient;
     if (!relay || typeof relay.fetchUpstreamOperation !== "function") return flowReleaseClient;
-    const scopeIdentity = formatRelayScopeIdentity(relayScope);
+    const identityKeyOf = (id) => (id ? JSON.stringify([id.tenantId, id.userId, id.identify, id.edition]) : "");
+    const readLiveIdentity = () => {
+      if (typeof getRelayScope === "function") {
+        return formatRelayScopeIdentity(getRelayScope());
+      }
+      return formatRelayScopeIdentity(relayScope);
+    };
+    let pinnedIdentity = null;
+    let identityChanged = false;
+    let identityMissing = false;
+    const readCurrentIdentity = () => {
+      if (identityMissing) return null;
+      if (identityChanged) {
+        throw Object.assign(new Error("Relay identity changed"), { code: "identity_changed" });
+      }
+      const live = readLiveIdentity();
+      if (!live) return null;
+      if (!pinnedIdentity) pinnedIdentity = live;
+      return live;
+    };
     const fallbackBase = String(relayBaseUrl || "").trim().replace(/\/+$/, "");
 
     const client = createFlowReleaseClient({
@@ -489,7 +508,7 @@ export function createFlowTaskPoller(deps = {}) {
           allowUnverifiedDev: false,
         };
       },
-      getIdentity: async () => scopeIdentity,
+      getIdentity: async () => readCurrentIdentity(),
       getShellVersion: () => shellVersion(),
       fetchImpl: async (url, init = {}) => {
         const target = String(url || "");
@@ -503,9 +522,39 @@ export function createFlowTaskPoller(deps = {}) {
               body = {};
             }
           }
-          const res = await relay.fetchUpstreamOperation(match[1], body);
+          const operation = match[1];
+          const res = await relay.fetchUpstreamOperation(operation, body);
+          const status = Number(res?.status) || 502;
+          const responseIdentity = formatRelayScopeIdentity(res?.verifiedScope);
+          const liveNow = readLiveIdentity();
+          if (status >= 200 && status < 300) {
+            if (!responseIdentity) {
+              identityMissing = true;
+              return new Response(JSON.stringify({ ok: false, code: "identity_unavailable" }), {
+                status: operation === "keys" ? 403 : 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+            if (
+              !pinnedIdentity ||
+              !liveNow ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(pinnedIdentity) ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(liveNow)
+            ) {
+              identityChanged = true;
+              return new Response(JSON.stringify({ ok: false, code: "identity_changed" }), {
+                status: operation === "keys" ? 403 : 200,
+                headers: { "Content-Type": "application/json" },
+              });
+            }
+          } else if (
+            responseIdentity &&
+            (!pinnedIdentity || identityKeyOf(responseIdentity) !== identityKeyOf(pinnedIdentity))
+          ) {
+            identityChanged = true;
+          }
           return new Response(JSON.stringify(res?.body ?? {}), {
-            status: Number(res?.status) || 502,
+            status,
             headers: { "Content-Type": "application/json" },
           });
         }
@@ -797,7 +846,12 @@ export function createFlowTaskPoller(deps = {}) {
           errorMessage: "本机中继未就绪，拒绝通过浏览器 Cookie 回退拉取流程。",
         }, reportViaRelay);
       }
-      activeReleaseClient = createRelayFlowReleaseClient(activeRelay, opts.relayScope, opts.relayBaseUrl);
+      activeReleaseClient = createRelayFlowReleaseClient(
+        activeRelay,
+        opts.relayScope,
+        opts.relayBaseUrl,
+        opts.getRelayScope,
+      );
     }
 
     let prepared;
@@ -819,6 +873,30 @@ export function createFlowTaskPoller(deps = {}) {
         errorCode: prepared?.decision || "verify_failed",
         errorMessage: prepared?.message || prepared?.reason || "Ed25519 验签未通过",
       }, reportViaRelay);
+    }
+    if ((reportViaRelay || activeRelay) && typeof opts.getRelayScope === "function") {
+      const liveNow = formatRelayScopeIdentity(opts.getRelayScope());
+      if (!liveNow) {
+        return finishTaskReport(config, task, {
+          status: "failed",
+          errorCode: "identity_unavailable",
+          errorMessage: "本机中继身份已断开，已中止任务执行。",
+        }, reportViaRelay);
+      }
+      const verified = prepared.verifiedIdentity;
+      if (
+        !verified ||
+        verified.tenantId !== liveNow.tenantId ||
+        verified.userId !== liveNow.userId ||
+        verified.identify !== liveNow.identify ||
+        verified.edition !== liveNow.edition
+      ) {
+        return finishTaskReport(config, task, {
+          status: "failed",
+          errorCode: "identity_changed",
+          errorMessage: "本机中继身份或行业版本已变更，已中止任务执行。",
+        }, reportViaRelay);
+      }
     }
     const executor = resolveFlowExecutor(task.flowId);
     if (typeof executor !== "function") {

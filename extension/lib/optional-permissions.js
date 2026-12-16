@@ -3,7 +3,10 @@
  * 显式点击时若 Chrome 仍未授予，直接申请；后台网站访问仍可走工具栏站点授权。
  * 文件网址和用户脚本开关不能靠清单打开。
  * debugger 不能放进 optional_permissions，Chrome 会拒绝加载扩展。
+ * 站点模式与 manifest host_permissions 一样不能带端口。
  */
+
+import { hostPatternFromUrl } from "./workflow-host-permissions.js";
 
 const INSTALL_PERMISSIONS = new Set([
   "activeTab",
@@ -68,7 +71,7 @@ const CHROME_NAMESPACE = {
 };
 
 const TITLE = "需要授权";
-const inflight = new Map();
+let inflightByApi = new WeakMap();
 const grantedKeys = new Set();
 const deniedKeys = new Set();
 const watchedApis = new WeakSet();
@@ -79,17 +82,7 @@ let promptPending = 0;
 let listenerInstalled = false;
 
 export function originPatternFromUrl(url) {
-  let parsed;
-  try {
-    parsed = new URL(url);
-  } catch {
-    return null;
-  }
-  if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-    return `${parsed.protocol}//${parsed.host}/*`;
-  }
-  if (parsed.protocol === "file:") return "file://*/*";
-  return null;
+  return hostPatternFromUrl(url);
 }
 
 export function permissionForChromeMethod(method) {
@@ -114,12 +107,21 @@ export function resetPermissionPrompter() {
   prompterOverride = null;
   grantedKeys.clear();
   deniedKeys.clear();
-  inflight.clear();
+  inflightByApi = new WeakMap();
 }
 
 export function ensureOptionalAccess(opts = {}) {
   const prepared = prepare(opts);
   if (prepared.immediate) return Promise.resolve(prepared.result);
+  const api = opts.permissionsApi !== undefined ? opts.permissionsApi : globalThis.chrome?.permissions;
+  if (!api || typeof api.contains !== "function" || typeof api.request !== "function") {
+    return runAccess(prepared, opts);
+  }
+  let inflight = inflightByApi.get(api);
+  if (!inflight) {
+    inflight = new Map();
+    inflightByApi.set(api, inflight);
+  }
   const direct = opts.userGesture && opts.interactive !== false;
   const directKey = JSON.stringify([prepared.key, "direct"]);
   const key = direct ? directKey : JSON.stringify([
@@ -143,9 +145,22 @@ export async function requireOptionalFeature(permission, deps = {}) {
   return result.message || "未授予权限。";
 }
 
+function isHttpLikeUrl(raw) {
+  // Align with WHATWG basic URL parser preprocessing: strip leading/trailing C0+space and all ASCII tab/newline.
+  const normalized = String(raw || "")
+    .replace(/^[\u0000-\u0020]+|[\u0000-\u0020]+$/gu, "")
+    .replace(/[\t\r\n]+/gu, "");
+  return /^https?:/iu.test(normalized);
+}
+
 export async function requireHostUrl(url, deps = {}) {
   const originPattern = originPatternFromUrl(url);
-  if (!originPattern) return "";
+  if (!originPattern) {
+    if (isHttpLikeUrl(url)) {
+      return "目标站点地址无效，无法校验站点权限。";
+    }
+    return "";
+  }
   const result = await ensureOptionalAccess({ originPattern, url, ...deps });
   if (result.skipped || result.granted || result.required) return "";
   return result.message || "未授予权限。";
@@ -310,7 +325,7 @@ export function installPermissionPromptListener(chromeRef = globalThis.chrome, d
     if (!doc?.body || doc.visibilityState === "hidden") return undefined;
     const runtimeId = chromeRef.runtime?.id;
     if (sender?.id && runtimeId && sender.id !== runtimeId) return undefined;
-    if (!isAllowedPermissionQuery(msg.query)) {
+    if (!isAllowedPermissionQuery(msg.query) || typeof chromeRef?.permissions?.request !== "function") {
       sendResponse({ granted: false });
       return undefined;
     }
@@ -346,6 +361,12 @@ function prepare(opts) {
   }
   const originPattern = opts.originPattern || (opts.url ? originPatternFromUrl(opts.url) : "");
   if (!permission && !originPattern) {
+    if (opts.url && isHttpLikeUrl(opts.url)) {
+      return {
+        immediate: true,
+        result: { granted: false, invalidOrigin: true, message: "目标站点地址无效，无法校验站点权限。" },
+      };
+    }
     return { immediate: true, result: { granted: true, skipped: true, reason: "" } };
   }
   const query = {};
@@ -393,24 +414,31 @@ function failureMessage(prepared, err) {
 
 async function containsPermission(api, query) {
   try {
-    return Boolean(await api?.contains?.(query));
+    return (await api?.contains?.(query)) === true;
   } catch {
     return false;
   }
 }
 
 async function runAccess(prepared, opts) {
-  const api = opts.permissionsApi || globalThis.chrome?.permissions;
-  if (typeof api?.contains !== "function" || typeof api?.request !== "function") {
+  const api = opts.permissionsApi !== undefined ? opts.permissionsApi : globalThis.chrome?.permissions;
+  if (!api) {
+    if (opts.strict === true) {
+      return { granted: false, apiIncomplete: true, reason: prepared.reason, message: denialMessage(prepared.reason) };
+    }
     return { granted: true, skipped: true, reason: prepared.reason };
   }
+  if (typeof api.contains !== "function") {
+    return { granted: false, apiIncomplete: true, reason: prepared.reason, message: denialMessage(prepared.reason) };
+  }
+  const hasRequest = typeof api.request === "function";
   watchRevokes(api);
-  if (prepared.cacheable && grantedKeys.has(prepared.key)) {
+  if (hasRequest && prepared.cacheable && grantedKeys.has(prepared.key)) {
     return { granted: true, already: true, reason: prepared.reason };
   }
   // The native request must start in the original control's click handler.
   // Chrome resolves an existing grant without prompting again.
-  if (opts.userGesture && opts.interactive !== false && !opts.prompt && !prompterOverride &&
+  if (hasRequest && opts.userGesture && opts.interactive !== false && !opts.prompt && !prompterOverride &&
       prepared.query.origins?.[0] !== "file://*/*") {
     try {
       if (await api.request(prepared.query)) {
@@ -427,9 +455,12 @@ async function runAccess(prepared, opts) {
     }
   }
   if (await containsPermission(api, prepared.query)) {
-    if (prepared.cacheable) grantedKeys.add(prepared.key);
+    if (hasRequest && prepared.cacheable) grantedKeys.add(prepared.key);
     deniedKeys.delete(prepared.key);
     return { granted: true, already: true, reason: prepared.reason };
+  }
+  if (!hasRequest) {
+    return { granted: false, apiIncomplete: true, reason: prepared.reason, message: denialMessage(prepared.reason) };
   }
   if (opts.interactive === false) {
     return { granted: false, already: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
@@ -511,11 +542,10 @@ function watchRevokes(api) {
 function isSpecificOrigin(origin) {
   if (origin === "file://*/*") return true;
   if (!/^https?:\/\/[^/*?#@]+\/\*$/u.test(origin)) return false;
-  try {
-    return originPatternFromUrl(origin) === origin;
-  } catch {
-    return false;
-  }
+  const host = origin.slice(origin.indexOf("://") + 3, -2);
+  // Bracketed IPv6 is the only host that may contain ":". A numeric port is not a legal MV3 pattern.
+  if (host.includes(":") && !(host.startsWith("[") && host.endsWith("]"))) return false;
+  return originPatternFromUrl(origin) === origin;
 }
 
 function isUserVisibleDocument() {

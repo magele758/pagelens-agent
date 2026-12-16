@@ -397,6 +397,7 @@ export function createFlowReleaseClient(options = {}) {
       identity = normalizeIdentity(await options.getIdentity(config.baseUrl, config.industryCode));
     } catch (error) {
       if (error?.code === "auth_required") return denial(error.code, AUTH_REQUIRED_MESSAGE);
+      if (error?.code === "identity_changed") return denial("identity_changed");
     }
     if (!identity) return denial("identity_unavailable");
     const { tenantId, userId, identify, edition } = identity;
@@ -618,6 +619,8 @@ export function createFlowReleaseClient(options = {}) {
       });
       if (cached.ok) {
         const paramsCap = await recallCap(scope, channel, flowId, cached.contentSha256);
+        const changed = await checkIdentity(config, scope);
+        if (changed) return changed;
         return admission(scope, {
           payload: cached.payload,
           paramsCap,

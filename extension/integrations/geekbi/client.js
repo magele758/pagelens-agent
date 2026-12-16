@@ -13,7 +13,7 @@ const endpoints = {
 export const geekbiSettingsKey = prefix + "settings";
 export const geekbiConfigured = settings => Boolean(settings?.enabled && settings.appKey && settings.appSecret);
 
-export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now }) {
+export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now, permissions }) {
   const inFlight = new Map();
   let storageQueue = Promise.resolve();
   const serialized = operation => {
@@ -21,6 +21,26 @@ export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now })
     storageQueue = pending.catch(() => {});
     return pending;
   };
+  const resolvePermissions = () => (permissions === undefined ? globalThis.chrome?.permissions : permissions);
+
+  async function assertHostAccess() {
+    const api = resolvePermissions();
+    if (!api) return;
+    let granted = false;
+    if (typeof api.contains === "function") {
+      try {
+        granted = (await api.contains({ origins: [origin + "/*"] })) === true;
+      } catch {
+        granted = false;
+      }
+    }
+    if (!granted) {
+      throw Object.assign(
+        new Error("缺少极鲸云（open.geekbi.com）站点访问权限，请在设置中重新授权或重载扩展。"),
+        { code: "GEEKBI_PERMISSION_REQUIRED" },
+      );
+    }
+  }
 
   async function call(settings, action, params = {}, photo, { cacheOnly = false } = {}) {
     if (!geekbiConfigured(settings)) throw new Error("请先在设置中启用并配置极鲸云。");
@@ -54,6 +74,7 @@ export function createGeekbiClient({ storage, fetcher = fetch, now = Date.now })
         const time = now();
         const cached = cachedResult(saved[cacheKey], time);
         if (cached) return { cached };
+        await assertHostAccess();
         const attempts = (saved[attemptKey] || []).filter(at => at + ttl > time);
         if (action !== "sites" && attempts.length >= 2) {
           throw Object.assign(new Error("此接口最近 12 小时已发起 2 次请求。相同查询仍可使用缓存。"), {

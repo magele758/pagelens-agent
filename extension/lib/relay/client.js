@@ -600,8 +600,9 @@ export function createRelayClient(deps = {}) {
     return (await configuredLocalBaseUrl()) || normalizeProxyBaseUrl(daemonStatus.baseUrl);
   }
 
-  // Only gateway requests use the browser's selected Tengo industry. Do not
-  // forward this header to the loopback daemon or accept it from a relay task.
+  // Gateway requests keep the browser's selected Tengo industry for routing
+  // and audit. This header comes only from local configuration and is never
+  // forwarded to loopback or accepted from a relay task.
   async function gatewayFetch() {
     const { industryCode } = await readFlowConfig();
     if (!industryCode) return fetchImpl;
@@ -635,9 +636,8 @@ export function createRelayClient(deps = {}) {
     const boundBaseUrl = normalizeProxyBaseUrl(daemonStatus.baseUrl);
     let message;
     if (probe.loggedIn && probe.scope && probe.baseUrl) {
-      // 仅当本浏览器是通过 scoped 配对码/批量票据绑定到某个租户 scope（paired=true）的从节点，
-      // 且本地恰好登着别的账号（或尚未收到/已脱绑 boundScope）时，保留原配对归属不上报冲突 scope；
-      // 原生 bootstrap 浏览器（paired=false）切换账号后立即提交新候选 scope。
+      // 已配对的浏览器按账号三元组和网关共享。行业或产品线变更后继续上报登录。
+      // 配对归属待确认或与当前登录冲突时，上报 loggedIn=false 保留原归属。
       if (
         daemonStatus.paired === true
         && (
@@ -890,8 +890,19 @@ export function createRelayClient(deps = {}) {
     }
   }
 
-  async function handleTaskDispatch(msg) {
-    if (!authenticated) return;
+  function abortActiveTasks(targetGen = null) {
+    for (const entry of activeTasks.values()) {
+      if (targetGen == null || entry.generation === targetGen) {
+        entry.cancelled = true;
+        try {
+          entry.controller.abort();
+        } catch {}
+      }
+    }
+  }
+
+  async function handleTaskDispatch(msg, dispatchGeneration = socketGeneration) {
+    if (!authenticated || dispatchGeneration !== socketGeneration) return;
     const raw = rawObject(msg?.task);
     const taskId = clampString(raw.taskId || raw.task_id || raw.id, 160);
     const flowId = clampString(raw.flowId || raw.flow_id, 160);
@@ -911,12 +922,16 @@ export function createRelayClient(deps = {}) {
       params,
     };
     const controller = new AbortController();
-    const entry = { task, controller, cancelled: false };
+    const entry = { task, controller, cancelled: false, generation: dispatchGeneration };
     activeTasks.set(taskId, entry);
-    await persistActiveLeases();
 
-    let reportFields;
+    let reportFields = null;
+    let executed = false;
     try {
+      await persistActiveLeases();
+      if (entry.cancelled || controller.signal.aborted || socketGeneration !== dispatchGeneration) {
+        return;
+      }
       if (capabilityKind === "bridge") {
         const res = await bridgeExecutor.execute(flowId, params, {
           taskId,
@@ -936,6 +951,7 @@ export function createRelayClient(deps = {}) {
         reportFields = await flowTasks.executeDispatchedTask(task, {
           relayClient: api,
           relayScope: daemonStatus.scope,
+          getRelayScope: () => (socketGeneration === dispatchGeneration ? daemonStatus.scope : null),
           relayBaseUrl: daemonStatus.baseUrl,
           signal: controller.signal,
           reportViaRelay: true,
@@ -950,6 +966,7 @@ export function createRelayClient(deps = {}) {
           errorMessage: `未注册远程任务执行器：${flowId}`,
         };
       }
+      executed = true;
     } catch (error) {
       reportFields = {
         status: "failed",
@@ -957,12 +974,16 @@ export function createRelayClient(deps = {}) {
         errorCode: clampString(error?.code || "execution_failed", 64) || "execution_failed",
         errorMessage: clampString(error?.message || "任务执行失败", 1000) || "任务执行失败",
       };
+      executed = true;
     } finally {
-      activeTasks.delete(taskId);
+      if (activeTasks.get(taskId) === entry) {
+        activeTasks.delete(taskId);
+      }
       await persistActiveLeases();
     }
 
-    if (entry.cancelled || controller.signal.aborted) return;
+    if (!executed || entry.cancelled || controller.signal.aborted) return;
+    if (socketGeneration !== dispatchGeneration) return;
     if (!socket || socket.readyState !== 1 || !authenticated) return;
     const status = reportFields?.status === "succeeded" ? "succeeded" : "failed";
     sendJson({
@@ -1309,7 +1330,7 @@ export function createRelayClient(deps = {}) {
         if (!authenticated) return;
         void lifecycleChain.then(() => {
           if (gen !== socketGeneration || !authenticated) return;
-          return handleTaskDispatch(msg);
+          return handleTaskDispatch(msg, gen);
         }).catch(() => {});
         break;
       }
@@ -1391,6 +1412,8 @@ export function createRelayClient(deps = {}) {
       clearReconnectTimer();
       clearHandshakeTimer();
       clearSessionAuthState();
+      recentCancelledTasks.clear();
+      abortActiveTasks();
       rejectAllPending("relay_reconnecting", "正在重新连接本机中继");
       socketGeneration += 1;
       const oldSocket = socket;
@@ -1491,6 +1514,7 @@ export function createRelayClient(deps = {}) {
 
       // 关闭旧连接
       if (socket) {
+        abortActiveTasks();
         socket.close(1000, "reconnect");
         socket = null;
       }
@@ -1532,6 +1556,7 @@ export function createRelayClient(deps = {}) {
           socket = null;
           daemonStatus = defaultDaemonStatus();
           recentCancelledTasks.clear();
+          abortActiveTasks(gen);
           rejectAllPending("relay_disconnected", `本机中继断开 (${code}${reason ? `: ${reason}` : ""})`);
 
           syncPollerAggregation();
@@ -1594,6 +1619,7 @@ export function createRelayClient(deps = {}) {
     clearHandshakeTimer();
     clearSessionAuthState();
     recentCancelledTasks.clear();
+    abortActiveTasks();
     rejectAllPending("relay_stopped", "本机中继已关闭");
     socketGeneration += 1;
     const prev = socket;
@@ -1776,9 +1802,11 @@ export function createRelayClient(deps = {}) {
       operation,
       body: rawObject(body),
     });
+    const verifiedScope = normalizeScopeTuple(reply?.verifiedScope);
     return {
       status: Number(reply?.status) || 502,
       body: rawObject(reply?.body),
+      ...(verifiedScope ? { verifiedScope } : {}),
     };
   }
 

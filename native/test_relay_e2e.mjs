@@ -6,7 +6,7 @@
  * whose WebSocket is `connectWebSocket` from `native/relay-ws.mjs`.
  *
  * Browser A is the logged-in leader. Browser B is a zero-login AdsPower
- * follower joined with a pairing code. A second account proves 4-tuple isolation.
+ * follower joined with a pairing code. A second account proves identity isolation.
  */
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -36,8 +36,9 @@ import { requestRelayControl } from "./relay-daemon.mjs";
 
 const EXT_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EXT_ORIGIN = `chrome-extension://${EXT_ID}`;
-const SCOPE_A = Object.freeze({ tenantId: "acme", userId: "9001", identify: "1", edition: "pro" });
-const SCOPE_C = Object.freeze({ tenantId: "acme", userId: "9002", identify: "1", edition: "pro" });
+const SCOPE_A = Object.freeze({ tenantId: "acme", userId: "9001", identify: "1", edition: "0-6" });
+const SCOPE_A_OTHER_EDITION = Object.freeze({ ...SCOPE_A, edition: "0-88" });
+const SCOPE_C = Object.freeze({ tenantId: "acme", userId: "9002", identify: "1", edition: "0-6" });
 const SCOPES = new Map([
   [SCOPE_A.userId, SCOPE_A],
   [SCOPE_C.userId, SCOPE_C],
@@ -45,7 +46,7 @@ const SCOPES = new Map([
 const DAEMON_ENTRY = fileURLToPath(new URL("./relay-daemon.mjs", import.meta.url));
 
 function scopeKey(scope) {
-  return [scope.tenantId, scope.userId, scope.identify, scope.edition].join("|");
+  return [scope.tenantId, scope.userId, scope.identify].join("|");
 }
 
 function json(res, status, body, headers = {}) {
@@ -187,26 +188,30 @@ function startCloud(signedRelease) {
     const url = new URL(req.url || "/", "http://127.0.0.1");
     const pathname = url.pathname;
     try {
+      const industryCode = String(req.headers["x-industry-code"] || "");
+      const headerUser = String(req.headers["x-pl-test-user"] || "");
+      const browserScope = headerUser === SCOPE_A.userId && industryCode === "88"
+        ? SCOPE_A_OTHER_EDITION : SCOPES.get(headerUser);
       if (req.method === "GET" && pathname === "/api/identity") {
-        const scope = SCOPES.get(String(req.headers["x-pl-test-user"] || ""));
-        calls.push({ path: pathname, userId: scope?.userId || "" });
-        if (!scope) {
+        calls.push({ path: pathname, userId: browserScope?.userId || "", edition: browserScope?.edition, industryCode });
+        if (!browserScope) {
           json(res, 401, { ok: false, code: "auth_required" });
           return;
         }
-        json(res, 200, scope);
+        json(res, 200, browserScope);
         return;
       }
 
       const raw = req.method === "GET" ? "" : await readRaw(req);
       const incoming = raw ? parseIncoming(req, raw) : { token: bearer(req), body: {}, relayFrame: false };
-      const headerUser = String(req.headers["x-pl-test-user"] || "");
-      const tokenUser = tokenScope.get(incoming.token)?.userId || "";
+      const relayScope = tokenScope.get(incoming.token);
       calls.push({
         path: pathname,
         method: req.method,
         token: incoming.token,
-        userId: tokenUser || headerUser,
+        userId: relayScope?.userId || headerUser,
+        edition: (relayScope || browserScope)?.edition,
+        industryCode,
         deviceId: incoming.body?.deviceId || "",
         relayFrame: incoming.relayFrame,
         relayMode: incoming.body?.relayMode || "",
@@ -214,7 +219,7 @@ function startCloud(signedRelease) {
       });
 
       if (req.method === "POST" && pathname === "/api/pagelens/relays/issue") {
-        const scope = SCOPES.get(headerUser);
+        const scope = browserScope;
         if (!scope) {
           json(res, 401, { ok: false, code: "auth_required" });
           return;
@@ -262,7 +267,7 @@ function startCloud(signedRelease) {
       }
 
       if (req.method === "GET" && pathname === "/api/pagelens/relays/stream") {
-        const scope = tokenScope.get(incoming.token);
+        const scope = relayScope;
         if (!scope) {
           json(res, 401, { ok: false, code: "relay_unauthorized" });
           return;
@@ -273,11 +278,12 @@ function startCloud(signedRelease) {
           connection: "keep-alive",
         });
         res.write(`event: ready\ndata: ${JSON.stringify({ serverTime: new Date().toISOString() })}\n\n`);
-        const previous = streams.get(scope.userId);
+        const key = scopeKey(scope);
+        const previous = streams.get(key);
         if (previous && previous !== res) previous.end();
-        streams.set(scope.userId, res);
+        streams.set(key, res);
         res.once("close", () => {
-          if (streams.get(scope.userId) === res) streams.delete(scope.userId);
+          if (streams.get(key) === res) streams.delete(key);
         });
         return;
       }
@@ -285,7 +291,7 @@ function startCloud(signedRelease) {
       const relayReport = pathname.match(/^\/api\/pagelens\/relays\/tasks\/([^/]+)\/report$/u);
       const legacyReport = pathname.match(/^\/api\/pagelens\/flows\/tasks\/([^/]+)\/report$/u);
       if (req.method === "POST" && (relayReport || legacyReport)) {
-        const scope = relayReport ? tokenScope.get(incoming.token) : SCOPES.get(headerUser);
+        const scope = relayReport ? relayScope : browserScope;
         if (!scope) {
           json(res, 401, { ok: false, code: "relay_unauthorized" });
           return;
@@ -306,7 +312,7 @@ function startCloud(signedRelease) {
       }
 
       if (req.method === "POST" && (pathname === "/api/pagelens/relays/poll" || pathname === "/api/pagelens/flows/tasks/poll")) {
-        const scope = pathname.endsWith("/relays/poll") ? tokenScope.get(incoming.token) : SCOPES.get(headerUser);
+        const scope = pathname.endsWith("/relays/poll") ? relayScope : browserScope;
         if (!scope) {
           json(res, 401, { ok: false, code: "relay_unauthorized" });
           return;
@@ -322,7 +328,7 @@ function startCloud(signedRelease) {
       const relayFlow = pathname.match(/^\/api\/pagelens\/relays\/flows\/(resolve|payload|keys)$/u);
       const legacyFlow = pathname.match(/^\/api\/pagelens\/flows\/(resolve|payload|keys)$/u);
       if (req.method === "POST" && (relayFlow || legacyFlow)) {
-        const scope = relayFlow ? tokenScope.get(incoming.token) : SCOPES.get(headerUser);
+        const scope = relayFlow ? relayScope : browserScope;
         if (!scope) {
           json(res, 401, { ok: false, code: "relay_unauthorized" });
           return;
@@ -347,8 +353,8 @@ function startCloud(signedRelease) {
     return authorization.startsWith("Bearer ") ? authorization.slice("Bearer ".length) : "";
   }
 
-  function liveStream(userId) {
-    const stream = streams.get(userId);
+  function liveStream(scope) {
+    const stream = streams.get(scopeKey(scope));
     return stream && !stream.destroyed && !stream.writableEnded ? stream : null;
   }
 
@@ -370,13 +376,13 @@ function startCloud(signedRelease) {
     setStreamRevoked(value) {
       streamRevoked = value === true;
     },
-    hasStream(userId) {
-      return Boolean(liveStream(userId));
+    hasStream(scope) {
+      return Boolean(liveStream(scope));
     },
-    closeStream(userId) {
-      const stream = liveStream(userId);
+    closeStream(scope) {
+      const stream = liveStream(scope);
       if (!stream) return false;
-      streams.delete(userId);
+      streams.delete(scopeKey(scope));
       stream.end();
       return true;
     },
@@ -386,8 +392,8 @@ function startCloud(signedRelease) {
     queued(taskId) {
       return tasks.some(task => task.taskId === taskId);
     },
-    wake(userId, data) {
-      const stream = liveStream(userId);
+    wake(scope, data) {
+      const stream = liveStream(scope);
       if (!stream) return false;
       stream.write(`event: task.available\ndata: ${JSON.stringify(data)}\n\n`);
       return true;
@@ -620,10 +626,11 @@ async function stopBrowser(browser) {
   await browser.poller?.stop().catch(() => {});
 }
 
-async function bootLeader(leader, baseUrl, scope, deviceId, deviceName) {
+async function bootLeader(leader, baseUrl, scope, deviceId, deviceName, { industryCode } = {}) {
   await leader.storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
     enabled: true,
     baseUrl,
+    ...(industryCode && { industryCode }),
     deviceId,
     deviceName,
     accountSlot: `slot-${scope.userId}`,
@@ -703,8 +710,8 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
     await Promise.all([
       waitForIdlePoll(cloud, SCOPE_A, pairedB.deviceId),
       waitForIdlePoll(cloud, SCOPE_C, pairedD.deviceId),
-      waitFor(() => cloud.hasStream(SCOPE_A.userId), "SCOPE_A SSE stream"),
-      waitFor(() => cloud.hasStream(SCOPE_C.userId), "SCOPE_C SSE stream"),
+      waitFor(() => cloud.hasStream(SCOPE_A), "SCOPE_A SSE stream"),
+      waitFor(() => cloud.hasStream(SCOPE_C), "SCOPE_C SSE stream"),
     ]);
 
     const keys = await followerB.client.fetchUpstreamOperation("keys", { shell_version: "0.12.19" });
@@ -733,7 +740,7 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
       targetDeviceId: pairedD.deviceId,
       params: {},
     });
-    cloud.enqueue(SCOPE_A, {
+    cloud.enqueue(SCOPE_A_OTHER_EDITION, {
       taskId: "plt_e2e_flow",
       flowId: "web-page-collector",
       leaseToken: "lease_e2e_flow",
@@ -741,7 +748,7 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
       targetDeviceId: pairedB.deviceId,
       params: { url: "https://example.com/product" },
     });
-    assert.equal(cloud.wake(SCOPE_A.userId, {
+    assert.equal(cloud.wake(SCOPE_A_OTHER_EDITION, {
       taskId: "plt_e2e_flow",
       targetDeviceId: pairedB.deviceId,
       flowId: "web-page-collector",
@@ -760,7 +767,7 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
       targetDeviceId: pairedB.deviceId,
       params: {},
     });
-    assert.equal(cloud.wake(SCOPE_A.userId, {
+    assert.equal(cloud.wake(SCOPE_A, {
       taskId: "plt_e2e_bridge",
       targetDeviceId: pairedB.deviceId,
       flowId: "extract_page",
@@ -832,22 +839,30 @@ test("Phase 2 direct relay keeps serving B after A closes, isolates accounts, an
   }
 });
 
-test("machine-route 401 and -702 fall back through the leader proxy and B still completes", async (t) => {
+test("machine-route 401 and -702 fall back through the leader proxy across an industry switch", async (t) => {
   const signedRelease = await createSignedRelease();
   const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "fallback");
   cloud.setMachineDenied(true);
   const storageA = createMemoryStorage();
   const storageB = createMemoryStorage();
   const leaderA = createLeader({ daemon, baseUrl, scope: SCOPE_A, storage: storageA });
-  const followerB = createFollower({ daemon, storage: storageB });
+  const followerB = createFollower({
+    daemon,
+    storage: storageB,
+    executor: async (params, opts) => ({
+      collectedFrom: params.url,
+      verifiedSelector: opts.remotePayload.selectors.title,
+    }),
+  });
   try {
     leaderA.storage = storageA;
     leaderA.spki = signedRelease.spki;
     leaderA.expectMode = "leader_proxy";
-    await bootLeader(leaderA, baseUrl, SCOPE_A, "pl-e2e-proxy-leader", "Proxy Leader");
+    await bootLeader(leaderA, baseUrl, SCOPE_A, "pl-e2e-proxy-leader", "Proxy Leader", { industryCode: "6" });
     await storageB.set(FLOW_RELEASE_STORAGE_KEYS.config, {
       enabled: false,
       deviceName: "AdsPower Fallback",
+      industryCode: "6",
       trustedPublicKeys: { "alpha-key": signedRelease.spki },
     });
     const code = await leaderA.client.requestPairCode();
@@ -858,7 +873,25 @@ test("machine-route 401 and -702 fall back through the leader proxy and B still 
       const status = await followerB.client.getStatus();
       return status.connected && status.role === "follower" && status.mode === "leader_proxy" ? status : null;
     }, "follower B leader_proxy");
-    await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId, { route: "/api/pagelens/flows/tasks/poll" });
+    const pollRoute = "/api/pagelens/flows/tasks/poll";
+    const initialPoll = await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId, { route: pollRoute });
+    assert.equal(initialPoll.industryCode, "6");
+    assert.equal(initialPoll.edition, SCOPE_A.edition);
+
+    const savedLeader = await storageA.get(FLOW_RELEASE_STORAGE_KEYS.config);
+    await storageA.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...savedLeader, industryCode: "88" });
+    await leaderA.client.onConfigChanged();
+    await waitFor(
+      () => cloud.calls.some(call => call.path === "/api/identity" && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      "leader gateway identity in industry 88",
+    );
+    // Shared daemon status MUST broadcast the Leader's updated edition (0-88) to paired Followers.
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      return status.connected && status.mode === "leader_proxy" && status.scope?.edition === SCOPE_A_OTHER_EDITION.edition
+        ? status
+        : null;
+    }, "follower B scope edition updated to industry 88");
 
     cloud.enqueue(SCOPE_A, {
       taskId: "plt_e2e_proxy",
@@ -882,12 +915,153 @@ test("machine-route 401 and -702 fall back through the leader proxy and B still 
     assert.equal(report.relayFrame, false);
     assert.equal(report.userId, SCOPE_A.userId);
     assert.deepEqual(report.result, { extracted: true, tool: "extract_page" });
+
+    // Also run a real signed Flow task across the industry switch and verify Flow cache is keyed strictly under 0-88, never 0-6.
+    cloud.enqueue(SCOPE_A, {
+      taskId: "plt_e2e_proxy_flow",
+      flowId: "web-page-collector",
+      leaseToken: "lease_e2e_proxy_flow",
+      capabilityKind: "flow",
+      targetDeviceId: paired.deviceId,
+      params: { url: "https://example.com/cross-industry" },
+    });
+    const flowReport = await waitFor(
+      () => cloud.reports.find(entry => entry.taskId === "plt_e2e_proxy_flow") || null,
+      "leader proxy flow report",
+    );
+    assert.equal(flowReport.status, "succeeded");
+    assert.equal(flowReport.deviceId, paired.deviceId);
+    assert.equal(
+      cloud.calls.some(call => call.path === "/api/pagelens/flows/resolve"
+        && call.industryCode === "88" && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      true,
+    );
+    assert.equal(
+      cloud.calls.some(call => call.path === "/api/pagelens/flows/payload"
+        && call.industryCode === "88" && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      true,
+    );
+    const cachedEditions = (keys) => keys.map(k => {
+      const scopePart = k.split("\u0000")[0];
+      const [, , identityJson] = JSON.parse(scopePart);
+      return JSON.parse(identityJson)[4];
+    });
+    const decisionStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.decisions);
+    const decisionEditions = cachedEditions(Object.keys(decisionStore?.byFlow || {}));
+    const cacheStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.cache);
+    const cacheEditions = cachedEditions(Object.keys(cacheStore?.latest || {}));
+    assert.deepEqual(decisionEditions, [SCOPE_A_OTHER_EDITION.edition], "flow decision cache keyed strictly under current edition");
+    assert.deepEqual(cacheEditions, [SCOPE_A_OTHER_EDITION.edition], "flow payload cache keyed strictly under current edition");
+
+    const crossIndustryPoll = cloud.calls.find(call => call.path === pollRoute
+      && call.deviceId === paired.deviceId && call.industryCode === "88");
+    assert.equal(crossIndustryPoll?.edition, SCOPE_A_OTHER_EDITION.edition);
+    assert.equal(crossIndustryPoll?.relayMode, "loopback");
+    assert.equal(cloud.calls.find(call => call.path === report.path)?.industryCode, "88");
+    const followerStatus = await followerB.client.getStatus();
+    assert.equal(followerStatus.paired, true);
+    assert.equal(followerStatus.deviceId, paired.deviceId);
+    assert.equal(followerStatus.scope?.edition, SCOPE_A_OTHER_EDITION.edition);
+    assert.equal(followerStatus.browserCount, 2);
     assert.equal(cloud.calls.some(call => call.path === "/api/pagelens/relays/stream"), true);
-    assert.equal(cloud.calls.some(call => call.path === "/api/pagelens/flows/tasks/poll" && call.deviceId === paired.deviceId && call.relayMode === "loopback"), true);
     assert.equal(cloud.reports.some(entry => entry.path.startsWith("/api/pagelens/relays/tasks/")), false);
     const deniedStream = cloud.calls.filter(call => call.path === "/api/pagelens/relays/stream").length;
     const deniedPoll = cloud.calls.filter(call => call.path === "/api/pagelens/relays/poll").length;
     assert.equal(deniedStream + deniedPoll > 0, true);
+  } finally {
+    await stopBrowser(followerB);
+    await stopBrowser(leaderA);
+  }
+});
+
+test("active relay_token rotates to the new edition when Leader switches industry and isolates Flow cache", async (t) => {
+  const signedRelease = await createSignedRelease();
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "token-edition-rotate");
+  const storageA = createMemoryStorage();
+  const storageB = createMemoryStorage();
+  const leaderA = createLeader({ daemon, baseUrl, scope: SCOPE_A, storage: storageA });
+  const followerB = createFollower({
+    daemon,
+    storage: storageB,
+    executor: async (params, opts) => ({
+      collectedFrom: params.url,
+      verifiedSelector: opts.remotePayload.selectors.title,
+    }),
+  });
+  try {
+    leaderA.storage = storageA;
+    leaderA.spki = signedRelease.spki;
+    leaderA.expectMode = "relay_token";
+    await bootLeader(leaderA, baseUrl, SCOPE_A, "pl-e2e-token-leader", "Token Leader", { industryCode: "6" });
+    await storageB.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: false,
+      deviceName: "AdsPower Token Follower",
+      accountSlot: "slot-token-rotate",
+      industryCode: "6",
+      trustedPublicKeys: { "alpha-key": signedRelease.spki },
+    });
+    const code = await leaderA.client.requestPairCode();
+    assert.equal(code.ok, true);
+    const paired = await followerB.client.pair({ code: code.code, port: daemon.port });
+    assert.equal(paired.ok, true);
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      return status.connected && status.mode === "relay_token" && status.scope?.edition === SCOPE_A.edition
+        ? status
+        : null;
+    }, "follower B initial relay_token on edition 0-6");
+    const issuesBeforeSwitch = cloud.calls.filter(call => call.path === "/api/pagelens/relays/issue").length;
+    assert.equal(issuesBeforeSwitch, 1);
+
+    // Switch Leader to industry 88 while a valid 0-6 relay_token is active.
+    const savedLeader = await storageA.get(FLOW_RELEASE_STORAGE_KEYS.config);
+    await storageA.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...savedLeader, industryCode: "88" });
+    await leaderA.client.onConfigChanged();
+
+    // Daemon MUST rotate out of the stale 0-6 token, mint a fresh 0-88 token, reopen SSE, and broadcast edition 0-88.
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      const issuesAfter = cloud.calls.filter(call => call.path === "/api/pagelens/relays/issue" && call.edition === SCOPE_A_OTHER_EDITION.edition).length;
+      const streamAfter = cloud.calls.filter(call => call.path === "/api/pagelens/relays/stream" && call.edition === SCOPE_A_OTHER_EDITION.edition).length;
+      return status.connected && status.mode === "relay_token"
+        && status.scope?.edition === SCOPE_A_OTHER_EDITION.edition && issuesAfter >= 1 && streamAfter >= 1 && cloud.hasStream(SCOPE_A)
+        ? status
+        : null;
+    }, "relay_token rotated to edition 0-88");
+    await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId);
+
+    // Dispatch a signed Flow task in relay_token mode via the rotated 0-88 SSE stream; verify cache has zero 0-6 entries.
+    cloud.enqueue(SCOPE_A, {
+      taskId: "plt_e2e_token_rotate_flow",
+      flowId: "web-page-collector",
+      leaseToken: "lease_e2e_token_rotate_flow",
+      capabilityKind: "flow",
+      targetDeviceId: paired.deviceId,
+      params: { url: "https://example.com/token-rotated" },
+    });
+    assert.equal(cloud.wake(SCOPE_A, { targetDeviceId: paired.deviceId }), true);
+    const flowReport = await waitFor(
+      () => cloud.reports.find(entry => entry.taskId === "plt_e2e_token_rotate_flow") || null,
+      "relay_token rotated flow report",
+    );
+    assert.equal(flowReport.status, "succeeded");
+    assert.equal(flowReport.relayFrame, true);
+    assert.equal(
+      cloud.calls.some(call => call.path === "/api/pagelens/relays/flows/resolve"
+        && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      true,
+    );
+    const cachedEditions = (keys) => keys.map(k => {
+      const scopePart = k.split("\u0000")[0];
+      const [, , identityJson] = JSON.parse(scopePart);
+      return JSON.parse(identityJson)[4];
+    });
+    const decisionStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.decisions);
+    const decisionEditions = cachedEditions(Object.keys(decisionStore?.byFlow || {}));
+    const cacheStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.cache);
+    const cacheEditions = cachedEditions(Object.keys(cacheStore?.latest || {}));
+    assert.deepEqual(decisionEditions, [SCOPE_A_OTHER_EDITION.edition]);
+    assert.deepEqual(cacheEditions, [SCOPE_A_OTHER_EDITION.edition]);
   } finally {
     await stopBrowser(followerB);
     await stopBrowser(leaderA);
@@ -931,7 +1105,7 @@ test("401 relay_unauthorized permanently revokes scope without leader_proxy fall
       const status = await followerB.client.getStatus();
       return status.connected && status.role === "follower" && status.mode === "relay_token" ? status : null;
     }, "follower B relay_token before revoke");
-    await waitFor(() => cloud.hasStream(SCOPE_A.userId), "SSE stream open");
+    await waitFor(() => cloud.hasStream(SCOPE_A), "SSE stream open");
     await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId);
     await waitFor(async () => (await leaderA.poller.getStatus()).state === "relay_connected", "leader A direct poller paused");
     assert.equal(
@@ -942,7 +1116,7 @@ test("401 relay_unauthorized permanently revokes scope without leader_proxy fall
 
     const callsBeforeRevoke = cloud.calls.length;
     cloud.setStreamRevoked(true);
-    assert.equal(cloud.closeStream(SCOPE_A.userId), true);
+    assert.equal(cloud.closeStream(SCOPE_A), true);
 
     await waitFor(
       () => cloud.calls.slice(callsBeforeRevoke).find(call => call.path === "/api/pagelens/relays/stream") || null,
@@ -1176,7 +1350,7 @@ test("Follower logged into another account reports tampered Ed25519 signature vi
       "follower B local SCOPE_C identity probe",
     );
     await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId);
-    await waitFor(() => cloud.hasStream(SCOPE_A.userId), "SCOPE_A SSE stream");
+    await waitFor(() => cloud.hasStream(SCOPE_A), "SCOPE_A SSE stream");
 
     cloud.enqueue(SCOPE_A, {
       taskId: "plt_e2e_bad_sig",
@@ -1186,7 +1360,7 @@ test("Follower logged into another account reports tampered Ed25519 signature vi
       targetDeviceId: paired.deviceId,
       params: { url: "https://example.com/tampered" },
     });
-    assert.equal(cloud.wake(SCOPE_A.userId, {
+    assert.equal(cloud.wake(SCOPE_A, {
       taskId: "plt_e2e_bad_sig",
       targetDeviceId: paired.deviceId,
       flowId: "web-page-collector",
@@ -1266,7 +1440,14 @@ test("Leader Proxy mid-request account switch rejects with proxy_scope_mismatch,
     fetchImpl: leaderFetch,
     createWebSocket: spyLeaderSocket,
   });
-  const followerB = createFollower({ daemon, storage: storageB });
+  const followerB = createFollower({
+    daemon,
+    storage: storageB,
+    executor: async (params, opts) => ({
+      collectedFrom: params.url,
+      verifiedSelector: opts.remotePayload.selectors.title,
+    }),
+  });
 
   try {
     leaderA.storage = storageA;

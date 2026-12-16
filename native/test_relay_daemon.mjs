@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { randomBytes, randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
+import fs from "node:fs";
 import { mkdtemp, readFile, readdir, rm, stat } from "node:fs/promises";
 import { createServer, request } from "node:http";
 import { tmpdir } from "node:os";
@@ -709,6 +710,75 @@ test("migrates a legacy auth sequence without trusting legacy native bootstrap s
   assert.equal((await mode(stale, "waiting", false)).scope, undefined);
 });
 
+test("restores edition-keyed vaults and applies legacy revocation only at its gateway", testOptions, async (t) => {
+  const local = await fixture(t);
+  const cloud = await mockCloud(t);
+  const otherCloud = await mockCloud(t);
+  const company = { ...scope("legacy-shared-company"), edition: "0-6" };
+  const otherEdition = { ...company, edition: "0-88" };
+  const otherGatewayScope = { ...company, edition: "0-42" };
+  const token = "plr_mock-legacy-vault-token";
+  const otherToken = "plr_mock-legacy-other-gateway-token";
+  const account = cloud.addAccount(token, local.info.relayId);
+  otherCloud.addAccount(otherToken, local.info.relayId);
+  const accountKey = [company.tenantId, company.userId, company.identify].join("|");
+  const vaultName = (key) => `relay-auth.${createHash("sha256").update(key).digest("hex")}.vault`;
+  const canonicalName = vaultName(JSON.stringify([cloud.baseUrl, accountKey]));
+  const otherCanonicalName = vaultName(JSON.stringify([otherCloud.baseUrl, accountKey]));
+  const legacyName = vaultName(`${accountKey}|${company.edition}`);
+  const binding = { scope: company, baseUrl: cloud.baseUrl };
+  const otherBinding = { scope: otherGatewayScope, baseUrl: otherCloud.baseUrl };
+  const grant = local.daemon.createPairCode({}, binding);
+  const otherGrant = local.daemon.createPairCode({}, otherBinding);
+  const { json: credential } = await pair(local, { code: grant.code });
+  const { json: otherCredential } = await pair(local, { code: otherGrant.code });
+  assert.equal(credential.ok, true);
+  assert.equal(otherCredential.ok, true);
+  local.daemon.store.writeVault(legacyName, { ...binding, relayToken: token, expiresAt: Date.now() + 60_000 });
+  local.daemon.store.writeVault(vaultName(`${accountKey}|${otherGatewayScope.edition}`), {
+    ...otherBinding, relayToken: otherToken, expiresAt: Date.now() + 60_000,
+  });
+  await local.daemon.close();
+
+  const restored = await startDaemon(local.directory);
+  const browser = await connectBrowser(t, restored, credential);
+  const otherBrowser = await connectBrowser(t, restored, otherCredential);
+  reportDevice(browser);
+  reportDevice(otherBrowser);
+  await mode(browser, "relay_token", false);
+  await mode(otherBrowser, "relay_token", false);
+  await waitForRegistration(restored, cloud, token, browser.welcome.deviceId);
+  await waitForRegistration(restored, otherCloud, otherToken, otherBrowser.welcome.deviceId);
+  assert.equal(restored.daemon.store.readVault(canonicalName).relayToken, token);
+  assert.equal(restored.daemon.store.readVault(otherCanonicalName).relayToken, otherToken);
+  assert.equal(fs.existsSync(join(restored.daemon.store.dir, legacyName)), false, "migrated legacy vault must be removed from disk");
+  assert.equal(restored.daemon.scopes.size, 2);
+  await until(() => account.streams.size, "restored legacy SSE stream");
+
+  // An earlier daemon could revoke a sibling edition while leaving the first token live on disk.
+  restored.daemon.store.writeVault(vaultName(`${accountKey}|${otherEdition.edition}`), {
+    ...binding, scope: otherEdition, revoked: true,
+  });
+  await restored.daemon.close();
+  const requestCount = cloud.requests.length;
+  const otherRequestCount = otherCloud.requests.length;
+  const afterRevocation = await startDaemon(local.directory);
+  const revoked = await connectBrowser(t, afterRevocation, { ...credential, authSeq: browser.welcome.authSeq });
+  const unaffected = await connectBrowser(t, afterRevocation, { ...otherCredential, authSeq: otherBrowser.welcome.authSeq });
+  reportDevice(revoked);
+  reportDevice(unaffected);
+  await mode(revoked, "revoked", false);
+  await mode(unaffected, "relay_token", false);
+  await waitForRegistration(afterRevocation, otherCloud, otherToken, unaffected.welcome.deviceId, otherRequestCount);
+  assert.deepEqual(afterRevocation.daemon.store.readVault(canonicalName), { ...binding, revoked: true });
+  const requestId = randomUUID();
+  revoked.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId });
+  const response = await revoked.waitFor(TYPE.UPSTREAM_RESPONSE, (entry) => entry.requestId === requestId);
+  assert.equal(response.status, 403);
+  assert.equal(response.body.code, "relay_revoked");
+  assert.equal(cloud.requests.length, requestCount);
+});
+
 function reportDevice(browser, device = {}) {
   browser.send({
     type: TYPE.STATUS_UPDATE,
@@ -814,12 +884,68 @@ test("requires identity proof on the reporting connection before sharing an exis
   const retry = await browser.waitFor(TYPE.UPSTREAM_FETCH, (message) => message.path === IDENTITY_PATH
     && message.requestId !== identity.requestId);
   const { edition, ...accountIdentity } = company;
-  replyToIdentity(browser, retry, company, { ...accountIdentity, clientType: edition });
+  const otherEdition = `${edition}-other-industry`;
+  replyToIdentity(browser, retry, { ...company, edition: otherEdition }, { ...accountIdentity, clientType: otherEdition });
   const verified = await mode(browser, "relay_token", false);
   assert.deepEqual(verified.scope, company);
   assert.equal(verified.paired, false);
   await browser.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === task.taskId);
   assert.equal(account.claims.get(task.taskId).deviceId, browser.welcome.deviceId);
+});
+
+test("shares token, paired devices and fallback proxy across editions of the same account", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = { ...scope("shared-company"), edition: "0-6" };
+  const otherEdition = { ...company, edition: "0-88" };
+  const token = "plr_mock-shared-editions";
+  const account = cloud.addAccount(token, local.info.relayId);
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  const proxied = proxyResponses(leader, otherEdition);
+  reportLogin(leader, cloud, company);
+  const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  assert.deepEqual(mint.scope, company);
+  replyToMint(leader, mint, local, token, otherEdition);
+  await mode(leader, "relay_token", true);
+
+  const follower = await connectBrowser(t, local, await pairWithLeader(local, leader));
+  reportLogin(follower, cloud, otherEdition);
+  await waitForRegistration(local, cloud, token, follower.welcome.deviceId);
+  await until(() => local.daemon.activeByDeviceId.get(follower.welcome.deviceId)?.loggedIn,
+    "same-account identity verification for the paired browser");
+  const shared = await follower.waitFor(TYPE.STATUS_UPDATE, (entry) => entry.mode === "relay_token" && entry.browserCount === 2);
+  assert.equal(shared.paired, true);
+  assert.equal(shared.isAuthLeader, false);
+  assert.deepEqual(shared.scope, otherEdition);
+  assert.equal(local.daemon.scopes.size, 1);
+  assert.equal(follower.messages.some((entry) => entry.type === TYPE.AUTH_MINT_RELAY_TOKEN), false);
+
+  account.denials.set(RELAY_ROUTES.keys, { status: 403, body: { ok: false, code: "gateway_forbidden" } });
+  const requestId = randomUUID();
+  follower.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId });
+  const response = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (entry) => entry.requestId === requestId);
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { ok: true });
+  assert.deepEqual(response.verifiedScope, otherEdition);
+  const keys = proxied.find(({ path }) => path === "/api/pagelens/flows/keys");
+  assert.deepEqual(keys.scope, otherEdition);
+  assert.equal(keys.body.deviceId, follower.welcome.deviceId);
+  assert.equal(cloud.requests.some((entry) => entry.path === RELAY_ROUTES.keys && entry.token === token), true);
+
+  // When the Leader switches edition in leader_proxy mode, daemon re-verifies and broadcasts the updated edition.
+  const statusBeforeSwitch = follower.messages.length;
+  reportLogin(leader, cloud, company);
+  const switchedStatus = await until(
+    () => follower.messages.slice(statusBeforeSwitch).find(
+      (entry) => entry.type === TYPE.STATUS_UPDATE && entry.mode === "leader_proxy" && entry.scope?.edition === company.edition,
+    ),
+    "follower status updated with new Leader edition",
+  );
+  assert.deepEqual(switchedStatus.scope, company);
+
+  await leader.disconnect();
+  const promoted = await mode(follower, "leader_proxy", true);
+  assert.deepEqual(promoted.scope, otherEdition);
 });
 
 test("delivers scoped SSE tasks with no Leader and uses encrypted credentials for direct poll, report and flows", testOptions, async (t) => {
@@ -1054,12 +1180,17 @@ test("rebinds a cloud-conflicted device on its open socket and resumes polling a
   assert.equal(reconnected.rebind, undefined);
 });
 
-for (const proof of ["missing", "mismatched"]) {
-  test(`rejects mint and proxy responses with ${proof} account proof`, testOptions, async (t) => {
+for (const [label, mismatch] of [
+  ["missing", null],
+  ["different-tenant", { tenantId: "other-tenant" }],
+  ["different-user", { userId: "other-user" }],
+  ["different-identity-type", { identify: "0" }],
+]) {
+  test(`rejects mint and proxy responses with ${label} account proof`, testOptions, async (t) => {
     const local = await fixture(t);
     const cloud = await mockCloud(t);
     const company = scope("proof-company");
-    const verifiedScope = proof === "mismatched" ? { ...company, edition: "personal" } : undefined;
+    const verifiedScope = mismatch ? { ...company, ...mismatch } : undefined;
     const token = "plr_mock_unverified_token";
     cloud.addAccount(token, local.info.relayId);
     const leader = await connectBrowser(t, local, localBootstrap(local));
@@ -1238,3 +1369,239 @@ for (const [label, route] of [["SSE", RELAY_ROUTES.stream], ["machine poll", REL
     assert.equal(cloud.requests.length, cloudRequests);
   });
 }
+
+test("edition rotation proactively closes old SSE stream, cancels old leases, rejects stale reports, and clears persisted old token", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const editionA = { ...scope("rotate-company"), edition: "0-6" };
+  const editionB = { ...editionA, edition: "0-88" };
+  const tokenA = "plr_mock-rotate-06";
+  const accountA = cloud.addAccount(tokenA, local.info.relayId);
+
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  sendLoginReport(leader, cloud, editionA);
+  const idA = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === IDENTITY_PATH);
+  replyToIdentity(leader, idA, editionA);
+  const mintA = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  replyToMint(leader, mintA, local, tokenA, editionA);
+  await mode(leader, "relay_token", true);
+  await until(() => accountA.streams.size === 1, "initial 0-6 SSE stream opened");
+
+  const credential = await pairWithLeader(local, leader);
+  const follower = await connectBrowser(t, local, credential);
+  follower.send({ type: TYPE.STATUS_UPDATE, device: { deviceName: "Rotate Follower", browserVendor: "chrome" } });
+  await mode(follower, "relay_token", false);
+  await waitForRegistration(local, cloud, tokenA, follower.welcome.deviceId);
+
+  // Give follower an active lease under edition 0-6.
+  const leaseA = taskFor(follower.welcome.deviceId);
+  cloud.enqueue(tokenA, leaseA);
+  cloud.emit(tokenA, "task.available", { targetDeviceId: follower.welcome.deviceId });
+  await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === leaseA.taskId);
+
+  // Now Leader switches to edition 0-88 (and re-mint is NOT answered yet so no new stream opens).
+  sendLoginReport(leader, cloud, editionB);
+  const idB = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === IDENTITY_PATH && m.requestId !== idA.requestId);
+  replyToIdentity(leader, idB, editionB);
+
+  // 1) Daemon proactively closes the old 0-6 SSE stream and cancels the old 0-6 lease BEFORE any new stream exists.
+  await Promise.all([
+    until(() => accountA.streams.size === 0, "daemon proactively closed old 0-6 SSE stream"),
+    follower.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === leaseA.taskId),
+    leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN, (message) => message.requestId !== mintA.requestId),
+  ]);
+
+  // 2) Submitting a report for the cancelled old-edition lease is rejected with 403 invalid_task_lease.
+  const lateReportId = randomUUID();
+  follower.send({
+    type: TYPE.TASK_REPORT,
+    requestId: lateReportId,
+    taskId: leaseA.taskId,
+    body: { leaseToken: leaseA.leaseToken, status: "succeeded", result: { stale: true } },
+  });
+  const lateReply = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (message) => message.requestId === lateReportId);
+  assert.equal(lateReply.status, 403);
+  assert.equal(lateReply.body.code, "invalid_task_lease");
+
+  // 3) Migrated legacy edition-keyed vault files + writeVault/rmSync failure + staleVaultPending retry + stopServer cleanup:
+  //    Restart MUST NEVER resurrect an obsolete edition token from either canonical or leftover legacy vault files.
+  const state = [...local.daemon.scopes.values()][0];
+  const accountKey = [editionA.tenantId, editionA.userId, editionA.identify].join("|");
+  const legacyVaultA = `relay-auth.${createHash("sha256").update(`${accountKey}|${editionA.edition}`).digest("hex")}.vault`;
+  const origWriteVault = local.daemon.store.writeVault.bind(local.daemon.store);
+  const origRmSync = fs.rmSync;
+  // Seed BOTH canonical vault and a leftover legacy edition-keyed vault for 0-6 on disk.
+  origWriteVault(state.vault, { scope: editionA, baseUrl: state.baseUrl, relayToken: tokenA, expiresAt: Date.now() + 60_000 });
+  origWriteVault(legacyVaultA, { scope: editionA, baseUrl: state.baseUrl, relayToken: tokenA, expiresAt: Date.now() + 60_000 });
+  // Case 3a: writeVault throws AND rmSync throws -> staleVaultPending stays true until disk recovers.
+  local.daemon.store.writeVault = () => {
+    throw new Error("transient disk error");
+  };
+  fs.rmSync = () => {
+    throw new Error("transient unlink error");
+  };
+  state.token = tokenA;
+  state.tokenScope = editionA;
+  try {
+    local.daemon.clearStaleToken(state, editionB);
+    assert.equal(state.staleVaultPending, true, "when both writeVault and rmSync fail, staleVaultPending must remain true for retry/stopServer");
+  } finally {
+    fs.rmSync = origRmSync;
+  }
+  // Case 3b: writeVault STILL fails, rmSync recovers -> stopServer() flushes staleVaultPending and removes BOTH canonical and legacy files.
+  await local.daemon.close();
+  local.daemon.store.writeVault = origWriteVault;
+  assert.equal(state.staleVaultPending, false, "stopServer must flush staleVaultPending and delete canonical + legacy vaults");
+  assert.equal(fs.existsSync(join(local.daemon.store.dir, legacyVaultA)), false, "legacy edition vault must be deleted");
+
+  // 4) Restart daemon immediately without tick() or new mint: vault MUST NOT resurrect the old 0-6 token or edition.
+  const restarted = await startDaemon(local.directory);
+  const restoredFollower = await connectBrowser(t, restarted, { ...credential, authSeq: follower.welcome.authSeq });
+  const restoredStatus = await restoredFollower.waitFor(TYPE.STATUS_UPDATE);
+  assert.notEqual(restoredStatus.mode, "relay_token", "restarted daemon must not resurrect stale 0-6 token from vault");
+  assert.equal(accountA.streams.size, 0);
+});
+
+test("concurrent leader_proxy polls across edition shift keep new-edition leases and ignore delayed stale-edition responses", testOptions, async (t) => {
+  const local = await fixture(t);
+  const cloud = await mockCloud(t);
+  const editionA = { ...scope("concurrent-poll-shift"), edition: "0-6" };
+  const editionB = { ...editionA, edition: "0-88" };
+  const editionC = { ...editionA, edition: "0-99" };
+
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  sendLoginReport(leader, cloud, editionA);
+  const idA = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === IDENTITY_PATH);
+  replyToIdentity(leader, idA, editionA);
+  const mintA = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  // Decline mint so daemon operates in leader_proxy mode.
+  leader.send({ type: TYPE.AUTH_RELAY_TOKEN_GRANTED, requestId: mintA.requestId, error: "mint_disabled" });
+  await mode(leader, "leader_proxy", true);
+
+  const cred1 = await pairWithLeader(local, leader);
+  const cred2 = await pairWithLeader(local, leader);
+
+  const follower1 = await connectBrowser(t, local, cred1);
+  const follower2 = await connectBrowser(t, local, cred2);
+
+  // Stop periodic tick interference during deterministic concurrent poll ordering.
+  clearInterval(local.daemon.timer);
+  reportDevice(follower1);
+  reportDevice(follower2);
+
+  // Collect the two concurrent follower poll proxy requests initiated while daemon still records editionA ("0-6").
+  const poll1 = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower1.welcome.deviceId,
+  );
+  const poll2 = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower2.welcome.deviceId,
+  );
+  const state = [...local.daemon.scopes.values()][0];
+  assert.equal(state.scope.edition, "0-6");
+
+  // Both concurrent polls were executed by Leader on editionB ("0-88") and claimed valid tasks.
+  const taskB1 = {
+    taskId: "task-b-1",
+    flowId: "web-page-collector",
+    leaseToken: "lease-b-1",
+    capabilityKind: "flow",
+    params: {},
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  const taskB2 = {
+    taskId: "task-b-2",
+    flowId: "web-page-collector",
+    leaseToken: "lease-b-2",
+    capabilityKind: "flow",
+    params: {},
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: poll1.requestId, status: 200, verifiedScope: editionB, body: { ok: true, task: taskB1 } });
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: poll2.requestId, status: 200, verifiedScope: editionB, body: { ok: true, task: taskB2 } });
+
+  const [disp1, disp2] = await Promise.all([
+    follower1.waitFor(TYPE.TASK_DISPATCH),
+    follower2.waitFor(TYPE.TASK_DISPATCH),
+  ]);
+  assert.deepEqual([disp1.task.taskId, disp2.task.taskId].sort(), ["task-b-1", "task-b-2"]);
+  assert.equal(state.scope.edition, "0-88");
+  // Neither valid B lease should have triggered a spurious release report.
+  assert.equal(
+    leader.messages.filter((m) => m.type === TYPE.UPSTREAM_FETCH && m.path?.includes("/report")).length,
+    0,
+    "second concurrent B poll must NOT be falsely released as stale",
+  );
+
+  // Drain any auto-queued busy polls from the edition shift, then clear leases for the reverse delayed-poll scenario (0-88 -> 0-99).
+  const f1Session = [...state.members].find((s) => s.deviceId === follower1.welcome.deviceId);
+  const f2Session = [...state.members].find((s) => s.deviceId === follower2.welcome.deviceId);
+  for (const session of state.members) session.lease = null;
+  for (const m of leader.messages) {
+    if (m.type === TYPE.UPSTREAM_FETCH && m.path === FLOW_TASK_ROUTES.poll && m.body?.busy) {
+      leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: m.requestId, status: 200, verifiedScope: editionB, body: { ok: true } });
+    }
+  }
+  await until(() => !f1Session.polling && !f2Session.polling, "followers idle after editionB shift");
+  const seenPollIds = new Set(leader.messages.filter((m) => m.type === TYPE.UPSTREAM_FETCH).map((m) => m.requestId));
+  local.daemon.pollSession(f1Session);
+  local.daemon.pollSession(f2Session);
+  const pollSlowB = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower1.welcome.deviceId && !m.body?.busy && !seenPollIds.has(m.requestId),
+  );
+  const pollFastC = await leader.waitFor(
+    TYPE.UPSTREAM_FETCH,
+    (m) => m.path === FLOW_TASK_ROUTES.poll && m.body?.deviceId === follower2.welcome.deviceId && !m.body?.busy && !seenPollIds.has(m.requestId),
+  );
+
+  // Poll 2 (editionC "0-99") returns FIRST -> rotates state to 0-99 and dispatches taskC to follower2.
+  const taskC = {
+    taskId: "task-c-live",
+    flowId: "web-page-collector",
+    leaseToken: "lease-c-live",
+    capabilityKind: "flow",
+    params: {},
+    leaseExpiresAt: Date.now() + 60_000,
+  };
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: pollFastC.requestId, status: 200, verifiedScope: editionC, body: { ok: true, task: taskC } });
+  const dispC = await follower2.waitFor(TYPE.TASK_DISPATCH, (m) => m.task?.taskId === "task-c-live");
+  assert.equal(dispC.task.taskId, "task-c-live");
+  assert.equal(state.scope.edition, "0-99");
+
+  // Now delayed Poll 1 (editionB "0-88") arrives AFTER daemon already moved to 0-99.
+  leader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: pollSlowB.requestId,
+    status: 200,
+    verifiedScope: editionB,
+    body: {
+      ok: true,
+      task: {
+        taskId: "task-b-delayed",
+        flowId: "web-page-collector",
+        leaseToken: "lease-b-delayed",
+        capabilityKind: "flow",
+        params: {},
+        leaseExpiresAt: Date.now() + 60_000,
+      },
+    },
+  });
+  await new Promise((r) => setTimeout(r, 80));
+
+  // Delayed 0-88 response must NEVER revert state to 0-88, must NEVER cancel follower2's 0-99 task,
+  // and must NEVER dispatch stale task-b-delayed to follower1.
+  assert.equal(state.scope.edition, "0-99", "delayed old-edition response must not revert current edition");
+  assert.equal(f2Session.lease?.taskId, "task-c-live", "active new-edition lease must stay intact");
+  assert.equal(
+    follower2.messages.some((m) => m.type === TYPE.TASK_CANCEL && m.taskId === "task-c-live"),
+    false,
+    "active new-edition task must not be cancelled by delayed old-edition poll",
+  );
+  assert.equal(
+    follower1.messages.some((m) => m.type === TYPE.TASK_DISPATCH && m.task?.taskId === "task-b-delayed"),
+    false,
+    "stale old-edition task must not be dispatched",
+  );
+});

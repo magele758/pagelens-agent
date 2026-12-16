@@ -33,6 +33,7 @@ import {
   executeLeaderMintRelayToken,
   executeLeaderProxyFetch,
   isAllowedLeaderProxyPath,
+  scopesEqual,
 } from "../lib/relay/leader-proxy.js";
 import {
   clampBridgeResult,
@@ -55,6 +56,8 @@ const EXT_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EXT_ORIGIN = `chrome-extension://${EXT_ID}`;
 const SCOPE_A = Object.freeze({ tenantId: "acme", userId: "9001", identify: "1", edition: "pro" });
 const SCOPE_B = Object.freeze({ tenantId: "acme", userId: "9002", identify: "1", edition: "pro" });
+const SCOPE_INDUSTRY_6 = Object.freeze({ ...SCOPE_A, edition: "0-6" });
+const SCOPE_INDUSTRY_88 = Object.freeze({ ...SCOPE_A, edition: "0-88" });
 
 function jsonResponse(body, status = 200, headers = {}) {
   return new Response(JSON.stringify(body), {
@@ -707,6 +710,59 @@ test("leader-proxy enforces strict PageLens path whitelist, never forwards arbit
   assert.equal(switchedMint.code, "proxy_scope_mismatch");
 });
 
+test("leader proxy and token mint share an account across industries and reject every other account tuple", async () => {
+  let currentScope = SCOPE_INDUSTRY_6;
+  let targetPosts = 0;
+  const deps = {
+    allowedBaseUrl: GATEWAY,
+    async fetchImpl(url, init) {
+      if (url === `${GATEWAY}/api/identity`) return jsonResponse(currentScope);
+      assert.equal(init.method, "POST");
+      targetPosts++;
+      if (url === `${GATEWAY}/api/pagelens/relays/issue`) {
+        return jsonResponse({ relayToken: "plr_industry_switch", credential: {} }, 201);
+      }
+      assert.equal(url, `${GATEWAY}/api/pagelens/flows/tasks/poll`);
+      return jsonResponse({ ok: true });
+    },
+  };
+  const fetchIdentity = scope => executeLeaderProxyFetch({
+    baseUrl: GATEWAY, scope, method: "GET", path: "/api/identity",
+  }, deps);
+  const proxyPoll = scope => executeLeaderProxyFetch({
+    baseUrl: GATEWAY, scope, method: "POST", path: "/api/pagelens/flows/tasks/poll",
+  }, deps);
+  const mintToken = scope => executeLeaderMintRelayToken({ baseUrl: GATEWAY, scope }, deps);
+
+  assert.equal(scopesEqual(SCOPE_INDUSTRY_6, SCOPE_INDUSTRY_88), true);
+  assert.equal(scopesEqual(SCOPE_INDUSTRY_6, { ...SCOPE_INDUSTRY_88, edition: "" }), false);
+
+  const identity = await fetchIdentity(SCOPE_INDUSTRY_88);
+  assert.equal(identity.ok, true);
+  assert.deepEqual(identity.verifiedScope, SCOPE_INDUSTRY_6);
+  // Steady cross-industry request: daemon passes SCOPE_INDUSTRY_6 while browser is in SCOPE_INDUSTRY_88.
+  currentScope = SCOPE_INDUSTRY_88;
+  const poll = await proxyPoll(SCOPE_INDUSTRY_6);
+  assert.equal(poll.ok, true);
+  assert.deepEqual(poll.verifiedScope, SCOPE_INDUSTRY_88);
+  const mint = await mintToken(SCOPE_INDUSTRY_6);
+  assert.equal(mint.ok, true);
+  assert.equal(mint.relayToken, "plr_industry_switch");
+  assert.deepEqual(mint.verifiedScope, SCOPE_INDUSTRY_88);
+
+  for (const [field, value] of [["tenantId", "other"], ["userId", "9002"], ["identify", "0"]]) {
+    const wrongAccount = { ...SCOPE_INDUSTRY_6, [field]: value };
+    assert.equal(scopesEqual(currentScope, wrongAccount), false, field);
+    for (const execute of [fetchIdentity, proxyPoll, mintToken]) {
+      const result = await execute(wrongAccount);
+      assert.equal(result.status, 403, field);
+      assert.equal(result.code, "proxy_scope_mismatch", field);
+      assert.equal(result.verifiedScope, null, field);
+    }
+  }
+  assert.equal(targetPosts, 2, "mismatched accounts must not reach an upstream POST");
+});
+
 test("bridge-executor strictly enforces allowlist/denylist and clamps output to <= 256 KiB", async () => {
   const called = [];
   const executor = createBridgeExecutor({
@@ -828,6 +884,7 @@ test("dynamic remote flow registry, Ed25519 verification preservation, and smoot
         if (op === "resolve") {
           return {
             status: 200,
+            verifiedScope: SCOPE_A,
             body: {
               ok: true,
               serverTime: new Date().toISOString(),
@@ -846,6 +903,7 @@ test("dynamic remote flow registry, Ed25519 verification preservation, and smoot
         if (op === "payload") {
           return {
             status: 200,
+            verifiedScope: SCOPE_A,
             body: {
               ok: true,
               serverTime: new Date().toISOString(),
@@ -2138,6 +2196,7 @@ test("follower verify_fail never posts /api/pagelens/flows/report with own cooki
       type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
       requestId: resolveReq.requestId,
       status: 200,
+      verifiedScope: SCOPE_A,
       body: {
         ok: true,
         serverTime: new Date().toISOString(),
@@ -2158,6 +2217,7 @@ test("follower verify_fail never posts /api/pagelens/flows/report with own cooki
       type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
       requestId: payloadReq.requestId,
       status: 200,
+      verifiedScope: SCOPE_A,
       body: {
         ok: true,
         serverTime: new Date().toISOString(),
@@ -2257,9 +2317,12 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
   const pairedStorage = createMemoryStorage();
   const relayId = "plr_host_paired_heal";
   const token = "tok-paired-heal";
+  let pairedAccount = SCOPE_B;
+  const gatewayIndustries = [];
   await pairedStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
     enabled: true,
     baseUrl: GATEWAY,
+    industryCode: "88",
     deviceId: "pl-paired-heal-01",
     trustedPublicKeys: { "k1": "pub1" },
   });
@@ -2268,12 +2331,14 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
   const pairedClient = createRelayClient({
     storage: pairedStorage,
     sessionStorage: createMemoryStorage(),
-    fetchImpl: async (url) => {
+    fetchImpl: async (url, init) => {
       if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        assert.equal(new Headers(init?.headers).has("x-industry-code"), false);
         return jsonResponse({ ok: true, protocolVersion: 1, relayId });
       }
       if (String(url) === `${GATEWAY}/api/identity`) {
-        return jsonResponse(SCOPE_B);
+        gatewayIndustries.push(new Headers(init?.headers).get("x-industry-code"));
+        return jsonResponse(pairedAccount);
       }
       return jsonResponse({ ok: false }, 404);
     },
@@ -2314,7 +2379,595 @@ test("unauthenticated /v1/health never poisons stored relayId/port before HMAC v
     const reports = wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT);
     assert.equal(reports.length, 2, "client must immediately self-heal with loggedIn=false once paired=true detached status arrives");
     assert.equal(reports[1].loggedIn, false);
+
+    // Restored pairing in industry 6 accepts the same local account in industry 88.
+    pairedAccount = SCOPE_INDUSTRY_88;
+    const pairedStatus = {
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "leader_proxy",
+      paired: true,
+      scope: SCOPE_INDUSTRY_6,
+      baseUrl: GATEWAY,
+    };
+    wsPaired.serverSend(pairedStatus);
+    await flushMicrotasks(12);
+    assert.deepEqual((await pairedClient.reportAuthAndDevice()).scope, SCOPE_INDUSTRY_88);
+    const reportCount = wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length;
+    assert.equal(reportCount, 3);
+
+    // A repeated status from the original industry leaves that login report in effect.
+    wsPaired.serverSend(pairedStatus);
+    await flushMicrotasks(12);
+    assert.equal(wsPaired.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length, reportCount);
+    assert.deepEqual(gatewayIndustries, ["88", "88", "88"]);
   } finally {
     await pairedClient.disconnect({ keepEnabled: false });
   }
+});
+
+test("relay flow execution rejects mid-flight edition shift via verifiedScope and never poisons stale edition cache", async () => {
+  const storage = createMemoryStorage();
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: false,
+    baseUrl: GATEWAY,
+    deviceId: "pl-edition-guard-01",
+    accountSlot: "slot-edition-guard",
+    trustedPublicKeys: {},
+  });
+  const poller = createFlowTaskPoller({
+    storage,
+    fetchImpl: async () => assert.fail("must not direct-fetch during relay execution"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: { "web-page-collector": async () => assert.fail("mismatched edition must never execute flow") },
+  });
+  const relayStub = {
+    async fetchUpstreamOperation(operation) {
+      assert.equal(operation, "resolve");
+      return {
+        status: 200,
+        verifiedScope: SCOPE_INDUSTRY_88,
+        body: {
+          ok: true,
+          flows: [{ flow_id: "web-page-collector", decision: "allow", release: { content_sha256: "a".repeat(64) } }],
+        },
+      };
+    },
+  };
+  const outcome = await poller.executeDispatchedTask(
+    { taskId: "t-edition-shift", flowId: "web-page-collector", leaseToken: "lease-1", capabilityKind: "flow", params: {} },
+    {
+      relayClient: relayStub,
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => SCOPE_INDUSTRY_6,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(outcome.status, "failed");
+  assert.equal(outcome.errorCode, "identity_changed");
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.decisions), undefined);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.cache), undefined);
+
+  // Missing verifiedScope on a 200 resolve response MUST fail closed with identity_unavailable.
+  const missingScopeOutcome = await poller.executeDispatchedTask(
+    { taskId: "t-missing-scope", flowId: "web-page-collector", leaseToken: "lease-2", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation() {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              flows: [{ flow_id: "web-page-collector", decision: "allow", release: { content_sha256: "b".repeat(64) } }],
+            },
+          };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => SCOPE_INDUSTRY_6,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(missingScopeOutcome.status, "failed");
+  assert.equal(missingScopeOutcome.errorCode, "identity_unavailable");
+
+  // If resolve matches 0-6, then STATUS_UPDATE switches live scope to 0-88 before payload fails with 503 (no verifiedScope),
+  // offline degradation MUST fail closed with identity_changed instead of serving stale 0-6 cache.
+  const offlineStorage = createMemoryStorage();
+  const signed = await createSignedRelease("web-page-collector");
+  await offlineStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: false,
+    baseUrl: GATEWAY,
+    deviceId: "pl-offline-guard-01",
+    accountSlot: "slot-offline-guard",
+    trustedPublicKeys: { "alpha-key": signed.spki },
+  });
+  let liveScope = SCOPE_INDUSTRY_6;
+  let executorCalls = 0;
+  const offlinePoller = createFlowTaskPoller({
+    storage: offlineStorage,
+    fetchImpl: async () => assert.fail("must not direct-fetch"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: {
+      "web-page-collector": async () => {
+        executorCalls += 1;
+        return { ok: true };
+      },
+    },
+  });
+  // First seed the 0-6 offline cache cleanly.
+  const seeded = await offlinePoller.executeDispatchedTask(
+    { taskId: "t-seed-06", flowId: "web-page-collector", leaseToken: "lease-seed", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  release: signed.envelope,
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          return {
+            status: 200,
+            verifiedScope: SCOPE_INDUSTRY_6,
+            body: { ok: true, serverTime: new Date().toISOString(), payload: signed.payload, release: signed.envelope },
+          };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => liveScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(seeded.status, "succeeded");
+  assert.equal(executorCalls, 1);
+
+  // Now resolve matches 0-6, STATUS_UPDATE switches liveScope to 0-88, and payload fails with 503 (no verifiedScope).
+  const blockedOffline = await offlinePoller.executeDispatchedTask(
+    { taskId: "t-stale-offline", flowId: "web-page-collector", leaseToken: "lease-offline", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  unchanged: false,
+                  release: signed.envelope,
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          // STATUS_UPDATE switches edition to 0-88 before payload fails.
+          liveScope = SCOPE_INDUSTRY_88;
+          return { status: 503, body: { ok: false, code: "leader_unavailable" } };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => liveScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(blockedOffline.status, "failed");
+  assert.equal(blockedOffline.errorCode, "identity_changed");
+  assert.equal(executorCalls, 1, "stale 0-6 offline cache must NOT execute after STATUS_UPDATE switched edition");
+
+  // If Relay disconnects (getRelayScope() returns null) and payload fails, offline fallback MUST NOT fall back to stale relayScope.
+  liveScope = SCOPE_INDUSTRY_6;
+  const disconnectedOffline = await offlinePoller.executeDispatchedTask(
+    { taskId: "t-disconnected-offline", flowId: "web-page-collector", leaseToken: "lease-disc", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  unchanged: false,
+                  release: signed.envelope,
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          liveScope = null;
+          return { status: 503, body: { ok: false, code: "relay_disconnected" } };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => liveScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(disconnectedOffline.status, "failed");
+  assert.equal(disconnectedOffline.errorCode, "identity_unavailable");
+  assert.equal(executorCalls, 1, "disconnected relay must not serve stale relayScope offline cache");
+
+  // If edition shifts during async offline storage reads inside degradeOffline, admission is blocked before execution.
+  let asyncSwitchScope = SCOPE_INDUSTRY_6;
+  let storageGetCalls = 0;
+  const racingStorage = {
+    async get(key) {
+      const val = await offlineStorage.get(key);
+      if (key === FLOW_RELEASE_STORAGE_KEYS.cache && ++storageGetCalls === 1) {
+        // Edition switches AFTER degradeOffline entered and read cache, BEFORE admission!
+        asyncSwitchScope = SCOPE_INDUSTRY_88;
+      }
+      return val;
+    },
+    async set(key, value) { return offlineStorage.set(key, value); },
+    async remove(key) { return offlineStorage.remove(key); },
+  };
+  const racingPoller = createFlowTaskPoller({
+    storage: racingStorage,
+    fetchImpl: async () => assert.fail("must not direct-fetch"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: {
+      "web-page-collector": async () => {
+        executorCalls += 1;
+        return { ok: true };
+      },
+    },
+  });
+  const asyncOfflineBlocked = await racingPoller.executeDispatchedTask(
+    { taskId: "t-async-offline-race", flowId: "web-page-collector", leaseToken: "lease-race", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation() {
+          return { status: 503, body: { ok: false, code: "leader_unavailable" } };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => asyncSwitchScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(asyncOfflineBlocked.status, "failed");
+  assert.equal(asyncOfflineBlocked.errorCode, "identity_changed");
+  assert.equal(executorCalls, 1, "edition change during async offline read must block admission");
+
+  // Online admission also re-checks live generation-bound identity AFTER async commit/cap write before starting executor,
+  // so disconnect + same-tuple reconnect still prevents an old connection's task from starting.
+  let currentSocketGen = 1;
+  const dispatchSocketGen = 1;
+  const disconnectStorage = {
+    async get(key) { return offlineStorage.get(key); },
+    async set(key, value) {
+      await offlineStorage.set(key, value);
+      if (String(key).includes("cap")) {
+        // Simulate WS disconnect + immediate reconnect on the SAME four-tuple (socketGeneration incremented).
+        currentSocketGen = 2;
+      }
+    },
+    async remove(key) { return offlineStorage.remove(key); },
+  };
+  const disconnectPoller = createFlowTaskPoller({
+    storage: disconnectStorage,
+    fetchImpl: async () => assert.fail("must not direct-fetch"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: {
+      "web-page-collector": async () => {
+        executorCalls += 1;
+        return { ok: true };
+      },
+    },
+  });
+  const onlineDisconnected = await disconnectPoller.executeDispatchedTask(
+    { taskId: "t-online-disconnect-race", flowId: "web-page-collector", leaseToken: "lease-online-disc", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  unchanged: false,
+                  release: signed.envelope,
+                  params_cap: { maxChars: 120 },
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          return {
+            status: 200,
+            verifiedScope: SCOPE_INDUSTRY_6,
+            body: { ok: true, serverTime: new Date().toISOString(), payload: signed.payload, release: signed.envelope },
+          };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => (currentSocketGen === dispatchSocketGen ? SCOPE_INDUSTRY_6 : null),
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(onlineDisconnected.status, "failed");
+  assert.equal(onlineDisconnected.errorCode, "identity_unavailable");
+  assert.equal(executorCalls, 1, "disconnect + same-tuple reconnect during async commit must block old task executor");
+
+  // exactEdition: true prevents forwarding a stale-edition lease report under a different active edition.
+  let reportForwarded = 0;
+  const exactMismatch = await executeLeaderProxyFetch(
+    {
+      requestId: "exact-edition-report",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/tasks/task-1/report",
+      scope: SCOPE_INDUSTRY_6,
+      exactEdition: true,
+      body: { leaseToken: "old-06-lease", status: "succeeded" },
+    },
+    {
+      allowedBaseUrl: GATEWAY,
+      getIdentity: async () => SCOPE_INDUSTRY_88,
+      fetchImpl: async () => {
+        reportForwarded += 1;
+        return jsonResponse({ ok: true });
+      },
+    },
+  );
+  assert.equal(exactMismatch.ok, false);
+  assert.equal(exactMismatch.status, 403);
+  assert.equal(exactMismatch.code, "proxy_scope_mismatch");
+  assert.equal(reportForwarded, 0);
+
+  // Leader proxy also rejects mid-POST edition switches on the same request.
+  let checks = 0;
+  const midSwitch = await executeLeaderProxyFetch(
+    {
+      requestId: "mid-edition-switch",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/resolve",
+      scope: SCOPE_INDUSTRY_6,
+      body: {},
+    },
+    {
+      allowedBaseUrl: GATEWAY,
+      getIdentity: async () => (++checks === 1 ? SCOPE_INDUSTRY_6 : SCOPE_INDUSTRY_88),
+      fetchImpl: async () => jsonResponse({ ok: true }),
+    },
+  );
+  assert.equal(midSwitch.ok, false);
+  assert.equal(midSwitch.status, 403);
+  assert.equal(midSwitch.code, "proxy_scope_mismatch");
+  assert.equal(midSwitch.verifiedScope, null);
+});
+
+test("real RelayClient isolates forceReconnect and post-cleanup disconnect across same-tuple reconnects", { timeout: 10_000 }, async () => {
+  const baseStorage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  const relayId = "plr_host_22222222-2222-4222-8222-222222222222";
+  const browserToken = "secret-browser-token-gen-isolation";
+  const deviceId = "pl-chrome-gen-iso-001";
+  let authSeq = 5;
+
+  await baseStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId,
+    deviceName: "Gen Iso Chrome",
+    accountSlot: "slot-gen-iso",
+  });
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken,
+    authSeq,
+  }, baseStorage);
+
+  let leaseWriteHook = null;
+  let leaseRemoveHook = null;
+  const storage = {
+    async get(key) {
+      return baseStorage.get(key);
+    },
+    async set(key, value) {
+      if (key === RELAY_LEASES_STORAGE_KEY && typeof leaseWriteHook === "function") {
+        const hook = leaseWriteHook;
+        leaseWriteHook = null;
+        await hook(value);
+      }
+      return baseStorage.set(key, value);
+    },
+    async remove(key) {
+      if (key === RELAY_LEASES_STORAGE_KEY && typeof leaseRemoveHook === "function") {
+        const hook = leaseRemoveHook;
+        leaseRemoveHook = null;
+        await hook();
+      }
+      return baseStorage.remove(key);
+    },
+  };
+
+  let bridgeCalls = 0;
+  let onTaskDispatchCalls = 0;
+  const client = createRelayClient({
+    storage,
+    sessionStorage,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36", platform: "MacIntel" },
+    fetchImpl: async (url) => {
+      const target = String(url);
+      if (target === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (target === `${GATEWAY}/api/identity`) {
+        return jsonResponse(SCOPE_INDUSTRY_6);
+      }
+      return new Response("not found", { status: 404 });
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+    bridgeExecutor: {
+      async execute() {
+        bridgeCalls += 1;
+        return { ok: true, result: { leaked: true } };
+      },
+    },
+    onTaskDispatch: async () => {
+      onTaskDispatchCalls += 1;
+      return { status: "succeeded", result: { done: true } };
+    },
+  });
+
+  async function authenticateSocket(ws) {
+    ws.serverOpen();
+    const nonce = `nonce-${sockets.length}`;
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    const authResp = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    authSeq += 1;
+    const serverHmac = await signWelcomeHmac(browserToken, nonce, authResp.clientNonce, relayId, deviceId);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      relayId,
+      machineId: "plm-11111111-1111-4111-8111-111111111111",
+      deviceId,
+      authSeq,
+      serverHmac,
+    });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK));
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "relay_token",
+      relayMode: "relay_token",
+      isAuthLeader: true,
+      paired: false,
+      browserCount: 1,
+      scope: SCOPE_INDUSTRY_6,
+      baseUrl: GATEWAY,
+    });
+    await flushMicrotasks();
+  }
+
+  // 1) Force reconnect while an old Bridge task is awaiting persistActiveLeases(), then reconnect on the SAME 4-tuple.
+  assert.equal((await client.connect()).ok, true);
+  const ws1 = sockets[0];
+  await authenticateSocket(ws1);
+
+  let releasePreExecLeaseWrite;
+  const preExecLeasePaused = new Promise((resolve) => {
+    leaseWriteHook = async () => {
+      resolve();
+      await new Promise((r) => { releasePreExecLeaseWrite = r; });
+    };
+  });
+
+  ws1.serverSend({
+    type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+    task: {
+      taskId: "t-force-reconnect-bridge",
+      flowId: "read_dom",
+      leaseToken: "lease-force-reconnect",
+      capabilityKind: "bridge",
+      params: {},
+    },
+  });
+  await preExecLeasePaused;
+
+  assert.equal((await client.connect({ forceReconnect: true })).ok, true);
+  const ws2 = sockets[1];
+  await authenticateSocket(ws2);
+
+  releasePreExecLeaseWrite();
+  await flushMicrotasks(12);
+  assert.equal(bridgeCalls, 0, "forceReconnect before execution must prevent old bridge task from starting on same-tuple reconnect");
+  assert.equal(
+    ws2.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length,
+    0,
+    "old bridge task must never report over the new socket",
+  );
+
+  // 2) Ordinary disconnect during finally persistActiveLeases() cleanup (after activeTasks.delete) + same-tuple reconnect.
+  let releaseCleanupLeaseRemove;
+  let cleanupPauseArmed = false;
+  const cleanupLeasePaused = new Promise((resolve) => {
+    leaseRemoveHook = async () => {
+      cleanupPauseArmed = true;
+      resolve();
+      await new Promise((r) => { releaseCleanupLeaseRemove = r; });
+    };
+  });
+
+  ws2.serverSend({
+    type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+    task: {
+      taskId: "t-disconnect-during-cleanup",
+      flowId: "custom-flow",
+      leaseToken: "lease-cleanup-race",
+      capabilityKind: "custom",
+      params: {},
+    },
+  });
+  await cleanupLeasePaused;
+  assert.equal(cleanupPauseArmed, true);
+  assert.equal(onTaskDispatchCalls, 1);
+
+  // Socket closes after task finished and was deleted from activeTasks, before finally persistActiveLeases resolves.
+  ws2.close(1006, "network_drop");
+  await flushMicrotasks();
+  assert.equal((await client.connect()).ok, true);
+  const ws3 = sockets[2];
+  await authenticateSocket(ws3);
+
+  releaseCleanupLeaseRemove();
+  await flushMicrotasks(12);
+  assert.equal(
+    ws3.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length,
+    0,
+    "disconnect during post-execution cleanup must never send stale TASK_REPORT over new socket",
+  );
+
+  await client.disconnect();
 });

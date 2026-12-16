@@ -3,6 +3,7 @@ const waitReason = {
   stale_page: "当前列表早于本次提审，可手动刷新列表",
   unreadable: "已打开的商品列表暂时无法读取",
   access_disabled: "请启用外部 Agent 控制并允许访问卖家站点",
+  permission_required: "缺少卖家站点访问权限，请在 Chrome 中允许访问 seller.tiktokshopglobalselling.com",
   read_error: "上次读取失败，等待重试",
   not_found: "当前列表未找到商品",
   unrecognized: "当前列表未显示可识别的审核状态",

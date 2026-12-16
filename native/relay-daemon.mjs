@@ -182,7 +182,7 @@ class RelayStore {
   }
 
   scopeVaults() {
-    return fs.readdirSync(this.dir).filter(name => SCOPED_VAULT.test(name))
+    return fs.readdirSync(this.dir).filter(name => SCOPED_VAULT.test(name)).sort()
       .map(name => ({ name, value: this.readVault(name) }));
   }
 }
@@ -198,7 +198,16 @@ function normalizeScope(raw) {
 }
 
 function scopeKey(scope) {
-  return [scope.tenantId, scope.userId, scope.identify, scope.edition].join("|");
+  // Gateway editions can change with the selected industry for the same account.
+  return [scope.tenantId, scope.userId, scope.identify].join("|");
+}
+
+function scopeStateKey({ scope, baseUrl }) {
+  return JSON.stringify([baseUrl, scopeKey(scope)]);
+}
+
+function scopeVaultName(key) {
+  return `relay-auth.${hash(key)}.vault`;
 }
 
 function baseUrlOf(raw) {
@@ -414,17 +423,7 @@ class RelayDaemon {
       if (!stat.isDirectory()) throw fail("unsafe_private_storage");
       this.release = acquireLock(path.join(this.dir, "relay.lock"));
       this.store = new RelayStore(this.dir);
-      for (const { name, value } of this.store.scopeVaults()) {
-        const binding = enrollment(value);
-        const state = this.scopeFor(binding);
-        if (state.vault !== name) throw fail("invalid_scoped_vault");
-        if (value.revoked === true) state.mode = "revoked";
-        else if (TOKEN.test(value.relayToken) && Number.isFinite(value.expiresAt) && value.expiresAt > this.now()) {
-          state.token = value.relayToken;
-          state.expiresAt = value.expiresAt;
-          state.mode = "relay_token";
-        }
-      }
+      this.restoreScopes();
       const server = this.server = createServer({
         headersTimeout: 5_000, requestTimeout: 10_000, connectionsCheckingInterval: 1_000,
         keepAliveTimeout: 1_000,
@@ -470,6 +469,12 @@ class RelayDaemon {
   async stopServer() {
     clearInterval(this.timer);
     this.shutdown.abort();
+    for (const state of this.scopes.values()) {
+      if (state.staleVaultPending) {
+        if (!state.token) this.clearStaleToken(state, state.scope);
+        else this.removeLegacyVaults(state);
+      }
+    }
     for (const request of this.requests.values()) request.finish(null);
     for (const socket of this.sockets) socket.destroy();
     if (this.server?.listening) await new Promise(resolve => this.server.close(resolve));
@@ -814,7 +819,7 @@ class RelayDaemon {
     const key = reported && scopeKey(reported);
     const bound = session.pairBinding;
     const probe = session.authProbe;
-    if (probe && (!loggedIn || probe.key !== key || probe.baseUrl !== reportedUrl)) {
+    if (probe && (!loggedIn || probe.key !== key || probe.scope.edition !== reported?.edition || probe.baseUrl !== reportedUrl)) {
       session.authProbe = null;
       this.cancelPeerRequests(session);
     }
@@ -830,13 +835,12 @@ class RelayDaemon {
     const state = session.scopeState;
     if (!loggedIn) {
       this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
-    } else if (session.loggedIn && state && scopeKey(state.scope) === key && state.baseUrl === reportedUrl) {
+    } else if (session.loggedIn && state && scopeKey(state.scope) === key && state.baseUrl === reportedUrl &&
+        session.verifiedScope?.edition === reported.edition) {
       this.attachScope(session, state, true);
     } else {
       if (!session.authProbe) {
         this.attachScope(session, bound ? this.scopeFor(bound) : null, false);
-        const existing = this.scopes.get(key);
-        if (existing && existing.baseUrl !== reportedUrl) throw fail("scope_endpoint_mismatch", 403);
         const candidate = { scope: reported, baseUrl: reportedUrl, key };
         session.authProbe = candidate;
         candidate.result = this.verifyLogin(session, candidate);
@@ -859,8 +863,11 @@ class RelayDaemon {
       if (!Number.isInteger(status) || status < 200 || status >= 300 ||
           body?.ok === false || data.ok === false || body?.success === false || data.success === false ||
           body?.error || data.error || authRejected(status, body) ||
-          !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key) return false;
-      this.attachScope(session, this.scopeFor(candidate), true);
+          !verified || scopeKey(verified) !== candidate.key || !identity || scopeKey(identity) !== candidate.key ||
+          verified.edition !== identity.edition) return false;
+      session.verifiedScope = verified;
+      session.scopeEpoch = (session.scopeEpoch ?? 0) + 1;
+      this.attachScope(session, this.scopeFor({ scope: verified, baseUrl: candidate.baseUrl }), true);
       return true;
     } finally {
       if (session.authProbe === candidate) session.authProbe = null;
@@ -894,13 +901,58 @@ class RelayDaemon {
     return changed;
   }
 
-  scopeFor({ scope, baseUrl }) {
-    const key = scopeKey(scope);
+  restoreScopes() {
+    const byAccount = new Map();
+    for (const { name, value } of this.store.scopeVaults()) {
+      const binding = enrollment(value);
+      if (!binding.scope) throw fail("invalid_scoped_vault");
+      const key = scopeStateKey(binding);
+      const canonical = name === scopeVaultName(key);
+      const legacyKey = `${scopeKey(binding.scope)}|${binding.scope.edition}`;
+      if (!canonical && name !== scopeVaultName(legacyKey)) throw fail("invalid_scoped_vault");
+      if (!byAccount.has(key)) byAccount.set(key, []);
+      byAccount.get(key).push({ name, binding, canonical, value });
+    }
+    const now = this.now();
+    const hasLiveToken = value => typeof value.relayToken === "string" && TOKEN.test(value.relayToken)
+      && Number.isFinite(value.expiresAt) && value.expiresAt > now;
+    for (const entries of byAccount.values()) {
+      const canonical = entries.find(entry => entry.canonical);
+      const latest = entries.reduce((best, entry) => hasLiveToken(entry.value)
+        && (!hasLiveToken(best.value) || entry.value.expiresAt > best.value.expiresAt) ? entry : best);
+      const preferred = canonical ?? latest;
+      const state = this.scopeFor(preferred.binding);
+      // A legacy revocation applies to every edition of the same account at this gateway.
+      const revoked = canonical?.value.revoked === true ? canonical
+        : entries.find(entry => entry.value.revoked === true);
+      const selected = revoked ?? preferred;
+      if (revoked) state.mode = "revoked";
+      else if (hasLiveToken(selected.value)) {
+        state.token = selected.value.relayToken;
+        state.tokenScope = selected.binding.scope;
+        state.expiresAt = selected.value.expiresAt;
+        state.mode = "relay_token";
+      }
+      if (!selected.canonical) {
+        const payload = revoked ? { revoked: true } : { relayToken: state.token, expiresAt: state.expiresAt };
+        this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, ...payload });
+      }
+      for (const entry of entries) {
+        if (!entry.canonical) state.legacyVaults.add(entry.name);
+      }
+      if (state.legacyVaults.size > 0 && !this.removeLegacyVaults(state)) {
+        state.staleVaultPending = true;
+      }
+    }
+  }
+
+  scopeFor(binding) {
+    const key = scopeStateKey(binding);
     let state = this.scopes.get(key);
-    if (state && state.baseUrl !== baseUrl) throw fail("scope_endpoint_mismatch", 403);
     if (!state) {
       state = {
-        scope, baseUrl, vault: `relay-auth.${hash(key)}.vault`, members: new Set(),
+        scope: binding.scope, tokenScope: null, editionEpoch: 0, staleVaultPending: false,
+        legacyVaults: new Set(), baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
         mode: "waiting", nextMint: 0, nextStream: 0, cancelled: new Map(),
       };
       this.scopes.set(key, state);
@@ -908,10 +960,110 @@ class RelayDaemon {
     return state;
   }
 
+  activeScopeOf(state, mode = state?.mode) {
+    if (!state) return null;
+    if (mode === "relay_token" && state.token && state.tokenScope) return state.tokenScope;
+    if (state.leader?.verifiedScope) return state.leader.verifiedScope;
+    return state.scope;
+  }
+
+  discoverLegacyVaults(state, extraEdition = null) {
+    const key = scopeStateKey(state);
+    if (extraEdition) {
+      state.legacyVaults.add(scopeVaultName(`${scopeKey(state.scope)}|${extraEdition}`));
+    }
+    try {
+      for (const { name, value } of this.store.scopeVaults()) {
+        if (name === state.vault) continue;
+        const binding = enrollment(value);
+        if (binding.scope && scopeStateKey(binding) === key) {
+          state.legacyVaults.add(name);
+        }
+      }
+    } catch {
+      return false;
+    }
+    return true;
+  }
+
+  removeLegacyVaults(state, extraEdition = null) {
+    const scanned = this.discoverLegacyVaults(state, extraEdition);
+    let allRemoved = scanned;
+    for (const legacyName of [...state.legacyVaults]) {
+      try {
+        fs.rmSync(path.join(this.store.dir, legacyName), { force: true });
+        state.legacyVaults.delete(legacyName);
+      } catch {
+        allRemoved = false;
+      }
+    }
+    if (allRemoved && state.token) state.staleVaultPending = false;
+    return allRemoved;
+  }
+
+  clearStaleToken(state, targetScope = state.scope) {
+    const staleEdition = state.tokenScope?.edition ?? null;
+    const tokenMismatch = Boolean(state.token && state.tokenScope && targetScope && state.tokenScope.edition !== targetScope.edition);
+    if (!tokenMismatch && !state.staleVaultPending) return false;
+    if (tokenMismatch) {
+      state.stream?.abort();
+      state.stream = null;
+      state.nextStream = 0;
+      state.token = null;
+      state.tokenScope = null;
+      state.expiresAt = 0;
+    }
+    if (!state.token) {
+      let canonicalCleared = false;
+      try {
+        this.store.writeVault(state.vault, {
+          scope: targetScope,
+          baseUrl: state.baseUrl,
+          relayToken: null,
+          expiresAt: 0,
+        });
+        canonicalCleared = true;
+      } catch {
+        try {
+          fs.rmSync(path.join(this.store.dir, state.vault), { force: true });
+          canonicalCleared = true;
+        } catch {
+          canonicalCleared = false;
+        }
+      }
+      const legacyCleared = this.removeLegacyVaults(state, staleEdition);
+      state.staleVaultPending = !(canonicalCleared && legacyCleared);
+    }
+    return tokenMismatch;
+  }
+
+  applyScopeEdition(state, nextScope) {
+    if (!nextScope || state.scope.edition === nextScope.edition) return false;
+    this.clearStaleToken(state, nextScope);
+    state.scope = nextScope;
+    state.editionEpoch += 1;
+    for (const session of state.members) {
+      if (session.lease && session.lease.edition !== nextScope.edition) {
+        this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
+        session.lease = null;
+      }
+      this.queuePoll(session);
+    }
+    return true;
+  }
+
+  syncActiveScope(state) {
+    const next = this.activeScopeOf(state);
+    if (!this.applyScopeEdition(state, next)) return false;
+    this.broadcastStatus(state);
+    return true;
+  }
+
   attachScope(session, state, loggedIn) {
     const previous = session.scopeState;
     const loginChanged = session.loggedIn !== loggedIn;
     session.loggedIn = loggedIn;
+    if (!loggedIn) session.verifiedScope = null;
     if (previous !== state) {
       if (session.lease) this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
       session.scopeState = state;
@@ -967,7 +1119,9 @@ class RelayDaemon {
   }
 
   setMode(state, mode) {
-    if (state.mode === mode) return;
+    const nextScope = this.activeScopeOf(state, mode);
+    const scopeChanged = this.applyScopeEdition(state, nextScope);
+    if (state.mode === mode && !scopeChanged) return;
     state.mode = mode;
     this.broadcastStatus(state);
     for (const session of state.members) this.queuePoll(session);
@@ -979,9 +1133,32 @@ class RelayDaemon {
     candidates.sort((a, b) => Number(DESKTOP_VENDORS.has(b.device.browserVendor))
       - Number(DESKTOP_VENDORS.has(a.device.browserVendor)) || a.connectedAt - b.connectedAt);
     const previous = state.leader;
+    const previousMode = state.mode;
     state.leader = candidates[0];
-    if (previous !== state.leader) {
-      if (previous && state.minting?.leader === previous) {
+    // If the active Leader has verified a different edition than the cached relay_token,
+    // rotate out of the stale token (in memory and on disk) so STATUS_UPDATE, SSE, vault, and upstream follow the new edition.
+    let rotatedToken = false;
+    if (state.token && state.tokenScope && state.leader?.verifiedScope &&
+        state.leader.verifiedScope.edition !== state.tokenScope.edition) {
+      rotatedToken = this.clearStaleToken(state, state.leader.verifiedScope);
+      if (state.mode === "relay_token") {
+        state.nextMint = 0;
+        state.mode = "waiting";
+      } else {
+        state.nextMint = Math.max(state.nextMint, this.now() + 60_000);
+      }
+    } else if (state.staleVaultPending) {
+      if (!state.token) this.clearStaleToken(state, state.scope);
+      else this.removeLegacyVaults(state);
+    }
+    const modeChanged = state.mode !== previousMode;
+    const nextScope = this.activeScopeOf(state);
+    const scopeChanged = this.applyScopeEdition(state, nextScope);
+    if (rotatedToken && !scopeChanged) {
+      state.editionEpoch += 1;
+    }
+    if (previous !== state.leader || scopeChanged || modeChanged) {
+      if (previous !== state.leader && previous && state.minting?.leader === previous) {
         for (const request of this.requests.values()) {
           if (request.session === previous && request.state === state && request.type === MSG.AUTH_RELAY_TOKEN_GRANTED) {
             request.finish(null);
@@ -989,9 +1166,9 @@ class RelayDaemon {
         }
         state.minting = null;
       }
-      if (state.leader && !state.token) state.nextMint = 0;
+      if (previous !== state.leader && state.leader && !state.token) state.nextMint = 0;
       this.broadcastStatus(state);
-      if (state.mode !== "relay_token") {
+      if ((previous !== state.leader || modeChanged) && state.mode !== "relay_token") {
         for (const session of state.members) this.queuePoll(session);
       }
     }
@@ -1041,8 +1218,12 @@ class RelayDaemon {
           [...this.scopes.values()].some(other => other !== state && other.token === relayToken) ||
           credential?.relayId !== relayId || credential?.machineId !== machineId ||
           !Number.isFinite(expiresAt) || expiresAt <= this.now()) throw fail("mint_unavailable");
-      this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, relayToken, expiresAt });
+      leader.verifiedScope = claimedScope;
+      leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
+      this.store.writeVault(state.vault, { scope: claimedScope, baseUrl: state.baseUrl, relayToken, expiresAt });
+      state.staleVaultPending = !this.removeLegacyVaults(state);
       state.token = relayToken;
+      state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
       this.setMode(state, "relay_token");
       this.openStream(state);
@@ -1071,9 +1252,14 @@ class RelayDaemon {
     const now = this.now();
     for (const state of this.scopes.values()) {
       if (state.mode === "revoked") continue;
+      if (state.staleVaultPending) {
+        if (!state.token) this.clearStaleToken(state, state.scope);
+        else this.removeLegacyVaults(state);
+      }
       if (state.token && state.expiresAt <= now) {
         state.stream?.abort();
         state.token = null;
+        state.tokenScope = null;
         state.nextMint = 0;
         this.setMode(state, "waiting");
       }
@@ -1177,8 +1363,10 @@ class RelayDaemon {
     if (state.mode === "revoked") return;
     state.stream?.abort();
     state.token = null;
+    state.tokenScope = null;
     try {
       this.store.writeVault(state.vault, { scope: state.scope, baseUrl: state.baseUrl, revoked: true });
+      this.removeLegacyVaults(state);
     } finally {
       for (const session of state.members) {
         this.cancelPeerRequests(session);
@@ -1190,11 +1378,14 @@ class RelayDaemon {
     }
   }
 
-  async upstream(state, operation, body, taskId) {
+  async upstream(state, operation, body, taskId, { expectedEdition = null } = {}) {
     const revoked = () => ({ status: 403, body: { ok: false, code: "relay_revoked" } });
+    const leaseMismatch = () => ({ status: 403, body: { ok: false, code: "invalid_task_lease" } });
     if (state.mode === "revoked") return revoked();
     const token = state.token;
     if (state.mode === "relay_token" && token) {
+      const tokenScope = state.tokenScope ?? state.scope;
+      if (expectedEdition && tokenScope?.edition !== expectedEdition) return leaseMismatch();
       const route = operation === "report" ? RELAY_ROUTES.report(taskId) : RELAY_ROUTES[operation];
       const response = await this.directRequest(state, route, token, body);
       if (state.mode === "revoked") return revoked();
@@ -1202,22 +1393,35 @@ class RelayDaemon {
         this.revokeScope(state);
         return revoked();
       }
-      if (state.token !== token || !response.gatewayRejected) return response;
+      if (state.token !== token || !response.gatewayRejected) {
+        return { ...response, verifiedScope: tokenScope };
+      }
       this.fallback(state, token);
     }
     const route = operation === "poll" ? FLOW_TASK_ROUTES.poll
       : operation === "report" ? FLOW_TASK_ROUTES.report(taskId) : `/api/pagelens/flows/${operation}`;
-    const request = { method: "POST", path: route, body: { ...body, relayMode: "loopback" } };
+    const request = {
+      method: "POST",
+      path: route,
+      body: { ...body, relayMode: "loopback" },
+      ...(expectedEdition ? { exactEdition: true, scope: { ...state.scope, edition: expectedEdition } } : {}),
+    };
     const first = state.leader;
     if (first) {
-      const response = await this.proxyRequest(state, first, request);
+      if (expectedEdition && first.verifiedScope?.edition && first.verifiedScope.edition !== expectedEdition) {
+        return leaseMismatch();
+      }
+      const response = await this.proxyRequest(state, first, request, { expectedEdition });
       if (state.mode === "revoked") return revoked();
       if (response && !authRejected(response.status, response.body)) return response;
       if (response && first.scopeState === state) {
         this.attachScope(first, first.pairBinding ? state : null, false);
       }
       if (state.leader && state.leader !== first) {
-        const retried = await this.proxyRequest(state, state.leader, request);
+        if (expectedEdition && state.leader.verifiedScope?.edition && state.leader.verifiedScope.edition !== expectedEdition) {
+          return leaseMismatch();
+        }
+        const retried = await this.proxyRequest(state, state.leader, request, { expectedEdition });
         if (state.mode === "revoked") return revoked();
         if (retried) return retried;
       }
@@ -1251,17 +1455,48 @@ class RelayDaemon {
     }
   }
 
-  async proxyRequest(state, leader, request) {
+  async proxyRequest(state, leader, request, { expectedEdition = null } = {}) {
     if (!leader.loggedIn || leader.scopeState !== state) return null;
+    if (expectedEdition && leader.verifiedScope?.edition && leader.verifiedScope.edition !== expectedEdition) {
+      return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
+    }
+    const requestEpoch = state.editionEpoch;
+    const requestLeaderEpoch = leader.scopeEpoch ?? 0;
     const reply = await this.requestPeer(leader, state, MSG.UPSTREAM_FETCH, MSG.UPSTREAM_RESPONSE, request);
     if (!reply || leader.scopeState !== state || !leader.loggedIn) return null;
     const verified = normalizeScope(reply.verifiedScope);
     if (!verified || scopeKey(verified) !== scopeKey(state.scope)) {
       return { status: 403, body: { ok: false, code: "proxy_scope_mismatch" } };
     }
+    if (expectedEdition && verified.edition !== expectedEdition) {
+      return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
+    }
+    let staleEdition = false;
+    if (verified.edition !== state.scope.edition) {
+      if (state.editionEpoch === requestEpoch && (leader.scopeEpoch ?? 0) === requestLeaderEpoch) {
+        leader.verifiedScope = verified;
+        leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
+        this.syncActiveScope(state);
+      } else {
+        // Delayed response from an earlier edition after a newer transition already advanced the scope:
+        // never revert state.scope or cancel tasks leased on the newer edition.
+        staleEdition = true;
+      }
+    } else if (leader.verifiedScope?.edition !== verified.edition
+        && state.editionEpoch === requestEpoch
+        && (leader.scopeEpoch ?? 0) === requestLeaderEpoch) {
+      leader.verifiedScope = verified;
+      leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
+    }
     const status = Number(reply.status);
     if (!Number.isInteger(status) || status < 200 || status > 599) return null;
-    return { status, body: object(reply.body), retryAfter: text(reply.retryAfter) || null };
+    return {
+      status,
+      body: object(reply.body),
+      retryAfter: text(reply.retryAfter) || null,
+      verifiedScope: verified,
+      staleEdition,
+    };
   }
 
   pollBody(session, state) {
@@ -1302,8 +1537,31 @@ class RelayDaemon {
   }
 
   async doPoll(session, state, generation, pollBody) {
+    const pollEpoch = state.editionEpoch;
+    const pollEdition = state.scope.edition;
     const response = await this.upstream(state, "poll", pollBody);
+    const responseEdition = response.verifiedScope?.edition || pollEdition;
     if (session.scopeState !== state || session.generation !== generation || this.shutdown.signal.aborted) return;
+    const validPoll = !response.staleEdition
+      && responseEdition === state.scope.edition
+      && (
+        state.editionEpoch === pollEpoch
+        || (state.editionEpoch === pollEpoch + 1 && responseEdition !== pollEdition)
+      );
+    const stalePoll = !validPoll;
+    if (stalePoll) {
+      // If a task was claimed on the current edition right across an ABA epoch shift, release it cleanly instead of orphaning it.
+      const staleResult = scopedResult(response.body);
+      const staleTask = object(staleResult.task ?? staleResult.assignment ?? staleResult.tasks?.[0]);
+      const staleTaskId = text(staleTask.taskId ?? staleTask.task_id ?? staleTask.id);
+      const staleLease = text(staleTask.leaseToken ?? staleTask.lease_token, 512);
+      if (staleTaskId && staleLease && responseEdition === state.scope.edition && state.mode !== "revoked") {
+        await this.upstream(state, "report", {
+          deviceId: session.deviceId, leaseToken: staleLease, status: "failed", errorCode: "device_unavailable",
+        }, staleTaskId, { expectedEdition: responseEdition });
+      }
+      return;
+    }
     const result = scopedResult(response.body);
     const proxy = state.mode !== "relay_token";
     const delay = Number(result.nextPollAfterMs ?? result.next_poll_after_ms);
@@ -1339,7 +1597,7 @@ class RelayDaemon {
         await this.upstream(state, "report", {
           deviceId: session.deviceId, leaseToken, status: "failed",
           errorCode: cannotExecute ? "capability_forbidden" : "device_unavailable",
-        }, taskId);
+        }, taskId, { expectedEdition: responseEdition });
       }
       return;
     }
@@ -1348,7 +1606,12 @@ class RelayDaemon {
     if (Number.isFinite(expiresAt) && expiresAt <= this.now()) return;
     const assignment = { ...task, taskId, flowId, leaseToken, capabilityKind };
     if (this.send(session, MSG.TASK_DISPATCH, { task: assignment })) {
-      session.lease = { taskId, leaseToken, expiresAt: Number.isFinite(expiresAt) ? expiresAt : this.now() + 180_000 };
+      session.lease = {
+        taskId,
+        leaseToken,
+        edition: responseEdition,
+        expiresAt: Number.isFinite(expiresAt) ? expiresAt : this.now() + 180_000,
+      };
     }
   }
 
@@ -1378,19 +1641,32 @@ class RelayDaemon {
     const state = session.scopeState;
     const generation = session.generation;
     const lease = session.lease;
-    if (!state || !lease || taskId !== lease.taskId || body.leaseToken !== lease.leaseToken) {
+    if (!state || !lease || taskId !== lease.taskId || body.leaseToken !== lease.leaseToken ||
+        (lease.edition && state.scope?.edition && lease.edition !== state.scope.edition)) {
       throw fail("invalid_task_lease", 403);
     }
     const { status, result } = body;
     if (status !== "succeeded" && status !== "failed") throw fail("invalid_task_status");
+    const reportEpoch = state.editionEpoch;
+    const expectedEdition = lease.edition || state.scope?.edition || null;
     const response = await this.upstream(state, "report", {
       deviceId: session.deviceId, leaseToken: lease.leaseToken, status, result: boundedResult(result),
       errorCode: text(body.errorCode, 64) || null,
       errorMessage: text(body.errorMessage, 1000) || null,
       deviceName: session.device.deviceName, accountSlot: session.device.accountSlot,
       extensionId: session.extensionId, shellVersion: session.device.shellVersion, browserVendor: session.device.browserVendor,
-    }, taskId);
+    }, taskId, { expectedEdition });
     if (session.scopeState !== state || session.generation !== generation) return;
+    if (state.editionEpoch !== reportEpoch || (expectedEdition && state.scope?.edition && state.scope.edition !== expectedEdition)) {
+      if (text(message.requestId)) {
+        this.send(session, MSG.UPSTREAM_RESPONSE, {
+          requestId: message.requestId,
+          status: 403,
+          body: { ok: false, code: "invalid_task_lease" },
+        });
+      }
+      return;
+    }
     if (session.lease === lease && (response.status === 404 || response.status === 409 ||
         (response.status < 300 && response.body.ok !== false && scopedResult(response.body).ok !== false))) {
       session.lease = null;
@@ -1410,7 +1686,12 @@ class RelayDaemon {
       accountSlot: session.device.accountSlot, account_slot: session.device.accountSlot,
     });
     if (session.scopeState === state && session.generation === generation) {
-      this.send(session, MSG.UPSTREAM_RESPONSE, { requestId, status: response.status, body: response.body });
+      this.send(session, MSG.UPSTREAM_RESPONSE, {
+        requestId,
+        status: response.status,
+        body: response.body,
+        ...(response.verifiedScope ? { verifiedScope: response.verifiedScope } : {}),
+      });
     }
   }
 }

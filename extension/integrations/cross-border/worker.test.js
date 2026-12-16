@@ -4,7 +4,13 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { CGW_WORKER_CONTENT_TYPE, WORKER_MEDIA_MAX_BYTES, createContentWorkbenchTransport, createWorkerFetcher } from './worker-transport.js';
 import { createCrossBorderWorker, focusTemuTaskTab } from './worker.js';
-import { platformAccountContentSender, platformAccountSender } from './platform-account-bridge.js';
+import {
+  isWorkbenchPage,
+  loadConfiguredWorkbenchOrigins,
+  platformAccountContentSender,
+  platformAccountSender,
+  resetConfiguredWorkbenchOrigins,
+} from './platform-account-bridge.js';
 import { loopbackMediaWorkerBase, materializeProduct } from './media.js';
 
 const configKey = 'pl.crossBorderWorker.connection';
@@ -1094,4 +1100,43 @@ test('saved workbench connections cannot cross tenants or interrupt pending resu
   session.scope = browserIdentity;
   assert.equal(await connect(actualSource), '1');
   assert.equal(devices.size, 3);
+});
+
+test('dynamic workbench origins merge ui-profile and flow-release defaults without opening arbitrary hosts', async t => {
+  t.after(() => resetConfiguredWorkbenchOrigins());
+  resetConfiguredWorkbenchOrigins();
+  const test1Origin = 'https://aio-test.uban360.com';
+  const devOrigin = 'https://10.2.31.10:21006';
+  const senderFor = origin => ({
+    origin,
+    url: origin + '/ai-shop-cross-country/#/ai-tools-kj-cross',
+    frameId: 0,
+    tab: { id: 18 },
+    documentId: 'doc-dynamic',
+    documentLifecycle: 'active',
+  });
+  assert.equal(platformAccountSender(senderFor(test1Origin)), null);
+  assert.equal(platformAccountSender(senderFor(devOrigin)), null);
+
+  await loadConfiguredWorkbenchOrigins({
+    force: true,
+    runtime: { getURL: path => 'chrome-extension://ext/' + path },
+    fetchImpl: async url => {
+      if (url.endsWith('/ui-profile.json')) {
+        return json({ workbenchUrl: test1Origin + '/ai-shop-cross-country', gatewayBaseUrl: test1Origin + '/aipaas-cgw/ai-agent-node' });
+      }
+      if (url.endsWith('/flow-release-defaults.json')) {
+        return json({ baseUrl: devOrigin + '/aipaas-cgw/ai-agent-node' });
+      }
+      return new Response('', { status: 404 });
+    },
+  });
+
+  assert.equal(isWorkbenchPage(new URL(test1Origin + '/ai-shop-cross-country')), true);
+  assert.equal(isWorkbenchPage(new URL(devOrigin + '/ai-shop-cross-country/')), true);
+  assert.equal(platformAccountSender(senderFor(test1Origin))?.tabId, 18);
+  assert.equal(platformAccountContentSender({ ...senderFor(devOrigin), id: 'ext-1' }, 'ext-1')?.tabId, 18);
+  // Unconfigured hosts and lookalike ports remain strictly blocked.
+  assert.equal(platformAccountSender(senderFor('https://evil.example')), null);
+  assert.equal(platformAccountSender(senderFor('https://10.2.31.12:21007')), null);
 });

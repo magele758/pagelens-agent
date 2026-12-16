@@ -128,4 +128,35 @@ await Promise.all(["query", "injection"].map(async blocked => {
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, blocked === "query" ? [] : [1]);
 }));
+{
+  let queried = 0;
+  let executed = 0;
+  const checked = [];
+  const browser = {
+    permissions: {
+      async contains(query) {
+        checked.push(query);
+        return false;
+      },
+    },
+    tabs: { async query() { queried += 1; return [tab(1)]; } },
+    scripting: { async executeScript() { executed += 1; return []; } },
+  };
+  const result = await readOpenMxApprovalStatus(productId, browser);
+  assert.deepEqual(result, { productId, status: "permission_required", code: "PERMISSION_REQUIRED", verified: false });
+  assert.deepEqual(checked, [{ origins: ["https://seller.tiktokshopglobalselling.com/*"] }]);
+  assert.equal(queried, 0);
+  assert.equal(executed, 0);
+
+  // Partial permissions object missing contains MUST also fail closed.
+  const partialBrowser = {
+    permissions: {},
+    tabs: { async query() { queried += 1; return [tab(1)]; } },
+    scripting: { async executeScript() { executed += 1; return []; } },
+  };
+  const partialResult = await readOpenMxApprovalStatus(productId, partialBrowser);
+  assert.deepEqual(partialResult, { productId, status: "permission_required", code: "PERMISSION_REQUIRED", verified: false });
+  assert.equal(queried, 0);
+  assert.equal(executed, 0);
+}
 console.log("Passive MX approval checks only read existing matching lists");

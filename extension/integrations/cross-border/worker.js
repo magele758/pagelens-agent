@@ -7,9 +7,10 @@ import { createTemuLoginAccounts } from './temu-login-accounts.js';
 import { readCurrentTemuPricingShop } from './temu-pricing-shop.js';
 import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
 import { preferredWorkbench, workbenchOrigins } from './workbench-recovery.js';
-import { checkPlatformAccountPairing, matchesPlatformAccountScope, PLATFORM_ACCOUNT_MESSAGE, platformAccountError,
-  platformAccountFailure, platformAccountRequest, platformAccountSender, platformAccountContentSender,
-  readPlatformAccountScope, validPlatformAccountScope } from './platform-account-bridge.js';
+import { checkPlatformAccountPairing, loadConfiguredWorkbenchOrigins, matchesPlatformAccountScope,
+  PLATFORM_ACCOUNT_MESSAGE, platformAccountError, platformAccountFailure, platformAccountRequest,
+  platformAccountSender, platformAccountContentSender, readPlatformAccountScope,
+  validPlatformAccountScope } from './platform-account-bridge.js';
 
 export const WORKER_ALARM = 'pagelens.crossBorderWorker';
 const CONFIG = 'pl.crossBorderWorker.connection';
@@ -712,17 +713,45 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
   });
   api.alarms.onAlarm.addListener(alarm => { if (alarm.name === WORKER_ALARM) void worker.tick(); });
   api.runtime.onStartup?.addListener(() => { worker.start().catch(() => {}); });
+  const originsReady = loadConfiguredWorkbenchOrigins({ runtime: api.runtime });
+  const mayBeDynamicWorkbench = sender => {
+    try {
+      const page = new URL(sender?.url || '');
+      return page.protocol === 'https:' && ['/ai-shop-cross-country', '/ai-shop-cross-country/'].includes(page.pathname);
+    } catch { return false; }
+  };
   const restore = async source => {
     const origins = await workbenchOrigins();
     if (!origins.has(source.page.origin)) throw platformAccountError('platform-account-pairing');
     await worker.recoverConnection(source, () => preferredWorkbench(api, origins));
   };
   api.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type === 'pl.crossBorder.workbench-allow-origin') {
+      const immediate = platformAccountContentSender(sender, api.runtime.id);
+      if (immediate) {
+        respond({ allowed: true });
+        return false;
+      }
+      if (!mayBeDynamicWorkbench(sender)) {
+        respond({ allowed: false });
+        return false;
+      }
+      void originsReady.then(
+        () => respond({ allowed: Boolean(platformAccountContentSender(sender, api.runtime.id)) }),
+        () => respond({ allowed: false }),
+      );
+      return true;
+    }
     if (message?.type === 'pl.crossBorder.workbench-ready') {
-      const source = platformAccountContentSender(sender, api.runtime.id);
-      if (!source) return false;
-      void contentWorkbench.register(source).then(() => restore(source))
-        .then(() => respond(true), () => respond(false));
+      const immediate = platformAccountContentSender(sender, api.runtime.id);
+      if (!immediate && !mayBeDynamicWorkbench(sender)) return false;
+      void (async () => {
+        const source = immediate || (await originsReady, platformAccountContentSender(sender, api.runtime.id));
+        if (!source) return false;
+        await contentWorkbench.register(source);
+        await restore(source);
+        return true;
+      })().then(ok => respond(ok), () => respond(false));
       return true;
     }
     if (!message?.type?.startsWith?.('pl.crossBorder.') || sender?.id !== api.runtime.id ||
@@ -732,21 +761,34 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
   });
   api.runtime.onMessageExternal?.addListener((message, sender, respond) => {
     if (message?.type !== PLATFORM_ACCOUNT_MESSAGE && message?.type !== RICH_IMAGE_CATALOG_MESSAGE) return false;
-    const trustedSender = platformAccountSender(sender);
-    if (!trustedSender) return false;
-    if (message.type === RICH_IMAGE_CATALOG_MESSAGE) {
-      void worker.manageRichImageCatalog(message.payload, trustedSender)
-        .then(respond, error => respond(platformAccountFailure(error)));
+    const immediate = platformAccountSender(sender);
+    if (!immediate && !mayBeDynamicWorkbench(sender)) return false;
+    const dispatchExternal = trustedSender => {
+      if (message.type === RICH_IMAGE_CATALOG_MESSAGE) {
+        return worker.manageRichImageCatalog(message.payload, trustedSender)
+          .then(respond, error => respond(platformAccountFailure(error)));
+      }
+      // A logged-out page can become signed in after document_idle without navigating.
+      const readAccount = ['list', 'observe', 'check-shop'].includes(message.payload?.action);
+      const request = () => worker.managePlatformAccounts(message.payload, trustedSender);
+      return request().catch(async error => {
+        if (!readAccount || error.code !== 'platform-account-pairing') throw error;
+        await restore(trustedSender);
+        return request();
+      }).then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
+    };
+    if (immediate) {
+      void dispatchExternal(immediate);
       return true;
     }
-    // A logged-out page can become signed in after document_idle without navigating.
-    const readAccount = ['list', 'observe', 'check-shop'].includes(message.payload?.action);
-    const request = () => worker.managePlatformAccounts(message.payload, trustedSender);
-    void request().catch(async error => {
-      if (!readAccount || error.code !== 'platform-account-pairing') throw error;
-      await restore(trustedSender);
-      return request();
-    }).then(result => respond({ ok: true, result }), error => respond(platformAccountFailure(error)));
+    void originsReady.then(() => {
+      const trustedSender = platformAccountSender(sender);
+      if (!trustedSender) {
+        respond(platformAccountFailure(platformAccountError('platform-account-pairing')));
+        return;
+      }
+      return dispatchExternal(trustedSender);
+    });
     return true;
   });
   worker.start().catch(() => {});

@@ -131,10 +131,11 @@ export function scopesEqual(a, b) {
   const left = normalizeScopeTuple(a);
   const right = normalizeScopeTuple(b);
   if (!left || !right) return false;
+  // Relay devices share a verified account across industries and product lines.
+  // Edition remains part of the wire scope as gateway metadata.
   return left.tenantId === right.tenantId
     && left.userId === right.userId
-    && left.identify === right.identify
-    && left.edition === right.edition;
+    && left.identify === right.identify;
 }
 
 export function stripCookieFields(value, depth = 0) {
@@ -558,7 +559,7 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
   }
 
   const beforeScope = before.verifiedScope;
-  if (req.scope != null && !scopesEqual(beforeScope, req.scope)) {
+  if (req.scope != null && (!scopesEqual(beforeScope, req.scope) || (req.exactEdition === true && beforeScope.edition !== req.scope.edition))) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
@@ -599,7 +600,8 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
   }
 
   const afterScope = after.verifiedScope;
-  if (!scopesEqual(beforeScope, afterScope) || (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+  if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
+      (req.scope != null && (!scopesEqual(afterScope, req.scope) || (req.exactEdition === true && afterScope.edition !== req.scope.edition)))) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
@@ -714,7 +716,8 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
   }
 
   const afterScope = after.verifiedScope;
-  if (!scopesEqual(beforeScope, afterScope) || (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+  if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
+      (req.scope != null && (!scopesEqual(afterScope, req.scope) || (req.exactEdition === true && afterScope.edition !== req.scope.edition)))) {
     return {
       ok: false,
       requestId,

@@ -4,6 +4,8 @@
  * Chrome's PDF viewer has no paper text, and alphaXiv's /pdf/ URL is HTML.
  */
 
+import { hostPatternFromUrl } from "./workflow-host-permissions.js";
+
 export const PDF_MAX_CHARS = 24000;
 export const PDF_MAX_PAGES = 40;
 export const PDF_MAX_BYTES = 25 * 1024 * 1024;
@@ -161,14 +163,73 @@ export function shouldExtractPdf(pack) {
   return false;
 }
 
-export async function fetchPdfBytes(url, fetchImpl = fetch, signal) {
+async function hostPermissionState(url, permissionsApi = globalThis.chrome?.permissions) {
+  if (typeof permissionsApi?.contains !== "function") return "unknown";
+  const pattern = hostPatternFromUrl(url);
+  if (!pattern) return "unknown";
+  try {
+    const granted = await permissionsApi.contains({ origins: [pattern] });
+    if (granted === true) return "granted";
+    if (granted === false) return "missing";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
+async function probeRedirectFailure(url, fetchImpl, signal, permissionsApi) {
+  let probe;
+  try {
+    probe = await fetchImpl(url, { redirect: "manual", signal });
+  } catch {
+    return null;
+  }
+  try {
+    if (probe?.type === "opaqueredirect") {
+      return Object.assign(
+        new Error(
+          `PDF 请求从 ${hostnameOf(url) || url} 重定向后拉取失败，可能是重定向目标站点缺少访问权限或目标服务器网络异常`,
+        ),
+        { code: "REDIRECT_FETCH_FAILED" },
+      );
+    }
+    const location = REDIRECT_STATUSES.has(probe?.status) ? probe.headers?.get?.("location") : null;
+    if (location) {
+      let next;
+      try {
+        next = new URL(location, url);
+      } catch {
+        return null;
+      }
+      if (["http:", "https:"].includes(next.protocol) && (await hostPermissionState(next.href, permissionsApi)) === "missing") {
+        const host = hostnameOf(next.href) || next.href;
+        return Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
+          code: "PERMISSION_REQUIRED",
+        });
+      }
+    }
+    return null;
+  } finally {
+    try {
+      await probe?.body?.cancel?.();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsApi = globalThis.chrome?.permissions) {
   signal?.throwIfAborted();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), PDF_FETCH_MS);
+  let responseReceived = false;
   try {
     const fetchSignal = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
-    const res = await fetchImpl(url, { signal: fetchSignal, redirect: "follow" });
-    if (!res.ok) throw new Error(`PDF HTTP ${res.status}`);
+    const res = await fetchImpl(url, { signal: fetchSignal });
+    responseReceived = true;
+    if (!res?.ok) throw new Error(`PDF HTTP ${res?.status ?? 0}`);
     const len = Number(res.headers.get("content-length") || 0);
     if (len > PDF_MAX_BYTES) throw new Error("PDF 太大");
     const buf = new Uint8Array(await res.arrayBuffer());
@@ -177,7 +238,26 @@ export async function fetchPdfBytes(url, fetchImpl = fetch, signal) {
     return buf;
   } catch (err) {
     signal?.throwIfAborted();
+    if (err?.code === "PERMISSION_REQUIRED" || err?.code === "REDIRECT_FETCH_FAILED") throw err;
     if (err?.name === "AbortError") throw new Error("PDF 下载超时");
+    if (!responseReceived) {
+      const sourceState = await hostPermissionState(url, permissionsApi);
+      if (sourceState === "missing") {
+        const host = hostnameOf(url) || url;
+        throw Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
+          code: "PERMISSION_REQUIRED",
+          cause: err,
+        });
+      }
+      if (sourceState === "granted") {
+        const probeSignal = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
+        const redirectErr = await probeRedirectFailure(url, fetchImpl, probeSignal, permissionsApi);
+        if (redirectErr) {
+          redirectErr.cause = err;
+          throw redirectErr;
+        }
+      }
+    }
     throw err;
   } finally {
     clearTimeout(timer);
@@ -309,9 +389,10 @@ export async function enrichPackWithPdf(pack, opts = {}) {
   if (!urls.length) return src;
   const errors = [];
   const fetchImpl = opts.fetchImpl || fetch;
+  const permissionsApi = opts.permissionsApi ?? globalThis.chrome?.permissions;
   for (const url of urls) {
     try {
-      const bytes = await fetchPdfBytes(url, fetchImpl, opts.signal);
+      const bytes = await fetchPdfBytes(url, fetchImpl, opts.signal, permissionsApi);
       const extracted = await pdfBytesToText(bytes, opts);
       if (!extracted.text || extracted.text.replace(/--- 第 \d+ 页 ---/g, "").trim().length < 40) {
         errors.push(`${url}: 没有文字层`);

@@ -3,9 +3,12 @@ import { isTencentWorksheetName } from '../../flows/temu/hosted/pricing/online.j
 export const PLATFORM_ACCOUNT_MESSAGE = 'pl.crossBorder.platform-accounts';
 const PLATFORM_SCOPE_MESSAGE = 'pl.crossBorder.platform-account-scope';
 const WORKBENCH_PATH = '/ai-shop-cross-country';
-const WORKBENCH_ORIGINS = new Set(['https://allinone.uban360.com', 'https://10.2.31.12:21006']);
+const DEFAULT_WORKBENCH_ORIGINS = Object.freeze(['https://allinone.uban360.com', 'https://10.2.31.12:21006']);
+const WORKBENCH_ORIGINS = new Set(DEFAULT_WORKBENCH_ORIGINS);
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost']);
 const EDITION = '0-6';
+let configuredWorkbenchOrigins = new Set();
+let configuredOriginsPromise = null;
 
 const failures = {
   'platform-account-pairing': '请先连接本页面对应的 PageLens 派单服务。',
@@ -45,40 +48,106 @@ function parseUrl(value) {
   try { return new URL(value); } catch { return null; }
 }
 
+export function extractWorkbenchOrigin(value) {
+  const parsed = parseUrl(value);
+  if (!parsed || parsed.protocol !== 'https:' || parsed.username || parsed.password) return '';
+  if (!parsed.hostname || parsed.hostname === '*') return '';
+  return parsed.origin;
+}
+
+export function setConfiguredWorkbenchOrigins(origins) {
+  const next = new Set();
+  for (const item of origins || []) {
+    const origin = extractWorkbenchOrigin(item);
+    if (origin) next.add(origin);
+  }
+  configuredWorkbenchOrigins = next;
+  configuredOriginsPromise = null;
+  return new Set([...WORKBENCH_ORIGINS, ...configuredWorkbenchOrigins]);
+}
+
+export function resetConfiguredWorkbenchOrigins() {
+  configuredWorkbenchOrigins = new Set();
+  configuredOriginsPromise = null;
+}
+
+async function readBundledJson(runtime, fetchImpl, relativePath) {
+  if (typeof runtime?.getURL !== 'function' || typeof fetchImpl !== 'function') return null;
+  try {
+    const url = runtime.getURL(relativePath);
+    if (!url) return null;
+    const response = await fetchImpl(url, { cache: 'no-store' });
+    if (!response?.ok) return null;
+    const json = await response.json();
+    return json && typeof json === 'object' && !Array.isArray(json) ? json : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadConfiguredWorkbenchOrigins({
+  runtime = globalThis.chrome?.runtime,
+  fetchImpl = globalThis.fetch,
+  force = false,
+} = {}) {
+  if (!force && configuredOriginsPromise) return configuredOriginsPromise;
+  const loader = (async () => {
+    const [profile, defaults] = await Promise.all([
+      readBundledJson(runtime, fetchImpl, 'ui-profile.json'),
+      readBundledJson(runtime, fetchImpl, 'flow-release-defaults.json'),
+    ]);
+    const next = new Set(configuredWorkbenchOrigins);
+    for (const candidate of [profile?.workbenchUrl, profile?.gatewayBaseUrl, defaults?.baseUrl]) {
+      const origin = extractWorkbenchOrigin(candidate);
+      if (origin) next.add(origin);
+    }
+    configuredWorkbenchOrigins = next;
+    return new Set([...WORKBENCH_ORIGINS, ...configuredWorkbenchOrigins]);
+  })();
+  configuredOriginsPromise = loader;
+  try {
+    return await loader;
+  } catch {
+    if (configuredOriginsPromise === loader) configuredOriginsPromise = null;
+    return new Set([...WORKBENCH_ORIGINS, ...configuredWorkbenchOrigins]);
+  }
+}
+
 function isLocalPage(page) {
   return page.protocol === 'http:' && LOOPBACK_HOSTS.has(page.hostname) && page.port === '3012';
 }
 
-export function isWorkbenchPage(page) {
-  return page && !page.username && !page.password &&
+export function isWorkbenchPage(page, extraOrigins) {
+  return Boolean(page && !page.username && !page.password &&
     [WORKBENCH_PATH, WORKBENCH_PATH + '/'].includes(page.pathname) &&
-    (WORKBENCH_ORIGINS.has(page.origin) || isLocalPage(page));
+    (WORKBENCH_ORIGINS.has(page.origin) || configuredWorkbenchOrigins.has(page.origin) ||
+      Boolean(extraOrigins?.has?.(page.origin)) || isLocalPage(page)));
 }
 
-function readWorkbenchSender(sender) {
+function readWorkbenchSender(sender, extraOrigins) {
   const page = parseUrl(sender?.url);
-  if (!isWorkbenchPage(page) || page.origin !== sender.origin || sender.frameId !== 0 ||
+  if (!isWorkbenchPage(page, extraOrigins) || page.origin !== sender.origin || sender.frameId !== 0 ||
       sender.documentLifecycle !== 'active' || !Number.isInteger(sender.tab?.id) || sender.tab.incognito ||
       typeof sender.documentId !== 'string' || !sender.documentId) return null;
   return { page, tabId: sender.tab.id, documentId: sender.documentId,
     ...(Number.isInteger(sender.tab.windowId) && { windowId: sender.tab.windowId }) };
 }
 
-export function platformAccountSender(sender) {
-  return sender?.id ? null : readWorkbenchSender(sender);
+export function platformAccountSender(sender, extraOrigins) {
+  return sender?.id ? null : readWorkbenchSender(sender, extraOrigins);
 }
 
-export function platformAccountContentSender(sender, extensionId) {
-  return extensionId && sender?.id === extensionId ? readWorkbenchSender(sender) : null;
+export function platformAccountContentSender(sender, extensionId, extraOrigins) {
+  return extensionId && sender?.id === extensionId ? readWorkbenchSender(sender, extraOrigins) : null;
 }
 
-export function checkPlatformAccountPairing(config, page) {
+export function checkPlatformAccountPairing(config, page, extraOrigins) {
   const endpoint = parseUrl(config?.base);
   if (!config?.deviceId || !config?.token || !endpoint)
     throw platformAccountError('platform-account-pairing');
   if (config.workbenchUrl) {
     const workbench = parseUrl(config.workbenchUrl);
-    if (!isWorkbenchPage(workbench) || workbench.origin !== page.origin ||
+    if (!isWorkbenchPage(workbench, extraOrigins) || workbench.origin !== page.origin ||
         endpoint.origin !== workbench.origin) throw platformAccountError('platform-account-pairing');
   } else if (isLocalPage(page)
     ? !LOOPBACK_HOSTS.has(endpoint.hostname)

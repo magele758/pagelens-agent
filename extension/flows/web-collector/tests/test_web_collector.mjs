@@ -413,3 +413,305 @@ test("blocks redirect to private host before executeScript runs and still closes
   assert.equal(injected, 0);
   assert.deepEqual(harness.removed, [41]);
 });
+
+test("strips explicit ports when requesting host permissions", async t => {
+  const harness = collectorDeps(t);
+  const checked = [];
+  const requested = [];
+  const granted = new Set();
+  harness.permissions.contains = async query => {
+    checked.push(query);
+    return query.origins.every(origin => granted.has(origin));
+  };
+  harness.permissions.request = async query => {
+    requested.push(query);
+    for (const origin of query.origins) granted.add(origin);
+    return true;
+  };
+  harness.tabs.get = async id => ({ id, status: "complete", url: "https://example.com:8443/article" });
+  harness.scripting.executeScript = async () => [{
+    result: { title: "Port Page", finalUrl: "https://example.com:8443/article", data: "正文", truncated: false },
+  }];
+  const result = await runWebPageCollector({ url: "https://example.com:8443/article", waitMs: 0 }, {
+    ...harness.opts,
+    headless: false,
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(checked, [{ origins: ["https://example.com/*"] }]);
+  assert.deepEqual(requested, [{ origins: ["https://example.com/*"] }]);
+});
+
+test("re-checks host permission after cross-origin redirect before executeScript", async t => {
+  const redirected = "https://target.example/final";
+  const harness = collectorDeps(t);
+  const granted = new Set(["https://example.com/*"]);
+  const requested = [];
+  let injected = 0;
+  harness.permissions.contains = async query => query.origins.every(origin => granted.has(origin));
+  harness.permissions.request = async query => {
+    requested.push(query);
+    return false;
+  };
+  harness.tabs.get = async id => ({ id, status: "complete", url: redirected });
+  harness.scripting.executeScript = async () => {
+    injected += 1;
+    return [{ result: { title: "Target", finalUrl: redirected, data: "正文", truncated: false } }];
+  };
+
+  // Headless mode fails closed with missing_permission and never injects or prompts.
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: true }),
+    err => err?.code === "missing_permission",
+  );
+  assert.equal(injected, 0);
+  assert.deepEqual(requested, []);
+
+  // Interactive mode prompts for the redirected origin; denial blocks injection with permission_denied.
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: false }),
+    err => err?.code === "permission_denied",
+  );
+  assert.equal(injected, 0);
+  assert.deepEqual(requested, [{ origins: ["https://target.example/*"] }]);
+
+  // Interactive grant permits extraction on the redirected origin.
+  harness.permissions.request = async query => {
+    requested.push(query);
+    for (const origin of query.origins) granted.add(origin);
+    return true;
+  };
+  const ok = await runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...harness.opts, headless: false });
+  assert.equal(ok.ok, true);
+  assert.equal(injected, 1);
+  assert.equal(ok.finalUrl, redirected);
+});
+
+test("fails closed when live tab URL disappears, navigates during async grant, or mismatches in extractPageSnapshot", async t => {
+  // 1) Missing live URL fails closed without falling back to stale URL or injecting.
+  const missingUrl = collectorDeps(t);
+  let reads = 0;
+  let injected = 0;
+  missingUrl.tabs.get = async id => {
+    reads += 1;
+    return reads === 1 ? { id, status: "complete", url: PUBLIC } : { id, status: "complete" };
+  };
+  missingUrl.scripting.executeScript = async () => {
+    injected += 1;
+    return [{ result: { title: "stale", finalUrl: PUBLIC, data: "leak" } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, missingUrl.opts),
+    err => err?.code === "missing_permission",
+  );
+  assert.equal(injected, 0);
+
+  // 2) Tab navigating to a third origin during async permissions.request is blocked before executeScript.
+  const midAuth = collectorDeps(t);
+  let currentUrl = "https://target.example/page";
+  let midInjected = 0;
+  const granted = new Set(["https://example.com/*"]);
+  midAuth.permissions.contains = async query => query.origins.every(origin => granted.has(origin));
+  midAuth.permissions.request = async query => {
+    for (const origin of query.origins) granted.add(origin);
+    currentUrl = "https://evil-third.example/hijack";
+    return true;
+  };
+  midAuth.tabs.get = async id => ({ id, status: "complete", url: currentUrl, documentId: "doc-live-1" });
+  midAuth.scripting.executeScript = async () => {
+    midInjected += 1;
+    return [{ result: { title: "hijack", finalUrl: currentUrl, data: "leak" } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...midAuth.opts, headless: false }),
+    err => err?.code === "redirect_changed",
+  );
+  assert.equal(midInjected, 0);
+
+  // 3) Real Chrome MV3 webNavigation.getFrame supplies documentId; expectedOrigin + expectedUrl are passed to executeScript.
+  const docBound = collectorDeps(t);
+  docBound.tabs.get = async id => ({ id, status: "complete", url: PUBLIC });
+  let capturedCall = null;
+  docBound.scripting.executeScript = async call => {
+    capturedCall = call;
+    return [{ result: { originMismatch: true, finalUrl: "https://other.example/x", title: "", data: "", truncated: false } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+      ...docBound.opts,
+      webNavigation: {
+        async getFrame({ tabId, frameId }) {
+          assert.equal(tabId, 41);
+          assert.equal(frameId, 0);
+          return { url: PUBLIC, documentId: "doc-exact-42" };
+        },
+      },
+    }),
+    err => err?.code === "redirect_changed",
+  );
+  assert.deepEqual(capturedCall.target, { tabId: 41, documentIds: ["doc-exact-42"] });
+  assert.equal(capturedCall.args[0].expectedOrigin, "https://example.com");
+  assert.equal(capturedCall.args[0].expectedUrl, PUBLIC);
+
+  // 4) Production { tabId } target without webNavigation still aborts same-origin path swap BEFORE touching DOM.
+  const sameOriginSwap = collectorDeps(t);
+  sameOriginSwap.tabs.get = async id => ({ id, status: "complete", url: PUBLIC });
+  let swapCall = null;
+  sameOriginSwap.scripting.executeScript = async call => {
+    swapCall = call;
+    return [{ result: { urlMismatch: true, finalUrl: "https://example.com/private/secret", title: "", data: "", truncated: false } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, sameOriginSwap.opts),
+    err => err?.code === "redirect_changed",
+  );
+  assert.deepEqual(swapCall.target, { tabId: 41 });
+  assert.equal(swapCall.args[0].expectedUrl, PUBLIC);
+
+  // 5) extractPageSnapshot checks expectedOrigin and expectedUrl BEFORE reading any DOM properties.
+  for (const [label, actualUrl, spec, expectedFlag] of [
+    ["cross-origin swap", "https://other.example/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "originMismatch"],
+    ["same-origin path swap", "https://example.com/private/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "urlMismatch"],
+  ]) {
+    const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>sensitive</p></body>", { url: actualUrl });
+    const prev = { document: globalThis.document, location: globalThis.location };
+    let domRead = false;
+    globalThis.document = new Proxy(dom.window.document, {
+      get() {
+        domRead = true;
+        throw new Error(`DOM must not be read on ${label}`);
+      },
+    });
+    globalThis.location = dom.window.location;
+    try {
+      const res = extractPageSnapshot({ extractMode: "text", maxChars: 100, ...spec });
+      assert.equal(res[expectedFlag], true, label);
+      assert.equal(domRead, false, `${label} must abort before DOM access`);
+      assert.equal(res.data, "");
+      assert.equal(res.title, "");
+    } finally {
+      globalThis.document = prev.document;
+      globalThis.location = prev.location;
+      dom.window.close();
+    }
+  }
+
+  // Forward system clock step without navigation must NEVER falsely reject a settled page.
+  {
+    const dom = new JSDOM("<!doctype html><title>Settled</title><body><p>valid text</p></body>", { url: PUBLIC });
+    const prev = {
+      document: globalThis.document,
+      location: globalThis.location,
+      dateNow: Date.now,
+    };
+    globalThis.document = dom.window.document;
+    globalThis.location = dom.window.location;
+    Date.now = () => prev.dateNow() + 3_600_000;
+    try {
+      const okRes = extractPageSnapshot({
+        extractMode: "text",
+        maxChars: 100,
+        expectedOrigin: "https://example.com",
+        expectedUrl: PUBLIC,
+      });
+      assert.equal(okRes.originMismatch, undefined);
+      assert.equal(okRes.urlMismatch, undefined);
+      assert.equal(okRes.data, "valid text");
+    } finally {
+      Date.now = prev.dateNow;
+      globalThis.document = prev.document;
+      globalThis.location = prev.location;
+      dom.window.close();
+    }
+  }
+
+  // 6) Interactive mode without permissions.contains fails closed even when request() would return true.
+  const noContains = collectorDeps(t);
+  let opened = 0;
+  let requestedWithoutContains = 0;
+  noContains.tabs.create = async () => {
+    opened += 1;
+    return { id: 99, status: "complete", url: PUBLIC };
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+      ...noContains.opts,
+      headless: false,
+      permissions: { async request() { requestedWithoutContains += 1; return true; } },
+    }),
+    err => err?.code === "missing_permission",
+  );
+  assert.equal(opened, 0);
+  assert.equal(requestedWithoutContains, 0);
+
+  // 7) When tab is reloading (status:"loading" or pendingUrl) right before injection, abort BEFORE executeScript.
+  for (const [label, tabPatch] of [
+    ["reloading status", { status: "loading", url: PUBLIC }],
+    ["pendingUrl navigation", { status: "complete", url: PUBLIC, pendingUrl: PUBLIC }],
+  ]) {
+    const reloading = collectorDeps(t);
+    let readsCount = 0;
+    let reloadInjected = 0;
+    reloading.tabs.get = async id => {
+      readsCount += 1;
+      return readsCount === 1 ? { id, status: "complete", url: PUBLIC } : { id, ...tabPatch };
+    };
+    reloading.scripting.executeScript = async () => {
+      reloadInjected += 1;
+      return [{ result: { title: "leak", finalUrl: PUBLIC, data: "leak" } }];
+    };
+    await assert.rejects(
+      () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, reloading.opts),
+      err => err?.code === "redirect_changed",
+      label,
+    );
+    assert.equal(reloadInjected, 0, `${label} must abort before executeScript`);
+  }
+
+  // 8) Cancellation during webNavigation.getFrame aborts BEFORE scripting.executeScript runs.
+  const abortedDuringFrame = collectorDeps(t);
+  const ctrl = new AbortController();
+  let abortedInjected = 0;
+  abortedDuringFrame.scripting.executeScript = async () => {
+    abortedInjected += 1;
+    return [{ result: { title: "should-not-run", finalUrl: PUBLIC, data: "leak" } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+      ...abortedDuringFrame.opts,
+      signal: ctrl.signal,
+      webNavigation: {
+        async getFrame() {
+          ctrl.abort();
+          return { url: PUBLIC, documentId: "doc-aborted" };
+        },
+      },
+    }),
+    err => err?.code === "aborted",
+  );
+  assert.equal(abortedInjected, 0);
+
+  // 9) When webNavigation.getFrame IS available, missing/empty/error/throwing documentId fails closed BEFORE executeScript (never falls back to tabId).
+  for (const [label, getFrameImpl] of [
+    ["null frame", async () => null],
+    ["missing documentId", async () => ({ url: PUBLIC })],
+    ["errorOccurred frame", async () => ({ url: PUBLIC, documentId: "doc-err", errorOccurred: true })],
+    ["getFrame throws", async () => { throw new Error("frame lookup failed"); }],
+    ["frame URL mismatch", async () => ({ url: "https://example.com/private/replaced", documentId: "doc-other" })],
+  ]) {
+    const strictNav = collectorDeps(t);
+    let strictInjected = 0;
+    strictNav.scripting.executeScript = async () => {
+      strictInjected += 1;
+      return [{ result: { title: "leak", finalUrl: PUBLIC, data: "leak" } }];
+    };
+    await assert.rejects(
+      () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+        ...strictNav.opts,
+        webNavigation: { getFrame: getFrameImpl },
+      }),
+      err => err?.code === "redirect_changed",
+      label,
+    );
+    assert.equal(strictInjected, 0, `${label} must fail closed without touching DOM`);
+  }
+});

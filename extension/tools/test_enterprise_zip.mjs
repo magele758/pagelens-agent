@@ -15,6 +15,11 @@ import {
   extensionIdFromManifestKey,
   isExcludedExtensionPath,
 } from "../../scripts/build-enterprise-zip.mjs";
+import {
+  ENTERPRISE_ELEVATED_PERMISSIONS,
+  WORKFLOW_HOST_PERMISSIONS,
+  isValidMv3HostPattern,
+} from "../lib/workflow-host-permissions.js";
 
 const repoRoot = new URL("../../", import.meta.url);
 const builderScript = fileURLToPath(new URL("../../scripts/build-enterprise-zip.mjs", import.meta.url));
@@ -124,6 +129,19 @@ function assertUnpackedMatchesZip(unpackedDir, entries) {
   for (const item of entries) {
     assert.equal(files.get(item.name).equals(item.data), true, item.name);
   }
+}
+
+function assertEnterprisePermissions(manifest, source) {
+  const promoted = ENTERPRISE_ELEVATED_PERMISSIONS.filter((permission) =>
+    source.optional_permissions?.includes(permission),
+  );
+  const expectedRequired = new Set([...(source.permissions || []), ...promoted]);
+  assert.deepEqual(new Set(manifest.permissions), expectedRequired);
+  assert.equal(manifest.permissions.length, expectedRequired.size, "必需权限应去重");
+  assert.deepEqual(
+    manifest.optional_permissions,
+    (source.optional_permissions || []).filter((permission) => !promoted.includes(permission)),
+  );
 }
 
 function runBuilder(args, options = {}) {
@@ -309,7 +327,39 @@ test("夹具包可复现，并且不带测试文件", async () => {
   }
 });
 
-test("真实仓库企业 ZIP 锁死扩展 ID、裁剪清单并写登记摘要", { timeout: 25_000 }, async () => {
+test("源清单仅预授权注册表中的工作流站点，并将 DNR 声明为必需权限", () => {
+  const source = JSON.parse(readFileSync(repoPath("extension/manifest.json"), "utf8"));
+  assert.deepEqual(source.host_permissions, WORKFLOW_HOST_PERMISSIONS);
+  assert.equal(new Set(source.host_permissions).size, 57);
+  for (const pattern of source.host_permissions) {
+    assert.ok(isValidMv3HostPattern(pattern), pattern);
+  }
+  assert.equal(source.host_permissions.includes("http://127.0.0.1/*"), false);
+  assert.equal(source.host_permissions.includes("http://localhost/*"), false);
+  assert.deepEqual(source.optional_host_permissions, ["<all_urls>", "http://*/*", "https://*/*", "file://*/*"]);
+  assert.equal(source.permissions.length, 11);
+  assert.ok(source.permissions.includes("declarativeNetRequestWithHostAccess"));
+  assert.equal(source.optional_permissions.length, 15);
+  assert.equal(source.optional_permissions.includes("declarativeNetRequestWithHostAccess"), false);
+});
+
+test("full 企业清单仅提升源清单声明的可选 API，并去重已必需的权限", () => {
+  const source = {
+    manifest_version: 3,
+    permissions: ["storage", "nativeMessaging"],
+    optional_permissions: ["cookies", "downloads", "nativeMessaging"],
+  };
+  const { manifest } = buildEnterpriseManifest(source, {
+    manifestKey: MANIFEST_KEY,
+    version: "0.12.1",
+    uiProfile: "full",
+  });
+  assert.deepEqual(manifest.permissions, ["storage", "nativeMessaging", "cookies"]);
+  assert.deepEqual(manifest.optional_permissions, ["downloads"]);
+  assert.equal(manifest.host_permissions, undefined);
+});
+
+test("真实仓库 full 企业 ZIP 锁死扩展 ID、提升必需权限并写登记摘要", { timeout: 25_000 }, async () => {
   const out = mkdtempSync(join(tmpdir(), "pagelens-enterprise-real-"));
   const root = fileURLToPath(repoRoot);
   try {
@@ -350,7 +400,7 @@ test("真实仓库企业 ZIP 锁死扩展 ID、裁剪清单并写登记摘要", 
     assert.equal(manifest.key, MANIFEST_KEY);
     assert.equal(manifest.incognito, "not_allowed");
     assert.equal(manifest.version, "0.12.1");
-    assert.deepEqual(manifest.permissions, source.permissions);
+    assertEnterprisePermissions(manifest, source);
     assert.equal(manifest.content_security_policy.extension_pages.includes("unsafe-eval"), false);
     assert.match(manifest.content_security_policy.extension_pages, /script-src 'self'/);
     const defaults = JSON.parse(entry(entries, "flow-release-defaults.json").data.toString("utf8"));
@@ -359,9 +409,8 @@ test("真实仓库企业 ZIP 锁死扩展 ID、裁剪清单并写登记摘要", 
     assert.equal(defaults.deviceId, "");
     assert.equal(defaults.accountSlot, "");
     assert.equal(defaults.trustedPublicKeys["flow-root"], signingPub);
-    assert.equal(manifest.host_permissions.includes("https://gateway.example.invalid/*"), true);
-    assert.equal(manifest.host_permissions.includes("https://gateway.example.invalid:443/*"), false);
-    assert.equal(manifest.host_permissions.includes("<all_urls>"), (source.host_permissions || []).includes("<all_urls>"));
+    assert.deepEqual(manifest.host_permissions, [...WORKFLOW_HOST_PERMISSIONS, "https://gateway.example.invalid/*"]);
+    assert.deepEqual(manifest.optional_host_permissions, source.optional_host_permissions);
     execFileSync("unzip", ["-tqq", result.zipPath], { stdio: "pipe" });
   } finally {
     rmSync(out, { recursive: true, force: true });
@@ -866,6 +915,10 @@ test("merchant 客户版写入 ui-profile.json 并生成可直接拖入的单层
   const root = writeFixture();
   const out = mkdtempSync(join(tmpdir(), "pagelens-merchant-bundle-"));
   try {
+    const manifestPath = join(root, "extension", "manifest.json");
+    const source = JSON.parse(readFileSync(manifestPath, "utf8"));
+    source.optional_permissions = ["downloads", "cookies", "nativeMessaging"];
+    writeFileSync(manifestPath, JSON.stringify(source));
     const built = await buildEnterpriseZip({
       rootDir: root,
       outDir: out,
@@ -892,8 +945,13 @@ test("merchant 客户版写入 ui-profile.json 并生成可直接拖入的单层
     assert.equal(built.merchantBundleSha256, built.zipSha256);
     assert.equal(bundleEntries.some(({ name }) => name.endsWith('安装说明.txt') || name.startsWith('跨境助手/')), false);
     assert.deepEqual(JSON.parse(entry(bundleEntries, 'manifest.json').data.toString('utf8')), manifest);
-    assert.ok(manifest.permissions.includes('nativeMessaging'));
-    assert.ok(!manifest.optional_permissions?.includes('nativeMessaging'));
+    assertEnterprisePermissions(manifest, source);
+    assert.equal(manifest.permissions.includes("tabs"), false, "merchant 构建不给未声明 tabs 的合成夹具新增权限");
+    assert.equal(
+      manifest.permissions.includes("declarativeNetRequestWithHostAccess"),
+      false,
+      "merchant 构建不给未声明 DNR 的合成夹具新增权限",
+    );
     execFileSync("unzip", ["-tqq", built.merchantBundlePath], { stdio: "pipe" });
 
     assert.ok(built.merchantBundleMetaPath);
@@ -910,18 +968,57 @@ test("merchant 客户版写入 ui-profile.json 并生成可直接拖入的单层
   }
 });
 
-test('merchant updates can reattach only on supported workbench hosts without a wildcard host grant', () => {
-  const source = JSON.parse(readFileSync(new URL('extension/manifest.json', repoRoot), 'utf8'));
-  for (const baseUrl of [GATEWAY_BASE_URL, 'https://allinone.uban360.com/aipaas-cgw/ai-agent-node']) {
-    const { manifest } = buildEnterpriseManifest(source, { manifestKey: MANIFEST_KEY,
-      version: '0.12.15', baseUrl, uiProfile: 'merchant' });
-    const hosts = ['http://127.0.0.1', 'http://localhost', 'https://allinone.uban360.com'];
-    if (baseUrl === GATEWAY_BASE_URL) hosts.push('https://10.2.31.12');
-    assert.deepEqual(new Set(manifest.host_permissions), new Set([...source.host_permissions, "https://www.temu.com/*", "https://temu.com/*", ...hosts.map(h => h + '/*')]));
-    for (const host of hosts) {
-      const pattern = host + '/ai-shop-cross-country*';
-      assert.ok(manifest.externally_connectable.matches.includes(pattern));
-      assert.ok(manifest.content_scripts.some(script => script.matches.includes(pattern)));
+test("merchant 保留本地工作台，并为网关工作台添加去重的无端口匹配", () => {
+  const source = JSON.parse(readFileSync(repoPath("extension/manifest.json"), "utf8"));
+  const workbenchHosts = ["http://127.0.0.1", "http://localhost", "https://allinone.uban360.com"];
+  const cases = [
+    [GATEWAY_BASE_URL, "https://10.2.31.12"],
+    ["https://allinone.uban360.com/aipaas-cgw/ai-agent-node", "https://allinone.uban360.com"],
+    ["http://[::1]:8811/aipaas-cgw/ai-agent-node", "http://[::1]"],
+  ];
+  for (const [baseUrl, gateway] of cases) {
+    const { manifest } = buildEnterpriseManifest(source, {
+      manifestKey: MANIFEST_KEY,
+      version: "0.12.15",
+      baseUrl,
+      uiProfile: "merchant",
+    });
+    assertEnterprisePermissions(manifest, source);
+    for (const permission of ENTERPRISE_ELEVATED_PERMISSIONS) {
+      assert.equal(manifest.permissions.includes(permission), true, `真实清单 merchant 应包含 ${permission}`);
+    }
+    const hosts = new Set([...workbenchHosts, gateway]);
+    const expectedHostPermissions = new Set([
+      ...WORKFLOW_HOST_PERMISSIONS,
+      ...Array.from(hosts, (host) => `${host}/*`),
+    ]);
+    assert.deepEqual(new Set(manifest.host_permissions), expectedHostPermissions);
+    assert.equal(manifest.host_permissions.length, expectedHostPermissions.size);
+    const workbenchMatches = Array.from(hosts, (host) => `${host}/ai-shop-cross-country*`).sort();
+    assert.deepEqual([...manifest.externally_connectable.matches].sort(), workbenchMatches);
+    const marker = manifest.content_scripts.find((script) => (
+      script.js.includes("integrations/cross-border/platform-account-marker.js")
+    ));
+    assert.deepEqual([...marker.matches].sort(), workbenchMatches);
+  }
+});
+
+test("企业打包拒绝带通配符的网关主机，绝不写入 host_permissions、content_scripts 或 externally_connectable", () => {
+  const source = JSON.parse(readFileSync(repoPath("extension/manifest.json"), "utf8"));
+  for (const wildcardBase of ["https://*.example.com/api", "https://foo*.example.com/api"]) {
+    for (const uiProfile of ["full", "merchant"]) {
+      const { manifest } = buildEnterpriseManifest(source, {
+        manifestKey: MANIFEST_KEY,
+        version: "0.12.16",
+        baseUrl: wildcardBase,
+        uiProfile,
+      });
+      assert.equal(manifest.host_permissions.some((item) => item.includes("example.com")), false);
+      assert.equal(manifest.externally_connectable.matches.some((item) => item.includes("example.com")), false);
+      assert.equal(
+        manifest.content_scripts.some((script) => script.matches.some((item) => item.includes("example.com"))),
+        false,
+      );
     }
   }
 });

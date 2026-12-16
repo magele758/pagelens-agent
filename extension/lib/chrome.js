@@ -5,7 +5,7 @@
 
 import { getTabGate } from "./agent/tab-gate.js";
 import { scopeChromeCall, tabInWindow } from "./window-scope.js";
-import { permissionForChromeMethod, requestTabHostAccess, requireHostUrl, requireOptionalFeature } from "./optional-permissions.js";
+import { ensureOptionalAccess, permissionForChromeMethod, requestTabHostAccess, requireHostUrl, requireOptionalFeature } from "./optional-permissions.js";
 
 const BLOCKED_PROTOCOLS = new Set([
   "chrome:",
@@ -240,36 +240,83 @@ export function toToolText(value) {
   }
 }
 
-async function assertInjectable(tabId, { interactive = true, windowId, expectedUrl } = {}) {
+const SCRIPT_ACCESS_DENIED = /cannot access|missing host permission|must request permission|not allowed/i;
+
+function denyPageAccess(message) {
+  return Object.assign(new Error(message), { code: "PAGE_ACCESS_DENIED" });
+}
+
+async function hasTabsPermission() {
+  if (typeof chrome.permissions?.contains !== "function" || typeof chrome.permissions?.request !== "function") {
+    return true;
+  }
+  try {
+    return (await chrome.permissions.contains({ permissions: ["tabs"] })) === true;
+  } catch {
+    // Fail closed: if tabs permission status cannot be verified, never assume activeTab.
+    return true;
+  }
+}
+
+async function readableTab(tabId, { interactive = true, windowId, expectedUrl } = {}) {
   if (!tabId) throw new Error("没有可操作的标签");
   const tab = await tabInWindow(tabId, windowId);
-  if (!tab?.url) {
-    throw Object.assign(new Error(await requestTabHostAccess(tabId, { interactive })), { code: "PAGE_ACCESS_DENIED" });
-  }
+  if (!tab?.url) throw denyPageAccess(await requestTabHostAccess(tabId, { interactive }));
   if (expectedUrl && tab.url !== expectedUrl) {
     throw Object.assign(new Error("标签页已导航。"), { code: "PAGE_CHANGED" });
   }
   if (restrictedUrl(tab.url)) throw new Error(`受限页，无法注入：${tab.url}`);
-  const hostDenied = await requireHostUrl(tab.url, { interactive, tabId });
-  if (hostDenied) throw Object.assign(new Error(hostDenied), { code: "PAGE_ACCESS_DENIED" });
+  return tab;
 }
 
-export async function inject(tabId, func, args = [], { world, frameId, interactive, windowId, expectedUrl, injectImmediately } = {}) {
-  await assertInjectable(tabId, { interactive, windowId, expectedUrl });
+async function gateScriptInjection(tabId, options = {}) {
+  const interactive = options.interactive !== false;
+  const tab = await readableTab(tabId, { ...options, interactive });
+  const passive = await ensureOptionalAccess({ url: tab.url, interactive: false, tabId });
+  if (passive.granted && (!passive.skipped || !globalThis.chrome?.permissions)) {
+    return { tab, tryActiveTab: false };
+  }
+  if (passive.invalidOrigin || passive.apiIncomplete) {
+    throw denyPageAccess(passive.message || "未授予权限。");
+  }
+  // url on the active tab is visible without the tabs permission only because Chrome granted activeTab.
+  // Holding tabs makes every URL visible, including sites whose access is still withheld.
+  const tryActiveTab = tab.active === true && !(await hasTabsPermission());
+  if (tryActiveTab) return { tab, tryActiveTab: true };
+  const hostDenied = await requireHostUrl(tab.url, { interactive, tabId });
+  if (hostDenied) throw denyPageAccess(hostDenied);
+  return { tab, tryActiveTab: false };
+}
+
+async function runGuardedScript(tabId, opts, options = {}) {
+  const interactive = options.interactive !== false;
+  const gate = await gateScriptInjection(tabId, { ...options, interactive });
+  if (!gate.tryActiveTab) return chrome.scripting.executeScript(opts);
+  try {
+    return await chrome.scripting.executeScript(opts);
+  } catch (err) {
+    if (!SCRIPT_ACCESS_DENIED.test(String(err?.message || err))) throw err;
+    const hostDenied = await requireHostUrl(gate.tab.url, { interactive, tabId });
+    throw denyPageAccess(hostDenied || "未授予权限。");
+  }
+}
+
+export async function inject(tabId, func, args = [], options = {}) {
+  const { world, frameId, injectImmediately } = options;
   const target = Number.isInteger(frameId) && frameId > 0 ? { tabId, frameIds: [frameId] } : { tabId };
   const opts = { target, func, args };
   if (world) opts.world = world;
   if (injectImmediately) opts.injectImmediately = true;
-  const [entry] = await chrome.scripting.executeScript(opts);
+  const [entry] = await runGuardedScript(tabId, opts, options);
   return entry?.result;
 }
 
 /** 在标签的所有 frame（含跨域 iframe）里各执行一次，返回 [{ frameId, result }]。 */
-export async function injectFrames(tabId, func, args = [], { world, interactive } = {}) {
-  await assertInjectable(tabId, { interactive });
+export async function injectFrames(tabId, func, args = [], options = {}) {
+  const { world } = options;
   const opts = { target: { tabId, allFrames: true }, func, args };
   if (world) opts.world = world;
-  const entries = (await chrome.scripting.executeScript(opts)) || [];
+  const entries = (await runGuardedScript(tabId, opts, options)) || [];
   return entries.map((e) => ({ frameId: Number.isInteger(e.frameId) ? e.frameId : 0, result: e.result }));
 }
 

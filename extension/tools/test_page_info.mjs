@@ -93,7 +93,7 @@ test("a Chrome network error document falls back without waiting for a new navig
 });
 
 test("withheld site access remains a Chrome permission decision", async () => {
-  const { info } = setup(() => assert.fail("withheld access must block page injection"));
+  const { info } = setup(() => assert.fail("withheld access must block page injection"), { active: true });
   const requests = [];
   chrome.permissions.contains = async (query) => Boolean(query.permissions);
   chrome.permissions.addHostAccessRequest = async (request) => { requests.push(request); };
@@ -144,6 +144,29 @@ test("Chrome Web Store URLs stay restricted, while an ordinary page mentioning t
     await assert.rejects(info(), /受限页/);
   }
   assert.equal(attempts, 2);
+});
+
+test("an active tab without the tabs permission injects before asking for host access", async () => {
+  let executed = 0;
+  const { info } = setup((_spec, tab) => {
+    executed += 1;
+    return [{ result: { url: tab.url, title: "From activeTab", headings: [], links: 1 } }];
+  }, { active: true });
+  const requests = [];
+  chrome.permissions.contains = async () => false;
+  chrome.permissions.request = async () => {
+    requests.push("request");
+    return false;
+  };
+  chrome.permissions.addHostAccessRequest = async () => {
+    requests.push("host");
+  };
+  const page = await info();
+  assert.equal(executed, 1);
+  assert.equal(page.domAvailable, true);
+  assert.equal(page.source, "document");
+  assert.equal(page.title, "From activeTab");
+  assert.deepEqual(requests, []);
 });
 
 test("an unexpected script error is reported as a failure", async () => {
