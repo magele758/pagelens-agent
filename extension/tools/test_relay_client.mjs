@@ -5300,7 +5300,7 @@ test("R6: blank and enterprise first-time Relay bootstrap succeed 200 on an over
   assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
   assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), undefined);
 
-  // 4) Enterprise profile whose deviceId rotated via healDeviceConflict (no suggestedDeviceId) still enrolls cleanly on overflowed daemon.
+  // 4) Enterprise profile whose deviceId rotates via healDeviceConflict (concurrent with enabling Relay!) still enrolls cleanly on overflowed daemon.
   const healStorage = createMemoryStorage();
   const healPoller = createFlowTaskPoller({
     storage: healStorage,
@@ -5323,10 +5323,6 @@ test("R6: blank and enterprise first-time Relay bootstrap succeed 200 on an over
   });
   const beforeHeal = await healPoller.readConfig();
   assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), beforeHeal.deviceId);
-  await healPoller.pollNow();
-  const afterHeal = await healPoller.readConfig();
-  assert.ok(afterHeal.deviceId && afterHeal.deviceId !== beforeHeal.deviceId);
-  assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), afterHeal.deviceId);
 
   const healNativeCalls = [];
   const healClient = createRelayClient({
@@ -5343,16 +5339,40 @@ test("R6: blank and enterprise first-time Relay bootstrap succeed 200 on an over
   t.after(async () => {
     await healClient.disconnect({ keepEnabled: false }).catch(() => {});
   });
-  await healClient.setEnabled(true);
+
+  // Pause healDeviceConflict right after config.deviceId becomes visible while enabling Relay concurrently.
+  let releaseHeal;
+  const healPause = new Promise((resolve) => { releaseHeal = resolve; });
+  let healPaused = false;
+  let concurrentEnable = null;
+  let healedDeviceId = "";
+  const rawHealSet = healStorage.set.bind(healStorage);
+  healStorage.set = async (key, value) => {
+    await rawHealSet(key, value);
+    if (!healPaused && key === FLOW_RELEASE_STORAGE_KEYS.config && value?.deviceId && value.deviceId !== beforeHeal.deviceId) {
+      healPaused = true;
+      healedDeviceId = value.deviceId;
+      assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), healedDeviceId,
+        "localUnenrolledDeviceId must already match newDeviceId before config.deviceId becomes visible");
+      concurrentEnable = healClient.setEnabled(true);
+      await healPause;
+    }
+  };
+  const pollPromise = healPoller.pollNow();
+  await waitFor(() => healPaused);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  releaseHeal();
+  await Promise.all([pollPromise, concurrentEnable]);
+
   await waitFor(async () => (await healClient.getStatus()).authenticated);
   const healStatus = await healClient.getStatus();
   assert.equal(healStatus.authenticated, true);
   assert.notEqual(healStatus.state, "revoked");
-  assert.notEqual(healStatus.deviceId, afterHeal.deviceId);
+  assert.notEqual(healStatus.deviceId, healedDeviceId);
   assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
   assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), undefined);
   assert.equal(healNativeCalls.length, 2);
-  assert.equal(healNativeCalls[0].deviceId, afterHeal.deviceId);
+  assert.equal(healNativeCalls[0].deviceId, healedDeviceId);
   assert.equal(Object.hasOwn(healNativeCalls[1], "deviceId"), false);
 
   // 5) Old profile carrying an evicted revoked deviceId sends its persisted deviceId and receives 410.

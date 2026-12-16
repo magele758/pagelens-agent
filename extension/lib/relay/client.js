@@ -52,6 +52,7 @@ import {
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
   persistDeviceRevocation,
+  withFlowReleaseDeviceLock,
 } from "../flow-release/index.js";
 import {
   detectBrowserProfileHint,
@@ -578,15 +579,14 @@ export function createRelayClient(deps = {}) {
     ]);
     if (gen !== socketGeneration || sharedRevocation || unregisterPromise || (!allowStopped && intentionallyStopped)) return;
     await storage.setMany({
+      ...(localUnenrolled ? { [FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId]: deviceId } : {}),
       [FLOW_RELEASE_DEVICE_ID_KEY]: deviceId,
       [FLOW_RELEASE_STORAGE_KEYS.config]: {
         ...rawObject(savedFlow),
         deviceId,
       },
     });
-    if (localUnenrolled) {
-      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, deviceId).catch(() => {});
-    } else {
+    if (!localUnenrolled) {
       await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
     }
   }
@@ -1681,7 +1681,8 @@ export function createRelayClient(deps = {}) {
     if (!isConnectAttempt(attemptGen)) return null;
     if ((res?.code === "device_revoked" || Number(res?.status) === 410) && res?.overflow === true
         && bootstrapDeviceId && !config?.relayId && !config?.browserToken && !(Number(config?.authSeq) > 0)) {
-      const localUnenrolled = String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim();
+      const localUnenrolled = await withFlowReleaseDeviceLock(async () =>
+        String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim());
       if (!isConnectAttempt(attemptGen)) return null;
       if (localUnenrolled === bootstrapDeviceId) {
         const freshRequest = {

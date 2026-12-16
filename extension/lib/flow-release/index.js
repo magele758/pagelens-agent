@@ -378,8 +378,8 @@ export async function createSidepanelFlowRelease() {
     });
     if (createMissing && merged.enabled && !merged.deviceId && !merged.revokedState) {
       const deviceId = createDeviceId();
-      await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, deviceId);
+      await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
       merged.deviceId = deviceId;
     }
     return merged;

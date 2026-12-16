@@ -576,8 +576,8 @@ export function createFlowTaskPoller(deps = {}) {
       if (epoch !== generation) return undefined;
       if (merged.enabled && !merged.deviceId) {
         merged.deviceId = createDeviceId();
-        await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, merged.deviceId);
         await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, merged.deviceId);
+        await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, merged.deviceId);
       }
       merged.allowUnverifiedDev = false;
       return merged;
@@ -1035,9 +1035,9 @@ export function createFlowTaskPoller(deps = {}) {
         healed = true;
       }
       const next = { ...saved, deviceId: newDeviceId, deviceName, deviceNameHealed: healed };
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, newDeviceId);
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
       await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, newDeviceId);
-      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, newDeviceId);
       await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, deviceName);
       return storeStatus({
         state: "idle",
