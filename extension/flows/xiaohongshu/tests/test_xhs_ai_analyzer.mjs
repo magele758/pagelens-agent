@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { mock } from "node:test";
+import { createXhsBotCompletion } from "../bot-model.js";
 import {
   XHS_MARKETING_GOAL_KEY,
   analyzeXhsLeadsWithModel,
@@ -164,6 +166,101 @@ test("resolveXhsTextModel reports readiness without throwing", async () => {
     }),
     error => error.name === "AbortError",
   );
+});
+
+test("Bot uses only the confirmed industry gateway to generate buyer-intent keywords", async () => {
+  const baseUrl = "https://workbench.example.org/ai-agent-node";
+  const status = { enabled: true, baseUrl: baseUrl + "/", industryCode: "6" };
+  let received;
+  const complete = createXhsBotCompletion(status, {
+    fetchImpl: async (url, init) => {
+      received = { url, ...init, body: JSON.parse(init.body) };
+      const text = keywordReply([{ keyword: "跨境库存同步怎么选", intent: "选型" }]);
+      return Response.json({ choices: [{ message: { content: [{ type: "text", text }] } }] });
+    },
+  });
+  status.baseUrl = "https://other.example.org";
+  status.industryCode = "88";
+  const goal = "服务跨境小店，寻找需要同步库存的店主，排除服务商";
+  const result = await suggestXhsSearchKeywords({ marketingGoal: goal, settings: READY_SETTINGS, complete });
+  assert.equal(result.keywords[0].keyword, "跨境库存同步怎么选");
+  assert.equal(received.url, baseUrl + "/api/model-proxy/v1/chat/completions");
+  assert.equal(received.method, "POST");
+  assert.equal(received.credentials, "include");
+  assert.equal(received.redirect, "error");
+  assert.equal(received.cache, "no-store");
+  assert.deepEqual(received.headers, {
+    Accept: "application/json", "Content-Type": "application/json", "x-industry-code": "6",
+  });
+  assert.equal(received.body.model, "auto");
+  assert.equal(received.body.stream, false);
+  assert.equal(received.body.max_tokens, 1200);
+  assert.equal(received.body.temperature, 0.3);
+  assert.ok(received.signal instanceof AbortSignal);
+  const { user, system } = untrustedPayload(received.body.messages);
+  assert.ok(user.includes(goal));
+  assert.match(system, /目标客户画像.*买家/);
+  assert.match(system, /痛点求助.*选型/);
+  assert.match(system, /排除同行推广/);
+});
+
+test("Bot declines invalid gateways, malformed and incomplete model responses", async () => {
+  const baseUrl = "https://gateway.example.org";
+  for (const invalid of ["", "http://external.example.org", "https://user@example.org", baseUrl + "?next=x"]) {
+    assert.throws(() => createXhsBotCompletion({ baseUrl: invalid }), /授权/);
+  }
+  assert.throws(() => createXhsBotCompletion({ baseUrl, enabled: false }), /授权/);
+  assert.throws(() => createXhsBotCompletion({ baseUrl, hasHostPermission: false }), /授权/);
+  assert.throws(() => createXhsBotCompletion({ baseUrl, identity: { edition: "0-6" }, industryCode: "88" }), /行业/);
+  assert.throws(() => createXhsBotCompletion({ baseUrl, industryCode: "invalid" }), /行业码/);
+  const choice = { message: { content: "partial response" } };
+  const request = response => createXhsBotCompletion({ baseUrl }, { fetchImpl: async () => response })({ messages: [] });
+  assert.equal(await request(Response.json({ data: { choices: [choice] } })), "partial response");
+  await assert.rejects(request(Response.json({ code: -702, data: { choices: [choice] } })), /重新登录/);
+  await assert.rejects(request(new Response("not public", { status: 503 })), /HTTP 503/);
+  await assert.rejects(request(new Response("<html>登录</html>")), /登录状态/);
+  for (const envelope of [
+    { choices: [{ message: { reasoning_content: "internal" } }] },
+    { choices: [{ ...choice, finish_reason: "length" }] },
+    { success: false, data: { choices: [choice] } },
+    { error: { message: "internal" }, choices: [choice] },
+  ]) await assert.rejects(request(Response.json(envelope)), /未返回完整/);
+});
+
+test("Bot cancellation reaches an in-flight model call and never starts a cancelled one", async () => {
+  const controller = new AbortController();
+  let calls = 0;
+  let requestSignal;
+  const complete = createXhsBotCompletion({ baseUrl: "https://gateway.example.org" }, {
+    fetchImpl: async (_, init) => {
+      calls += 1;
+      requestSignal = init.signal;
+      controller.abort();
+      init.signal.throwIfAborted();
+    },
+  });
+  const request = () => suggestXhsSearchKeywords({ marketingGoal: "目标", complete, signal: controller.signal });
+  await assert.rejects(request(), { name: "AbortError" });
+  await assert.rejects(request(), { name: "AbortError" });
+  assert.equal(requestSignal.aborted, true);
+  assert.equal(calls, 1);
+});
+
+test("Bot times out stuck gateway model requests without trying another provider", async () => {
+  const deadline = new AbortController();
+  const timer = mock.method(AbortSignal, "timeout", () => deadline.signal);
+  try {
+    const complete = createXhsBotCompletion({ baseUrl: "https://gateway.example.org" }, {
+      fetchImpl: async (_, init) => {
+        deadline.abort();
+        init.signal.throwIfAborted();
+      },
+    });
+    await assert.rejects(complete({ messages: [] }), /超时/);
+    assert.deepEqual(timer.mock.calls.map(call => call.arguments), [[25_000]]);
+  } finally {
+    timer.mock.restore();
+  }
 });
 
 test("suggestXhsSearchKeywords rejects empty input and missing models", async () => {

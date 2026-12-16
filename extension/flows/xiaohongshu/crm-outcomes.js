@@ -1,4 +1,5 @@
-import { MAX_CRM_TAGS, normalizeCrmBaseUrl } from "./crm-upload.js";
+import { industryHeaders } from "../../lib/flow-release/contract.js";
+import { MAX_CRM_TAGS, crmIndustryCode, normalizeCrmBaseUrl } from "./crm-upload.js";
 
 const CONTACT_TAG = "已留资";
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -12,11 +13,11 @@ function validOutcome(outcome) {
 }
 
 // 与导入使用相同的网关会话。错误只携带状态码和请求号，不回显联系人、文案或服务端正文。
-async function request(fetchFn, url, signal, method = "GET", body) {
+async function request(fetchFn, url, signal, industryCode, method = "GET", body) {
   signal.throwIfAborted();
   const response = await fetchFn(url, {
     method, signal, credentials: "include", cache: "no-store", redirect: "error",
-    headers: { Accept: "application/json", ...(body && { "Content-Type": "application/json" }) },
+    headers: { Accept: "application/json", ...industryHeaders(industryCode), ...(body && { "Content-Type": "application/json" }) },
     ...(body && { body: JSON.stringify(body) }),
   });
   const json = await response.json().catch(() => null);
@@ -62,7 +63,7 @@ async function writeOutcome({ requestCrm, id, userId }) {
 }
 
 /** 调用方取得网关权限后，为已入库线索同步明确确认的留资标签。 */
-export async function syncXhsCrmOutcome({ baseUrl, lead, outcome, fetchFn = globalThis.fetch, signal } = {}) {
+export async function syncXhsCrmOutcome({ baseUrl, flowReleaseStatus, lead, outcome, fetchFn = globalThis.fetch, signal } = {}) {
   if (!validOutcome(outcome)) return fail("invalid_outcome", "仅支持同步已确认留资的线索。");
   const base = normalizeCrmBaseUrl(baseUrl);
   const id = String(lead?.crmLeadId || "").trim();
@@ -70,9 +71,18 @@ export async function syncXhsCrmOutcome({ baseUrl, lead, outcome, fetchFn = glob
   if (!base || base !== normalizeCrmBaseUrl(lead?.crmBaseUrl) || !UUID.test(id) || !userId) {
     return fail("unbound", "请先向当前 CRM 上传并确认该线索。");
   }
+  let industryCode;
+  try {
+    industryCode = crmIndustryCode(base, flowReleaseStatus);
+  } catch {
+    return fail("invalid_industry", "请重新选择 Bot 所属行业。");
+  }
+  if (lead.crmIndustryCode && lead.crmIndustryCode !== industryCode) {
+    return fail("identity_mismatch", "请切换到原线索所属行业后再同步。");
+  }
   const timeout = AbortSignal.timeout(20000);
   const bounded = signal ? AbortSignal.any([signal, timeout]) : timeout;
-  const requestCrm = (path, method, body) => request(fetchFn, base + path, bounded, method, body);
+  const requestCrm = (path, method, body) => request(fetchFn, base + path, bounded, industryCode, method, body);
   const run = () => writeOutcome({ requestCrm, id, userId });
   try {
     // 同一扩展多个窗口可能同时收到同一条回执，串行执行先读后写。

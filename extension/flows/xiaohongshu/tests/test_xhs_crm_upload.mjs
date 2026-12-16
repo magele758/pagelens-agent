@@ -864,7 +864,7 @@ describe("uploadXhsLeadsToCrm", () => {
       fetchImpl: async (url, init) => {
         calls.push({ url, method: init.method });
         if (url.endsWith("/api/identity")) {
-          return jsonResponse({ userId: "2816446863325978743", tenantId: "zhizaoye", identify: "1", clientType: "0" });
+          return jsonResponse({ userId: "1000000000000004321", tenantId: "demo-tenant", identify: "1", clientType: "0" });
         }
         return jsonResponse({
           batchId: "b-id",
@@ -881,8 +881,8 @@ describe("uploadXhsLeadsToCrm", () => {
     ]);
     assert.equal(result.ok, true);
     assert.deepEqual(result.identity, {
-      tenantId: "zhizaoye",
-      userId: "2816446863325978743",
+      tenantId: "demo-tenant",
+      userId: "1000000000000004321",
       identify: "1",
       edition: "0",
     });
@@ -1691,5 +1691,131 @@ describe("classification tags on the CRM import", () => {
     assert.equal(uploaded.ok, true);
     assert.deepEqual(uploaded.appliedTags, ["新活动"]);
     assert.deepEqual(uploaded.items[0].crmTags, ["新活动", "自定义VIP"]);
+  });
+});
+
+describe("Bot CRM imports", () => {
+  const baseUrl = "https://gw.example/node";
+  const flowReleaseStatus = { enabled: true, baseUrl, industryCode: "6" };
+  const expectedIdentity = { tenantId: "org", userId: "90071992547409931", identify: "1", edition: "0-6" };
+  const account = { ...expectedIdentity, edition: undefined, clientType: "0-6" };
+  const scope = "org:90071992547409931:1:0-6";
+  const candidate = (id, tier = "high", extra = {}) => lead(id, { tier, aiAnalyzed: true, aiQualified: true, ...extra });
+  const options = {
+    flowReleaseStatus, expectedIdentity, requestPermission: () => true,
+    autoUploadTier: "high", requireAiQualified: true, report: report([candidate("customer")]),
+  };
+
+  test("strict tiers deduplicate per external user, preserve original indices and never widen a checked selection", () => {
+    const source = report([
+      candidate("dup", "medium"), candidate("dup"), candidate("watch", "watch"),
+      candidate("unfit", "high", { aiQualified: false }), candidate("noise", "irrelevant"),
+      candidate("m", "medium"), lead("rule", { tier: "high" }), candidate(""), candidate("dup"),
+      candidate("prior", "high", { crmSyncedAt: "2026-01-30" }),
+    ]);
+    const strict = (tier, selected) => selectValuableLeads(source, selected, tier, true).indices;
+    assert.deepEqual(strict("high"), [1]);
+    assert.deepEqual(strict("high_medium"), [1, 5]);
+    assert.deepEqual(strict("high", [0, 2, 3, 4, 5]), []);
+    assert.deepEqual(selectValuableLeads(source, null, "high").indices, [1, 6]);
+    assert.deepEqual(selectValuableLeads(source, [2]).indices, [2], "manual selection is unchanged");
+  });
+
+  test("empty strict selection never requests site access or falls back to a positive rule score", async () => {
+    let asked = false;
+    const result = await uploadXhsLeadsToCrm({
+      ...options, report: report([lead("a", { tier: "high" }), candidate("b", "medium"), candidate("c", "watch")]),
+      requestPermission: () => { asked = true; return false; },
+    });
+    assert.equal(result.code, "no_valuable_leads");
+    assert.equal(asked, false);
+  });
+
+  test("uses only the verified gateway and industry for identity, import, link and outcome binding", async () => {
+    const calls = [];
+    const source = report([candidate("low", "watch"), candidate("customer"), candidate("customer")]);
+    const result = await uploadXhsLeadsToCrm({
+      ...options, report: source, storage: new Map([[XHS_CRM_BASE_URL_KEY, "https://other.example/node"]]),
+      fetchImpl: async (url, init) => {
+        calls.push([init.method, url, init.headers["x-industry-code"]]);
+        if (init.method === "GET") return jsonResponse(account);
+        const body = JSON.parse(init.body);
+        assert.deepEqual(body.leads.map(item => item.userId), ["customer"]);
+        assert.equal(body.marketingGoal, source.marketingGoal);
+        return jsonResponse({ ok: true, data: { items: [{ index: 0, action: "created", leadId: "crm-1" }] } });
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(calls, [
+      ["GET", baseUrl + "/api/identity", "6"], ["POST", baseUrl + CRM_IMPORT_PATH, "6"],
+    ]);
+    assert.deepEqual(result.identity, expectedIdentity);
+    assert.equal(result.crmUrl, baseUrl + "/ai-agent-web/crm?industry=6");
+    assert.equal(buildCrmPageUrl(baseUrl, "0"), baseUrl + "/ai-agent-web/crm?industry=0");
+    assert.deepEqual(result.syncedIndices, [1]);
+    stampCrmLeads(source, result);
+    assert.equal(source.leads[1].crmIndustryCode, "6");
+    assert.equal(source.leads[1].crmLeadId, "crm-1");
+  });
+
+  test("rejects mismatched gateway paths or malformed industries before accessing a host", async () => {
+    let asked = false;
+    const run = patch => uploadXhsLeadsToCrm({
+      ...options, requestPermission: () => { asked = true; return false; }, ...patch,
+    });
+    for (const baseUrl of ["https://gw.example/other", "https://different.example/node"]) {
+      assert.equal((await run({ baseUrl })).code, "gateway_mismatch");
+    }
+    assert.equal((await run({ flowReleaseStatus: { ...flowReleaseStatus, industryCode: "6&x=1" } })).code, "invalid_industry");
+    assert.equal(asked, false);
+  });
+
+  test("a failed identity check or a change to any axis prevents submission", async () => {
+    for (const change of [{ userId: "1" }, { tenantId: "other" }, { identify: "0" }, { clientType: "0" }, { code: -702 }, null]) {
+      const calls = [];
+      const result = await uploadXhsLeadsToCrm({
+        ...options, expectedIdentity: scope,
+        fetchImpl: async (url, init) => {
+          calls.push(init.method);
+          if (!change) throw new Error("offline");
+          return jsonResponse({ ...account, ...change });
+        },
+      });
+      assert.equal(result.code, "identity_mismatch");
+      assert.deepEqual(calls, ["GET"]);
+    }
+  });
+
+  test("checks the current identity before every batch and preserves earlier receipts on account switch", async () => {
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      ...options, expectedIdentity: scope,
+      report: report(Array.from({ length: MAX_CRM_IMPORT_BATCH + 1 }, (_, i) => candidate("lead-" + i))),
+      fetchImpl: async (url, init) => {
+        calls.push(init.method);
+        if (init.method === "GET") return jsonResponse(calls.length === 1 ? account : { ...account, userId: "other" });
+        return jsonResponse({ items: JSON.parse(init.body).leads.map((_, index) => ({ index, action: "created" })) });
+      },
+    });
+    assert.deepEqual(calls, ["GET", "POST", "GET"]);
+    assert.equal(result.code, "identity_mismatch");
+    assert.equal(result.industryCode, "6");
+    assert.equal(result.syncedIndices.length, MAX_CRM_IMPORT_BATCH);
+  });
+
+  test("manual custom CRM URLs do not inherit the unrelated workflow gateway industry", async () => {
+    const calls = [];
+    const result = await uploadXhsLeadsToCrm({
+      ...options, expectedIdentity: undefined, resolveIdentity: true, baseUrl: "https://other.example",
+      fetchImpl: async (url, init) => {
+        calls.push([url, init.headers["x-industry-code"]]);
+        return jsonResponse(init.method === "GET" ? account : { items: [{ index: 0, action: "created" }] });
+      },
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.crmUrl, "https://other.example/ai-agent-web/crm");
+    assert.deepEqual(calls, [
+      ["https://other.example/api/identity", undefined], ["https://other.example" + CRM_IMPORT_PATH, undefined],
+    ]);
   });
 });

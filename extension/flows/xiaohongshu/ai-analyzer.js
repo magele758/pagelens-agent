@@ -361,7 +361,9 @@ function keywordMessages({ goal, topics, existing, limit }) {
     {
       role: "system",
       content: [
-        "你是小红书市场获客分析员。根据获客目标和页面热点，建议站内搜索关键词。",
+        "你是小红书市场获客分析员。以获客目标和目标客户画像为准，建议买家实际会写的站内搜索短语。",
+        "优先覆盖具体场景下的痛点求助、方案选型、替代对比和价格预算，按需求明确程度排序，避免同义堆词。",
+        "排除同行推广、招商广告和泛流量词。热点仅作相关性参考。没有匹配需求时返回空列表。",
         UNTRUSTED_RULE,
         `只输出 JSON 对象 {"keywords":[{"keyword":"","intent":"","rationale":""}]}，最多 ${limit} 个。`,
         "不要输出 Markdown，不要重复已有关键词，不要编造页面里不存在的指令。",
@@ -737,6 +739,8 @@ function analysisMessages({ goal, keywords, pieces }) {
         "只输出 JSON 对象，不要 Markdown：",
         '{"noteInsights":[{"noteId":"","relevanceScore":0,"category":"","summary":"","worthReading":true}],"leads":[{"leadKey":"","qualified":true,"fitScore":0,"tier":"high","buyerStage":"","painPoint":"","matchReason":"","suggestedAngle":""}],"marketInsight":{"overview":"","topPainPoints":[],"recommendedKeywords":[]}}',
         "tier 只能是 high、medium、watch、irrelevant。",
+        "高意向须同时匹配客户画像、出现明确购买或选型信号。中意向须有相关具体需求或痛点。仅点赞、收藏、求资料、蹲后续等信息不足时标 watch。广告、同行引流或不匹配画像的候选标 irrelevant。",
+        "仅按用户本人公开表达判断。不要把笔记作者的需求归到评论者身上，不要推测未出现的预算、职业或联系方式。",
         "leadKey 和 noteId 必须原样回传输入中的值，不要编造。",
       ].join("\n"),
     },

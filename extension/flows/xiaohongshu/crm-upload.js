@@ -3,7 +3,8 @@
  * 企业锁定包沿用 flow-release 网关；其余按已保存地址、再按文本服务商里的 ai-agent-node 代理推导。
  */
 
-import { gatewayOriginPattern } from "../../lib/flow-release/contract.js";
+import { gatewayOriginPattern, industryHeaders } from "../../lib/flow-release/contract.js";
+import { fetchGatewayIdentity } from "../../lib/flow-release/client.js";
 
 export const XHS_CRM_BASE_URL_KEY = "pagelens.xhs.crmBaseUrl.v1";
 export const XHS_CRM_PREFS_KEY = "pagelens.xhs.crmPrefs.v1";
@@ -35,9 +36,17 @@ export function normalizeCrmBaseUrl(raw) {
   }
 }
 
-export function buildCrmPageUrl(baseUrl) {
+export function buildCrmPageUrl(baseUrl, industryCode) {
   const clean = normalizeCrmBaseUrl(baseUrl);
-  return clean ? `${clean}${CRM_WEB_PATH}` : "";
+  if (!clean) return "";
+  const code = industryHeaders(industryCode)["x-industry-code"];
+  return `${clean}${CRM_WEB_PATH}${code ? `?industry=${code}` : ""}`;
+}
+
+// An independently configured CRM endpoint must not receive the workflow gateway's industry.
+export function crmIndustryCode(baseUrl, flowReleaseStatus) {
+  if (!baseUrl || flowReleaseStatus?.enabled === false || baseUrl !== normalizeCrmBaseUrl(flowReleaseStatus?.baseUrl)) return "";
+  return industryHeaders(flowReleaseStatus.industryCode)["x-industry-code"] || "";
 }
 
 function stripModelProxySuffix(raw) {
@@ -318,7 +327,10 @@ export function stampCrmLeads(target, receipt) {
       ...lead, crmBaseUrl, crmSyncedAt: item?.crmSyncedAt || stampedAt,
       crmTags: parseCategoryTags(crmTags),
     };
-    if (crmBaseUrl !== normalizeCrmBaseUrl(lead.crmBaseUrl) || (crmLeadId && crmLeadId !== lead.crmLeadId)) {
+    if (receipt.industryCode) next.crmIndustryCode = receipt.industryCode;
+    else delete next.crmIndustryCode;
+    if (crmBaseUrl !== normalizeCrmBaseUrl(lead.crmBaseUrl) || lead.crmIndustryCode !== next.crmIndustryCode
+        || (crmLeadId && crmLeadId !== lead.crmLeadId)) {
       delete next.crmLeadId;
       delete next.crmPendingOutcomes;
       delete next.crmLastSentAt;
@@ -345,10 +357,28 @@ function requestedIndices(selectedIndices) {
   return { requested: values.length > 0, indices };
 }
 
-export function selectValuableLeads(report, selectedIndices) {
+export function selectValuableLeads(report, selectedIndices, autoUploadTier, requireAiQualified = false) {
   const leads = leadListOf(report);
   const totalCandidates = leads.length;
   const selection = requestedIndices(selectedIndices);
+  // Bot thresholds are strict. Never fall back to watch-only leads or a positive rule score.
+  if (autoUploadTier !== undefined || requireAiQualified) {
+    const byUser = new Map();
+    let skippedIrrelevant = 0;
+    for (const index of selection.requested ? selection.indices : leads.keys()) {
+      const lead = leads[index];
+      const tier = tierOf(lead);
+      if (tier === "irrelevant") skippedIrrelevant += 1;
+      if (tier !== "high" && !(autoUploadTier === "high_medium" && tier === "medium")) continue;
+      if (lead.aiQualified === false || ((requireAiQualified || lead.aiAnalyzed) && lead.aiQualified !== true)) continue;
+      const userId = String(lead.userId ?? "").trim();
+      if (!userId || lead.crmSyncedAt) continue;
+      const existing = leads[byUser.get(userId)];
+      if (!existing || (tier === "high" && tierOf(existing) !== "high")) byUser.set(userId, index);
+    }
+    const indices = [...byUser.values()].sort((a, b) => a - b);
+    return { leads: indices.map(index => leads[index]), indices, mode: "valuable", skippedIrrelevant, totalCandidates };
+  }
   if (selection.requested) {
     const picked = [];
     const indices = [];
@@ -555,33 +585,13 @@ function responsePayload(json) {
   if (data && typeof data === "object" && !Array.isArray(data)) return { ...json, ...data };
   return json;
 }
-function normalizeCrmIdentity(json) {
-  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
-  const tenantId = String(json.tenantId ?? "").trim();
-  const userId = String(json.userId ?? "").trim();
-  const identify = String(json.identify ?? "").trim();
-  const edition = String(json.clientType ?? json.edition ?? json.clientTypeBucket ?? "").trim();
-  if (!tenantId && !userId) return null;
-  return { tenantId, userId, identify, edition };
-}
 
-/** 回读网关身份（租户/用户/个人企业），让用户能核对数据落在哪个 CRM 账号。best-effort，失败不影响上传。 */
-async function fetchCrmIdentity({ baseUrl, fetchFn }) {
-  try {
-    const init = {
-      method: "GET",
-      credentials: "include",
-      cache: "no-store",
-      redirect: "error",
-      headers: { Accept: "application/json" },
-    };
-    if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(5000);
-    const response = await fetchFn(`${baseUrl}/api/identity`, init);
-    if (!response?.ok) return null;
-    return normalizeCrmIdentity(await response.json().catch(() => null));
-  } catch {
-    return null;
-  }
+function expectedCrmScope(expected) {
+  if (typeof expected === "string") return expected.trim();
+  const fields = [expected?.tenantId, expected?.userId, expected?.identify, expected?.edition ?? expected?.clientType];
+  if (!fields.every(field => typeof field === "string" || Number.isSafeInteger(field))) return "";
+  const scope = fields.map(field => String(field).trim()).join(":");
+  return expected.scope && scope !== expected.scope ? "" : scope;
 }
 
 function textMessage(json, text, fallback) {
@@ -741,27 +751,34 @@ export async function uploadXhsLeadsToCrm({
   signal,
   deviceId,
   resolveIdentity = false,
+  expectedIdentity,
+  autoUploadTier,
+  requireAiQualified = false,
   categoryTags,
   autoTagKeywords,
 } = {}) {
   if (signal?.aborted) return aborted();
   const explicit = normalizeCrmBaseUrl(baseUrl);
-  const savedBaseUrl = explicit || await loadSavedCrmBaseUrl(storage);
+  const bound = expectedIdentity !== undefined;
+  const gateway = normalizeCrmBaseUrl(flowReleaseStatus?.baseUrl);
+  if (bound && (!gateway || flowReleaseStatus?.enabled === false || (baseUrl && explicit !== gateway))) {
+    return fail("gateway_mismatch", "请使用派单时连接的 CRM 网关。");
+  }
+  // Bot tasks can only import to the gateway that verified the workflow, never a saved custom endpoint.
+  const savedBaseUrl = bound ? gateway : explicit || await loadSavedCrmBaseUrl(storage);
   const resolved = await resolveCrmBaseUrl({ flowReleaseStatus, savedBaseUrl, settings });
   const cleanBase = resolved.baseUrl;
   if (!cleanBase) {
     return fail("missing_base_url", "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811。");
   }
-  const crmUrl = buildCrmPageUrl(cleanBase);
-  const permission = await ensureHostPermission(cleanBase, requestPermission);
-  if (!permission.ok) {
-    return fail("permission_denied", "未授予该 CRM 网关的站点访问权限。", {
-      baseUrl: cleanBase,
-      crmUrl,
-      pattern: permission.pattern,
-    });
+  let industryCode;
+  try {
+    industryCode = crmIndustryCode(cleanBase, flowReleaseStatus);
+  } catch {
+    return fail("invalid_industry", "请重新选择 Bot 所属行业。");
   }
-  const selection = selectValuableLeads(report, selectedIndices);
+  const crmUrl = buildCrmPageUrl(cleanBase, industryCode);
+  const selection = selectValuableLeads(report, selectedIndices, autoUploadTier, requireAiQualified);
   if (!selection.leads.length) {
     return fail("no_valuable_leads", "没有可上传的有价值用户。", {
       baseUrl: cleanBase,
@@ -772,13 +789,21 @@ export async function uploadXhsLeadsToCrm({
     });
   }
 
+  const permission = await ensureHostPermission(cleanBase, requestPermission);
+  if (!permission.ok) {
+    return fail("permission_denied", "未授予该 CRM 网关的站点访问权限。", {
+      baseUrl: cleanBase,
+      crmUrl,
+      pattern: permission.pattern,
+    });
+  }
   const fetchFn = fetchImpl || globalThis.fetch;
   if (typeof fetchFn !== "function") {
     return fail("network", "网络异常，无法连接 CRM。", { baseUrl: cleanBase, crmUrl });
   }
-  const identity = resolveIdentity ? await fetchCrmIdentity({ baseUrl: cleanBase, fetchFn }) : null;
+  const expected = expectedCrmScope(expectedIdentity);
   const appliedTags = resolveXhsBatchTags({ report, categoryTags, autoTagKeywords });
-  const meta = { crmUrl, baseUrl: cleanBase, ...selection, identity, appliedTags };
+  const meta = { crmUrl, baseUrl: cleanBase, industryCode, ...selection, identity: null, appliedTags };
   const resolvedDeviceId = String(deviceId || flowReleaseStatus?.deviceId || "").trim();
   const pairs = selection.leads.map((lead, index) => ({ lead, index: selection.indices[index] }));
   const batches = slicePairs(pairs, MAX_CRM_IMPORT_BATCH);
@@ -786,6 +811,21 @@ export async function uploadXhsLeadsToCrm({
 
   for (const batch of batches) {
     if (signal?.aborted) return aborted(partialReceipt(parts, meta));
+    // Check every batch. A user can switch accounts during a long import.
+    if (bound || (resolveIdentity && !parts.length)) {
+      const current = await fetchGatewayIdentity(cleanBase, fetchFn, industryCode).catch(() => null);
+      if (signal?.aborted) return aborted(partialReceipt(parts, meta));
+      if (bound && (!current || !expected || current.scope !== expected ||
+          (industryCode && current.edition !== `0-${industryCode}`))) {
+        return fail("identity_mismatch", "无法确认原派单账号或行业，已停止上传 CRM。", {
+          baseUrl: cleanBase, crmUrl, ...partialReceipt(parts, meta),
+        });
+      }
+      if (current) {
+        const { tenantId, userId, identify, edition } = current;
+        meta.identity = { tenantId, userId, identify, edition };
+      }
+    }
     const payload = buildCrmImportPayload({
       report,
       leads: batch.map(item => item.lead),
@@ -803,6 +843,7 @@ export async function uploadXhsLeadsToCrm({
         headers: {
           Accept: "application/json",
           "Content-Type": "application/json",
+          ...industryHeaders(industryCode),
         },
         body: JSON.stringify(payload),
       };
@@ -884,14 +925,7 @@ export async function uploadXhsLeadsToCrm({
     });
   }
 
-  return mergeReceipt(parts, {
-    crmUrl,
-    baseUrl: cleanBase,
-    mode: selection.mode,
-    skippedIrrelevant: selection.skippedIrrelevant,
-    identity,
-    appliedTags,
-  });
+  return mergeReceipt(parts, meta);
 }
 
 function partialReceipt(parts, meta) {
@@ -932,6 +966,7 @@ function mergeReceipt(parts, meta) {
     mode: meta.mode,
     skippedIrrelevant: meta.skippedIrrelevant,
     identity: meta.identity,
+    ...(meta.industryCode ? { industryCode: meta.industryCode } : {}),
     appliedTags: Array.isArray(meta.appliedTags) ? meta.appliedTags.slice() : [],
   };
 }

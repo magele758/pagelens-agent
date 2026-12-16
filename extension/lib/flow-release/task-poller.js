@@ -820,6 +820,22 @@ export function createFlowTaskPoller(deps = {}) {
         remotePayload: prepared.payload,
         ...(opts.signal ? { signal: opts.signal } : {}),
       };
+      // The relay path is read-only. Only the authenticated local browser can
+      // use its own gateway model or a locally saved CRM opt-in.
+      if (task.flowId === XHS_PILOT_FLOW_ID && !reportViaRelay && !activeRelay &&
+          prepared.verifiedIdentity && !prepared.degradedOffline) {
+        const { baseUrl, deviceId, accountSlot, industryCode } = config;
+        const identity = prepared.verifiedIdentity;
+        execOpts.flowReleaseStatus = { enabled: true, baseUrl, deviceId, accountSlot, industryCode, identity };
+        execOpts.confirmCrmWrite = async () => {
+          const current = await loadConfig();
+          if (!current.enabled || current.baseUrl !== baseUrl || current.deviceId !== deviceId ||
+              current.accountSlot !== accountSlot || current.industryCode !== industryCode) return false;
+          const fresh = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite: true });
+          return Boolean(fresh?.allowed && fresh.mode === "remote" && !fresh.degradedOffline &&
+            fresh.verifiedIdentity?.scope && fresh.verifiedIdentity.scope === identity.scope);
+        };
+      }
       const result = await executor(task.params, execOpts);
       return finishTaskReport(config, task, { status: "succeeded", result }, reportViaRelay);
     } catch (error) {

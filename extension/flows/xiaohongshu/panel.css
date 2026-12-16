@@ -156,3 +156,16 @@
 .xhs-stage-badge { background: var(--bg); color: var(--muted); }
 .xhs-badge[data-intent="irrelevant"] { border-style: dashed; color: var(--muted); background: var(--bg); text-decoration: line-through; }
 .xhs-lead-insight { padding-inline-start: 8px; border-inline-start: 2px solid var(--accent); color: var(--ink); }
+
+.xhs-automation {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.xhs-automation .xhs-field { flex: 1 1 130px; }
+.xhs-automation button { flex: 1 1 auto; min-height: 32px; }
+#xhs-report-criteria { white-space: pre-line; }
+#xhs-bot-settings-status:not([data-error]) { color: var(--muted); }
