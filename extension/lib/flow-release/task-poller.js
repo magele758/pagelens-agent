@@ -578,6 +578,21 @@ export function createFlowTaskPoller(deps = {}) {
     return saved && typeof saved === "object" ? { ...blankStatus(), ...saved } : blankStatus();
   }
 
+  // A one-shot alarm can be consumed just before Chrome retires the worker.
+  // A normal wake doesn't fire onStartup. Repair only a missing schedule,
+  // without dispatching work here or shortening a server-requested backoff.
+  async function restoreAlarmOnWake() {
+    const occupied = () => inPoll || busy || timer != null || isRelayAggregating();
+    if (occupied() || typeof alarms.get !== "function" || typeof alarms.create !== "function") return;
+    const previous = await getStatus();
+    if (!previous.deviceId || ["disabled", "relay_connected"].includes(previous.state)) return;
+    const config = await loadConfig();
+    if (!config.enabled || config.taskPollingEnabled !== true || config.deviceId !== previous.deviceId) return;
+    if (await alarms.get(FLOW_TASK_POLL_ALARM) || occupied()) return;
+    const remaining = (Number(previous.nextPollAt) || 0) - now();
+    await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, remaining / 60_000) });
+  }
+
   async function schedule(baseMs, jitterOptions = {}) {
     clearArmedTimer();
     const delay = computeJitteredDelay(baseMs, { random, ...jitterOptions });
@@ -1132,6 +1147,7 @@ export function createFlowTaskPoller(deps = {}) {
 
   const poller = {
     kick,
+    restoreAlarmOnWake,
     poll,
     pollNow,
     onAlarm,

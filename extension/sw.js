@@ -68,6 +68,7 @@ restoreDailyOperations().catch(() => {});
 restoreHosted().catch(() => {});
 syncAgentInboxAlarm().catch(() => {});
 relayClient.kick().catch(() => {});
+flowTasks.restoreAlarmOnWake().catch(() => {});
 // Kick once shortly after SW starts so agents do not wait a full alarm period (no-op when disabled).
 setTimeout(() => {
   pollAgentInboxOnce().catch(() => {});

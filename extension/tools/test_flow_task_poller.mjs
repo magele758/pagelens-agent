@@ -53,6 +53,7 @@ async function createHarness(overrides = {}) {
   const calls = [];
   const timers = [];
   const alarmLog = [];
+  const alarms = new Map();
   let seq = 1;
   const clock = { now: overrides.nowStart ?? 1_700_000_000_000 };
   const navigator = {
@@ -82,8 +83,18 @@ async function createHarness(overrides = {}) {
       if (row) row.armed = false;
     },
     alarms: {
-      async create(name, info) { alarmLog.push({ op: "create", name, info: { ...info } }); },
-      async clear(name) { alarmLog.push({ op: "clear", name }); },
+      async get(name) {
+        alarmLog.push({ op: "get", name });
+        return alarms.get(name);
+      },
+      async create(name, info) {
+        alarms.set(name, { name, ...info });
+        alarmLog.push({ op: "create", name, info: { ...info } });
+      },
+      async clear(name) {
+        alarmLog.push({ op: "clear", name });
+        return alarms.delete(name);
+      },
     },
     runtime: {
       id: "ext-test",
@@ -105,6 +116,7 @@ async function createHarness(overrides = {}) {
     calls,
     timers,
     alarmLog,
+    alarms,
     clock,
     navigator,
     poller,
@@ -411,6 +423,84 @@ test("long delays use only an alarm; the active window keeps one timer and a 1-m
   const jitterDelay = computeJitteredDelay(120_000, { random: () => 0 });
   assert.equal(jittered.armed().length, 0);
   assert.equal(jittered.lastAlarm().info.delayInMinutes, Math.max(1, jitterDelay / 60_000));
+});
+
+test("worker wake restores only a missing direct alarm, respecting backoff without polling", async () => {
+  for (const [state, remainingMs, delayInMinutes] of [
+    ["idle", -90_000, 1],
+    ["polling", 15_000, 1],
+    ["running", 0, 1],
+    ["backoff", 150_000, 2.5],
+    ["auth_required", 270_000, 4.5],
+  ]) {
+    const h = await createHarness();
+    await seed(h);
+    await h.local.set(FLOW_TASK_STORAGE_KEYS.status, {
+      state, deviceId: SAVED.deviceId, nextPollAt: h.clock.now + remainingMs,
+    });
+    await h.poller.restoreAlarmOnWake();
+    assert.deepEqual(h.alarmLog[0], { op: "get", name: FLOW_TASK_POLL_ALARM });
+    assert.deepEqual(h.lastAlarm(), { op: "create", name: FLOW_TASK_POLL_ALARM, info: { delayInMinutes } }, state);
+    // A second worker finds the original alarm and must not reset its deadline.
+    const next = await createHarness({ storage: h.local });
+    next.alarms.set(FLOW_TASK_POLL_ALARM, h.alarms.get(FLOW_TASK_POLL_ALARM));
+    await next.poller.restoreAlarmOnWake();
+    assert.deepEqual(next.alarmLog, [{ op: "get", name: FLOW_TASK_POLL_ALARM }]);
+    assert.equal(h.calls.length + next.calls.length, 0);
+    assert.equal(h.armed().length + next.armed().length, 0);
+  }
+});
+
+test("worker wake does not start polling for a new, disabled, mismatched or relay-owned device", async () => {
+  const direct = { deviceId: SAVED.deviceId, state: "idle" };
+  for (const { status, config, relay, packagedDefaults = PACKAGED } of [
+    {},
+    { status: { ...direct, deviceId: "pl-other-device" } },
+    { status: { ...direct, state: "disabled" } },
+    { status: { ...direct, state: "relay_connected" } },
+    { status: direct, config: { taskPollingEnabled: false } },
+    { status: direct, packagedDefaults: { enabled: false } },
+    { status: direct, relay: true },
+  ]) {
+    const h = await createHarness({ packagedDefaults });
+    await seed(h, config);
+    if (status) await h.local.set(FLOW_TASK_STORAGE_KEYS.status, status);
+    if (relay) h.poller.attachRelayClient({ isAggregating: () => true });
+    await h.poller.restoreAlarmOnWake();
+    assert.equal(h.lastAlarm(), undefined);
+    assert.equal(h.armed().length, 0);
+    assert.equal(h.calls.length, 0);
+  }
+});
+
+test("worker wake leaves active polling, timers and busy executors alone", async () => {
+  const h = await createHarness({
+    async onFetch() {
+      await h.poller.restoreAlarmOnWake();
+      assert.equal(h.lastAlarm(), undefined, "poll already in flight");
+      return jsonResponse({ nextPollAfterMs: 15_000 });
+    },
+  });
+  await seed(h);
+  await h.poller.poll();
+  assert.equal(h.armed().length, 1);
+  h.alarms.delete(FLOW_TASK_POLL_ALARM);
+  await h.poller.restoreAlarmOnWake();
+  assert.equal(h.alarms.size, 0, "short timer is still active");
+  assert.equal(h.calls.length, 1);
+
+  const busy = await createHarness({
+    bridgeExecutor: {
+      async execute() {
+        await busy.poller.restoreAlarmOnWake();
+        return { ok: true, result: {} };
+      },
+    },
+  });
+  await seed(busy);
+  await busy.poller.executeDispatchedTask({ taskId: "task-1", flowId: "bridge", capabilityKind: "bridge" });
+  assert.equal(busy.lastAlarm(), undefined);
+  assert.equal(busy.calls.length, 0);
 });
 
 test("429 honors Retry-After with a 60s floor, and 401/403 back off for five minutes", async () => {
@@ -758,6 +848,7 @@ test("config changes stop a pending active timer, and the service worker wires t
   assert.match(source, /pl\.flowTasks\.pollNow/);
   assert.match(source, /pl\.flowTasks\.configChanged/);
   assert.match(source, /flowTasks\.onAlarm\(alarm\)/);
+  assert.match(source, /flowTasks\.restoreAlarmOnWake\(\)/);
 });
 
 test("reportTask clamps oversized errorCode and errorMessage and uses null error fields on success", async () => {
