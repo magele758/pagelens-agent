@@ -567,10 +567,11 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
   assert.deepEqual(swapCall.target, { tabId: 41 });
   assert.equal(swapCall.args[0].expectedUrl, PUBLIC);
 
-  // 5) extractPageSnapshot checks expectedOrigin and expectedUrl BEFORE reading any DOM properties.
+  // 5) extractPageSnapshot checks expectedOrigin, expectedUrl, and maxDocumentTimeOrigin BEFORE reading any DOM properties.
   for (const [label, actualUrl, spec, expectedFlag] of [
     ["cross-origin swap", "https://other.example/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "originMismatch"],
     ["same-origin path swap", "https://example.com/private/secret", { expectedOrigin: "https://example.com", expectedUrl: PUBLIC }, "urlMismatch"],
+    ["same-URL document reload", PUBLIC, { expectedOrigin: "https://example.com", expectedUrl: PUBLIC, maxDocumentTimeOrigin: 1 }, "documentReloaded"],
   ]) {
     const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>sensitive</p></body>", { url: actualUrl });
     const prev = { document: globalThis.document, location: globalThis.location };
@@ -594,4 +595,44 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
       dom.window.close();
     }
   }
+
+  // 6) Interactive mode without permissions.contains fails closed instead of assuming granted.
+  const noContains = collectorDeps(t);
+  let opened = 0;
+  noContains.tabs.create = async () => {
+    opened += 1;
+    return { id: 99, status: "complete", url: PUBLIC };
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+      ...noContains.opts,
+      headless: false,
+      permissions: { async request() { return false; } },
+    }),
+    err => err?.code === "permission_denied" || err?.code === "missing_permission",
+  );
+  assert.equal(opened, 0);
+
+  // 7) Cancellation during webNavigation.getFrame aborts BEFORE scripting.executeScript runs.
+  const abortedDuringFrame = collectorDeps(t);
+  const ctrl = new AbortController();
+  let abortedInjected = 0;
+  abortedDuringFrame.scripting.executeScript = async () => {
+    abortedInjected += 1;
+    return [{ result: { title: "should-not-run", finalUrl: PUBLIC, data: "leak" } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, {
+      ...abortedDuringFrame.opts,
+      signal: ctrl.signal,
+      webNavigation: {
+        async getFrame() {
+          ctrl.abort();
+          return { url: PUBLIC, documentId: "doc-aborted" };
+        },
+      },
+    }),
+    err => err?.code === "aborted",
+  );
+  assert.equal(abortedInjected, 0);
 });

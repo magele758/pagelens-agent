@@ -474,11 +474,27 @@ export function createFlowTaskPoller(deps = {}) {
   function createRelayFlowReleaseClient(relay, relayScope, relayBaseUrl, getRelayScope = null) {
     if (deps.flowReleaseClient) return deps.flowReleaseClient;
     if (!relay || typeof relay.fetchUpstreamOperation !== "function") return flowReleaseClient;
-    let verifiedResponseIdentity = null;
-    const readCurrentIdentity = () => {
-      if (verifiedResponseIdentity) return verifiedResponseIdentity;
+    const identityKeyOf = (id) => (id ? JSON.stringify([id.tenantId, id.userId, id.identify, id.edition]) : "");
+    const readLiveIdentity = () => {
       const liveScope = typeof getRelayScope === "function" ? getRelayScope() : null;
       return formatRelayScopeIdentity(liveScope ?? relayScope);
+    };
+    const initialIdentity = readLiveIdentity();
+    let observedMismatchIdentity = null;
+    let identityMissing = false;
+    const noteMismatch = (responseIdentity, liveIdentity) => {
+      if (responseIdentity && identityKeyOf(responseIdentity) !== identityKeyOf(initialIdentity)) {
+        observedMismatchIdentity = responseIdentity;
+      } else if (liveIdentity && identityKeyOf(liveIdentity) !== identityKeyOf(initialIdentity)) {
+        observedMismatchIdentity = liveIdentity;
+      } else {
+        identityMissing = true;
+      }
+    };
+    const readCurrentIdentity = () => {
+      if (identityMissing) return null;
+      if (observedMismatchIdentity) return observedMismatchIdentity;
+      return readLiveIdentity();
     };
     const fallbackBase = String(relayBaseUrl || "").trim().replace(/\/+$/, "");
 
@@ -508,11 +524,46 @@ export function createFlowTaskPoller(deps = {}) {
               body = {};
             }
           }
-          const res = await relay.fetchUpstreamOperation(match[1], body);
+          const operation = match[1];
+          const res = await relay.fetchUpstreamOperation(operation, body);
+          const status = Number(res?.status) || 502;
           const responseIdentity = formatRelayScopeIdentity(res?.verifiedScope);
-          if (responseIdentity) verifiedResponseIdentity = responseIdentity;
+          const liveNow = readLiveIdentity();
+          const expectedNow = readCurrentIdentity();
+          if (status >= 200 && status < 300) {
+            if (!responseIdentity) {
+              identityMissing = true;
+              if (operation === "keys") {
+                return new Response(JSON.stringify({ ok: false, code: "identity_unavailable" }), {
+                  status: 403,
+                  headers: { "Content-Type": "application/json" },
+                });
+              }
+            } else if (
+              !expectedNow ||
+              !liveNow ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(expectedNow) ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(liveNow) ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(initialIdentity)
+            ) {
+              noteMismatch(responseIdentity, liveNow);
+              if (operation === "keys") {
+                return new Response(JSON.stringify({ ok: false, code: "identity_changed" }), {
+                  status: 403,
+                  headers: { "Content-Type": "application/json" },
+                });
+              }
+            }
+          } else if (
+            responseIdentity &&
+            (!expectedNow ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(expectedNow) ||
+              identityKeyOf(responseIdentity) !== identityKeyOf(initialIdentity))
+          ) {
+            noteMismatch(responseIdentity, liveNow);
+          }
           return new Response(JSON.stringify(res?.body ?? {}), {
-            status: Number(res?.status) || 502,
+            status,
             headers: { "Content-Type": "application/json" },
           });
         }

@@ -255,16 +255,18 @@ assert(/未能抽取/.test(errCtx), "pdf error in context");
   });
   assert(followedBytes.byteLength === fixture.byteLength && followCalls.length === 1, "authorized redirect succeeds in one follow fetch");
 
-  // 2) Real Chrome opaqueredirect (no Location header) after follow fails reports PERMISSION_REQUIRED pointing at redirect target, not source.
+  // 2) Real Chrome opaqueredirect (no Location header) after follow fails reports REDIRECT_FETCH_FAILED (not falsely PERMISSION_REQUIRED).
   let opaqueErr = null;
   const redirectPerms = {
     async contains(query) {
       return query.origins?.[0] === "https://arxiv.org/*";
     },
   };
+  const probeMethods = [];
   try {
     await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (_target, init) => {
       if (init?.redirect === "manual") {
+        probeMethods.push(init?.method || "GET");
         return {
           ok: false,
           status: 0,
@@ -277,10 +279,11 @@ assert(/未能抽取/.test(errCtx), "pdf error in context");
   } catch (err) {
     opaqueErr = err;
   }
-  assert(opaqueErr?.code === "PERMISSION_REQUIRED", "opaqueredirect after follow failure returns PERMISSION_REQUIRED");
-  assert(/重定向目标站点/.test(opaqueErr?.message || ""), "opaqueredirect message identifies redirect target");
+  assert(opaqueErr?.code === "REDIRECT_FETCH_FAILED", "opaqueredirect reports REDIRECT_FETCH_FAILED instead of guessing PERMISSION_REQUIRED");
+  assert(opaqueErr?.code !== "PERMISSION_REQUIRED", "opaqueredirect must not misclassify authorized redirect network errors as PERMISSION_REQUIRED");
+  assert(probeMethods.length === 1 && probeMethods[0] === "GET", "manual probe uses GET directly without HEAD divergence");
 
-  // 3) Readable 302 Location probe names the unauthorized redirected host.
+  // 3) Readable 302 Location probe names the unauthorized redirected host; authorized redirect preserves network error.
   let redirectErr = null;
   try {
     await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (_target, init) => {
@@ -299,7 +302,45 @@ assert(/未能抽取/.test(errCtx), "pdf error in context");
   assert(redirectErr?.code === "PERMISSION_REQUIRED", "redirect to unauthorized host returns PERMISSION_REQUIRED");
   assert(/cdn\.unauth\.example/.test(redirectErr?.message || ""), "error names the redirected host");
 
-  // 4) Genuine network error on an authorized non-redirecting host preserves the original error.
+  let authorizedRedirectNetErr = null;
+  try {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (_target, init) => {
+      if (init?.redirect === "manual") {
+        return {
+          ok: false,
+          status: 302,
+          headers: { get: (k) => (String(k).toLowerCase() === "location" ? "https://arxiv.org/pdf/2512.24601.pdf" : null) },
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    }, undefined, redirectPerms);
+  } catch (err) {
+    authorizedRedirectNetErr = err;
+  }
+  assert(
+    authorizedRedirectNetErr?.code !== "PERMISSION_REQUIRED" && /Failed to fetch/.test(authorizedRedirectNetErr?.message || ""),
+    "network error after authorized same-origin redirect is preserved",
+  );
+
+  // 4) If source permissions.contains throws, do not probe manual redirects and preserve the original error.
+  let containsThrowCalls = 0;
+  let containsThrowErr = null;
+  try {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async () => {
+      containsThrowCalls += 1;
+      throw new TypeError("Failed to fetch");
+    }, undefined, {
+      async contains() {
+        throw new Error("permissions query unavailable");
+      },
+    });
+  } catch (err) {
+    containsThrowErr = err;
+  }
+  assert(containsThrowCalls === 1, "throwing permissions.contains must not trigger manual redirect probe");
+  assert(containsThrowErr?.code !== "PERMISSION_REQUIRED", "throwing permissions.contains preserves original error");
+
+  // 5) Genuine network error on an authorized non-redirecting host preserves the original error.
   let netErr = null;
   try {
     await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async () => {

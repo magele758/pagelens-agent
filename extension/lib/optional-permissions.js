@@ -136,16 +136,15 @@ export async function requireOptionalFeature(permission, deps = {}) {
   return result.message || "未授予权限。";
 }
 
+function isHttpLikeUrl(raw) {
+  return /^https?:/iu.test(String(raw || "").trim());
+}
+
 export async function requireHostUrl(url, deps = {}) {
   const originPattern = originPatternFromUrl(url);
   if (!originPattern) {
-    try {
-      const parsed = new URL(String(url || ""));
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-        return "目标站点地址无效，无法校验站点权限。";
-      }
-    } catch {
-      // Non-URL / empty values do not require host permission checks.
+    if (isHttpLikeUrl(url)) {
+      return "目标站点地址无效，无法校验站点权限。";
     }
     return "";
   }
@@ -349,15 +348,11 @@ function prepare(opts) {
   }
   const originPattern = opts.originPattern || (opts.url ? originPatternFromUrl(opts.url) : "");
   if (!permission && !originPattern) {
-    if (opts.url) {
-      try {
-        const parsed = new URL(String(opts.url));
-        if (parsed.protocol === "http:" || parsed.protocol === "https:") {
-          return { immediate: true, result: { granted: false, message: "目标站点地址无效，无法校验站点权限。" } };
-        }
-      } catch {
-        // Non-URL values do not require host permission checks.
-      }
+    if (opts.url && isHttpLikeUrl(opts.url)) {
+      return {
+        immediate: true,
+        result: { granted: false, invalidOrigin: true, message: "目标站点地址无效，无法校验站点权限。" },
+      };
     }
     return { immediate: true, result: { granted: true, skipped: true, reason: "" } };
   }
@@ -416,21 +411,22 @@ async function runAccess(prepared, opts) {
   const api = opts.permissionsApi !== undefined ? opts.permissionsApi : globalThis.chrome?.permissions;
   if (!api) {
     if (opts.strict === true) {
-      return { granted: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
+      return { granted: false, apiIncomplete: true, reason: prepared.reason, message: denialMessage(prepared.reason) };
     }
     return { granted: true, skipped: true, reason: prepared.reason };
   }
   if (typeof api.contains !== "function") {
-    return { granted: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
+    return { granted: false, apiIncomplete: true, reason: prepared.reason, message: denialMessage(prepared.reason) };
   }
+  const hasRequest = typeof api.request === "function";
   watchRevokes(api);
-  if (prepared.cacheable && grantedKeys.has(prepared.key)) {
+  if (hasRequest && prepared.cacheable && grantedKeys.has(prepared.key)) {
     return { granted: true, already: true, reason: prepared.reason };
   }
   // The native request must start in the original control's click handler.
   // Chrome resolves an existing grant without prompting again.
-  if (opts.userGesture && opts.interactive !== false && !opts.prompt && !prompterOverride &&
-      typeof api.request === "function" && prepared.query.origins?.[0] !== "file://*/*") {
+  if (hasRequest && opts.userGesture && opts.interactive !== false && !opts.prompt && !prompterOverride &&
+      prepared.query.origins?.[0] !== "file://*/*") {
     try {
       if (await api.request(prepared.query)) {
         if (prepared.cacheable) grantedKeys.add(prepared.key);
@@ -446,9 +442,12 @@ async function runAccess(prepared, opts) {
     }
   }
   if (await containsPermission(api, prepared.query)) {
-    if (prepared.cacheable) grantedKeys.add(prepared.key);
+    if (hasRequest && prepared.cacheable) grantedKeys.add(prepared.key);
     deniedKeys.delete(prepared.key);
     return { granted: true, already: true, reason: prepared.reason };
+  }
+  if (!hasRequest) {
+    return { granted: false, apiIncomplete: true, reason: prepared.reason, message: denialMessage(prepared.reason) };
   }
   if (opts.interactive === false) {
     return { granted: false, already: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
@@ -468,9 +467,6 @@ async function runAccess(prepared, opts) {
     } catch {
       // Older or restricted browser configurations use the existing side panel prompt.
     }
-  }
-  if (typeof api.request !== "function") {
-    return { granted: false, reason: prepared.reason, message: denialMessage(prepared.reason) };
   }
 
   let didRequest = false;

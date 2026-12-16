@@ -971,6 +971,97 @@ test("machine-route 401 and -702 fall back through the leader proxy across an in
   }
 });
 
+test("active relay_token rotates to the new edition when Leader switches industry and isolates Flow cache", async (t) => {
+  const signedRelease = await createSignedRelease();
+  const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "token-edition-rotate");
+  const storageA = createMemoryStorage();
+  const storageB = createMemoryStorage();
+  const leaderA = createLeader({ daemon, baseUrl, scope: SCOPE_A, storage: storageA });
+  const followerB = createFollower({
+    daemon,
+    storage: storageB,
+    executor: async (params, opts) => ({
+      collectedFrom: params.url,
+      verifiedSelector: opts.remotePayload.selectors.title,
+    }),
+  });
+  try {
+    leaderA.storage = storageA;
+    leaderA.spki = signedRelease.spki;
+    leaderA.expectMode = "relay_token";
+    await bootLeader(leaderA, baseUrl, SCOPE_A, "pl-e2e-token-leader", "Token Leader", { industryCode: "6" });
+    await storageB.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: false,
+      deviceName: "AdsPower Token Follower",
+      accountSlot: "slot-token-rotate",
+      industryCode: "6",
+      trustedPublicKeys: { "alpha-key": signedRelease.spki },
+    });
+    const code = await leaderA.client.requestPairCode();
+    assert.equal(code.ok, true);
+    const paired = await followerB.client.pair({ code: code.code, port: daemon.port });
+    assert.equal(paired.ok, true);
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      return status.connected && status.mode === "relay_token" && status.scope?.edition === SCOPE_A.edition
+        ? status
+        : null;
+    }, "follower B initial relay_token on edition 0-6");
+    const issuesBeforeSwitch = cloud.calls.filter(call => call.path === "/api/pagelens/relays/issue").length;
+    assert.equal(issuesBeforeSwitch, 1);
+
+    // Switch Leader to industry 88 while a valid 0-6 relay_token is active.
+    const savedLeader = await storageA.get(FLOW_RELEASE_STORAGE_KEYS.config);
+    await storageA.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...savedLeader, industryCode: "88" });
+    await leaderA.client.onConfigChanged();
+
+    // Daemon MUST rotate out of the stale 0-6 token, mint a fresh 0-88 token, reopen SSE, and broadcast edition 0-88.
+    await waitFor(async () => {
+      const status = await followerB.client.getStatus();
+      const issuesAfter = cloud.calls.filter(call => call.path === "/api/pagelens/relays/issue" && call.edition === SCOPE_A_OTHER_EDITION.edition).length;
+      const streamAfter = cloud.calls.filter(call => call.path === "/api/pagelens/relays/stream" && call.edition === SCOPE_A_OTHER_EDITION.edition).length;
+      return status.connected && status.mode === "relay_token"
+        && status.scope?.edition === SCOPE_A_OTHER_EDITION.edition && issuesAfter >= 1 && streamAfter >= 1 && cloud.hasStream(SCOPE_A)
+        ? status
+        : null;
+    }, "relay_token rotated to edition 0-88");
+    await waitForIdlePoll(cloud, SCOPE_A, paired.deviceId);
+
+    // Dispatch a signed Flow task in relay_token mode via the rotated 0-88 SSE stream; verify cache has zero 0-6 entries.
+    cloud.enqueue(SCOPE_A, {
+      taskId: "plt_e2e_token_rotate_flow",
+      flowId: "web-page-collector",
+      leaseToken: "lease_e2e_token_rotate_flow",
+      capabilityKind: "flow",
+      targetDeviceId: paired.deviceId,
+      params: { url: "https://example.com/token-rotated" },
+    });
+    assert.equal(cloud.wake(SCOPE_A, { targetDeviceId: paired.deviceId }), true);
+    const flowReport = await waitFor(
+      () => cloud.reports.find(entry => entry.taskId === "plt_e2e_token_rotate_flow") || null,
+      "relay_token rotated flow report",
+    );
+    assert.equal(flowReport.status, "succeeded");
+    assert.equal(flowReport.relayFrame, true);
+    assert.equal(
+      cloud.calls.some(call => call.path === "/api/pagelens/relays/flows/resolve"
+        && call.edition === SCOPE_A_OTHER_EDITION.edition),
+      true,
+    );
+    const decisionStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.decisions);
+    const decisionKeys = Object.keys(decisionStore?.byFlow || {});
+    const cacheStore = await storageB.get(FLOW_RELEASE_STORAGE_KEYS.cache);
+    const cacheKeys = Object.keys(cacheStore?.latest || {});
+    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true);
+    assert.equal(decisionKeys.some(k => k.includes(SCOPE_A.edition)), false);
+    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A_OTHER_EDITION.edition)), true);
+    assert.equal(cacheKeys.some(k => k.includes(SCOPE_A.edition)), false);
+  } finally {
+    await stopBrowser(followerB);
+    await stopBrowser(leaderA);
+  }
+});
+
 test("401 relay_unauthorized permanently revokes scope without leader_proxy fallback and smoothly resumes Leader direct polling", async (t) => {
   const signedRelease = await createSignedRelease();
   const { cloud, baseUrl, daemon } = await startRelayFixture(t, signedRelease, "revoke");

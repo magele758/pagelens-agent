@@ -884,6 +884,7 @@ test("dynamic remote flow registry, Ed25519 verification preservation, and smoot
         if (op === "resolve") {
           return {
             status: 200,
+            verifiedScope: SCOPE_A,
             body: {
               ok: true,
               serverTime: new Date().toISOString(),
@@ -902,6 +903,7 @@ test("dynamic remote flow registry, Ed25519 verification preservation, and smoot
         if (op === "payload") {
           return {
             status: 200,
+            verifiedScope: SCOPE_A,
             body: {
               ok: true,
               serverTime: new Date().toISOString(),
@@ -2194,6 +2196,7 @@ test("follower verify_fail never posts /api/pagelens/flows/report with own cooki
       type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
       requestId: resolveReq.requestId,
       status: 200,
+      verifiedScope: SCOPE_A,
       body: {
         ok: true,
         serverTime: new Date().toISOString(),
@@ -2214,6 +2217,7 @@ test("follower verify_fail never posts /api/pagelens/flows/report with own cooki
       type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
       requestId: payloadReq.requestId,
       status: 200,
+      verifiedScope: SCOPE_A,
       body: {
         ok: true,
         serverTime: new Date().toISOString(),
@@ -2414,8 +2418,8 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
   const poller = createFlowTaskPoller({
     storage,
     fetchImpl: async () => assert.fail("must not direct-fetch during relay execution"),
-    resolveFlowExecutor: () => async () => assert.fail("mismatched edition must never execute flow"),
-    resolveFlowEntry: () => ({ id: "web-page-collector", sideEffect: "read" }),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: { "web-page-collector": async () => assert.fail("mismatched edition must never execute flow") },
   });
   const relayStub = {
     async fetchUpstreamOperation(operation) {
@@ -2444,6 +2448,132 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
   assert.equal(outcome.errorCode, "identity_changed");
   assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.decisions), undefined);
   assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.cache), undefined);
+
+  // Missing verifiedScope on a 200 resolve response MUST fail closed with identity_unavailable.
+  const missingScopeOutcome = await poller.executeDispatchedTask(
+    { taskId: "t-missing-scope", flowId: "web-page-collector", leaseToken: "lease-2", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation() {
+          return {
+            status: 200,
+            body: {
+              ok: true,
+              flows: [{ flow_id: "web-page-collector", decision: "allow", release: { content_sha256: "b".repeat(64) } }],
+            },
+          };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => SCOPE_INDUSTRY_6,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(missingScopeOutcome.status, "failed");
+  assert.equal(missingScopeOutcome.errorCode, "identity_unavailable");
+
+  // If resolve matches 0-6, then STATUS_UPDATE switches live scope to 0-88 before payload fails with 503 (no verifiedScope),
+  // offline degradation MUST fail closed with identity_changed instead of serving stale 0-6 cache.
+  const offlineStorage = createMemoryStorage();
+  const signed = await createSignedRelease("web-page-collector");
+  await offlineStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: false,
+    baseUrl: GATEWAY,
+    deviceId: "pl-offline-guard-01",
+    accountSlot: "slot-offline-guard",
+    trustedPublicKeys: { "alpha-key": signed.spki },
+  });
+  let liveScope = SCOPE_INDUSTRY_6;
+  let executorCalls = 0;
+  const offlinePoller = createFlowTaskPoller({
+    storage: offlineStorage,
+    fetchImpl: async () => assert.fail("must not direct-fetch"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: {
+      "web-page-collector": async () => {
+        executorCalls += 1;
+        return { ok: true };
+      },
+    },
+  });
+  // First seed the 0-6 offline cache cleanly.
+  const seeded = await offlinePoller.executeDispatchedTask(
+    { taskId: "t-seed-06", flowId: "web-page-collector", leaseToken: "lease-seed", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  release: signed.envelope,
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          return {
+            status: 200,
+            verifiedScope: SCOPE_INDUSTRY_6,
+            body: { ok: true, serverTime: new Date().toISOString(), payload: signed.payload, release: signed.envelope },
+          };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => liveScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(seeded.status, "succeeded");
+  assert.equal(executorCalls, 1);
+
+  // Now resolve matches 0-6, STATUS_UPDATE switches liveScope to 0-88, and payload fails with 503 (no verifiedScope).
+  const blockedOffline = await offlinePoller.executeDispatchedTask(
+    { taskId: "t-stale-offline", flowId: "web-page-collector", leaseToken: "lease-offline", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  unchanged: false,
+                  release: signed.envelope,
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          // STATUS_UPDATE switches edition to 0-88 before payload fails.
+          liveScope = SCOPE_INDUSTRY_88;
+          return { status: 503, body: { ok: false, code: "leader_unavailable" } };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => liveScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(blockedOffline.status, "failed");
+  assert.equal(blockedOffline.errorCode, "identity_changed");
+  assert.equal(executorCalls, 1, "stale 0-6 offline cache must NOT execute after STATUS_UPDATE switched edition");
 
   // Leader proxy also rejects mid-POST edition switches on the same request.
   let checks = 0;

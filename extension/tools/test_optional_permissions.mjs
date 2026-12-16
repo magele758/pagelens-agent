@@ -426,6 +426,12 @@ function fakeApi(contains) {
     assert.equal(originPatternFromUrl("https://foo*.example.com/api"), null);
     assert.equal(originPatternFromUrl("http://intranet/api"), "http://intranet/*");
     assert.notEqual(await requireHostUrl("https://*.example.com/api", { interactive: false }), "");
+    for (const malformed of ["https://bad:port/x", "http://", "https://[broken"]) {
+      assert.notEqual(await requireHostUrl(malformed, { interactive: false }), "", `requireHostUrl rejects ${malformed}`);
+      const access = await ensureOptionalAccess({ url: malformed, interactive: false });
+      assert.equal(access.granted, false, `ensureOptionalAccess rejects ${malformed}`);
+      assert.equal(access.skipped, undefined);
+    }
   } finally {
     delete globalThis.chrome;
     resetPermissionPrompter();
@@ -433,15 +439,20 @@ function fakeApi(contains) {
 }
 
 {
-  // Partial permissions API (missing contains or missing request) must fail closed before executeScript.
-  for (const [label, permissions] of [
-    ["missing contains", { async request() { return false; } }],
-    ["missing request with tabs withheld", { async contains(query) { return Boolean(query.permissions?.includes("tabs")); } }],
+  // Partial permissions API (missing contains, or missing request when contains returns false / throws)
+  // and malformed HTTP(S) URLs MUST fail closed before executeScript and NEVER fall back to activeTab.
+  for (const [label, tabUrl, permissions, expectedError] of [
+    ["missing contains", "https://x.test/a", { async request() { return false; } }, { code: "PAGE_ACCESS_DENIED" }],
+    ["missing request with tabs withheld", "https://x.test/a", { async contains(query) { return Boolean(query.permissions?.includes("tabs")); } }, { code: "PAGE_ACCESS_DENIED" }],
+    ["missing request with activeTab-like false contains", "https://x.test/a", { async contains() { return false; } }, { code: "PAGE_ACCESS_DENIED" }],
+    ["missing request with contains throwing", "https://x.test/a", { async contains() { throw new Error("boom"); } }, { code: "PAGE_ACCESS_DENIED" }],
+    ["malformed https URL on active tab", "https://bad:port/x", { async contains() { return false; }, async request() { return false; } }, /受限页/],
+    ["wildcard host URL on active tab", "https://*.example.com/api", { async contains() { return false; }, async request() { return false; } }, { code: "PAGE_ACCESS_DENIED" }],
   ]) {
     let scripts = 0;
     globalThis.chrome = {
       permissions,
-      tabs: { get: async () => ({ id: 241, active: true, url: "https://x.test/a" }) },
+      tabs: { get: async () => ({ id: 241, active: true, url: tabUrl }) },
       scripting: {
         async executeScript() {
           scripts += 1;
@@ -450,7 +461,7 @@ function fakeApi(contains) {
       },
     };
     try {
-      await assert.rejects(inject(241, () => "x", [], { interactive: false }), { code: "PAGE_ACCESS_DENIED" }, label);
+      await assert.rejects(inject(241, () => "x", [], { interactive: false }), expectedError, label);
       assert.equal(scripts, 0, `${label} must fail closed before executeScript`);
     } finally {
       delete globalThis.chrome;

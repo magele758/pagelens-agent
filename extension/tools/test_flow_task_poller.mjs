@@ -1099,6 +1099,8 @@ test("relay mode isolates Follower verify_fail telemetry and never calls browser
   const runs = [];
   let activeEnvelope = tamperedEnvelope;
 
+  const leaderScope = { tenantId: "leader-company", userId: "1001", identify: "1", edition: "0" };
+
   const relayClient = {
     isActiveAndConnected: () => true,
     isAggregating: () => true,
@@ -1107,6 +1109,7 @@ test("relay mode isolates Follower verify_fail telemetry and never calls browser
       if (operation === "resolve") {
         return {
           status: 200,
+          verifiedScope: leaderScope,
           body: {
             ok: true,
             serverTime: new Date().toISOString(),
@@ -1125,6 +1128,7 @@ test("relay mode isolates Follower verify_fail telemetry and never calls browser
       if (operation === "payload") {
         return {
           status: 200,
+          verifiedScope: leaderScope,
           body: {
             ok: true,
             serverTime: new Date().toISOString(),
@@ -1179,8 +1183,6 @@ test("relay mode isolates Follower verify_fail telemetry and never calls browser
   });
   poller.attachRelayClient(relayClient);
   await local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...SAVED });
-
-  const leaderScope = { tenantId: "leader-company", userId: "1001", identify: "1", edition: "0" };
 
   // 1. Tampered Ed25519 signature via Relay: fails verification, skips executor, zero browser fetch calls
   const failed = await poller.executeDispatchedTask(

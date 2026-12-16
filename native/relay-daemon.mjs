@@ -1036,11 +1036,30 @@ class RelayDaemon {
     candidates.sort((a, b) => Number(DESKTOP_VENDORS.has(b.device.browserVendor))
       - Number(DESKTOP_VENDORS.has(a.device.browserVendor)) || a.connectedAt - b.connectedAt);
     const previous = state.leader;
+    const previousMode = state.mode;
     state.leader = candidates[0];
+    // If the active Leader has verified a different edition than the cached relay_token,
+    // rotate out of the stale token so STATUS_UPDATE, SSE, and direct upstream follow the new edition.
+    if (state.token && state.tokenScope && state.leader?.verifiedScope &&
+        state.leader.verifiedScope.edition !== state.tokenScope.edition) {
+      state.stream?.abort();
+      state.stream = null;
+      state.nextStream = 0;
+      state.token = null;
+      state.tokenScope = null;
+      state.expiresAt = 0;
+      if (state.mode === "relay_token") {
+        state.nextMint = 0;
+        state.mode = "waiting";
+      } else {
+        state.nextMint = Math.max(state.nextMint, this.now() + 60_000);
+      }
+    }
+    const modeChanged = state.mode !== previousMode;
     const nextScope = this.activeScopeOf(state);
     const scopeChanged = Boolean(nextScope && state.scope.edition !== nextScope.edition);
     if (scopeChanged) state.scope = nextScope;
-    if (previous !== state.leader || scopeChanged) {
+    if (previous !== state.leader || scopeChanged || modeChanged) {
       if (previous !== state.leader && previous && state.minting?.leader === previous) {
         for (const request of this.requests.values()) {
           if (request.session === previous && request.state === state && request.type === MSG.AUTH_RELAY_TOKEN_GRANTED) {
@@ -1051,7 +1070,7 @@ class RelayDaemon {
       }
       if (previous !== state.leader && state.leader && !state.token) state.nextMint = 0;
       this.broadcastStatus(state);
-      if (previous !== state.leader && state.mode !== "relay_token") {
+      if ((previous !== state.leader || modeChanged) && state.mode !== "relay_token") {
         for (const session of state.members) this.queuePoll(session);
       }
     }

@@ -247,7 +247,9 @@ function denyPageAccess(message) {
 }
 
 async function hasTabsPermission() {
-  if (typeof chrome.permissions?.contains !== "function") return true;
+  if (typeof chrome.permissions?.contains !== "function" || typeof chrome.permissions?.request !== "function") {
+    return true;
+  }
   try {
     return (await chrome.permissions.contains({ permissions: ["tabs"] })) === true;
   } catch {
@@ -273,6 +275,9 @@ async function gateScriptInjection(tabId, options = {}) {
   const passive = await ensureOptionalAccess({ url: tab.url, interactive: false, tabId });
   if (passive.granted && (!passive.skipped || !globalThis.chrome?.permissions)) {
     return { tab, tryActiveTab: false };
+  }
+  if (passive.invalidOrigin || passive.apiIncomplete) {
+    throw denyPageAccess(passive.message || "未授予权限。");
   }
   // url on the active tab is visible without the tabs permission only because Chrome granted activeTab.
   // Holding tabs makes every URL visible, including sites whose access is still withheld.

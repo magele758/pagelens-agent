@@ -163,45 +163,39 @@ export function shouldExtractPdf(pack) {
   return false;
 }
 
-async function isMissingHostPermission(url, permissionsApi = globalThis.chrome?.permissions) {
-  if (typeof permissionsApi?.contains !== "function") return false;
+async function hostPermissionState(url, permissionsApi = globalThis.chrome?.permissions) {
+  if (typeof permissionsApi?.contains !== "function") return "unknown";
   const pattern = hostPatternFromUrl(url);
-  if (!pattern) return false;
+  if (!pattern) return "unknown";
   try {
-    return (await permissionsApi.contains({ origins: [pattern] })) === false;
+    const granted = await permissionsApi.contains({ origins: [pattern] });
+    if (granted === true) return "granted";
+    if (granted === false) return "missing";
+    return "unknown";
   } catch {
-    return false;
+    return "unknown";
   }
 }
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 
 async function probeRedirectFailure(url, fetchImpl, signal, permissionsApi) {
-  if (typeof permissionsApi?.contains !== "function") return null;
-  for (const init of [
-    { method: "HEAD", redirect: "manual", signal },
-    { redirect: "manual", signal },
-  ]) {
-    let probe;
-    try {
-      probe = await fetchImpl(url, init);
-    } catch {
-      return null;
-    }
+  let probe;
+  try {
+    probe = await fetchImpl(url, { redirect: "manual", signal });
+  } catch {
+    return null;
+  }
+  try {
     if (probe?.type === "opaqueredirect") {
       return Object.assign(
         new Error(
-          `PDF 请求从 ${hostnameOf(url) || url} 重定向后被拒绝，可能是重定向目标站点缺少访问权限，请确认并授权目标站点后重试`,
+          `PDF 请求从 ${hostnameOf(url) || url} 重定向后拉取失败，可能是重定向目标站点缺少访问权限或目标服务器网络异常`,
         ),
-        { code: "PERMISSION_REQUIRED" },
+        { code: "REDIRECT_FETCH_FAILED" },
       );
     }
     const location = REDIRECT_STATUSES.has(probe?.status) ? probe.headers?.get?.("location") : null;
-    try {
-      await probe?.body?.cancel?.();
-    } catch {
-      /* ignore */
-    }
     if (location) {
       let next;
       try {
@@ -209,18 +203,21 @@ async function probeRedirectFailure(url, fetchImpl, signal, permissionsApi) {
       } catch {
         return null;
       }
-      if (["http:", "https:"].includes(next.protocol) && (await isMissingHostPermission(next.href, permissionsApi))) {
+      if (["http:", "https:"].includes(next.protocol) && (await hostPermissionState(next.href, permissionsApi)) === "missing") {
         const host = hostnameOf(next.href) || next.href;
         return Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
           code: "PERMISSION_REQUIRED",
         });
       }
-      return null;
     }
-    if (init.method === "HEAD" && (probe?.status === 405 || probe?.status === 501)) continue;
     return null;
+  } finally {
+    try {
+      await probe?.body?.cancel?.();
+    } catch {
+      /* ignore */
+    }
   }
-  return null;
 }
 
 export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsApi = globalThis.chrome?.permissions) {
@@ -241,20 +238,24 @@ export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsA
     return buf;
   } catch (err) {
     signal?.throwIfAborted();
-    if (err?.code === "PERMISSION_REQUIRED") throw err;
+    if (err?.code === "PERMISSION_REQUIRED" || err?.code === "REDIRECT_FETCH_FAILED") throw err;
     if (err?.name === "AbortError") throw new Error("PDF 下载超时");
     if (!responseReceived) {
-      if (await isMissingHostPermission(url, permissionsApi)) {
+      const sourceState = await hostPermissionState(url, permissionsApi);
+      if (sourceState === "missing") {
         const host = hostnameOf(url) || url;
         throw Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
           code: "PERMISSION_REQUIRED",
           cause: err,
         });
       }
-      const redirectErr = await probeRedirectFailure(url, fetchImpl, signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal, permissionsApi);
-      if (redirectErr) {
-        redirectErr.cause = err;
-        throw redirectErr;
+      if (sourceState === "granted") {
+        const probeSignal = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
+        const redirectErr = await probeRedirectFailure(url, fetchImpl, probeSignal, permissionsApi);
+        if (redirectErr) {
+          redirectErr.cause = err;
+          throw redirectErr;
+        }
       }
     }
     throw err;

@@ -321,8 +321,6 @@ async function ensureHostPermission(url, { permissions, headless }) {
     } catch {
       granted = false;
     }
-  } else if (!headless) {
-    granted = true;
   }
   if (granted) return;
   if (headless || typeof permissions?.request !== "function") {
@@ -525,6 +523,10 @@ export function extractPageSnapshot(spec) {
       }
     }
   }
+  const maxTimeOrigin = Number(spec?.maxDocumentTimeOrigin);
+  if (Number.isFinite(maxTimeOrigin) && typeof performance?.timeOrigin === "number" && performance.timeOrigin > maxTimeOrigin) {
+    return { documentReloaded: true, finalUrl, title: "", data: "", truncated: false };
+  }
   const mode = spec && spec.extractMode;
   const maxChars = Math.max(0, Number(spec && spec.maxChars) || 0);
   const maxLinks = Math.max(0, Number(spec && spec.maxLinks) || 0);
@@ -668,10 +670,12 @@ export async function runWebPageCollector(params, opts = {}) {
       }
     }
     const comparableUrl = (urlObj) => `${urlObj.origin}${urlObj.pathname}${urlObj.search}`;
+    const maxDocumentTimeOrigin = (opts.now ?? Date.now)();
     let documentId = "";
     if (typeof webNavigation?.getFrame === "function") {
       try {
         const frame = await webNavigation.getFrame({ tabId, frameId: 0 });
+        throwIfAborted(signal);
         if (frame?.url) {
           const frameUrl = verifyDestination(frame.url);
           if (comparableUrl(frameUrl) !== comparableUrl(verifiedUrl)) {
@@ -682,10 +686,11 @@ export async function runWebPageCollector(params, opts = {}) {
           documentId = frame.documentId;
         }
       } catch (err) {
-        if (err instanceof WebCollectorError) throw err;
+        if (err instanceof WebCollectorError || err?.name === "AbortError") throw err;
         documentId = "";
       }
     }
+    throwIfAborted(signal);
     const target = documentId ? { tabId, documentIds: [documentId] } : { tabId };
     const injected = await scripting.executeScript({
       target,
@@ -698,11 +703,12 @@ export async function runWebPageCollector(params, opts = {}) {
         maxTableRows: normalized.maxTableRows,
         expectedOrigin: verifiedUrl.origin,
         expectedUrl: comparableUrl(verifiedUrl),
+        ...(documentId ? {} : { maxDocumentTimeOrigin }),
       }],
     });
     const snapshot = readInjection(injected) || {};
-    if (snapshot.originMismatch === true || snapshot.urlMismatch === true) {
-      throw new WebCollectorError("页面在采集前发生跳转，已中止提取。", { code: "redirect_changed" });
+    if (snapshot.originMismatch === true || snapshot.urlMismatch === true || snapshot.documentReloaded === true) {
+      throw new WebCollectorError("页面在采集前发生跳转或重新加载，已中止提取。", { code: "redirect_changed" });
     }
     const finalUrl = String(snapshot.finalUrl || verifiedUrl.href || normalized.url);
     const finalCheck = validateCollectorUrl(finalUrl, paramsCap);
