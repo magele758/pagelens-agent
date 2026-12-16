@@ -571,7 +571,7 @@ export function createRelayClient(deps = {}) {
     return created;
   }
 
-  async function syncDeviceIdToStorage(deviceId, gen, { allowStopped = false } = {}) {
+  async function syncDeviceIdToStorage(deviceId, gen, { allowStopped = false, localUnenrolled = false } = {}) {
     if (!isValidDeviceId(deviceId)) return;
     const [savedFlow, sharedRevocation] = await Promise.all([
       storage.get(FLOW_RELEASE_STORAGE_KEYS.config), readSharedRevocation(),
@@ -584,7 +584,11 @@ export function createRelayClient(deps = {}) {
         deviceId,
       },
     });
-    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
+    if (localUnenrolled) {
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, deviceId).catch(() => {});
+    } else {
+      await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
+    }
   }
 
   async function buildDeviceMetadata() {
@@ -1680,7 +1684,6 @@ export function createRelayClient(deps = {}) {
       const localUnenrolled = String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim();
       if (!isConnectAttempt(attemptGen)) return null;
       if (localUnenrolled === bootstrapDeviceId) {
-        await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
         const freshRequest = {
           op: "relay.bootstrap",
           ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
@@ -2038,7 +2041,7 @@ export function createRelayClient(deps = {}) {
         if (sharedRevocation) return { ok: false, code: "device_revoked" };
         if (localRevocation) {
           if (localRevocation.deviceId && localRevocation.deviceId === flowConfig.deviceId) {
-            await syncDeviceIdToStorage(createDeviceId(), gen, { allowStopped: true });
+            await syncDeviceIdToStorage(createDeviceId(), gen, { allowStopped: true, localUnenrolled: true });
             if (gen !== socketGeneration || unregisterPromise || stopPromise) continue;
           }
           revocation = null;

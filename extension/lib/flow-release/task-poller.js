@@ -1037,6 +1037,7 @@ export function createFlowTaskPoller(deps = {}) {
       const next = { ...saved, deviceId: newDeviceId, deviceName, deviceNameHealed: healed };
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
       await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, newDeviceId);
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, newDeviceId);
       await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, deviceName);
       return storeStatus({
         state: "idle",

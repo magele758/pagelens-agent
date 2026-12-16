@@ -5217,7 +5217,145 @@ test("R6: blank and enterprise first-time Relay bootstrap succeed 200 on an over
   assert.equal(entNativeCalls[0].deviceId, entInitialDeviceId);
   assert.equal(Object.hasOwn(entNativeCalls[1], "deviceId"), false);
 
-  // 3) Old profile carrying an evicted revoked deviceId sends its persisted deviceId and receives 410.
+  // 3) Transient Native Host timeout during overflow fallback preserves localUnenrolledDeviceId for subsequent retry.
+  const timeoutMap = new Map();
+  const timeoutChromeLocal = {
+    async get(keys) {
+      if (keys == null) return Object.fromEntries(timeoutMap);
+      const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : Object.keys(keys);
+      const out = {};
+      for (const k of list) if (timeoutMap.has(k)) out[k] = timeoutMap.get(k);
+      return out;
+    },
+    async set(obj) {
+      for (const [k, v] of Object.entries(obj || {})) timeoutMap.set(k, v);
+    },
+    async remove(keys) {
+      const list = Array.isArray(keys) ? keys : [keys];
+      for (const k of list) timeoutMap.delete(k);
+    },
+  };
+  globalThis.chrome = {
+    runtime: {
+      id: EXT_ID,
+      getURL: (p) => `chrome-extension://${EXT_ID}/${p}`,
+      getManifest: () => ({ version: "0.12.29" }),
+    },
+    storage: { local: timeoutChromeLocal },
+    permissions: { contains: async () => true, request: async () => true },
+  };
+  globalThis.fetch = async (url) => {
+    if (String(url).endsWith("flow-release-defaults.json")) {
+      return jsonResponse({ enabled: true, locked: true, baseUrl: GATEWAY });
+    }
+    throw new Error(`unexpected enterprise timeout fetch: ${url}`);
+  };
+  let timeoutInitialId = "";
+  try {
+    const flow = await createSidepanelFlowRelease();
+    timeoutInitialId = (await flow.getStatus()).deviceId;
+    assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), timeoutInitialId);
+  } finally {
+    globalThis.chrome = prevChrome;
+    globalThis.fetch = prevFetch;
+  }
+  const timeoutNativeCalls = [];
+  let failFreshOnce = true;
+  const timeoutClient = createRelayClient({
+    storage: timeoutChromeLocal,
+    sessionStorage: createMemoryStorage(),
+    ports: [info.port],
+    fetchImpl: localHealthFetch,
+    createWebSocket: makeRealWsFactory(),
+    nativeSend: async (msg) => {
+      timeoutNativeCalls.push(msg);
+      if (!Object.hasOwn(msg, "deviceId") && failFreshOnce) {
+        failFreshOnce = false;
+        throw new Error("native host timeout");
+      }
+      return bootstrapRelay(msg, { privateDir, callerExtensionId: EXT_ID });
+    },
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  t.after(async () => {
+    await timeoutClient.disconnect({ keepEnabled: false }).catch(() => {});
+  });
+  await timeoutClient.setEnabled(true);
+  assert.equal(failFreshOnce, false);
+  assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined,
+    "transient timeout on fallback must not mark device revoked");
+  assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), timeoutInitialId,
+    "transient timeout must retain localUnenrolledDeviceId for next retry");
+  assert.equal((await loadRelayConfig(timeoutChromeLocal)).enabled, true);
+
+  const retryConnect = await timeoutClient.connect({ forceBootstrap: true });
+  assert.equal(retryConnect.ok, true);
+  await waitFor(async () => (await timeoutClient.getStatus()).authenticated);
+  const timeoutStatus = await timeoutClient.getStatus();
+  assert.equal(timeoutStatus.authenticated, true);
+  assert.notEqual(timeoutStatus.state, "revoked");
+  assert.notEqual(timeoutStatus.deviceId, timeoutInitialId);
+  assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(timeoutMap.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), undefined);
+
+  // 4) Enterprise profile whose deviceId rotated via healDeviceConflict (no suggestedDeviceId) still enrolls cleanly on overflowed daemon.
+  const healStorage = createMemoryStorage();
+  const healPoller = createFlowTaskPoller({
+    storage: healStorage,
+    sessionStorage: createMemoryStorage(),
+    packagedDefaults: { enabled: true, locked: true, baseUrl: GATEWAY },
+    fetchImpl: async (url) => {
+      const target = String(url);
+      if (target === `${GATEWAY}/api/identity`) return jsonResponse(SCOPE_A);
+      if (target.endsWith("/api/pagelens/flows/tasks/poll")) {
+        return jsonResponse({ ok: true, deviceIdConflict: true });
+      }
+      return jsonResponse({ ok: true });
+    },
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }), getURL: () => "" },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  t.after(async () => {
+    await healPoller.stop?.();
+  });
+  const beforeHeal = await healPoller.readConfig();
+  assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), beforeHeal.deviceId);
+  await healPoller.pollNow();
+  const afterHeal = await healPoller.readConfig();
+  assert.ok(afterHeal.deviceId && afterHeal.deviceId !== beforeHeal.deviceId);
+  assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), afterHeal.deviceId);
+
+  const healNativeCalls = [];
+  const healClient = createRelayClient({
+    storage: healStorage,
+    sessionStorage: createMemoryStorage(),
+    ports: [info.port],
+    fetchImpl: localHealthFetch,
+    createWebSocket: makeRealWsFactory(),
+    nativeSend: hostNativeSend(healNativeCalls),
+    alarms: { async create() {}, async clear() {} },
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.29" }) },
+    navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+  });
+  t.after(async () => {
+    await healClient.disconnect({ keepEnabled: false }).catch(() => {});
+  });
+  await healClient.setEnabled(true);
+  await waitFor(async () => (await healClient.getStatus()).authenticated);
+  const healStatus = await healClient.getStatus();
+  assert.equal(healStatus.authenticated, true);
+  assert.notEqual(healStatus.state, "revoked");
+  assert.notEqual(healStatus.deviceId, afterHeal.deviceId);
+  assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(await healStorage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId), undefined);
+  assert.equal(healNativeCalls.length, 2);
+  assert.equal(healNativeCalls[0].deviceId, afterHeal.deviceId);
+  assert.equal(Object.hasOwn(healNativeCalls[1], "deviceId"), false);
+
+  // 5) Old profile carrying an evicted revoked deviceId sends its persisted deviceId and receives 410.
   const evictedStorage = createMemoryStorage();
   await evictedStorage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: evicted.deviceId });
   await evictedStorage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, evicted.deviceId);
