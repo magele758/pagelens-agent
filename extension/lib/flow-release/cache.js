@@ -6,11 +6,32 @@
  * 有副作用的读取、明确拒绝、撤回、签名错误和账号切换都不能回退到这份缓存。
  */
 
-import { FLOW_RELEASE_STORAGE_KEYS, MAX_CACHE_TTL_SEC } from "./contract.js";
+import {
+  DEVICE_REVOKED_CODE,
+  DEVICE_REVOKED_ERROR,
+  FLOW_RELEASE_STORAGE_KEYS,
+  MAX_CACHE_TTL_SEC,
+  normalizeRevokedState,
+} from "./contract.js";
 import { blocksCacheFallback, hashPayload, normalizeSha256, verifyRelease } from "./verify.js";
 
 const MAX_ENTRIES = 32;
 const MAX_REVOKED = 256;
+const CAP_KEY_PREFIX = `${FLOW_RELEASE_STORAGE_KEYS.cache}:cap:`;
+const localLocks = new Map();
+
+function withStorageLock(key, task) {
+  const locks = globalThis.navigator?.locks;
+  if (typeof locks?.request === "function") return locks.request(key, task);
+  const previous = localLocks.get(key) ?? Promise.resolve();
+  const pending = previous.then(task);
+  localLocks.set(key, pending.catch(() => {}));
+  return pending;
+}
+
+export function withFlowReleaseDeviceLock(task) {
+  return withStorageLock(FLOW_RELEASE_STORAGE_KEYS.deviceId, task);
+}
 
 function fail(code, reason, extra = {}) {
   return { ok: false, code, reason, ...extra };
@@ -30,6 +51,59 @@ export function scopeKeyOf(scope) {
   return `${accountSlot}\u001f${deviceId}`;
 }
 
+function deviceIdOfScope(scopeKey) {
+  if (typeof scopeKey !== "string") return "";
+  if (scopeKey.startsWith("[")) {
+    try {
+      const scope = JSON.parse(scopeKey);
+      if (Array.isArray(scope) && scope.length === 3 && typeof scope[1] === "string") return scope[1];
+    } catch {
+      // A legacy account-slot string can begin with "[".
+    }
+  }
+  const separator = scopeKey.indexOf("\u001f");
+  return separator < 0 ? "" : scopeKey.slice(separator + 1);
+}
+
+function deviceIdOfFlowKey(key) {
+  return deviceIdOfScope(key.split("\u0000", 1)[0]);
+}
+
+export async function clearDeviceScopedCache(deviceId, storage = chromeLocalStorageAdapter()) {
+  const target = String(deviceId || "").trim();
+  if (!target) return;
+  return withStorageLock(FLOW_RELEASE_STORAGE_KEYS.cache, async () => {
+    const [cache, decisions, keys] = await Promise.all([
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.cache),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.decisions),
+      storage.keys?.() ?? [],
+    ]);
+    const removeMatching = (records, matches) => Object.fromEntries(
+      Object.entries(records || {}).filter(([key, value]) => !matches(key, value)),
+    );
+    const belongsToDevice = (key) => deviceIdOfFlowKey(key) === target;
+    if (cache?.version === 1) {
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.cache, {
+        ...cache,
+        entries: removeMatching(cache.entries, (_, entry) => deviceIdOfScope(entry?.scopeKey) === target),
+        latest: removeMatching(cache.latest, belongsToDevice),
+        blocks: removeMatching(cache.blocks, belongsToDevice),
+      });
+    }
+    if (decisions?.version === 1) {
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.decisions, {
+        ...decisions,
+        byFlow: removeMatching(decisions.byFlow, belongsToDevice),
+      });
+    }
+    for (const key of keys) {
+      if (key.startsWith(CAP_KEY_PREFIX) && belongsToDevice(key.slice(CAP_KEY_PREFIX.length))) {
+        await storage.remove(key);
+      }
+    }
+  });
+}
+
 export function createMemoryStorage() {
   const bag = new Map();
   return {
@@ -41,6 +115,9 @@ export function createMemoryStorage() {
     },
     async remove(key) {
       bag.delete(key);
+    },
+    async keys() {
+      return Array.from(bag.keys());
     },
   };
 }
@@ -57,6 +134,10 @@ export function chromeLocalStorageAdapter(area = globalThis.chrome?.storage?.loc
     },
     async remove(key) {
       await area.remove(key);
+    },
+    async keys() {
+      if (typeof area.getKeys === "function") return area.getKeys();
+      return Object.keys(await area.get(null) ?? {});
     },
   };
 }
@@ -98,12 +179,14 @@ function uniqueShas(list) {
 export function createFlowReleaseCache(options = {}) {
   const storage = options.storage || createMemoryStorage();
   const nowFn = typeof options.now === "function" ? options.now : () => Date.now();
-  let chain = Promise.resolve();
-  const exclusive = (fn) => {
-    const run = chain.then(fn, fn);
-    chain = run.then(() => undefined, () => undefined);
-    return run;
-  };
+  const exclusive = (fn) => withStorageLock(FLOW_RELEASE_STORAGE_KEYS.cache, fn);
+
+  async function terminalScope(scopeKey) {
+    const deviceId = deviceIdOfScope(scopeKey);
+    const revokedState = normalizeRevokedState(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState));
+    if (!revokedState || (revokedState.revokedDeviceId && revokedState.revokedDeviceId !== deviceId)) return null;
+    return fail(DEVICE_REVOKED_CODE, revokedState.reason, { deviceRevoked: true, error: DEVICE_REVOKED_ERROR, deviceId });
+  }
 
   async function load(key, blank) {
     const value = await storage.get(key);
@@ -148,6 +231,8 @@ export function createFlowReleaseCache(options = {}) {
     }
     const scopeKey = scopeKeyOf(query.scope);
     if (!scopeKey) return fail("missing_scope", "缺少设备或账号槽位");
+    const terminal = await terminalScope(scopeKey);
+    if (terminal) return terminal;
     const sha = normalizeSha256(query.contentSha256);
     if (!sha) return fail("miss", "没有匹配的缓存");
     if (doc.revoked.includes(sha)) return { drop: sha, result: fail("revoked", "载荷摘要已被撤回") };
@@ -204,6 +289,7 @@ export function createFlowReleaseCache(options = {}) {
       return exclusive(async () => {
         const scopeKey = scopeKeyOf(scope);
         if (!scopeKey || !flowId || !channel) return null;
+        if (await terminalScope(scopeKey)) return null;
         const doc = decisionDocFrom(await load(FLOW_RELEASE_STORAGE_KEYS.decisions, blankDecisions));
         return clone(doc.byFlow[flowKey(scopeKey, channel, flowId)] || null);
       });
@@ -213,6 +299,8 @@ export function createFlowReleaseCache(options = {}) {
       return exclusive(async () => {
         const scopeKey = scopeKeyOf(input.scope);
         if (!scopeKey) return fail("missing_scope", "缺少设备或账号槽位");
+        const terminal = await terminalScope(scopeKey);
+        if (terminal) return terminal;
         const cacheDoc = cacheDocFrom(await load(FLOW_RELEASE_STORAGE_KEYS.cache, blankCache));
         const decisionDoc = decisionDocFrom(await load(FLOW_RELEASE_STORAGE_KEYS.decisions, blankDecisions));
         const hintedFlow = String(input.envelope?.flowId || input.envelope?.flow_id || "").trim();
@@ -307,6 +395,8 @@ export function createFlowReleaseCache(options = {}) {
         const id = flowKey(scopeKey, query.channel, query.flowId);
         const sha = doc.latest[id];
         if (!sha) {
+          const terminal = await terminalScope(scopeKey);
+          if (terminal) return terminal;
           const block = doc.blocks[id];
           return block ? fail("blocked", "缓存回退已被阻断", { blockCode: block.code }) : fail("miss", "没有可离线复用的载荷");
         }
@@ -341,6 +431,8 @@ export function createFlowReleaseCache(options = {}) {
       return exclusive(async () => {
         const scopeKey = scopeKeyOf(scope);
         if (!scopeKey || !flowId || !channel) return fail("missing_scope", "缺少缓存阻断所需的作用域");
+        const terminal = await terminalScope(scopeKey);
+        if (terminal) return terminal;
         if (!blocksCacheFallback(code)) return fail("bad_envelope", "该结果不阻断缓存");
         const doc = cacheDocFrom(await load(FLOW_RELEASE_STORAGE_KEYS.cache, blankCache));
         doc.blocks[flowKey(scopeKey, channel, flowId)] = { code, at: nowFn() };

@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync } from "node:crypto";
+import { createHmac, generateKeyPairSync } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
-import { createMemoryStorage } from "../lib/flow-release/cache.js";
+import { createMemoryStorage, withFlowReleaseDeviceLock } from "../lib/flow-release/cache.js";
 import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
 import { encodeBase64, hashPayload } from "../lib/flow-release/verify.js";
 import { FLOW_RELEASE_DEVICE_ID_KEY, FLOW_RELEASE_DEVICE_NAME_KEY } from "../lib/flow-release/index.js";
-import { FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
+import { FLOW_TASK_POLL_ALARM, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import {
   createFlowTaskPoller,
   listCapabilities,
@@ -18,6 +19,7 @@ import {
 import {
   BRIDGE_ACT_TOOLS,
   BRIDGE_READ_TOOLS,
+  buildDeviceRevokedHmacPayload,
   hmacSha256Hex,
   RELAY_MESSAGE_TYPES,
 } from "../lib/relay/protocol.js";
@@ -27,6 +29,7 @@ import {
   PROFILE_MARKER_STORAGE_KEY,
   RELAY_CONFIG_STORAGE_KEY,
   RELAY_LEASES_STORAGE_KEY,
+  RELAY_STATUS_STORAGE_KEY,
   saveRelayConfig,
 } from "../lib/relay/identity.js";
 import {
@@ -2970,4 +2973,2459 @@ test("real RelayClient isolates forceReconnect and post-cleanup disconnect acros
   );
 
   await client.disconnect();
+});
+
+test("C1: whole-Relay revocation (RELAY_REVOKED and STATUS_UPDATE mode=revoked) stops reconnect, aborts in-flight task, clears credentials/alarm, preserves Ed25519 keys, and blocks keepalive alarm", { timeout: 15_000 }, async () => {
+  const variants = [
+    {
+      name: "RELAY_REVOKED",
+      frame: (relayId) => ({
+        type: RELAY_MESSAGE_TYPES.RELAY_REVOKED,
+        relayId,
+        reason: "relay_revoked",
+      }),
+    },
+    {
+      name: "STATUS_UPDATE(mode=revoked)",
+      frame: (relayId) => ({
+        type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+        relayId,
+        mode: "revoked",
+        relayMode: "loopback",
+        isAuthLeader: false,
+        reason: "relay_unauthorized",
+      }),
+    },
+  ];
+
+  for (const variant of variants) {
+    const baseStorage = createMemoryStorage();
+    const revocationWrites = [];
+    const storage = {
+      ...baseStorage,
+      async set(key, value) {
+        await baseStorage.set(key, value);
+        revocationWrites.push({ key, value });
+      },
+      async remove(key) {
+        await baseStorage.remove(key);
+        revocationWrites.push({ key, removed: true });
+      },
+    };
+    const sessionStorage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const alarmClears = [];
+    const sockets = [];
+    const relayId = `plr_host_c1_${variant.name.toLowerCase().replace(/[^a-z0-9]/gu, "")}`;
+    const browserToken = `tok-c1-${variant.name}`;
+    const deviceId = "pl-c1-revoked-dev-01";
+    const trustedPublicKeys = { "root-ed25519-1": "MCowBQYDK2VwAyEAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" };
+    const storedKeySet = { keys: { ...trustedPublicKeys }, version: 3 };
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+      deviceName: "C1 Browser",
+      trustedPublicKeys,
+    });
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.keys, storedKeySet);
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken,
+      authSeq: 4,
+    }, storage);
+
+    let healthFetchCount = 0;
+    let taskSignal = null;
+    let taskStartedResolve;
+    const taskStarted = new Promise((resolve) => { taskStartedResolve = resolve; });
+    let releaseTask;
+    let finishPollerNotification;
+    const notificationPending = new Promise(resolve => { finishPollerNotification = resolve; });
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage,
+      flowTasks: {
+        async onRelayStateChanged(state) {
+          if (state.mode !== "revoked") return;
+          revocationWrites.push({ pollerNotified: true });
+          await notificationPending;
+        },
+      },
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: {
+        async create() {},
+        async clear(name) { alarmClears.push(name); },
+      },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+      navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target.endsWith("/v1/health")) {
+          healthFetchCount += 1;
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        if (target === `${GATEWAY}/api/identity`) {
+          return jsonResponse(SCOPE_A);
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+      onTaskDispatch: async (_task, { signal }) => {
+        taskSignal = signal;
+        taskStartedResolve();
+        await new Promise((resolve) => { releaseTask = resolve; });
+        return { status: "succeeded", result: { late: true } };
+      },
+    });
+
+    try {
+      const conn = await client.connect();
+      assert.equal(conn.ok, true, variant.name);
+      const ws = sockets[0];
+      ws.serverOpen();
+      const nonce = `c1-nonce-${variant.name}`;
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const authResp = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId,
+        authSeq: 5,
+        relayId,
+        serverHmac: await signWelcomeHmac(browserToken, nonce, authResp.clientNonce, relayId, deviceId),
+      });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK));
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+        relayId,
+        mode: "relay_token",
+        relayMode: "relay_token",
+        isAuthLeader: true,
+        paired: false,
+        browserCount: 1,
+        scope: SCOPE_A,
+        baseUrl: GATEWAY,
+      });
+      await waitFor(() => client.isActiveAndConnected());
+
+      // Start an in-flight task
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+        task: {
+          taskId: `plt_c1_${variant.name}`,
+          flowId: "custom-flow",
+          leaseToken: "lease_c1_inflight",
+          capabilityKind: "flow",
+          params: {},
+        },
+      });
+      await taskStarted;
+      assert.equal(taskSignal.aborted, false, variant.name);
+
+      // Deliver whole-Relay revocation
+      alarmClears.length = 0;
+      revocationWrites.length = 0;
+      ws.serverSend(variant.frame(relayId));
+      await waitFor(() => revocationWrites.some(entry => entry.pollerNotified));
+      const sharedIndex = revocationWrites.findIndex(entry => entry.key === FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      const configIndex = revocationWrites.findIndex(entry => entry.key === FLOW_RELEASE_STORAGE_KEYS.config && !entry.value.deviceId);
+      const removalIndex = revocationWrites.findIndex(entry => entry.key === FLOW_RELEASE_STORAGE_KEYS.deviceId && entry.removed);
+      const relayIndex = revocationWrites.findIndex(entry => entry.key === RELAY_STATUS_STORAGE_KEY && entry.value.revoked);
+      const notificationIndex = revocationWrites.findIndex(entry => entry.pollerNotified);
+      assert.ok(sharedIndex >= 0 && sharedIndex < relayIndex, variant.name);
+      assert.ok(configIndex >= 0 && configIndex < relayIndex, variant.name);
+      assert.ok(removalIndex >= 0 && removalIndex < relayIndex, variant.name);
+      assert.ok(relayIndex < notificationIndex, variant.name);
+      const marker = await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      assert.deepEqual(marker, {
+        revoked: true,
+        revokedAt: marker.revokedAt,
+        revokedDeviceId: deviceId,
+        scope: "relay",
+        reason: variant.frame(relayId).reason,
+        gatewayBase: GATEWAY,
+        generation: marker.generation,
+      });
+      assert.ok(Number.isFinite(marker.revokedAt) && marker.revokedAt > 0, variant.name);
+      assert.ok(Number.isSafeInteger(marker.generation) && marker.generation > 0, variant.name);
+      assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), undefined, variant.name);
+      assert.equal(Boolean((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId), false, variant.name);
+
+      // A fresh poller must stop from disk even while the old worker's notification is pending.
+      let resumedFetches = 0;
+      const restartedPoller = createFlowTaskPoller({
+        storage,
+        sessionStorage: createMemoryStorage(),
+        packagedDefaults: { enabled: false },
+        setTimer: timers.setTimer,
+        clearTimer: timers.clearTimer,
+        fetchImpl: async () => {
+          resumedFetches += 1;
+          return jsonResponse(SCOPE_A);
+        },
+      });
+      try {
+        assert.equal((await restartedPoller.onAlarm({ name: FLOW_TASK_POLL_ALARM })).state, "revoked", variant.name);
+        assert.equal(resumedFetches, 0, variant.name);
+      } finally {
+        await restartedPoller.stop();
+      }
+
+      // 1. Reconnect stops & terminal revoked state
+      assert.equal(timers.armed().length, 0, `${variant.name}: reconnectTimer must not be armed`);
+      assert.equal(client.isActiveAndConnected(), false, variant.name);
+      const status = await client.getStatus();
+      assert.equal(status.state, "revoked", variant.name);
+      assert.equal(status.mode, "revoked", variant.name);
+      assert.equal(status.revoked, true, variant.name);
+      assert.equal(status.revokedScope, "relay", variant.name);
+      const reconn = await client.connect();
+      assert.deepEqual(reconn, { ok: false, code: "device_revoked" }, variant.name);
+
+      // 2. In-flight task aborted & zero late TASK_REPORT after resolving
+      assert.equal(taskSignal.aborted, true, `${variant.name}: in-flight task must receive abort`);
+      releaseTask?.();
+      await flushMicrotasks(12);
+      assert.equal(
+        ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length,
+        0,
+        `${variant.name}: zero late TASK_REPORT frames allowed`,
+      );
+
+      // 3. Local relay credentials & keepalive alarm cleared
+      const clearedCfg = await loadRelayConfig(storage);
+      assert.deepEqual(clearedCfg, {
+        enabled: false,
+        port: 0,
+        relayId: "",
+        browserToken: "",
+        authSeq: 0,
+        preferredLeader: false,
+      }, variant.name);
+      assert.ok(alarmClears.includes(RELAY_KEEPALIVE_ALARM), `${variant.name}: keepalive alarm must be cleared`);
+
+      // 4. Ed25519 public keys preserved untouched
+      const flowCfg = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+      assert.deepEqual(flowCfg.trustedPublicKeys, trustedPublicKeys, `${variant.name}: trustedPublicKeys preserved`);
+      assert.deepEqual(await storage.get(FLOW_RELEASE_STORAGE_KEYS.keys), storedKeySet, `${variant.name}: keys preserved`);
+
+      // 5. Keepalive alarm skips with reason="revoked" and zero reconnect attempts
+      const fetchesBeforeAlarm = healthFetchCount;
+      const socketsBeforeAlarm = sockets.length;
+      const alarmRes = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      assert.deepEqual(alarmRes, { skipped: true, reason: "revoked" }, variant.name);
+      assert.equal(healthFetchCount, fetchesBeforeAlarm, `${variant.name}: zero port discovery fetches on alarm`);
+      assert.equal(sockets.length, socketsBeforeAlarm, `${variant.name}: zero new WebSockets on alarm`);
+    } finally {
+      finishPollerNotification();
+      releaseTask?.();
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("C2: targeted DEVICE_REVOKED coordinates with FlowTaskPoller, rejects forged pre-handshake frames, and accepts valid offline HMAC revocation", { timeout: 15_000 }, async () => {
+  // Part A: Authenticated DEVICE_REVOKED with real createFlowTaskPoller wired via attachRelayClient
+  {
+    const storage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const relayAlarmClears = [];
+    const pollerAlarmClears = [];
+    const relayId = "plr_host_c2_authenticated";
+    const browserToken = "tok-c2-auth-device";
+    const ownDeviceId = "pl-c2-own-device-001";
+    const ws = createMockWebSocket();
+    let directPollFetches = 0;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId: ownDeviceId,
+      deviceName: "C2 Poller Browser",
+      taskPollingEnabled: true,
+      trustedPublicKeys: { "k1": "pub1" },
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, ownDeviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken,
+      authSeq: 2,
+    }, storage);
+
+    const browserFetch = async (url) => {
+      const target = String(url);
+      if (target === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (target === `${GATEWAY}/api/identity`) {
+        return jsonResponse(SCOPE_A);
+      }
+      if (target === `${GATEWAY}/api/pagelens/flows/tasks/poll`) {
+        directPollFetches += 1;
+        return jsonResponse({ nextPollAfterMs: 60_000 });
+      }
+      return jsonResponse({ ok: false }, 404);
+    };
+
+    const poller = createFlowTaskPoller({
+      storage,
+      sessionStorage,
+      packagedDefaults: { enabled: false },
+      fetchImpl: browserFetch,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: {
+        async create() {},
+        async clear(name) { pollerAlarmClears.push(name); },
+      },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+      navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+    });
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage,
+      flowTasks: poller,
+      fetchImpl: browserFetch,
+      createWebSocket: () => ws,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: {
+        async create() {},
+        async clear(name) { relayAlarmClears.push(name); },
+      },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+      navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+    });
+    poller.attachRelayClient(client);
+
+    try {
+      await client.connect();
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c2-auth-nonce" });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const authResp = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId: ownDeviceId,
+        authSeq: 3,
+        relayId,
+        serverHmac: await signWelcomeHmac(browserToken, "c2-auth-nonce", authResp.clientNonce, relayId, ownDeviceId),
+      });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK));
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+        relayId,
+        mode: "relay_token",
+        relayMode: "relay_token",
+        isAuthLeader: false,
+        paired: true,
+        browserCount: 2,
+        scope: SCOPE_A,
+        baseUrl: GATEWAY,
+      });
+      await waitFor(async () => client.isAggregating() && (await poller.getStatus()).state === "relay_connected");
+
+      // 1. Authenticated DEVICE_REVOKED for a DIFFERENT deviceId must be ignored
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED,
+        deviceId: "pl-c2-other-sibling-99",
+        relayId,
+        reason: "device_revoked",
+      });
+      await flushMicrotasks(12);
+      assert.equal(client.isActiveAndConnected(), true);
+      assert.equal(client.isAggregating(), true);
+      assert.equal((await client.getStatus()).state, "connected");
+      assert.equal((await loadRelayConfig(storage)).browserToken, browserToken);
+      assert.equal((await poller.getStatus()).state, "relay_connected");
+      assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+
+      // 2. Authenticated DEVICE_REVOKED for own deviceId revokes client + poller & forbids direct-poll resurrection
+      relayAlarmClears.length = 0;
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED,
+        deviceId: ownDeviceId,
+        relayId,
+        reason: "device_revoked",
+      });
+      await waitFor(async () => (await client.getStatus()).state === "revoked");
+      await waitFor(async () => (await poller.getStatus()).state === "revoked");
+
+      assert.equal(client.isActiveAndConnected(), false);
+      const clearedRelay = await loadRelayConfig(storage);
+      assert.equal(clearedRelay.enabled, false);
+      assert.equal(clearedRelay.browserToken, "");
+      assert.equal(clearedRelay.authSeq, 0);
+      assert.ok(relayAlarmClears.includes(RELAY_KEEPALIVE_ALARM));
+
+      const pollerStatus = await poller.getStatus();
+      assert.equal(pollerStatus.state, "revoked");
+      assert.equal(pollerStatus.deviceId, "");
+      assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), undefined);
+      const persistedRevoked = await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      assert.equal(persistedRevoked?.revoked, true);
+      assert.equal(persistedRevoked?.revokedDeviceId, ownDeviceId);
+      assert.ok(pollerAlarmClears.includes(FLOW_TASK_POLL_ALARM));
+
+      // Direct polling resurrection is strictly forbidden
+      const pollAttempt = await poller.poll();
+      const alarmAttempt = await poller.onAlarm({ name: FLOW_TASK_POLL_ALARM });
+      const kickAttempt = await poller.kick();
+      assert.equal(pollAttempt.state, "revoked");
+      assert.equal(alarmAttempt.state, "revoked");
+      assert.equal(kickAttempt.state, "revoked");
+      assert.equal(directPollFetches, 0, "revoked poller must make ZERO direct poll fetches");
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+      await poller.stop().catch(() => {});
+    }
+  }
+
+  // Part B: Pre-handshake forged DEVICE_REVOKED (missing serverHmac, bad serverHmac, wrong relayId)
+  {
+    const storage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const relayId = "plr_host_c2_pinned";
+    const browserToken = "tok-c2-pinned-secret";
+    const deviceId = "pl-c2-forged-target-01";
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+      trustedPublicKeys: { "k1": "pub1" },
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken,
+      authSeq: 7,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async (url) => {
+        if (String(url) === "http://127.0.0.1:47821/v1/health") {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      const forgedCases = [
+        {
+          label: "missing serverHmac",
+          build: () => ({
+            type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED,
+            deviceId,
+            relayId,
+            reason: "device_revoked",
+          }),
+        },
+        {
+          label: "bad serverHmac",
+          build: () => ({
+            type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED,
+            deviceId,
+            relayId,
+            reason: "device_revoked",
+            serverHmac: "f".repeat(64),
+          }),
+        },
+        {
+          label: "wrong relayId",
+          build: async (nonce, clientNonce) => {
+            const rogueRelayId = "plr_host_rogue_forged";
+            return {
+              type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED,
+              deviceId,
+              relayId: rogueRelayId,
+              reason: "device_revoked",
+              serverHmac: await hmacSha256Hex(
+                browserToken,
+                buildDeviceRevokedHmacPayload(nonce, clientNonce, rogueRelayId, deviceId),
+              ),
+            };
+          },
+        },
+      ];
+
+      for (let i = 0; i < forgedCases.length; i += 1) {
+        const c = forgedCases[i];
+        await client.connect({ forceReconnect: i > 0 });
+        const ws = sockets[i];
+        ws.serverOpen();
+        const nonce = `c2-forged-nonce-${i}`;
+        ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
+        await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+        const authResp = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+
+        ws.serverSend(await c.build(nonce, authResp.clientNonce));
+        await waitFor(() => ws.closedWith != null);
+        await flushMicrotasks(8);
+
+        assert.deepEqual(ws.closedWith, { code: 1008, reason: "server_auth_failed" }, c.label);
+        const status = await client.getStatus();
+        assert.equal(status.lastError, "server_auth_failed", c.label);
+        assert.notEqual(status.state, "revoked", c.label);
+        const cfg = await loadRelayConfig(storage);
+        assert.equal(cfg.browserToken, browserToken, `${c.label}: browserToken must NOT be wiped`);
+        assert.equal(cfg.authSeq, 7, `${c.label}: authSeq must NOT be wiped`);
+        assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined, c.label);
+      }
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Part C: Pre-handshake valid offline DEVICE_REVOKED followed immediately by ws.serverClose(1000, "device_revoked")
+  {
+    const storage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const relayAlarmClears = [];
+    const relayId = "plr_host_c2_offline";
+    const browserToken = "tok-c2-offline-valid";
+    const deviceId = "pl-c2-offline-dev-01";
+    const ws = createMockWebSocket();
+    let directPollFetches = 0;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+      deviceName: "C2 Offline Browser",
+      taskPollingEnabled: true,
+      trustedPublicKeys: { "k1": "pub1" },
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken,
+      authSeq: 4,
+    }, storage);
+
+    const browserFetch = async (url) => {
+      const target = String(url);
+      if (target === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (target === `${GATEWAY}/api/pagelens/flows/tasks/poll`) {
+        directPollFetches += 1;
+        return jsonResponse({ nextPollAfterMs: 60_000 });
+      }
+      return jsonResponse({ ok: false }, 404);
+    };
+
+    const poller = createFlowTaskPoller({
+      storage,
+      sessionStorage,
+      packagedDefaults: { enabled: false },
+      fetchImpl: browserFetch,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    });
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage,
+      flowTasks: poller,
+      fetchImpl: browserFetch,
+      createWebSocket: () => ws,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: {
+        async create() {},
+        async clear(name) { relayAlarmClears.push(name); },
+      },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+    });
+    poller.attachRelayClient(client);
+
+    try {
+      await client.connect();
+      ws.serverOpen();
+      const serverNonce = "c2-offline-srv-nonce";
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: serverNonce });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const authResp = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+
+      const serverHmac = await hmacSha256Hex(
+        browserToken,
+        buildDeviceRevokedHmacPayload(serverNonce, authResp.clientNonce, relayId, deviceId),
+      );
+      relayAlarmClears.length = 0;
+      // Deliver valid pre-handshake DEVICE_REVOKED and immediately follow with close(1000, "device_revoked")
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.DEVICE_REVOKED,
+        deviceId,
+        relayId,
+        reason: "device_revoked",
+        serverHmac,
+      });
+      ws.serverClose(1000, "device_revoked");
+
+      await waitFor(async () => (await client.getStatus()).state === "revoked");
+      await waitFor(async () => (await poller.getStatus()).state === "revoked");
+
+      assert.equal(client.isActiveAndConnected(), false);
+      const cfg = await loadRelayConfig(storage);
+      assert.equal(cfg.enabled, false);
+      assert.equal(cfg.browserToken, "");
+      assert.equal(cfg.authSeq, 0);
+      assert.ok(relayAlarmClears.includes(RELAY_KEEPALIVE_ALARM));
+
+      const pollerStatus = await poller.getStatus();
+      assert.equal(pollerStatus.state, "revoked");
+      assert.equal(pollerStatus.deviceId, "");
+      const persisted = await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      assert.equal(persisted?.revoked, true);
+      assert.equal(persisted?.revokedDeviceId, deviceId);
+
+      assert.equal((await poller.poll()).state, "revoked");
+      assert.equal((await poller.onAlarm({ name: FLOW_TASK_POLL_ALARM })).state, "revoked");
+      assert.equal((await poller.kick()).state, "revoked");
+      assert.equal(directPollFetches, 0, "valid offline revocation must block direct polling");
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+      await poller.stop().catch(() => {});
+    }
+  }
+});
+
+test("C3: active pl.relay.unregister (online/offline/degraded), clearKeepaliveAlarm paths, and configuredLocalBaseUrl guard", { timeout: 15_000 }, async () => {
+  // Part A: Online unregister via handleMessage("pl.relay.unregister")
+  {
+    const storage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const alarmClears = [];
+    const ws = createMockWebSocket();
+    const relayId = "plr_host_c3_online";
+    const browserToken = "tok-c3-online";
+    const deviceId = "pl-c3-online-dev-01";
+    let taskSignal = null;
+    let taskStartedResolve;
+    const taskStarted = new Promise((resolve) => { taskStartedResolve = resolve; });
+    let releaseTask;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+      trustedPublicKeys: { "k1": "pub1" },
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken, authSeq: 2 }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: {
+        async create() {},
+        async clear(name) { alarmClears.push(name); },
+      },
+      fetchImpl: async (url) => {
+        if (String(url) === "http://127.0.0.1:47821/v1/health") {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        if (String(url) === `${GATEWAY}/api/identity`) {
+          return jsonResponse(SCOPE_A);
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+      createWebSocket: () => ws,
+      onTaskDispatch: async (_task, { signal }) => {
+        taskSignal = signal;
+        taskStartedResolve();
+        await new Promise((resolve) => { releaseTask = resolve; });
+        return { status: "succeeded", result: { late: true } };
+      },
+    });
+
+    try {
+      await client.connect();
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c3-on-nonce" });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId,
+        authSeq: 3,
+        relayId,
+        serverHmac: await signWelcomeHmac(browserToken, "c3-on-nonce", auth.clientNonce, relayId, deviceId),
+      });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_ACK));
+      await waitFor(() => client.isActiveAndConnected());
+
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.TASK_DISPATCH,
+        task: {
+          taskId: "plt_c3_online_task",
+          flowId: "custom-flow",
+          leaseToken: "lease_c3",
+          capabilityKind: "flow",
+          params: {},
+        },
+      });
+      await taskStarted;
+
+      alarmClears.length = 0;
+      const unregPromise = client.handleMessage({ type: "pl.relay.unregister", clearVaultIfLast: true });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.UNREGISTER_DEVICE));
+      const unregFrame = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.UNREGISTER_DEVICE);
+      assert.ok(unregFrame.requestId);
+      assert.equal(unregFrame.clearVaultIfLast, true);
+      assert.equal(taskSignal.aborted, true, "active in-flight task must abort on unregister");
+
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.UPSTREAM_RESPONSE,
+        requestId: unregFrame.requestId,
+        status: 200,
+        ok: true,
+        unregistered: true,
+        vaultCleared: true,
+        remainingSiblings: 0,
+      });
+
+      const res = await unregPromise;
+      releaseTask?.();
+      await flushMicrotasks(12);
+
+      assert.equal(res.ok, true);
+      assert.equal(res.connected, false);
+      assert.equal(res.enabled, false);
+      assert.equal(res.daemonUnregistered, true);
+      assert.equal(res.daemonPending, false);
+      assert.equal(res.daemonRunning, true);
+      assert.equal(client.isActiveAndConnected(), false);
+      assert.equal(ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.TASK_REPORT).length, 0);
+      assert.ok(alarmClears.includes(RELAY_KEEPALIVE_ALARM));
+      const cfg = await loadRelayConfig(storage);
+      assert.equal(cfg.enabled, false);
+      assert.equal(cfg.browserToken, "");
+      assert.equal(cfg.port, 0);
+      assert.equal(cfg.relayId, "");
+      assert.equal(cfg.authSeq, 0);
+    } finally {
+      releaseTask?.();
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Part B: Offline unregister through Native Host can succeed, queue, or fail.
+  const nativeOutcomes = [
+    {
+      name: "removed",
+      reply: { ok: true, daemonRunning: true, unregistered: true, vaultCleared: true },
+      expected: { daemonUnregistered: true, daemonPending: false, daemonRunning: true },
+    },
+    {
+      name: "queued",
+      reply: { ok: true, daemonRunning: false, unregistered: false, pendingQueued: true },
+      expected: { daemonUnregistered: false, daemonPending: true, daemonRunning: false },
+    },
+    {
+      name: "failed",
+      reply: null,
+      expected: { daemonUnregistered: false, daemonPending: false, daemonRunning: null },
+    },
+  ];
+  for (const { name, reply, expected } of nativeOutcomes) {
+    const storage = createMemoryStorage();
+    const alarmClears = [];
+    const nativeCalls = [];
+    const deviceId = `pl-c3-offline-${name}-01`;
+    const browserToken = `tok-c3-offline-${name}`;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId: "plr_host_c3_offline",
+      browserToken,
+      authSeq: 3,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      alarms: {
+        async create() {},
+        async clear(name) { alarmClears.push(name); },
+      },
+      nativeSend: async (msg) => {
+        nativeCalls.push(msg);
+        if (!reply) throw new Error("native_host_crashed");
+        return reply;
+      },
+    });
+
+    const res = await client.unregisterAndDisconnect({ clearVaultIfLast: true });
+    assert.equal(res.ok, true, name);
+    for (const [key, value] of Object.entries(expected)) assert.equal(res[key], value, name);
+    assert.equal(nativeCalls.length, 1, name);
+    assert.deepEqual(nativeCalls[0], {
+      op: "relay.unregister",
+      deviceId,
+      proof: createHmac("sha256", browserToken).update(`unregister:${deviceId}`).digest("hex"),
+      clearVaultIfLast: true,
+    }, name);
+    assert.ok(alarmClears.includes(RELAY_KEEPALIVE_ALARM), name);
+    const cfg = await loadRelayConfig(storage);
+    assert.equal(cfg.enabled, false, name);
+    assert.equal(cfg.browserToken, "", name);
+    assert.equal(cfg.port, 0, name);
+    assert.equal(cfg.authSeq, 0, name);
+  }
+
+  // Part C: clearKeepaliveAlarm across disconnect(), pair_required, failServerAuth(), and onAlarm(disabled/stopped)
+  {
+    const timers = createFakeTimerHarness();
+    const relayId = "plr_host_c3_alarms";
+
+    // C.1 disconnect() + onAlarm when stopped
+    const storage1 = createMemoryStorage();
+    const clears1 = [];
+    await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken: "tok-a1", authSeq: 1 }, storage1);
+    const client1 = createRelayClient({
+      storage: storage1,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear(name) { clears1.push(name); } },
+      fetchImpl: async () => jsonResponse({ ok: true, protocolVersion: 1, relayId }),
+      createWebSocket: () => createMockWebSocket(),
+    });
+    await client1.connect();
+    clears1.length = 0;
+    await client1.disconnect({ keepEnabled: true });
+    assert.ok(clears1.includes(RELAY_KEEPALIVE_ALARM), "disconnect() must clear keepalive alarm");
+
+    clears1.length = 0;
+    const stoppedAlarm = await client1.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+    assert.deepEqual(stoppedAlarm, { skipped: true, reason: "stopped" });
+    assert.ok(clears1.includes(RELAY_KEEPALIVE_ALARM), "onAlarm(stopped) must clear keepalive alarm");
+
+    // C.2 onAlarm when disabled
+    const storage2 = createMemoryStorage();
+    const clears2 = [];
+    await saveRelayConfig({ enabled: false }, storage2);
+    const client2 = createRelayClient({
+      storage: storage2,
+      sessionStorage: createMemoryStorage(),
+      alarms: { async create() {}, async clear(name) { clears2.push(name); } },
+    });
+    const disabledAlarm = await client2.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+    assert.deepEqual(disabledAlarm, { skipped: true, reason: "disabled" });
+    assert.ok(clears2.includes(RELAY_KEEPALIVE_ALARM), "onAlarm(disabled) must clear keepalive alarm");
+
+    // C.3 pair_required
+    const storage3 = createMemoryStorage();
+    const clears3 = [];
+    await saveRelayConfig({ enabled: true, browserToken: "" }, storage3);
+    const client3 = createRelayClient({
+      storage: storage3,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      alarms: { async create() {}, async clear(name) { clears3.push(name); } },
+      nativeSend: async () => ({ ok: false }),
+      fetchImpl: async () => jsonResponse({ ok: true, protocolVersion: 1, relayId }),
+    });
+    const pairReq = await client3.connect();
+    assert.deepEqual(pairReq, { ok: false, code: "pair_required" });
+    assert.ok(clears3.includes(RELAY_KEEPALIVE_ALARM), "pair_required must clear keepalive alarm");
+    await client3.disconnect({ keepEnabled: false });
+
+    // C.4 failServerAuth()
+    const storage4 = createMemoryStorage();
+    const clears4 = [];
+    const ws4 = createMockWebSocket();
+    await storage4.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-c3-bad-auth-01");
+    await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken: "tok-a4", authSeq: 1 }, storage4);
+    const client4 = createRelayClient({
+      storage: storage4,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear(name) { clears4.push(name); } },
+      fetchImpl: async () => jsonResponse({ ok: true, protocolVersion: 1, relayId }),
+      createWebSocket: () => ws4,
+    });
+    await client4.connect();
+    ws4.serverOpen();
+    ws4.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c3-fail-nonce" });
+    await waitFor(() => ws4.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    clears4.length = 0;
+    ws4.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: "pl-c3-bad-auth-01",
+      authSeq: 2,
+      relayId,
+      serverHmac: "0".repeat(64),
+    });
+    await waitFor(() => ws4.closedWith != null);
+    await flushMicrotasks(8);
+    assert.deepEqual(ws4.closedWith, { code: 1008, reason: "server_auth_failed" });
+    assert.ok(clears4.includes(RELAY_KEEPALIVE_ALARM), "failServerAuth() must clear keepalive alarm");
+    await client4.disconnect({ keepEnabled: false });
+  }
+
+  // Part D: configuredLocalBaseUrl guard when flowConfig has enabled=false while baseUrl is still stored
+  {
+    const storage = createMemoryStorage();
+    const sessionStorage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const ws = createMockWebSocket();
+    const relayId = "plr_host_c3_base_guard";
+    const browserToken = "tok-c3-base-guard";
+    const deviceId = "pl-c3-base-guard-01";
+    let identityFetches = 0;
+    let upstreamFetches = 0;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+      trustedPublicKeys: { "k1": "pub1" },
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken, authSeq: 1 }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage,
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target === "http://127.0.0.1:47821/v1/health") {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        if (target === `${GATEWAY}/api/identity`) {
+          identityFetches += 1;
+          return jsonResponse(SCOPE_A);
+        }
+        upstreamFetches += 1;
+        return jsonResponse({ ok: true });
+      },
+      createWebSocket: () => ws,
+    });
+
+    try {
+      await client.connect();
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c3-bg-nonce" });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId,
+        authSeq: 2,
+        relayId,
+        serverHmac: await signWelcomeHmac(browserToken, "c3-bg-nonce", auth.clientNonce, relayId, deviceId),
+      });
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+        relayId,
+        mode: "leader_proxy",
+        relayMode: "loopback",
+        isAuthLeader: true,
+        paired: false,
+        browserCount: 1,
+        scope: SCOPE_A,
+        baseUrl: GATEWAY,
+      });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT));
+      assert.equal((await client.getStatus()).isAuthLeader, true);
+
+      // Disconnect gateway locally: enabled=false while baseUrl=GATEWAY remains persisted
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+        enabled: false,
+        baseUrl: GATEWAY,
+        deviceId,
+        trustedPublicKeys: { "k1": "pub1" },
+      });
+      identityFetches = 0;
+      upstreamFetches = 0;
+
+      // 1. reportAuthAndDevice() reports loggedIn=false without calling /api/identity
+      const reported = await client.reportAuthAndDevice();
+      assert.equal(identityFetches, 0, "disabled gateway config must not call /api/identity");
+      assert.equal(reported.loggedIn, false);
+      const lastAuthReport = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).at(-1);
+      assert.equal(lastAuthReport.loggedIn, false);
+
+      // 2. UPSTREAM_FETCH replies with base_url_not_allowed and does not proxy
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+        requestId: "c3-blocked-fetch",
+        baseUrl: GATEWAY,
+        method: "POST",
+        path: "/api/pagelens/flows/tasks/poll",
+        scope: SCOPE_A,
+        body: {},
+      });
+      // 3. AUTH_MINT_RELAY_TOKEN replies with base_url_not_allowed and does not proxy
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.AUTH_MINT_RELAY_TOKEN,
+        requestId: "c3-blocked-mint",
+        baseUrl: GATEWAY,
+        method: "POST",
+        path: "/api/pagelens/relays/issue",
+        scope: SCOPE_A,
+        body: {},
+      });
+
+      await waitFor(() =>
+        ws.sent.some((m) => m.requestId === "c3-blocked-fetch")
+        && ws.sent.some((m) => m.requestId === "c3-blocked-mint"));
+
+      const fetchReply = ws.sent.find((m) => m.requestId === "c3-blocked-fetch");
+      const mintReply = ws.sent.find((m) => m.requestId === "c3-blocked-mint");
+      assert.equal(fetchReply.status, 403);
+      assert.equal(fetchReply.body?.code, "base_url_not_allowed");
+      assert.equal(mintReply.ok, false);
+      assert.equal(mintReply.error, "base_url_not_allowed");
+      assert.equal(identityFetches, 0);
+      assert.equal(upstreamFetches, 0);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("C4: leader-proxy passes through 410/401/403 and sanitized JSON across all 7 endpoints with zero retries and selective AUTH_REPORT refresh", { timeout: 15_000 }, async () => {
+  const endpoints = [
+    { method: "POST", path: "/api/pagelens/flows/tasks/poll", body: { deviceId: "pl-c4-dev" } },
+    { method: "POST", path: "/api/pagelens/flows/tasks/plt_c4_1/report", body: { status: "succeeded" } },
+    { method: "POST", path: "/api/pagelens/flows/resolve", body: { flowIds: ["web-page-collector"] } },
+    { method: "POST", path: "/api/pagelens/flows/keys", body: {} },
+    { method: "POST", path: "/api/pagelens/flows/catalog", body: {} },
+    { method: "GET", path: "/api/identity", body: undefined },
+    { method: "POST", path: "/api/pagelens/relays/issue", body: { relayId: "plr_host_c4", machineId: "plm-c4" } },
+  ];
+
+  const errorCases = [
+    {
+      status: 410,
+      code: "DEVICE_REVOKED",
+      payload: {
+        ok: false,
+        code: "device_revoked",
+        error: "device_revoked",
+        deviceId: "pl-c4-dev",
+        cookie: "secret",
+        setCookie: "s=1",
+      },
+    },
+    {
+      status: 401,
+      code: "auth_required",
+      payload: {
+        ok: false,
+        code: "auth_required",
+        cookie: "secret",
+      },
+    },
+    {
+      status: 403,
+      code: "business_forbidden",
+      payload: {
+        ok: false,
+        code: "business_forbidden",
+        cookie: "secret",
+      },
+    },
+  ];
+
+  // 1. Matrix across all 7 paths via executeLeaderProxyFetch (+ executeLeaderMintRelayToken for /relays/issue)
+  for (const ep of endpoints) {
+    for (const errCase of errorCases) {
+      let targetCalls = 0;
+      const fetchImpl = async (url) => {
+        const target = String(url);
+        if (target === `${GATEWAY}${ep.path}`) {
+          targetCalls += 1;
+          return jsonResponse(errCase.payload, errCase.status);
+        }
+        if (target === `${GATEWAY}/api/identity`) {
+          return jsonResponse(SCOPE_A);
+        }
+        return jsonResponse({ ok: false }, 404);
+      };
+
+      const label = `proxy ${ep.method} ${ep.path} -> ${errCase.status}`;
+      const res = await executeLeaderProxyFetch({
+        requestId: `c4-${errCase.status}`,
+        baseUrl: GATEWAY,
+        method: ep.method,
+        path: ep.path,
+        scope: ep.method === "POST" ? SCOPE_A : undefined,
+        ...(ep.body !== undefined ? { body: ep.body } : {}),
+      }, { fetchImpl, allowedBaseUrl: GATEWAY });
+
+      const expectedCode = ep.method === "GET" && errCase.status === 410 ? errCase.payload.code : errCase.code;
+      assert.equal(res.ok, false, label);
+      assert.equal(res.status, errCase.status, `${label}: exact HTTP status must pass through`);
+      assert.equal(res.code, expectedCode, `${label}: error code must match`);
+      assert.equal(res.body?.code, expectedCode, `${label}: sanitized JSON body must keep code`);
+      assert.equal(Object.hasOwn(res.body, "cookie"), false, `${label}: cookie stripped`);
+      assert.equal(Object.hasOwn(res.body, "setCookie"), false, `${label}: setCookie stripped`);
+      assert.equal(targetCalls, 1, `${label}: zero retries allowed`);
+
+      if (ep.path === "/api/pagelens/relays/issue") {
+        let mintCalls = 0;
+        const mintFetch = async (url) => {
+          const target = String(url);
+          if (target === `${GATEWAY}/api/pagelens/relays/issue`) {
+            mintCalls += 1;
+            return jsonResponse(errCase.payload, errCase.status);
+          }
+          if (target === `${GATEWAY}/api/identity`) {
+            return jsonResponse(SCOPE_A);
+          }
+          return jsonResponse({ ok: false }, 404);
+        };
+        const mintLabel = `mint ${ep.path} -> ${errCase.status}`;
+        const mintRes = await executeLeaderMintRelayToken({
+          requestId: `c4-mint-${errCase.status}`,
+          baseUrl: GATEWAY,
+          scope: SCOPE_A,
+          relayId: "plr_host_c4",
+          machineId: "plm-c4",
+        }, { fetchImpl: mintFetch, allowedBaseUrl: GATEWAY });
+
+        assert.equal(mintRes.ok, false, mintLabel);
+        assert.equal(mintRes.status, errCase.status, `${mintLabel}: exact HTTP status must pass through`);
+        assert.equal(mintRes.code, errCase.code, `${mintLabel}: error code must match`);
+        assert.equal(mintRes.body?.code, errCase.code, `${mintLabel}: sanitized JSON body must keep code`);
+        assert.equal(Object.hasOwn(mintRes.body, "cookie"), false, `${mintLabel}: cookie stripped`);
+        assert.equal(Object.hasOwn(mintRes.body, "setCookie"), false, `${mintLabel}: setCookie stripped`);
+        assert.equal(mintCalls, 1, `${mintLabel}: zero retries allowed`);
+      }
+    }
+  }
+
+  // 2. On 410 device_revoked, even if post-fetch /api/identity fails, executeLeaderProxyFetch preserves 410 device_revoked
+  for (const ep of endpoints.filter((e) => e.method === "POST")) {
+    let identityCount = 0;
+    let targetCalls = 0;
+    const res = await executeLeaderProxyFetch({
+      requestId: "c4-410-post-id-fail",
+      baseUrl: GATEWAY,
+      method: ep.method,
+      path: ep.path,
+      scope: SCOPE_A,
+      body: ep.body,
+    }, {
+      allowedBaseUrl: GATEWAY,
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target === `${GATEWAY}/api/identity`) {
+          identityCount += 1;
+          if (identityCount === 1) return jsonResponse(SCOPE_A);
+          return jsonResponse({ error: "unauthorized" }, 401);
+        }
+        if (target === `${GATEWAY}${ep.path}`) {
+          targetCalls += 1;
+          return jsonResponse(errorCases[0].payload, 410);
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+    });
+    assert.equal(res.ok, false, ep.path);
+    assert.equal(res.status, 410, `${ep.path}: 410 must survive post-fetch /api/identity failure`);
+    assert.equal(res.code, "DEVICE_REVOKED", ep.path);
+    assert.equal(res.verifiedScope, null, ep.path);
+    assert.equal(res.body?.code, "DEVICE_REVOKED", ep.path);
+    assert.equal(Object.hasOwn(res.body, "cookie"), false, ep.path);
+    assert.equal(Object.hasOwn(res.body, "setCookie"), false, ep.path);
+    assert.equal(targetCalls, 1, ep.path);
+  }
+
+  // 3. RelayClient UPSTREAM_FETCH: 410 device_revoked & business 403 do NOT trigger AUTH_REPORT; 401 auth_required DOES
+  const storage = createMemoryStorage();
+  const sessionStorage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const ws = createMockWebSocket();
+  const relayId = "plr_host_c4_client";
+  const browserToken = "tok-c4-client";
+  const deviceId = "pl-c4-leader-01";
+  let nextUpstreamResponse = { status: 410, payload: errorCases[0].payload };
+  let currentScope = SCOPE_A;
+
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId,
+    trustedPublicKeys: { "k1": "pub1" },
+  });
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken, authSeq: 1 }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage,
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    fetchImpl: async (url) => {
+      const target = String(url);
+      if (target === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (target === `${GATEWAY}/api/identity`) {
+        return currentScope ? jsonResponse(currentScope) : jsonResponse({ error: "unauthorized" }, 401);
+      }
+      if (Object.hasOwn(nextUpstreamResponse, "afterScope")) currentScope = nextUpstreamResponse.afterScope;
+      return jsonResponse(nextUpstreamResponse.payload, nextUpstreamResponse.status);
+    },
+    createWebSocket: () => ws,
+  });
+
+  try {
+    await client.connect();
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c4-cli-nonce" });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId,
+      authSeq: 2,
+      relayId,
+      serverHmac: await signWelcomeHmac(browserToken, "c4-cli-nonce", auth.clientNonce, relayId, deviceId),
+    });
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "leader_proxy",
+      relayMode: "loopback",
+      isAuthLeader: true,
+      paired: false,
+      browserCount: 1,
+      scope: SCOPE_A,
+      baseUrl: GATEWAY,
+    });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT));
+    const reportsBaseline = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length;
+
+    // 410 device_revoked -> passthrough, ZERO extra AUTH_REPORT, leader stays online
+    nextUpstreamResponse = { status: 410, payload: errorCases[0].payload };
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+      requestId: "c4-ws-410",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/tasks/poll",
+      scope: SCOPE_A,
+      body: { deviceId: "pl-c4-dev" },
+    });
+    await waitFor(() => ws.sent.some((m) => m.requestId === "c4-ws-410"));
+    await flushMicrotasks(10);
+    const reply410 = ws.sent.find((m) => m.requestId === "c4-ws-410");
+    assert.equal(reply410.status, 410);
+    assert.equal(reply410.body?.code, "DEVICE_REVOKED");
+    assert.equal(Object.hasOwn(reply410.body, "cookie"), false);
+    assert.equal(Object.hasOwn(reply410.body, "setCookie"), false);
+    assert.equal(
+      ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length,
+      reportsBaseline,
+      "410 device_revoked must NOT trigger leader AUTH_REPORT / logout",
+    );
+    assert.equal((await client.getStatus()).isAuthLeader, true);
+
+    // 403 business_forbidden -> passthrough, ZERO extra AUTH_REPORT
+    nextUpstreamResponse = { status: 403, payload: errorCases[2].payload };
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+      requestId: "c4-ws-403",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/catalog",
+      scope: SCOPE_A,
+      body: {},
+    });
+    await waitFor(() => ws.sent.some((m) => m.requestId === "c4-ws-403"));
+    await flushMicrotasks(10);
+    const reply403 = ws.sent.find((m) => m.requestId === "c4-ws-403");
+    assert.equal(reply403.status, 403);
+    assert.equal(reply403.body?.code, "business_forbidden");
+    assert.equal(Object.hasOwn(reply403.body, "cookie"), false);
+    assert.equal(
+      ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length,
+      reportsBaseline,
+      "business 403 must NOT trigger leader AUTH_REPORT",
+    );
+
+    // 401 auth_required -> passthrough AND triggers AUTH_REPORT refresh
+    nextUpstreamResponse = { status: 401, payload: errorCases[1].payload };
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+      requestId: "c4-ws-401",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/resolve",
+      scope: SCOPE_A,
+      body: {},
+    });
+    await waitFor(() => ws.sent.some((m) => m.requestId === "c4-ws-401"));
+    const reply401 = ws.sent.find((m) => m.requestId === "c4-ws-401");
+    assert.equal(reply401.status, 401);
+    assert.equal(reply401.body?.code, "auth_required");
+    assert.equal(Object.hasOwn(reply401.body, "cookie"), false);
+    await waitFor(() => ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length === reportsBaseline + 1);
+
+    nextUpstreamResponse = { status: 403, payload: errorCases[2].payload, afterScope: SCOPE_B };
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.UPSTREAM_FETCH,
+      requestId: "c4-ws-403-switch",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/catalog",
+      scope: SCOPE_A,
+      body: {},
+    });
+    const switchedReply = await waitFor(() => ws.sent.find(m => m.requestId === "c4-ws-403-switch"));
+    assert.equal(switchedReply.status, 403);
+    assert.equal(switchedReply.verifiedScope, null);
+    assert.deepEqual(switchedReply.body, { ok: false, code: "business_forbidden" });
+    assert.equal(Object.hasOwn(switchedReply, "refreshAuthReport"), false);
+    await waitFor(() => ws.sent.some(m => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT && m.scope?.userId === SCOPE_B.userId));
+
+    nextUpstreamResponse = { status: 403, payload: { ok: false, code: "relay_revoked" }, afterScope: null };
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.AUTH_MINT_RELAY_TOKEN,
+      requestId: "c4-ws-mint-revoked",
+      baseUrl: GATEWAY,
+      scope: SCOPE_B,
+      relayId,
+      machineId: "plm-c4-client",
+    });
+    const mintReply = await waitFor(() => ws.sent.find(m => m.requestId === "c4-ws-mint-revoked"));
+    assert.equal(mintReply.type, RELAY_MESSAGE_TYPES.AUTH_RELAY_TOKEN_GRANTED);
+    assert.equal(mintReply.status, 403);
+    assert.equal(mintReply.code, "relay_revoked");
+    assert.deepEqual(mintReply.body, { ok: false, code: "relay_revoked" });
+    assert.equal(Object.hasOwn(mintReply, "refreshAuthReport"), false);
+    await waitFor(() => ws.sent.some(m => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT && m.loggedIn === false));
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
+
+test("leader POST and mint preserve terminal errors across a failed after-identity probe", async () => {
+  const pollPath = "/api/pagelens/flows/tasks/poll";
+  const mintPath = "/api/pagelens/relays/issue";
+  const deviceRevoked = { ok: false, code: "DEVICE_REVOKED", error: "device_revoked" };
+  const relayRevoked = { ok: false, code: "relay_revoked", error: "relay_revoked" };
+  const afterLogout = () => jsonResponse({ error: "unauthorized" }, 401);
+  const afterAccountSwitch = () => jsonResponse(SCOPE_B);
+  const afterIndustrySwitch = () => jsonResponse(SCOPE_INDUSTRY_88);
+  const afterNetworkError = () => { throw new Error("identity network failure"); };
+  const scenarios = [
+    ...[afterLogout, afterAccountSwitch, afterIndustrySwitch, afterNetworkError].map(after => ({
+      name: `empty poll 410 plus ${after.name}`,
+      response: () => new Response(null, { status: 410 }),
+      after,
+      status: 410,
+      body: deviceRevoked,
+    })),
+    {
+      name: "HTML poll 410 plus account switch",
+      response: () => new Response("<html>Gone</html>", { status: 410, headers: { "Content-Type": "text/html" } }),
+      after: afterAccountSwitch,
+      status: 410,
+      body: deviceRevoked,
+    },
+    {
+      name: "explicit DEVICE_REVOKED keeps its 409 status",
+      response: () => jsonResponse({ ok: false, code: "DEVICE_REVOKED", cookie: "secret" }, 409),
+      after: afterIndustrySwitch,
+      status: 409,
+      body: deviceRevoked,
+    },
+    {
+      name: "a 2xx revocation exposes only the terminal error when identity changed",
+      response: () => jsonResponse({ ok: false, code: "device_revoked", task: { taskId: "wrong-account-task" } }),
+      after: afterAccountSwitch,
+      status: 410,
+      body: deviceRevoked,
+    },
+    {
+      name: "original 401 plus account switch",
+      response: () => jsonResponse({ ok: false, code: "upstream_auth_denied", data: { setCookie: "secret", hint: "retry" } }, 401),
+      after: afterAccountSwitch,
+      status: 401,
+      body: { ok: false, code: "upstream_auth_denied", data: { hint: "retry" } },
+    },
+    {
+      name: "original 403 plus logout",
+      response: () => jsonResponse({ ok: false, code: "business_forbidden", authorization: "secret" }, 403),
+      after: afterLogout,
+      status: 403,
+      body: { ok: false, code: "business_forbidden" },
+    },
+    {
+      name: "empty mint 410 plus network failure",
+      mint: true,
+      response: () => new Response(null, { status: 410 }),
+      after: afterNetworkError,
+      status: 410,
+      body: relayRevoked,
+    },
+    ...[[403, "relay_revoked"], [401, "relay_unauthorized"], [403, "device_revoked"]].map(([status, code]) => ({
+      name: `mint ${status} ${code} plus logout`,
+      mint: true,
+      response: () => jsonResponse({ ok: false, code, data: { browserToken: "secret", cookie: "secret", hint: "revoked" } }, status),
+      after: afterLogout,
+      status,
+      body: { ...(code === "device_revoked" ? deviceRevoked : { ok: false, code }), data: { hint: "revoked" } },
+    })),
+  ];
+
+  for (const scenario of scenarios) {
+    const calls = [];
+    const targetPath = scenario.mint ? mintPath : pollPath;
+    const request = { requestId: scenario.name, baseUrl: GATEWAY, scope: SCOPE_INDUSTRY_6 };
+    const deps = {
+      allowedBaseUrl: GATEWAY,
+      fetchImpl: async (url) => {
+        const path = new URL(url).pathname;
+        calls.push(path);
+        if (path === "/api/identity") return calls.length === 1 ? jsonResponse(SCOPE_INDUSTRY_6) : scenario.after();
+        assert.equal(path, targetPath);
+        return scenario.response();
+      },
+    };
+    const result = scenario.mint
+      ? await executeLeaderMintRelayToken({ ...request, relayId: "plr_host_mint", machineId: "plm-mint" }, deps)
+      : await executeLeaderProxyFetch({ ...request, method: "POST", path: pollPath, body: { deviceId: "pl-device-1" } }, deps);
+    assert.equal(result.ok, false, scenario.name);
+    assert.equal(result.status, scenario.status, scenario.name);
+    assert.equal(result.code, scenario.body.code, scenario.name);
+    assert.deepEqual(result.body, scenario.body, scenario.name);
+    assert.equal(result.verifiedScope, null, scenario.name);
+    assert.equal(result.refreshAuthReport, true, scenario.name);
+    assert.deepEqual(calls, ["/api/identity", targetPath, "/api/identity"], scenario.name);
+  }
+});
+
+const LEADER_TERMINAL_ROUTES = [
+  {
+    path: "/api/pagelens/flows/tasks/poll",
+    execute(path, deps) {
+      return executeLeaderProxyFetch({
+        baseUrl: GATEWAY, scope: SCOPE_A, method: "POST", path, body: { deviceId: "pl-device-1" },
+      }, deps);
+    },
+  },
+  {
+    path: "/api/pagelens/relays/issue",
+    execute(path, deps) {
+      return executeLeaderMintRelayToken({
+        baseUrl: GATEWAY, scope: SCOPE_A, path, relayId: "plr_host_mint", machineId: "plm-mint",
+      }, deps);
+    },
+  },
+];
+
+test("leader POST and mint normalize HTTP 200 nested device revocation", async (t) => {
+  const terminal = { ok: false, code: "DEVICE_REVOKED", error: "device_revoked" };
+
+  for (const { path: targetPath, execute } of LEADER_TERMINAL_ROUTES) {
+    for (const nested of [{ code: "DEVICE_REVOKED" }, { error: "device_revoked" }]) {
+      for (const identityChanged of [false, true]) {
+        const label = `${targetPath} ${Object.keys(nested)[0]}, identity ${identityChanged ? "changed" : "stable"}`;
+        await t.test(label, async () => {
+          const calls = [];
+          const result = await execute(targetPath, {
+            allowedBaseUrl: GATEWAY,
+            fetchImpl: async (url) => {
+              const path = new URL(url).pathname;
+              calls.push(path);
+              if (path === "/api/identity") {
+                return jsonResponse(calls.length > 1 && identityChanged ? SCOPE_B : SCOPE_A);
+              }
+              assert.equal(path, targetPath);
+              return jsonResponse({
+                ok: true,
+                cookie: "secret",
+                data: { ...nested, browserToken: "secret", message: "Device access ended" },
+              });
+            },
+          });
+
+          assert.equal(result.ok, false);
+          assert.equal(result.status, 410);
+          assert.equal(result.code, "DEVICE_REVOKED");
+          assert.equal(result.verifiedScope, null);
+          assert.equal(Boolean(result.refreshAuthReport), identityChanged);
+          assert.deepEqual(result.body, identityChanged ? terminal : {
+            ...terminal,
+            data: { ...nested, message: "Device access ended" },
+          });
+          assert.equal(result.relayToken, undefined);
+          assert.deepEqual(calls, ["/api/identity", targetPath, "/api/identity"]);
+        });
+      }
+    }
+  }
+});
+
+test("leader POST and mint preserve a message-only 401 after identity becomes unavailable", async (t) => {
+  for (const { path: targetPath, execute } of LEADER_TERMINAL_ROUTES) {
+    await t.test(targetPath, async () => {
+      const calls = [];
+      const result = await execute(targetPath, {
+        allowedBaseUrl: GATEWAY,
+        fetchImpl: async (url) => {
+          const path = new URL(url).pathname;
+          calls.push(path);
+          if (path === "/api/identity") {
+            return calls.length === 1 ? jsonResponse(SCOPE_A) : jsonResponse({ message: "Identity unavailable" }, 503);
+          }
+          assert.equal(path, targetPath);
+          return jsonResponse({ message: "Unauthorized" }, 401);
+        },
+      });
+
+      assert.equal(result.ok, false);
+      assert.equal(result.status, 401);
+      assert.deepEqual(result.body, { message: "Unauthorized" });
+      assert.equal(result.verifiedScope, null);
+      assert.equal(result.refreshAuthReport, true);
+      assert.deepEqual(calls, ["/api/identity", targetPath, "/api/identity"]);
+    });
+  }
+});
+
+test("native bootstrap and pairing revocation stop reconnect and persist the old device's terminal state", async () => {
+  const cases = [
+    { name: "native-status-and-code", nativeReply: { ok: false, status: 410, code: "device_revoked" } },
+    { name: "native-status", nativeReply: { ok: false, status: 410 } },
+    { name: "native-code", nativeReply: { ok: false, code: "device_revoked" } },
+    { name: "native-old-token", nativeReply: { ok: false, status: 410 }, browserToken: "old-token" },
+    { name: "pair-status", pairReply: () => new Response(null, { status: 410 }) },
+    { name: "pair-code", pairReply: () => jsonResponse({ ok: false, code: "device_revoked" }, 403) },
+  ];
+  for (const { name, nativeReply, pairReply, browserToken = "" } of cases) {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const deviceId = `pl-revocation-${name}`;
+    const alarms = [];
+    const nativeCalls = [];
+    const pairCalls = [];
+    let healthCalls = 0;
+    let sockets = 0;
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId });
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, deviceId);
+    await saveRelayConfig({ enabled: true, browserToken }, storage);
+
+    const deps = {
+      storage,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear(alarm) { alarms.push(alarm); } },
+      nativeSend: async (request) => {
+        nativeCalls.push(request);
+        return nativeReply;
+      },
+      fetchImpl: async (url, init) => {
+        if (String(url) === `${GATEWAY}/api/identity`) return jsonResponse(SCOPE_A);
+        if (String(url).endsWith("/v1/pair")) {
+          pairCalls.push(JSON.parse(init.body));
+          return pairReply();
+        }
+        healthCalls += 1;
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId: "plr_host_revoked" });
+      },
+      createWebSocket: () => {
+        sockets += 1;
+        return createMockWebSocket();
+      },
+    };
+    const client = createRelayClient(deps);
+    try {
+      if (pairReply) {
+        const result = await client.pair({ code: "ABCDEFGH", port: 47821 });
+        assert.equal(result.ok, false, name);
+        assert.equal(result.code, "device_revoked", name);
+        assert.deepEqual(pairCalls, [{ code: "ABCDEFGH", deviceId }], name);
+      } else {
+        if (browserToken) {
+          assert.deepEqual(await client.connect({ forceBootstrap: true }), { ok: false, code: "device_revoked" }, name);
+        } else {
+          assert.equal((await client.kick()).state, "revoked", name);
+        }
+        assert.equal(nativeCalls[0]?.op, "relay.bootstrap", name);
+        assert.equal(nativeCalls[0]?.deviceId, deviceId, name);
+      }
+      const marker = await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      assert.equal(marker?.revoked, true, name);
+      assert.equal(marker?.revokedDeviceId, deviceId, name);
+      assert.equal(marker?.reason, "device_revoked", name);
+      assert.equal(marker?.scope, "device", name);
+      assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), undefined, name);
+      assert.equal(Boolean((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId), false, name);
+      const config = await loadRelayConfig(storage);
+      assert.equal(config.enabled, false, name);
+      assert.equal(config.browserToken, "", name);
+
+      const restarted = createRelayClient({ ...deps, sessionStorage: createMemoryStorage() });
+      assert.deepEqual(await restarted.connect(), { ok: false, code: "device_revoked" }, name);
+      assert.deepEqual(await restarted.onAlarm({ name: RELAY_KEEPALIVE_ALARM }), { skipped: true, reason: "revoked" }, name);
+      assert.equal(nativeCalls.length, nativeReply ? 1 : 0, name);
+      assert.equal(healthCalls, 0, name);
+      assert.equal(sockets, 0, name);
+      assert.equal(timers.armed().length, 0, name);
+      assert.ok(alarms.includes(RELAY_KEEPALIVE_ALARM), name);
+    } finally {
+      await client.disconnect({ keepEnabled: false });
+    }
+  }
+});
+
+test("native bootstrap ignores a delayed 410 after replacing the stored device and credentials", async () => {
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const oldDeviceId = "pl-old-bootstrap";
+  const newDeviceId = "pl-new-bootstrap";
+  const relayId = "plr_host_bootstrap_race";
+  const newToken = "new-bootstrap-token";
+  const flowConfig = { enabled: true, baseUrl: GATEWAY, deviceId: oldDeviceId };
+  const relayConfig = { enabled: true, port: 47821, relayId, browserToken: "old-bootstrap-token", authSeq: 1 };
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, flowConfig);
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, oldDeviceId);
+  await saveRelayConfig(relayConfig, storage);
+
+  const revokedWrites = [];
+  const originalSet = storage.set;
+  storage.set = async (key, value) => {
+    if (key === RELAY_STATUS_STORAGE_KEY && value?.revoked) revokedWrites.push(value);
+    await originalSet(key, value);
+  };
+  const relayEvents = [];
+  const nativeCalls = [];
+  const sockets = [];
+  const revokedReply = { ok: false, status: 410, code: "device_revoked" };
+  let releaseBootstrap;
+  const pendingBootstrap = new Promise((resolve) => { releaseBootstrap = resolve; });
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    flowTasks: { onRelayStateChanged(event) { relayEvents.push(event); } },
+    nativeSend: async (request) => {
+      nativeCalls.push(request);
+      return pendingBootstrap;
+    },
+    fetchImpl: async (url) => {
+      if (String(url) === `${GATEWAY}/api/identity`) return jsonResponse(SCOPE_A);
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      return new Response(null, { status: 404 });
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  const oldConnection = client.connect({ forceBootstrap: true });
+  try {
+    await waitFor(() => nativeCalls.length === 1);
+    assert.equal(nativeCalls[0].op, "relay.bootstrap");
+    assert.equal(nativeCalls[0].deviceId, oldDeviceId);
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...flowConfig, deviceId: newDeviceId });
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, newDeviceId);
+    const installedRelay = await saveRelayConfig({ browserToken: newToken, authSeq: 3 }, storage);
+
+    releaseBootstrap(revokedReply);
+    await oldConnection;
+
+    assert.deepEqual(await loadRelayConfig(storage), installedRelay);
+    assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, newDeviceId);
+    assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), newDeviceId);
+    assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+    assert.notEqual((await storage.get(RELAY_STATUS_STORAGE_KEY))?.state, "revoked");
+    const status = await client.getStatus();
+    assert.equal(status.enabled, true);
+    assert.equal(status.hasBrowserToken, true);
+    assert.notEqual(status.state, "revoked");
+
+    assert.deepEqual(await client.connect({ forceReconnect: true }), { ok: true, port: 47821 });
+    const ws = sockets.at(-1);
+    const nonce = "bootstrap-race-nonce";
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce });
+    const auth = await waitFor(() => ws.sent.find((message) => message.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    assert.equal(auth.deviceId, newDeviceId);
+    assert.equal(auth.authSeq, 3);
+    assert.equal(auth.hmac, await hmacSha256Hex(newToken, nonce));
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId: newDeviceId,
+      relayId,
+      authSeq: 4,
+      serverHmac: await signWelcomeHmac(newToken, nonce, auth.clientNonce, relayId, newDeviceId),
+    });
+    await waitFor(async () => (await client.getStatus()).authenticated);
+    assert.equal((await loadRelayConfig(storage)).authSeq, 4);
+    assert.equal(nativeCalls.length, 1);
+    assert.deepEqual(revokedWrites, []);
+    assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
+  } finally {
+    releaseBootstrap(revokedReply);
+    await oldConnection;
+    await client.disconnect({ keepEnabled: false });
+  }
+});
+
+test("stopRevoked aborts when a new device and relay credentials land while persistDeviceRevocation holds the lock", async () => {
+  const storage = createMemoryStorage();
+  const oldId = "pl-toctou-old-device";
+  const newId = "pl-toctou-new-device";
+  const newToken = "new-toctou-browser-token";
+  const relayId = "plr_host_toctou_revoke";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: oldId });
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, oldId);
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: "old-toctou-browser-token",
+    authSeq: 1,
+  }, storage);
+
+  let releaseLock;
+  const lockGate = new Promise((resolve) => { releaseLock = resolve; });
+  let lockEntered = false;
+  const heldLock = withFlowReleaseDeviceLock(async () => {
+    lockEntered = true;
+    await lockGate;
+  });
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(lockEntered, true);
+
+  let releasePrecheck;
+  const precheckGate = new Promise((resolve) => { releasePrecheck = resolve; });
+  const precheckKeys = new Set([
+    FLOW_RELEASE_STORAGE_KEYS.config,
+    FLOW_RELEASE_STORAGE_KEYS.deviceId,
+    FLOW_RELEASE_DEVICE_NAME_KEY,
+  ]);
+  let gatedReads = 0;
+  let revokedStateReads = 0;
+  let firstConfigDeviceId;
+  const originalGet = storage.get.bind(storage);
+  storage.get = async (key) => {
+    if (gatedReads < 3 && precheckKeys.has(key)) {
+      gatedReads += 1;
+      await precheckGate;
+    }
+    if (key === FLOW_RELEASE_STORAGE_KEYS.revokedState) revokedStateReads += 1;
+    const value = await originalGet(key);
+    if (key === FLOW_RELEASE_STORAGE_KEYS.config && firstConfigDeviceId === undefined) {
+      firstConfigDeviceId = value?.deviceId ?? "";
+    }
+    return value;
+  };
+
+  const stateEvents = [];
+  const relayEvents = [];
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    alarms: { async create() {}, async clear() {} },
+    onStateChange(event) { stateEvents.push(event); },
+    flowTasks: { onRelayStateChanged(event) { relayEvents.push(event); } },
+  });
+
+  const stopping = client.onDeviceRevoked({ deviceId: oldId, reason: "device_revoked", scope: "device" });
+  assert.equal(gatedReads, 3, "stopRevoked must pass the pre-lock deviceId read before the swap");
+  releasePrecheck();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(firstConfigDeviceId, oldId);
+  assert.equal(revokedStateReads, 0, "persistDeviceRevocation must still be waiting on the device lock");
+
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: newId });
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, newId);
+  const installedRelay = await saveRelayConfig({ enabled: true, browserToken: newToken, authSeq: 4 }, storage);
+
+  releaseLock();
+  await heldLock;
+  const status = await stopping;
+
+  assert.ok(revokedStateReads >= 1, "persistDeviceRevocation must observe storage after the new install");
+  assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, newId);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), newId);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.deepEqual(await loadRelayConfig(storage), installedRelay);
+  const relayStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+  assert.notEqual(relayStatus?.state, "revoked");
+  assert.notEqual(relayStatus?.revoked, true);
+  assert.equal(status.enabled, true);
+  assert.equal(status.hasBrowserToken, true);
+  assert.equal(status.deviceId, newId);
+  assert.notEqual(status.state, "revoked");
+  assert.equal(status.revoked, undefined);
+  assert.equal(stateEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
+  assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
+
+  const followed = await client.getStatus();
+  assert.equal(followed.enabled, true);
+  assert.equal(followed.hasBrowserToken, true);
+  assert.equal(followed.deviceId, newId);
+  assert.notEqual(followed.state, "revoked");
+});
+
+test("C5: onAlarm() backoff discipline across all 5 states and concurrent connect() lock prevents duplicate port scans/sockets", { timeout: 15_000 }, async () => {
+  // 1. daemon_unavailable (10 ports + armed reconnectTimer) -> skips with ZERO 10-port scans
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    let healthProbes = 0;
+    await saveRelayConfig({
+      enabled: true,
+      relayId: "plr_host_c5_unavail",
+      browserToken: "tok-c5-1",
+      authSeq: 1,
+    }, storage);
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => ({ ok: false }),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) healthProbes += 1;
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    try {
+      const conn = await client.connect();
+      assert.deepEqual(conn, { ok: false, code: "daemon_unavailable" });
+      assert.equal(healthProbes, 10, "initial failed connect probes all 10 relay ports");
+      assert.equal(timers.armed().length, 1, "reconnectTimer must be armed");
+
+      healthProbes = 0;
+      const alarmRes = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      assert.equal(alarmRes.skipped, true);
+      assert.equal(healthProbes, 0, "onAlarm in daemon_unavailable backoff must do ZERO port scans");
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // 2. pair_required -> returns { skipped: true, reason: "pair_required" } with ZERO port scans
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    let healthProbes = 0;
+    await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => ({ ok: false }),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) {
+          healthProbes += 1;
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId: "plr_host_c5_pair" });
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+    });
+    try {
+      const conn = await client.connect();
+      assert.deepEqual(conn, { ok: false, code: "pair_required" });
+      healthProbes = 0;
+      const alarmRes = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      assert.deepEqual(alarmRes, { skipped: true, reason: "pair_required" });
+      assert.equal(healthProbes, 0);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // 3. auth_failed (after WS 1008 auth_failed & failed native bootstrap) -> skips with reason="auth_failed", ZERO scans
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    let healthProbes = 0;
+    const relayId = "plr_host_c5_auth_fail";
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-c5-authfail-01");
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken: "stale-tok-c5",
+      authSeq: 2,
+    }, storage);
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => ({ ok: false }),
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) {
+          healthProbes += 1;
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      await client.connect();
+      const ws = sockets[0];
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c5-af-nonce" });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      ws.serverClose(1008, "auth_failed");
+      await waitFor(() => timers.armed().some((t) => t.ms === 60_000));
+
+      healthProbes = 0;
+      const wsBefore = sockets.length;
+      const alarmRes = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      assert.deepEqual(alarmRes, { skipped: true, reason: "auth_failed" });
+      assert.equal(healthProbes, 0);
+      assert.equal(sockets.length, wsBefore);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // 4. intentionallyStopped (after disconnect({ keepEnabled: true })) -> skipped "stopped", clears alarm, ZERO scans
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const alarmClears = [];
+    const sockets = [];
+    let healthProbes = 0;
+    const relayId = "plr_host_c5_stopped";
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken: "tok-c5-stop",
+      authSeq: 1,
+    }, storage);
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear(name) { alarmClears.push(name); } },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) {
+          healthProbes += 1;
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      await client.connect();
+      await client.disconnect({ keepEnabled: true });
+      healthProbes = 0;
+      alarmClears.length = 0;
+      const wsBefore = sockets.length;
+
+      const alarmRes = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      assert.deepEqual(alarmRes, { skipped: true, reason: "stopped" });
+      assert.ok(alarmClears.includes(RELAY_KEEPALIVE_ALARM));
+      assert.equal(healthProbes, 0);
+      assert.equal(sockets.length, wsBefore);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // 5. revoked -> skipped "revoked", clears alarm, ZERO scans
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const alarmClears = [];
+    const sockets = [];
+    let healthProbes = 0;
+    const relayId = "plr_host_c5_revoked";
+    const browserToken = "tok-c5-revoked";
+    const deviceId = "pl-c5-revoked-01";
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({ enabled: true, port: 47821, relayId, browserToken, authSeq: 1 }, storage);
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear(name) { alarmClears.push(name); } },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) {
+          healthProbes += 1;
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+    try {
+      await client.connect();
+      const ws = sockets[0];
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "c5-rev-nonce" });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId,
+        authSeq: 2,
+        relayId,
+        serverHmac: await signWelcomeHmac(browserToken, "c5-rev-nonce", auth.clientNonce, relayId, deviceId),
+      });
+      await waitFor(() => client.isActiveAndConnected());
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.RELAY_REVOKED, relayId, reason: "relay_revoked" });
+      await waitFor(async () => (await client.getStatus()).state === "revoked");
+
+      healthProbes = 0;
+      alarmClears.length = 0;
+      const wsBefore = sockets.length;
+      const alarmRes = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      assert.deepEqual(alarmRes, { skipped: true, reason: "revoked" });
+      assert.ok(alarmClears.includes(RELAY_KEEPALIVE_ALARM));
+      assert.equal(healthProbes, 0);
+      assert.equal(sockets.length, wsBefore);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // 6. Concurrent connect() lock: stall /v1/health, fire 5 concurrent connect() + onAlarm()
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const relayId = "plr_host_c5_lock";
+    let healthCalls = 0;
+    let healthEnteredResolve;
+    const healthEntered = new Promise((resolve) => { healthEnteredResolve = resolve; });
+    let releaseHealth;
+
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken: "tok-c5-lock",
+      authSeq: 1,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821, 47822, 47823],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async (url) => {
+        if (String(url) === "http://127.0.0.1:47821/v1/health") {
+          healthCalls += 1;
+          healthEnteredResolve();
+          await new Promise((resolve) => { releaseHealth = resolve; });
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      const p1 = client.connect();
+      const concurrent = [client.connect(), client.connect(), client.connect(), client.connect()];
+      await healthEntered;
+      const alarmDuringConnect = await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM });
+      const concurrentResults = await Promise.all(concurrent);
+
+      for (const r of concurrentResults) {
+        assert.deepEqual(r, { ok: true, connecting: true });
+      }
+      assert.equal(alarmDuringConnect.skipped, true);
+      assert.equal(healthCalls, 1, "only 1 port discovery pass while stalled");
+
+      releaseHealth();
+      const r1 = await p1;
+      assert.deepEqual(r1, { ok: true, port: 47821 });
+      assert.equal(healthCalls, 1, "only 1 port discovery pass total");
+      assert.equal(sockets.length, 1, "only 1 WebSocket created");
+    } finally {
+      releaseHealth?.();
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("C6: continuous 0-0 <-> 0-6 <-> standard 1 switching with 20-flow sync, 8 disconnect/reconnect rounds, zero leaked timers and zero console warnings/errors", { timeout: 20_000 }, async () => {
+  const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-c6-test-"));
+  const flowIds = Array.from({ length: 20 }, (_, i) => `flow-${String(i + 1).padStart(2, "0")}`);
+  const editionForHeader = (raw) => {
+    const code = String(raw || "").trim();
+    if (code === "0") return "0-0";
+    if (code === "6") return "0-6";
+    return "1";
+  };
+
+  // Real local mock cloud HTTP server
+  const cloudServer = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (chunk) => chunks.push(chunk));
+    req.on("end", () => {
+      const edition = editionForHeader(req.headers["x-industry-code"]);
+      const scope = { tenantId: "acme", userId: "9001", identify: "1", edition };
+      const replyJson = (status, body) => {
+        const text = JSON.stringify(body);
+        res.writeHead(status, {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(text),
+        });
+        res.end(text);
+      };
+
+      if (req.method === "GET" && req.url === "/api/identity") {
+        replyJson(200, scope);
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/pagelens/relays/issue") {
+        // Operate in leader_proxy mode so every catalog & resolve exercises leader-proxy scope/edition verification
+        replyJson(404, { ok: false, code: "relay_issue_disabled" });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/pagelens/flows/catalog") {
+        replyJson(200, {
+          ok: true,
+          edition,
+          flows: flowIds.map((flowId) => ({ flowId, edition, version: "1.0.0" })),
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/pagelens/flows/resolve") {
+        replyJson(200, {
+          ok: true,
+          edition,
+          serverTime: new Date().toISOString(),
+          flows: flowIds.map((flowId) => ({ flow_id: flowId, decision: "allow", edition })),
+        });
+        return;
+      }
+      if (req.method === "POST" && req.url === "/api/pagelens/flows/tasks/poll") {
+        replyJson(200, { ok: true, nextPollAfterMs: 60_000 });
+        return;
+      }
+      replyJson(404, { ok: false, code: "not_found" });
+    });
+  });
+
+  // Spy on console.error and console.warn (always restored in finally)
+  const origConsoleError = console.error;
+  const origConsoleWarn = console.warn;
+  const consoleErrors = [];
+  const consoleWarns = [];
+  console.error = (...args) => { consoleErrors.push(args); };
+  console.warn = (...args) => { consoleWarns.push(args); };
+
+  // Real timer-leak tracker for the RelayClients
+  const activeTimers = new Map();
+  let timerSeq = 1;
+  const trackedSetTimer = (fn, ms) => {
+    const id = timerSeq++;
+    const handle = setTimeout(() => {
+      activeTimers.delete(id);
+      fn();
+    }, ms);
+    activeTimers.set(id, { handle, ms });
+    return id;
+  };
+  const trackedClearTimer = (id) => {
+    const entry = activeTimers.get(id);
+    if (!entry) return;
+    activeTimers.delete(id);
+    clearTimeout(entry.handle);
+  };
+
+  let daemon = null;
+  let leader = null;
+  let follower = null;
+  const leaderSockets = [];
+  const followerSockets = [];
+  const proxyScopeMismatches = [];
+
+  try {
+    await new Promise((resolve, reject) => {
+      cloudServer.once("error", reject);
+      cloudServer.listen({ host: "127.0.0.1", port: 0 }, resolve);
+    });
+    const cloudBaseUrl = `http://127.0.0.1:${cloudServer.address().port}`;
+
+    daemon = createRelayDaemon({
+      port: 0,
+      privateDir,
+      pollIntervalMs: 5_000,
+      fallbackPollIntervalMs: 5_000,
+      allowedExtensionIds: [EXT_ID],
+    });
+    const info = await daemon.start();
+
+    const makeBrowserFetch = ({ loggedIn }) => async (url, init = {}) => {
+      const target = String(url);
+      if (target.startsWith(`http://127.0.0.1:${info.port}/`)) {
+        const headers = new Headers(init.headers || {});
+        headers.set("Origin", EXT_ORIGIN);
+        return globalThis.fetch(target, { ...init, headers });
+      }
+      if (!loggedIn) return jsonResponse({ error: "login_required" }, 401);
+      return globalThis.fetch(target, init);
+    };
+
+    const makeTrackedWs = (bucket) => async (wsUrl) => {
+      const ws = await connectWebSocket(wsUrl, { headers: { origin: EXT_ORIGIN } });
+      bucket.push(ws);
+      return ws;
+    };
+
+    const storageLeader = createMemoryStorage();
+    const sessionLeader = createMemoryStorage();
+    const baseLeaderFlowConfig = {
+      enabled: true,
+      baseUrl: cloudBaseUrl,
+      industryCode: "0",
+      deviceId: "pl-c6-leader-0001",
+      deviceName: "C6 Leader Chrome",
+      trustedPublicKeys: { "k1": "pub1" },
+    };
+    await storageLeader.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...baseLeaderFlowConfig });
+    await saveRelayConfig({ enabled: true }, storageLeader);
+
+    leader = createRelayClient({
+      storage: storageLeader,
+      sessionStorage: sessionLeader,
+      ports: [info.port],
+      setTimer: trackedSetTimer,
+      clearTimer: trackedClearTimer,
+      fetchImpl: makeBrowserFetch({ loggedIn: true }),
+      createWebSocket: makeTrackedWs(leaderSockets),
+      nativeSend: async (msg) => {
+        const booted = await requestRelayControl("bootstrap", {
+          extensionId: EXT_ID,
+          deviceId: msg.deviceId,
+          scope: msg.scope,
+          baseUrl: msg.baseUrl,
+        }, { privateDir });
+        return { ok: true, op: "relay.bootstrap", ...booted };
+      },
+      alarms: { async create() {}, async clear() {} },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+      navigator: { userAgent: "Mozilla/5.0 Chrome/124.0.0.0", platform: "MacIntel" },
+    });
+
+    await leader.connect();
+    await waitFor(async () => {
+      const s = await leader.getStatus();
+      return s.connected && s.isAuthLeader && s.mode === "leader_proxy" && s.scope?.edition === "0-0";
+    });
+
+    const pairGrant = await leader.requestPairCode();
+    assert.equal(pairGrant.ok, true);
+
+    const storageFollower = createMemoryStorage();
+    const sessionFollower = createMemoryStorage();
+    follower = createRelayClient({
+      storage: storageFollower,
+      sessionStorage: sessionFollower,
+      ports: [info.port],
+      setTimer: trackedSetTimer,
+      clearTimer: trackedClearTimer,
+      fetchImpl: makeBrowserFetch({ loggedIn: false }),
+      createWebSocket: makeTrackedWs(followerSockets),
+      alarms: { async create() {}, async clear() {} },
+      runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }) },
+      navigator: { userAgent: "Mozilla/5.0 AdsPower Chrome/124.0.0.0", platform: "MacIntel" },
+    });
+
+    const paired = await follower.pair({ code: pairGrant.code });
+    assert.equal(paired.ok, true);
+
+    async function waitForBothSynced(expectedEdition) {
+      await waitFor(async () => {
+        const [ls, fs] = await Promise.all([leader.getStatus(), follower.getStatus()]);
+        return ls.connected
+          && ls.isAuthLeader
+          && ls.mode === "leader_proxy"
+          && ls.scope?.edition === expectedEdition
+          && fs.connected
+          && fs.mode === "leader_proxy"
+          && fs.browserCount === 2
+          && fs.scope?.edition === expectedEdition;
+      }, { timeoutMs: 6_000 });
+    }
+
+    async function verify20Flows(expectedEdition, label) {
+      const catalog = await follower.fetchUpstreamOperation("catalog", {});
+      const resolved = await follower.fetchUpstreamOperation("resolve", { flowIds });
+      for (const [opName, res] of [["catalog", catalog], ["resolve", resolved]]) {
+        if (res.body?.code === "proxy_scope_mismatch") {
+          proxyScopeMismatches.push(`${label}:${opName}`);
+        }
+        assert.equal(res.status, 200, `${label} ${opName} status`);
+        assert.equal(res.body?.ok, true, `${label} ${opName} ok`);
+        assert.equal(res.body?.edition, expectedEdition, `${label} ${opName} body edition`);
+        assert.equal(res.verifiedScope?.edition, expectedEdition, `${label} ${opName} verifiedScope edition`);
+        assert.equal(res.body?.flows?.length, 20, `${label} ${opName} flow count`);
+      }
+      assert.deepEqual(catalog.body.flows.map((f) => f.flowId), flowIds, `${label} catalog flow IDs`);
+      assert.deepEqual(resolved.body.flows.map((f) => f.flow_id), flowIds, `${label} resolve flow IDs`);
+    }
+
+    // 1. Cycle through 0-0 -> 0-6 -> 1 -> 0-6 -> 0-0 -> 1
+    const switchCycle = [
+      { code: "0", edition: "0-0" },
+      { code: "6", edition: "0-6" },
+      { code: "", edition: "1" },
+      { code: "6", edition: "0-6" },
+      { code: "0", edition: "0-0" },
+      { code: "", edition: "1" },
+    ];
+    for (let idx = 0; idx < switchCycle.length; idx += 1) {
+      const step = switchCycle[idx];
+      await storageLeader.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+        ...baseLeaderFlowConfig,
+        industryCode: step.code,
+      });
+      await leader.onConfigChanged();
+      await waitForBothSynced(step.edition);
+      await verify20Flows(step.edition, `cycle-${idx}-${step.edition}`);
+    }
+
+    // 2. 8 rounds of disconnect/reconnect (force-drop WS + forceReconnect), verifying recovery each round
+    const activeEdition = "1";
+    for (let round = 1; round <= 8; round += 1) {
+      if (round % 2 === 1) {
+        const dropLeader = round % 4 === 3;
+        const targetClient = dropLeader ? leader : follower;
+        const targetSocket = (dropLeader ? leaderSockets : followerSockets).at(-1);
+        const socketClosed = new Promise((resolve) => targetSocket.once("close", resolve));
+        targetSocket.destroy();
+        await socketClosed;
+        await waitFor(async () => {
+          const s = await targetClient.getStatus();
+          return !s.connected && !s.authenticated;
+        });
+        if (round === 1) {
+          // Round 1 verifies natural timer-driven reconnect recovery
+          await waitForBothSynced(activeEdition);
+        } else {
+          const reconn = await targetClient.connect();
+          assert.equal(reconn.ok, true, `round-${round} reconnect`);
+          await waitForBothSynced(activeEdition);
+        }
+      } else {
+        const reconnectLeader = round % 4 === 0;
+        const targetClient = reconnectLeader ? leader : follower;
+        const reconn = await targetClient.connect({ forceReconnect: true });
+        assert.equal(reconn.ok, true, `round-${round} forceReconnect`);
+        await waitForBothSynced(activeEdition);
+      }
+      await verify20Flows(activeEdition, `reconnect-round-${round}`);
+    }
+
+    // 3. Clean disconnect -> assert ZERO leaked client timers, ZERO mismatches, ZERO console warnings/errors
+    await follower.disconnect({ keepEnabled: false });
+    await leader.disconnect({ keepEnabled: false });
+    await flushMicrotasks(8);
+
+    assert.equal(activeTimers.size, 0, `expected ZERO leaked client timers, found ${activeTimers.size}`);
+    assert.equal(proxyScopeMismatches.length, 0, `proxy_scope_mismatch observed: ${proxyScopeMismatches.join(",")}`);
+    assert.equal(consoleErrors.length, 0, `unexpected console.error: ${JSON.stringify(consoleErrors)}`);
+    assert.equal(consoleWarns.length, 0, `unexpected console.warn: ${JSON.stringify(consoleWarns)}`);
+  } finally {
+    console.error = origConsoleError;
+    console.warn = origConsoleWarn;
+    await follower?.disconnect({ keepEnabled: false }).catch(() => {});
+    await leader?.disconnect({ keepEnabled: false }).catch(() => {});
+    for (const entry of activeTimers.values()) clearTimeout(entry.handle);
+    activeTimers.clear();
+    await daemon?.close().catch(() => {});
+    cloudServer.closeAllConnections?.();
+    await new Promise((resolve) => cloudServer.close(resolve));
+    rmSync(privateDir, { recursive: true, force: true });
+  }
 });

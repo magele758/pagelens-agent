@@ -206,7 +206,7 @@ export const FEATURE_MAP_COVERAGE_INDEX = Object.freeze([
       'panel:temu-permission',
       'panel:temu-granted',
     ],
-    mv3E2eScenarios: [],
+    mv3E2eScenarios: ['unpreauthorized-origin-fail-closed'],
     manualSections: [1],
   },
   {

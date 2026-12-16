@@ -658,8 +658,10 @@ export function parseCallerExtensionId(argv = process.argv) {
   return "";
 }
 
-function relayPrivateDir(opts) {
-  return opts.privateDir || path.join(opts.home || os.homedir(), ".pagelens-private");
+function relayPrivateDir(opts = {}) {
+  if (opts.privateDir) return opts.privateDir;
+  if (opts.home) return path.join(opts.home, ".pagelens-private");
+  return process.env.PAGELENS_RELAY_PRIVATE_DIR || path.join(os.homedir(), ".pagelens-private");
 }
 
 function readRelayDiscovery(file) {
@@ -726,14 +728,14 @@ async function relayPresence(record, opts) {
   return (await relayHealthOk(record.port)) ? "ready" : "starting";
 }
 
-function publicError(err) {
+function publicError(err, fallback = "Relay bootstrap 失败。") {
   const raw = typeof err === "string"
     ? err
     : err && typeof err === "object" && typeof err.message === "string"
       ? err.message
       : "";
   const line = raw.split("\n")[0].trim().replace(/plr_[A-Za-z0-9_-]+/g, "[redacted]");
-  return line.slice(0, 300) || "Relay bootstrap 失败。";
+  return line.slice(0, 300) || fallback;
 }
 
 async function defaultRequestControl(action, body, ctx) {
@@ -812,7 +814,13 @@ export async function bootstrapRelay(req, opts = {}) {
     return { ok: false, op: "relay.bootstrap", error: publicError(err) };
   }
   if (!result || result.ok !== true) {
-    return { ok: false, op: "relay.bootstrap", error: publicError(result?.error) };
+    return {
+      ok: false,
+      op: "relay.bootstrap",
+      ...(result?.code ? { code: result.code } : {}),
+      ...(result?.code === "device_revoked" ? { status: 410 } : {}),
+      error: publicError(result?.error || result?.code),
+    };
   }
   const out = {
     ok: true,
@@ -825,6 +833,330 @@ export async function bootstrapRelay(req, opts = {}) {
   if (result.deviceId !== undefined) out.deviceId = result.deviceId;
   if (result.authSeq !== undefined) out.authSeq = result.authSeq;
   return out;
+}
+
+const RELAY_DEVICE_ID_RE = /^pl-[A-Za-z0-9][A-Za-z0-9_-]{7,79}$/u;
+const RELAY_HEX_SHA256_RE = /^[a-f0-9]{64}$/iu;
+const RELAY_BROWSER_TOKEN_RE = /^[A-Za-z0-9_-]{43}$/u;
+const PENDING_UNREGISTERS_FILE = "relay-pending-unregisters.json";
+const PENDING_UNREGISTERS_LOCK = "relay-pending-unregisters.lock";
+const MAX_PENDING_UNREGISTERS = 1_000;
+const MAX_PENDING_PROOFS_PER_DEVICE = 8;
+const MAX_PENDING_UNREGISTERS_BYTES = 1024 * 1024;
+
+function isDaemonUnavailableError(err) {
+  const code = err?.code;
+  return code === "ENOENT" || code === "ECONNREFUSED" || code === "ECONNRESET" || code === "relay_unavailable";
+}
+
+function resolveUnregisterProof(req, deviceId) {
+  const rawProof = typeof req?.proof === "string" ? req.proof.trim() : "";
+  const rawToken = typeof req?.browserToken === "string" ? req.browserToken.trim() : "";
+  if (rawProof && RELAY_HEX_SHA256_RE.test(rawProof)) {
+    return { proof: rawProof.toLowerCase(), rawToken };
+  }
+  if (rawToken && deviceId) {
+    const proof = crypto.createHmac("sha256", rawToken).update(`unregister:${deviceId}`).digest("hex");
+    return { proof, rawToken };
+  }
+  return { proof: "", rawToken: "" };
+}
+
+async function withPendingUnregisterLock(privateDir, fn) {
+  const { acquireLock } = await import("./relay-daemon.mjs");
+  const lockFile = path.join(privateDir, PENDING_UNREGISTERS_LOCK);
+  const deadline = Date.now() + 2_000;
+  let release;
+  while (!release) {
+    try {
+      release = acquireLock(lockFile);
+    } catch (err) {
+      if (err?.code !== "relay_already_running" && err?.code !== "invalid_relay_lock") throw err;
+      if (Date.now() >= deadline) throw new Error("pending_unregister_lock_timeout");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      release();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+async function enqueuePendingUnregister(privateDir, entry) {
+  fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+  const dirStat = fs.lstatSync(privateDir);
+  if (!dirStat.isDirectory() || (dirStat.mode & 0o777) !== 0o700 ||
+      (process.getuid && dirStat.uid !== process.getuid())) {
+    throw new Error("unsafe_private_storage");
+  }
+  return withPendingUnregisterLock(privateDir, () => {
+    const queueFile = path.join(privateDir, PENDING_UNREGISTERS_FILE);
+    let items = [];
+    try {
+      const fd = fs.openSync(queueFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+      try {
+        const st = fs.fstatSync(fd);
+        if (!st.isFile() || (st.mode & 0o777) !== 0o600 ||
+            (process.getuid && st.uid !== process.getuid()) || st.size > MAX_PENDING_UNREGISTERS_BYTES) {
+          throw new Error("unsafe_private_storage");
+        }
+        const parsed = JSON.parse(fs.readFileSync(fd, "utf8"));
+        if (Array.isArray(parsed)) items = parsed;
+      } finally {
+        fs.closeSync(fd);
+      }
+    } catch (err) {
+      if (err?.code === "ENOENT" || err instanceof SyntaxError) {
+        items = [];
+      } else {
+        throw err;
+      }
+    }
+    // Never let a sibling profile overwrite a valid queued entry for the same deviceId with a forged proof:
+    // only deduplicate identical (extensionId, deviceId, proof) tuples and cap distinct proofs per device.
+    const sameDevice = (item) => Boolean(item && typeof item === "object"
+      && item.deviceId === entry.deviceId && item.extensionId === entry.extensionId);
+    const exactMatch = (item) => sameDevice(item) && item.proof === entry.proof;
+    items = items.filter((item) => !exactMatch(item));
+    const existingForDevice = items.filter(sameDevice).length;
+    if (existingForDevice >= MAX_PENDING_PROOFS_PER_DEVICE) return false;
+    items.push(entry);
+    if (items.length > MAX_PENDING_UNREGISTERS) {
+      items.splice(0, items.length - MAX_PENDING_UNREGISTERS);
+    }
+    const tmpFile = `${queueFile}.${crypto.randomUUID()}.tmp`;
+    try {
+      fs.writeFileSync(tmpFile, JSON.stringify(items, null, 2) + "\n", { flag: "wx", mode: 0o600, flush: true });
+      fs.renameSync(tmpFile, queueFile);
+    } finally {
+      fs.rmSync(tmpFile, { force: true });
+    }
+    return true;
+  });
+}
+
+export async function unregisterRelay(req, opts = {}) {
+  const extensionId = String(opts.callerExtensionId ?? "");
+  if (!/^[a-p]{32}$/.test(extensionId)) {
+    return { ok: false, op: "relay.unregister", error: "缺少可信的扩展 Origin，拒绝注销 Relay 设备。" };
+  }
+
+  const deviceId = typeof req?.deviceId === "string" ? req.deviceId.trim() : "";
+  if (!RELAY_DEVICE_ID_RE.test(deviceId)) {
+    return {
+      ok: false,
+      op: "relay.unregister",
+      code: "invalid_device_id",
+      unregistered: false,
+      pendingQueued: false,
+      vaultCleared: false,
+      remainingSiblings: 0,
+      error: "无效的 deviceId，拒绝注销 Relay 设备。",
+    };
+  }
+
+  const privateDir = relayPrivateDir(opts);
+  const discoveryPath = path.join(privateDir, "relay.json");
+  const record = readRelayDiscovery(discoveryPath);
+  const now = typeof opts.now === "function" ? opts.now : Date.now;
+  let presence = "down";
+  try {
+    presence = await relayPresence(record, opts);
+  } catch {
+    presence = "down";
+  }
+
+  const { proof, rawToken } = resolveUnregisterProof(req, deviceId);
+  if (!proof) {
+    return {
+      ok: false,
+      op: "relay.unregister",
+      daemonRunning: presence === "ready",
+      unregistered: false,
+      pendingQueued: false,
+      vaultCleared: false,
+      remainingSiblings: 0,
+      code: "device_auth_required",
+      error: "缺少有效的设备持有证明，拒绝注销 Relay 设备。",
+    };
+  }
+
+  const clearVaultIfLast = req?.clearVaultIfLast !== false;
+  const queueOffline = async () => {
+    try {
+      const queued = await enqueuePendingUnregister(privateDir, {
+        deviceId,
+        extensionId,
+        proof,
+        clearVaultIfLast,
+        queuedAt: now(),
+      });
+      return {
+        ok: queued,
+        op: "relay.unregister",
+        daemonRunning: false,
+        unregistered: false,
+        pendingQueued: queued,
+        vaultCleared: false,
+        remainingSiblings: 0,
+        ...(!queued ? { code: "pending_queue_full" } : {}),
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        op: "relay.unregister",
+        daemonRunning: false,
+        unregistered: false,
+        pendingQueued: false,
+        vaultCleared: false,
+        remainingSiblings: 0,
+        error: publicError(err, "写入待注销队列失败。"),
+      };
+    }
+  };
+
+  // Never spawn a new daemon solely to unregister a device; persist into pending queue for next startup.
+  if (presence !== "ready") {
+    return await queueOffline();
+  }
+
+  const body = { extensionId, deviceId, clearVaultIfLast, proof };
+  if (rawToken) body.browserToken = rawToken;
+  const requestControl = typeof opts.requestControl === "function" ? opts.requestControl : defaultRequestControl;
+  let result;
+  try {
+    result = await requestControl("unregister-device", body, { privateDir });
+  } catch (err) {
+    if (isDaemonUnavailableError(err)) {
+      return await queueOffline();
+    }
+    return {
+      ok: false,
+      op: "relay.unregister",
+      daemonRunning: true,
+      unregistered: false,
+      pendingQueued: false,
+      error: publicError(err, "Relay 注销设备失败。"),
+    };
+  }
+  if (!result || result.ok !== true) {
+    if (result?.code === "relay_unavailable") {
+      return await queueOffline();
+    }
+    return {
+      ok: false,
+      op: "relay.unregister",
+      daemonRunning: true,
+      unregistered: false,
+      pendingQueued: false,
+      ...(result?.code ? { code: result.code } : {}),
+      error: publicError(result?.error || result?.code, "Relay 注销设备失败。"),
+    };
+  }
+  return {
+    ...result,
+    ok: true,
+    op: "relay.unregister",
+    daemonRunning: true,
+    pendingQueued: false,
+  };
+}
+
+export async function revokeLocalRelay(req, opts = {}) {
+  const extensionId = String(opts.callerExtensionId ?? "");
+  if (!/^[a-p]{32}$/.test(extensionId)) {
+    return { ok: false, op: "relay.revokeLocal", error: "缺少可信的扩展 Origin，拒绝清理本地 Relay 凭据。" };
+  }
+
+  const deviceId = typeof req?.deviceId === "string" ? req.deviceId.trim() : "";
+  let proof = typeof req?.proof === "string" ? req.proof.trim() : "";
+  const browserToken = typeof req?.browserToken === "string" ? req.browserToken.trim() : "";
+  if (!proof && browserToken && deviceId) {
+    proof = crypto.createHmac("sha256", browserToken).update(`revoke_local:${deviceId}`).digest("hex");
+  }
+  if (!RELAY_DEVICE_ID_RE.test(deviceId) ||
+      (!RELAY_HEX_SHA256_RE.test(proof) && !RELAY_BROWSER_TOKEN_RE.test(proof))) {
+    return {
+      ok: false,
+      op: "relay.revokeLocal",
+      status: 403,
+      code: "device_auth_required",
+      revoked: false,
+      vaultCleared: false,
+      error: "缺少有效的设备持有证明，拒绝清理本地 Relay 凭据。",
+    };
+  }
+
+  const privateDir = relayPrivateDir(opts);
+  const discoveryPath = path.join(privateDir, "relay.json");
+  const record = readRelayDiscovery(discoveryPath);
+  let presence = "down";
+  try {
+    presence = await relayPresence(record, opts);
+  } catch {
+    presence = "down";
+  }
+  // Never spawn a new daemon solely to revoke local credentials.
+  if (presence !== "ready") {
+    return {
+      ok: true,
+      op: "relay.revokeLocal",
+      daemonRunning: false,
+      revoked: false,
+      vaultCleared: false,
+    };
+  }
+
+  const body = { extensionId, deviceId, proof };
+  if (req?.scope !== undefined) body.scope = req.scope;
+  if (req?.baseUrl !== undefined) body.baseUrl = req.baseUrl;
+  if (req?.reason !== undefined) body.reason = req.reason;
+  const requestControl = typeof opts.requestControl === "function" ? opts.requestControl : defaultRequestControl;
+  let result;
+  try {
+    result = await requestControl("revoke-local", body, { privateDir });
+  } catch (err) {
+    if (isDaemonUnavailableError(err)) {
+      return {
+        ok: true,
+        op: "relay.revokeLocal",
+        daemonRunning: false,
+        revoked: false,
+        vaultCleared: false,
+      };
+    }
+    return { ok: false, op: "relay.revokeLocal", daemonRunning: true, error: publicError(err, "Relay 本地凭据清理失败。") };
+  }
+  if (!result || result.ok !== true) {
+    if (result?.code === "relay_unavailable") {
+      return {
+        ok: true,
+        op: "relay.revokeLocal",
+        daemonRunning: false,
+        revoked: false,
+        vaultCleared: false,
+      };
+    }
+    return {
+      ok: false,
+      op: "relay.revokeLocal",
+      daemonRunning: true,
+      ...(result?.code ? { code: result.code } : {}),
+      ...(result?.code === "device_auth_required" || result?.code === "leader_required" ? { status: 403 } : {}),
+      error: publicError(result?.error || result?.code, "Relay 本地凭据清理失败。"),
+    };
+  }
+  return {
+    ...result,
+    ok: true,
+    op: "relay.revokeLocal",
+    daemonRunning: true,
+  };
 }
 
 export async function handleRequest(req, opts = {}) {
@@ -937,6 +1269,8 @@ export async function handleRequest(req, opts = {}) {
     }
   }
   if (op === "relay.bootstrap") return bootstrapRelay(req, opts);
+  if (op === "relay.unregister") return unregisterRelay(req, opts);
+  if (op === "relay.revokeLocal") return revokeLocalRelay(req, opts);
 
   return { ok: false, error: `未知 op：${op || "(空)"}` };
 }

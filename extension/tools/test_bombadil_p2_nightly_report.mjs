@@ -235,7 +235,7 @@ test('feature-map-report.mjs parses real docs/feature-map.md and passes zero-dri
 
   assert.ok(rows.length >= 60, `expected full feature map table, got ${rows.length} rows`);
   assert.equal(nativeSections.size, 5, 'expected 5 manual acceptance sections');
-  assert.equal(mv3Ids.length, 4, 'expected 4 MV3 E2E scenarios');
+  assert.equal(mv3Ids.length, 5, 'expected 5 MV3 E2E scenarios');
 
   const validation = validateCoverageIndex({
     featureRows: rows,
@@ -300,9 +300,10 @@ test('feature-map-report.mjs computes actual visited/missing states, multi-viewp
   const e2ePath = join(tmp, 'mv3-e2e-report.json');
   await writeFile(e2ePath, JSON.stringify({
     status: 'passed',
-    summary: { total: 4, passed: 4, failed: 0 },
+    summary: { total: 5, passed: 5, failed: 0 },
     scenarios: [
       { id: 'sw-lifecycle-routing-and-storage', status: 'passed' },
+      { id: 'unpreauthorized-origin-fail-closed', status: 'passed' },
       { id: 'single-window-sidepanel-tab-context', status: 'passed' },
       { id: 'focus-tab-binding-and-surface-coordination', status: 'passed' },
       { id: 'cross-window-context-and-session-isolation', status: 'passed' },

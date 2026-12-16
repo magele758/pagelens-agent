@@ -6,8 +6,15 @@
  * - 指纹浏览器克隆导致 deviceId 冲突时立刻换新 id；任何远程 Flow 任务执行前仍强制完成 Ed25519 验签（绝不降级）。
  */
 
-import { createFlowReleaseClient, fetchGatewayIdentity } from "./client.js";
-import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders } from "./contract.js";
+import { createFlowReleaseClient, fetchGatewayIdentity, normalizeDeviceGeneration } from "./client.js";
+import {
+  DEVICE_REVOKED_ERROR,
+  FLOW_RELEASE_STORAGE_KEYS,
+  extractRevokedDeviceId,
+  industryHeaders,
+  isDeviceRevokedResponse,
+  normalizeRevokedState,
+} from "./contract.js";
 import { runXhsRemoteTask } from "../../flows/xiaohongshu/remote-task.js";
 import { runWebPageCollector } from "../../flows/web-collector/runtime.js";
 import {
@@ -15,12 +22,15 @@ import {
   FLOW_RELEASE_DEVICE_NAME_KEY,
   FLOW_RELEASE_TASK_POLLING_KEY,
   mergeFlowReleaseSettings,
+  persistDeviceRevocation,
+  withFlowReleaseDeviceLock,
   XHS_PILOT_FLOW_ID,
 } from "./index.js";
 import {
   computeJitteredDelay,
   detectBrowserProfileHint,
   detectBrowserVendor,
+  FLOW_RELEASE_MESSAGES,
   FLOW_TASK_DEFAULTS,
   FLOW_TASK_POLL_ALARM,
   FLOW_TASK_ROUTES,
@@ -32,12 +42,18 @@ import {
   createBridgeExecutor,
   listBridgeCapabilities,
 } from "../relay/bridge-executor.js";
-import { readProfileMarker } from "../relay/identity.js";
+import { readProfileMarker, RELAY_STATUS_STORAGE_KEY } from "../relay/identity.js";
 
 const ALARM_ONLY_AFTER_MS = 55_000;
 const CONFLICT_REPOLL_MS = 5_000;
 const RATE_LIMIT_FLOOR_MS = 60_000;
 const BACKOFF_STEPS_MS = Object.freeze([60_000, 120_000, 240_000, 480_000, 600_000]);
+const DEVICE_STATE_KEYS = [
+  FLOW_RELEASE_STORAGE_KEYS.revokedState,
+  RELAY_STATUS_STORAGE_KEY,
+  FLOW_RELEASE_STORAGE_KEYS.config,
+  FLOW_RELEASE_DEVICE_ID_KEY,
+];
 
 const DEFAULT_WEB_COLLECTOR_ENTRY = Object.freeze({
   executor: (params, opts) => runWebPageCollector(params, opts),
@@ -162,6 +178,9 @@ function chromeAreaAdapter(area) {
       const data = await area.get(key);
       return data?.[key];
     },
+    async getMany(keys) {
+      return area?.get ? await area.get(keys) : {};
+    },
     async set(key, value) {
       if (!area?.set) return;
       await area.set({ [key]: value });
@@ -169,6 +188,10 @@ function chromeAreaAdapter(area) {
     async remove(key) {
       if (!area?.remove) return;
       await area.remove(key);
+    },
+    async keys() {
+      if (typeof area?.getKeys === "function") return area.getKeys();
+      return area?.get ? Object.keys(await area.get(null)) : [];
     },
   };
 }
@@ -260,6 +283,49 @@ function gatewayError(response, json, invalidResponse) {
   return "";
 }
 
+async function readResponseBody(response) {
+  try {
+    return await response?.json?.();
+  } catch {
+    return null;
+  }
+}
+
+function revokedPollStatus(revokedState) {
+  return {
+    state: "revoked",
+    deviceId: "",
+    nextPollAt: 0,
+    lastError: revokedState.reason,
+    revokedState,
+  };
+}
+
+function interruptedTask(status) {
+  if (status?.state === "revoked") {
+    return {
+      status: "failed",
+      result: null,
+      errorCode: DEVICE_REVOKED_ERROR,
+      errorMessage: status.lastError,
+      deviceRevoked: true,
+      skipReport: true,
+      revokedState: status.revokedState,
+    };
+  }
+  return {
+    status: "failed",
+    result: null,
+    errorCode: "task_cancelled",
+    errorMessage: "任务已取消",
+    ...(status?.reason === "stale_device" ? { skipReport: true } : {}),
+  };
+}
+
+function staleDevice() {
+  return { skipped: true, reason: "stale_device" };
+}
+
 function readTask(json) {
   if (!json || typeof json !== "object" || Array.isArray(json)) return null;
   const task = json.task || json.assignment || (Array.isArray(json.tasks) ? json.tasks[0] : null);
@@ -325,6 +391,10 @@ export function createFlowTaskPoller(deps = {}) {
   let failureStreak = 0;
   let memoryInstanceId = "";
   let packagedCache = null;
+  let generation = 0;
+  let revokedState = null;
+  let revocationUpdate = null;
+  const activeControllers = new Set();
 
   const localExecutors = new Map();
   if (deps.executors && typeof deps.executors === "object") {
@@ -427,37 +497,229 @@ export function createFlowTaskPoller(deps = {}) {
     return defaults;
   }
 
-  async function loadConfig() {
-    const [packagedRaw, savedRaw, storedDeviceId, storedDeviceName, storedPolling] = await Promise.all([
-      readPackagedDefaults(),
+  async function readStoredRevocation() {
+    return normalizeRevokedState(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState));
+  }
+
+  async function readDeviceRevocations() {
+    const records = storage.getMany
+      ? await storage.getMany(DEVICE_STATE_KEYS)
+      : Object.fromEntries(await Promise.all(DEVICE_STATE_KEYS.map(async key => [key, await storage.get(key)])));
+    const stored = normalizeRevokedState(records[FLOW_RELEASE_STORAGE_KEYS.revokedState]);
+    const relay = records[RELAY_STATUS_STORAGE_KEY];
+    if (relay?.state !== "revoked" && relay?.revoked !== true) return { stored };
+
+    const saved = records[FLOW_RELEASE_STORAGE_KEYS.config];
+    const activeId = String(saved?.deviceId || records[FLOW_RELEASE_DEVICE_ID_KEY] || "").trim();
+    const relayDeviceId = String(relay.deviceId || "").trim();
+    const requestGeneration = normalizeDeviceGeneration(saved?.deviceGeneration);
+    const differentDevice = activeId && relayDeviceId && activeId !== relayDeviceId;
+    // A replacement device can briefly see the terminal snapshot from a previous Relay session.
+    if (requestGeneration > 0 && differentDevice) return { stored };
+    return {
+      stored,
+      relayRevocation: {
+        deviceId: activeId || relayDeviceId,
+        ...(differentDevice ? { reportedDeviceId: relayDeviceId } : {}),
+        reason: relay.revokedReason || "relay_revoked",
+        scope: relay.revokedScope || "relay",
+        gatewayBase: relay.baseUrl,
+      },
+      requestGeneration,
+    };
+  }
+
+  async function readMergedConfig(packaged) {
+    const [savedRaw, storedDeviceId, storedDeviceName, storedPolling] = await Promise.all([
       storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
       storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
       storage.get(FLOW_RELEASE_DEVICE_NAME_KEY),
       storage.get(FLOW_RELEASE_TASK_POLLING_KEY),
     ]);
-    const merged = mergeFlowReleaseSettings({
-      packaged: packagedRaw,
+    return mergeFlowReleaseSettings({
+      packaged,
       saved: savedRaw,
       storedDeviceId,
       storedDeviceName,
       storedPolling,
     });
-    if (merged.enabled && !merged.deviceId) {
-      let deviceId = typeof storedDeviceId === "string" ? storedDeviceId.trim() : "";
-      if (!deviceId) {
-        deviceId = createDeviceId();
-        await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  }
+
+  async function getRevokedStatus() {
+    if (revocationUpdate) return revocationUpdate;
+    if (revokedState) return revokedPollStatus(revokedState);
+    const epoch = generation;
+    const { stored, relayRevocation, requestGeneration } = await readDeviceRevocations();
+    if (revocationUpdate) return revocationUpdate;
+    if (revokedState) return revokedPollStatus(revokedState);
+    if ((!stored && !relayRevocation) || epoch !== generation) return null;
+    const status = stored
+      ? await handleDeviceRevoked({ ...stored, deviceId: stored.revokedDeviceId }, {
+          epoch,
+          notifyRelay: stored.reason !== "device_removed",
+        })
+      : await handleDeviceRevoked(relayRevocation, {
+          epoch,
+          requestGeneration,
+          fromStoredRelay: true,
+        });
+    return status?.state === "revoked" ? status : null;
+  }
+
+  async function loadConfig() {
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
+    const packaged = await readPackagedDefaults();
+    const epoch = generation;
+    const config = await withActiveDevice(epoch, async () => {
+      const merged = await readMergedConfig(packaged);
+      if (epoch !== generation) return undefined;
+      if (merged.enabled && !merged.deviceId) {
+        merged.deviceId = createDeviceId();
+        await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, merged.deviceId);
       }
-      merged.deviceId = deviceId;
+      merged.allowUnverifiedDev = false;
+      return merged;
+    });
+    return await getRevokedStatus() ?? config ?? { enabled: false, deviceId: "" };
+  }
+
+  function beginOperation(signal) {
+    const controller = new AbortController();
+    activeControllers.add(controller);
+    return {
+      controller,
+      epoch: generation,
+      signal: signal ? AbortSignal.any([controller.signal, signal]) : controller.signal,
+    };
+  }
+
+  async function operationStatus(operation) {
+    return await getRevokedStatus() ?? (operation.epoch === generation ? null : staleDevice());
+  }
+
+  function invalidateDevice() {
+    generation += 1;
+    inPoll = false;
+    busy = false;
+    resumeDirectAfterBusy = false;
+    failureStreak = 0;
+    memoryInstanceId = "";
+    clearArmedTimer();
+    for (const controller of activeControllers) controller.abort();
+  }
+
+  function withActiveDevice(epoch, run) {
+    return withFlowReleaseDeviceLock(async () => {
+      const { stored, relayRevocation } = await readDeviceRevocations();
+      if (stored || relayRevocation || revokedState || epoch !== generation) return undefined;
+      return run();
+    });
+  }
+
+  async function handleDeviceRevoked(event = {}, {
+    epoch = generation, requestGeneration, notifyRelay = true, fromStoredRelay = false,
+  } = {}) {
+    if (revocationUpdate) return revocationUpdate;
+    if (revokedState) return revokedPollStatus(revokedState);
+    const stored = await readStoredRevocation();
+    const config = stored ? null : await readMergedConfig(await readPackagedDefaults().catch(() => ({})));
+    if (revocationUpdate) return revocationUpdate;
+    if (revokedState) return revokedPollStatus(revokedState);
+    if (epoch !== generation) return staleDevice();
+    if (!stored && requestGeneration != null &&
+        normalizeDeviceGeneration(config?.deviceGeneration) !== requestGeneration) return staleDevice();
+    const activeDeviceId = stored?.revokedDeviceId || config?.deviceId || "";
+    const deviceId = String(event.deviceId || activeDeviceId).trim();
+    if (!fromStoredRelay && activeDeviceId && deviceId !== activeDeviceId) return staleDevice();
+
+    generation = Math.max(generation, stored?.generation || 0);
+    invalidateDevice();
+    const candidate = stored || normalizeRevokedState({
+      revoked: true,
+      revokedAt: now(),
+      revokedDeviceId: deviceId,
+      reason: event.reason || DEVICE_REVOKED_ERROR,
+      scope: event.scope,
+      gatewayBase: event.gatewayBase || config?.baseUrl,
+      serverRemoval: event.serverRemoval,
+      generation,
+    });
+    revokedState = candidate;
+    const finish = async () => {
+      const persisted = await persistDeviceRevocation({
+        ...candidate,
+        storage,
+        deviceId,
+        requestGeneration,
+        serverRemoval: event.serverRemoval ?? candidate.serverRemoval,
+        generation,
+      });
+      if (!persisted) {
+        revokedState = null;
+        return staleDevice();
+      }
+      revokedState = persisted;
+      const status = await withFlowReleaseDeviceLock(async () => {
+        const current = await readStoredRevocation();
+        if (!current || current.revokedDeviceId !== persisted.revokedDeviceId) return staleDevice();
+        revokedState = current;
+        await Promise.all([
+          clearAlarm(),
+          sessionStorage.remove?.(FLOW_TASK_STORAGE_KEYS.instanceId),
+        ]);
+        const terminal = revokedPollStatus(current);
+        await storeStatus(terminal);
+        return terminal;
+      });
+      if (status.state !== "revoked") return status;
+      const revoked = status.revokedState;
+      const detail = {
+        deviceRevoked: revoked.scope === "device",
+        deviceId: revoked.revokedDeviceId,
+        reason: revoked.reason,
+        scope: revoked.scope,
+        gatewayBase: revoked.gatewayBase,
+        ...(event.reportedDeviceId ? { reportedDeviceId: event.reportedDeviceId } : {}),
+        revokedState: revoked,
+      };
+      if (notifyRelay) Promise.resolve().then(() => relayClient?.onDeviceRevoked?.(detail)).catch(() => {});
+      Promise.resolve().then(() => runtime.sendMessage?.({ type: FLOW_RELEASE_MESSAGES.DEVICE_REVOKED, ...detail })).catch(() => {});
+      return status;
+    };
+    revocationUpdate = finish().finally(() => { revocationUpdate = null; });
+    return revocationUpdate;
+  }
+
+  async function checkOperationResponse(requestConfig, operation, status, body, error) {
+    const revoked = isDeviceRevokedResponse(status, body, error) ||
+      body?.deviceRevoked === true || error?.deviceRevoked === true;
+    const requestedDeviceId = requestConfig.deviceId;
+    if (revoked && requestedDeviceId && operation.epoch === generation) {
+      const receivedId = body?.reportedDeviceId || error?.reportedDeviceId || extractRevokedDeviceId(body, error);
+      return handleDeviceRevoked({
+        deviceId: requestedDeviceId,
+        ...(receivedId && receivedId !== requestedDeviceId ? { reportedDeviceId: receivedId } : {}),
+        reason: body?.reason || body?.data?.reason || error?.reason || DEVICE_REVOKED_ERROR,
+        scope: "device",
+        gatewayBase: requestConfig.baseUrl,
+      }, { epoch: operation.epoch, requestGeneration: normalizeDeviceGeneration(requestConfig.deviceGeneration) });
     }
-    merged.allowUnverifiedDev = false;
-    return merged;
+    return operationStatus(operation);
+  }
+
+  function checkPreparationResponse(config, operation, result, error) {
+    const prepared = error ?? result;
+    const requestConfig = prepared?.requestGeneration !== undefined && prepared.deviceId
+      ? { ...config, deviceId: prepared.deviceId, deviceGeneration: prepared.requestGeneration }
+      : config;
+    return checkOperationResponse(requestConfig, operation, result?.status, result, error);
   }
 
   const flowReleaseClient = deps.flowReleaseClient ?? createFlowReleaseClient({
     storage,
     getConfig: () => loadConfig(),
-    getIdentity: (baseUrl, code) => fetchGatewayIdentity(baseUrl, fetchImpl, code),
+    getIdentity: (baseUrl, code, options) => fetchGatewayIdentity(baseUrl, fetchImpl, code, options),
     getShellVersion: () => shellVersion(),
     fetchImpl: (url, init = {}) => {
       const next = { ...init };
@@ -500,6 +762,7 @@ export function createFlowTaskPoller(deps = {}) {
       storage,
       getConfig: async () => {
         const cfg = await loadConfig();
+        if (cfg.state === "revoked") return cfg;
         const effectiveBase = fallbackBase || cfg.baseUrl;
         return {
           ...cfg,
@@ -523,10 +786,18 @@ export function createFlowTaskPoller(deps = {}) {
             }
           }
           const operation = match[1];
+          if (init.signal?.aborted) throw init.signal.reason;
           const res = await relay.fetchUpstreamOperation(operation, body);
           const status = Number(res?.status) || 502;
           const responseIdentity = formatRelayScopeIdentity(res?.verifiedScope);
           const liveNow = readLiveIdentity();
+          if (isDeviceRevokedResponse(status, res?.body, null)) {
+            return new Response(JSON.stringify(res?.body ?? {}), {
+              status,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          if (init.signal?.aborted) throw init.signal.reason;
           if (status >= 200 && status < 300) {
             if (!responseIdentity) {
               identityMissing = true;
@@ -605,7 +876,7 @@ export function createFlowTaskPoller(deps = {}) {
     await alarms.clear(FLOW_TASK_POLL_ALARM);
   }
 
-  async function writeStatus(patch) {
+  async function storeStatus(patch) {
     const current = rawObject(await storage.get(FLOW_TASK_STORAGE_KEYS.status));
     const next = { ...blankStatus(), ...current, ...patch };
     const compact = {
@@ -617,12 +888,19 @@ export function createFlowTaskPoller(deps = {}) {
       lastPollAt: Number(next.lastPollAt) || 0,
       lastTask: next.lastTask && typeof next.lastTask === "object" ? next.lastTask : null,
       lastError: String(next.lastError || ""),
+      ...(next.state === "revoked" && next.revokedState ? { revokedState: next.revokedState } : {}),
     };
     await storage.set(FLOW_TASK_STORAGE_KEYS.status, compact);
     return compact;
   }
 
+  function writeStatus(patch, epoch = generation) {
+    return withActiveDevice(epoch, () => storeStatus(patch));
+  }
+
   async function getStatus() {
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
     const saved = await storage.get(FLOW_TASK_STORAGE_KEYS.status);
     return saved && typeof saved === "object" ? { ...blankStatus(), ...saved } : blankStatus();
   }
@@ -631,57 +909,70 @@ export function createFlowTaskPoller(deps = {}) {
   // A normal wake doesn't fire onStartup. Repair only a missing schedule,
   // without dispatching work here or shortening a server-requested backoff.
   async function restoreAlarmOnWake() {
+    const epoch = generation;
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
     const occupied = () => inPoll || busy || timer != null || isRelayAggregating();
     if (occupied() || typeof alarms.get !== "function" || typeof alarms.create !== "function") return;
     const previous = await getStatus();
+    if (previous.state === "revoked") return previous;
     if (!previous.deviceId || ["disabled", "relay_connected"].includes(previous.state)) return;
     const config = await loadConfig();
+    if (config.state === "revoked") return config;
     if (!config.enabled || config.taskPollingEnabled !== true || config.deviceId !== previous.deviceId) return;
-    if (await alarms.get(FLOW_TASK_POLL_ALARM) || occupied()) return;
-    const remaining = (Number(previous.nextPollAt) || 0) - now();
-    await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, remaining / 60_000) });
+    await withActiveDevice(epoch, async () => {
+      if (await alarms.get(FLOW_TASK_POLL_ALARM) || occupied() || epoch !== generation) return;
+      const remaining = (Number(previous.nextPollAt) || 0) - now();
+      await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, remaining / 60_000) });
+    });
+    return await getRevokedStatus() ?? undefined;
   }
 
-  async function schedule(baseMs, jitterOptions = {}) {
-    clearArmedTimer();
+  async function schedule(baseMs, epoch, jitterOptions = {}) {
     const delay = computeJitteredDelay(baseMs, { random, ...jitterOptions });
     const at = now() + delay;
     const config = await loadConfig().catch(() => ({}));
-    await writeStatus({
-      nextPollAt: at,
-      deviceId: config.deviceId || "",
-      deviceName: config.deviceName || "",
-      browserVendor: browserVendor(),
-    });
-    if (delay >= ALARM_ONLY_AFTER_MS) {
+    return withActiveDevice(epoch, async () => {
+      clearArmedTimer();
+      await storeStatus({
+        nextPollAt: at,
+        deviceId: config.deviceId || "",
+        deviceName: config.deviceName || "",
+        browserVendor: browserVendor(),
+      });
+      if (epoch !== generation) return undefined;
+      if (delay < ALARM_ONLY_AFTER_MS) {
+        timer = setTimer(() => {
+          if (epoch !== generation) return;
+          timer = null;
+          poll().catch(() => {});
+        }, delay);
+      }
       if (typeof alarms.create === "function") {
         await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, delay / 60_000) });
       }
       return delay;
-    }
-    timer = setTimer(() => {
-      timer = null;
-      poll().catch(() => {});
-    }, delay);
-    if (typeof alarms.create === "function") {
-      await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: 1 });
-    }
-    return delay;
+    });
   }
 
-  async function stop(config = null) {
+  async function stop(config = null, epoch = generation) {
+    const current = config || await loadConfig().catch(() => ({}));
+    if (current.state === "revoked") return current;
+    if (epoch !== generation) return await getRevokedStatus() ?? staleDevice();
     resumeDirectAfterBusy = false;
     clearArmedTimer();
-    await clearAlarm();
-    const current = config || await loadConfig().catch(() => ({}));
-    return writeStatus({
-      state: "disabled",
-      nextPollAt: 0,
-      deviceId: current.deviceId || "",
-      deviceName: current.deviceName || "",
-      browserVendor: browserVendor(),
-      lastError: "",
+    const status = await withActiveDevice(epoch, async () => {
+      await clearAlarm();
+      return storeStatus({
+        state: "disabled",
+        nextPollAt: 0,
+        deviceId: current.deviceId || "",
+        deviceName: current.deviceName || "",
+        browserVendor: browserVendor(),
+        lastError: "",
+      });
     });
+    return status ?? await getRevokedStatus() ?? staleDevice();
   }
 
   async function ensureInstanceId() {
@@ -707,7 +998,7 @@ export function createFlowTaskPoller(deps = {}) {
     return memoryInstanceId;
   }
 
-  async function postJson(url, body, industryCode) {
+  async function postJson(url, body, industryCode, signal) {
     if (typeof fetchImpl !== "function") throw new Error("fetch 不可用");
     const init = {
       method: "POST",
@@ -717,44 +1008,49 @@ export function createFlowTaskPoller(deps = {}) {
       headers: { Accept: "application/json", "Content-Type": "application/json", ...industryHeaders(industryCode) },
       body: JSON.stringify(body),
     };
-    if (typeof AbortSignal?.timeout === "function") init.signal = AbortSignal.timeout(10_000);
+    const timeout = AbortSignal.timeout(10_000);
+    init.signal = signal ? AbortSignal.any([signal, timeout]) : timeout;
     return fetchImpl(url, init);
   }
 
-  async function backoff(message) {
+  async function backoff(message, epoch) {
+    if (epoch !== generation) return;
     const step = BACKOFF_STEPS_MS[Math.min(failureStreak, BACKOFF_STEPS_MS.length - 1)];
     failureStreak += 1;
-    await writeStatus({ state: "backoff", lastError: String(message || "network") });
-    await schedule(step);
+    await writeStatus({ state: "backoff", lastError: String(message || "network") }, epoch);
+    await schedule(step, epoch);
     return step;
   }
 
-  async function healDeviceConflict(config, json) {
-    const suggested = String(json?.suggestedDeviceId || json?.suggested_device_id || "").trim();
-    const newDeviceId = isValidDeviceId(suggested) ? suggested : createDeviceId();
-    const saved = rawObject(await storage.get(FLOW_RELEASE_STORAGE_KEYS.config));
-    let deviceName = normalizeDeviceName(config.deviceName);
-    let healed = saved.deviceNameHealed === true;
-    if (deviceName && !healed) {
-      deviceName = normalizeDeviceName(`${deviceName}-${shortSuffix(newDeviceId)}`);
-      healed = true;
-    }
-    const next = { ...saved, deviceId: newDeviceId, deviceName, deviceNameHealed: healed };
-    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
-    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, newDeviceId);
-    await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, deviceName);
-    await writeStatus({
-      state: "idle",
-      deviceId: newDeviceId,
-      deviceName,
-      browserVendor: browserVendor(),
-      lastPollAt: now(),
-      lastError: "",
+  function healDeviceConflict(config, json, epoch) {
+    return withActiveDevice(epoch, async () => {
+      const suggested = String(json?.suggestedDeviceId || json?.suggested_device_id || "").trim();
+      const newDeviceId = isValidDeviceId(suggested) ? suggested : createDeviceId();
+      const saved = rawObject(await storage.get(FLOW_RELEASE_STORAGE_KEYS.config));
+      let deviceName = normalizeDeviceName(config.deviceName);
+      let healed = saved.deviceNameHealed === true;
+      if (deviceName && !healed) {
+        deviceName = normalizeDeviceName(`${deviceName}-${shortSuffix(newDeviceId)}`);
+        healed = true;
+      }
+      const next = { ...saved, deviceId: newDeviceId, deviceName, deviceNameHealed: healed };
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
+      await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, newDeviceId);
+      await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, deviceName);
+      return storeStatus({
+        state: "idle",
+        deviceId: newDeviceId,
+        deviceName,
+        browserVendor: browserVendor(),
+        lastPollAt: now(),
+        lastError: "",
+      });
     });
-    return { deviceId: newDeviceId, deviceName };
   }
 
-  async function reportTask(config, task, fields) {
+  async function reportTask(config, task, fields, operation) {
+    const stopped = await operationStatus(operation);
+    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
     const who = provenance(config);
     const rawCode = fields.errorCode != null ? String(fields.errorCode).trim() : "";
     const rawMsg = fields.errorMessage != null ? String(fields.errorMessage).trim() : "";
@@ -774,16 +1070,22 @@ export function createFlowTaskPoller(deps = {}) {
     if (body.result != null) body.result = clampResult(body.result, maxResultBytes);
     const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.report(task.taskId)}`;
     try {
-      const response = await postJson(url, body, config.industryCode);
-      const json = await response?.json?.().catch(() => null);
+      const response = await postJson(url, body, config.industryCode, operation.signal);
+      const json = await readResponseBody(response);
+      const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
+      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
       return gatewayError(response, json, "invalid_report_response") ||
         (json?.ok === true || json?.data?.ok === true ? "" : "invalid_report_response");
-    } catch {
+    } catch (error) {
+      const terminal = await checkOperationResponse(config, operation, null, null, error);
+      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
       return "network";
     }
   }
 
-  async function finishTaskReport(config, task, fields, reportViaRelay) {
+  async function finishTaskReport(config, task, fields, { reportViaRelay, operation }) {
+    const stopped = await operationStatus(operation);
+    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
     const clampedResult = fields.result != null ? clampResult(fields.result, maxResultBytes) : null;
     const rawCode = fields.errorCode != null ? String(fields.errorCode).trim() : "";
     const rawMsg = fields.errorMessage != null ? String(fields.errorMessage).trim() : "";
@@ -793,58 +1095,66 @@ export function createFlowTaskPoller(deps = {}) {
       errorCode: fields.status === "succeeded" ? null : (rawCode ? rawCode.slice(0, 120) : "execution_failed"),
       errorMessage: fields.status === "succeeded" ? null : (rawMsg ? rawMsg.slice(0, 1000) : "任务执行失败"),
     };
-    const reportError = reportViaRelay ? "" : await reportTask(config, task, normalized);
+    const reportError = reportViaRelay ? "" : await reportTask(config, task, normalized, operation);
+    if (reportError && typeof reportError === "object") return reportError;
     if (reportError) {
       // The executor already ran. Do not re-run it or send a second failure report.
       await writeStatus({
         state: reportError === "auth_required" ? "auth_required" : "backoff",
         lastTask: { taskId: task.taskId, flowId: task.flowId, status: "report_failed", at: now() },
         lastError: reportError,
-      });
+      }, operation.epoch);
       return { status: "report_failed", errorCode: reportError };
     }
     await writeStatus({
       state: isRelayAggregating() ? "relay_connected" : "idle",
       lastTask: { taskId: task.taskId, flowId: task.flowId, status: normalized.status, at: now() },
       lastError: normalized.status === "failed" ? (normalized.errorMessage || "") : "",
-    });
-    return normalized;
+    }, operation.epoch);
+    const terminal = await operationStatus(operation);
+    return terminal ? interruptedTask(terminal) : normalized;
   }
 
   async function executeTask(config, task, opts = {}) {
-    const reportViaRelay = opts.reportViaRelay === true;
+    const { operation, reportViaRelay } = opts;
+    const stopped = await operationStatus(operation);
+    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
+    const finish = (fields) => finishTaskReport(config, task, fields, opts);
 
     // 受控 Bridge 任务：严格走 bridge-executor 白名单，绝不允许绕过
     if (task.capabilityKind === "bridge") {
-      const res = await bridgeExecutor.execute(task.flowId, task.params, {
-        taskId: task.taskId,
-        signal: opts.signal,
-      });
-      if (res.ok) {
-        return finishTaskReport(config, task, { status: "succeeded", result: res.result }, reportViaRelay);
+      try {
+        const res = await bridgeExecutor.execute(task.flowId, task.params, {
+          taskId: task.taskId,
+          signal: operation.signal,
+        });
+        const terminal = await checkOperationResponse(config, operation, res?.status, res, null);
+        if (terminal) return interruptedTask(terminal);
+        if (res.ok) return finish({ status: "succeeded", result: res.result });
+        return finish({
+          status: "failed",
+          errorCode: res.errorCode || "bridge_execution_failed",
+          errorMessage: res.errorMessage || "Bridge 执行失败",
+        });
+      } catch (error) {
+        const terminal = await checkOperationResponse(config, operation, null, null, error);
+        if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+        throw error;
       }
-      return finishTaskReport(config, task, {
-        status: "failed",
-        errorCode: res.errorCode || "bridge_execution_failed",
-        errorMessage: res.errorMessage || "Bridge 执行失败",
-      }, reportViaRelay);
     }
 
     // 所有远程 Flow 任务：强制走 flowReleaseClient.prepareFlowExecution() 完成 Ed25519 验签（绝不降级）
-    if (opts.signal?.aborted) {
-      return { status: "failed", result: null, errorCode: "task_cancelled", errorMessage: "任务已取消" };
-    }
     const flowEntry = resolveFlowEntry(task.flowId);
     const requireWrite = flowEntry?.sideEffect === "write";
     const activeRelay = opts.relayClient ?? (reportViaRelay ? relayClient : null);
     let activeReleaseClient = flowReleaseClient;
     if (reportViaRelay || activeRelay) {
       if (!deps.flowReleaseClient && (!activeRelay || typeof activeRelay.fetchUpstreamOperation !== "function")) {
-        return finishTaskReport(config, task, {
+        return finish({
           status: "failed",
           errorCode: "relay_not_connected",
           errorMessage: "本机中继未就绪，拒绝通过浏览器 Cookie 回退拉取流程。",
-        }, reportViaRelay);
+        });
       }
       activeReleaseClient = createRelayFlowReleaseClient(
         activeRelay,
@@ -856,32 +1166,33 @@ export function createFlowTaskPoller(deps = {}) {
 
     let prepared;
     try {
-      prepared = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite });
+      prepared = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite, signal: operation.signal });
     } catch (error) {
-      return finishTaskReport(config, task, {
+      const terminal = await checkPreparationResponse(config, operation, null, error);
+      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+      return finish({
         status: "failed",
         errorCode: error?.code || error?.decision || "verify_failed",
         errorMessage: error?.message || "Ed25519 验签失败",
-      }, reportViaRelay);
+      });
     }
-    if (opts.signal?.aborted) {
-      return { status: "failed", result: null, errorCode: "task_cancelled", errorMessage: "任务已取消" };
-    }
+    const terminal = await checkPreparationResponse(config, operation, prepared, null);
+    if (terminal || operation.signal.aborted) return interruptedTask(terminal);
     if (!prepared || prepared.allowed !== true || prepared.mode !== "remote") {
-      return finishTaskReport(config, task, {
+      return finish({
         status: "failed",
         errorCode: prepared?.decision || "verify_failed",
         errorMessage: prepared?.message || prepared?.reason || "Ed25519 验签未通过",
-      }, reportViaRelay);
+      });
     }
     if ((reportViaRelay || activeRelay) && typeof opts.getRelayScope === "function") {
       const liveNow = formatRelayScopeIdentity(opts.getRelayScope());
       if (!liveNow) {
-        return finishTaskReport(config, task, {
+        return finish({
           status: "failed",
           errorCode: "identity_unavailable",
           errorMessage: "本机中继身份已断开，已中止任务执行。",
-        }, reportViaRelay);
+        });
       }
       const verified = prepared.verifiedIdentity;
       if (
@@ -891,27 +1202,27 @@ export function createFlowTaskPoller(deps = {}) {
         verified.identify !== liveNow.identify ||
         verified.edition !== liveNow.edition
       ) {
-        return finishTaskReport(config, task, {
+        return finish({
           status: "failed",
           errorCode: "identity_changed",
           errorMessage: "本机中继身份或行业版本已变更，已中止任务执行。",
-        }, reportViaRelay);
+        });
       }
     }
     const executor = resolveFlowExecutor(task.flowId);
     if (typeof executor !== "function") {
-      return finishTaskReport(config, task, {
+      return finish({
         status: "failed",
         errorCode: "unsupported_flow",
         errorMessage: `不支持的远程流程 ${task.flowId}`,
-      }, reportViaRelay);
+      });
     }
     try {
       const execOpts = {
         headless: true,
         paramsCap: prepared.paramsCap,
         remotePayload: prepared.payload,
-        ...(opts.signal ? { signal: opts.signal } : {}),
+        signal: operation.signal,
       };
       // The relay path is read-only. Only the authenticated local browser can
       // use its own gateway model or a locally saved CRM opt-in.
@@ -921,26 +1232,32 @@ export function createFlowTaskPoller(deps = {}) {
         const identity = prepared.verifiedIdentity;
         execOpts.flowReleaseStatus = { enabled: true, baseUrl, deviceId, accountSlot, industryCode, identity };
         execOpts.confirmCrmWrite = async () => {
+          if (await operationStatus(operation) || operation.signal.aborted) return false;
           const current = await loadConfig();
           if (!current.enabled || current.baseUrl !== baseUrl || current.deviceId !== deviceId ||
               current.accountSlot !== accountSlot || current.industryCode !== industryCode) return false;
-          const fresh = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite: true });
+          const fresh = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite: true, signal: operation.signal });
+          if (await checkPreparationResponse(config, operation, fresh, null) || operation.signal.aborted) return false;
           return Boolean(fresh?.allowed && fresh.mode === "remote" && !fresh.degradedOffline &&
             fresh.verifiedIdentity?.scope && fresh.verifiedIdentity.scope === identity.scope);
         };
       }
       const result = await executor(task.params, execOpts);
-      return finishTaskReport(config, task, { status: "succeeded", result }, reportViaRelay);
+      return finish({ status: "succeeded", result });
     } catch (error) {
-      return finishTaskReport(config, task, {
+      const terminal = await checkOperationResponse(config, operation, null, null, error);
+      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+      return finish({
         status: "failed",
         errorCode: error?.code || "execution_failed",
         errorMessage: error?.message || "任务执行失败",
-      }, reportViaRelay);
+      });
     }
   }
 
   async function executeDispatchedTask(task, opts = {}) {
+    const terminal = await getRevokedStatus();
+    if (terminal) return interruptedTask(terminal);
     if (busy) {
       return {
         status: "failed",
@@ -950,24 +1267,31 @@ export function createFlowTaskPoller(deps = {}) {
       };
     }
     busy = true;
+    const operation = beginOperation(opts.signal);
     try {
       const config = await loadConfig();
+      const stopped = await operationStatus(operation);
+      if (stopped || operation.signal.aborted) return interruptedTask(stopped);
       await writeStatus({
         state: "running",
         deviceId: config.deviceId,
         deviceName: normalizeDeviceName(config.deviceName),
         browserVendor: browserVendor(),
         lastError: "",
-      });
+      }, operation.epoch);
       return await executeTask(config, task, {
         ...opts,
+        operation,
         reportViaRelay: opts.reportViaRelay !== false,
       });
     } finally {
-      busy = false;
-      if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !inPoll) {
-        resumeDirectAfterBusy = false;
-        void kick().catch(() => {});
+      activeControllers.delete(operation.controller);
+      if (operation.epoch === generation) {
+        busy = false;
+        if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !inPoll) {
+          resumeDirectAfterBusy = false;
+          void kick().catch(() => {});
+        }
       }
     }
   }
@@ -996,29 +1320,23 @@ export function createFlowTaskPoller(deps = {}) {
       supportedFlows: listSupportedFlows(),
       capabilities: listPollerCapabilities(),
       siteSessions: [],
-      status: explicitPaused ? 2 : 1,
+      status: explicitPaused || config.state === "revoked" ? 2 : 1,
       busy,
     };
   }
 
-  async function doPoll() {
+  async function doPoll(operation) {
+    const { epoch, signal } = operation;
     const config = await loadConfig();
+    const stopped = await operationStatus(operation);
+    if (stopped) return stopped;
     if (isRelayAggregating()) {
-      clearArmedTimer();
-      await clearAlarm();
-      const who = provenance(config);
-      await writeStatus({
-        state: "relay_connected",
-        nextPollAt: 0,
-        deviceId: config.deviceId,
-        deviceName: who.deviceName,
-        browserVendor: who.browserVendor,
-        lastError: "",
-      });
+      await setRelayConnected(config, epoch, true);
       return { ok: true, mode: "relay", skipped: true };
     }
-    if (!config.enabled || config.taskPollingEnabled !== true) return stop(config);
-    const instanceId = await ensureInstanceId();
+    if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
+    const instanceId = await withActiveDevice(epoch, ensureInstanceId);
+    if (!instanceId) return await operationStatus(operation) ?? staleDevice();
     const profileMarker = await readProfileMarker(storage).catch(() => "");
     const who = provenance(config);
     await writeStatus({
@@ -1027,7 +1345,9 @@ export function createFlowTaskPoller(deps = {}) {
       deviceName: who.deviceName,
       browserVendor: who.browserVendor,
       lastError: "",
-    });
+    }, epoch);
+    const beforeRequest = await operationStatus(operation);
+    if (beforeRequest) return beforeRequest;
     const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.poll}`;
     let response;
     try {
@@ -1043,94 +1363,109 @@ export function createFlowTaskPoller(deps = {}) {
         supportedFlows: listSupportedFlows(),
         capabilities: listPollerCapabilities(),
         busy,
-      }, config.industryCode);
+      }, config.industryCode, signal);
     } catch (error) {
-      await backoff(error?.message || "network");
+      const terminal = await checkOperationResponse(config, operation, null, null, error);
+      if (terminal) return terminal;
+      await backoff(error?.message || "network", epoch);
       return { ok: false, code: "network" };
     }
+    const json = await readResponseBody(response);
+    const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
+    if (terminal) return terminal;
     if (response?.status === 429) {
       failureStreak = 0;
-      const json = await response.json?.().catch(() => null);
       const retryAfter = parseRetryAfterMs(response.headers?.get?.("Retry-After"), now());
       const wait = Math.max(RATE_LIMIT_FLOOR_MS, retryAfter ?? readNextPollMs(json, RATE_LIMIT_FLOOR_MS));
-      await writeStatus({ state: "backoff", lastPollAt: now(), lastError: "rate_limited" });
-      await schedule(wait, { minMs: wait, maxMs: Math.max(FLOW_TASK_DEFAULTS.maxPollMs, wait) });
+      await writeStatus({ state: "backoff", lastPollAt: now(), lastError: "rate_limited" }, epoch);
+      await schedule(wait, epoch, { minMs: wait, maxMs: Math.max(FLOW_TASK_DEFAULTS.maxPollMs, wait) });
       return { ok: false, code: "rate_limited" };
     }
-    const json = await response?.json?.().catch(() => null);
     const error = gatewayError(response, json, "invalid_poll_response");
     if (error === "auth_required") {
       failureStreak = 0;
-      await writeStatus({ state: "auth_required", lastPollAt: now(), lastError: "auth_required" });
-      await schedule(FLOW_TASK_DEFAULTS.authBackoffMs);
+      await writeStatus({ state: "auth_required", lastPollAt: now(), lastError: "auth_required" }, epoch);
+      await schedule(FLOW_TASK_DEFAULTS.authBackoffMs, epoch);
       return { ok: false, code: "auth_required" };
     }
     if (error ||
         !["nextPollAfterMs", "next_poll_after_ms", "task", "tasks", "assignment", "deviceIdConflict"].some(key => Object.hasOwn(json, key))) {
-      await backoff(error || "invalid_poll_response");
+      await backoff(error || "invalid_poll_response", epoch);
       return { ok: false, code: error.startsWith("http_") ? "http" : "invalid_poll_response" };
     }
     failureStreak = 0;
     if (json.deviceIdConflict === true) {
-      await healDeviceConflict(config, json);
-      await schedule(CONFLICT_REPOLL_MS);
+      await healDeviceConflict(config, json, epoch);
+      await schedule(CONFLICT_REPOLL_MS, epoch);
       return { ok: true, healed: true };
     }
     const task = readTask(json);
     const nextDelay = readNextPollMs(json, task ? FLOW_TASK_DEFAULTS.activePollMs : FLOW_TASK_DEFAULTS.idlePollMs);
-    await writeStatus({ state: task ? "running" : "idle", lastPollAt: now(), lastError: "" });
-    if (!task) {
-      await schedule(nextDelay);
-      return { ok: true, task: null };
+    await writeStatus({ state: task ? "running" : "idle", lastPollAt: now(), lastError: "" }, epoch);
+    if (!task || busy) {
+      await schedule(nextDelay, epoch);
+      return task ? { ok: true, busy: true } : { ok: true, task: null };
     }
-    if (busy) {
-      await schedule(nextDelay);
-      return { ok: true, busy: true };
-    }
+    if (epoch !== generation) return await operationStatus(operation) ?? staleDevice();
     let outcome;
     busy = true;
     try {
-      outcome = await executeTask(config, task);
+      outcome = await executeTask(config, task, { operation, reportViaRelay: false });
     } finally {
-      busy = false;
+      if (epoch === generation) busy = false;
     }
+    const afterTask = await operationStatus(operation);
+    if (afterTask) return afterTask;
     if (outcome.status === "report_failed") {
       if (!isRelayAggregating()) {
-        if (outcome.errorCode === "auth_required") await schedule(FLOW_TASK_DEFAULTS.authBackoffMs);
-        else await backoff(outcome.errorCode);
+        if (outcome.errorCode === "auth_required") await schedule(FLOW_TASK_DEFAULTS.authBackoffMs, epoch);
+        else await backoff(outcome.errorCode, epoch);
       }
       return { ok: false, code: "report_failed", task: task.taskId };
     }
     if (!isRelayAggregating()) {
-      await schedule(nextDelay);
+      await schedule(nextDelay, epoch);
     }
     return { ok: true, task: task.taskId };
   }
 
   async function poll() {
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
     if (inPoll || busy) return { ok: true, busy: true, skipped: true };
     inPoll = true;
+    const operation = beginOperation();
     try {
-      return await doPoll();
+      const result = await doPoll(operation);
+      return await operationStatus(operation) ?? result;
     } catch (error) {
-      await backoff(error?.message || "poll_failed");
-      return { ok: false, code: "poll_failed" };
+      const stopped = await checkOperationResponse({}, operation, null, null, error);
+      if (stopped) return stopped;
+      await backoff(error?.message || "poll_failed", operation.epoch);
+      return await operationStatus(operation) ?? { ok: false, code: "poll_failed" };
     } finally {
-      inPoll = false;
-      if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !busy) {
-        resumeDirectAfterBusy = false;
-        void kick().catch(() => {});
+      activeControllers.delete(operation.controller);
+      if (operation.epoch === generation) {
+        inPoll = false;
+        if (resumeDirectAfterBusy && !isRelayAggregating() && timer == null && !busy) {
+          resumeDirectAfterBusy = false;
+          void kick().catch(() => {});
+        }
       }
     }
   }
 
   async function pollNow() {
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
     if (inPoll || busy) return { ok: true, busy: true, skipped: true };
     clearArmedTimer();
     return poll();
   }
 
   async function onAlarm(alarm) {
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
     if (alarm?.name && alarm.name !== FLOW_TASK_POLL_ALARM) return { skipped: true };
     if (isRelayAggregating()) {
       clearArmedTimer();
@@ -1141,60 +1476,71 @@ export function createFlowTaskPoller(deps = {}) {
   }
 
   async function onConfigChanged() {
+    const epoch = generation;
     const config = await loadConfig();
+    if (config.state === "revoked") return config;
+    if (epoch !== generation) return await getRevokedStatus() ?? staleDevice();
     if (relayClient?.isActiveAndConnected?.()) {
       await relayClient.pushDeviceStatus?.().catch(() => {});
     }
     if (isRelayAggregating()) {
-      return writeStatus({
-        state: "relay_connected",
-        nextPollAt: 0,
-        deviceId: config.deviceId || "",
-        deviceName: config.deviceName || "",
-        browserVendor: browserVendor(),
-      });
+      return setRelayConnected(config, epoch);
     }
-    if (!config.enabled || config.taskPollingEnabled !== true) return stop(config);
+    if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
     return pollNow();
   }
 
-  async function kick() {
-    const config = await loadConfig();
-    if (isRelayAggregating()) {
-      clearArmedTimer();
-      await clearAlarm();
-      return writeStatus({
+  async function setRelayConnected(config, epoch, clearSchedule = false) {
+    const status = await withActiveDevice(epoch, async () => {
+      if (clearSchedule) {
+        clearArmedTimer();
+        await clearAlarm();
+      }
+      return storeStatus({
         state: "relay_connected",
         nextPollAt: 0,
         deviceId: config.deviceId || "",
         deviceName: config.deviceName || "",
         browserVendor: browserVendor(),
-        lastError: "",
+        ...(clearSchedule ? { lastError: "" } : {}),
       });
-    }
-    if (!config.enabled || config.taskPollingEnabled !== true) return stop(config);
+    });
+    return status ?? await getRevokedStatus() ?? staleDevice();
+  }
+
+  async function kick() {
+    const epoch = generation;
+    const config = await loadConfig();
+    if (config.state === "revoked") return config;
+    if (epoch !== generation) return await getRevokedStatus() ?? staleDevice();
+    if (isRelayAggregating()) return setRelayConnected(config, epoch, true);
+    if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
     return poll();
   }
 
   async function onRelayStateChanged(state = {}) {
-    const takingOver = Object.hasOwn(state, "aggregating")
-      ? state.aggregating === true
-      : (state.connected === true && (relayClient ? isRelayAggregating() : true));
-    if (takingOver) {
+    if (state?.mode === "revoked" || state?.deviceRevoked === true) {
       resumeDirectAfterBusy = false;
-      clearArmedTimer();
-      await clearAlarm();
-      const config = await loadConfig().catch(() => ({}));
-      return writeStatus({
-        state: "relay_connected",
-        nextPollAt: 0,
-        deviceId: config.deviceId || "",
-        deviceName: config.deviceName || "",
-        browserVendor: browserVendor(),
-        lastError: "",
+      return handleDeviceRevoked({
+        deviceId: state.deviceId,
+        reason: state.reason || (state.scope === "relay" ? "relay_revoked" : DEVICE_REVOKED_ERROR),
+        scope: state.scope || (state.deviceRevoked === true ? "device" : "relay"),
+        gatewayBase: state.gatewayBase || state.baseUrl,
       });
     }
-    // Relay 关闭、断开或处于 waiting/revoked 无可用上游时：若正在执行任务则标记完工后恢复直连短轮询
+    const epoch = generation;
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
+    const takingOver = state && Object.hasOwn(state, "aggregating")
+      ? state.aggregating === true
+      : (state?.connected === true && (relayClient ? isRelayAggregating() : true));
+    if (takingOver) {
+      resumeDirectAfterBusy = false;
+      const config = await loadConfig().catch(() => ({}));
+      if (config.state === "revoked") return config;
+      return setRelayConnected(config, epoch, true);
+    }
+    // Relay 关闭、断开或处于 waiting 时，等待当前任务执行完成再恢复直连短轮询。
     if (inPoll || busy) {
       resumeDirectAfterBusy = true;
       return getStatus();
@@ -1206,6 +1552,9 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function onIdentityRebound(rebindResult) {
     if (!rebindResult) return;
+    const epoch = generation;
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
     await writeStatus({
       state: isRelayAggregating() ? "relay_connected" : "idle",
       deviceId: rebindResult.deviceId || "",
@@ -1213,13 +1562,101 @@ export function createFlowTaskPoller(deps = {}) {
       browserVendor: browserVendor(),
       lastTask: null,
       lastError: "",
+    }, epoch);
+  }
+
+  async function removeDevice(event = {}) {
+    if (revocationUpdate) await revocationUpdate;
+    const [stored, saved, storedDeviceId] = await Promise.all([
+      readStoredRevocation(),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+      storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
+    ]);
+    const currentId = stored?.revokedDeviceId || String(saved?.deviceId || storedDeviceId || "").trim();
+    const requestGeneration = normalizeDeviceGeneration(saved?.deviceGeneration);
+    if (event.requestGeneration !== undefined && event.requestGeneration !== requestGeneration) return staleDevice();
+    if (event.deviceId && currentId && event.deviceId !== currentId) return staleDevice();
+    if (!stored && revokedState && currentId && currentId !== revokedState.revokedDeviceId) return staleDevice();
+    let state;
+    if (stored && revokedState) {
+      state = await withFlowReleaseDeviceLock(async () => {
+        const current = await readStoredRevocation();
+        if (!current || current.revokedDeviceId !== stored.revokedDeviceId) return staleDevice();
+        revokedState = current;
+        const terminal = revokedPollStatus(current);
+        await storeStatus(terminal);
+        return terminal;
+      });
+    } else {
+      state = await handleDeviceRevoked({
+        ...event,
+        reason: event.reason || stored?.reason || "device_removed",
+        scope: event.scope || stored?.scope || "device",
+      }, { requestGeneration, notifyRelay: event.unregister === false && event.cleanupDaemon !== true });
+    }
+    if (event.cleanupDaemon !== true || state?.state !== "revoked" ||
+        typeof relayClient?.unregisterAndDisconnect !== "function") return state;
+
+    const revokedDeviceId = state.revokedState.revokedDeviceId;
+    const [current, latest] = await Promise.all([
+      readStoredRevocation(),
+      storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+    ]);
+    if (!current || current.revokedDeviceId !== revokedDeviceId ||
+        (event.deviceId && event.deviceId !== revokedDeviceId) ||
+        normalizeDeviceGeneration(latest?.deviceGeneration) !== requestGeneration) return staleDevice();
+    let cleanup;
+    try {
+      cleanup = await relayClient.unregisterAndDisconnect({
+        deviceId: revokedDeviceId,
+        clearVaultIfLast: event.clearVaultIfLast !== false,
+      });
+    } catch {
+      return { ...state, daemonUnregistered: false };
+    }
+    const { daemonUnregistered, daemonPending, daemonRunning } = cleanup ?? {};
+    return {
+      ...state,
+      ...(typeof daemonUnregistered === "boolean" ? { daemonUnregistered } : {}),
+      ...(typeof daemonPending === "boolean" ? { daemonPending } : {}),
+      ...(typeof daemonRunning === "boolean" ? { daemonRunning } : {}),
+    };
+  }
+
+  async function reconnectDevice(event = {}, { beforePolling } = {}) {
+    if (revocationUpdate) await revocationUpdate;
+    const reconnected = await withFlowReleaseDeviceLock(async () => {
+      if (await readStoredRevocation()) return false;
+      const [saved, storedDeviceId] = await Promise.all([
+        storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+        storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
+      ]);
+      const deviceId = String(saved?.deviceId || storedDeviceId || "").trim();
+      if (!deviceId || deviceId === revokedState?.revokedDeviceId || (event.deviceId && deviceId !== event.deviceId)) return false;
+      if (saved && typeof saved === "object" && normalizeDeviceGeneration(saved.deviceGeneration) === 0) {
+        await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...saved, deviceId, deviceGeneration: 1 });
+      }
+      invalidateDevice();
+      revokedState = null;
+      await clearAlarm();
+      await sessionStorage.remove?.(FLOW_TASK_STORAGE_KEYS.instanceId);
+      await storeStatus({ state: "idle", deviceId, nextPollAt: 0, lastTask: null, lastError: "" });
+      return true;
     });
+    if (!reconnected) return await getRevokedStatus() ?? staleDevice();
+    await beforePolling?.();
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
+    void kick().catch(() => {});
+    return getStatus();
   }
 
   async function handleMessage(msg) {
     if (msg?.type === "pl.flowTasks.status") return getStatus();
     if (msg?.type === "pl.flowTasks.pollNow") return pollNow();
     if (msg?.type === "pl.flowTasks.configChanged") return onConfigChanged();
+    if (msg?.type === FLOW_RELEASE_MESSAGES.REMOVE_DEVICE) return removeDevice(msg);
+    if (msg?.type === FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE) return reconnectDevice(msg);
     return { ok: false, error: "unsupported" };
   }
 
@@ -1241,6 +1678,9 @@ export function createFlowTaskPoller(deps = {}) {
     executeDispatchedTask,
     onRelayStateChanged,
     onIdentityRebound,
+    onDeviceRevoked: handleDeviceRevoked,
+    removeDevice,
+    reconnectDevice,
     attachRelayClient(client) {
       relayClient = client || null;
       if (relayClient && typeof relayClient.attachFlowTasks === "function") {

@@ -22,6 +22,10 @@ export const RELAY_MESSAGE_TYPES = Object.freeze({
   TASK_REPORT: "task.report",
   IDENTITY_REBIND: "identity.rebind",
   STATUS_UPDATE: "status.update",
+  DEVICE_REVOKED: "device.revoked",
+  RELAY_REVOKED: "relay.revoked",
+  UNREGISTER_DEVICE: "device.unregister",
+  REVOKE_LOCAL_CREDENTIALS: "relay.revoke_local",
 });
 
 export const BRIDGE_READ_TOOLS = Object.freeze([
@@ -74,6 +78,10 @@ export async function hmacSha256Hex(secret, message) {
   const key = await subtle.importKey("raw", keyBytes, { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const digest = await subtle.sign("HMAC", key, messageBytes);
   return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, "0")).join("");
+}
+
+export function buildDeviceRevokedHmacPayload(serverNonce, clientNonce, relayId, deviceId) {
+  return `device_revoked:${String(serverNonce || "")}:${String(clientNonce || "")}:${String(relayId || "")}:${String(deviceId || "")}`;
 }
 
 export function encodeRelayFrame(token, payload) {

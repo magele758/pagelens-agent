@@ -55,7 +55,11 @@ async function refreshTab({ interactive = false } = {}) {
     $("recall-banner")?.classList.add("hidden");
     renderContext();
     renderSkills();
-    if (interactive && state.share && tab?.id && !tab.url) await requestTabHostAccess(tab.id);
+    if (interactive && state.share && tab?.id && !tab.url) {
+      const guidance = await requestTabHostAccess(tab.id);
+      const shortcutStatus = $("workflow-shortcut-status");
+      if (shortcutStatus && !shortcutStatus.textContent && guidance) shortcutStatus.textContent = guidance;
+    }
     return;
   }
 

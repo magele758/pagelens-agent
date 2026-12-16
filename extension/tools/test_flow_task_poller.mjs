@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { setImmediate as flushTasks } from "node:timers/promises";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
 import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
 import { encodeBase64, hashPayload } from "../lib/flow-release/verify.js";
@@ -16,10 +17,12 @@ import {
   computeJitteredDelay,
   detectBrowserProfileHint,
   detectBrowserVendor,
+  FLOW_RELEASE_MESSAGES,
   FLOW_TASK_DEFAULTS,
   FLOW_TASK_POLL_ALARM,
   FLOW_TASK_STORAGE_KEYS,
 } from "../lib/flow-release/task-contract.js";
+import { RELAY_STATUS_STORAGE_KEY } from "../lib/relay/identity.js";
 
 const GATEWAY = "https://gateway.example";
 const PACKAGED = Object.freeze({
@@ -51,6 +54,7 @@ async function createHarness(overrides = {}) {
   const local = overrides.storage ?? createMemoryStorage();
   const session = overrides.sessionStorage ?? createMemoryStorage();
   const calls = [];
+  const messages = [];
   const timers = [];
   const alarmLog = [];
   const alarms = new Map();
@@ -100,9 +104,10 @@ async function createHarness(overrides = {}) {
       id: "ext-test",
       getManifest: () => ({ version: "0.12.2" }),
       getURL: (path) => `https://extension.invalid/${path}`,
+      sendMessage: (message) => { messages.push(message); },
     },
     navigator,
-    flowReleaseClient: overrides.flowReleaseClient ?? {
+    flowReleaseClient: Object.hasOwn(overrides, "flowReleaseClient") ? overrides.flowReleaseClient : {
       async prepareFlowExecution() {
         throw new Error("prepareFlowExecution should not run");
       },
@@ -114,6 +119,7 @@ async function createHarness(overrides = {}) {
     local,
     session,
     calls,
+    messages,
     timers,
     alarmLog,
     alarms,
@@ -137,6 +143,33 @@ function assertShortPost(call) {
   assert.equal(call.init.cache, "no-store");
   assert.equal(call.init.redirect, "error");
   assert.ok(call.init.signal);
+}
+
+function assertAbortableOptions({ signal, ...options }, expected) {
+  assert.ok(signal instanceof AbortSignal);
+  assert.equal(signal.aborted, false);
+  assert.deepEqual(options, expected);
+}
+
+async function assertRevoked(h, status, deviceId = SAVED.deviceId, scope = "device") {
+  assert.equal(status.state, "revoked");
+  assert.equal(status.deviceId, "");
+  assert.equal(status.nextPollAt, 0);
+  assert.equal(status.revokedState.revoked, true);
+  assert.equal(status.revokedState.revokedDeviceId, deviceId);
+  assert.equal(status.revokedState.scope, scope);
+  assert.equal(status.revokedState.gatewayBase, GATEWAY);
+  assert.ok(status.lastError);
+  assert.deepEqual(await h.local.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), status.revokedState);
+  const storedStatus = await h.local.get(FLOW_TASK_STORAGE_KEYS.status);
+  assert.equal(storedStatus.state, "revoked");
+  assert.equal(storedStatus.deviceId, "");
+  assert.deepEqual(storedStatus.revokedState, status.revokedState);
+  assert.equal((await h.local.get(FLOW_RELEASE_STORAGE_KEYS.config))?.deviceId, undefined);
+  assert.equal(await h.local.get(FLOW_RELEASE_DEVICE_ID_KEY), undefined);
+  assert.equal(await h.session.get(FLOW_TASK_STORAGE_KEYS.instanceId), undefined);
+  assert.equal(h.alarms.has(FLOW_TASK_POLL_ALARM), false);
+  assert.equal(h.armed().length, 0);
 }
 
 test("storage keys match the task contract and locked profiles keep their own name and polling switch", async () => {
@@ -592,7 +625,7 @@ test("Ed25519 denial and local mode never execute the flow", async () => {
     flowReleaseClient: {
       async prepareFlowExecution(flowId, options) {
         assert.equal(flowId, "web-page-collector");
-        assert.deepEqual(options, { requireWrite: false });
+        assertAbortableOptions(options, { requireWrite: false });
         return { allowed: false, mode: "remote", decision: "bad_signature", message: "签名无效", reason: "签名无效" };
       },
     },
@@ -705,9 +738,10 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(h.polls()[0].body.browserProfileHint, detectBrowserProfileHint(h.navigator));
   assert.deepEqual(h.polls()[0].body.supportedFlows, ["web-page-collector", "xhs-lead-discovery"]);
   assert.equal(h.polls()[0].body.busy, false);
-  assert.deepEqual(seen.prepare, { flowId: "web-page-collector", options: { requireWrite: false } });
+  assert.equal(seen.prepare.flowId, "web-page-collector");
+  assertAbortableOptions(seen.prepare.options, { requireWrite: false });
   assert.deepEqual(seen.params, { url: "https://example.com/item", extractMode: "text" });
-  assert.deepEqual(seen.opts, {
+  assertAbortableOptions(seen.opts, {
     headless: true,
     paramsCap: { maxChars: 20 },
     remotePayload: { selector: "h1" },
@@ -849,6 +883,11 @@ test("config changes stop a pending active timer, and the service worker wires t
   assert.match(source, /pl\.flowTasks\.configChanged/);
   assert.match(source, /flowTasks\.onAlarm\(alarm\)/);
   assert.match(source, /flowTasks\.restoreAlarmOnWake\(\)/);
+  assert.equal(FLOW_RELEASE_MESSAGES.REMOVE_DEVICE, "pl.flowTasks.removeDevice");
+  assert.equal(FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE, "pl.flowTasks.reconnectDevice");
+  assert.match(source, /if \(msg\?\.type === FLOW_RELEASE_MESSAGES\.REMOVE_DEVICE \|\| msg\?\.type === FLOW_RELEASE_MESSAGES\.RECONNECT_DEVICE[\s\S]{0,320}isExtensionPanelSender\(_sender\)[\s\S]{0,80}coordinateFlowDeviceChange\(msg\)/);
+  assert.match(source, /await flowTasks\.removeDevice\(msg\)[\s\S]{0,420}relayClient\.unregisterAndDisconnect/);
+  assert.match(source, /flowTasks\.reconnectDevice\(msg, \{\s*beforePolling: \(\) => relayClient\.clearRevokedAndReconnect/);
 });
 
 test("reportTask clamps oversized errorCode and errorMessage and uses null error fields on success", async () => {
@@ -935,6 +974,284 @@ async function createSignedCollectorRelease() {
   envelope.signature = encodeBase64(signature);
   return { spki, envelope, payload, hashed };
 }
+
+test("gateway revocation stops polling, reporting and execution preparation before retries", async t => {
+  const release = await createSignedCollectorRelease();
+  const task = { taskId: "task-revoked", flowId: "web-page-collector", leaseToken: "lease-revoked" };
+  const conflict = {
+    deviceId: "pl-other-stale",
+    deviceIdConflict: true,
+    suggestedDeviceId: "pl-would-resurrect",
+  };
+  const responses = {
+    "410 JSON": () => jsonResponse(conflict, 410),
+    "410 empty": () => new Response(null, { status: 410 }),
+    "410 non-JSON": () => new Response("<html>gone</html>", { status: 410 }),
+    "200 device_revoked": () => jsonResponse({ ...conflict, error: "device_revoked" }),
+    "200 DEVICE_REVOKED": () => jsonResponse({ ...conflict, code: "DEVICE_REVOKED" }),
+    "200 nested DEVICE_REVOKED": () => jsonResponse({ ...conflict, data: { code: "DEVICE_REVOKED" } }),
+  };
+  const phases = {
+    doPoll: "/tasks/poll",
+    reportTask: "/report",
+    "prepareFlowExecution resolve": "/resolve",
+    "prepareFlowExecution payload": "/payload",
+  };
+
+  for (const [phase, endpoint] of Object.entries(phases)) {
+    for (const [label, revoke] of Object.entries(responses)) {
+      await t.test(`${phase}: ${label}`, async () => {
+        let runs = 0;
+        const h = await createHarness({
+          flowReleaseClient: null,
+          packagedDefaults: { ...PACKAGED, trustedPublicKeys: { "alpha-key": release.spki } },
+          executors: { "web-page-collector": async () => { runs += 1; return { title: "Example" }; } },
+          onFetch(call) {
+            if (call.url.endsWith("/tasks/poll") && h.polls().length === 1) {
+              return jsonResponse({ nextPollAfterMs: 15_000 });
+            }
+            if (call.url.endsWith(endpoint)) return revoke();
+            if (call.url.endsWith("/tasks/poll")) return jsonResponse({ task });
+            if (call.url.endsWith("/api/identity")) {
+              return jsonResponse({ tenantId: "acme", userId: "9001", identify: "1", clientType: "0" });
+            }
+            if (call.url.endsWith("/resolve")) {
+              return jsonResponse({ flows: [{ flow_id: task.flowId, decision: "allow", release: release.envelope }] });
+            }
+            if (call.url.endsWith("/payload")) return jsonResponse({ payload: release.payload, release: release.envelope });
+            assert.fail(`unexpected request: ${call.url}`);
+          },
+        });
+        await seed(h);
+        await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, SAVED.deviceId);
+        assert.deepEqual(await h.poller.poll(), { ok: true, task: null });
+        assert.equal(h.armed().length, 1);
+        assert.equal(h.alarms.has(FLOW_TASK_POLL_ALARM), true);
+        assert.ok(await h.session.get(FLOW_TASK_STORAGE_KEYS.instanceId));
+
+        const revoked = await h.poller.poll();
+        await assertRevoked(h, revoked);
+        assert.equal(h.calls.at(-1).url.endsWith(endpoint), true);
+        assert.equal(h.polls().length, 2);
+        assert.equal(h.polls()[1].init.signal.aborted, true);
+        assert.equal(runs, phase === "reportTask" ? 1 : 0);
+        assert.equal(h.reports().length, phase === "reportTask" ? 1 : 0);
+        if (phase === "reportTask") assert.equal(h.reports()[0].body.status, "succeeded");
+        const [broadcast] = h.messages;
+        assert.equal(h.messages.length, 1);
+        assert.equal(broadcast.type, FLOW_RELEASE_MESSAGES.DEVICE_REVOKED);
+        assert.equal(broadcast.deviceRevoked, true);
+        assert.equal(broadcast.deviceId, SAVED.deviceId);
+        const reportedId = label === "410 empty" || label === "410 non-JSON" ? undefined : conflict.deviceId;
+        assert.equal(broadcast.reportedDeviceId, reportedId);
+        assert.deepEqual(broadcast.revokedState, revoked.revokedState);
+
+        const requestCount = h.calls.length;
+        const restored = await createHarness({ storage: h.local, sessionStorage: h.session });
+        for (const current of [h, restored]) {
+          const terminal = await current.poller.restoreAlarmOnWake();
+          await assertRevoked(current, terminal);
+          assert.equal(terminal.revokedState.revokedAt, revoked.revokedState.revokedAt);
+          assert.equal(terminal.lastError, revoked.lastError);
+          assert.deepEqual(await current.poller.kick(), terminal);
+          assert.deepEqual(await current.poller.onAlarm({ name: FLOW_TASK_POLL_ALARM }), terminal);
+          assert.deepEqual(await current.poller.onConfigChanged(), terminal);
+          assert.deepEqual(await current.poller.pollNow(), terminal);
+          assert.deepEqual(await current.poller.onIdentityRebound({ deviceId: conflict.suggestedDeviceId }), terminal);
+          assert.deepEqual(await current.poller.getStatus(), terminal);
+        }
+        assert.equal(h.calls.length, requestCount);
+        assert.deepEqual(restored.calls, []);
+        assert.equal(h.alarmLog.filter(entry => entry.op === "create").length, 1);
+        assert.equal(restored.alarmLog.filter(entry => entry.op === "create").length, 0);
+      });
+    }
+  }
+});
+
+test("every worker entry promotes a persisted Relay-only terminal before using the direct device", async t => {
+  const entries = [
+    ["readConfig", poller => poller.readConfig(), { state: "revoked" }],
+    ["restoreAlarmOnWake", poller => poller.restoreAlarmOnWake(), { state: "revoked", revoked: true }],
+    ["kick", poller => poller.kick(), { state: "revoked", revoked: true }],
+    ["poll", poller => poller.poll(), { state: "revoked", revoked: true }],
+    ["pollNow", poller => poller.pollNow(), { revoked: true }],
+    ["onAlarm", poller => poller.onAlarm({ name: FLOW_TASK_POLL_ALARM }), { state: "revoked", revoked: true }],
+    ["onConfigChanged", poller => poller.onConfigChanged(), {
+      revoked: true,
+      deviceId: SAVED.deviceId,
+      revokedReason: "gateway_revoked",
+      revokedScope: "device",
+    }],
+  ];
+  for (const [name, enter, relayStatus] of entries) {
+    await t.test(name, async () => {
+      const h = await createHarness();
+      await seed(h);
+      await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, SAVED.deviceId);
+      await h.session.set(FLOW_TASK_STORAGE_KEYS.instanceId, "previous-worker");
+      await h.local.set(FLOW_TASK_STORAGE_KEYS.status, {
+        state: "idle",
+        deviceId: SAVED.deviceId,
+        nextPollAt: h.clock.now + 15_000,
+      });
+      if (name !== "restoreAlarmOnWake") {
+        h.alarms.set(FLOW_TASK_POLL_ALARM, { name: FLOW_TASK_POLL_ALARM });
+      }
+      await h.local.set(RELAY_STATUS_STORAGE_KEY, relayStatus);
+      assert.equal(await h.local.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+
+      const status = await enter(h.poller);
+      await assertRevoked(h, status, SAVED.deviceId, relayStatus.revokedScope || "relay");
+      assert.equal(status.lastError, relayStatus.revokedReason || "relay_revoked");
+      assert.deepEqual(h.calls, []);
+      assert.deepEqual(h.alarmLog, [{ op: "clear", name: FLOW_TASK_POLL_ALARM }]);
+    });
+  }
+});
+
+test("a persisted terminal for the prior Relay device leaves the replacement running", async () => {
+  const h = await createHarness();
+  const replacement = "pl-reconnected-device";
+  await seed(h, { deviceId: replacement, deviceGeneration: 1 });
+  await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, replacement);
+  await h.local.set(RELAY_STATUS_STORAGE_KEY, { revoked: true, deviceId: SAVED.deviceId });
+
+  assert.deepEqual(await h.poller.poll(), { ok: true, task: null });
+  assert.deepEqual(h.polls().map(call => call.body.deviceId), [replacement]);
+  assert.equal(await h.local.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(await h.local.get(FLOW_RELEASE_DEVICE_ID_KEY), replacement);
+});
+
+test("a mismatched legacy Relay terminal still blocks polling without an explicit reconnect", async () => {
+  const h = await createHarness();
+  await seed(h);
+  await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, SAVED.deviceId);
+  await h.local.set(RELAY_STATUS_STORAGE_KEY, { revoked: true, deviceId: "pl-earlier-device" });
+
+  await assertRevoked(h, await h.poller.poll(), SAVED.deviceId, "relay");
+  assert.deepEqual(h.calls, []);
+  assert.equal(h.messages[0].reportedDeviceId, "pl-earlier-device");
+});
+
+test("a late direct 410 cannot revoke the newer saved generation before SW receives the reconnect command", { timeout: 3000 }, async () => {
+  const request = Promise.withResolvers();
+  const reply = Promise.withResolvers();
+  const h = await createHarness({
+    onFetch(call) {
+      request.resolve(call);
+      return reply.promise;
+    },
+  });
+  await seed(h, { deviceGeneration: 1 });
+  await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, SAVED.deviceId);
+
+  const poll = h.poller.poll();
+  assert.equal((await request.promise).body.deviceId, SAVED.deviceId);
+  await seed(h, { deviceGeneration: 2 });
+  reply.resolve(jsonResponse({ deviceId: "pl-other-stale" }, 410));
+
+  assert.deepEqual(await poll, { skipped: true, reason: "stale_device" });
+  assert.equal(await h.local.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(await h.local.get(FLOW_RELEASE_DEVICE_ID_KEY), SAVED.deviceId);
+  assert.equal(h.messages.length, 0);
+});
+
+test("explicit reconnect replaces a revoked packaged device and ignores its late conflict response", { timeout: 3000 }, async t => {
+  const packaged = { ...PACKAGED, deviceId: "pl-00000000-0000-4000-8000-000000000001" };
+  const oldDeviceId = packaged.deviceId;
+  const pendingPoll = Promise.withResolvers();
+  const respondLate = Promise.withResolvers();
+  const h = await createHarness({
+    packagedDefaults: packaged,
+    onFetch(call) {
+      assert.ok(call.url.endsWith("/tasks/poll"), call.url);
+      if (h.polls().length === 2) {
+        pendingPoll.resolve(call);
+        return respondLate.promise;
+      }
+      return jsonResponse({ nextPollAfterMs: 15_000 });
+    },
+  });
+  await seed(h, { deviceId: oldDeviceId });
+  await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, oldDeviceId);
+  await h.poller.poll();
+  const oldInstanceId = h.polls()[0].body.instanceId;
+  assert.equal(h.polls()[0].body.deviceId, oldDeviceId);
+  assert.ok(oldInstanceId);
+
+  const oldPoll = h.poller.poll();
+  const oldRequest = await pendingPoll.promise;
+  assert.equal(oldRequest.body.deviceId, oldDeviceId);
+  const revoked = await h.poller.onDeviceRevoked({ deviceId: oldDeviceId });
+  await assertRevoked(h, revoked, oldDeviceId);
+  assert.equal(oldRequest.init.signal.aborted, true);
+  assert.deepEqual(await h.poller.reconnectDevice({ deviceId: oldDeviceId }), revoked);
+  assert.equal(h.polls().length, 2);
+
+  const previousChrome = globalThis.chrome;
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.chrome = previousChrome;
+    globalThis.fetch = previousFetch;
+  });
+  const commands = [];
+  globalThis.chrome = {
+    runtime: {
+      getURL: path => `https://extension.invalid/${path}`,
+      getManifest: () => ({ version: "0.12.2" }),
+      async sendMessage(message) {
+        commands.push(message);
+        if (message.type === FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE) {
+          return { ok: true, value: await h.poller.handleMessage(message) };
+        }
+        return { ok: true };
+      },
+    },
+    storage: { local: {
+      async get(key) { return { [key]: await h.local.get(key) }; },
+      async set(values) {
+        for (const [key, value] of Object.entries(values)) await h.local.set(key, value);
+      },
+      remove: key => h.local.remove(key),
+    } },
+  };
+  globalThis.fetch = async url => {
+    assert.ok(String(url).endsWith("/flow-release-defaults.json"), String(url));
+    return jsonResponse(packaged);
+  };
+
+  const sidepanel = await createSidepanelFlowRelease();
+  assert.equal((await sidepanel.getStatus()).deviceId, "");
+  await h.local.set(RELAY_STATUS_STORAGE_KEY, { state: "revoked", revoked: true });
+  const collidingUUID = t.mock.method(crypto, "randomUUID", () => oldDeviceId.slice(3), { times: 1 });
+  const reconnected = await sidepanel.reconnectDevice({ userGesture: true });
+  assert.equal(collidingUUID.mock.callCount(), 1);
+  assert.equal(reconnected.ok, true);
+  assert.equal(reconnected.status.lockedByPackagedDefaults, true);
+  assert.ok(reconnected.deviceId);
+  assert.notEqual(reconnected.deviceId, oldDeviceId);
+  assert.equal(reconnected.status.deviceId, reconnected.deviceId);
+  assert.equal(reconnected.status.revokedState, null);
+  assert.deepEqual(commands[0], { type: FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE, deviceId: reconnected.deviceId });
+
+  respondLate.resolve(jsonResponse({ deviceIdConflict: true, suggestedDeviceId: "pl-late-conflict-id" }));
+  assert.deepEqual(await oldPoll, { skipped: true, reason: "stale_device" });
+  await flushTasks();
+  assert.deepEqual(h.polls().map(call => call.body.deviceId), [oldDeviceId, oldDeviceId, reconnected.deviceId]);
+  assert.equal(h.reports().length, 0);
+  assert.equal(await h.local.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  assert.equal(await h.local.get(RELAY_STATUS_STORAGE_KEY) ?? null, null);
+  assert.equal(await h.local.get(FLOW_RELEASE_DEVICE_ID_KEY), reconnected.deviceId);
+  assert.equal((await h.local.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, reconnected.deviceId);
+  const newInstanceId = await h.session.get(FLOW_TASK_STORAGE_KEYS.instanceId);
+  assert.ok(newInstanceId);
+  assert.notEqual(newInstanceId, oldInstanceId);
+  assert.equal(h.polls()[2].body.instanceId, newInstanceId);
+  assert.equal((await h.poller.getStatus()).state, "idle");
+  assert.equal(h.alarms.has(FLOW_TASK_POLL_ALARM), true);
+  assert.equal(h.armed().length, 1);
+});
 
 test("default flowReleaseClient wiring enforces /api/identity before executing polled tasks", async () => {
   const release = await createSignedCollectorRelease();
@@ -1066,7 +1383,7 @@ test("default flowReleaseClient wiring enforces /api/identity before executing p
   }
   assert.equal(runs.length, 1);
   assert.deepEqual(runs[0].params, { url: "https://example.com/item" });
-  assert.deepEqual(runs[0].opts, {
+  assertAbortableOptions(runs[0].opts, {
     headless: true,
     paramsCap: { maxChars: 200 },
     remotePayload: release.payload,
@@ -1229,7 +1546,7 @@ test("relay mode isolates Follower verify_fail telemetry and never calls browser
   assert.deepEqual(succeeded.result, { title: "Relay Verified Page", finalUrl: "https://example.com/valid" });
   assert.equal(runs.length, 1);
   assert.deepEqual(runs[0].params, { url: "https://example.com/valid" });
-  assert.deepEqual(runs[0].opts, {
+  assertAbortableOptions(runs[0].opts, {
     headless: true,
     paramsCap: { maxChars: 200 },
     remotePayload: release.payload,
@@ -1239,7 +1556,7 @@ test("relay mode isolates Follower verify_fail telemetry and never calls browser
   assert.equal((await poller.getStatus()).lastTask.status, "succeeded");
 });
 
-test("relay waiting/revoked preserves direct short polling, leader_proxy/relay_token takes over, and fallback resumes cleanly", async () => {
+test("relay waiting preserves direct short polling and resumes it after leader_proxy or relay_token", async () => {
   let nextPollAfterMs = 15_000;
   const h = await createHarness({
     onFetch: () => jsonResponse({ nextPollAfterMs }),
@@ -1327,7 +1644,7 @@ test("relay waiting/revoked preserves direct short polling, leader_proxy/relay_t
   assert.equal(h.armed().length, 1);
   assert.equal(h.armed()[0].id, resumedWaitingTimerId);
 
-  // Transition to relay_token (aggregating=true), then to revoked (aggregating=false)
+  // Relay Token takes over in the same way as leader_proxy.
   relayState.connected = true;
   relayState.aggregating = true;
   const clearsBeforeTokenTakeover = clearCount();
@@ -1340,80 +1657,119 @@ test("relay waiting/revoked preserves direct short polling, leader_proxy/relay_t
   assert.deepEqual(await h.poller.onAlarm({ name: FLOW_TASK_POLL_ALARM }), { skipped: true, reason: "relay_connected" });
   assert.equal(h.polls().length, 4);
 
-  relayState.connected = true;
+  relayState.connected = false;
   relayState.aggregating = false;
-  await h.poller.onRelayStateChanged({ connected: true, aggregating: false, mode: "revoked" });
+  await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "waiting" });
   assert.equal(h.polls().length, 5);
   assert.equal(h.armed().length, 1);
   assert.equal(h.armed()[0].ms, 15_000);
   assert.equal((await h.poller.getStatus()).state, "idle");
-  const resumedRevokedTimerId = h.armed()[0].id;
+});
 
-  // Repeated revoked transition preserves already-armed timer without clearing alarm or duplicating poll
-  const clearsBeforeRepeatRevoked = clearCount();
-  await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "revoked" });
-  assert.equal(h.polls().length, 5);
-  assert.equal(h.armed().length, 1);
-  assert.equal(h.armed()[0].id, resumedRevokedTimerId);
-  assert.equal(clearCount(), clearsBeforeRepeatRevoked);
+test("idle relay revocation clears the active timer, alarm and device identity", async () => {
+  const h = await createHarness({ onFetch: () => jsonResponse({ nextPollAfterMs: 15_000 }) });
+  await seed(h);
+  await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, SAVED.deviceId);
+  await h.poller.onRelayStateChanged({ connected: true, aggregating: false, mode: "waiting" });
+  assert.equal(h.polls().length, 1);
+  assert.equal(h.alarms.has(FLOW_TASK_POLL_ALARM), true);
+  assert.ok(await h.session.get(FLOW_TASK_STORAGE_KEYS.instanceId));
+  const [timer] = h.armed();
+  assert.ok(timer);
 
-  // Fallback while busy === true (dispatched task running when revoked arrives) resumes direct polling after task finishes
-  relayState.connected = true;
-  relayState.aggregating = true;
-  await h.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "relay_token" });
-  assert.equal(h.armed().length, 0);
+  const revoked = await h.poller.onRelayStateChanged({ connected: true, aggregating: false, mode: "revoked" });
+  await assertRevoked(h, revoked, SAVED.deviceId, "relay");
+  timer.fn();
+  assert.deepEqual(
+    await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "revoked" }),
+    revoked,
+  );
+  assert.deepEqual(
+    await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "waiting" }),
+    revoked,
+  );
+  await flushTasks();
+  assert.equal(h.polls().length, 1);
+  assert.equal(h.alarmLog.filter(entry => entry.op === "create").length, 1);
+  assert.deepEqual(h.messages.map(message => message.type), [FLOW_RELEASE_MESSAGES.DEVICE_REVOKED]);
+});
 
-  let finishBridgeTask;
-  const busyPoller = await createHarness({
-    onFetch: () => jsonResponse({ nextPollAfterMs: 15_000 }),
-    bridgeExecutor: {
-      async execute() {
-        await new Promise((resolve) => { finishBridgeTask = resolve; });
-        return { ok: true, result: { done: true } };
+for (const mode of ["waiting", "revoked"]) {
+  test(`relay ${mode} while a dispatched task is busy`, async () => {
+    const started = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    const h = await createHarness({
+      onFetch: () => jsonResponse({ nextPollAfterMs: 15_000 }),
+      bridgeExecutor: {
+        async execute(_flowId, _params, { signal }) {
+          started.resolve(signal);
+          await finish.promise;
+          return { ok: true, result: { done: true } };
+        },
       },
-    },
-  });
-  await seed(busyPoller);
-  const busyRelayState = { connected: true, aggregating: true };
-  busyPoller.poller.attachRelayClient({
-    isActiveAndConnected: () => busyRelayState.connected,
-    isAggregating: () => busyRelayState.aggregating,
-  });
-  await busyPoller.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "relay_token" });
+    });
+    await seed(h);
+    await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, SAVED.deviceId);
+    await h.poller.poll();
 
-  // Also check defense-in-depth: reportViaRelay without fetchUpstreamOperation fails closed without touching browser fetch
-  const failClosed = await busyPoller.poller.executeDispatchedTask({
+    let aggregating = true;
+    h.poller.attachRelayClient({
+      isActiveAndConnected: () => aggregating,
+      isAggregating: () => aggregating,
+    });
+    assert.equal(
+      (await h.poller.onRelayStateChanged({ connected: true, aggregating: true, mode: "leader_proxy" })).state,
+      "relay_connected",
+    );
+    const runningTask = h.poller.executeDispatchedTask({
+      taskId: "plt_busy",
+      flowId: "extract_page",
+      leaseToken: "lease_busy",
+      capabilityKind: "bridge",
+      params: {},
+    }, { reportViaRelay: true });
+    const signal = await started.promise;
+    assert.ok(signal instanceof AbortSignal);
+
+    aggregating = false;
+    const transition = await h.poller.onRelayStateChanged({ connected: false, aggregating: false, mode });
+    assert.equal(h.polls().length, 1, "direct polling must wait while the bridge is busy");
+    assert.equal(h.armed().length, 0);
+    assert.equal(signal.aborted, mode === "revoked");
+    finish.resolve();
+    const outcome = await runningTask;
+    await flushTasks();
+
+    if (mode === "waiting") {
+      assert.equal(outcome.status, "succeeded");
+      assert.equal(h.polls().length, 2, "direct polling resumes when the bridge finishes");
+      assert.equal(h.armed().length, 1);
+      assert.equal(h.alarms.has(FLOW_TASK_POLL_ALARM), true);
+      assert.equal((await h.poller.getStatus()).state, "idle");
+    } else {
+      assert.equal(outcome.deviceRevoked, true);
+      assert.equal(outcome.skipReport, true);
+      assert.equal(h.polls().length, 1);
+      assert.equal(h.alarmLog.filter(entry => entry.op === "create").length, 1);
+      await assertRevoked(h, transition, SAVED.deviceId, "relay");
+      await assertRevoked(h, await h.poller.getStatus(), SAVED.deviceId, "relay");
+    }
+    assert.equal(h.reports().length, 0);
+  });
+}
+
+test("relay dispatch without upstream access fails closed without browser fetch", async () => {
+  const h = await createHarness();
+  await seed(h);
+  const injectedClientResult = await h.poller.executeDispatchedTask({
     taskId: "plt_no_upstream",
     flowId: "web-page-collector",
     leaseToken: "lease_no_upstream",
     capabilityKind: "flow",
     params: {},
   }, { reportViaRelay: true });
-  // Because createHarness injected flowReleaseClient stub, test with real poller without flowReleaseClient below
-  assert.equal(failClosed.status, "failed");
-
-  const runningTask = busyPoller.poller.executeDispatchedTask({
-    taskId: "plt_busy_revoke",
-    flowId: "extract_page",
-    leaseToken: "lease_busy",
-    capabilityKind: "bridge",
-    params: {},
-  }, { reportViaRelay: true });
-  await new Promise((resolve) => setTimeout(resolve, 0));
-
-  // Relay revokes while bridge task is still executing (busy === true)
-  busyRelayState.aggregating = false;
-  await busyPoller.poller.onRelayStateChanged({ connected: false, aggregating: false, mode: "revoked" });
-  assert.equal(busyPoller.polls().length, 0, "must not poll concurrently while busy");
-
-  // Once dispatched task completes, direct polling MUST resume automatically
-  finishBridgeTask();
-  await runningTask;
-  for (let i = 0; i < 10 && busyPoller.polls().length < 1; i += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 0));
-  }
-  assert.equal(busyPoller.polls().length, 1, "direct polling must resume automatically after busy dispatched task ends");
-  assert.equal(busyPoller.armed().length, 1);
+  assert.equal(injectedClientResult.status, "failed");
+  assert.deepEqual(h.calls, []);
 
   // Defense-in-depth without injected flowReleaseClient: reportViaRelay with missing fetchUpstreamOperation fails closed
   const noCookieCalls = [];
@@ -1518,7 +1874,7 @@ test("XHS direct and relay dispatch share a verified, capped, read-only backgrou
     flowReleaseClient: {
       async prepareFlowExecution(id, options) {
         assert.equal(id, flowId);
-        assert.deepEqual(options, { requireWrite: false });
+        assertAbortableOptions(options, { requireWrite: false });
         return release;
       },
     },

@@ -385,7 +385,9 @@ async function paintInboxActivity() {
 }
 
 function bindSidepanelWorkflows(handlers, flowRelease) {
-  const shortcutOptions = { getTargetTab: pickTargetTab, handlers, onTabAccess: refreshTab };
+  const shortcutOptions = { getTargetTab: pickTargetTab, handlers, onTabAccess: (opts) => refreshTab(opts) };
+  chrome.permissions?.onAdded?.addListener?.(() => { refreshTab(); });
+  chrome.permissions?.onRemoved?.addListener?.(() => { refreshTab(); });
   const daily = $("workflow-catalog-daily");
   const dialog = $("workflow-catalog-dialog");
   const status = $("workflow-catalog-status");

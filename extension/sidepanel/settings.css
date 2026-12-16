@@ -1046,3 +1046,29 @@
 .mx-approval-list button {
   flex-shrink: 0;
 }
+
+#block-flow-release [data-flow-release="revoked-banner"] {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #ddd7cd);
+  border-radius: 8px;
+  background: var(--accent-soft, #fff7f0);
+  color: var(--ink, #292621);
+  line-height: 1.45;
+}
+
+#block-flow-release [data-flow-release="revoked-banner"][hidden] {
+  display: none;
+}
+
+#block-flow-release .flow-release-device-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#btn-flow-release-remove-device[hidden],
+#btn-flow-release-reconnect[hidden] {
+  display: none;
+}

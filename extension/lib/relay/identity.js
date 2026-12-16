@@ -7,7 +7,7 @@
  * - `applyIdentityRebind` 绝不删改 `pagelens.flowRelease.keys.v1` 或 `trustedPublicKeys`。
  */
 
-import { FLOW_RELEASE_STORAGE_KEYS } from "../flow-release/contract.js";
+import { DEVICE_REVOKED_ERROR, FLOW_RELEASE_STORAGE_KEYS } from "../flow-release/contract.js";
 import {
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
@@ -215,9 +215,10 @@ export async function loadRelayConfig(storage) {
   return normalizeRelayConfig(raw);
 }
 
-export async function saveRelayConfig(patch, storage) {
+export async function saveRelayConfig(patch, storage, { isCurrent } = {}) {
   return withStorageLock(storage, async (store) => {
     const current = normalizeRelayConfig(await store.get(RELAY_CONFIG_STORAGE_KEY));
+    if (isCurrent?.() === false) return null;
     const safePatch = { ...rawObject(patch) };
     delete safePatch.machineId;
     const next = normalizeRelayConfig({ ...current, ...safePatch });
@@ -336,13 +337,20 @@ export async function applyIdentityRebind(rebindPayload, deps = {}) {
   const nowFn = typeof deps.now === "function" ? deps.now : () => Date.now();
 
   return withStorageLock(deps.storage, async (store) => {
-    const [rawRelay, rawFlow, rawDeviceName, rawStatus, rawMarker] = await Promise.all([
+    const [rawRelay, rawFlow, rawDeviceName, rawStatus, rawMarker, revokedState] = await Promise.all([
       store.get(RELAY_CONFIG_STORAGE_KEY),
       store.get(FLOW_RELEASE_STORAGE_KEYS.config),
       store.get(FLOW_RELEASE_DEVICE_NAME_KEY),
       store.get(FLOW_TASK_STORAGE_KEYS.status),
       store.get(PROFILE_MARKER_STORAGE_KEY),
+      store.get(FLOW_RELEASE_STORAGE_KEYS.revokedState),
     ]);
+    if (revokedState?.revoked === true) {
+      throw codedError(DEVICE_REVOKED_ERROR, "Cannot rebind a revoked device");
+    }
+    if (deps.isCurrent?.() === false) {
+      throw codedError("relay_disconnected", "Cannot rebind a closed relay session");
+    }
 
     const currentRelay = normalizeRelayConfig(rawRelay);
     const port = incomingPort || currentRelay.port;

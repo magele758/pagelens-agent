@@ -7,6 +7,15 @@ export const FLOW_RELEASE_STORAGE_KEYS = Object.freeze({
   cache: "pagelens.flowRelease.cache.v1",
   decisions: "pagelens.flowRelease.decisions.v1",
   keys: "pagelens.flowRelease.keys.v1",
+  deviceId: "pagelens.flowRelease.deviceId.v1",
+  revokedState: "pagelens.flowRelease.revokedState.v1",
+});
+
+export const DEVICE_REVOKED_CODE = "DEVICE_REVOKED";
+export const DEVICE_REVOKED_ERROR = "device_revoked";
+
+export const FLOW_DEVICE_ROUTES = Object.freeze({
+  delete: (deviceId) => `/api/pagelens/devices/${encodeURIComponent(String(deviceId || ""))}`,
 });
 
 export const FLOW_SCHEMA_VERSION_MAX = 1;
@@ -160,5 +169,85 @@ export function normalizeFlowReleaseConfig(raw = {}) {
     accountSlot: String(obj.accountSlot || "").trim(),
     trustedPublicKeys,
     allowUnverifiedDev: Boolean(obj.allowUnverifiedDev),
+  };
+}
+
+function normalizeRevokedToken(value) {
+  return typeof value === "string" ? value.trim().toLowerCase() : "";
+}
+
+function isRevokedMarker(value) {
+  return normalizeRevokedToken(value) === DEVICE_REVOKED_ERROR;
+}
+
+export function isDeviceRevokedResponse(status, body, err) {
+  const numericStatus = Number(status);
+  if (Number.isFinite(numericStatus) && numericStatus === 410) return true;
+  if (err && typeof err === "object") {
+    if (err.name === "DeviceRevokedError") return true;
+    if (Number(err.status) === 410) return true;
+    if (isRevokedMarker(err.code) || isRevokedMarker(err.error)) return true;
+  }
+  if (body && typeof body === "object") {
+    if (isRevokedMarker(body.error) || isRevokedMarker(body.code)) return true;
+    const inner = body.data && typeof body.data === "object" ? body.data : null;
+    if (inner && (isRevokedMarker(inner.error) || isRevokedMarker(inner.code))) return true;
+  }
+  return false;
+}
+
+export function extractRevokedDeviceId(body, err, fallback = "") {
+  const candidates = [
+    body?.deviceId,
+    body?.device_id,
+    body?.data?.deviceId,
+    body?.data?.device_id,
+    err?.deviceId,
+    fallback,
+  ];
+  for (const item of candidates) {
+    const clean = String(item || "").trim();
+    if (clean) return clean;
+  }
+  return "";
+}
+
+export class DeviceRevokedError extends Error {
+  constructor(
+    message = "当前设备已被移除或撤销，已清理本地凭据；如需继续使用请点击重新连接。",
+    { deviceId = "", status = null, code = DEVICE_REVOKED_CODE, error = DEVICE_REVOKED_ERROR, reason = "" } = {},
+  ) {
+    super(String(message || "当前设备已被移除或撤销，已清理本地凭据；如需继续使用请点击重新连接。"));
+    this.name = "DeviceRevokedError";
+    this.deviceId = String(deviceId || "").trim();
+    this.status = Number.isFinite(Number(status)) && Number(status) > 0 ? Number(status) : null;
+    this.code = String(code || DEVICE_REVOKED_CODE).trim() || DEVICE_REVOKED_CODE;
+    this.error = String(error || DEVICE_REVOKED_ERROR).trim() || DEVICE_REVOKED_ERROR;
+    this.reason = String(reason || this.error).trim();
+  }
+}
+
+export function normalizeRevokedState(raw) {
+  if (!raw || typeof raw !== "object" || raw.revoked !== true) return null;
+  const serverRemoval = raw.serverRemoval && typeof raw.serverRemoval === "object"
+    ? {
+        outcome: String(raw.serverRemoval.outcome || "").trim(),
+        remoteRemoved: Boolean(raw.serverRemoval.remoteRemoved),
+        httpStatus: Number.isFinite(Number(raw.serverRemoval.httpStatus)) ? Number(raw.serverRemoval.httpStatus) : null,
+        message: String(raw.serverRemoval.message || "").trim(),
+        ...(raw.serverRemoval.receipt && typeof raw.serverRemoval.receipt === "object"
+          ? { receipt: { ...raw.serverRemoval.receipt } }
+          : {}),
+      }
+    : null;
+  return {
+    revoked: true,
+    revokedAt: Number.isFinite(Number(raw.revokedAt)) ? Number(raw.revokedAt) : 0,
+    revokedDeviceId: String(raw.revokedDeviceId || "").trim(),
+    reason: String(raw.reason || DEVICE_REVOKED_ERROR).trim() || DEVICE_REVOKED_ERROR,
+    scope: raw.scope === "relay" ? "relay" : "device",
+    gatewayBase: String(raw.gatewayBase || "").trim().replace(/\/+$/, ""),
+    generation: Number.isFinite(Number(raw.generation)) ? Number(raw.generation) : 0,
+    ...(serverRemoval ? { serverRemoval } : {}),
   };
 }

@@ -563,6 +563,11 @@
               <p class="hint" data-flow-release="base">网关地址：—</p>
               <p class="hint" data-flow-release="device">设备 ID：—</p>
               <p class="hint" data-flow-release="account" hidden>当前账号：—</p>
+              <p class="hint flow-release-revoked-banner" data-flow-release="revoked-banner" role="status" hidden>当前设备已被移除或撤销，已清理本地凭据；如需继续使用请点击重新连接。</p>
+              <div class="flow-release-device-actions">
+                <button class="compact secondary" type="button" id="btn-flow-release-remove-device" hidden>断开并移除设备</button>
+                <button class="compact" type="button" id="btn-flow-release-reconnect" hidden>重新连接</button>
+              </div>
               <div class="flow-release-device-fields">
                 <label class="field" for="flow-release-device-name">浏览器名称
                   <input id="flow-release-device-name" type="text" spellcheck="false" autocomplete="off" maxlength="80" placeholder="如：办公室 Mac / AdsPower-01" />

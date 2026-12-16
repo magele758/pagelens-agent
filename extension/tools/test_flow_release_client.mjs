@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
-import { buildReleaseSignatureMessage, gatewayOriginPattern } from "../lib/flow-release/contract.js";
+import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern } from "../lib/flow-release/contract.js";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
 import { createSidepanelFlowRelease } from "../lib/flow-release/index.js";
 import {
@@ -103,7 +103,7 @@ function allowFlow(pack, extra = {}) {
   };
 }
 
-function createHarness({ config, now = () => NOW, routes, getIdentity }) {
+function createHarness({ config, now = () => NOW, routes, getIdentity, onDeviceRevoked }) {
   const calls = [];
   const fetchImpl = async (url, init) => {
     const body = init?.body ? JSON.parse(init.body) : null;
@@ -123,6 +123,7 @@ function createHarness({ config, now = () => NOW, routes, getIdentity }) {
     storage,
     now,
     getIdentity,
+    onDeviceRevoked,
     getConfig: async () => config,
     getShellVersion: async () => "0.12.1",
     headers: { "X-PageLens-Test": "1" },
@@ -705,6 +706,7 @@ test("refreshSigningKeys accepts a root-signed key set and then verifies that ke
 
 test("config roundtrip keeps the normalized remote settings and the test seam", async () => {
   const storage = createMemoryStorage();
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { deviceGeneration: 7 });
   const saved = await saveFlowReleaseConfig({
     enabled: true,
     baseUrl: `${BASE}/`,
@@ -716,6 +718,7 @@ test("config roundtrip keeps the normalized remote settings and the test seam", 
   assert.equal(saved.baseUrl, BASE);
   const loaded = await loadFlowReleaseConfig(storage);
   assert.equal(loaded.deviceId, "device-9");
+  assert.equal(loaded.deviceGeneration, 7);
   assert.equal(loaded.trustedPublicKeys.k1, "abc");
 
   const client = createFlowReleaseClient({
@@ -848,6 +851,260 @@ test("HTTP 200 resolve failures never reuse a warm read cache or expose gateway 
     assert.doesNotMatch(JSON.stringify(result), /private detail/);
   }
   assert.equal(calls.filter(call => routeOf(call.url) === "payload").length, 1);
+});
+
+test("device revocation is terminal for every device-bound Flow Release endpoint", async (t) => {
+  const root = await makeSigner("k1");
+  const cachedPack = await signedRelease(root, flowBody());
+  const newerPack = await signedRelease(root, flowBody({ implVersion: "1.5.0" }), { version: "1.5.0", serial: 4 });
+  const config = enabledConfig(root);
+  const prepare = (client) => client.prepareFlowExecution(FLOW_ID, { requireWrite: false });
+  const endpoints = [
+    ["catalog", (client) => client.fetchCatalog(), ["catalog"]],
+    ["resolve", prepare, ["resolve"]],
+    ["payload", prepare, ["resolve", "payload"]],
+    ["report", (client) => client.reportFlowEvent("run_ok", { flowId: FLOW_ID }), ["report"]],
+    ["keys", (client) => client.refreshSigningKeys(), ["keys"]],
+  ];
+  const revocations = [
+    ["410 JSON", 410, () => jsonResponse({ reason: "removed_by_admin" }, 410), "removed_by_admin"],
+    ["410 empty", 410, () => new Response(null, { status: 410 })],
+    ["410 non-JSON", 410, () => new Response("<html>Gone</html>", { status: 410 })],
+    ["410 with another device", 410, () => jsonResponse({ deviceId: "pl-other-stale" }, 410), undefined, "pl-other-stale"],
+    ["200 error", 200, () => jsonResponse({ error: "device_revoked" })],
+    ["200 code", 200, () => jsonResponse({ code: "DEVICE_REVOKED" })],
+    ["200 nested code", 200, () => jsonResponse({ data: { code: "DEVICE_REVOKED" } })],
+  ];
+
+  for (const [route, execute, expectedRoutes] of endpoints) {
+    const preparesFlow = route === "resolve" || route === "payload";
+    for (const [name, status, makeResponse, reason = "device_revoked", reportedDeviceId] of revocations) {
+      await t.test(`${route} with ${name}`, async () => {
+        const notices = [];
+        let respondToTarget;
+        let pack = cachedPack;
+        const { client, calls } = createHarness({
+          config,
+          onDeviceRevoked: (notice) => notices.push(notice),
+          routes: ({ route: requestedRoute }) => {
+            if (requestedRoute === route && respondToTarget) return respondToTarget();
+            if (requestedRoute === "resolve") {
+              return {
+                ok: true,
+                server_time: SERVER_TIME,
+                flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })],
+              };
+            }
+            if (requestedRoute === "payload") return { payload: pack.payload, release: pack.envelope };
+            assert.fail(`Unexpected route: ${requestedRoute}`);
+          },
+        });
+        const primed = await prepare(client);
+        assert.equal(primed.allowed, true, primed.reason);
+        assert.equal(primed.offlinePolicy, "cache_ttl");
+
+        if (route === "payload") pack = newerPack;
+        if (preparesFlow) {
+          respondToTarget = () => { throw new TypeError("network down"); };
+          const offline = await prepare(client);
+          assert.equal(offline.allowed, true, offline.reason);
+          assert.equal(offline.degradedOffline, true);
+          assert.deepEqual(offline.payload, cachedPack.payload);
+        }
+
+        calls.length = 0;
+        respondToTarget = makeResponse;
+        const revoked = await execute(client);
+        assert.equal(revoked.ok, false);
+        assert.equal(revoked.deviceRevoked, true);
+        assert.equal(revoked.code, "DEVICE_REVOKED");
+        assert.equal(revoked.error, "device_revoked");
+        assert.equal(revoked.status, status);
+        assert.equal(revoked.deviceId, config.deviceId);
+        assert.equal(revoked.reportedDeviceId, reportedDeviceId);
+        assert.equal(revoked.requestGeneration, 0);
+        assert.deepEqual(notices, [{
+          deviceId: config.deviceId,
+          requestGeneration: 0,
+          ...(reportedDeviceId ? { reportedDeviceId } : {}),
+          status,
+          code: "DEVICE_REVOKED",
+          error: "device_revoked",
+          reason,
+        }]);
+        assert.deepEqual(calls.map(({ url }) => routeOf(url)), expectedRoutes);
+        assert.ok(calls.every(({ body }) => body.device_id === config.deviceId));
+        if (route === "catalog") assert.deepEqual(revoked.flows, []);
+        if (preparesFlow) {
+          assert.equal(revoked.allowed, false);
+          assert.equal(revoked.decision, "device_revoked");
+          assert.equal(revoked.degradedOffline, false);
+          assert.equal(revoked.payload, null);
+          assert.equal(revoked.paramsCap, null);
+          assert.equal(calls[0].body.flows[0].have_sha256, cachedPack.hashed.sha256);
+          if (route === "payload") assert.equal(calls[1].body.content_sha256, newerPack.hashed.sha256);
+        }
+      });
+    }
+  }
+});
+
+test("catalog and report persist terminal state for the requesting device even if the 410 names another device", async (t) => {
+  const deviceId = "pl-current";
+  const requestGeneration = 7;
+  const reportedDeviceId = "pl-other-stale";
+  const { config, deviceId: storedId, revokedState } = FLOW_RELEASE_STORAGE_KEYS;
+  const endpoints = [
+    ["catalog", (client) => client.fetchCatalog()],
+    ["report", (client) => client.reportFlowEvent("run_ok", { flowId: FLOW_ID })],
+  ];
+
+  for (const [endpoint, execute] of endpoints) {
+    await t.test(endpoint, async (t) => {
+      const memory = {
+        [config]: { enabled: true, baseUrl: BASE, deviceId, deviceGeneration: requestGeneration },
+        [storedId]: deviceId,
+      };
+      const notices = [];
+      const previousChrome = globalThis.chrome;
+      t.after(() => {
+        if (previousChrome === undefined) delete globalThis.chrome;
+        else globalThis.chrome = previousChrome;
+      });
+      globalThis.chrome = {
+        runtime: {
+          getURL: path => "chrome-extension://fixture/" + path,
+          getManifest: () => ({ version: "0.12.1" }),
+          async sendMessage(message) { notices.push(message); },
+        },
+        storage: { local: {
+          async get(key) { return key === null ? { ...memory } : { [key]: memory[key] }; },
+          async set(values) { Object.assign(memory, values); },
+          async remove(key) { delete memory[key]; },
+        } },
+      };
+      const calls = [];
+      t.mock.method(globalThis, "fetch", async (url, init) => {
+        const route = routeOf(url);
+        if (route === "flow-release-defaults.json") return jsonResponse({}, 404);
+        const body = JSON.parse(init.body);
+        calls.push([route, body.device_id]);
+        return jsonResponse({ deviceId: reportedDeviceId }, 410);
+      });
+
+      const release = await createSidepanelFlowRelease();
+      const result = await execute(release);
+      assert.equal(result.deviceRevoked, true);
+      assert.equal(result.deviceId, deviceId);
+      assert.equal(result.reportedDeviceId, reportedDeviceId);
+      assert.equal(result.requestGeneration, requestGeneration);
+      assert.equal(memory[revokedState]?.revokedDeviceId, deviceId);
+      assert.equal(memory[revokedState]?.revoked, true);
+      assert.equal(memory[config].deviceId, undefined);
+      assert.equal(memory[storedId], undefined);
+      assert.ok(notices.some(notice => notice.deviceId === deviceId && notice.revokedState?.revoked === true));
+      assert.equal((await execute(release)).deviceRevoked, true);
+      assert.deepEqual(calls, [[endpoint, deviceId]]);
+    });
+  }
+});
+
+test("a revocation from an earlier device generation is rejected even when the ID matches", async (t) => {
+  for (const reconnectBeforeReply of [true, false]) {
+    await t.test(reconnectBeforeReply ? "reconnect before response" : "reconnect before persistence", async () => {
+      const requestStarted = Promise.withResolvers();
+      const reply = Promise.withResolvers();
+      const config = { enabled: true, baseUrl: BASE, deviceId: "pl-current", deviceGeneration: 7 };
+      const notices = [];
+      let attempts = 0;
+      const { client } = createHarness({
+        config,
+        onDeviceRevoked(notice) {
+          attempts += 1;
+          if (!reconnectBeforeReply && attempts === 1) config.deviceGeneration += 1;
+          if (notice.requestGeneration !== config.deviceGeneration) return false;
+          notices.push(notice);
+        },
+        routes: ({ body }) => {
+          requestStarted.resolve(body.device_id);
+          return reply.promise;
+        },
+      });
+      const pending = client.fetchCatalog();
+      assert.equal(await requestStarted.promise, config.deviceId);
+      if (reconnectBeforeReply) config.deviceGeneration += 1;
+      reply.resolve(jsonResponse({ deviceId: config.deviceId }, 410));
+      assert.equal((await pending).code, "device_changed");
+      assert.equal(attempts, reconnectBeforeReply ? 0 : 1);
+      assert.deepEqual(notices, []);
+
+      const current = await client.fetchCatalog();
+      assert.equal(current.deviceRevoked, true);
+      assert.equal(current.requestGeneration, config.deviceGeneration);
+      assert.equal(notices.length, 1);
+      assert.equal(notices[0].requestGeneration, config.deviceGeneration);
+    });
+  }
+});
+
+test("deleteDevice sends an authenticated DELETE and distinguishes confirmed removal from failure", async (t) => {
+  const deviceId = "device / beta?#";
+  const receipt = {
+    revokedTokenCount: 2,
+    cancelledTaskCount: 3,
+    cleanedBotBindingCount: 5,
+    closedSseCount: 7,
+  };
+  const deleted = { ok: true, deleted: true, deviceId };
+  const cases = [
+    ["200 flat receipt", 200, "deleted", () => jsonResponse({ ...deleted, ...receipt })],
+    ["202 nested receipt", 202, "deleted", () => jsonResponse({ code: 0, data: { ...deleted, receipt } }, 202)],
+    ["404 already absent", 404, "already_absent", () => jsonResponse({ error: "not_found" }, 404)],
+    ["410 already absent", 410, "already_absent", () => new Response(null, { status: 410 })],
+    ["401 login required", 401, "auth_required", () => authWall(401, "html")],
+    ["403 login required", 403, "auth_required", () => authWall(403, "json")],
+    ["200 login required", 200, "auth_required", () => jsonResponse({ data: { code: -702 } })],
+    ["network offline", null, "offline", () => { throw new TypeError("Failed to fetch"); }],
+    ["500 unconfirmed", 500, "http_error", () => jsonResponse({ ...deleted, receipt }, 500)],
+    ["204 missing receipt", 204, "http_error", () => new Response(null, { status: 204 })],
+    ["200 receipt for another device", 200, "http_error", () => jsonResponse({ ...deleted, deviceId: "other", receipt })],
+  ];
+
+  for (const [name, httpStatus, outcome, respond] of cases) {
+    await t.test(name, async () => {
+      const calls = [];
+      const revoked = [];
+      const client = createFlowReleaseClient({
+        getConfig: { enabled: true, baseUrl: BASE, deviceId: "configured-device", industryCode: "23" },
+        onDeviceRevoked: (notice) => revoked.push(notice),
+        fetchImpl: async (url, init) => {
+          calls.push({ url, init });
+          return respond();
+        },
+      });
+
+      const result = await client.deleteDevice({ deviceId });
+      const remoteRemoved = outcome === "deleted" || outcome === "already_absent";
+      assert.equal(result.ok, remoteRemoved);
+      assert.equal(result.remoteRemoved, remoteRemoved);
+      assert.equal(result.outcome, outcome);
+      assert.equal(result.httpStatus, httpStatus);
+      assert.equal(result.deviceId, deviceId);
+      assert.deepEqual(result.receipt, outcome === "deleted" ? receipt : undefined);
+      if (outcome === "auth_required") assert.equal(result.message, AUTH_LOGIN_MESSAGE);
+      assert.deepEqual(revoked, []);
+      assert.equal(calls.length, 1);
+      const [{ url, init }] = calls;
+      assert.equal(url, `${BASE}/api/pagelens/devices/device%20%2F%20beta%3F%23`);
+      assert.equal(init.method, "DELETE");
+      assert.equal(init.body, undefined);
+      assert.equal(init.credentials, "include");
+      assert.equal(init.cache, "no-store");
+      assert.equal(init.redirect, "error");
+      assert.equal(init.headers.Accept, "application/json");
+      assert.equal(init.headers["x-industry-code"], "23");
+    });
+  }
 });
 
 test("a payload envelope for another flow or digest is rejected before it can replace the request", async () => {
