@@ -227,9 +227,10 @@ export async function saveRelayConfig(patch, storage, { isCurrent } = {}) {
   });
 }
 
-export async function clearRelayCredentials(storage, { keepEnabled = false } = {}) {
+export async function clearRelayCredentials(storage, { keepEnabled = false, isCurrent } = {}) {
   return withStorageLock(storage, async (store) => {
     const current = normalizeRelayConfig(await store.get(RELAY_CONFIG_STORAGE_KEY));
+    if (isCurrent && (await isCurrent({ store, current })) === false) return null;
     const next = normalizeRelayConfig({
       ...current,
       enabled: keepEnabled ? current.enabled : false,

@@ -824,9 +824,12 @@ class RelayDaemon {
     if (this.isRevokedDeviceId(current, preferredId)) {
       throw fail("device_revoked", 410);
     }
+    if (current.revokedOverflow === true && preferredId && !current.credentials[preferredId]) {
+      throw fail("device_revoked", 410);
+    }
     const pendingDeviceRevocations = this.prunePendingRevocations(current.pendingDeviceRevocations);
     const next = { ...current, credentials: { ...current.credentials }, pendingDeviceRevocations };
-    const credentials = this.addCredential(next, body.extensionId, { nativeBootstrap: true }, current.revokedOverflow === true ? "" : preferredId);
+    const credentials = this.addCredential(next, body.extensionId, { nativeBootstrap: true }, preferredId);
     this.store.saveDevices(next);
     return this.publicCredentials(credentials);
   }
@@ -948,6 +951,16 @@ class RelayDaemon {
       session.ws.close(1009, "message_too_large");
       return false;
     }
+  }
+
+  closeSessionNow(session, code, reason) {
+    session.closing = true;
+    if (session.closeTimer) {
+      clearTimeout(session.closeTimer);
+      session.closeTimer = null;
+    }
+    if (session.ws.readyState !== 1) return;
+    session.ws.close(code, reason);
   }
 
   scheduleSessionClose(session, code, reason, delayMs = 50) {
@@ -1972,7 +1985,7 @@ class RelayDaemon {
     }
   }
 
-  revokeScope(state, { reason = "relay_revoked" } = {}) {
+  revokeScope(state, { reason = "relay_revoked", replyTo = null } = {}) {
     if (!state || (state.mode === "revoked" && state.upstreamAbort.signal.aborted)) return;
     const targetKey = scopeStateKey(state);
     const staleEdition = state.tokenScope?.edition ?? null;
@@ -1989,6 +2002,8 @@ class RelayDaemon {
     state.stream?.abort();
     state.stream = null;
     this.cancelMintRequest(state, minting);
+    this.deleteScopeVaults(state, staleEdition);
+    const vaultCleared = !state.staleVaultPending;
 
     const sessions = new Set(state.members);
     for (const session of this.activeByDeviceId.values()) {
@@ -2008,6 +2023,15 @@ class RelayDaemon {
       session.generation = (session.generation ?? 0) + 1;
       this.send(session, MSG.RELAY_REVOKED, { relayId: this.discovery.relayId, reason, scope: state.scope });
       this.sendStatus(session, { mode: "revoked", isAuthLeader: false });
+      if (replyTo && replyTo.session === session && replyTo.requestId) {
+        this.send(session, MSG.UPSTREAM_RESPONSE, {
+          requestId: replyTo.requestId,
+          status: 200,
+          ok: true,
+          vaultCleared,
+          body: { ok: true, vaultCleared },
+        });
+      }
       state.members.delete(session);
       session.scopeState = null;
       session.loggedIn = false;
@@ -2016,7 +2040,7 @@ class RelayDaemon {
         this.activeByDeviceId.delete(session.deviceId);
       }
       this.sessions.delete(session);
-      this.scheduleSessionClose(session, 1000, "relay_revoked");
+      this.closeSessionNow(session, 1000, "relay_revoked");
     }
 
     const current = this.store.devices;
@@ -2053,7 +2077,6 @@ class RelayDaemon {
       });
       this.store.devicesNeedSave = true;
     }
-    this.deleteScopeVaults(state, staleEdition);
     if (devicesChanged) this.persistDeviceRevocations();
     if (!state.staleVaultPending && this.scopes.get(targetKey) === state) this.scopes.delete(targetKey);
   }
@@ -2320,17 +2343,10 @@ class RelayDaemon {
       }
     }
     const requestId = text(message.requestId);
-    this.revokeScope(state, { reason: text(message.reason) || "local_revoked" });
-    const vaultCleared = !state.staleVaultPending;
-    if (requestId) {
-      this.send(session, MSG.UPSTREAM_RESPONSE, {
-        requestId,
-        status: 200,
-        ok: true,
-        vaultCleared,
-        body: { ok: true, vaultCleared },
-      });
-    }
+    this.revokeScope(state, {
+      reason: text(message.reason) || "local_revoked",
+      ...(requestId ? { replyTo: { session, requestId } } : {}),
+    });
   }
 
   withPendingUnregisterLock(operation) {
@@ -2535,7 +2551,9 @@ class RelayDaemon {
     return { ok: true, revoked: result.revoked, vaultCleared: result.vaultCleared ?? false };
   }
 
-  async upstream(state, operation, body, taskId, { expectedEdition = null, session = null, reqEpoch = null, reqEdition = null } = {}) {
+  async upstream(state, operation, body, taskId, {
+    expectedEdition = null, session = null, reqEpoch = null, reqEdition = null, deferSelfDemote = false,
+  } = {}) {
     const revoked = () => ({ status: 403, body: { ok: false, code: "relay_revoked" } });
     const leaseMismatch = () => ({ status: 403, body: { ok: false, code: "invalid_task_lease" } });
     if (state.mode === "revoked") return revoked();
@@ -2602,6 +2620,13 @@ class RelayDaemon {
       const response = await this.proxyRequest(state, first, request, { expectedEdition, editionAware: isFlowOp });
       if (state.mode === "revoked") return revoked();
       if (response && !isLeaderSessionAuthError(response.status, response.body)) return guardFlowResponse(response);
+      const demotedSelfUnpaired = Boolean(
+        response && session && first === session && !first.pairBinding && first.scopeState === state,
+      );
+      if (demotedSelfUnpaired) {
+        if (!deferSelfDemote) this.attachScope(first, null, false);
+        return { ...guardFlowResponse(response), ...(deferSelfDemote ? { demoteSelfOnReply: true } : {}) };
+      }
       if (response && first.scopeState === state) {
         this.attachScope(first, first.pairBinding ? state : null, false);
       }
@@ -2949,14 +2974,14 @@ class RelayDaemon {
     const response = await this.upstream(state, message.operation, {
       ...body, deviceId, device_id: deviceId,
       accountSlot: session.device.accountSlot, account_slot: session.device.accountSlot,
-    }, undefined, { session, reqEpoch, reqEdition });
+    }, undefined, { session, reqEpoch, reqEdition, deferSelfDemote: true });
     const isDeviceRevoked = isDeviceRevokedResponse(response.status, response.body, { isDeviceEndpoint: true });
     const isStaleEdition = response.status === 409 && response.body?.code === "stale_edition";
     const sameSession = session.scopeState === state && session.generation === generation;
     const editionTransition = (isStaleEdition || isDeviceRevoked) && !session.closing &&
       this.activeByDeviceId.get(session.deviceId) === session &&
       (session.scopeState === state || session.authProbe?.switchingFrom === state);
-    if (sameSession || editionTransition || response.status >= 400) {
+    if (sameSession || editionTransition) {
       const is2xx = Number.isInteger(response.status) && response.status >= 200 && response.status < 300;
       const stale = is2xx && !isDeviceRevoked && (
         response.staleEdition === true ||
@@ -2978,6 +3003,9 @@ class RelayDaemon {
         body: response.body,
         ...(response.verifiedScope ? { verifiedScope: response.verifiedScope } : {}),
       });
+      if (response.demoteSelfOnReply && session.scopeState === state) {
+        this.attachScope(session, null, false);
+      }
       if (isDeviceRevoked) {
         this.revokeDevice({
           deviceId,
@@ -2985,6 +3013,8 @@ class RelayDaemon {
           reason: deviceRevokedReason(response.body),
         });
       }
+    } else if (response.demoteSelfOnReply && session.scopeState === state) {
+      this.attachScope(session, null, false);
     }
   }
 }

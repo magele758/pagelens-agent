@@ -2778,6 +2778,92 @@ test("R3: native AuthLeader receives its own proxied JSON 401 after demotion", t
   await ping(leader);
 });
 
+test("R4: native AuthLeader self-401 delivers 401 before demotion even with standby Leader, while paired Leader retries on standby", testOptions, async (t) => {
+  const local = await fixture(t, { pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = scope("r4-leader-standby-401");
+
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(leader, cloud, company);
+  const mint = await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN);
+  leader.send({ type: TYPE.AUTH_RELAY_TOKEN_GRANTED, requestId: mint.requestId, error: "mint_disabled" });
+  await mode(leader, "leader_proxy", true);
+
+  const altLeader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(altLeader, cloud, company, { browserVendor: "other" });
+  await mode(altLeader, "leader_proxy", false);
+
+  const follower = await connectBrowser(t, local, await pairWithLeader(local, leader));
+  await mode(follower, "leader_proxy", false);
+
+  const leaderSession = local.daemon.activeByDeviceId.get(leader.welcome.deviceId);
+  const altSession = local.daemon.activeByDeviceId.get(altLeader.welcome.deviceId);
+  const state = leaderSession.scopeState;
+
+  const leaderWireBefore = leader.messages.length;
+  const altCatalogFetchesBefore = altLeader.messages.filter(
+    (m) => m.type === TYPE.UPSTREAM_FETCH && m.path === "/api/pagelens/flows/catalog",
+  ).length;
+  const requestId = randomUUID();
+  leader.send({ type: TYPE.UPSTREAM_FETCH, operation: "catalog", requestId });
+  const proxy = await leader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === "/api/pagelens/flows/catalog");
+  const body = { message: "Unauthorized" };
+  leader.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: proxy.requestId, status: 401, body, verifiedScope: null });
+
+  const result = await leader.waitFor(TYPE.UPSTREAM_RESPONSE, (m) => m.requestId === requestId);
+  assert.deepEqual(result, { type: TYPE.UPSTREAM_RESPONSE, requestId, status: 401, body });
+  await mode(leader, "waiting", false);
+  await mode(altLeader, "leader_proxy", true);
+
+  const leaderAfter = leader.messages.slice(leaderWireBefore);
+  const replyIndex = leaderAfter.findIndex((m) => m.type === TYPE.UPSTREAM_RESPONSE && m.requestId === requestId);
+  const demoteStatusIndex = leaderAfter.findIndex((m) => m.type === TYPE.STATUS_UPDATE && m.mode === "waiting");
+  assert.ok(replyIndex >= 0 && demoteStatusIndex > replyIndex,
+    "401 response must be written before the demotion STATUS_UPDATE");
+  assert.equal(leaderSession.loggedIn, false);
+  assert.equal(leaderSession.scopeState, null);
+  assert.equal(state.leader, altSession);
+  assert.equal(
+    altLeader.messages.filter((m) => m.type === TYPE.UPSTREAM_FETCH && m.path === "/api/pagelens/flows/catalog").length,
+    altCatalogFetchesBefore,
+    "unpaired native leader self-401 must not retry onto standby leader",
+  );
+
+  // Standby leader now serves remaining scope members cleanly.
+  const followerReqId = randomUUID();
+  follower.send({ type: TYPE.UPSTREAM_FETCH, operation: "catalog", requestId: followerReqId });
+  const altProxy = await altLeader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === "/api/pagelens/flows/catalog");
+  altLeader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: altProxy.requestId,
+    status: 200,
+    verifiedScope: company,
+    body: { ok: true, items: ["served-by-standby"] },
+  });
+  const followerReply = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (m) => m.requestId === followerReqId);
+  assert.equal(followerReply.status, 200);
+  assert.deepEqual(followerReply.body, { ok: true, items: ["served-by-standby"] });
+
+  // Paired leader whose own session gets 401 stays bound to scope and receives standby leader's 200 retry.
+  reportLogin(follower, cloud, company, { browserVendor: "chrome" });
+  await mode(follower, "leader_proxy", true);
+  const pairedReqId = randomUUID();
+  follower.send({ type: TYPE.UPSTREAM_FETCH, operation: "keys", requestId: pairedReqId });
+  const pairedProxy = await follower.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === "/api/pagelens/flows/keys");
+  follower.send({ type: TYPE.UPSTREAM_RESPONSE, requestId: pairedProxy.requestId, status: 401, body, verifiedScope: null });
+  const standbyRetry = await altLeader.waitFor(TYPE.UPSTREAM_FETCH, (m) => m.path === "/api/pagelens/flows/keys");
+  altLeader.send({
+    type: TYPE.UPSTREAM_RESPONSE,
+    requestId: standbyRetry.requestId,
+    status: 200,
+    verifiedScope: company,
+    body: { ok: true, keys: ["paired-standby-ok"] },
+  });
+  const pairedReply = await follower.waitFor(TYPE.UPSTREAM_RESPONSE, (m) => m.requestId === pairedReqId);
+  assert.equal(pairedReply.status, 200);
+  assert.deepEqual(pairedReply.body, { ok: true, keys: ["paired-standby-ok"] });
+});
+
 test("D6: continuous 0-0 <-> 0-6 <-> 1 switching with slow old-edition mintToken race and 8 rounds of SSE drop and reconnect", testOptions, async (t) => {
   let currentTime = Date.now();
   const local = await fixture(t, { now: () => currentTime, pollIntervalMs: 60_000, fallbackPollIntervalMs: 60_000 });
@@ -3542,7 +3628,7 @@ test("P1 #3: Scenario A and B retain permanent revokedDeviceIds tombstones acros
   await assertRevokedDeviceIdRejectedEverywhere(restarted, freshLeader, scenBExpireCred.deviceId);
 });
 
-test("R3: revocation overflow rejects known IDs and replaces unknown bootstrap and pair IDs", testOptions, async (t) => {
+test("R4: revocation overflow allows blank bootstrap, rejects non-active bootstrap IDs with 410, and replaces pair IDs", testOptions, async (t) => {
   let currentTime = Date.now();
   const options = {
     now: () => currentTime,
@@ -3609,17 +3695,21 @@ test("R3: revocation overflow rejects known IDs and replaces unknown bootstrap a
   const [retainedId] = Object.keys(restored.revokedDeviceIds);
   await assertRevokedDeviceIdRejectedEverywhere(restarted, restoredLeader, retainedId);
 
+  const blankBoot = await signedControlCall(restarted, "bootstrap", { extensionId: EXTENSION_ID });
+  assert.equal(blankBoot.status, 200);
+  assert.equal(blankBoot.json.ok, true);
+  assert.match(blankBoot.json.deviceId, /^pl-[a-f0-9-]{36}$/u);
+  const blankBrowser = await connectBrowser(t, restarted, blankBoot.json);
+  assert.equal(blankBrowser.welcome.deviceId, blankBoot.json.deviceId);
+
   const blankProfileId = `pl-${randomUUID()}`;
-  const replacedIds = [consumed.deviceId, expiring.deviceId, blankProfileId];
-  for (const deviceId of replacedIds) {
+  const rejectedIds = [consumed.deviceId, expiring.deviceId, blankProfileId];
+  for (const deviceId of rejectedIds) {
     const boot = await signedControlCall(restarted, "bootstrap", { extensionId: EXTENSION_ID, deviceId });
-    assert.equal(boot.status, 200);
-    assert.equal(boot.json.ok, true);
-    assert.match(boot.json.deviceId, /^pl-[a-f0-9-]{36}$/u);
-    assert.ok(!replacedIds.includes(boot.json.deviceId));
+    assert.equal(boot.status, 410);
+    assert.equal(boot.json.ok, false);
+    assert.equal(boot.json.code, "device_revoked");
     assert.equal(restarted.daemon.store.devices.credentials[deviceId], undefined);
-    const browser = await connectBrowser(t, restarted, boot.json);
-    assert.equal(browser.welcome.deviceId, boot.json.deviceId);
 
     const requestId = randomUUID();
     restoredLeader.send({ type: TYPE.STATUS_UPDATE, action: "pair-code", requestId });
@@ -3629,7 +3719,7 @@ test("R3: revocation overflow rejects known IDs and replaces unknown bootstrap a
     assert.equal(paired.status, 200);
     assert.equal(paired.json.ok, true);
     assert.match(paired.json.deviceId, /^pl-[a-f0-9-]{36}$/u);
-    assert.ok(!replacedIds.includes(paired.json.deviceId));
+    assert.ok(!rejectedIds.includes(paired.json.deviceId));
   }
 
   const knownBoot = await signedControlCall(restarted, "bootstrap", {
@@ -4558,6 +4648,7 @@ test("R3: SSE scope revocation stops requests and closes verified sessions despi
       streamAborted: stream.signal.aborted,
       upstreamAborted: state.upstreamAbort.signal.aborted,
       sessionsClosing: sessions.every((session) => session.closing),
+      sessionsWsClosing: sessions.every((session) => session.ws.readyState >= 2),
       credentialsRemoved: revokedIds.every((deviceId) => !store.devices.credentials[deviceId]),
       vaultsRemoved: [canonical, legacy].every((vault) => !fs.existsSync(join(local.privateDir, vault))),
     };
@@ -4567,7 +4658,7 @@ test("R3: SSE scope revocation stops requests and closes verified sessions despi
   cloud.emit(token, "relay.revoked", { relayId: local.info.relayId });
   assert.deepEqual(await until(() => beforeDiskWrite, "device vault write attempt"), {
     mode: "revoked", token: null, streamAborted: true, upstreamAborted: true,
-    sessionsClosing: true, credentialsRemoved: true, vaultsRemoved: true,
+    sessionsClosing: true, sessionsWsClosing: true, credentialsRemoved: true, vaultsRemoved: true,
   });
   await until(() => held.isAborted() && account.streams.size === 0, "upstream and SSE closed after ENOSPC");
   assert.equal(state.tokenScope, null);

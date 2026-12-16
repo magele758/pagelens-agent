@@ -180,7 +180,7 @@ function daemonCleanupOf(reply) {
 }
 
 export async function persistDeviceRevocation({
-  storage, deviceId, reason, scope, serverRemoval, gatewayBase, generation, requestGeneration, revokedAt = Date.now(),
+  storage, deviceId, reason, scope, serverRemoval, gatewayBase, generation, requestGeneration, revokedAt = Date.now(), afterPersist,
 } = {}) {
   return withFlowReleaseDeviceLock(async () => {
     const [saved, storedId, rawRevocation] = await Promise.all([
@@ -222,7 +222,11 @@ export async function persistDeviceRevocation({
     }
     await storage.remove(FLOW_RELEASE_STORAGE_KEYS.deviceId);
     await clearDeviceScopedCache(revokedDeviceId, storage);
-    return normalizeRevokedState(persisted);
+    const normalized = normalizeRevokedState(persisted);
+    if (typeof afterPersist === "function") {
+      await afterPersist(normalized);
+    }
+    return normalized;
   });
 }
 

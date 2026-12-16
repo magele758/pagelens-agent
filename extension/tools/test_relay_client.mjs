@@ -4828,6 +4828,80 @@ test("stopRevoked aborts when a new device and relay credentials land while pers
   assert.notEqual(followed.state, "revoked");
 });
 
+test("stopRevoked aborts cleanly if a new device and relay token install right before clearRelayCredentials acquires the relay storage lock", async () => {
+  const storage = createMemoryStorage();
+  const oldId = "pl-postlock-old-device";
+  const newId = "pl-postlock-new-device";
+  const oldToken = "old-postlock-browser-token";
+  const newToken = "new-postlock-browser-token";
+  const relayId = "plr_host_postlock_revoke";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: oldId });
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, oldId);
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: oldToken,
+    authSeq: 1,
+  }, storage);
+
+  const originalGet = storage.get.bind(storage);
+  const originalSet = storage.set.bind(storage);
+  const originalRemove = storage.remove.bind(storage);
+  let injectedNewInstall = false;
+  let sawRevokedWrite = false;
+  storage.set = async (key, value) => {
+    await originalSet(key, value);
+    if (key === FLOW_RELEASE_STORAGE_KEYS.revokedState) sawRevokedWrite = true;
+  };
+  storage.get = async (key) => {
+    // Inject a concurrent replacement immediately before clearRelayCredentials reads RELAY_CONFIG_STORAGE_KEY.
+    if (sawRevokedWrite && !injectedNewInstall && key === RELAY_CONFIG_STORAGE_KEY) {
+      injectedNewInstall = true;
+      await originalRemove(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      await originalSet(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: newId });
+      await originalSet(FLOW_RELEASE_STORAGE_KEYS.deviceId, newId);
+      await originalSet(RELAY_CONFIG_STORAGE_KEY, {
+        enabled: true,
+        port: 47821,
+        relayId,
+        browserToken: newToken,
+        authSeq: 5,
+        preferredLeader: false,
+      });
+    }
+    return originalGet(key);
+  };
+
+  const stateEvents = [];
+  const relayEvents = [];
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    alarms: { async create() {}, async clear() {} },
+    onStateChange(event) { stateEvents.push(event); },
+    flowTasks: { onRelayStateChanged(event) { relayEvents.push(event); } },
+  });
+
+  const status = await client.onDeviceRevoked({ deviceId: oldId, reason: "device_revoked", scope: "device" });
+  assert.equal(injectedNewInstall, true);
+  const relayCfg = await loadRelayConfig(storage);
+  assert.equal(relayCfg.enabled, true);
+  assert.equal(relayCfg.browserToken, newToken);
+  assert.equal(relayCfg.authSeq, 5);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.deviceId), newId);
+  assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+  const relayStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+  assert.notEqual(relayStatus?.state, "revoked");
+  assert.notEqual(relayStatus?.revoked, true);
+  assert.equal(status.enabled, true);
+  assert.equal(status.hasBrowserToken, true);
+  assert.equal(status.deviceId, newId);
+  assert.notEqual(status.state, "revoked");
+  assert.equal(stateEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
+  assert.equal(relayEvents.some((event) => event.mode === "revoked" || event.deviceRevoked), false);
+});
+
 test("C5: onAlarm() backoff discipline across all 5 states and concurrent connect() lock prevents duplicate port scans/sockets", { timeout: 15_000 }, async () => {
   // 1. daemon_unavailable (10 ports + armed reconnectTimer) -> skips with ZERO 10-port scans
   {

@@ -894,13 +894,17 @@ export function createRelayClient(deps = {}) {
   ) {
     if (revocation) return stopPromise ?? buildStatusSnapshot();
     // The poller's regular config read can create a device ID or restore a revocation.
-    const flowConfig = await readFlowConfig({ persistedOnly: true });
+    const [flowConfig, initialRelayConfig] = await Promise.all([
+      readFlowConfig({ persistedOnly: true }),
+      loadRelayConfig(storage),
+    ]);
     if (revocation) return stopPromise ?? buildStatusSnapshot();
     const currentDeviceId = flowConfig.deviceId;
     if (generation !== socketGeneration || (deviceId && currentDeviceId && currentDeviceId !== deviceId)) {
       return buildStatusSnapshot({ flowConfig });
     }
     const expectedDeviceId = deviceId || currentDeviceId || sessionDeviceId || "";
+    const expectedBrowserToken = activeConfig.browserToken || initialRelayConfig.browserToken || "";
     const revokedScope = scope === "relay" ? "relay" : "device";
     const revokedReason = clampString(reason, 240) || (revokedScope === "relay" ? "relay_revoked" : "device_revoked");
     const revokedGateway = gatewayBase || daemonStatus.baseUrl;
@@ -926,8 +930,35 @@ export function createRelayClient(deps = {}) {
       ...revocation,
     };
     let staleRevocation = false;
+    const rollbackStale = async () => {
+      staleRevocation = true;
+      revocation = priorRevocation;
+      intentionallyStopped = priorIntentionallyStopped;
+      lastError = priorLastError;
+      pollerAggregating = priorPollerAggregating;
+      activeConfig = await loadRelayConfig(storage);
+      return buildStatusSnapshot();
+    };
+    const isSameRevocationTarget = async ({ store, current }) => {
+      if (gen !== socketGeneration) return false;
+      if (current.browserToken && current.browserToken !== expectedBrowserToken) return false;
+      const [storedId, rawConfig, rawRevocation] = await Promise.all([
+        store.get(FLOW_RELEASE_STORAGE_KEYS.deviceId),
+        store.get(FLOW_RELEASE_STORAGE_KEYS.config),
+        store.get(FLOW_RELEASE_STORAGE_KEYS.revokedState),
+      ]);
+      const latestDeviceId = String(rawObject(rawConfig).deviceId || storedId || "").trim();
+      if (latestDeviceId && latestDeviceId !== expectedDeviceId) return false;
+      const latestRevoked = normalizeRevokedState(rawRevocation);
+      if (expectedDeviceId && (!latestRevoked || (latestRevoked.revokedDeviceId && latestRevoked.revokedDeviceId !== expectedDeviceId))) {
+        return false;
+      }
+      return true;
+    };
     const run = (async () => {
-      // The direct poller checks this marker on wake, even before Relay's notification.
+      let clearedConfig = null;
+      // Hold the shared device lock across revocation persistence and relay credential clearing,
+      // and re-verify inside the relay storage lock before mutating relay credentials.
       const shared = await persistDeviceRevocation({
         storage,
         deviceId: event.deviceId || undefined,
@@ -936,28 +967,23 @@ export function createRelayClient(deps = {}) {
         gatewayBase: revokedGateway,
         generation: gen,
         revokedAt: now(),
+        afterPersist: async () => {
+          clearedConfig = await clearRelayCredentials(storage, {
+            keepEnabled: false,
+            isCurrent: isSameRevocationTarget,
+          });
+        },
       });
-      const latestFlow = await readFlowConfig({ persistedOnly: true });
-      const latestDeviceId = String(latestFlow.deviceId || "");
-      // null means the lock saw a newer deviceId or deviceGeneration and refused
-      // to overwrite. A post-lock deviceId swap is the same stale revocation.
-      const deviceReplaced = latestDeviceId !== "" && latestDeviceId !== expectedDeviceId;
-      if ((expectedDeviceId && shared == null) || deviceReplaced) {
-        staleRevocation = true;
-        revocation = priorRevocation;
-        intentionallyStopped = priorIntentionallyStopped;
-        lastError = priorLastError;
-        pollerAggregating = priorPollerAggregating;
-        activeConfig = await loadRelayConfig(storage);
-        return buildStatusSnapshot();
+      if ((expectedDeviceId && shared == null) || clearedConfig == null) {
+        return rollbackStale();
       }
       if (shared) {
         revocation.deviceId = shared.revokedDeviceId;
         event.deviceId = shared.revokedDeviceId;
         event.gatewayBase = shared.gatewayBase;
       }
-      await Promise.all([clearKeepaliveAlarm(), leaseWriteChain, clearRelayCredentials(storage, { keepEnabled: false })
-        .then((config) => { activeConfig = config; })]);
+      activeConfig = clearedConfig;
+      await Promise.all([clearKeepaliveAlarm(), leaseWriteChain]);
       return persistStatusSnapshot(gen);
     })();
     stopPromise = run;
