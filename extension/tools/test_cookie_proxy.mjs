@@ -207,7 +207,7 @@ setPermissionPrompter(() => false);
     operation: "set",
     value: "theme=dark; sid=super-secret-cookie-value",
   }]);
-  assert.equal(added.condition.urlFilter, TARGET_URL);
+  assert.equal(added.condition.urlFilter, `|${TARGET_URL}|`);
   assert.deepEqual(added.condition.resourceTypes, ["xmlhttprequest", "other"]);
   assert.deepEqual(dnr.calls.at(-1).removeRuleIds, [added.id]);
   assert.deepEqual(activeCookieProxyRuleIds(), []);
@@ -393,6 +393,36 @@ setPermissionPrompter(() => false);
     },
   );
   assert.equal(headerValue(fallbackSeen.headers, "X-Forwarded-Cookie"), "theme=dark; sid=super-secret-cookie-value");
+
+  // DNR rule scopes initiatorDomains to the extension ID when runtime.id is available.
+  const scopedDnr = createDnr();
+  const scopedEnv = chromeFor({ rows: sessionRows(), dnr: scopedDnr });
+  scopedEnv.chromeApi.runtime = { id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" };
+  await fetchWithCookieProxy(
+    { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+    TARGET_URL,
+    {},
+    { ...scopedEnv, fetchImpl: async () => new Response("scoped") },
+  );
+  const scopedRule = scopedDnr.calls.find((call) => call.addRules.length)?.addRules[0];
+  assert.equal(scopedRule.condition.urlFilter, `|${TARGET_URL}|`);
+  assert.deepEqual(scopedRule.condition.initiatorDomains, ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]);
+
+  // Cross-origin target host permission is still enforced even when declarativeNetRequest API is absent.
+  const noDnrBlocked = chromeFor({ rows: sessionRows() });
+  noDnrBlocked.permissionsApi.contains = async (query) => {
+    if (query.permissions) return true;
+    return query.origins?.[0] === "https://tango.example.com/*";
+  };
+  await assert.rejects(
+    fetchWithCookieProxy(
+      { authMode: "cookie-proxy", cookieUrl: COOKIE_URL },
+      TARGET_URL,
+      {},
+      { ...noDnrBlocked, fetchImpl: () => assert.fail("unauthorized cross-origin target must not fetch without DNR") },
+    ),
+    /未授予权限/,
+  );
 }
 
 {

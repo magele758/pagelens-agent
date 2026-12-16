@@ -990,3 +990,23 @@ test("merchant 保留本地工作台，并为网关工作台添加去重的无�
     assert.deepEqual([...marker.matches].sort(), workbenchMatches);
   }
 });
+
+test("企业打包拒绝带通配符的网关主机，绝不写入 host_permissions、content_scripts 或 externally_connectable", () => {
+  const source = JSON.parse(readFileSync(repoPath("extension/manifest.json"), "utf8"));
+  for (const wildcardBase of ["https://*.example.com/api", "https://foo*.example.com/api"]) {
+    for (const uiProfile of ["full", "merchant"]) {
+      const { manifest } = buildEnterpriseManifest(source, {
+        manifestKey: MANIFEST_KEY,
+        version: "0.12.16",
+        baseUrl: wildcardBase,
+        uiProfile,
+      });
+      assert.equal(manifest.host_permissions.some((item) => item.includes("example.com")), false);
+      assert.equal(manifest.externally_connectable.matches.some((item) => item.includes("example.com")), false);
+      assert.equal(
+        manifest.content_scripts.some((script) => script.matches.some((item) => item.includes("example.com"))),
+        false,
+      );
+    }
+  }
+});

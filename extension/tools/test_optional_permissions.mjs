@@ -402,6 +402,37 @@ function fakeApi(contains) {
   let scripts = 0;
   globalThis.chrome = {
     permissions: {
+      async contains(query) {
+        if (query.permissions?.includes("tabs")) throw new Error("permissions query failed");
+        return false;
+      },
+      async request() {
+        return false;
+      },
+    },
+    tabs: { get: async () => ({ id: 240, active: true, url: "https://x.test/a" }) },
+    scripting: {
+      async executeScript() {
+        scripts += 1;
+        return [{ result: "must-not-run" }];
+      },
+    },
+  };
+  try {
+    await assert.rejects(inject(240, () => "x", [], { interactive: false }), { code: "PAGE_ACCESS_DENIED" });
+    assert.equal(scripts, 0, "tabs permission query failure must fail closed and never speculate activeTab");
+    assert.equal(originPatternFromUrl("https://*.example.com/api"), null);
+    assert.equal(originPatternFromUrl("https://foo*.example.com/api"), null);
+  } finally {
+    delete globalThis.chrome;
+    resetPermissionPrompter();
+  }
+}
+
+{
+  let scripts = 0;
+  globalThis.chrome = {
+    permissions: {
       async contains() {
         return false;
       },

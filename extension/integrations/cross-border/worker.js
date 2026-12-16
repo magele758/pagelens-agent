@@ -726,6 +726,22 @@ export function installCrossBorderWorker({ api = chrome, execute }) {
     await worker.recoverConnection(source, () => preferredWorkbench(api, origins));
   };
   api.runtime.onMessage.addListener((message, sender, respond) => {
+    if (message?.type === 'pl.crossBorder.workbench-allow-origin') {
+      const immediate = platformAccountContentSender(sender, api.runtime.id);
+      if (immediate) {
+        respond({ allowed: true });
+        return false;
+      }
+      if (!mayBeDynamicWorkbench(sender)) {
+        respond({ allowed: false });
+        return false;
+      }
+      void originsReady.then(
+        () => respond({ allowed: Boolean(platformAccountContentSender(sender, api.runtime.id)) }),
+        () => respond({ allowed: false }),
+      );
+      return true;
+    }
     if (message?.type === 'pl.crossBorder.workbench-ready') {
       const immediate = platformAccountContentSender(sender, api.runtime.id);
       if (!immediate && !mayBeDynamicWorkbench(sender)) return false;

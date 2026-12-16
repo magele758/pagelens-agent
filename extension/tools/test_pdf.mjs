@@ -243,6 +243,30 @@ assert(/未能抽取/.test(errCtx), "pdf error in context");
     },
   );
   assert(/缺少目标站点权限/.test(deniedPack.pdfError || ""), "enrichPackWithPdf records clear permission hint");
+
+  // Redirect from an authorized origin to an unauthorized origin reports permission error for the redirected host.
+  let redirectErr = null;
+  const redirectPerms = {
+    async contains(query) {
+      return query.origins?.[0] === "https://arxiv.org/*";
+    },
+  };
+  try {
+    await fetchPdfBytes("https://arxiv.org/pdf/2512.24601", async (target) => {
+      if (target === "https://arxiv.org/pdf/2512.24601") {
+        return {
+          ok: false,
+          status: 302,
+          headers: { get: (k) => (String(k).toLowerCase() === "location" ? "https://cdn.unauth.example/2512.24601.pdf" : null) },
+        };
+      }
+      throw new TypeError("Failed to fetch");
+    }, undefined, redirectPerms);
+  } catch (err) {
+    redirectErr = err;
+  }
+  assert(redirectErr?.code === "PERMISSION_REQUIRED", "redirect to unauthorized host returns PERMISSION_REQUIRED");
+  assert(/cdn\.unauth\.example/.test(redirectErr?.message || ""), "error names the redirected host");
 }
 
 console.log("ok pdf");

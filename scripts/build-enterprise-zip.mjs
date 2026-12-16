@@ -164,7 +164,8 @@ function ensureEnterpriseCsp(manifest) {
 
 function gatewayHostPermission(baseUrl) {
   const pattern = hostPatternFromUrl(baseUrl);
-  return /^https?:\/\//.test(pattern ?? "") ? pattern : null;
+  if (!pattern || !/^https?:\/\//.test(pattern) || pattern.includes("://*")) return null;
+  return pattern;
 }
 
 function mergeGatewayHostPermission(manifest, baseUrl) {

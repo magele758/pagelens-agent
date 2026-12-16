@@ -500,13 +500,21 @@ function packResult({ url, finalUrl, title, extractMode, data, truncated, maxCha
  * 不能改成远程字符串或脚本。
  */
 export function extractPageSnapshot(spec) {
+  const expectedOrigin = typeof spec?.expectedOrigin === "string" ? spec.expectedOrigin : "";
+  const finalUrl = String(location.href || "");
+  if (expectedOrigin) {
+    let actualOrigin = "";
+    try { actualOrigin = new URL(finalUrl).origin; } catch { actualOrigin = String(location.origin || ""); }
+    if (actualOrigin !== expectedOrigin) {
+      return { originMismatch: true, finalUrl, title: "", data: "", truncated: false };
+    }
+  }
   const mode = spec && spec.extractMode;
   const maxChars = Math.max(0, Number(spec && spec.maxChars) || 0);
   const maxLinks = Math.max(0, Number(spec && spec.maxLinks) || 0);
   const maxTableRows = Math.max(0, Number(spec && spec.maxTableRows) || 0);
   const selectors = spec && spec.selectors && typeof spec.selectors === "object" ? spec.selectors : {};
   const title = document.title || "";
-  const finalUrl = String(location.href || "");
   let data = null;
   let truncated = false;
   if (mode === "links") {
@@ -608,29 +616,45 @@ export async function runWebPageCollector(params, opts = {}) {
     }
     if (normalized.waitMs > 0) await wait(normalized.waitMs, signal);
     throwIfAborted(signal);
-    const readyTab = await readTab(tabs, tabId);
-    if (readyTab?.url) {
-      const readyCheck = validateCollectorUrl(readyTab.url, paramsCap);
-      if (!readyCheck.ok) {
-        throw new WebCollectorError(`页面跳转目标被拒绝：${readyCheck.error}`, { code: readyCheck.code });
-      }
-    }
     const initialUrl = new URL(normalized.url);
-    const activeUrl = readyTab?.url || tab?.url || "";
-    if (activeUrl) {
-      let redirected = null;
-      try {
-        redirected = new URL(activeUrl);
-      } catch {
-        redirected = null;
-      }
-      if (redirected && redirected.origin !== initialUrl.origin) {
-        await ensureHostPermission(redirected, { permissions, headless });
-        throwIfAborted(signal);
+    const hasTabReadApi = typeof tabs?.get === "function" || typeof tabs?.query === "function";
+    const readyTab = await readTab(tabs, tabId);
+    const currentUrl = readyTab?.url || "";
+    if (!currentUrl) {
+      if (hasTabReadApi) {
+        throw new WebCollectorError("无法确认当前标签页地址，已中止采集。", { code: "missing_permission" });
       }
     }
+    const verifyDestination = rawUrl => {
+      const check = validateCollectorUrl(rawUrl, paramsCap);
+      if (!check.ok) {
+        throw new WebCollectorError(`页面跳转目标被拒绝：${check.error}`, { code: check.code });
+      }
+      return new URL(check.url);
+    };
+    let targetTab = readyTab;
+    let verifiedUrl = currentUrl ? verifyDestination(currentUrl) : initialUrl;
+    if (verifiedUrl.origin !== initialUrl.origin) {
+      await ensureHostPermission(verifiedUrl, { permissions, headless });
+      throwIfAborted(signal);
+      if (hasTabReadApi) {
+        const postAuthTab = await readTab(tabs, tabId);
+        if (!postAuthTab?.url) {
+          throw new WebCollectorError("授权后无法确认当前标签页地址，已中止采集。", { code: "missing_permission" });
+        }
+        const postAuthUrl = verifyDestination(postAuthTab.url);
+        if (postAuthUrl.origin !== verifiedUrl.origin) {
+          throw new WebCollectorError("授权期间页面再次跨源跳转，已中止采集。", { code: "redirect_changed" });
+        }
+        targetTab = postAuthTab;
+        verifiedUrl = postAuthUrl;
+      }
+    }
+    const target = typeof targetTab?.documentId === "string" && targetTab.documentId
+      ? { tabId, documentIds: [targetTab.documentId] }
+      : { tabId };
     const injected = await scripting.executeScript({
-      target: { tabId },
+      target,
       func: extractPageSnapshot,
       args: [{
         extractMode: normalized.extractMode,
@@ -638,10 +662,14 @@ export async function runWebPageCollector(params, opts = {}) {
         maxChars: normalized.maxChars,
         maxLinks: normalized.maxLinks,
         maxTableRows: normalized.maxTableRows,
+        expectedOrigin: verifiedUrl.origin,
       }],
     });
     const snapshot = readInjection(injected) || {};
-    const finalUrl = String(snapshot.finalUrl || tab?.url || normalized.url);
+    if (snapshot.originMismatch === true) {
+      throw new WebCollectorError("页面在采集前发生跨源跳转，已中止提取。", { code: "redirect_changed" });
+    }
+    const finalUrl = String(snapshot.finalUrl || verifiedUrl.href || normalized.url);
     const finalCheck = validateCollectorUrl(finalUrl, paramsCap);
     if (!finalCheck.ok) {
       throw new WebCollectorError(`页面最终地址被拒绝：${finalCheck.error}`, { code: finalCheck.code });

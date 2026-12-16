@@ -247,10 +247,12 @@ function denyPageAccess(message) {
 }
 
 async function hasTabsPermission() {
+  if (typeof chrome.permissions?.contains !== "function") return true;
   try {
-    return (await chrome.permissions?.contains?.({ permissions: ["tabs"] })) === true;
+    return (await chrome.permissions.contains({ permissions: ["tabs"] })) === true;
   } catch {
-    return false;
+    // Fail closed: if tabs permission status cannot be verified, never assume activeTab.
+    return true;
   }
 }
 

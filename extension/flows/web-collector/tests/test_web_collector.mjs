@@ -485,3 +485,76 @@ test("re-checks host permission after cross-origin redirect before executeScript
   assert.equal(injected, 1);
   assert.equal(ok.finalUrl, redirected);
 });
+
+test("fails closed when live tab URL disappears, navigates during async grant, or mismatches in extractPageSnapshot", async t => {
+  // 1) Missing live URL fails closed without falling back to stale URL or injecting.
+  const missingUrl = collectorDeps(t);
+  let reads = 0;
+  let injected = 0;
+  missingUrl.tabs.get = async id => {
+    reads += 1;
+    return reads === 1 ? { id, status: "complete", url: PUBLIC } : { id, status: "complete" };
+  };
+  missingUrl.scripting.executeScript = async () => {
+    injected += 1;
+    return [{ result: { title: "stale", finalUrl: PUBLIC, data: "leak" } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, missingUrl.opts),
+    err => err?.code === "missing_permission",
+  );
+  assert.equal(injected, 0);
+
+  // 2) Tab navigating to a third origin during async permissions.request is blocked before executeScript.
+  const midAuth = collectorDeps(t);
+  let currentUrl = "https://target.example/page";
+  let midInjected = 0;
+  const granted = new Set(["https://example.com/*"]);
+  midAuth.permissions.contains = async query => query.origins.every(origin => granted.has(origin));
+  midAuth.permissions.request = async query => {
+    for (const origin of query.origins) granted.add(origin);
+    currentUrl = "https://evil-third.example/hijack";
+    return true;
+  };
+  midAuth.tabs.get = async id => ({ id, status: "complete", url: currentUrl, documentId: "doc-live-1" });
+  midAuth.scripting.executeScript = async () => {
+    midInjected += 1;
+    return [{ result: { title: "hijack", finalUrl: currentUrl, data: "leak" } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, { ...midAuth.opts, headless: false }),
+    err => err?.code === "redirect_changed",
+  );
+  assert.equal(midInjected, 0);
+
+  // 3) documentId and expectedOrigin are forwarded to executeScript; originMismatch aborts before DOM extraction.
+  const docBound = collectorDeps(t);
+  docBound.tabs.get = async id => ({ id, status: "complete", url: PUBLIC, documentId: "doc-exact-42" });
+  let capturedCall = null;
+  docBound.scripting.executeScript = async call => {
+    capturedCall = call;
+    return [{ result: { originMismatch: true, finalUrl: "https://other.example/x", title: "", data: "", truncated: false } }];
+  };
+  await assert.rejects(
+    () => runWebPageCollector({ url: PUBLIC, waitMs: 0 }, docBound.opts),
+    err => err?.code === "redirect_changed",
+  );
+  assert.deepEqual(capturedCall.target, { tabId: 41, documentIds: ["doc-exact-42"] });
+  assert.equal(capturedCall.args[0].expectedOrigin, "https://example.com");
+
+  // 4) extractPageSnapshot checks expectedOrigin before reading DOM.
+  const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>sensitive</p></body>", { url: "https://other.example/secret" });
+  const prev = { document: globalThis.document, location: globalThis.location };
+  globalThis.document = dom.window.document;
+  globalThis.location = dom.window.location;
+  try {
+    const res = extractPageSnapshot({ extractMode: "text", maxChars: 100, expectedOrigin: "https://example.com" });
+    assert.equal(res.originMismatch, true);
+    assert.equal(res.data, "");
+    assert.equal(res.title, "");
+  } finally {
+    globalThis.document = prev.document;
+    globalThis.location = prev.location;
+    dom.window.close();
+  }
+});

@@ -162,9 +162,10 @@ export function hostPatternFromUrl(raw) {
   }
   if (parsed.protocol === "http:" || parsed.protocol === "https:") {
     const hostname = String(parsed.hostname || "").trim().toLowerCase();
-    if (!hostname || hostname === "*") return null;
+    if (!hostname || hostname.includes("*")) return null;
     const host = hostname.includes(":") && !hostname.startsWith("[") ? `[${hostname}]` : hostname;
-    return `${parsed.protocol}//${host}/*`;
+    const pattern = `${parsed.protocol}//${host}/*`;
+    return isValidMv3HostPattern(pattern) ? pattern : null;
   }
   if (parsed.protocol === "file:") return "file://*/*";
   return null;

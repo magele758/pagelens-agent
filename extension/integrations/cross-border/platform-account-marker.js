@@ -2,9 +2,12 @@
   const edition = '0-6';
   const workbenchPath = '/ai-shop-cross-country';
   const { origin, pathname, protocol, hostname, port } = location;
-  const manifestAllowsHttpsHost = () => {
+  if (![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
+  const manifestDeclaresDynamicHttpsHost = () => {
     if (protocol !== 'https:' || !hostname) return false;
-    if (hostname.toLowerCase() === '10.2.31.12' && port !== '21006') return false;
+    const lowerHost = hostname.toLowerCase();
+    // Pinned default hosts must strictly match their exact default origin & port above.
+    if (lowerHost === 'allinone.uban360.com' || lowerHost === '10.2.31.12') return false;
     let manifest;
     try { manifest = chrome.runtime?.getManifest?.(); } catch { return false; }
     if (!manifest || typeof manifest !== 'object') return false;
@@ -14,23 +17,24 @@
         ? manifest.content_scripts.flatMap(script => Array.isArray(script?.matches) ? script.matches : [])
         : []),
     ];
-    const targetHost = hostname.toLowerCase();
     return patterns.some(pattern => {
       const match = /^https:\/\/([^/:*\s]+)\/ai-shop-cross-country\*?$/iu.exec(String(pattern || ''));
-      return Boolean(match && match[1].toLowerCase() === targetHost);
+      return Boolean(match && match[1].toLowerCase() === lowerHost);
     });
   };
-  const allowed = origin === 'https://allinone.uban360.com' ||
+  const exactDefaultAllowed = origin === 'https://allinone.uban360.com' ||
     origin === 'https://10.2.31.12:21006' ||
-    (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012') ||
-    manifestAllowsHttpsHost();
-  if (!allowed || ![workbenchPath, workbenchPath + '/'].includes(pathname)) return;
+    (protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(hostname) && port === '3012');
+  const dynamicCandidate = !exactDefaultAllowed && manifestDeclaresDynamicHttpsHost();
+  if (!exactDefaultAllowed && !dynamicCandidate) return;
 
-  // Install recovery can race the static document_idle script.
-  if (globalThis.__plWorkbenchRuntime === chrome.runtime) return;
-  globalThis.__plWorkbenchRuntime = chrome.runtime;
   const currentDocument = document;
   const current = () => document === currentDocument && location.origin === origin && location.pathname === pathname;
+
+  function activate() {
+    // Install recovery can race the static document_idle script.
+    if (!current() || globalThis.__plWorkbenchRuntime === chrome.runtime) return;
+    globalThis.__plWorkbenchRuntime = chrome.runtime;
   const workerRoutes = ['workbench-pair', 'pair', 'next', 'renew', 'complete', 'progress', 'inventory-snapshot', 'shop-ops-sync', 'device-scope'];
   const workerRequests = new Map();
   const mediaMaxBytes = 8 * 1024 * 1024;
@@ -198,4 +202,18 @@
   }
   document.head.append(marker);
   void chrome.runtime.sendMessage({ type: 'pl.crossBorder.workbench-ready' }).catch(() => {});
+  }
+
+  if (exactDefaultAllowed) {
+    activate();
+  } else if (typeof chrome.runtime?.sendMessage === 'function') {
+    // Dynamic manifest match patterns strip ports; verify the exact origin + port with the SW first.
+    void Promise.resolve(chrome.runtime.sendMessage({
+      type: 'pl.crossBorder.workbench-allow-origin',
+      origin,
+      pathname,
+    })).then(reply => {
+      if (reply?.allowed === true) activate();
+    }).catch(() => {});
+  }
 })();

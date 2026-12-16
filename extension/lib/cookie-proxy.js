@@ -140,7 +140,17 @@ function takeRuleId() {
   throw new Error("Cookie 代理规则已用尽，请稍后再试。");
 }
 
-async function installRule(dnr, entry, targetUrl, cookieHeader) {
+function dnrRuleCondition(targetUrl, chromeApi) {
+  const condition = {
+    urlFilter: `|${targetUrl}|`,
+    resourceTypes: ["xmlhttprequest", "other"],
+  };
+  const extensionId = String(chromeApi?.runtime?.id || "").trim();
+  if (extensionId) condition.initiatorDomains = [extensionId];
+  return condition;
+}
+
+async function installRule(dnr, entry, targetUrl, cookieHeader, chromeApi) {
   for (let attempt = 1; ; attempt += 1) {
     const id = takeRuleId();
     try {
@@ -149,7 +159,7 @@ async function installRule(dnr, entry, targetUrl, cookieHeader) {
           id,
           priority: 1,
           action: { type: "modifyHeaders", requestHeaders: [{ header: "Cookie", operation: "set", value: cookieHeader }] },
-          condition: { urlFilter: targetUrl, resourceTypes: ["xmlhttprequest", "other"] },
+          condition: dnrRuleCondition(targetUrl, chromeApi),
         }],
       });
       entry.id = id;
@@ -174,12 +184,13 @@ async function releaseRule(dnr, key, entry) {
   }
 }
 
-async function acquireRule(dnr, targetUrl, cookieHeader) {
-  const key = JSON.stringify([targetUrl, cookieHeader]);
+async function acquireRule(dnr, targetUrl, cookieHeader, chromeApi) {
+  const extId = String(chromeApi?.runtime?.id || "").trim();
+  const key = JSON.stringify([targetUrl, cookieHeader, extId]);
   let entry = dnrRules.get(key);
   if (!entry) {
     entry = { id: 0, refs: 0, ready: null };
-    entry.ready = installRule(dnr, entry, targetUrl, cookieHeader);
+    entry.ready = installRule(dnr, entry, targetUrl, cookieHeader, chromeApi);
     dnrRules.set(key, entry);
   }
   entry.refs += 1;
@@ -216,26 +227,28 @@ export async function fetchWithCookieProxy(model, targetUrl, init = {}, deps = {
   if (!cookieHeader) return fetchImpl(targetUrl, fetchInit);
 
   const permissionDeps = { ...deps, permissionsApi: deps.permissionsApi || deps.chromeApi?.permissions };
-  const dnr = (deps.chromeApi || globalThis.chrome)?.declarativeNetRequest;
+  if (!sameOrigin) {
+    const targetDenied = await requireHostUrl(targetUrl, { ...permissionDeps, interactive: false });
+    if (targetDenied) throw new Error(targetDenied);
+  }
+  const chromeApi = deps.chromeApi || globalThis.chrome;
+  const dnr = chromeApi?.declarativeNetRequest;
   let release = null;
   if (typeof dnr?.updateSessionRules === "function") {
-    if (!sameOrigin) {
-      const targetDenied = await requireHostUrl(targetUrl, { ...permissionDeps, interactive: false });
-      if (targetDenied) throw new Error(targetDenied);
-    }
     const dnrDenied = await requireOptionalFeature("declarativeNetRequestWithHostAccess", {
       ...permissionDeps,
       interactive: false,
     });
     if (!dnrDenied) {
       try {
-        release = await acquireRule(dnr, targetUrl, cookieHeader);
+        release = await acquireRule(dnr, targetUrl, cookieHeader, chromeApi);
       } catch {
         release = null;
       }
     }
   }
-  // A registered session rule already sets Cookie. The custom header is only the no-DNR fallback.
+  // A registered session rule already sets Cookie. The custom header is only the non-DNR/dev fallback
+  // (production cloud gateways ignore X-Forwarded-Cookie and require real Cookie via same-origin or DNR).
   if (!release) headers[COOKIE_PROXY_HEADER] = cookieHeader;
 
   try {

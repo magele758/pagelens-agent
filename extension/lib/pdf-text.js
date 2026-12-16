@@ -174,16 +174,39 @@ async function isMissingHostPermission(url, permissionsApi = globalThis.chrome?.
   }
 }
 
+const MAX_PDF_REDIRECTS = 5;
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+
 export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsApi = globalThis.chrome?.permissions) {
   signal?.throwIfAborted();
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), PDF_FETCH_MS);
+  let currentUrl = String(url || "");
   let responseReceived = false;
   try {
     const fetchSignal = signal ? AbortSignal.any([ctrl.signal, signal]) : ctrl.signal;
-    const res = await fetchImpl(url, { signal: fetchSignal, redirect: "follow" });
-    responseReceived = true;
-    if (!res.ok) throw new Error(`PDF HTTP ${res.status}`);
+    let res = null;
+    for (let hop = 0; hop <= MAX_PDF_REDIRECTS; hop += 1) {
+      responseReceived = false;
+      res = await fetchImpl(currentUrl, { signal: fetchSignal, redirect: "manual" });
+      if (res?.type === "opaqueredirect") {
+        throw Object.assign(
+          new Error(`PDF 请求重定向到未授权站点（${hostnameOf(currentUrl) || currentUrl}），请授权目标站点后重试`),
+          { code: "PERMISSION_REQUIRED" },
+        );
+      }
+      const location = REDIRECT_STATUSES.has(res?.status) ? res.headers?.get?.("location") : null;
+      if (location) {
+        if (hop >= MAX_PDF_REDIRECTS) throw new Error("PDF 重定向次数过多");
+        const next = new URL(location, currentUrl);
+        if (!["http:", "https:"].includes(next.protocol)) throw new Error("PDF 重定向协议无效");
+        currentUrl = next.href;
+        continue;
+      }
+      responseReceived = true;
+      break;
+    }
+    if (!res?.ok) throw new Error(`PDF HTTP ${res?.status ?? 0}`);
     const len = Number(res.headers.get("content-length") || 0);
     if (len > PDF_MAX_BYTES) throw new Error("PDF 太大");
     const buf = new Uint8Array(await res.arrayBuffer());
@@ -192,9 +215,10 @@ export async function fetchPdfBytes(url, fetchImpl = fetch, signal, permissionsA
     return buf;
   } catch (err) {
     signal?.throwIfAborted();
+    if (err?.code === "PERMISSION_REQUIRED") throw err;
     if (err?.name === "AbortError") throw new Error("PDF 下载超时");
-    if (!responseReceived && (await isMissingHostPermission(url, permissionsApi))) {
-      const host = hostnameOf(url) || url;
+    if (!responseReceived && (await isMissingHostPermission(currentUrl, permissionsApi))) {
+      const host = hostnameOf(currentUrl) || currentUrl;
       throw Object.assign(new Error(`缺少目标站点权限，无法读取 PDF（请授权访问 ${host}）`), {
         code: "PERMISSION_REQUIRED",
         cause: err,

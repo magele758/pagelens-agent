@@ -165,11 +165,12 @@ test('serialized reload reads an ordinary account panel with the composer in an 
   } finally { window.close(); }
 });
 
-test('marker and recovery admit manifest/configured test1 and dev origins while still rejecting lookalike ports', async t => {
+test('marker and recovery enforce exact origin + port for default and dynamic hosts via SW check', async t => {
   t.after(() => resetConfiguredWorkbenchOrigins());
   const script = readFileSync(new URL('./platform-account-marker.js', import.meta.url), 'utf8');
-  const runMarker = (targetOrigin, matches) => {
+  const runMarker = async (targetOrigin, matches, allowedDynamicOrigins = []) => {
     let ready = 0;
+    let listeners = 0;
     const markers = [];
     const scope = vm.createContext({
       location: new URL(targetOrigin + page),
@@ -177,8 +178,14 @@ test('marker and recovery admit manifest/configured test1 and dev origins while 
         runtime: {
           id: 'b'.repeat(32),
           getManifest: () => ({ externally_connectable: { matches } }),
-          onMessage: { addListener() {} },
-          async sendMessage() { ready++; },
+          onMessage: { addListener() { listeners++; } },
+          async sendMessage(message) {
+            if (message?.type === 'pl.crossBorder.workbench-allow-origin') {
+              return { allowed: allowedDynamicOrigins.includes(message.origin) };
+            }
+            if (message?.type === 'pl.crossBorder.workbench-ready') ready++;
+            return true;
+          },
         },
       },
       document: {
@@ -187,27 +194,42 @@ test('marker and recovery admit manifest/configured test1 and dev origins while 
       },
     });
     vm.runInContext(script, scope);
-    return { markers: markers.length, ready };
+    await new Promise(resolve => setImmediate(resolve));
+    return { markers: markers.length, listeners, ready };
   };
 
+  const allowedDynamic = ['https://aio-test.uban360.com', 'https://10.2.31.10:21006'];
   assert.deepEqual(
-    runMarker('https://aio-test.uban360.com', ['https://aio-test.uban360.com/ai-shop-cross-country*']),
-    { markers: 1, ready: 1 },
+    await runMarker('https://aio-test.uban360.com', ['https://aio-test.uban360.com/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 1, listeners: 1, ready: 1 },
   );
   assert.deepEqual(
-    runMarker('https://10.2.31.10:21006', ['https://10.2.31.10/ai-shop-cross-country*']),
-    { markers: 1, ready: 1 },
+    await runMarker('https://10.2.31.10:21006', ['https://10.2.31.10/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 1, listeners: 1, ready: 1 },
+  );
+  // Lookalike ports on production, staging, and dynamic hosts must NEVER install listeners or markers.
+  assert.deepEqual(
+    await runMarker('https://allinone.uban360.com:8443', ['https://allinone.uban360.com/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 0, listeners: 0, ready: 0 },
   );
   assert.deepEqual(
-    runMarker('https://10.2.31.12:21007', ['https://10.2.31.12/ai-shop-cross-country*']),
-    { markers: 0, ready: 0 },
+    await runMarker('https://10.2.31.12:21007', ['https://10.2.31.12/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 0, listeners: 0, ready: 0 },
   );
   assert.deepEqual(
-    runMarker('https://evil.example', ['https://aio-test.uban360.com/ai-shop-cross-country*']),
-    { markers: 0, ready: 0 },
+    await runMarker('https://aio-test.uban360.com:9999', ['https://aio-test.uban360.com/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 0, listeners: 0, ready: 0 },
+  );
+  assert.deepEqual(
+    await runMarker('https://10.2.31.10:21007', ['https://10.2.31.10/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 0, listeners: 0, ready: 0 },
+  );
+  assert.deepEqual(
+    await runMarker('https://evil.example', ['https://aio-test.uban360.com/ai-shop-cross-country*'], allowedDynamic),
+    { markers: 0, listeners: 0, ready: 0 },
   );
 
-  setConfiguredWorkbenchOrigins(['https://aio-test.uban360.com', 'https://10.2.31.10:21006']);
+  setConfiguredWorkbenchOrigins(allowedDynamic);
   assert.equal((await merchantWorkbench(merchant('https://aio-test.uban360.com')))?.origin, 'https://aio-test.uban360.com');
   assert.equal((await merchantWorkbench(merchant('https://10.2.31.10:21006')))?.origin, 'https://10.2.31.10:21006');
   assert.equal(await merchantWorkbench(merchant('https://10.2.31.12:21007')), null);
