@@ -254,7 +254,7 @@ Chrome 不允许扩展随便互调。你机器上目前接得上的只有：
 
 工作流站点在安装时预授权，不是每进一个已列入的站再点一次。当前是 **58** 条仅 https、无端口的匹配模式（核心工作流 32、TikTok 区域 7、Amazon 19），与 `extension/manifest.json` 的 `host_permissions` 及 `extension/lib/workflow-host-permissions.js` 逐条对齐。`<all_urls>` 与本机回环不在这份清单里。其余站点按需申请。入口与控件见 [产品功能地图](docs/feature-map.md)。
 
-- **小红书**：热点话题获客只读取公开笔记与评论并筛选线索；侧栏可按设置把有价值用户去重写入自配的 ai-agent-node CRM。中继（Relay）路径下发的 `xhs-lead-discovery` 只读采集并回传统计，不调用模型、不上传 CRM。本机直连已验权轮询（`reportViaRelay: false`，且当前浏览器已完成身份核验、非离线降级）仅在本机事先显式保存授权配置后，才按本机设置调用网关模型，并把合格线索上传到同一账号的 CRM；远端请求不能凭空开启 CRM 或更换端点，写入前会再次核验授权与本机设置。面板、直连 Bot 与 Relay 后台均不提供私信、评论触达、草稿预填或真实发送。「标记已留资」和单独重试 CRM 同步只更新 CRM 标签与同步状态，不向小红书写入消息（见 `extension/flows/xiaohongshu/README.md`）。
+- **小红书**：热点话题获客只读取公开笔记与评论并筛选线索；侧栏可按设置把有价值用户去重写入自配的 ai-agent-node CRM。中继（Relay）路径下发的 `xhs-lead-discovery` 只读采集并回传统计，不调用网关模型、不上传 CRM。本机直连已验权且非离线降级轮询（`reportViaRelay: false`）时，`useModel` 在本机未保存配置时默认开启，只要本机设置或请求带有获客目标且未显式关闭 `useModel`，即可调用网关模型分析；而 **CRM 上传默认关闭**，仅在本机事先显式保存开启配置（获客目标一致）并在写入前再次通过写权限与本机设置核验后，才把合格线索上传到同一账号的 CRM（远端请求不能凭空开启 CRM 或更换端点）。面板、直连 Bot 与 Relay 后台均不提供私信、评论触达、草稿预填或真实发送。「标记已留资」和单独重试 CRM 同步只更新 CRM 标签与同步状态，不向小红书写入消息（见 `extension/flows/xiaohongshu/README.md`）。
 - **TikTok Shop**：商品、活动、营销、订单与资金是卖家中心的只读运营数据，可导出 JSON/CSV。墨西哥卖家中心另支持草稿、调价、提审、下架和标题更新，操作发生在已登录的卖家页。
 - **本机多浏览器中继与设备**：设置 → 基础配置 → 版本与远程工作流可开启本机多浏览器中继，在同一账号下共享登录。「断开并移除设备」会清理本机设备 ID 与中继凭据。服务端返回 `410 device_revoked`，或推送 `device.revoked` / `relay.revoked` 时，停止轮询并阻止旧设备自动复活。
 
@@ -269,7 +269,7 @@ Chrome 不允许扩展随便互调。你机器上目前接得上的只有：
 3. **Skill 目录**：另选本机 skill 根目录（只读扫描 `SKILL.md`，不要与文稿文件夹选成同一个）。
 4. **本机 Shell**：需要 skill 执行本地 CLI 时，再按上文「本机 Shell」安装 Native Host。
 
-权限说明：安装期授予侧栏、存储、脚本注入、调试器、活动标签、右键菜单、离屏文档、闹钟、网页导航、无限存储与 `declarativeNetRequestWithHostAccess`，以及上文 58 条工作流主机模式。`<all_urls>`、`http://*/*`、`https://*/*`、`file://*/*` 只留在可选主机权限里。书签、历史、下载、cookie、通知、剪贴板、标签网址（`tabs`）、标签组、用户脚本、本机助手等可选权限，在第一次用到时单独询问。未预授权且读不到当前标签地址时，`addHostAccessRequest({ tabId })` 只在 Chrome 工具栏申请当前站点，不弹出全局 `tabs`；已经读到网址时再附加去掉端口的单主机模式（`https://主机/*`）。已经授予过的权限不会再次弹窗。
+权限说明：安装期授予侧栏、存储、脚本注入、调试器、活动标签、右键菜单、离屏文档、闹钟、网页导航、无限存储与 `declarativeNetRequestWithHostAccess`，以及上文 58 条工作流主机模式。`<all_urls>`、`http://*/*`、`https://*/*`、`file://*/*` 只留在可选主机权限里。书签、历史、下载、cookie、通知、剪贴板、标签网址（`tabs`）、标签组、用户脚本、本机助手等可选权限，在第一次用到时单独询问。未预授权且读不到当前标签地址时，`addHostAccessRequest({ tabId })` 只在 Chrome 工具栏申请当前站点，不弹出全局 `tabs`；运行环境不支持 `addHostAccessRequest` 时，才退回申请可选的全局 `tabs` 权限。已经读到网址时再附加去掉端口的单主机模式（`https://主机/*`）。已经授予过的权限不会再次弹窗。
 
 本地免密钥 Mock 服务可随时独立启动：
 
@@ -287,7 +287,7 @@ python3 extension/tools/mock_llm.py
 
 侧栏是常规交互的编排中心（显式开启的外部委派与远程定时采集等高级能力可由 `sw.js` 后台调度），日常 `sw.js` 负责开栏与右键选区。常规对话的模型与工具在 side panel 里跑，本机能力走 Native Host，没有独立后端；密钥和对话在本机。
 
-主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。侧栏生产循环传入 `maxTurns: 0`（不设轮次上限）；未传入时库默认最多 12 轮，委派任务默认最多 12 步。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回。生产侧栏的上下文裁剪走打包内核的折叠预算微压缩与可见窗口裁剪（`extension/sidepanel/agent-loop.js` → `extension/vendor/agent-loop-mini.mjs`）；`extension/lib/agent/context.js` 另保留独立的 `safeSessionCut` 辅助。构建：`npm run bundle:agent-loop`。
+主循环走 npm `@mage-ai-lab/agent-loop/mini`（`createMiniAssembledLoop`），Chrome 工具仍由本扩展 host 执行：`prepare → model → tools`，不另起进程、没有 Node daemon。侧栏生产循环显式传入 `maxTurns: 0`（不设轮次上限）；`createKernelAgentLoop` 省略该参数时经 `resolveMaxTurns` 回退为 12 轮，底层 `@mage-ai-lab/agent-loop/mini` 库本身默认 8 轮，委派任务默认最多 12 步。发给模型前会修补残缺的 `tool_calls`，并结合 **Tool Guardian** 治理长工具返回。生产侧栏的上下文裁剪走打包内核的折叠预算微压缩与可见窗口裁剪（`extension/sidepanel/agent-loop.js` → `extension/vendor/agent-loop-mini.mjs`）；`extension/lib/agent/context.js` 另保留独立的 `safeSessionCut` 辅助。构建：`npm run bundle:agent-loop`。
 
 #### 上下文治理与长输出拦截（Tool Output Guardian）
 
@@ -349,8 +349,9 @@ flowchart LR
   end
 
   subgraph agent [Agent]
-    Loop[loop.js]
-    Ctx[context.js]
+    Loop[loop-kernel.js]
+    Mini[vendor/agent-loop-mini.mjs]
+    Ctx[context.js repairMessages / safeSessionCut]
     Tools[tools.js]
     Guardian[tool-guardian.js]
     ArtStore[artifact-store.js]
@@ -384,8 +385,9 @@ flowchart LR
   App --> Loop
   App --> Pack
   App --> persist
+  Loop --> Mini
   Loop --> Ctx
-  Loop --> Tools
+  Mini --> Tools
   Loop --> Guardian
   Guardian --> ArtStore
   Tools --> ArtStore
@@ -405,7 +407,7 @@ flowchart LR
 |---|---|---|
 | 入口 | `sidepanel/app.js` | UI、会话、设置、编排 Agent |
 | 后台 | `sw.js` | 开侧栏、右键选区 |
-| Agent | `loop` / `context` / `tools` / `tool-guardian` / `artifact-store` / `skills` | `prepare → model → tools`，长工具结果拦截归档与 Agentic 召回 |
+| Agent | `loop-kernel.js` + `vendor/agent-loop-mini.mjs`（生产主循环）；`context.js`（`repairMessages` 与独立 `safeSessionCut` 辅助，非生产主循环）/ `tools` / `tool-guardian` / `artifact-store` / `skills` | `prepare → model → tools`，长工具结果拦截归档与 Agentic 召回 |
 | 读页 | `page-pack` `extract` `pdf-text` | 抽正文 / PDF |
 | 模型 | `openai` | 聊天 |
 | 磁盘 | `library` `skill-folder` `sessions` `idb-kv` | 文稿夹、Skill 目录、对话、大缓存 |
@@ -416,7 +418,8 @@ flowchart LR
 ```mermaid
 flowchart TB
   subgraph chat [对话]
-    In[用户输入 / 快捷问题 / 斜杠 skill] --> Prep[context.packForModel]
+    In[用户输入 / 快捷问题 / 斜杠 skill] --> Kernel[loop-kernel.js / agent-loop-mini.mjs]
+    Kernel --> Prep[repairMessages + 内核折叠预算微压缩]
     Prep --> Model[streamTurn]
     Model -->|tool_calls| Tools[createAgentTools]
     Tools --> Model
