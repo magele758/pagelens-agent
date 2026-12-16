@@ -266,7 +266,7 @@ globalThis.chrome = {
   permissions: {
     contains: async () => allowed,
     request: async (query) => {
-      assert.deepEqual(query, { origins: ["http://127.0.0.1:3425/*"] });
+      assert.deepEqual(query, { origins: ["http://127.0.0.1/*"] });
       allowed = true;
       return true;
     },

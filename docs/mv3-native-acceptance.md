@@ -22,7 +22,7 @@
 | MV3 Service Worker、消息路由、`chrome.storage.local` 同步与最小权限基线 | 已自动覆盖（未改写原始 `extension/`） | 版本升级 / 扩展重载后异常恢复复查 |
 | 原生侧栏单窗口活动标签识别、切换刷新、清除后切标签自动重挂载 | 已自动覆盖（临时副本仅向 `host_permissions` 提升已声明可选域内的回环 `http://127.0.0.1/*`） | 真实 Chrome 窗口工具栏点击开关、快捷键 `Alt+L`、窗口缩放 |
 | 独立专注模式（`?mode=tab`）页面选择器、冲突条与跨窗口上下文/会话隔离 | 已自动覆盖（含跨窗口 `window-mail` 投递） | 多显示器/全屏空间下的窗口焦点行为 |
-| Chrome 可选权限弹窗，以及方案 A 的 57 条工作流预授权、带端口申请、`activeTab` 零弹窗注入、Relay 跨行业共享 | 无头浏览器无法点击原生权限弹窗。自动化覆盖回环临时副本（只追加 `http://127.0.0.1/*`）与权限/中继单测，不代替实机授权框 | **必须人工验收（第 1 节与第 6 节）** |
+| Chrome 可选权限弹窗，以及方案 A 的 57 条工作流预授权、带端口申请、`activeTab` 零弹窗注入、Relay 跨行业共享 | 无头浏览器无法点击原生权限弹窗。自动化覆盖回环临时副本（只追加 `http://127.0.0.1/*`）与权限/中继单测，不代替实机授权框 | **必须人工验收（第 1 节与第 4 节）** |
 | 原生 `chrome.sidePanel` 工具栏图标开关与网页右键菜单 | `chrome.sidePanel.open()` 已在隔离浏览器验证；浏览器原生右键菜单与工具栏图标无法由 DOM 驱动 | **必须人工验收（第 2 节）** |
 | 系统目录/文件选择器（Obsidian 文稿目录、Skill 目录及重授权） | 仅单测覆盖（OS 原生目录选择对话框无法由 Playwright 控制） | **必须人工验收（第 3 节）** |
 | Native Messaging Host（`com.pagelens.host`）与本机命令权限 | 仅协议/Mock 单测覆盖 | **必须人工验收（第 4 节）** |
@@ -52,15 +52,14 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
   - 全新测试 Profile 刚加载 `extension/`，尚未授予任何可选权限。
   - 本地启动任意只读测试页（例如 `http://127.0.0.1:<port>` 本地静态页，或普通只读文档页）。
 - **操作步骤**：
-  1. 在 `chrome://extensions` 打开 PageLens 详情页，确认安装期站点访问与 `extension/lib/workflow-host-permissions.js` 的 57 条一致（核心工作流 32 域 + TikTok 精细 6 域 + Amazon 19 域），未默认授予 `<all_urls>`、`tabs`、`http://127.0.0.1/*` 或 `http://localhost/*`；`declarativeNetRequestWithHostAccess` 在安装期权限中，不在可选权限中。
-  2. 打开本地测试页，打开原生侧栏，观察未授权站点时顶部上下文状态（不弹出无端全站授权请求，且不泄漏未授权页正文）。
-  3. 触发需要站点访问权限的交互操作（或点击工具栏扩展权限请求 / 侧栏内「需要授权」确认卡的「授权」按钮），在 Chrome 原生权限弹窗中先点「拒绝」，确认界面给出明确中文提示且不会死循环重复弹窗。
-  4. 再次显式触发授权并在 Chrome 原生弹窗点击「允许」；如涉及跨标签操作或复用专注标签页，按提示授予 `tabs` 可选权限。
-  5. 回到 `chrome://extensions` 详情页撤销该站点访问权限（切换为「点击时」或移除该站点），回到侧栏验证已生效的权限缓存自动失效并提示重新授权，再重新授予恢复访问。
+  1. 在 `chrome://extensions` 打开 PageLens 详情页，确认安装期站点访问与 `extension/lib/workflow-host-permissions.js` 的 57 条一致（核心工作流 32 域 + TikTok 精细 6 域 + Amazon 19 域），未默认授予 `<all_urls>`、`tabs`、`http://127.0.0.1/*` 或 `http://localhost/*`；`declarativeNetRequestWithHostAccess` 在安装期权限中，不在可选权限中。任选一条已预授权的公开只读页打开侧栏读取标题，确认不再弹出该主机的站点授权框。
+  2. **带端口地址与跨源重定向**：打开带非默认端口的本地页或内网 HTTPS 页（如 `http://127.0.0.1:8811/`、`https://10.2.31.12:21006/`），观察未授权时侧栏不弹出无端全站授权请求；触发需要站点访问权限的交互操作（或点击工具栏扩展权限请求 / 侧栏「需要授权」卡），确认 Chrome 原生弹窗来源已剥离端口（`http://127.0.0.1/*` 或 `https://10.2.31.12/*`）。先点「拒绝」确认中文提示清晰且不死循环；网页采集发生跨源重定向时，确认注入前再次检查落地源权限（无头缺权返 `missing_permission`、交互拒绝返 `permission_denied`）。
+  3. **活动标签 `activeTab` 零弹窗与站点授权复用**：在未预授权、且未授予 `tabs` 权限的活动标签上，先点击工具栏图标授予本轮 `activeTab`，再从侧栏读取该页，确认直接成功且不重复弹出站点授权框；切到非活动标签，或在已授 `tabs` 但站点被扣留时，确认绝不试注入而返回授权引导或 `PAGE_ACCESS_DENIED`。再次显式触发授权并点击「允许」，验证同源标签复用授权；涉及跨标签操作或复用专注标签页时按提示授予 `tabs` 可选权限。
+  4. 回到 `chrome://extensions` 详情页撤销该站点访问权限（切换为「点击时」或移除该站点），回到侧栏验证已生效的权限缓存自动失效并提示重新授权，再重新授予恢复访问。
 - **预期结果**：
-  - 未授权前不静默越权读取标签 URL/正文；拒绝后失败提示清晰可读、不阻塞主界面。
-  - 授予单站点权限后，该站点同源标签可立即复用授权读取标题与正文，无需反复弹窗；授予 `tabs` 后，独立专注标签页（`?mode=tab`）再次触发打开可复用已有标签。
-  - 在 Chrome 设置撤销权限后，PageLens 监听 `chrome.permissions.onRemoved` 立即清理缓存并优雅降级，重新授权后恢复正常。
+  - 工作流 57 域在安装后即可读，通用网页、自定义模型与本机回环仍按需授权；未授权前不静默越权读取标签 URL/正文，拒绝后提示清晰可读。
+  - 权限弹窗与 `permissions.request` 的 origin 均不含端口（IPv6 使用方括号主机）；可证明的活动标签 `activeTab` 注入不再重复弹窗，扣留站点不会被误注入。
+  - 授予单站点权限后，该站点同源标签可立即复用授权；在 Chrome 设置撤销权限后，PageLens 监听 `chrome.permissions.onRemoved` 立即清理缓存并优雅降级，重新授权后恢复正常。
 - **安全红线**：
   - 验收单站点权限时禁止授予 `<all_urls>` 替代按需授权验证；禁止在已登录真实商家后台或社交账号的标签页执行写操作测试。
 
@@ -106,7 +105,7 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
 
 ### 4. Native Messaging Host（`com.pagelens.host`）连接与本机命令权限弹窗
 
-- **关联实现**：`extension/lib/native-host.js`、`extension/sidepanel/native-host-ui.js`、`extension/sidepanel/agent-gateway-panel.js`、`native/install-native-host.mjs`
+- **关联实现**：`extension/lib/native-host.js`、`extension/sidepanel/native-host-ui.js`、`extension/sidepanel/agent-gateway-panel.js`、`native/install-native-host.mjs`、`extension/lib/relay/leader-proxy.js`、`extension/lib/relay/client.js`、`native/relay-daemon.mjs`
 - **前置条件**：
   - 从扩展管理页或设置页 `#btn-native-copy-id` 获取当前测试 Profile 下的真实 `extensionId`。
 - **操作步骤**：
@@ -114,9 +113,10 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
   2. **安装与连通验收**：在仓库根目录执行 `node native/install-native-host.mjs --extension-id <test-extension-id>`（注意确认不会覆盖主力 Profile 生产扩展 ID，验收后可恢复），到 `chrome://extensions` 重载扩展。
   3. 再次点击 `#btn-native-test` 并允许 `nativeMessaging` 权限，确认返回 Host 连通状态与延迟（`ping` 成功）。
   4. **本机命令授权边界**：确认 `#native-shell` 开关与 `#hitl-mode`（`balanced` / `strict`）联动生效；触发只读本机诊断命令（如 `echo pagelens-native-ok`）时，在 `strict` 或非免确认模式下必须弹出特权确认框（`#hitl-modal`），点击「拒绝」必须中止执行且不调用 Host。
+  5. **Relay 跨行业共享边界（测试租户）**：在同一测试租户/账号下保持 `tenantId`、`userId`、`identify` 不变，仅切换「Bot 所属行业」使 `/api/identity` 返回的 `edition` 变化（如 `0-6` 与 `0-88`，客户端继续发送 `x-industry-code`），确认配对、代发与 Relay Token 签发保持连通且不报 `403 proxy_scope_mismatch`；若切换为不同 `tenantId`、`userId` 或 `identify`，确认代发立即拒绝并返回 `proxy_scope_mismatch`。
 - **预期结果**：
   - 未安装或 `allowed_origins` 不匹配时展示可操作安装提示；安装并授权后 `com.pagelens.host` `ping` 正常联通。
-  - 特权命令确认框拒绝即中止，绝不绕过人工审批执行命令。
+  - 特权命令确认框拒绝即中止，绝不绕过人工审批执行命令；跨行业仅改变 `edition` 时中继不断，跨租户/跨用户/跨身份类型仍然严格隔离。
 - **安全红线**：
   - 验收本机命令仅允许无副作用只读命令（如 `echo`、`pwd`），严禁执行删除、修改系统配置或访问真实凭据目录的命令；若修改过本机 Native Host 清单的 `allowed_origins`，验收后请恢复原配置。
 
@@ -140,40 +140,13 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
 
 ---
 
-### 6. 方案 A 预授权、端口剥离、activeTab 与 Relay 跨行业
-
-- **关联实现**：`extension/lib/workflow-host-permissions.js`、`extension/manifest.json`、`extension/lib/optional-permissions.js`、`extension/lib/chrome.js`、`extension/flows/web-collector/runtime.js`、`extension/lib/relay/leader-proxy.js`、`extension/lib/relay/client.js`、`native/relay-daemon.mjs`
-- **前置条件**：
-  - 使用独立测试 Profile 加载当前 `extension/`（方案 A 清单：57 条安装期 `host_permissions`）。
-  - 准备只读本地页 `http://127.0.0.1:<非 80 端口>/`。不要用真实商家账号做写操作。
-  - Relay 抽查需要同一测试租户下可切换行业的账号；客户端继续发送 `x-industry-code`。
-- **操作步骤**：
-  1. **57 条安装期预授权。** 在扩展详情页核对站点访问列表与注册表一致，且不含 `<all_urls>`、带端口模式、`*.amazon.*` 这类 TLD 通配。任选一条已预授权的公开只读页（不要登录、不要提交），打开侧栏读取标题，确认不再弹出该主机的站点授权框。
-  2. **带端口地址。** 打开带非默认端口的本地页或内网 HTTPS 页（例如 `http://127.0.0.1:8811/`、`https://10.2.31.12:21006/`）。触发尚未持有的站点授权时，Chrome 弹窗中的来源必须是去掉端口后的模式（`http://127.0.0.1/*` 或 `https://10.2.31.12/*`）。网页采集若被重定向到另一 origin，注入前必须再次申请落地来源；无头缺权应失败为 `missing_permission`，交互拒绝应失败为 `permission_denied`。
-  3. **activeTab 零弹窗。** 在未预授权、且尚未授予持久主机权限的活动标签上，先点击工具栏图标授予本轮 `activeTab`，再从侧栏读取该页。读取应直接成功，且不再弹出站点授权。切到非活动标签，或在已授予全局 `tabs` 但该站仍被扣留时，不得试注入，应走授权申请或 `PAGE_ACCESS_DENIED`。
-  4. **Relay 跨行业。** 保持 `tenantId`、`userId`、`identify` 不变，只在「Bot 所属行业」切换行业，使身份接口返回的 `edition` 变化（例如 `0-6` 与 `0-88`）。配对、代发与 Relay Token 签发应继续成功，不得出现 `403 proxy_scope_mismatch`。再改 `tenantId`、`userId` 或 `identify` 任一字段，代发必须拒绝并返回 `proxy_scope_mismatch`。
-- **预期结果**：
-  - 工作流 57 域在安装后即可读，通用网页、自定义模型与本机回环仍按需授权。
-  - 权限弹窗与 `permissions.request` 的 origin 均不含端口；IPv6 使用方括号主机。
-  - 可证明的活动标签 `activeTab` 注入不再重复弹窗；扣留站点不会被误注入。
-  - 跨行业只改变 `edition` 时中继不断；跨租户、跨用户或跨身份类型仍然隔离。
-- **安全红线**：
-  - 抽查预授权域时只读公开页。禁止在已登录的商家后台、社交账号或生产网关上执行写操作。
-  - Relay 只用测试租户。不得用生产用户身份验证跨账号拒绝。
-
----
-
 ## 验收签收记录模板
 
 | 验收项 | 执行人 | Chrome 版本 & OS | 结果（PASS / FAIL / N/A） | 备注 / 缺陷单 |
 | --- | --- | --- | --- | --- |
 | 自动化 `npm run test:e2e:mv3`（含 `report.json`） | | | | |
-| 1. 可选权限弹窗（`tabs` / 单站点授予、撤销与恢复） | | | | |
+| 1. 可选权限弹窗（57 条预授权 / 剥端口 / `activeTab` / 撤销与恢复） | | | | |
 | 2. 原生 `chrome.sidePanel`、工具栏图标与网页右键菜单 | | | | |
 | 3. 系统目录选择器（`#btn-library-pick` / `#btn-skills-pick` / 重授权） | | | | |
-| 4. Native Messaging Host（`com.pagelens.host`）与命令审批 | | | | |
+| 4. Native Messaging Host（`com.pagelens.host`）、命令审批与 Relay 跨行业共享 | | | | |
 | 5. 官方登录弹窗、停机恢复条与风控人工介入边界 | | | | |
-| 6a. 57 条安装期 `host_permissions` 与 DNR 安装权限 | | | | |
-| 6b. 带端口内网/本机地址的权限申请已剥离端口 | | | | |
-| 6c. 活动标签 `activeTab` 零弹窗注入 | | | | |
-| 6d. 跨行业切换不触发 Relay `proxy_scope_mismatch` | | | | |
