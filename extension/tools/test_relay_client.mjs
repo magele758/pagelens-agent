@@ -2658,6 +2658,96 @@ test("relay flow execution rejects mid-flight edition shift via verifiedScope an
   assert.equal(asyncOfflineBlocked.errorCode, "identity_changed");
   assert.equal(executorCalls, 1, "edition change during async offline read must block admission");
 
+  // Online admission also re-checks live identity AFTER async commit/cap write before starting executor.
+  let onlineDisconnectScope = SCOPE_INDUSTRY_6;
+  const disconnectStorage = {
+    async get(key) { return offlineStorage.get(key); },
+    async set(key, value) {
+      await offlineStorage.set(key, value);
+      if (String(key).includes("cap")) {
+        onlineDisconnectScope = null;
+      }
+    },
+    async remove(key) { return offlineStorage.remove(key); },
+  };
+  const disconnectPoller = createFlowTaskPoller({
+    storage: disconnectStorage,
+    fetchImpl: async () => assert.fail("must not direct-fetch"),
+    runtime: { id: EXT_ID, getManifest: () => ({ version: "0.12.19" }), getURL: () => "" },
+    executors: {
+      "web-page-collector": async () => {
+        executorCalls += 1;
+        return { ok: true };
+      },
+    },
+  });
+  const onlineDisconnected = await disconnectPoller.executeDispatchedTask(
+    { taskId: "t-online-disconnect-race", flowId: "web-page-collector", leaseToken: "lease-online-disc", capabilityKind: "flow", params: {} },
+    {
+      relayClient: {
+        async fetchUpstreamOperation(op) {
+          if (op === "resolve") {
+            return {
+              status: 200,
+              verifiedScope: SCOPE_INDUSTRY_6,
+              body: {
+                ok: true,
+                serverTime: new Date().toISOString(),
+                flows: [{
+                  flow_id: "web-page-collector",
+                  decision: "allow",
+                  unchanged: false,
+                  release: signed.envelope,
+                  params_cap: { maxChars: 120 },
+                  offline_policy: "cache_ttl",
+                  ttl_sec: 600,
+                }],
+              },
+            };
+          }
+          return {
+            status: 200,
+            verifiedScope: SCOPE_INDUSTRY_6,
+            body: { ok: true, serverTime: new Date().toISOString(), payload: signed.payload, release: signed.envelope },
+          };
+        },
+      },
+      relayScope: SCOPE_INDUSTRY_6,
+      getRelayScope: () => onlineDisconnectScope,
+      relayBaseUrl: GATEWAY,
+      reportViaRelay: true,
+    },
+  );
+  assert.equal(onlineDisconnected.status, "failed");
+  assert.equal(onlineDisconnected.errorCode, "identity_unavailable");
+  assert.equal(executorCalls, 1, "disconnect during async online commit must block executor start");
+
+  // exactEdition: true prevents forwarding a stale-edition lease report under a different active edition.
+  let reportForwarded = 0;
+  const exactMismatch = await executeLeaderProxyFetch(
+    {
+      requestId: "exact-edition-report",
+      baseUrl: GATEWAY,
+      method: "POST",
+      path: "/api/pagelens/flows/tasks/task-1/report",
+      scope: SCOPE_INDUSTRY_6,
+      exactEdition: true,
+      body: { leaseToken: "old-06-lease", status: "succeeded" },
+    },
+    {
+      allowedBaseUrl: GATEWAY,
+      getIdentity: async () => SCOPE_INDUSTRY_88,
+      fetchImpl: async () => {
+        reportForwarded += 1;
+        return jsonResponse({ ok: true });
+      },
+    },
+  );
+  assert.equal(exactMismatch.ok, false);
+  assert.equal(exactMismatch.status, 403);
+  assert.equal(exactMismatch.code, "proxy_scope_mismatch");
+  assert.equal(reportForwarded, 0);
+
   // Leader proxy also rejects mid-POST edition switches on the same request.
   let checks = 0;
   const midSwitch = await executeLeaderProxyFetch(

@@ -874,6 +874,30 @@ export function createFlowTaskPoller(deps = {}) {
         errorMessage: prepared?.message || prepared?.reason || "Ed25519 验签未通过",
       }, reportViaRelay);
     }
+    if ((reportViaRelay || activeRelay) && typeof opts.getRelayScope === "function") {
+      const liveNow = formatRelayScopeIdentity(opts.getRelayScope());
+      if (!liveNow) {
+        return finishTaskReport(config, task, {
+          status: "failed",
+          errorCode: "identity_unavailable",
+          errorMessage: "本机中继身份已断开，已中止任务执行。",
+        }, reportViaRelay);
+      }
+      const verified = prepared.verifiedIdentity;
+      if (
+        !verified ||
+        verified.tenantId !== liveNow.tenantId ||
+        verified.userId !== liveNow.userId ||
+        verified.identify !== liveNow.identify ||
+        verified.edition !== liveNow.edition
+      ) {
+        return finishTaskReport(config, task, {
+          status: "failed",
+          errorCode: "identity_changed",
+          errorMessage: "本机中继身份或行业版本已变更，已中止任务执行。",
+        }, reportViaRelay);
+      }
+    }
     const executor = resolveFlowExecutor(task.flowId);
     if (typeof executor !== "function") {
       return finishTaskReport(config, task, {

@@ -938,7 +938,8 @@ class RelayDaemon {
     let state = this.scopes.get(key);
     if (!state) {
       state = {
-        scope: binding.scope, tokenScope: null, editionEpoch: 0, baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
+        scope: binding.scope, tokenScope: null, editionEpoch: 0, staleVaultPending: false,
+        baseUrl: binding.baseUrl, vault: scopeVaultName(key), members: new Set(),
         mode: "waiting", nextMint: 0, nextStream: 0, cancelled: new Map(),
       };
       this.scopes.set(key, state);
@@ -953,8 +954,36 @@ class RelayDaemon {
     return state.scope;
   }
 
+  clearStaleToken(state, targetScope = state.scope) {
+    const tokenMismatch = Boolean(state.token && state.tokenScope && targetScope && state.tokenScope.edition !== targetScope.edition);
+    if (!tokenMismatch && !state.staleVaultPending) return false;
+    if (tokenMismatch) {
+      state.stream?.abort();
+      state.stream = null;
+      state.nextStream = 0;
+      state.token = null;
+      state.tokenScope = null;
+      state.expiresAt = 0;
+    }
+    if (!state.token) {
+      try {
+        this.store.writeVault(state.vault, {
+          scope: targetScope,
+          baseUrl: state.baseUrl,
+          relayToken: null,
+          expiresAt: 0,
+        });
+        state.staleVaultPending = false;
+      } catch {
+        state.staleVaultPending = true;
+      }
+    }
+    return tokenMismatch;
+  }
+
   applyScopeEdition(state, nextScope) {
     if (!nextScope || state.scope.edition === nextScope.edition) return false;
+    this.clearStaleToken(state, nextScope);
     state.scope = nextScope;
     state.editionEpoch += 1;
     for (const session of state.members) {
@@ -1054,29 +1083,16 @@ class RelayDaemon {
     // rotate out of the stale token (in memory and on disk) so STATUS_UPDATE, SSE, vault, and upstream follow the new edition.
     if (state.token && state.tokenScope && state.leader?.verifiedScope &&
         state.leader.verifiedScope.edition !== state.tokenScope.edition) {
-      state.stream?.abort();
-      state.stream = null;
-      state.nextStream = 0;
-      state.token = null;
-      state.tokenScope = null;
-      state.expiresAt = 0;
+      this.clearStaleToken(state, state.leader.verifiedScope);
       state.editionEpoch += 1;
-      try {
-        this.store.writeVault(state.vault, {
-          scope: state.leader.verifiedScope,
-          baseUrl: state.baseUrl,
-          relayToken: null,
-          expiresAt: 0,
-        });
-      } catch {
-        // Proceed with in-memory rotation even if vault cleanup fails transiently.
-      }
       if (state.mode === "relay_token") {
         state.nextMint = 0;
         state.mode = "waiting";
       } else {
         state.nextMint = Math.max(state.nextMint, this.now() + 60_000);
       }
+    } else if (state.staleVaultPending && !state.token) {
+      this.clearStaleToken(state, state.scope);
     }
     const modeChanged = state.mode !== previousMode;
     const nextScope = this.activeScopeOf(state);
@@ -1144,6 +1160,7 @@ class RelayDaemon {
           !Number.isFinite(expiresAt) || expiresAt <= this.now()) throw fail("mint_unavailable");
       leader.verifiedScope = claimedScope;
       this.store.writeVault(state.vault, { scope: claimedScope, baseUrl: state.baseUrl, relayToken, expiresAt });
+      state.staleVaultPending = false;
       state.token = relayToken;
       state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
@@ -1174,6 +1191,7 @@ class RelayDaemon {
     const now = this.now();
     for (const state of this.scopes.values()) {
       if (state.mode === "revoked") continue;
+      if (state.staleVaultPending && !state.token) this.clearStaleToken(state, state.scope);
       if (state.token && state.expiresAt <= now) {
         state.stream?.abort();
         state.token = null;
@@ -1295,12 +1313,14 @@ class RelayDaemon {
     }
   }
 
-  async upstream(state, operation, body, taskId) {
+  async upstream(state, operation, body, taskId, { expectedEdition = null } = {}) {
     const revoked = () => ({ status: 403, body: { ok: false, code: "relay_revoked" } });
+    const leaseMismatch = () => ({ status: 403, body: { ok: false, code: "invalid_task_lease" } });
     if (state.mode === "revoked") return revoked();
     const token = state.token;
     if (state.mode === "relay_token" && token) {
       const tokenScope = state.tokenScope ?? state.scope;
+      if (expectedEdition && tokenScope?.edition !== expectedEdition) return leaseMismatch();
       const route = operation === "report" ? RELAY_ROUTES.report(taskId) : RELAY_ROUTES[operation];
       const response = await this.directRequest(state, route, token, body);
       if (state.mode === "revoked") return revoked();
@@ -1315,17 +1335,28 @@ class RelayDaemon {
     }
     const route = operation === "poll" ? FLOW_TASK_ROUTES.poll
       : operation === "report" ? FLOW_TASK_ROUTES.report(taskId) : `/api/pagelens/flows/${operation}`;
-    const request = { method: "POST", path: route, body: { ...body, relayMode: "loopback" } };
+    const request = {
+      method: "POST",
+      path: route,
+      body: { ...body, relayMode: "loopback" },
+      ...(expectedEdition ? { exactEdition: true, scope: { ...state.scope, edition: expectedEdition } } : {}),
+    };
     const first = state.leader;
     if (first) {
-      const response = await this.proxyRequest(state, first, request);
+      if (expectedEdition && first.verifiedScope?.edition && first.verifiedScope.edition !== expectedEdition) {
+        return leaseMismatch();
+      }
+      const response = await this.proxyRequest(state, first, request, { expectedEdition });
       if (state.mode === "revoked") return revoked();
       if (response && !authRejected(response.status, response.body)) return response;
       if (response && first.scopeState === state) {
         this.attachScope(first, first.pairBinding ? state : null, false);
       }
       if (state.leader && state.leader !== first) {
-        const retried = await this.proxyRequest(state, state.leader, request);
+        if (expectedEdition && state.leader.verifiedScope?.edition && state.leader.verifiedScope.edition !== expectedEdition) {
+          return leaseMismatch();
+        }
+        const retried = await this.proxyRequest(state, state.leader, request, { expectedEdition });
         if (state.mode === "revoked") return revoked();
         if (retried) return retried;
       }
@@ -1359,19 +1390,31 @@ class RelayDaemon {
     }
   }
 
-  async proxyRequest(state, leader, request) {
+  async proxyRequest(state, leader, request, { expectedEdition = null } = {}) {
     if (!leader.loggedIn || leader.scopeState !== state) return null;
+    if (expectedEdition && leader.verifiedScope?.edition && leader.verifiedScope.edition !== expectedEdition) {
+      return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
+    }
     const reply = await this.requestPeer(leader, state, MSG.UPSTREAM_FETCH, MSG.UPSTREAM_RESPONSE, request);
     if (!reply || leader.scopeState !== state || !leader.loggedIn) return null;
     const verified = normalizeScope(reply.verifiedScope);
     if (!verified || scopeKey(verified) !== scopeKey(state.scope)) {
       return { status: 403, body: { ok: false, code: "proxy_scope_mismatch" } };
     }
+    if (expectedEdition && verified.edition !== expectedEdition) {
+      return { status: 403, body: { ok: false, code: "invalid_task_lease" } };
+    }
     leader.verifiedScope = verified;
     this.syncActiveScope(state);
     const status = Number(reply.status);
     if (!Number.isInteger(status) || status < 200 || status > 599) return null;
-    return { status, body: object(reply.body), retryAfter: text(reply.retryAfter) || null, verifiedScope: verified };
+    return {
+      status,
+      body: object(reply.body),
+      retryAfter: text(reply.retryAfter) || null,
+      verifiedScope: verified,
+      epochAfterSync: state.editionEpoch,
+    };
   }
 
   pollBody(session, state) {
@@ -1416,8 +1459,22 @@ class RelayDaemon {
     const pollEdition = state.scope.edition;
     const response = await this.upstream(state, "poll", pollBody);
     const responseEdition = response.verifiedScope?.edition || pollEdition;
-    if (session.scopeState !== state || session.generation !== generation || state.editionEpoch !== pollEpoch ||
-        responseEdition !== state.scope.edition || this.shutdown.signal.aborted) return;
+    const expectedEpoch = response.epochAfterSync ?? pollEpoch;
+    if (session.scopeState !== state || session.generation !== generation || this.shutdown.signal.aborted) return;
+    const stalePoll = state.editionEpoch !== expectedEpoch || responseEdition !== state.scope.edition;
+    if (stalePoll) {
+      // If a task was claimed on the current edition right across an ABA epoch shift, release it cleanly instead of orphaning it.
+      const staleResult = scopedResult(response.body);
+      const staleTask = object(staleResult.task ?? staleResult.assignment ?? staleResult.tasks?.[0]);
+      const staleTaskId = text(staleTask.taskId ?? staleTask.task_id ?? staleTask.id);
+      const staleLease = text(staleTask.leaseToken ?? staleTask.lease_token, 512);
+      if (staleTaskId && staleLease && responseEdition === state.scope.edition && state.mode !== "revoked") {
+        await this.upstream(state, "report", {
+          deviceId: session.deviceId, leaseToken: staleLease, status: "failed", errorCode: "device_unavailable",
+        }, staleTaskId, { expectedEdition: responseEdition });
+      }
+      return;
+    }
     const result = scopedResult(response.body);
     const proxy = state.mode !== "relay_token";
     const delay = Number(result.nextPollAfterMs ?? result.next_poll_after_ms);
@@ -1503,14 +1560,26 @@ class RelayDaemon {
     }
     const { status, result } = body;
     if (status !== "succeeded" && status !== "failed") throw fail("invalid_task_status");
+    const reportEpoch = state.editionEpoch;
+    const expectedEdition = lease.edition || state.scope?.edition || null;
     const response = await this.upstream(state, "report", {
       deviceId: session.deviceId, leaseToken: lease.leaseToken, status, result: boundedResult(result),
       errorCode: text(body.errorCode, 64) || null,
       errorMessage: text(body.errorMessage, 1000) || null,
       deviceName: session.device.deviceName, accountSlot: session.device.accountSlot,
       extensionId: session.extensionId, shellVersion: session.device.shellVersion, browserVendor: session.device.browserVendor,
-    }, taskId);
+    }, taskId, { expectedEdition });
     if (session.scopeState !== state || session.generation !== generation) return;
+    if (state.editionEpoch !== reportEpoch || (expectedEdition && state.scope?.edition && state.scope.edition !== expectedEdition)) {
+      if (text(message.requestId)) {
+        this.send(session, MSG.UPSTREAM_RESPONSE, {
+          requestId: message.requestId,
+          status: 403,
+          body: { ok: false, code: "invalid_task_lease" },
+        });
+      }
+      return;
+    }
     if (session.lease === lease && (response.status === 404 || response.status === 409 ||
         (response.status < 300 && response.body.ok !== false && scopedResult(response.body).ok !== false))) {
       session.lease = null;

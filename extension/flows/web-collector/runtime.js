@@ -528,8 +528,14 @@ export function extractPageSnapshot(spec) {
     }
   }
   const maxTimeOrigin = Number(spec?.maxDocumentTimeOrigin);
-  if (Number.isFinite(maxTimeOrigin) && typeof performance?.timeOrigin === "number" && performance.timeOrigin > maxTimeOrigin) {
-    return { documentReloaded: true, finalUrl, title: "", data: "", truncated: false };
+  if (Number.isFinite(maxTimeOrigin)) {
+    const pagePerfNow = typeof performance?.now === "function" ? performance.now() : Number.NaN;
+    const docWallCreated = Number.isFinite(pagePerfNow)
+      ? Date.now() - pagePerfNow
+      : (typeof performance?.timeOrigin === "number" ? performance.timeOrigin : Number.NaN);
+    if (Number.isFinite(docWallCreated) && docWallCreated > maxTimeOrigin) {
+      return { documentReloaded: true, finalUrl, title: "", data: "", truncated: false };
+    }
   }
   const mode = spec && spec.extractMode;
   const maxChars = Math.max(0, Number(spec && spec.maxChars) || 0);

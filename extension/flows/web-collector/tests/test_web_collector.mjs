@@ -596,6 +596,49 @@ test("fails closed when live tab URL disappears, navigates during async grant, o
     }
   }
 
+  // Forward system clock step: even when performance.timeOrigin lags behind maxDocumentTimeOrigin,
+  // Date.now() - performance.now() still detects a freshly reloaded document before touching DOM.
+  {
+    const dom = new JSDOM("<!doctype html><title>Secret</title><body><p>reloaded</p></body>", { url: PUBLIC });
+    const prev = {
+      document: globalThis.document,
+      location: globalThis.location,
+      dateNow: Date.now,
+      perfDesc: Object.getOwnPropertyDescriptor(globalThis, "performance"),
+    };
+    let domRead = false;
+    globalThis.document = new Proxy(dom.window.document, {
+      get() {
+        domRead = true;
+        throw new Error("DOM must not be read after clock-stepped reload");
+      },
+    });
+    globalThis.location = dom.window.location;
+    Date.now = () => 2_000_050;
+    Object.defineProperty(globalThis, "performance", {
+      configurable: true,
+      value: { timeOrigin: 1_500_000, now: () => 5 },
+    });
+    try {
+      const res = extractPageSnapshot({
+        extractMode: "text",
+        maxChars: 100,
+        expectedOrigin: "https://example.com",
+        expectedUrl: PUBLIC,
+        maxDocumentTimeOrigin: 2_000_000,
+      });
+      assert.equal(res.documentReloaded, true);
+      assert.equal(domRead, false);
+      assert.equal(res.data, "");
+    } finally {
+      Date.now = prev.dateNow;
+      if (prev.perfDesc) Object.defineProperty(globalThis, "performance", prev.perfDesc);
+      globalThis.document = prev.document;
+      globalThis.location = prev.location;
+      dom.window.close();
+    }
+  }
+
   // 6) Interactive mode without permissions.contains fails closed even when request() would return true.
   const noContains = collectorDeps(t);
   let opened = 0;

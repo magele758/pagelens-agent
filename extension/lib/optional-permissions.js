@@ -325,7 +325,7 @@ export function installPermissionPromptListener(chromeRef = globalThis.chrome, d
     if (!doc?.body || doc.visibilityState === "hidden") return undefined;
     const runtimeId = chromeRef.runtime?.id;
     if (sender?.id && runtimeId && sender.id !== runtimeId) return undefined;
-    if (!isAllowedPermissionQuery(msg.query)) {
+    if (!isAllowedPermissionQuery(msg.query) || typeof chromeRef?.permissions?.request !== "function") {
       sendResponse({ granted: false });
       return undefined;
     }

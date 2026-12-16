@@ -559,7 +559,7 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
   }
 
   const beforeScope = before.verifiedScope;
-  if (req.scope != null && !scopesEqual(beforeScope, req.scope)) {
+  if (req.scope != null && (!scopesEqual(beforeScope, req.scope) || (req.exactEdition === true && beforeScope.edition !== req.scope.edition))) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
@@ -601,7 +601,7 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
 
   const afterScope = after.verifiedScope;
   if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
-      (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+      (req.scope != null && (!scopesEqual(afterScope, req.scope) || (req.exactEdition === true && afterScope.edition !== req.scope.edition)))) {
     return {
       ...(requestId ? { requestId } : {}),
       ok: false,
@@ -717,7 +717,7 @@ export async function executeLeaderMintRelayToken(request, deps = {}) {
 
   const afterScope = after.verifiedScope;
   if (!scopesEqual(beforeScope, afterScope) || beforeScope.edition !== afterScope.edition ||
-      (req.scope != null && !scopesEqual(afterScope, req.scope))) {
+      (req.scope != null && (!scopesEqual(afterScope, req.scope) || (req.exactEdition === true && afterScope.edition !== req.scope.edition)))) {
     return {
       ok: false,
       requestId,

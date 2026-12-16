@@ -1421,7 +1421,26 @@ test("edition rotation proactively closes old SSE stream, cancels old leases, re
   assert.equal(lateReply.status, 403);
   assert.equal(lateReply.body.code, "invalid_task_lease");
 
-  // 3) Restart daemon before a new token is minted: vault MUST NOT resurrect the old 0-6 token.
+  // 3) Transient disk failure during vault clear sets staleVaultPending and retries cleanly on tick().
+  const state = [...local.daemon.scopes.values()][0];
+  const origWriteVault = local.daemon.store.writeVault.bind(local.daemon.store);
+  let failOnce = true;
+  local.daemon.store.writeVault = (name, value) => {
+    if (failOnce) {
+      failOnce = false;
+      throw new Error("transient disk error");
+    }
+    return origWriteVault(name, value);
+  };
+  state.token = tokenA;
+  state.tokenScope = editionA;
+  local.daemon.clearStaleToken(state, editionB);
+  assert.equal(state.staleVaultPending, true);
+  local.daemon.tick();
+  assert.equal(state.staleVaultPending, false);
+  local.daemon.store.writeVault = origWriteVault;
+
+  // 4) Restart daemon before a new token is minted: vault MUST NOT resurrect the old 0-6 token.
   await local.daemon.close();
   const restarted = await startDaemon(local.directory);
   const restoredFollower = await connectBrowser(t, restarted, { ...credential, authSeq: follower.welcome.authSeq });
