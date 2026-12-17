@@ -314,7 +314,11 @@ try {
       serviceCommandFn(program, args, required, timeoutMs) {
         tightCalls.push({ args, timeoutMs });
         if (tightCalls.length === 1) {
-          mockedNow += 1975; // leaves exactly 25ms before 2000ms deadline
+          mockedNow += 1960; // leaves 40ms for bootout
+          return true;
+        }
+        if (tightCalls.length === 2) {
+          mockedNow += 25; // leaves 15ms for post-bootout print
           return true;
         }
         mockedNow += timeoutMs;
@@ -329,7 +333,29 @@ try {
     }
     assert(tightTimedOut, "stop enforces strict sub-100ms remaining deadline");
     const tightBootout = tightCalls.find((call) => call.args[0] === "bootout");
-    assert(tightBootout && tightBootout.timeoutMs === 25, "bootout caps timeout to exact 25ms remaining: " + tightBootout?.timeoutMs);
+    const postPrint = tightCalls[2];
+    assert(tightBootout && tightBootout.timeoutMs === 40, "bootout caps timeout to exact 40ms remaining: " + tightBootout?.timeoutMs);
+    assert(postPrint && postPrint.args[0] === "print" && postPrint.timeoutMs === 15, "post-bootout print caps timeout to exact 15ms remaining: " + postPrint?.timeoutMs);
+
+    // Sub-1ms fractional remaining budget must fail immediately without rounding up to 1ms.
+    const fracCalls = [];
+    mockedNow = 20000;
+    const fracService = launchAgent([process.execPath, "relay-daemon.mjs"], {
+      privateDir: lazyPrivateDir,
+      serviceCommandFn(program, args, required, timeoutMs) {
+        fracCalls.push({ args, timeoutMs });
+        mockedNow += 1999.75; // leaves 0.25ms
+        return true;
+      },
+    });
+    let fracTimedOut = false;
+    try {
+      fracService.stop();
+    } catch (error) {
+      fracTimedOut = /Timed out waiting/.test(error.message);
+    }
+    assert(fracTimedOut, "stop rejects fractional sub-1ms remaining budget without calling bootout");
+    assert(fracCalls.length === 1, "bootout must not run when less than 1ms remains");
   } finally {
     if (performanceNowDescriptor) Object.defineProperty(performance, "now", performanceNowDescriptor);
     else delete performance.now;

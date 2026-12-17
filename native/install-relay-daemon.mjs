@@ -118,14 +118,14 @@ export function ensureSecurePrivateDirAndStderrLog(privateDir) {
 export function waitForLaunchAgentUnload(launchctl, target, deadline = performance.now() + 2000) {
   while (true) {
     const remaining = deadline - performance.now();
-    if (remaining <= 0) break;
-    const probeTimeoutMs = Math.min(2000, Math.max(1, Math.floor(remaining)));
+    const probeTimeoutMs = Math.min(2000, Math.floor(remaining));
+    if (probeTimeoutMs < 1) break;
     const loaded = launchctl(["print", target], false, probeTimeoutMs);
     if (performance.now() >= deadline) break;
     if (!loaded) return;
-    const sleepRemaining = deadline - performance.now();
-    if (sleepRemaining <= 0) break;
-    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, Math.floor(sleepRemaining)));
+    const sleepMs = Math.min(50, Math.floor(deadline - performance.now()));
+    if (sleepMs < 1) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs);
   }
   throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
 }
@@ -139,22 +139,20 @@ export function launchAgent(command, { privateDir, serviceCommandFn = serviceCom
   const loaded = () => launchctl(["print", target], false);
   const stop = () => {
     const deadline = performance.now() + 2000;
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) {
+    const probeTimeoutMs = Math.min(2000, Math.floor(deadline - performance.now()));
+    if (probeTimeoutMs < 1) {
       throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
     }
-    const probeTimeoutMs = Math.min(2000, Math.max(1, Math.floor(remaining)));
     if (!launchctl(["print", target], false, probeTimeoutMs)) {
       if (performance.now() >= deadline) {
         throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
       }
       return;
     }
-    const bootoutRemaining = deadline - performance.now();
-    if (bootoutRemaining <= 0) {
+    const bootoutTimeoutMs = Math.min(2000, Math.floor(deadline - performance.now()));
+    if (bootoutTimeoutMs < 1) {
       throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
     }
-    const bootoutTimeoutMs = Math.min(2000, Math.max(1, Math.floor(bootoutRemaining)));
     launchctl(["bootout", target], true, bootoutTimeoutMs);
     if (performance.now() >= deadline) {
       throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);

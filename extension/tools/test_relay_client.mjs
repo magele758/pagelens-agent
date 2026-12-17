@@ -8221,3 +8221,77 @@ test("R3r4 P1: pair() preserves active bootstrap generation while awaiting it so
     await client.disconnect({ keepEnabled: false }).catch(() => {});
   }
 });
+
+test("R3r5 P1: setEnabled(false) while pair() awaits in-flight bootstrap cancels pairing and keeps relay disabled", async () => {
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  let pairFetchCalls = 0;
+  let nativeEnteredResolve;
+  const nativeEntered = new Promise((resolve) => { nativeEnteredResolve = resolve; });
+  let releaseNative;
+
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-disable-during-boot-01");
+  await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    nativeSend: async () => {
+      nativeEnteredResolve();
+      await new Promise((resolve) => { releaseNative = resolve; });
+      return { ok: false, op: "relay.bootstrap", error: "daemon failed to start" };
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/health")) {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId: "plr_host_disable_test" });
+      }
+      if (String(url).endsWith("/v1/pair")) {
+        pairFetchCalls += 1;
+        return jsonResponse({
+          ok: true,
+          port: 47821,
+          relayId: "plr_host_disable_test",
+          deviceId: "pl-must-not-pair-01",
+          browserToken: "must-not-save-token",
+          authSeq: 1,
+        });
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => createMockWebSocket(),
+  });
+
+  try {
+    const connectPromise = client.connect();
+    await nativeEntered;
+
+    const pairPromise = client.pair({ code: "DISB1234" });
+    await flushMicrotasks();
+
+    // Disable relay completely while pair() is waiting for the in-flight bootstrap.
+    const disabledSnap = await client.setEnabled(false);
+    assert.equal(disabledSnap.enabled, false);
+    assert.equal(disabledSnap.state, "disabled");
+
+    // Release bootstrap with a non-revocation error; pair() must cancel and NOT call /v1/pair.
+    releaseNative();
+    const [connectRes, pairRes] = await Promise.all([connectPromise, pairPromise]);
+    assert.equal(connectRes.ok, false);
+    assert.equal(pairRes.ok, false);
+    assert.equal(pairRes.code, "cancelled");
+    assert.equal(pairFetchCalls, 0, "pair() must NOT call /v1/pair after intervening setEnabled(false)");
+
+    const saved = await loadRelayConfig(storage);
+    assert.equal(saved.enabled, false);
+    assert.equal(saved.browserToken, "");
+    const snap = await client.getStatus();
+    assert.equal(snap.enabled, false);
+    assert.equal(snap.state, "disabled");
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});

@@ -2190,6 +2190,7 @@ export function createRelayClient(deps = {}) {
     }
     pairingInFlight = true;
     clearReconnectTimer();
+    const entryGen = socketGeneration;
     let revokedDuringCheck = false;
     try {
       // Wait for any already-started native bootstrap or queued socket revocation BEFORE
@@ -2203,7 +2204,7 @@ export function createRelayClient(deps = {}) {
         revokedDuringCheck = true;
         return { ok: false, code: "device_revoked" };
       }
-      if (unregisterPromise || stopPromise) return { ok: false, code: "cancelled" };
+      if (socketGeneration !== entryGen || unregisterPromise || stopPromise) return { ok: false, code: "cancelled" };
       if (socket || connecting) {
         closeConnection(1000, "pairing", "relay_pairing", "正在配对本机中继");
         syncPollerAggregation();
