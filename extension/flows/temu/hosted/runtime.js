@@ -5,7 +5,7 @@ import { readHostedCampaigns, fillCampaignFromSnapshot } from "./campaigns/runti
 import { rankHostedCandidates } from "./selection.js";
 import { createHostedTabBudget } from "./tab-budget.js";
 import { demoMarket, readDemoProduct } from "./demo.js";
-import { NATIVE_HOST_NAME } from "../../../lib/native-host.js";
+import { retainNativeKeepalive } from "../../../lib/native-host.js";
 import { loadSettings, isModelReady } from "../../../lib/storage.js";
 import { dailyStateKey } from "../../daily-operations/history.js";
 import { handleDailyMessage } from "../../daily-operations/runtime.js";
@@ -77,7 +77,7 @@ async function execute(config, { forceDaily, resetDemo, windowId, previousLogin,
     pendingWrites = written.catch(() => {});
     return written;
   };
-  let port;
+  let keepalive;
   try {
     await save();
     if (!config.approved) throw new Error("请确认本机图片和商品资料可用于模型分析及目标店铺。");
@@ -105,9 +105,7 @@ async function execute(config, { forceDaily, resetDemo, windowId, previousLogin,
     if (!resolvePodVisionModel(settings)) throw new Error(podVisionSetupMessage);
     const root = await hostedFs("ensureDir", { path: config.root });
     config = { ...config, root: root.path };
-    port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-    port.onDisconnect.addListener(() => { void chrome.runtime.lastError; });
-    port.postMessage({ op: "ping" });
+    keepalive = retainNativeKeepalive("temu_hosted");
     const demo = config.dataSource === "demo";
     const market = demo ? demoMarket : hostedMarket();
     state.status = await runHostedRound({
@@ -154,7 +152,7 @@ async function execute(config, { forceDaily, resetDemo, windowId, previousLogin,
     }
     if (error.retryAt) state.retryAt = error.retryAt;
   } finally {
-    if (port) port.disconnect();
+    keepalive?.release();
     state.finishedAt = Date.now();
     await save();
     await schedule(state);
@@ -291,14 +289,12 @@ async function handleCommand(msg) {
       root: entry.root, folder: entry.folder, status, error, tabId: row.temu?.tabId, url: row.temu?.url
     } } });
     async function refill() {
-      let port;
+      let keepalive;
       try {
         await publish("running");
         await verifyHostedSessions(config, {signal: controller.signal}, ["temu"]);
         const settings = await loadSettings();
-        port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-        port.onDisconnect.addListener(() => { void chrome.runtime.lastError; });
-        port.postMessage({ op: "ping" });
+        keepalive = retainNativeKeepalive("temu_hosted");
         await listHostedProducts(entry.root, [row], {config, settings, signal: controller.signal, slots: 1,
           withBrowserSlot, platform: "temu", save: () => publish("running")});
         controller.signal.throwIfAborted();
@@ -313,7 +309,7 @@ async function handleCommand(msg) {
       } catch (error) {
         await publish(controller.signal.aborted ? "stopped" : "failed", error.message);
       } finally {
-        if (port) port.disconnect();
+        keepalive?.release();
         current = undefined;
         const latest = await read([hostedConfigKey, hostedStateKey]);
         if (latest[hostedConfigKey]?.enabled && !await chrome.alarms.get(hostedAlarm)) await schedule(latest[hostedStateKey]);
@@ -374,14 +370,12 @@ async function handleCommand(msg) {
       return saved;
     };
     const retry = async () => {
-      let port;
+      let keepalive;
       try {
         await save();
         state.shops = { ...state.shops, ...await verifyHostedSessions(config,
           { signal: controller.signal, previous: previousLogin }, work.map(job => job.platform)) };
-        port = chrome.runtime.connectNative(NATIVE_HOST_NAME);
-        port.onDisconnect.addListener(() => { void chrome.runtime.lastError; });
-        port.postMessage({ op: "ping" });
+        keepalive = retainNativeKeepalive("temu_hosted");
         const results = await runHostedPlatforms(work, ({ rows, platform }, slots) =>
           listHostedProducts(state.output, rows, { config, settings, signal: controller.signal, save, platform, slots }));
         const error = results.find(result => result.status === "rejected");
@@ -397,7 +391,7 @@ async function handleCommand(msg) {
           state.resume = { platform: msg.platform, ...(targeted && { folder:msg.folder, runId:msg.runId }) };
         }
       } finally {
-        if (port) port.disconnect();
+        keepalive?.release();
         state.finishedAt = Date.now();
         await save();
         await schedule(state);
