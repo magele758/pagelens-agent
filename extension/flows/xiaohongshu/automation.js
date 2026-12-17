@@ -185,6 +185,11 @@ export async function runXhsCollectAutomation(job, deps = {}) {
       qualifiedNotes: result.qualifiedNotes ?? 0,
       summary: result.summary || {},
       ...(result.aiAnalysis?.status ? { aiStatus: result.aiAnalysis.status } : {}),
+      ...(result.aiAnalysis && typeof result.aiAnalysis === "object" && !Array.isArray(result.aiAnalysis) ? {
+        aiErrorCode: result.aiAnalysis.errorCode || null,
+        aiFailedBatches: result.aiAnalysis.failedBatches ?? 0,
+        aiTotalBatches: result.aiAnalysis.totalBatches ?? 0,
+      } : {}),
       crmUpload: result.crmUpload || null,
       riskSignal: result.riskSignal || null,
       warnings: result.warnings || [],

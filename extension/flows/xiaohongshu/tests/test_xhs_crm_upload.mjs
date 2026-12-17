@@ -1273,6 +1273,559 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.deepEqual(urls, [`https://gw.example/node${CRM_IMPORT_PATH}`]);
     assert.equal(result.identity, null);
   });
+
+  test("maps nested data.code -702 to auth_required and preserves requestId", async () => {
+    const wrapped = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse(
+        { code: 0, data: { code: -702, message: "登录失效" } },
+        200,
+        { "X-Request-Id": "req-nested-702" },
+      ),
+    });
+    assert.equal(wrapped.ok, false);
+    assert.equal(wrapped.code, "auth_required");
+    assert.equal(wrapped.status, 200);
+    assert.equal(wrapped.requestId, "req-nested-702");
+    assert.equal(wrapped.crmUrl, "https://gw.example/node/ai-agent-web/crm");
+    assert.match(wrapped.message, /登录已失效/);
+    assert.match(wrapped.message, /req-nested-702/);
+    assert.equal(wrapped.syncedIndices?.length || 0, 0);
+
+    const bare = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ data: { code: -702 } }, 200),
+    });
+    assert.equal(bare.ok, false);
+    assert.equal(bare.code, "auth_required");
+    assert.equal(bare.status, 200);
+    assert.match(bare.message, /登录已失效/);
+    assert.equal(Object.hasOwn(bare, "requestId"), false);
+    assert.equal(bare.syncedIndices?.length || 0, 0);
+
+    const bodyId = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ data: { code: -702 }, requestId: "body-nested-702" }, 200),
+    });
+    assert.equal(bodyId.ok, false);
+    assert.equal(bodyId.code, "auth_required");
+    assert.equal(bodyId.requestId, "body-nested-702");
+    assert.match(bodyId.message, /登录已失效/);
+    assert.match(bodyId.message, /body-nested-702/);
+    assert.equal(bodyId.syncedIndices?.length || 0, 0);
+  });
+
+  test("rejects HTTP 200 error envelopes as server_error while keeping { ok: false } as http_error", async () => {
+    const serverErrorCases = [
+      {
+        label: "top-level negative code",
+        body: { code: -500, message: "数据库异常" },
+        headers: { "X-Request-Id": "req-neg-500" },
+        expectedMessage: "数据库异常",
+        expectedRequestId: "req-neg-500",
+      },
+      {
+        label: "nested negative code",
+        body: { data: { code: -500, message: "内部错误" } },
+        expectedMessage: "内部错误",
+      },
+      {
+        label: "top-level success: false",
+        body: { success: false, message: "批次被拒绝" },
+        expectedMessage: "批次被拒绝",
+      },
+      {
+        label: "nested success: false",
+        body: { data: { success: false, message: "子层拒绝" } },
+        expectedMessage: "子层拒绝",
+      },
+      {
+        label: "nested ok: false",
+        body: { data: { ok: false, message: "嵌套失败" } },
+        expectedMessage: "嵌套失败",
+      },
+      {
+        label: "top-level error field",
+        body: { error: "upstream_failed" },
+        expectedMessage: "upstream_failed",
+      },
+    ];
+
+    for (const tc of serverErrorCases) {
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "https://gw.example/node",
+        requestPermission: () => true,
+        fetchImpl: async () => jsonResponse(tc.body, 200, tc.headers),
+      });
+      assert.equal(result.ok, false, tc.label);
+      assert.equal(result.code, "server_error", tc.label);
+      assert.equal(result.status, 200, tc.label);
+      assert.equal(result.message.includes(tc.expectedMessage), true, `${tc.label}: ${result.message}`);
+      assert.equal(result.syncedIndices?.length || 0, 0, tc.label);
+      if (tc.expectedRequestId) {
+        assert.equal(result.requestId, tc.expectedRequestId, tc.label);
+        assert.equal(result.message.includes(tc.expectedRequestId), true, tc.label);
+      }
+    }
+
+    const okFalse = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ ok: false, message: "显式拒绝" }, 200),
+    });
+    assert.equal(okFalse.ok, false);
+    assert.equal(okFalse.code, "http_error");
+    assert.equal(okFalse.message, "显式拒绝");
+    assert.equal(okFalse.syncedIndices?.length || 0, 0);
+  });
+
+  test("rejects HTTP 200 envelopes with nested data.error as server_error even when ok: true and items are present", async () => {
+    const nestedErrorCases = [
+      {
+        label: "nested string data.error",
+        body: { data: { error: "quota_exceeded" } },
+        expectedMessage: "quota_exceeded",
+      },
+      {
+        label: "nested object data.error.message",
+        body: { data: { error: { message: "bad_crm_batch" } } },
+        expectedMessage: "bad_crm_batch",
+      },
+      {
+        label: "ok: true with nested string data.error and fake items",
+        body: {
+          ok: true,
+          data: {
+            error: "quota_exceeded",
+            created: 1,
+            items: [{ index: 0, userId: "u1", crmLeadId: "crm-fake", action: "created" }],
+          },
+        },
+        headers: { "X-Request-Id": "req-nested-data-error" },
+        expectedMessage: "quota_exceeded",
+        expectedRequestId: "req-nested-data-error",
+      },
+      {
+        label: "ok: true with nested object data.error.message and fake items",
+        body: {
+          ok: true,
+          data: {
+            error: { message: "bad_crm_batch" },
+            created: 1,
+            items: [{ index: 0, userId: "u1", crmLeadId: "crm-fake", action: "created" }],
+          },
+        },
+        expectedMessage: "bad_crm_batch",
+      },
+    ];
+
+    for (const tc of nestedErrorCases) {
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "https://gw.example/node",
+        requestPermission: () => true,
+        fetchImpl: async () => jsonResponse(tc.body, 200, tc.headers),
+      });
+      assert.equal(result.ok, false, tc.label);
+      assert.equal(result.code, "server_error", tc.label);
+      assert.equal(result.status, 200, tc.label);
+      assert.equal(result.message.includes(tc.expectedMessage), true, `${tc.label}: ${result.message}`);
+      assert.equal(result.syncedIndices?.length || 0, 0, tc.label);
+      if (tc.expectedRequestId) {
+        assert.equal(result.requestId, tc.expectedRequestId, tc.label);
+        assert.equal(result.message.includes(tc.expectedRequestId), true, tc.label);
+      } else {
+        assert.equal(Object.hasOwn(result, "requestId"), false, tc.label);
+      }
+    }
+  });
+
+  test("returns timeout when CRM import exceeds timeoutMs and aborted when caller signal fires first", async () => {
+    let observedSignal = null;
+    const timedOut = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 20,
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => {
+        observedSignal = init.signal;
+        return new Promise((_resolve, reject) => {
+          const onAbort = () => reject(init.signal.reason || new DOMException("Aborted", "AbortError"));
+          if (init.signal.aborted) onAbort();
+          else init.signal.addEventListener("abort", onAbort, { once: true });
+        });
+      },
+    });
+    assert.ok(observedSignal instanceof AbortSignal);
+    assert.equal(observedSignal.aborted, true);
+    assert.equal(timedOut.ok, false);
+    assert.equal(timedOut.code, "timeout");
+    assert.match(timedOut.message, /超时/);
+    assert.equal(timedOut.baseUrl, "http://127.0.0.1:8811");
+    assert.equal(timedOut.crmUrl, "http://127.0.0.1:8811/ai-agent-web/crm");
+
+    const controller = new AbortController();
+    let started;
+    const inFlight = new Promise(resolve => { started = resolve; });
+    const abortPromise = uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 500,
+      signal: controller.signal,
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+        const onAbort = () => reject(init.signal.reason || new DOMException("Aborted", "AbortError"));
+        init.signal.addEventListener("abort", onAbort, { once: true });
+        started();
+      }),
+    });
+    await inFlight;
+    controller.abort(new DOMException("Cancelled by user", "AbortError"));
+    const abortedResult = await abortPromise;
+    assert.equal(abortedResult.ok, false);
+    assert.equal(abortedResult.code, "aborted");
+  });
+
+  test("returns timeout on TimeoutError rejection, body-read timeout, and fallback timer path", async () => {
+    const directTimeoutError = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      requestPermission: () => true,
+      fetchImpl: async () => { throw new DOMException("The operation timed out", "TimeoutError"); },
+    });
+    assert.equal(directTimeoutError.ok, false);
+    assert.equal(directTimeoutError.code, "timeout");
+    assert.match(directTimeoutError.message, /超时/);
+
+    const bodyTimeout = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 20,
+      requestPermission: () => true,
+      fetchImpl: async (_url, init) => ({
+        ok: true,
+        status: 200,
+        text() {
+          return new Promise((_resolve, reject) => {
+            const onAbort = () => reject(init.signal.reason || new DOMException("Aborted", "AbortError"));
+            if (init.signal.aborted) onAbort();
+            else init.signal.addEventListener("abort", onAbort, { once: true });
+          });
+        },
+      }),
+    });
+    assert.equal(bodyTimeout.ok, false);
+    assert.equal(bodyTimeout.code, "timeout");
+    assert.match(bodyTimeout.message, /超时/);
+
+    const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+    Object.defineProperty(AbortSignal, "timeout", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const fallbackTimeout = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "http://127.0.0.1:8811",
+        timeoutMs: 20,
+        requestPermission: () => true,
+        fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+          const onAbort = () => reject(init.signal.reason || new DOMException("Aborted", "AbortError"));
+          if (init.signal.aborted) onAbort();
+          else init.signal.addEventListener("abort", onAbort, { once: true });
+        }),
+      });
+      assert.equal(fallbackTimeout.ok, false);
+      assert.equal(fallbackTimeout.code, "timeout");
+      assert.match(fallbackTimeout.message, /超时/);
+
+      const fallbackController = new AbortController();
+      let started;
+      const inFlight = new Promise(resolve => { started = resolve; });
+      const fallbackAbortPromise = uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "http://127.0.0.1:8811",
+        timeoutMs: 500,
+        signal: fallbackController.signal,
+        requestPermission: () => true,
+        fetchImpl: async (_url, init) => new Promise((_resolve, reject) => {
+          init.signal.addEventListener("abort", () => reject(init.signal.reason || new DOMException("Aborted", "AbortError")), { once: true });
+          started();
+        }),
+      });
+      await inFlight;
+      fallbackController.abort();
+      const fallbackAborted = await fallbackAbortPromise;
+      assert.equal(fallbackAborted.ok, false);
+      assert.equal(fallbackAborted.code, "aborted");
+    } finally {
+      if (descriptor) Object.defineProperty(AbortSignal, "timeout", descriptor);
+    }
+  });
+
+  test("times out stalled response bodies even when .text() or .json() ignores init.signal and leaves zero pending timers", async (t) => {
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const activeTimers = new Set();
+    let scheduledCount = 0;
+    let clearedCount = 0;
+    t.mock.method(globalThis, "setTimeout", (fn, delay, ...args) => {
+      scheduledCount += 1;
+      const id = realSetTimeout(fn, delay, ...args);
+      activeTimers.add(id);
+      return id;
+    });
+    t.mock.method(globalThis, "clearTimeout", (id) => {
+      if (activeTimers.delete(id)) clearedCount += 1;
+      return realClearTimeout(id);
+    });
+    t.after(() => {
+      for (const id of activeTimers) realClearTimeout(id);
+      activeTimers.clear();
+    });
+
+    const stalledText = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 20,
+      requestPermission: () => true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text: () => new Promise(() => {}),
+      }),
+    });
+    assert.equal(stalledText.ok, false);
+    assert.equal(stalledText.code, "timeout");
+    assert.match(stalledText.message, /超时/);
+    assert.ok(scheduledCount >= 1);
+    assert.ok(clearedCount >= scheduledCount);
+    assert.equal(activeTimers.size, 0);
+
+    const beforeJsonScheduled = scheduledCount;
+    const stalledJson = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 20,
+      requestPermission: () => true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        json: () => new Promise(() => {}),
+      }),
+    });
+    assert.equal(stalledJson.ok, false);
+    assert.equal(stalledJson.code, "timeout");
+    assert.match(stalledJson.message, /超时/);
+    assert.ok(scheduledCount > beforeJsonScheduled);
+    assert.ok(clearedCount >= scheduledCount);
+    assert.equal(activeTimers.size, 0);
+  });
+
+  test("aborts a stalled response body immediately when external AbortController fires and leaves zero pending timers", async (t) => {
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const activeTimers = new Set();
+    let scheduledCount = 0;
+    let clearedCount = 0;
+    t.mock.method(globalThis, "setTimeout", (fn, delay, ...args) => {
+      scheduledCount += 1;
+      const id = realSetTimeout(fn, delay, ...args);
+      activeTimers.add(id);
+      return id;
+    });
+    t.mock.method(globalThis, "clearTimeout", (id) => {
+      if (activeTimers.delete(id)) clearedCount += 1;
+      return realClearTimeout(id);
+    });
+    t.after(() => {
+      for (const id of activeTimers) realClearTimeout(id);
+      activeTimers.clear();
+    });
+
+    const controller = new AbortController();
+    let started;
+    const bodyReading = new Promise(resolve => { started = resolve; });
+    const uploadPromise = uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 5_000,
+      signal: controller.signal,
+      requestPermission: () => true,
+      fetchImpl: async () => ({
+        ok: true,
+        status: 200,
+        text() {
+          started();
+          return new Promise(() => {});
+        },
+      }),
+    });
+    await bodyReading;
+    controller.abort(new DOMException("Cancelled by caller", "AbortError"));
+    const result = await uploadPromise;
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "aborted");
+    assert.ok(scheduledCount >= 1);
+    assert.ok(clearedCount >= scheduledCount);
+    assert.equal(activeTimers.size, 0);
+  });
+
+  test("clears deadline timers on successful CRM import leaving zero pending timers", async (t) => {
+    const realSetTimeout = globalThis.setTimeout;
+    const realClearTimeout = globalThis.clearTimeout;
+    const activeTimers = new Set();
+    let scheduledCount = 0;
+    let clearedCount = 0;
+    t.mock.method(globalThis, "setTimeout", (fn, delay, ...args) => {
+      scheduledCount += 1;
+      const id = realSetTimeout(fn, delay, ...args);
+      activeTimers.add(id);
+      return id;
+    });
+    t.mock.method(globalThis, "clearTimeout", (id) => {
+      if (activeTimers.delete(id)) clearedCount += 1;
+      return realClearTimeout(id);
+    });
+    t.after(() => {
+      for (const id of activeTimers) realClearTimeout(id);
+      activeTimers.clear();
+    });
+
+    const controller = new AbortController();
+    const result = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://127.0.0.1:8811",
+      timeoutMs: 30_000,
+      signal: controller.signal,
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({
+        batchId: "b-zero-timers",
+        created: 1,
+        updated: 0,
+        skipped: 0,
+        items: [{ index: 0, userId: "u1", crmLeadId: "crm-zero-timers", action: "created" }],
+      }),
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.batchId, "b-zero-timers");
+    assert.deepEqual(result.syncedIndices, [0]);
+    assert.ok(scheduledCount >= 1);
+    assert.ok(clearedCount >= scheduledCount);
+    assert.equal(activeTimers.size, 0);
+  });
+
+  test("forwards caller signal to fetchGatewayIdentity and aborts in-flight identity check before CRM import", async () => {
+    const scenarios = [
+      {
+        label: "resolveIdentity: true",
+        options: {
+          report: report([lead("u1", { tier: "high" })]),
+          baseUrl: "https://gw.example/node",
+          resolveIdentity: true,
+          requestPermission: () => true,
+        },
+      },
+      {
+        label: "expectedIdentity bound mode",
+        options: {
+          report: report([lead("u1", { tier: "high", aiAnalyzed: true, aiQualified: true })]),
+          flowReleaseStatus: { enabled: true, baseUrl: "https://gw.example/node", industryCode: "6" },
+          expectedIdentity: { tenantId: "org", userId: "42", identify: "1", edition: "0-6" },
+          autoUploadTier: "high",
+          requireAiQualified: true,
+          requestPermission: () => true,
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const controller = new AbortController();
+      const abortReason = new DOMException("Cancelled during identity lookup", "AbortError");
+      const calls = [];
+      let identitySignal = null;
+      let identityAbortFired = false;
+      let identityStarted;
+      const identityInFlight = new Promise(resolve => { identityStarted = resolve; });
+
+      const uploadPromise = uploadXhsLeadsToCrm({
+        ...scenario.options,
+        signal: controller.signal,
+        fetchImpl: async (url, init) => {
+          calls.push(url);
+          if (url.endsWith("/api/identity")) {
+            identitySignal = init.signal;
+            return new Promise((_resolve, reject) => {
+              const onAbort = () => {
+                identityAbortFired = true;
+                reject(init.signal.reason || new DOMException("Aborted", "AbortError"));
+              };
+              init.signal.addEventListener("abort", onAbort, { once: true });
+              identityStarted();
+            });
+          }
+          throw new Error(`should not call ${url} after identity abort`);
+        },
+      });
+
+      await identityInFlight;
+      assert.ok(identitySignal instanceof AbortSignal, scenario.label);
+      assert.equal(identitySignal.aborted, false, scenario.label);
+
+      controller.abort(abortReason);
+      assert.equal(identitySignal.aborted, true, scenario.label);
+      assert.equal(identitySignal.reason, abortReason, scenario.label);
+      assert.equal(identityAbortFired, true, scenario.label);
+
+      const result = await uploadPromise;
+      assert.equal(result.ok, false, scenario.label);
+      assert.equal(result.code, "aborted", scenario.label);
+      assert.deepEqual(calls, ["https://gw.example/node/api/identity"], scenario.label);
+    }
+
+    const descriptor = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+    Object.defineProperty(AbortSignal, "timeout", {
+      value: undefined,
+      configurable: true,
+      writable: true,
+    });
+    try {
+      const controller = new AbortController();
+      let identitySignal = null;
+      const calls = [];
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "https://gw.example/node",
+        resolveIdentity: true,
+        signal: controller.signal,
+        requestPermission: () => true,
+        fetchImpl: async (url, init) => {
+          calls.push(url);
+          if (url.endsWith("/api/identity")) {
+            identitySignal = init.signal;
+            controller.abort();
+            throw new DOMException("Aborted", "AbortError");
+          }
+          throw new Error("should not call CRM import");
+        },
+      });
+      assert.equal(identitySignal, controller.signal);
+      assert.equal(result.ok, false);
+      assert.equal(result.code, "aborted");
+      assert.deepEqual(calls, ["https://gw.example/node/api/identity"]);
+    } finally {
+      if (descriptor) Object.defineProperty(AbortSignal, "timeout", descriptor);
+    }
+  });
 });
 
 describe("parseCategoryTags", () => {

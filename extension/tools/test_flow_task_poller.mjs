@@ -1916,3 +1916,333 @@ test("XHS direct and relay dispatch share a verified, capped, read-only backgrou
   assert.equal(created.length, 4);
   assert.deepEqual(removed, [71, 72, 73], "leave the redirected tab alone");
 });
+
+test("direct XHS poll injects flowReleaseStatus and confirmCrmWrite validates write entitlement and config drift", async () => {
+  const flowId = "xhs-lead-discovery";
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0",
+    scope: "acme:9001:1:0",
+  };
+  const baseConfig = {
+    ...SAVED,
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-xhs-device",
+    accountSlot: "slot-xhs",
+    industryCode: "88",
+  };
+  const payload = { limits: { maxNotes: 4 } };
+  const paramsCap = { maxNotes: 2 };
+  const prepareCalls = [];
+  let nextPrepared = {
+    allowed: true,
+    mode: "remote",
+    payload,
+    paramsCap,
+    verifiedIdentity,
+    degradedOffline: false,
+  };
+  let executorRan = 0;
+
+  const h = await createHarness({
+    packagedDefaults: { ...PACKAGED, locked: false },
+    flowReleaseClient: {
+      async prepareFlowExecution(id, options) {
+        prepareCalls.push({ flowId: id, options });
+        return nextPrepared;
+      },
+    },
+    executors: {
+      [flowId]: async (params, execOpts) => {
+        executorRan += 1;
+        assert.deepEqual(params, { keywords: ["AI 工具"] });
+        assert.deepEqual(execOpts.flowReleaseStatus, {
+          enabled: true,
+          baseUrl: baseConfig.baseUrl,
+          deviceId: baseConfig.deviceId,
+          accountSlot: baseConfig.accountSlot,
+          industryCode: baseConfig.industryCode,
+          identity: verifiedIdentity,
+        });
+        assert.equal(typeof execOpts.confirmCrmWrite, "function");
+        assert.equal(prepareCalls.length, 1);
+        assert.equal(prepareCalls[0].flowId, flowId);
+        assertAbortableOptions(prepareCalls[0].options, { requireWrite: false });
+        assert.equal(prepareCalls[0].options.signal, execOpts.signal);
+
+        // Unchanged config + matching scope + online write-entitled preparation => true
+        assert.equal(await execOpts.confirmCrmWrite(), true);
+        assert.equal(prepareCalls.length, 2);
+        assert.equal(prepareCalls[1].flowId, flowId);
+        assertAbortableOptions(prepareCalls[1].options, { requireWrite: true });
+        assert.equal(prepareCalls[1].options.signal, execOpts.signal);
+
+        // Fresh preparation drift/denials => false
+        for (const [label, fresh] of [
+          ["scope changed", {
+            ...nextPrepared,
+            verifiedIdentity: { ...verifiedIdentity, userId: "9002", scope: "acme:9002:1:0" },
+          }],
+          ["verifiedIdentity missing", { ...nextPrepared, verifiedIdentity: undefined }],
+          ["degradedOffline", { ...nextPrepared, degradedOffline: true }],
+          ["allowed false", { ...nextPrepared, allowed: false }],
+          ["non-remote mode", { ...nextPrepared, mode: "local" }],
+        ]) {
+          nextPrepared = fresh;
+          const before = prepareCalls.length;
+          assert.equal(await execOpts.confirmCrmWrite(), false, label);
+          assert.equal(prepareCalls.length, before + 1, label);
+          assert.equal(prepareCalls.at(-1).flowId, flowId, label);
+          assertAbortableOptions(prepareCalls.at(-1).options, { requireWrite: true });
+          assert.equal(prepareCalls.at(-1).options.signal, execOpts.signal, label);
+        }
+
+        // Restore valid write-entitled preparation before testing mid-task config mutations
+        nextPrepared = {
+          allowed: true,
+          mode: "remote",
+          payload,
+          paramsCap,
+          verifiedIdentity,
+          degradedOffline: false,
+        };
+        assert.equal(await execOpts.confirmCrmWrite(), true);
+
+        // Stored config changes mid-task => false before re-calling prepareFlowExecution
+        for (const [label, patch] of [
+          ["industryCode changed", { industryCode: "99" }],
+          ["enabled false", { enabled: false }],
+          ["baseUrl changed", { baseUrl: "https://other-gateway.example" }],
+          ["deviceId changed", { deviceId: "pl-other-device" }],
+          ["accountSlot changed", { accountSlot: "slot-other" }],
+        ]) {
+          await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...baseConfig, ...patch });
+          const before = prepareCalls.length;
+          assert.equal(await execOpts.confirmCrmWrite(), false, label);
+          assert.equal(prepareCalls.length, before, `${label} must short-circuit before prepareFlowExecution`);
+        }
+
+        // Restoring original config restores confirmation
+        await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, baseConfig);
+        assert.equal(await execOpts.confirmCrmWrite(), true);
+        return { ok: true };
+      },
+    },
+    onFetch: (call) => {
+      if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+      return jsonResponse({
+        nextPollAfterMs: 15_000,
+        task: {
+          taskId: "xhs-direct-verified",
+          flowId,
+          leaseToken: "lease-xhs-verified",
+          params: { keywords: ["AI 工具"] },
+        },
+      });
+    },
+  });
+
+  await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, baseConfig);
+  const outcome = await h.poller.poll();
+  assert.deepEqual(outcome, { ok: true, task: "xhs-direct-verified" });
+  assert.equal(executorRan, 1);
+  assert.equal(h.reports().length, 1);
+  assert.equal(h.reports()[0].body.status, "succeeded");
+});
+
+test("direct polling skips flowReleaseStatus and confirmCrmWrite when offline, unverified, or non-XHS", async () => {
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0",
+    scope: "acme:9001:1:0",
+  };
+  const scenarios = [
+    {
+      label: "XHS degradedOffline with verifiedIdentity",
+      flowId: "xhs-lead-discovery",
+      prepared: {
+        allowed: true,
+        mode: "remote",
+        payload: { limits: { maxNotes: 2 } },
+        paramsCap: { maxNotes: 1 },
+        verifiedIdentity,
+        degradedOffline: true,
+      },
+    },
+    {
+      label: "XHS without verifiedIdentity",
+      flowId: "xhs-lead-discovery",
+      prepared: {
+        allowed: true,
+        mode: "remote",
+        payload: { limits: { maxNotes: 2 } },
+        paramsCap: { maxNotes: 1 },
+        degradedOffline: false,
+      },
+    },
+    {
+      label: "non-XHS flow with verifiedIdentity and online",
+      flowId: "web-page-collector",
+      prepared: {
+        allowed: true,
+        mode: "remote",
+        payload: { selector: "h1" },
+        paramsCap: { maxChars: 100 },
+        verifiedIdentity,
+        degradedOffline: false,
+      },
+    },
+  ];
+
+  for (const { label, flowId, prepared } of scenarios) {
+    const seen = [];
+    const h = await createHarness({
+      flowReleaseClient: {
+        async prepareFlowExecution() {
+          return prepared;
+        },
+      },
+      executors: {
+        [flowId]: async (_params, execOpts) => {
+          seen.push(execOpts);
+          return { ok: true };
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+        return jsonResponse({
+          nextPollAfterMs: 15_000,
+          task: {
+            taskId: `task-${flowId}`,
+            flowId,
+            leaseToken: "lease-guardrail",
+            params: {},
+          },
+        });
+      },
+    });
+    await seed(h, { industryCode: "88" });
+    const result = await h.poller.poll();
+    assert.deepEqual(result, { ok: true, task: `task-${flowId}` }, label);
+    assert.equal(seen.length, 1, label);
+    assert.equal(seen[0].flowReleaseStatus, undefined, label);
+    assert.equal(seen[0].confirmCrmWrite, undefined, label);
+    assert.equal(Object.hasOwn(seen[0], "flowReleaseStatus"), false, label);
+    assert.equal(Object.hasOwn(seen[0], "confirmCrmWrite"), false, label);
+    assertAbortableOptions(seen[0], {
+      headless: true,
+      paramsCap: prepared.paramsCap,
+      remotePayload: prepared.payload,
+    });
+    assert.equal(h.reports().length, 1, label);
+    assert.equal(h.reports()[0].body.status, "succeeded", label);
+  }
+});
+
+test("relay dispatch never injects flowReleaseStatus or confirmCrmWrite for XHS even with verified identity", async () => {
+  const flowId = "xhs-lead-discovery";
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0",
+    scope: "acme:9001:1:0",
+  };
+  const prepared = {
+    allowed: true,
+    mode: "remote",
+    payload: { limits: { maxNotes: 3 } },
+    paramsCap: { maxNotes: 1 },
+    verifiedIdentity,
+    degradedOffline: false,
+  };
+  const task = {
+    taskId: "xhs-relay-verified",
+    flowId,
+    capabilityKind: "flow",
+    leaseToken: "lease-xhs-relay",
+    params: { keywords: ["AI 工具"] },
+  };
+  const makeRelayClient = () => ({
+    isActiveAndConnected: () => true,
+    isAggregating: () => true,
+    async fetchUpstreamOperation() {
+      throw new Error("injected flowReleaseClient handles prepareFlowExecution");
+    },
+  });
+
+  const modes = [
+    {
+      label: "active attached relay with reportViaRelay: true",
+      attachRelay: true,
+      dispatchOpts: () => ({
+        reportViaRelay: true,
+        relayScope: verifiedIdentity,
+        relayBaseUrl: GATEWAY,
+        getRelayScope: () => verifiedIdentity,
+      }),
+    },
+    {
+      label: "reportViaRelay: true without attached relay",
+      attachRelay: false,
+      dispatchOpts: () => ({
+        reportViaRelay: true,
+        getRelayScope: () => verifiedIdentity,
+      }),
+    },
+    {
+      label: "active relayClient option even when reportViaRelay: false",
+      attachRelay: false,
+      dispatchOpts: () => ({
+        reportViaRelay: false,
+        relayClient: makeRelayClient(),
+        relayScope: verifiedIdentity,
+        relayBaseUrl: GATEWAY,
+        getRelayScope: () => verifiedIdentity,
+      }),
+    },
+  ];
+
+  for (const { label, attachRelay, dispatchOpts } of modes) {
+    const seen = [];
+    const h = await createHarness({
+      flowReleaseClient: {
+        async prepareFlowExecution(id, options) {
+          assert.equal(id, flowId, label);
+          assertAbortableOptions(options, { requireWrite: false });
+          return prepared;
+        },
+      },
+      executors: {
+        [flowId]: async (_params, execOpts) => {
+          seen.push(execOpts);
+          return { ok: true };
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+        assert.fail(`unexpected fetch during relay dispatch (${label}): ${call.url}`);
+      },
+    });
+    await seed(h, { industryCode: "88" });
+    if (attachRelay) h.poller.attachRelayClient(makeRelayClient());
+
+    const outcome = await h.poller.executeDispatchedTask(task, dispatchOpts());
+    assert.equal(outcome.status, "succeeded", label);
+    assert.equal(seen.length, 1, label);
+    assert.equal(seen[0].flowReleaseStatus, undefined, label);
+    assert.equal(seen[0].confirmCrmWrite, undefined, label);
+    assert.equal(Object.hasOwn(seen[0], "flowReleaseStatus"), false, label);
+    assert.equal(Object.hasOwn(seen[0], "confirmCrmWrite"), false, label);
+    assertAbortableOptions(seen[0], {
+      headless: true,
+      paramsCap: prepared.paramsCap,
+      remotePayload: prepared.payload,
+    });
+  }
+});

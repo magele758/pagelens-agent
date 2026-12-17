@@ -3,7 +3,7 @@ import { applyXhsRemotePayload } from "./remote-config.js";
 import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
 import { runXhsLeadDiscovery, suggestXhsKeywords } from "./runtime.js";
 import { cleanBotKeywords, loadXhsBotSettings } from "./bot-settings.js";
-import { createXhsBotCompletion } from "./bot-model.js";
+import { BOT_MODEL_ERROR_CODES, createXhsBotCompletion } from "./bot-model.js";
 import { uploadXhsLeadsToCrm } from "./crm-upload.js";
 import { DEFAULT_COLLECTION_CRITERIA } from "./scoring.js";
 import { buildXhsRunReportEvent } from "./telemetry.js";
@@ -14,6 +14,50 @@ function field(value) {
 
 function requireInput(message) {
   throw Object.assign(new Error(message), { code: "xhs_target_required" });
+}
+
+const KNOWN_AI_ERROR_CODES = new Set([
+  ...Object.values(BOT_MODEL_ERROR_CODES),
+  "model_invalid_json",
+  "model_unavailable",
+  "model_failed",
+]);
+const AI_DEGRADED_WARNING = "工作流网关模型分析降级，已保留规则评分，未触发严格 CRM 上传。";
+const AI_PARTIAL_WARNING = "部分批次模型分析降级，未分析线索保留规则评分，已仅上传通过 AI 审核的线索。";
+const AI_WARNING_BY_CODE = {
+  model_timeout: "工作流网关模型请求超时，已保留规则评分，未触发严格 CRM 上传。",
+  model_truncated: "工作流网关模型输出被截断，已保留规则评分。",
+  model_incomplete: "工作流网关模型未返回完整的分析结果，已保留规则评分。",
+  model_invalid_json: "工作流网关模型未返回可解析的 JSON，已保留规则评分。",
+  model_auth_required: "工作流网关登录或模型权限失效，请重新登录后重试。",
+  model_content_filtered: "工作流网关模型触发内容过滤，已保留规则评分。",
+  model_http_4xx: "工作流网关模型接口返回异常状态，已保留规则评分。",
+  model_http_5xx: "工作流网关模型接口返回异常状态，已保留规则评分。",
+  model_network: "工作流网关模型请求失败，请检查网络和登录状态。",
+  model_unavailable: "未检测到可用的工作流网关模型，已保留规则评分。",
+};
+const AI_PARTIAL_WARNING_BY_CODE = {
+  model_timeout: "部分批次模型请求超时，未分析线索保留规则评分，已仅上传通过 AI 审核的线索。",
+};
+
+function boundedCount(value) {
+  const number = Number(value);
+  if (!Number.isFinite(number) || number < 0) return 0;
+  return Math.min(Math.trunc(number), Number.MAX_SAFE_INTEGER);
+}
+
+function closedAiErrorCode(aiStatus, raw) {
+  if (aiStatus === "ok" || aiStatus === "disabled") return null;
+  const text = typeof raw === "string" ? raw.trim() : "";
+  if (KNOWN_AI_ERROR_CODES.has(text)) return text;
+  if (aiStatus === "degraded") return "model_failed";
+  return null;
+}
+
+function aiWarningFor(code, { crmUploaded = false } = {}) {
+  if (!code) return null;
+  if (crmUploaded) return AI_PARTIAL_WARNING_BY_CODE[code] || AI_PARTIAL_WARNING;
+  return AI_WARNING_BY_CODE[code] || AI_DEGRADED_WARNING;
 }
 
 // Use only scoped browser preferences. Requests can narrow the work or opt out,
@@ -132,6 +176,8 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     if (!result.ok || detail.riskSignal) {
       throw Object.assign(new Error(detail.error || "小红书采集已中止。"), { code: detail.errorCode || "xhs_collection_failed" });
     }
+    const aiErrorCode = closedAiErrorCode(detail.aiStatus, result.aiErrorCode);
+    const crmUpload = detail.crmUpload || (plan.crmBlocked ? { ok: false, code: "local_approval_required" } : null);
     // The complete report stays in the extension for review/export.
     return {
       platform: result.platform,
@@ -148,8 +194,11 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       keywordCount: plan.keywords.length,
       keywordSource: plan.keywordSource,
       aiStatus: detail.aiStatus,
+      aiAnalyzedLeads: boundedCount(result.summary?.aiAnalyzedLeads),
+      aiErrorCode,
+      aiWarning: aiWarningFor(aiErrorCode, { crmUploaded: crmUpload?.ok === true }),
       autoUploadCrm: plan.autoUploadCrm,
-      crmUpload: detail.crmUpload || (plan.crmBlocked ? { ok: false, code: "local_approval_required" } : null),
+      crmUpload,
     };
   } catch (error) {
     if (signal?.aborted || error?.name === "AbortError") throw error;
