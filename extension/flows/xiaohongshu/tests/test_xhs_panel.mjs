@@ -4,6 +4,7 @@ import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
+import { XHS_MODEL_PREF_KEY } from "../ai-analyzer.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -1683,4 +1684,202 @@ test("CRM links and manual imports keep the current gateway industry after a suc
   byId("upload-crm").click();
   await t.waitFor(() => assert.match(byId("status").textContent, /已上传 1 位/u));
   assert.equal(link.href, "https://gw.example/node/ai-agent-web/crm?industry=6");
+});
+
+const textModelSettings = {
+  text: { baseUrl: "https://api.example.com/v1", model: "pagelens-text", apiKey: "sk-test" },
+  textRef: { providerId: "custom", modelId: "pagelens-text" },
+  textProviders: [
+    {
+      id: "custom",
+      name: "自定义服务",
+      baseUrl: "https://api.example.com/v1",
+      apiKey: "sk-test",
+      models: [
+        { id: "pagelens-text", enabled: true },
+        { id: "other-text", enabled: true },
+        { id: "disabled-text", enabled: false },
+      ],
+    },
+    {
+      id: "incomplete",
+      name: "待配置服务",
+      baseUrl: "https://incomplete.example.net/v1",
+      models: [{ id: "unconfigured-text", enabled: true }],
+    },
+  ],
+};
+
+function modelParts(request) {
+  return {
+    modelRef: request.modelRef,
+    flowReleaseStatus: request.flowReleaseStatus,
+    gatewayBaseUrl: request.gatewayBaseUrl,
+  };
+}
+
+test("shows the gateway default model and forwards auto modelRef when no custom text model is configured", async t => {
+  const { byId } = mount(t);
+  const seen = [];
+  const source = cloneReport({ ok: true, scannedNotes: 4, qualifiedNotes: 2, leads: crmLeads, warnings: [] });
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    getSettings: () => ({}),
+    loadReport: async () => source,
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    getCrmGatewayStatus: async () => botGateway,
+    suggestKeywords: async request => {
+      assert.equal(byId("open-model-settings").disabled, true);
+      assert.equal(byId("status-config-model").disabled, true);
+      assert.equal(byId("model-select").disabled, true);
+      seen.push(request);
+      return { ok: true, keywords: ["防晒"] };
+    },
+    reanalyzeReport: async request => {
+      seen.push(request);
+      return { ...source, aiAnalysis: { modelName: "网关默认模型 (auto)" } };
+    },
+    discoverLeads: async request => {
+      seen.push(request);
+      return source;
+    },
+  });
+  await open();
+  assert.equal(byId("model-badge").dataset.state, "default");
+  assert.equal(byId("model-badge").textContent, "网关默认 · auto");
+  assert.equal(byId("model-action").hidden, true);
+  assert.equal(byId("model-select").value, "auto");
+  assert.equal(byId("model-select").selectedOptions[0].textContent, "自动（网关默认模型 · auto）");
+  for (const id of ["run-outreach", "fill-dm-draft", "real-send-toggle", "outreach-preview", "quota-status"]) {
+    assert.equal(byId(id), null, id);
+  }
+  byId("suggest-keywords").click();
+  await t.waitFor(() => assert.equal(seen.length, 1));
+  byId("reanalyze").click();
+  await t.waitFor(() => assert.match(
+    byId("status").textContent,
+    /重新分析完成，识别 3 位匹配用户。（模型：网关默认模型 \(auto\)）/u,
+  ));
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(seen.length, 3));
+  for (const request of seen) {
+    assert.deepEqual(modelParts(request), {
+      modelRef: "auto",
+      flowReleaseStatus: botGateway,
+      gatewayBaseUrl: "https://gw.example/node",
+    });
+  }
+  assert.equal(seen[2].crm.baseUrl, "https://gw.example/node");
+  assert.equal(seen[2].crm.flowReleaseStatus, botGateway);
+  assert.equal(typeof seen[2].crm.uploadFn, "function");
+});
+
+test("lists custom models beside the gateway default, persists the selection, and restores it", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const seen = [];
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    getSettings: () => textModelSettings,
+    getCrmGatewayStatus: async () => botGateway,
+    loadReport: async () => null,
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    suggestKeywords: async request => {
+      seen.push(request);
+      return { ok: true, keywords: ["防晒需求"] };
+    },
+  });
+  await open();
+  const select = byId("model-select");
+  assert.deepEqual([...select.options].map(option => option.value), [
+    "auto",
+    "__gateway_default__",
+    "custom::pagelens-text",
+    "custom::other-text",
+  ]);
+  assert.deepEqual([...select.options].map(option => option.textContent), [
+    "自动（默认：自定义服务 · pagelens-text）",
+    "工作流网关 · auto（默认免配）",
+    "自定义服务 · pagelens-text",
+    "自定义服务 · other-text",
+  ]);
+  change("model-select", "custom::other-text");
+  await t.waitFor(() => assert.equal(storage.data[XHS_MODEL_PREF_KEY], "custom::other-text"));
+  assert.equal(byId("model-badge").dataset.state, "ready");
+  assert.equal(byId("model-badge").textContent, "已配置 · other-text");
+  byId("suggest-keywords").click();
+  await t.waitFor(() => assert.equal(seen.length, 1));
+  assert.equal(seen[0].modelRef, "custom::other-text");
+  assert.equal(seen[0].flowReleaseStatus, botGateway);
+  assert.equal(seen[0].gatewayBaseUrl, "https://gw.example/node");
+  byId("close").click();
+  await open();
+  assert.equal(byId("model-select").value, "custom::other-text");
+  assert.equal(byId("model-badge").textContent, "已配置 · other-text");
+});
+
+test("asks for a text model and opens settings when nothing is configured", async t => {
+  const { document, byId } = mount(t);
+  let opened = 0;
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => null,
+    loadGoal: async () => "",
+    saveGoal: async () => "",
+    getSettings: () => ({}),
+    getCrmGatewayStatus: async () => null,
+    onOpenModelSettings: () => { opened += 1; },
+  });
+  await open();
+  const dialog = document.getElementById("xhs-lead-dialog");
+  assert.equal(byId("model-badge").dataset.state, "missing");
+  assert.equal(byId("model-badge").textContent, "未配置");
+  assert.equal(byId("model-action").hidden, false);
+  assert.match(byId("model-action").textContent, /尚未配置文本模型，当前仅使用规则评分/u);
+  assert.equal(byId("status-config-model").textContent, "去配置文本模型");
+  byId("open-model-settings").click();
+  assert.equal(opened, 1);
+  assert.equal(dialog.open, false);
+  await open();
+  byId("status-config-model").click();
+  assert.equal(opened, 2);
+  assert.equal(dialog.open, false);
+});
+
+test("switches to the gateway default as soon as a local CRM address is saved", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const { open } = bindCrmPanel({ storage, getSettings: () => ({}) });
+  await open();
+  assert.equal(byId("model-badge").textContent, "未配置");
+  assert.equal(byId("model-action").hidden, false);
+  byId("crm-base-url").value = "http://127.0.0.1:8811";
+  byId("crm-save-url").click();
+  await t.waitFor(() => assert.equal(byId("model-badge").textContent, "网关默认 · auto"));
+  assert.equal(byId("model-badge").dataset.state, "default");
+  assert.equal(byId("model-action").hidden, true);
+  assert.equal(byId("model-select").selectedOptions[0].textContent, "自动（网关默认模型 · auto）");
+});
+
+test("hides the missing-model prompt when model analysis is turned off", async t => {
+  const { byId, change } = mount(t);
+  const { open } = bindCrmPanel({ getSettings: () => ({}) });
+  await open();
+  assert.equal(byId("model-badge").dataset.state, "missing");
+  assert.equal(byId("model-action").hidden, false);
+  change("use-model", false);
+  assert.equal(byId("model-badge").dataset.state, "off");
+  assert.equal(byId("model-badge").textContent, "已关闭");
+  assert.equal(byId("model-action").hidden, true);
+  assert.equal(byId("model-select-wrap").hidden, true);
+});
+
+test("points to sidebar model settings when no settings opener is provided", async t => {
+  const { document, byId } = mount(t);
+  const { open } = bindCrmPanel({ getSettings: () => ({}) });
+  await open();
+  byId("open-model-settings").click();
+  assert.equal(document.getElementById("xhs-lead-dialog").open, true);
+  assert.equal(byId("status").textContent, "请前往侧栏「设置 → 基础配置 → 模型连接」配置文本模型。");
 });
