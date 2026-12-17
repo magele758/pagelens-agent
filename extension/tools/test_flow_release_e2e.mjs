@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { generateKeyPairSync, sign, webcrypto } from "node:crypto";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { Script } from "node:vm";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { browserFixture } from "../../scripts/bombadil/browser-fixture.mjs";
 import { XHS_LAST_REPORT_KEY } from "../flows/xiaohongshu/runtime.js";
@@ -11,7 +12,13 @@ import { hashPayload } from "../lib/flow-release/verify.js";
 
 const FLOW_ID = "xhs-lead-discovery";
 const GATEWAY = "https://release.fixture.invalid";
-const html = await browserFixture("panel");
+const MODEL_ENDPOINT = `${GATEWAY}/api/model-proxy/v1/chat/completions`;
+const fixture = await browserFixture("panel");
+const appBundle = fixture.match(/<script>([\s\S]*?)<\/script>/);
+assert.ok(appBundle, "panel fixture includes the app bundle");
+const html = fixture.replace(appBundle[0], "");
+// Compile the app once and run it inside each isolated sidepanel window.
+const appScript = new Script(appBundle[1], { filename: "sidepanel-fixture.js" });
 
 async function until(check, label, attempts = 150) {
   for (let attempt = 0; attempt < attempts; attempt++) {
@@ -30,11 +37,11 @@ const MANAGED_FLOW_IDS = [
   "xhs-lead-discovery", "web-page-collector", "daily-operations",
 ];
 
-function mount(t, { defaults, request, deleteDevice, seedDevice = true, initialStorage, permissions, identity, industries } = {}) {
+function mount(t, { defaults, request, modelRequest, deleteDevice, seedDevice = true, initialStorage, permissions, identity, industries } = {}) {
   const errors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", error => errors.push(error));
   const dom = new JSDOM(html, {
-    url: "https://fixture.invalid/", runScripts: "dangerously", pretendToBeVisual: true, virtualConsole,
+    url: "https://fixture.invalid/", runScripts: "outside-only", pretendToBeVisual: true, virtualConsole,
     beforeParse(window) {
       Object.assign(window, { TextEncoder, TextDecoder, structuredClone });
       Object.defineProperty(window.crypto, "subtle", { value: webcrypto.subtle });
@@ -81,6 +88,7 @@ function mount(t, { defaults, request, deleteDevice, seedDevice = true, initialS
             const body = init?.body ? JSON.parse(init.body) : undefined;
             return request?.(route, body, init);
           }
+          if (modelRequest && String(url) === MODEL_ENDPOINT) return modelRequest(String(url), init);
           if (deleteDevice && String(url).startsWith(`${GATEWAY}/api/pagelens/devices/`)) {
             return deleteDevice(String(url), init);
           }
@@ -98,6 +106,7 @@ function mount(t, { defaults, request, deleteDevice, seedDevice = true, initialS
     },
   });
   t.after(() => { dom.window.close(); assert.deepEqual(errors, []); });
+  appScript.runInContext(dom.getInternalVMContext());
   const { document } = dom.window;
   const byId = id => document.getElementById(id);
   return {
@@ -943,6 +952,94 @@ test("Bot industry loads on demand, preserves a saved code, and resyncs only whe
   assert.equal(await readCode(), "");
   assert.equal(catalogs.at(-1), undefined);
   assert.equal(loads, 2);
+});
+
+test("enterprise XHS reanalyzes a saved report with the gateway default and no configured text model", async t => {
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pack = await signedPack(privateKey, "1.1.0", 1, 2);
+  const flow = { flow_id: FLOW_ID, decision: "allow", version: pack.envelope.version };
+  const lead = { userId: "fixture-buyer", nickname: "样例买家", tier: "watch", role: "commenter", commentExcerpt: "订阅多少钱？" };
+  const matchReason = "主动询问订阅价格";
+  const modelRequests = [];
+  const { ready, byId, catalog, selectPlatform } = mount(t, {
+    defaults: {
+      baseUrl: GATEWAY, enabled: true, channel: "prod",
+      trustedPublicKeys: { "fixture-key": publicKey.export({ type: "spki", format: "der" }).toString("base64") },
+    },
+    initialStorage: { settings: {}, [XHS_LAST_REPORT_KEY]: { leads: [lead] } },
+    identity: { tenantId: "acme", userId: "9001", identify: "1", clientType: "0" },
+    request(route) {
+      if (route === "catalog") return Response.json({ flows: [flow] });
+      if (route === "resolve") return Response.json({ flows: [{ ...flow, release: pack.envelope, offline_policy: "fail_closed" }] });
+      if (route === "payload") return Response.json({ payload: pack.payload });
+      assert.equal(route, "report");
+      return Response.json({ ok: true });
+    },
+    modelRequest(url, init) {
+      modelRequests.push({ url, method: init.method, model: JSON.parse(init.body).model });
+      const content = JSON.stringify({
+        noteInsights: [],
+        leads: [{ leadKey: lead.userId, qualified: true, fitScore: 91, tier: "high", matchReason }],
+        marketInsight: { overview: "有买家询价", topPainPoints: [], recommendedKeywords: [] },
+      });
+      return Response.json({ choices: [{ message: { content }, finish_reason: "stop" }] });
+    },
+  });
+
+  await until(() => ready() && byId("settings-text-model").disabled, "enterprise startup without a configured text model");
+  byId("btn-ptc-flow").click();
+  const entry = () => catalog.querySelector(`[data-workflow="${FLOW_ID}"]`);
+  await until(() => catalog.open && entry(), "enterprise XHS catalog");
+  selectPlatform("xiaohongshu");
+  entry().click();
+  await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-reanalyze").disabled, "XHS saved report ready");
+  const badge = byId("xhs-model-badge");
+  assert.equal(badge.dataset.state, "default");
+  assert.match(badge.textContent, /网关默认.*auto/);
+  assert.equal(byId("xhs-model-action").hidden, true);
+  const list = byId("xhs-lead-list");
+  assert.equal(list.querySelector(".xhs-ai-badge"), null);
+  assert.equal(modelRequests.length, 0);
+
+  const status = byId("xhs-status");
+  byId("xhs-reanalyze").click();
+  await until(() => !byId("xhs-reanalyze").disabled && status.textContent.includes("重新分析完成"), "gateway reanalysis finishes");
+  assert.deepEqual(modelRequests, [{ url: MODEL_ENDPOINT, method: "POST", model: "auto" }]);
+  assert.match(status.textContent, /识别 1 位匹配用户/);
+  assert.match(status.textContent, /模型：网关默认模型 \(auto\)/);
+  assert.doesNotMatch(status.textContent, /未配置文本模型/);
+  assert.equal(list.querySelector(".xhs-ai-badge")?.textContent, "AI 精准");
+  assert.ok(list.textContent.includes(matchReason));
+});
+
+test("the XHS configure-model button opens Basic model settings and expands provider management", async t => {
+  const { ready, byId, catalog, selectPlatform } = mount(t, { initialStorage: { settings: {} } });
+  const settings = byId("view-settings");
+  const providerManager = byId("settings-provider-manager");
+  const advancedTab = byId("settings-tab-advanced");
+  await until(() => ready() && !settings.classList.contains("hidden") && providerManager.open, "unconfigured sidepanel opens Settings");
+  byId("btn-toggle-provider-manager").click();
+  assert.equal(providerManager.open, false);
+  advancedTab.click();
+  assert.equal(advancedTab.getAttribute("aria-selected"), "true");
+  byId("btn-settings").click();
+  assert.equal(settings.classList.contains("hidden"), true);
+
+  byId("btn-ptc-flow").click();
+  await until(() => catalog.open, "local workflow catalog");
+  selectPlatform("xiaohongshu");
+  catalog.querySelector(`[data-workflow="${FLOW_ID}"]`).click();
+  await until(() => byId("xhs-lead-dialog")?.open && !byId("xhs-collect").disabled, "XHS panel ready");
+  assert.equal(providerManager.open, false);
+  byId("xhs-open-model-settings").click();
+
+  assert.equal(byId("xhs-lead-dialog").open, false);
+  assert.equal(settings.classList.contains("hidden"), false);
+  assert.equal(byId("settings-tab-basic").getAttribute("aria-selected"), "true");
+  const modelSection = byId("block-text");
+  assert.equal(modelSection.closest("[hidden], .hidden"), null);
+  assert.notEqual(modelSection.ownerDocument.defaultView.getComputedStyle(modelSection).display, "none");
+  assert.equal(providerManager.open, true);
 });
 
 test("XHS collection accepts the new enterprise user's first decision and retains the previous user's replay guard", async t => {

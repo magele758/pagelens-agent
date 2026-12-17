@@ -245,7 +245,9 @@ test("opens the Xiaohongshu panel from the catalog and the community shortcut", 
   featureButton.click();
   await t.waitFor(() => assert.equal(byId("xhs-lead-dialog")?.open, true));
   assert.equal(byId("workflow-catalog-dialog").open, false);
+  assert.equal(byId("xhs-open-model-settings").textContent.trim(), "配置模型");
   byId("xhs-back").click();
+  assert.equal(byId("xhs-lead-dialog").open, false);
   assert.equal(byId("workflow-catalog-dialog").open, true);
   assert.deepEqual(selected(document), ["xiaohongshu"]);
   byId("workflow-catalog-close").click();
