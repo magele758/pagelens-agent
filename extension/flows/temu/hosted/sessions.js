@@ -98,13 +98,14 @@ export function inspectHostedSellerPage(platform, { identityOnly = false, prefer
     ? /订单信息|订单状态|子订单信息|订单号|导出订单|查询/iu
     : (isTemu ? /商品名称|商品ID|商品名称\/ID|商品状态|新增商品|发布商品|Product Name|Product ID/iu :
       /全球商品编号|全球商品名称|全球商品货号|商品货号|创建全球商品|新增全球商品|添加全球商品|Global SKU|商品名称/iu);
-  if (catalog.test(body) && (name || tools.test(body))) return { status: "ready", name };
+  if (catalog.test(body) && (name || tools.test(body))) return { status: "ready", name,
+    ...(isTemu && /(?:^|\n)\s*该区暂无权限\s*(?:\n|$)/u.test(body) && { catalogUnavailable: true }) };
   return { status: "loading" };
 }
 
 export async function hostedSession(platform, { shopId = defaultHostedShopId, region, windowId, signal,
   create = true, timeout, chromeApi = chrome, previousTabId, previousOwned = false, keep = false,
-  preferredTabId, fresh = false, keepLoginTab = true } = {}) {
+  preferredTabId, fresh = false, keepLoginTab = true, waitForSellerRedirect = false } = {}) {
   const target = new URL(hostedListUrl(platform, shopId, region || "global"));
   const anyTemuRegion = platform === "temu" && !region;
   const tabs = chromeApi.tabs;
@@ -155,7 +156,12 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
       let view;
       const busy = tabLoading(live);
       if (!busy) {
-        if (isHostedLoginUrl(url, platform)) view = { status: "login" };
+        if (isHostedLoginUrl(url, platform)) {
+          // Signed-in sellers can briefly visit /auth/authentication before SSO returns to the catalog.
+          const redirect = waitForSellerRedirect && owned && platform === "temu" &&
+            urlOf(url)?.origin === target.origin && urlOf(url)?.pathname === "/auth/authentication";
+          if (!redirect || Date.now() - startedAt >= 15_000) view = { status: "login" };
+        }
         else if (sameList(url, target)) {
           const results = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage, args: [platform] })
             .catch(() => []);
@@ -175,6 +181,7 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
         }
         leased = keep;
         return { tab: live, id: platform === "shopee" ? shopeeShopId(url) : undefined,
+          ...(view.catalogUnavailable && { catalogUnavailable: true }),
           name: view.name || `当前登录的 ${shopName(platform)} 店铺`, release };
       }
       if (view?.status === "login") {

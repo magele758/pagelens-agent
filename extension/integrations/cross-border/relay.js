@@ -1,6 +1,6 @@
 import { executeCrossBorderTask } from './task.js';
 import { manageTiktokShop, tiktokCommand } from './tiktok-shop.js';
-
+import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
 import { hostedSession, isHostedLoginUrl, TEMU_REGION_ORIGINS } from '../../flows/temu/hosted/sessions.js';
 
 // A valid EU/US seller session may coexist with a logged-out global site.
@@ -14,17 +14,30 @@ export async function relaySellerSession(platform, options, session = hostedSess
     if (entry && !isHostedLoginUrl(tab.url, 'temu')) regions.add(entry[0]);
   }
   for (const [region] of origins) regions.add(region);
-  let loginError;
+  let loginError, requiredShop;
   for (const region of regions) {
+    if (requiredShop && region !== 'global') continue;
     options.signal?.throwIfAborted();
     try {
-      const seller = await session(platform, { ...options, fresh: true, keepLoginTab: false, region });
+      const seller = await session(platform, { ...options, fresh: true, keepLoginTab: false, waitForSellerRedirect: true, region });
+      const name = normalizeShopName(seller.name);
+      if (requiredShop && name !== requiredShop) {
+        await seller.release();
+        throw Error('全球站与区域站店铺不一致，已停止读取。');
+      }
+      if (options.requireCatalog && seller.catalogUnavailable) {
+        await seller.release();
+        if (!isVerifiedTemuShop(name)) throw Error('没有商品权限，无法核对当前店铺。');
+        requiredShop = name;
+        continue;
+      }
       return { ...seller, relayRegion: region };
     } catch (error) {
       if (!['hosted-login', 'login-required'].includes(error.code)) throw error;
       loginError = error;
     }
   }
+  if (requiredShop) throw Error('当前区域无商品权限，请在全球站登录同一家店铺。');
   throw loginError;
 }
 
@@ -100,7 +113,8 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
     let result;
     if (platform === 'temu') {
       let items;
-      const context = { signal, relaySellerSession, includeMetricValues: true, workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
+      const context = { signal, includeMetricValues: true,
+        relaySellerSession: (platform, options) => relaySellerSession(platform, { ...options, requireCatalog: action === 'temu_inventory' }), workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
         onInventory: products => { items = page(inventoryRows(products), offset, limit); } };
       if (action === 'list' && worker) {
         Object.assign(context, await worker.relayListingContext(scope, baseUrl));

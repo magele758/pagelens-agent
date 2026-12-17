@@ -78,3 +78,16 @@ test('seller reads use a fresh verified regional session, ignoring login tabs an
   assert.equal(seller.name, 'verified');
   await assert.rejects(relaySellerSession('temu', options, async () => { throw Error('cancel'); }), /cancel/);
 });
+
+test('regional catalog denial falls back only to the same shop on the global site', async () => {
+  const options = { requireCatalog: true, chromeApi: { tabs: { query: async () => [{ url: 'https://agentseller-eu.temu.com/mmsos/orders.html' }] } } };
+  const released = [];
+  const read = globalName => relaySellerSession('temu', options, async (_, { region }) => ({
+    name: region === 'eu' ? 'Cup shop' : globalName, catalogUnavailable: region === 'eu',
+    release: async () => released.push(region),
+  }));
+  await assert.rejects(read('Other shop'), /不一致/);
+  assert.deepEqual(released, ['eu', 'global']);
+  assert.equal((await read('Cup shop')).relayRegion, 'global');
+  assert.deepEqual(released, ['eu', 'global', 'eu']);
+});
