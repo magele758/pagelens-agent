@@ -1,3 +1,4 @@
+import { withTaskIndicator } from './task-indicator.js';
 import { sellerPageWait, tabLoading } from '../../lib/seller-page-wait.js';
 import { isOnlineSheetUrl, readOnlineWorkbook, feishuSheetPermissionError, tencentSheetPermissionError, tencentSheetLimitError } from '../../flows/temu/hosted/pricing/online.js';
 import { templatePage } from './tiktok-template.js';
@@ -212,7 +213,20 @@ function visitSeller(api, origin, read) {
   }, read);
 }
 
+const taskLabels = {
+  shops: '识别 TikTok Shop 店铺', products: '读取商品', stock: '读取库存', orders: '读取订单',
+  marketing: '读取经营数据', finance: '读取账单', opportunities: '查找商品机会',
+  campaigns: '读取活动', registrations: '读取报名记录', promotions: '读取促销信息',
+  workbook: '读取货品表', publish: '批量上架商品', upload: '上传商品表格',
+  'category-template': '读取类目模板', template: '下载商品模板',
+};
+
 export async function manageTiktokShop(api, payload, checkConnection, callerId, scope) {
+  const label = taskLabels[payload.operation] || (payload.operation.startsWith('campaign-') ? '处理活动报名' : '操作 TikTok Shop');
+  return withTaskIndicator(api, label, scoped => runShop(scoped, payload, checkConnection, callerId, scope));
+}
+
+async function runShop(api, payload, checkConnection, callerId, scope) {
   const { operation, origin, name, file } = payload;
   const tabs = await api.tabs.query({ url: [...origins].map(url => url + '/*') });
   const candidates = tabs.filter(t => !temporaryTabs.has(t.id) && t.url && !t.incognito && !t.pendingUrl && !isTiktokSellerLoginUrl(t.url) &&

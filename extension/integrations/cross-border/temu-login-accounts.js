@@ -1,3 +1,4 @@
+import { withTaskIndicator } from './task-indicator.js';
 import { shopKey, validRegions, normalizeRegion, shopRegion, withShopRegion, bindShopRegions } from './temu-shop-region.js';
 import { hostedSession, isHostedLoginUrl } from '../../flows/temu/hosted/sessions.js';
 import { waitForTemu } from '../../flows/temu/workflow-tab.js';
@@ -100,6 +101,17 @@ export function createTemuLoginAccounts(api, {
   });
   let switching;
   let switchAbort;
+  // Serialize only credential commits. Never hold the queue during seller navigation or OTP.
+  let commits = Promise.resolve();
+  function updateLogin(owner, transform, persist = false) {
+    const operation = commits.then(async () => {
+      const latest = (await storage.get(stateKey))[stateKey];
+      if (!latest || latest.owner !== owner) throw storageError();
+      return save(transform(latest), persist);
+    });
+    commits = operation.catch(() => {});
+    return operation;
+  }
   let discovered = [];
   const localKey = owner => stateKey + ':' + encodeURIComponent(owner);
   const bindingKey = deviceId => stateKey + ':binding:' + encodeURIComponent(deviceId);
@@ -286,9 +298,11 @@ export function createTemuLoginAccounts(api, {
     return readPlatform(api, config.workbenchUrl, entry.selection, signal);
   };
   async function openLogin(value, { signal, reportProgress, sourceTabId, region = 'global', approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
-    const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
-    const response = { api, region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
-    return source ? recoverFromSource(source, value, response) : recover(value, response);
+    return withTaskIndicator(api, '登录 Temu', async loginApi => {
+      const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
+      const response = { api: loginApi, region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
+      return source ? recoverFromSource(source, value, response) : recover(value, response);
+    }, signal);
   }
   async function readShopMembership(seller, signal, reportSignOut = false) {
     const verified = await readAccountShops(api, seller, signal, { reportSignOut }).catch(() => null);
@@ -406,10 +420,12 @@ export function createTemuLoginAccounts(api, {
       const verifiedEntry = value || options.expectedShop || entry.kind === 'platform' ? entry : null;
       const currentView = await sellerCurrent({ ...current, verifiedId: verifiedEntry?.id || '' }, seller, signal, verifiedEntry, membership);
       const shops = currentView.observedShops?.map(shop => shop.shopId === currentView.shopId ? { ...shop, site: currentView.site } : shop);
-      const accounts = current.accounts.map(row => row.id === entry.id
-        ? { ...row, approvedOfficialLogin, ...(shops && { shops }), ...(options.saveCredential && { credential: value }) } : row);
-      await save({ ...current, accounts, verifiedId: verifiedEntry?.id || '', verifiedShop: verifiedEntry ? seller.name : '', pendingId: '',
-        currentView, message: '已核验 Temu 店铺 · ' + seller.name }, true);
+      const update = latest => ({ ...latest, accounts: latest.accounts.map(row => row.id === entry.id
+        ? { ...row, approvedOfficialLogin, ...(shops && { shops }), ...(options.saveCredential && { credential: value }) } : row),
+        verifiedId: verifiedEntry?.id || '', verifiedShop: verifiedEntry ? seller.name : '', pendingId: '',
+        currentView, message: '已核验 Temu 店铺 · ' + seller.name });
+      if (options.switchingAccount) await updateLogin(current.owner, update, true);
+      else await save(update(current), true);
       return tab;
     } finally {
       await seller.release?.().catch(() => {});
@@ -449,8 +465,8 @@ export function createTemuLoginAccounts(api, {
       running: Boolean(switching),
     };
   };
-  const currentSeller = async signal => {
-    try { return await session('temu', { signal, chromeApi: api, keep: true, region: 'global' }); }
+  const currentSeller = async (signal, browser) => {
+    try { return await session('temu', { signal, chromeApi: browser, keep: true, region: 'global' }); }
     catch (error) { if (!usableLogin.has(error.code)) throw error; }
     return null;
   };
@@ -475,7 +491,16 @@ export function createTemuLoginAccounts(api, {
     if (!await api.permissions.contains(access))
       throw accountError(login ? 'seller-permission' : 'unavailable', '请在登录时允许 PageLens 访问 Temu 卖家中心。');
   };
-  async function managePlatformAccounts(action, payload, config, verifiedScope) {
+  function withoutAccount(current, input) {
+    const entry = current.accounts.find(row => row.id === input.id && platformIdOf(row) === input.platformId);
+    if (!entry) throw accountError('missing', '找不到该账号，请刷新后重试。');
+    return { ...current, accounts: current.accounts.filter(row => row.id !== entry.id),
+      selectedId: entry.id === current.selectedId ? '' : current.selectedId,
+      verifiedId: entry.id === current.verifiedId ? '' : current.verifiedId,
+      verifiedShop: entry.id === current.verifiedId ? '' : current.verifiedShop };
+  }
+
+  async function managePlatformAccounts(action, payload, config, verifiedScope, browser) {
     if (!config?.deviceId) throw accountError('unavailable', '请先连接当前浏览器。');
     const checking = action === 'check-shop';
     if (checking) action = 'refresh';
@@ -495,6 +520,19 @@ export function createTemuLoginAccounts(api, {
       return viewOf(current, config);
     }
     if ((action === 'refresh' || action === 'observe') && switching) return viewOf(current, config);
+    if (action === 'delete' && switching) {
+      if (current.pendingId === input.id && input.stopLogin === true) {
+        const target = current.accounts.find(row => row.id === input.id && platformIdOf(row) === input.platformId);
+        if (!target) throw accountError('missing', '找不到该账号，请刷新后重试。');
+        switchAbort?.abort();
+        await switching;
+      }
+      const updated = await updateLogin(current.owner, latest => {
+        if (latest.pendingId === input.id) throw accountError('logging-in', '该账号正在登录，请先完成或取消登录。');
+        return withoutAccount(latest, input);
+      }, true);
+      return viewOf(updated, config);
+    }
     requireAvailable();
     if (current.native?.seen && !current.native.available) {
       if (action === 'refresh' || action === 'observe') return viewOf(current, config);
@@ -522,7 +560,7 @@ export function createTemuLoginAccounts(api, {
       // Opening the panel must never create a seller tab or initiate a login.
       if (!current.verifiedId || current.pendingId || switching) return viewOf(current, config);
       const signal = AbortSignal.timeout(15000);
-      const seller = await session('temu', { signal, chromeApi: api, keep: true, region: 'global', create: false })
+      const seller = await session('temu', { signal, chromeApi: browser, keep: true, region: 'global', create: false })
         .catch(() => null);
       if (!seller) return viewOf(current, config);
       try {
@@ -539,15 +577,15 @@ export function createTemuLoginAccounts(api, {
       try {
         await readSellerRights();
         const seller = checking
-          ? await session('temu', { signal, chromeApi: api, keep: true, keepLoginTab: false, region: 'global' })
+          ? await session('temu', { signal, chromeApi: browser, keep: true, keepLoginTab: false, region: 'global' })
             .catch(error => { if (!usableLogin.has(error.code)) throw error; return null; })
-          : await currentSeller(signal);
+          : await currentSeller(signal, browser);
         let active = signedOut();
         if (seller) {
           try {
             if (!boundedLabel(seller.name) || seller.name === '当前登录的 Temu 店铺')
               throw accountError('unavailable', '暂时无法核实浏览器当前的 Temu 店铺。');
-            if (action === 'logout') await signOut(api, seller, signal);
+            if (action === 'logout') await signOut(browser, seller, signal);
             else active = await browserShop(current, seller, signal, checking);
           } finally { await seller.release?.().catch(() => {}); }
         }
@@ -594,7 +632,7 @@ export function createTemuLoginAccounts(api, {
           target === shopName || input.fromShopName !== shopName || current.verifiedShop !== shopName) throw fail();
       await readSellerRights();
       const signal = AbortSignal.timeout(160_000);
-      const options = { chromeApi: api, keep: true, region: 'global', signal };
+      const options = { chromeApi: browser, keep: true, region: 'global', signal };
       const seller = await session('temu', options);
       const tabId = seller?.tab?.id;
       try {
@@ -603,7 +641,7 @@ export function createTemuLoginAccounts(api, {
         if (current.currentView.shopId && current.currentView.shopId !== before?.shopId) throw fail();
         // Never retry the click. Navigation can destroy the frame before its reply arrives.
         await save({ ...current, currentView: { status: 'unknown' } });
-        const clicked = await readShopMenu(api, seller, signal, target, menuNames).catch(() => undefined);
+        const clicked = await readShopMenu(browser, seller, signal, target, menuNames).catch(() => undefined);
         if (clicked === null) throw fail();
       } finally { await seller?.release?.().catch(() => {}); }
       while (!signal.aborted) {
@@ -665,11 +703,7 @@ export function createTemuLoginAccounts(api, {
       return result();
     }
     if (action === 'delete') {
-      await save({ ...current, accounts: current.accounts.filter(row => row.id !== entry.id),
-        selectedId: entry.id === current.selectedId ? '' : current.selectedId,
-        verifiedId: entry.id === current.verifiedId ? '' : current.verifiedId,
-        verifiedShop: entry.id === current.verifiedId ? '' : current.verifiedShop,
-      }, true);
+      await save(withoutAccount(current, input), true);
       return result();
     }
     if (action !== 'login') throw invalid();
@@ -695,14 +729,19 @@ export function createTemuLoginAccounts(api, {
 
   const manager = {
     async status(config) { return result(await state(config)); },
-    managePlatformAccounts,
+    managePlatformAccounts(action, payload, config, verifiedScope) {
+      const label = { 'switch-shop': '切换 Temu 店铺', logout: '退出 Temu 登录',
+        refresh: '刷新 Temu 店铺', 'check-shop': '核对 Temu 店铺', observe: '识别 Temu 店铺' }[action];
+      return withTaskIndicator(api, label,
+        browser => managePlatformAccounts(action, payload, config, verifiedScope, browser));
+    },
     async manage(message, config, suppliedCredential) {
       const current = await state(config);
       if (current.native?.seen && !current.native.available) throw storageError();
       if (message.type === 'pl.crossBorder.temu-login-cancel') {
         switchAbort?.abort();
         await switching;
-        await save({ ...current, pendingId: '', verifiedId: '', verifiedShop: '', currentView: { status: 'unknown' },
+        await save({ ...await state(config), pendingId: '', verifiedId: '', verifiedShop: '', currentView: { status: 'unknown' },
           message: '已取消切换，请核对当前浏览器店铺。' }, true);
         return result(await state(config));
       }
@@ -753,10 +792,10 @@ export function createTemuLoginAccounts(api, {
       const switchingState = { ...current, selectedId: entry.id, pendingId: entry.id, selectionCleared: false,
         currentView: { status: 'signing-in' }, message: '正在核对 Chrome 中的 Temu 登录状态' };
       await save(switchingState);
-      switching = (async () => {
+      switching = withTaskIndicator(api, '登录 Temu', async loginApi => {
         let seller;
         let sourceTabId;
-        try { seller = await session('temu', { signal, chromeApi: api, keep: true }); }
+        try { seller = await session('temu', { signal, chromeApi: loginApi, keep: true }); }
         catch (error) {
           if (!usableLogin.has(error.code)) throw error;
           sourceTabId = error.login?.tabId;
@@ -766,27 +805,29 @@ export function createTemuLoginAccounts(api, {
             const knownShop = expectedShop ||
               (!message.useAccountCard && entry.kind === 'platform' ? entry.selection.label : '');
             if (!suppliedCredential && knownShop && shopKey(seller.name) === shopKey(knownShop)) {
-              await save({ ...switchingState, verifiedId: entry.id, verifiedShop: seller.name, pendingId: '',
-                currentView: await sellerCurrent(current, seller, signal, entry),
-                message: '已复用当前登录 · ' + seller.name }, true);
+              const currentView = await sellerCurrent(current, seller, signal, entry);
+              await updateLogin(current.owner, latest => ({ ...latest, verifiedId: entry.id, verifiedShop: seller.name, pendingId: '',
+                currentView,
+                message: '已复用当前登录 · ' + seller.name }), true);
               return;
             }
-            await signOut(api, seller, signal);
+            await signOut(loginApi, seller, signal);
           } finally { await seller.release?.().catch(() => {}); }
         }
         await finishLogin(switchingState, entry, config, { signal, credential, sourceTabId, expectedShop,
-          saveCredential: Boolean(suppliedCredential),
-          reportProgress: ({ step, tabId }) => save({ ...switchingState, message: step,
+          switchingAccount: true, saveCredential: Boolean(suppliedCredential),
+          reportProgress: ({ step, tabId }) => updateLogin(current.owner, latest => ({ ...latest, message: step,
             currentView: { status: step.startsWith('请在') ? 'requires-action' : 'signing-in', message: step, tabId },
-          }),
+          })),
         });
-      })().catch(async error => {
+      }, signal).catch(async error => {
         const message = Object.hasOwn(officialLoginFailures, error?.code)
           ? officialLoginFailures[error.code] : 'Temu 登录尚未完成，请检查官方窗口后重试。';
-        await save({ ...current, pendingId: '',
+        await updateLogin(current.owner, latest => ({ ...latest, pendingId: '',
+          selectedId: latest.accounts.some(row => row.id === current.selectedId) ? current.selectedId : '',
           currentView: { status: 'unknown', message,
             popupHelp: ['temu-login-popup', 'temu-login-timeout', 'TimeoutError'].includes(error?.code) ||
-              error?.name === 'TimeoutError' }, message });
+              error?.name === 'TimeoutError' }, message }));
       }).finally(() => { switching = undefined; switchAbort = undefined; });
       return result(switchingState);
     },

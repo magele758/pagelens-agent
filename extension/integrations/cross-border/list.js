@@ -177,7 +177,7 @@ export async function listTemu(params, staged, context, {
   try {
     const sessionContext = pricingShop ? { ...context, pricingShop } : context;
     const verifiedBrowserShop = pricingShop?.browserRegistered === true;
-    session = await openTemuTaskSession(openSession, { signal, keep: true, ...(pricingShop && { chromeApi: api }),
+    session = await openTemuTaskSession(openSession, { signal, keep: true, chromeApi: api,
       ...(verifiedBrowserShop && { fresh: true, keepLoginTab: false }),
       ...(preferredDraft && { windowId: preferredDraft.tab.windowId }) },
       titleRecovery || packageRecovery || preferredDraft || verifiedBrowserShop
@@ -413,7 +413,7 @@ function shopeeInput(product) {
   };
 }
 
-export async function listShopee(params, staged, { signal }, { openSession = hostedSession, batch = runProductBatch } = {}) {
+export async function listShopee(params, staged, { signal }, { api, openSession = hostedSession, batch = runProductBatch } = {}) {
   const input = { ...shopeeInput(staged.product), publishSite: params.site };
   if (!input.imagePath || !input.description || !text(String(input.sku || '')) ||
       !input.sizeChart && input.sizeChartImagePath || staged.product.variantGroups?.length && !input.variant)
@@ -430,7 +430,7 @@ export async function listShopee(params, staged, { signal }, { openSession = hos
   if (globalThis.chrome?.permissions && !await chrome.permissions.contains({ origins: ['https://seller.shopee.cn/*'] }))
     return { status: 'needs_review', message: '插件还未获 Shopee 站点权限。', data: { preflight: true } };
   const shopId = String(params.shopId);
-  const session = await openSession('shopee', { shopId, signal, keep: true });
+  const session = await openSession('shopee', { shopId, signal, keep: true, ...(api && { chromeApi: api }) });
   let job;
   try {
     if (params.shopName && session.name !== params.shopName)
@@ -456,7 +456,7 @@ export async function listShopee(params, staged, { signal }, { openSession = hos
   } finally { await session.release(); }
 }
 
-export async function executeListing(params, context, { materialize = materializeProduct, temu = listTemu, shopee = listShopee } = {}) {
+export async function executeListing(params, context, { api, materialize = materializeProduct, temu = listTemu, shopee = listShopee } = {}) {
   const { approved, signal } = context;
   if (approved !== true) throw Error('该刊登任务没有对应的 Bot 确认。');
   if (params?.verifyCreatedProduct !== undefined) throw Error('只读商品回执核对必须使用专用插件任务。');
@@ -502,7 +502,7 @@ export async function executeListing(params, context, { materialize = materializ
   try {
     signal.throwIfAborted();
     const run = params.platform === 'temu' ? temu : shopee;
-    return listingResult(params, await run(params, staged, context));
+    return listingResult(params, await run(params, staged, context, ...(api ? [{ api }] : [])));
   } catch (error) {
     if (error.code === 'hosted-login' || error.code === 'login-required')
       return listingResult(params, { status: 'needs_review', message: '请先登录对应的卖家中心。', data: { code: 'login-required', preflight: true } });

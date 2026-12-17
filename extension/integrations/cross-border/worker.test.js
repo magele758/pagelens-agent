@@ -1156,3 +1156,24 @@ test('TikTok Shop reads only from a paired workbench with matching identity, ind
   assert.deepEqual(await worker.managePlatformAccounts(command, actualSource), { shops: [] });
   assert.equal(calls, 1);
 });
+
+test('the workbench can delete an account during login but cannot start a second login', async () => {
+  const calls = [];
+  const { worker } = fixture({
+    fetcher: async url => json(url.endsWith('/next') ? { task: null } : { scope: browserIdentity }),
+    readWorkbenchScope: async () => browserIdentity,
+    temuLogin: {
+      ...accountStore,
+      isSwitching: () => true,
+      async managePlatformAccounts(action, payload) {
+        calls.push({ action, payload });
+        return accountOverview;
+      },
+    },
+  });
+  const fields = { platformId: 'temu', id: 'other' };
+  await assert.rejects(worker.managePlatformAccounts({ action: 'login', ...fields }, actualSource),
+    { code: 'platform-account-busy' });
+  await worker.managePlatformAccounts({ action: 'delete', ...fields }, actualSource);
+  assert.deepEqual(calls, [{ action: 'delete', payload: fields }]);
+});

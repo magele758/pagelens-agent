@@ -24,7 +24,7 @@ export function onlinePricingBook(snapshot) {
 }
 
 export async function executePricingSheetRead({ platform, url } = {}, { approved, signal } = {}, {
-  read = readOnlineWorkbook, save = saveBook,
+  api, read = readOnlineWorkbook, save = saveBook,
 } = {}) {
   if (approved !== true) throw Error('请先确认同步腾讯核价表。');
   if (platform !== 'temu' || !isTencentSheetUrl(url)) {
@@ -35,7 +35,7 @@ export async function executePricingSheetRead({ platform, url } = {}, { approved
   const readSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
   let book;
   try {
-    const workbook = await read(url, { signal: readSignal });
+    const workbook = await read(url, { signal: readSignal, ...(api && { api }) });
     if (!workbook.sheets?.length || workbook.sheets.length > maxSheets) {
       return issue('工作表数量超出在线同步范围，或未读取到工作表。');
     }

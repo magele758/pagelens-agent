@@ -47,7 +47,7 @@ async function sellerWindow(source) {
   return matches[0];
 }
 
-async function openCollector(id, windowId, visible, lane, signal, onLogin, { reuseOrders = true } = {}) {
+async function openCollector(id, windowId, visible, lane, signal, onLogin, { reuseOrders = true, api = chrome } = {}) {
   signal?.throwIfAborted();
   const config = dailySources[id];
   const anchor = id !== "orders" ? await sellerWindow(id) : undefined;
@@ -72,7 +72,7 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
     lane.windowId = win.id;
     lane.tabId = tab.id;
   } else {
-    tab = await chrome.tabs.create({ url: targetUrl, active: visible,
+    tab = await api.tabs.create({ url: targetUrl, active: visible,
       ...(Number.isInteger(windowId) && { windowId }),
       ...(anchor && windowId === undefined && { windowId: anchor.windowId, openerTabId: anchor.id }) });
   }
@@ -289,13 +289,13 @@ async function collectRows(id, collector, section, filters) {
 
 // Execute only the requested page/sections; a dispatcher owns planning and the final report.
 export async function readRequestedDailySections(source, sections, {
-  startDay, endDay, expectedAccount, signal, includeMetricValues = false,
+  startDay, endDay, expectedAccount, signal, api, includeMetricValues = false,
 } = {}) {
   const config = dailySources[source];
   if (!config || sections.some(section => !config.sections.includes(section)))
     throw Error("指定的数据模块或区块不存在。");
   const filters = source === "orders" ? { ...orderFilters(startDay || dayInChina(), endDay || dayInChina()), expectedAccount } : { expectedAccount };
-  const collector = await openCollector(source, undefined, false, null, signal, undefined, { reuseOrders: false });
+  const collector = await openCollector(source, undefined, false, null, signal, undefined, { reuseOrders: false, api });
   try {
     if (source === "orders") await applyOrderFilters(collector, sections[0], filters);
     const results = [];

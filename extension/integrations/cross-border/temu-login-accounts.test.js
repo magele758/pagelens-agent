@@ -460,3 +460,62 @@ test('first native connection preserves additional accounts for the same owner o
   assert.equal(writes, 1);
   assert.equal(JSON.stringify(api.storage.local.values).includes(credential.password), false);
 });
+
+for (const succeeds of [true, false]) test(`account deletion survives pending login and restart (success=${succeeds})`, async () => {
+  const api = apiFor();
+  let finish, ready, seller;
+  const waiting = new Promise(resolve => { ready = resolve; });
+  const gate = new Promise(resolve => { finish = resolve; });
+  const manager = createTemuLoginAccounts(api, {
+    session: async () => {
+      if (seller) return seller;
+      throw Object.assign(Error(), { code: 'login-required' });
+    },
+    recover: async (_, { reportProgress }) => {
+      ready();
+      await gate;
+      await reportProgress({ step: '正在核对登录', tabId: 45 });
+      if (!succeeds) throw Error('stopped');
+      seller = { tab: { id: 45, windowId: 2 }, name: 'Sample' };
+      return seller.tab;
+    },
+    readSite: async () => '英国站',
+  });
+  const call = (action, payload = {}) => manager.managePlatformAccounts(action, payload, config);
+  const [first] = (await call('save', credential)).accounts;
+  const other = (await call('save', { ...credential, label: '另一账号', identifier: '13800000000' }))
+    .accounts.find(row => row.id !== first.id);
+  await call('login', { platformId, id: first.id });
+  await waiting;
+  await assert.rejects(call('delete', { platformId, id: first.id }), { code: 'platform-account-logging-in' });
+  const result = await call('delete', { platformId, id: other.id });
+  assert.deepEqual(result.accounts.map(row => row.id), [first.id]);
+  assert.equal(manager.isSwitching(), true);
+  finish();
+  while (manager.isSwitching()) await new Promise(setImmediate);
+  assert.equal((await call('list')).current.status, succeeds ? 'logged-in' : 'unknown');
+  api.storage.session = memory();
+  const restored = await createTemuLoginAccounts(api).managePlatformAccounts('list', {}, config);
+  assert.deepEqual(restored.accounts.map(row => row.id), [first.id]);
+});
+
+test('explicitly confirming deletion of the pending account stops only its login', async () => {
+  const api = apiFor();
+  let started;
+  const prompt = new Promise(resolve => { started = resolve; });
+  const manager = createTemuLoginAccounts(api, {
+    session: async () => { throw Object.assign(Error(), { code: 'login-required' }); },
+    recover: async (_, { signal }) => new Promise((resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+      started();
+    }),
+  });
+  const call = (action, payload = {}) => manager.managePlatformAccounts(action, payload, config);
+  const [{ id }] = (await call('save', credential)).accounts;
+  await call('login', { platformId, id });
+  await prompt;
+  const request = platformAccountRequest({ action: 'delete', id, platformId, stopLogin: true });
+  const value = await call(request.action, request.payload);
+  assert.equal(manager.isSwitching(), false);
+  assert.equal(value.accounts.length, 0);
+});

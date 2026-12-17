@@ -30,7 +30,7 @@ function validatedJobs(params) {
   });
 }
 
-export async function executeDailyOperations(params, { signal, approved }, { collect = executeCollect } = {}) {
+export async function executeDailyOperations(params, { signal, approved }, { api, collect = executeCollect } = {}) {
   if (approved !== true) throw Error('请确认要采集的每日运营项目。');
   const jobs = validatedJobs(params);
   const results = Array(jobs.length);
@@ -47,7 +47,7 @@ export async function executeDailyOperations(params, { signal, approved }, { col
     signal.throwIfAborted();
     const { groupId, job } = jobs[index];
     try {
-      const reply = await collect(job, { signal, includeMetricValues: true });
+      const reply = await collect(job, { signal, includeMetricValues: true, ...(api && { api }) });
       const metrics = new Map((reply.data?.metrics || []).map(row => [row.metric, row]));
       results[index] = job.metrics.map(metric => ({
         ...(metrics.get(metric) || { complete: false, message: '未收到这一项的采集结果。' }), metric, groupId,
