@@ -5,7 +5,15 @@
 
 import { SCOPE_LABELS, SCOPE_PRESETS, hasActiveToken, tokenFileName } from "../lib/bridge/auth.js";
 import { DEFAULT_ALLOWED_ORIGINS } from "../lib/bridge/policy.js";
-import { TOKENS_KEY, addAgentToken, listAgentTokens, loadAgentTokens, removeAgentToken, revokeAgentToken } from "../lib/bridge/token-store.js";
+import {
+  TOKENS_KEY,
+  addAgentToken,
+  listAgentTokens,
+  loadAgentTokens,
+  removeAgentToken,
+  revokeAgentToken,
+  updateAgentTokenOrigins,
+} from "../lib/bridge/token-store.js";
 import { GATEWAY_STATUS_KEY } from "../lib/bridge/gateway.js";
 import { ensureOptionalAccess } from "../lib/optional-permissions.js";
 import { loadSettings, modifySettings } from "../lib/storage.js";
@@ -159,11 +167,24 @@ export function createAgentGatewayPanel({
   }
 
   let visibleTokens = [];
+  let editingTokenId = null;
+  let editingDraft = "";
+  let paintSeq = 0;
 
-  async function paintTokens() {
+  async function paintTokens({ preserveActiveEditor = false } = {}) {
+    const seq = ++paintSeq;
     const list = await listAgentTokens();
+    if (seq !== paintSeq) return;
     visibleTokens = list;
     const ul = $("agent-token-list");
+    if (preserveActiveEditor && editingTokenId && ul.contains(document.activeElement)) {
+      const stillActive = list.some((t) => t.id === editingTokenId && t.state === "active");
+      if (stillActive) return;
+    }
+    if (editingTokenId && !list.some((t) => t.id === editingTokenId && t.state === "active")) {
+      editingTokenId = null;
+      editingDraft = "";
+    }
     ul.replaceChildren();
     if (!list.length) {
       const li = document.createElement("li");
@@ -173,31 +194,126 @@ export function createAgentGatewayPanel({
     for (const t of list.slice().reverse()) {
       const li = document.createElement("li");
       li.classList.toggle("inactive", t.state !== "active");
+      li.dataset.tokenId = t.id;
+      const head = document.createElement("div");
+      head.className = "agent-token-row";
       const info = document.createElement("div");
+      info.className = "agent-token-info";
       const title = document.createElement("strong");
       title.textContent = `${t.name} · ${TOKEN_STATE_TEXT[t.state] || t.state}`;
       const meta = document.createElement("small");
       meta.textContent = `scope：${t.scopes.join(", ") || "无"}\n网站：${t.origins.join(", ") || "无"}\n出站白名单：${t.egress?.join(", ") || "无"}${t.skipIrreversible ? "\n⚠️ 免不可逆清单确认" : ""}\n创建 ${fmtTime(t.createdAt)} · 过期 ${t.expiresAt ? fmtTime(t.expiresAt) : "永不"}`;
       meta.style.whiteSpace = "pre-line";
       info.append(title, meta);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "compact secondary";
+
+      const actions = document.createElement("div");
+      actions.className = "agent-token-actions";
       if (t.state === "active") {
-        btn.textContent = "吊销";
-        btn.addEventListener("click", async () => {
+        const editBtn = document.createElement("button");
+        editBtn.type = "button";
+        editBtn.className = "compact secondary";
+        editBtn.dataset.action = "edit-origins";
+        editBtn.textContent = editingTokenId === t.id ? "收起" : "编辑网站";
+        editBtn.addEventListener("click", () => {
+          if (editingTokenId === t.id) {
+            editingTokenId = null;
+            editingDraft = "";
+          } else {
+            editingTokenId = t.id;
+            editingDraft = t.origins.join("\n");
+          }
+          paintTokens().catch(() => {});
+        });
+
+        const revokeBtn = document.createElement("button");
+        revokeBtn.type = "button";
+        revokeBtn.className = "compact secondary";
+        revokeBtn.textContent = "吊销";
+        revokeBtn.addEventListener("click", async () => {
           if (!confirm(`吊销 token「${t.name}」？使用它的 Agent 下一次调用就会被拒绝。`)) return;
+          if (editingTokenId === t.id) {
+            editingTokenId = null;
+            editingDraft = "";
+          }
           await revokeAgentToken(t.id);
           await refresh();
         });
+        actions.append(editBtn, revokeBtn);
       } else {
-        btn.textContent = "删除";
-        btn.addEventListener("click", async () => {
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "compact secondary";
+        removeBtn.textContent = "删除";
+        removeBtn.addEventListener("click", async () => {
           await removeAgentToken(t.id);
           await refresh();
         });
+        actions.append(removeBtn);
       }
-      li.append(info, btn);
+      head.append(info, actions);
+      li.append(head);
+
+      if (t.state === "active" && editingTokenId === t.id) {
+        const editor = document.createElement("div");
+        editor.className = "agent-token-editor";
+        const label = document.createElement("label");
+        label.className = "field";
+        label.textContent = "允许的网站（每行一个；* = 所有 http/https 网站）";
+        const textarea = document.createElement("textarea");
+        textarea.rows = 3;
+        textarea.spellcheck = false;
+        textarea.className = "agent-token-origins-edit";
+        textarea.value = editingDraft;
+        textarea.addEventListener("input", () => {
+          editingDraft = textarea.value;
+        });
+        label.append(textarea);
+
+        const row = document.createElement("div");
+        row.className = "row-btns";
+        const saveBtn = document.createElement("button");
+        saveBtn.type = "button";
+        saveBtn.className = "compact";
+        saveBtn.dataset.action = "save-origins";
+        saveBtn.textContent = "保存";
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "compact secondary";
+        cancelBtn.dataset.action = "cancel-origins";
+        cancelBtn.textContent = "取消";
+        const inlineStatus = document.createElement("span");
+        inlineStatus.className = "status";
+        inlineStatus.setAttribute("role", "status");
+
+        saveBtn.addEventListener("click", async () => {
+          saveBtn.disabled = true;
+          try {
+            const { invalidCount } = await updateAgentTokenOrigins(t.id, textarea.value);
+            editingTokenId = null;
+            editingDraft = "";
+            setStatus(
+              "agent-token-status",
+              invalidCount ? `已保存「${t.name}」的允许网站；忽略了 ${invalidCount} 个无效网站。` : `已保存「${t.name}」的允许网站，立即生效。`,
+              invalidCount ? "bad" : "ok",
+            );
+            await refresh();
+          } catch (err) {
+            saveBtn.disabled = false;
+            inlineStatus.textContent = err?.message || String(err);
+            inlineStatus.classList.remove("ok");
+            inlineStatus.classList.add("bad");
+          }
+        });
+        cancelBtn.addEventListener("click", () => {
+          editingTokenId = null;
+          editingDraft = "";
+          paintTokens().catch(() => {});
+        });
+
+        row.append(saveBtn, cancelBtn, inlineStatus);
+        editor.append(label, row);
+        li.append(editor);
+      }
       ul.append(li);
     }
   }
@@ -227,12 +343,12 @@ export function createAgentGatewayPanel({
     paintGateway();
   }
 
-  async function refresh() {
+  async function refresh(opts) {
     enabled = (await loadSettings()).agentGatewayEnabled === true;
     const got = await chrome.storage.session?.get(GATEWAY_STATUS_KEY).catch(() => ({}));
     status = got?.[GATEWAY_STATUS_KEY] || null;
     paintGateway();
-    await paintTokens();
+    await paintTokens(opts);
   }
 
   async function createToken() {
@@ -413,7 +529,9 @@ export function createAgentGatewayPanel({
       status = changes[GATEWAY_STATUS_KEY].newValue || null;
       paintGateway();
     }
-    if (area === "local" && (changes[TOKENS_KEY] || changes.settings)) refresh().catch(() => {});
+    if (area === "local" && (changes[TOKENS_KEY] || changes.settings)) {
+      refresh({ preserveActiveEditor: !changes[TOKENS_KEY] }).catch(() => {});
+    }
   });
 
   hub?.onStatus?.((snap) => paintOutboundHubs(snap));

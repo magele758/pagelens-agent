@@ -1009,8 +1009,7 @@
   padding: 0;
 }
 
-.mx-approval-list li,
-.agent-token-list li {
+.mx-approval-list li {
   display: flex;
   gap: 8px;
   align-items: flex-start;
@@ -1018,6 +1017,50 @@
   padding: 8px 0;
   border-bottom: 1px solid var(--line);
   font-size: 11px;
+}
+
+.agent-token-list li {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+  font-size: 11px;
+}
+
+.agent-token-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  justify-content: space-between;
+}
+
+.agent-token-info {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.agent-token-actions {
+  display: flex;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.agent-token-editor {
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--bg);
+}
+
+.agent-token-editor .field {
+  margin-top: 0;
+}
+
+.agent-token-editor textarea {
+  width: 100%;
+  box-sizing: border-box;
+  margin-top: 4px;
 }
 
 .agent-token-list li.inactive {

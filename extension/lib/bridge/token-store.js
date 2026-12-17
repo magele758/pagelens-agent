@@ -8,9 +8,11 @@ import {
   createTaskTokenRecord,
   createTokenRecord,
   normalizeTokenList,
+  normalizeTokenOrigins,
   publicTokenInfo,
   tokenState,
 } from "./auth.js";
+import { isValidOriginPattern } from "./policy.js";
 
 export const TOKENS_KEY = "agentTokens";
 export const TASK_TOKENS_KEY = "agentTaskTokens";
@@ -54,6 +56,38 @@ export async function addAgentToken(spec, { storage, now = Date.now() } = {}) {
 
 export async function revokeAgentToken(id, { storage, now = Date.now() } = {}) {
   return mutate(storage, (list) => list.map((r) => (r.id === id && r.revokedAt == null ? { ...r, revokedAt: now } : r)));
+}
+
+/**
+ * 原地更新有效 token 的允许网站范围（不改变 token 哈希与其余权限），写入后立即对下一次调用生效。
+ */
+export async function updateAgentTokenOrigins(id, origins, { storage, now = Date.now() } = {}) {
+  const targetId = String(id || "").trim();
+  const rawItems = Array.isArray(origins)
+    ? origins
+    : typeof origins === "string"
+      ? origins.split(/[\s,]+/)
+      : [];
+  const nonEmpty = rawItems.map((item) => String(item || "").trim()).filter(Boolean);
+  const normalized = normalizeTokenOrigins(nonEmpty);
+  if (!normalized.length) {
+    throw new Error("至少填一个有效网站（或 *）。");
+  }
+  const invalidCount = nonEmpty.filter((item) => !isValidOriginPattern(item.replace(/\/+$/, ""))).length;
+  let updated = null;
+  await mutate(storage, (list) => {
+    const existing = list.find((r) => r.id === targetId);
+    if (!existing) throw new Error("未找到对应 token。");
+    if (tokenState(existing, now) !== "active") {
+      throw new Error("只能修改有效 token 的允许网站。");
+    }
+    return list.map((r) => {
+      if (r.id !== targetId) return r;
+      updated = { ...r, origins: normalized };
+      return updated;
+    });
+  });
+  return { info: publicTokenInfo(updated, now), invalidCount };
 }
 
 export async function removeAgentToken(id, { storage } = {}) {
