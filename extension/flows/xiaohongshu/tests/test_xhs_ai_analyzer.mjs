@@ -2831,6 +2831,526 @@ test("Bot and gateway default completions normalize synthetic AbortError to mode
   }
 });
 
+test("analyzeXhsLeadsWithModel commits batch leads and noteInsights atomically when normalizeMarketInsight throws", async () => {
+  const THROW_MARKET_SENTINEL = "__THROW_MARKET_OVERVIEW__";
+  const notes = [
+    { noteId: "note-atomic-1", title: "笔记一：温和防晒", content: "敏感肌想买温和防晒" },
+    { noteId: "note-atomic-2", title: "笔记二：通勤防晒", content: "油皮通勤怎么选防晒" },
+  ];
+  const leads = [
+    {
+      userId: "u-atomic-1",
+      nickname: "买家一",
+      role: "commenter",
+      sourceNoteId: "note-atomic-1",
+      commentExcerpt: "这个温和防晒多少钱",
+      intentScore: 60,
+      tier: "high",
+    },
+    {
+      userId: "u-atomic-2",
+      nickname: "买家二",
+      role: "commenter",
+      sourceNoteId: "note-atomic-2",
+      commentExcerpt: "通勤防晒求推荐",
+      intentScore: 68,
+      tier: "high",
+    },
+  ];
+
+  const seenBatches = [];
+  let getterTriggered = 0;
+  const originalJsonParse = JSON.parse;
+  JSON.parse = function patchedJsonParse(...args) {
+    const parsed = originalJsonParse.apply(this, args);
+    if (
+      parsed
+      && typeof parsed === "object"
+      && parsed.marketInsight
+      && typeof parsed.marketInsight === "object"
+      && parsed.marketInsight.overview === THROW_MARKET_SENTINEL
+    ) {
+      Object.defineProperty(parsed.marketInsight, "overview", {
+        get() {
+          getterTriggered += 1;
+          throw new Error("bad market");
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    }
+    return parsed;
+  };
+
+  let result;
+  try {
+    result = await analyzeXhsLeadsWithModel({
+      notesWithDetails: notes,
+      leads,
+      marketingGoal: "找高意向防晒买家",
+      complete: async args => {
+        const payload = parseUntrustedPayloadRaw(args.messages);
+        seenBatches.push({
+          noteIds: payload.notes.map(note => note.noteId),
+          leadKeys: payload.leads.map(lead => lead.leadKey),
+        });
+        if (seenBatches.length === 1) {
+          throw codedError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+        }
+        if (seenBatches.length === 2) {
+          return leadReply({
+            insights: [
+              { noteId: "note-atomic-1", relevanceScore: 88, category: "需求", summary: "敏感肌防晒询价", worthReading: true },
+            ],
+            leads: [
+              {
+                leadKey: "u-atomic-1",
+                qualified: true,
+                fitScore: 91,
+                tier: "high",
+                buyerStage: "选型",
+                painPoint: "怕闷痘",
+                matchReason: "明确询价",
+                suggestedAngle: SAFE_ANGLE,
+              },
+            ],
+            market: {
+              overview: "笔记一有效市场洞察",
+              topPainPoints: ["怕闷痘"],
+              recommendedKeywords: ["敏感肌防晒"],
+            },
+          });
+        }
+        return leadReply({
+          insights: [
+            { noteId: "note-atomic-2", relevanceScore: 94, category: "需求", summary: "不应提交的孤儿笔记洞察", worthReading: true },
+          ],
+          leads: [
+            {
+              leadKey: "u-atomic-2",
+              qualified: true,
+              fitScore: 95,
+              tier: "high",
+              buyerStage: "决策",
+              painPoint: "不应提交的痛点",
+              matchReason: "半片二提交前失败",
+              suggestedAngle: SAFE_ANGLE,
+            },
+          ],
+          market: {
+            overview: THROW_MARKET_SENTINEL,
+            topPainPoints: ["不应提交的市场痛点"],
+            recommendedKeywords: ["不应提交词"],
+          },
+        });
+      },
+    });
+  } finally {
+    JSON.parse = originalJsonParse;
+  }
+
+  assert.equal(JSON.parse, originalJsonParse);
+  assert.equal(getterTriggered, 1);
+  assert.deepEqual(seenBatches, [
+    { noteIds: ["note-atomic-1", "note-atomic-2"], leadKeys: ["u-atomic-1", "u-atomic-2"] },
+    { noteIds: ["note-atomic-1"], leadKeys: ["u-atomic-1"] },
+    { noteIds: ["note-atomic-2"], leadKeys: ["u-atomic-2"] },
+  ]);
+  assert.equal(result.analysisStatus.status, "partial");
+  assert.equal(result.analysisStatus.analyzedLeads, 1);
+  assert.equal(result.analysisStatus.analyzedNotes, 1);
+  assert.equal(result.analysisStatus.failedBatches, 1);
+  assert.equal(result.analysisStatus.totalBatches, 1);
+  assert.match(result.analysisStatus.warning, /bad market/);
+
+  const lead1 = result.leads.find(lead => lead.userId === "u-atomic-1");
+  const lead2 = result.leads.find(lead => lead.userId === "u-atomic-2");
+  assert.ok(lead1);
+  assert.ok(lead2);
+  assert.equal(lead1.aiAnalyzed, true);
+  assert.equal(lead1.aiQualified, true);
+  assert.equal(lead1.tier, "high");
+  assert.equal(lead1.intentScore, 91);
+  assert.equal(lead1.scoreSource, "ai");
+
+  assert.equal(lead2.aiAnalyzed, undefined);
+  assert.equal(lead2.aiQualified, undefined);
+  assert.equal(lead2.aiScore, undefined);
+  assert.equal(lead2.aiTier, undefined);
+  assert.equal(lead2.scoreSource, undefined);
+  assert.equal(lead2.intentScore, 68);
+  assert.equal(lead2.tier, "high");
+  assert.equal(lead2.ruleIntentScore, 68);
+  assert.equal(lead2.ruleTier, "high");
+
+  assert.deepEqual(result.noteInsights.map(item => item.noteId), ["note-atomic-1"]);
+  assert.equal(result.marketSummary.overview, "笔记一有效市场洞察");
+  assert.deepEqual(result.marketSummary.topPainPoints, ["怕闷痘"]);
+  assert.deepEqual(result.marketSummary.recommendedKeywords, ["敏感肌防晒"]);
+  assert.deepEqual(
+    selectValuableLeads(result, undefined, "high_medium", true).leads.map(lead => lead.userId),
+    ["u-atomic-1"],
+  );
+});
+
+test("Bot enforces strict SSE blank-line framing for [DONE], avoids malformed-JSON content_filter heuristic, and preserves multi-data content_filter", async () => {
+  const baseUrl = "https://gateway.example.org";
+
+  // 1. Stream ending with `data: [DONE]\n` (single newline, no blank line) after valid content delta rejects with INCOMPLETE.
+  for (const [label, doneTail] of [
+    ["single LF without blank line", "data: [DONE]\n"],
+    ["single CRLF without blank line", "data: [DONE]\r\n"],
+    ["bare [DONE] without trailing newline", "data: [DONE]"],
+  ]) {
+    let doneCalls = 0;
+    const incompleteDone = createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async () => {
+        doneCalls += 1;
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"已输出的有效内容"},"finish_reason":"stop"}]}\n\n',
+          doneTail,
+        ]);
+      },
+    });
+    await assert.rejects(
+      incompleteDone({ messages: [], maxTokens: 1200 }),
+      error => error.code === BOT_MODEL_ERROR_CODES.INCOMPLETE && /未返回完整/.test(error.message),
+      label,
+    );
+    assert.equal(doneCalls, 1, label);
+  }
+
+  // 2. Malformed/truncated JSON SSE event mentioning "content_filter" classifies as INCOMPLETE (not CONTENT_FILTERED)
+  //    and triggers half-split recovery in analyzeXhsLeadsWithModel.
+  const malformedFilterSse = 'data: {"choices":[{"delta":{"content":"mention content_filter"\n\n';
+  let malformedDirectCalls = 0;
+  const malformedDirect = createXhsBotCompletion({ baseUrl }, {
+    fetchImpl: async () => {
+      malformedDirectCalls += 1;
+      return sseResponse([malformedFilterSse]);
+    },
+  });
+  await assert.rejects(
+    malformedDirect({ messages: [], maxTokens: 1200 }),
+    error => error.code === BOT_MODEL_ERROR_CODES.INCOMPLETE
+      && error.code !== BOT_MODEL_ERROR_CODES.CONTENT_FILTERED
+      && /未返回完整/.test(error.message),
+  );
+  assert.equal(malformedDirectCalls, 1);
+
+  const splitNotes = [
+    { noteId: "n-sse-1", title: "笔记一", content: "正文一" },
+    { noteId: "n-sse-2", title: "笔记二", content: "正文二" },
+  ];
+  const splitLeads = [
+    { userId: "u-sse-1", nickname: "甲", role: "commenter", sourceNoteId: "n-sse-1", commentExcerpt: "想买防晒", intentScore: 30, tier: "watch" },
+    { userId: "u-sse-2", nickname: "乙", role: "commenter", sourceNoteId: "n-sse-2", commentExcerpt: "求推荐", intentScore: 35, tier: "watch" },
+  ];
+  const recoveryBatchSizes = [];
+  const recovered = await analyzeXhsLeadsWithModel({
+    notesWithDetails: splitNotes,
+    leads: splitLeads,
+    marketingGoal: "找高意向买家",
+    complete: createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async (_, init) => {
+        const body = JSON.parse(init.body);
+        const payload = parseUntrustedPayloadRaw(body.messages);
+        recoveryBatchSizes.push(payload.leads.length);
+        if (recoveryBatchSizes.length === 1) {
+          return sseResponse([malformedFilterSse]);
+        }
+        const content = leadReply({
+          insights: payload.notes.map(note => ({
+            noteId: note.noteId,
+            relevanceScore: 82,
+            category: "需求",
+            summary: `${note.title}拆批恢复`,
+            worthReading: true,
+          })),
+          leads: payload.leads.map(lead => ({
+            leadKey: lead.leadKey,
+            qualified: true,
+            fitScore: 88,
+            tier: "high",
+            buyerStage: "选型",
+            painPoint: "不会选",
+            matchReason: "拆批恢复成功",
+            suggestedAngle: SAFE_ANGLE,
+          })),
+        });
+        return sseResponse([
+          `data: ${JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] })}\n\n`,
+          "data: [DONE]\n\n",
+        ]);
+      },
+    }),
+  });
+  assert.deepEqual(recoveryBatchSizes, [2, 1, 1]);
+  assert.equal(recovered.analysisStatus.status, "complete");
+  assert.equal(recovered.analysisStatus.errorCode, null);
+  assert.equal(recovered.analysisStatus.failedBatches, 0);
+  assert.equal(recovered.analysisStatus.totalBatches, 1);
+  assert.equal(recovered.analysisStatus.analyzedLeads, 2);
+  assert.equal(recovered.analysisStatus.analyzedNotes, 2);
+  assert.equal(recovered.leads.every(lead => lead.aiAnalyzed === true && lead.aiQualified === true), true);
+
+  // 3. Valid multi-line `data:` JSON `{"error":\n{"code":"content_filter"}}` terminated by a blank line
+  //    still classifies as CONTENT_FILTERED in 1 call with 0 retries and 0 split retries.
+  const multiLineFilterSse = 'data: {"error":\ndata: {"code":"content_filter"}}\n\n';
+  let multiLineDirectCalls = 0;
+  const multiLineDirect = createXhsBotCompletion({ baseUrl }, {
+    fetchImpl: async () => {
+      multiLineDirectCalls += 1;
+      return sseResponse([multiLineFilterSse]);
+    },
+  });
+  await assert.rejects(
+    multiLineDirect({ messages: [], maxTokens: 1200 }),
+    error => error.code === BOT_MODEL_ERROR_CODES.CONTENT_FILTERED && /内容过滤/.test(error.message),
+  );
+  assert.equal(multiLineDirectCalls, 1);
+
+  let multiLineAnalyzerCalls = 0;
+  const multiLineAnalyzerResult = await analyzeXhsLeadsWithModel({
+    notesWithDetails: splitNotes,
+    leads: splitLeads,
+    marketingGoal: "找高意向买家",
+    complete: createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async () => {
+        multiLineAnalyzerCalls += 1;
+        return sseResponse([multiLineFilterSse]);
+      },
+    }),
+  });
+  assert.equal(multiLineAnalyzerCalls, 1);
+  assert.equal(multiLineAnalyzerResult.analysisStatus.status, "failed");
+  assert.equal(multiLineAnalyzerResult.analysisStatus.errorCode, BOT_MODEL_ERROR_CODES.CONTENT_FILTERED);
+  assert.equal(multiLineAnalyzerResult.analysisStatus.analyzedLeads, 0);
+  assert.equal(multiLineAnalyzerResult.analysisStatus.failedBatches, 1);
+  assert.equal(multiLineAnalyzerResult.analysisStatus.totalBatches, 1);
+});
+
+test("Bot and gateway completions reject foreign errors spoofing allowlisted model error codes without leaking private messages", async () => {
+  const controller = new AbortController();
+  assert.equal(controller.signal.aborted, false);
+  const foreignSpoofedAbort = () => Object.assign(new Error("PRIVATE_UNLABELED_MSG"), {
+    name: "AbortError",
+    code: BOT_MODEL_ERROR_CODES.TIMEOUT,
+  });
+  const foreignSpoofedPlain = () => Object.assign(new Error("PRIVATE_UNLABELED_MSG"), {
+    code: BOT_MODEL_ERROR_CODES.TIMEOUT,
+  });
+
+  const assertSanitizedNetworkError = (error) => {
+    assert.notEqual(error.name, "AbortError");
+    assert.equal(error.code, BOT_MODEL_ERROR_CODES.NETWORK);
+    assert.notEqual(error.code, BOT_MODEL_ERROR_CODES.TIMEOUT);
+    assert.equal(KNOWN_XHS_AI_ERROR_CODES.has(error.code), true);
+    assert.equal(String(error.code).includes("model_timeout"), false);
+    assert.equal(String(error.message).includes("PRIVATE_UNLABELED_MSG"), false);
+    assert.equal(String(error.message).includes("model_timeout"), false);
+    return true;
+  };
+
+  for (const [label, makeError] of [
+    ["foreign AbortError with model_timeout", foreignSpoofedAbort],
+    ["foreign Error with model_timeout", foreignSpoofedPlain],
+  ]) {
+    const botComplete = createXhsBotCompletion({ baseUrl: "https://gateway.example.org" }, {
+      fetchImpl: async () => {
+        throw makeError();
+      },
+    });
+    await assert.rejects(
+      botComplete({ messages: [], maxTokens: 1200, signal: controller.signal }),
+      assertSanitizedNetworkError,
+      `bot: ${label}`,
+    );
+
+    const gatewayComplete = createXhsGatewayDefaultCompletion({ flowReleaseStatus: FLOW_RELEASE_STATUS }, {
+      fetchImpl: async () => {
+        throw makeError();
+      },
+    });
+    await assert.rejects(
+      gatewayComplete({ messages: [], maxTokens: 1200, signal: controller.signal }),
+      assertSanitizedNetworkError,
+      `gateway-default: ${label}`,
+    );
+  }
+
+  let fetchCalls = 0;
+  const analyzerResult = await analyzeXhsLeadsWithModel({
+    notesWithDetails: [{ noteId: "n-spoof", title: "防晒", content: "正文" }],
+    leads: [
+      { userId: "u-spoof-1", nickname: "甲", role: "commenter", sourceNoteId: "n-spoof", commentExcerpt: "想了解", intentScore: 20, tier: "watch" },
+      { userId: "u-spoof-2", nickname: "乙", role: "commenter", sourceNoteId: "n-spoof", commentExcerpt: "多少钱", intentScore: 25, tier: "watch" },
+    ],
+    marketingGoal: "找买家",
+    signal: controller.signal,
+    complete: createXhsBotCompletion({ baseUrl: "https://gateway.example.org" }, {
+      fetchImpl: async () => {
+        fetchCalls += 1;
+        throw foreignSpoofedAbort();
+      },
+    }),
+  });
+  assert.equal(controller.signal.aborted, false);
+  assert.equal(fetchCalls, 1);
+  assert.equal(analyzerResult.analysisStatus.status, "failed");
+  assert.equal(analyzerResult.analysisStatus.errorCode, BOT_MODEL_ERROR_CODES.NETWORK);
+  assert.equal(analyzerResult.analysisStatus.analyzedLeads, 0);
+  assert.equal(analyzerResult.analysisStatus.failedBatches, 1);
+  assert.equal(analyzerResult.analysisStatus.totalBatches, 1);
+  assert.equal(String(analyzerResult.analysisStatus.warning).includes("PRIVATE_UNLABELED_MSG"), false);
+  assert.equal(String(analyzerResult.analysisStatus.warning).includes("model_timeout"), false);
+});
+
+test("analyzeXhsLeadsWithModel resets stale AI qualification on failed split half during reanalysis without mutating inputs", async () => {
+  const notes = [
+    { noteId: "n-reanalyze-1", title: "笔记一", content: "正文一" },
+    { noteId: "n-reanalyze-2", title: "笔记二", content: "正文二" },
+  ];
+  const previousLeads = [
+    {
+      userId: "u-reanalyze-1",
+      nickname: "旧高意向甲",
+      role: "commenter",
+      sourceNoteId: "n-reanalyze-1",
+      commentExcerpt: "求推荐新目标方案",
+      aiAnalyzed: true,
+      aiQualified: true,
+      tier: "high",
+      intentScore: 92,
+      aiScore: 92,
+      aiTier: "high",
+      scoreSource: "ai",
+      buyerStage: "旧阶段",
+      painPoint: "旧痛点",
+      matchReason: "旧原因",
+      suggestedAngle: "旧切入点",
+      ruleIntentScore: 15,
+      ruleTier: "watch",
+    },
+    {
+      userId: "u-reanalyze-2",
+      nickname: "旧高意向乙",
+      role: "commenter",
+      sourceNoteId: "n-reanalyze-2",
+      commentExcerpt: "先观望看看",
+      aiAnalyzed: true,
+      aiQualified: true,
+      tier: "high",
+      intentScore: 92,
+      aiScore: 92,
+      aiTier: "high",
+      scoreSource: "ai",
+      buyerStage: "旧阶段",
+      painPoint: "旧痛点",
+      matchReason: "旧原因",
+      suggestedAngle: "旧切入点",
+      ruleIntentScore: 15,
+      ruleTier: "watch",
+    },
+  ];
+  const originalSnapshot = structuredClone(previousLeads);
+
+  const seenLeadKeys = [];
+  const result = await analyzeXhsLeadsWithModel({
+    notesWithDetails: notes,
+    leads: previousLeads,
+    marketingGoal: "全新营销目标：寻找敏感肌修复精华买家",
+    complete: async args => {
+      const payload = parseUntrustedPayloadRaw(args.messages);
+      seenLeadKeys.push(payload.leads.map(lead => lead.leadKey));
+      if (seenLeadKeys.length === 1) {
+        throw codedError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+      }
+      if (seenLeadKeys.length === 2) {
+        return leadReply({
+          insights: [
+            { noteId: "n-reanalyze-1", relevanceScore: 86, category: "需求", summary: "新目标匹配", worthReading: true },
+          ],
+          leads: [
+            {
+              leadKey: "u-reanalyze-1",
+              qualified: true,
+              fitScore: 89,
+              tier: "high",
+              buyerStage: "新阶段",
+              painPoint: "新痛点",
+              matchReason: "符合新目标",
+              suggestedAngle: SAFE_ANGLE,
+            },
+          ],
+          market: { overview: "新目标复核结果", topPainPoints: ["新痛点"], recommendedKeywords: ["敏感肌修复精华"] },
+        });
+      }
+      throw codedError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK);
+    },
+  });
+
+  assert.deepEqual(seenLeadKeys, [
+    ["u-reanalyze-1", "u-reanalyze-2"],
+    ["u-reanalyze-1"],
+    ["u-reanalyze-2"],
+  ]);
+  assert.equal(result.analysisStatus.status, "partial");
+  assert.equal(result.analysisStatus.analyzedLeads, 1);
+  assert.equal(result.analysisStatus.analyzedNotes, 1);
+  assert.equal(result.analysisStatus.failedBatches, 1);
+  assert.equal(result.analysisStatus.totalBatches, 1);
+  assert.equal(result.analysisStatus.errorCode, BOT_MODEL_ERROR_CODES.NETWORK);
+
+  const reviewed = result.leads.find(lead => lead.userId === "u-reanalyze-1");
+  const reverted = result.leads.find(lead => lead.userId === "u-reanalyze-2");
+  assert.ok(reviewed);
+  assert.ok(reverted);
+
+  assert.equal(reviewed.aiAnalyzed, true);
+  assert.equal(reviewed.aiQualified, true);
+  assert.equal(reviewed.intentScore, 89);
+  assert.equal(reviewed.aiScore, 89);
+  assert.equal(reviewed.tier, "high");
+  assert.equal(reviewed.aiTier, "high");
+  assert.equal(reviewed.scoreSource, "ai");
+  assert.equal(reviewed.buyerStage, "新阶段");
+  assert.equal(reviewed.painPoint, "新痛点");
+  assert.equal(reviewed.matchReason, "符合新目标");
+  assert.equal(reviewed.suggestedAngle, SAFE_ANGLE);
+  assert.equal(reviewed.ruleIntentScore, 15);
+  assert.equal(reviewed.ruleTier, "watch");
+
+  assert.equal(reverted.ruleIntentScore, 15);
+  assert.equal(reverted.ruleTier, "watch");
+  assert.equal(reverted.intentScore, 15);
+  assert.equal(reverted.tier, "watch");
+  for (const staleField of [
+    "aiAnalyzed",
+    "aiQualified",
+    "aiScore",
+    "aiTier",
+    "scoreSource",
+    "buyerStage",
+    "painPoint",
+    "matchReason",
+    "suggestedAngle",
+  ]) {
+    assert.equal(reverted[staleField], undefined, `expected ${staleField} to be cleared`);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(reverted, staleField),
+      false,
+      `expected ${staleField} property to be deleted`,
+    );
+  }
+
+  assert.deepEqual(
+    selectValuableLeads(result, undefined, "high_medium", true).leads.map(lead => lead.userId),
+    ["u-reanalyze-1"],
+  );
+  assert.deepEqual(previousLeads, originalSnapshot);
+});
+
 const failures = [];
 for (const [name, fn] of tests) {
   try {
