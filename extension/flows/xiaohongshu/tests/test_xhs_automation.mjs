@@ -604,4 +604,121 @@ await test("rejects token prefixes in correlation ids and error codes and redact
   assert.match(reports[0].detail.error, /\[REDACTED_TOKEN\]/);
 });
 
+await test("uses the connected gateway default model when settings have no text model", async () => {
+  const gatewayBase = "https://gw.example";
+  const endpoint = `${gatewayBase}/api/model-proxy/v1/chat/completions`;
+  const flowReleaseStatus = { enabled: true, baseUrl: gatewayBase, hasHostPermission: true, industryCode: "6" };
+  const state = {
+    tab: { id: 7, windowId: 1, active: true, status: "complete", url: "https://example.com/" },
+  };
+  const go = (url) => {
+    state.tab = { ...state.tab, url, status: "complete", active: true };
+    return { ...state.tab };
+  };
+  const noteCard = {
+    noteId: "n1",
+    url: `${XHS_ORIGIN}/explore/n1?xsec_token=TOKn1&xsec_source=pc_search`,
+    title: "护肤好物",
+    authorName: "作者n1",
+    likes: 900,
+  };
+  const detail = {
+    note: {
+      noteId: "n1",
+      title: "护肤好物",
+      content: "正文询问怎么选",
+      likes: 900,
+      comments: 1,
+      commentsKnown: true,
+      authorName: "作者n1",
+      authorId: "authorn1xxxx",
+    },
+    comments: [{
+      userId: "userAAAA1",
+      nickname: "小王",
+      text: "请问这个多少钱？求链接",
+      profileUrl: `${XHS_ORIGIN}/user/profile/userAAAA1`,
+    }],
+  };
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const text = JSON.stringify(body.messages);
+    calls.push({
+      url,
+      model: body.model,
+      screening: text.includes("信息流初筛"),
+      industry: init.headers?.["x-industry-code"],
+    });
+    const content = text.includes("信息流初筛")
+      ? JSON.stringify({ decisions: [{ noteId: "n1", shouldOpen: true, relevanceScore: 90, category: "需求", reason: "询价" }] })
+      : JSON.stringify({
+        noteInsights: [{ noteId: "n1", relevanceScore: 80, category: "需求", summary: "询价", worthReading: true }],
+        leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 91, tier: "high", buyerStage: "比较", painPoint: "不会选", matchReason: "询价", suggestedAngle: "关注成分" }],
+        marketInsight: { overview: "网关深析", topPainPoints: ["不会选"], recommendedKeywords: ["温和护肤"] },
+      });
+    return Response.json({ choices: [{ message: { content } }] });
+  };
+  const tabs = {
+    async get(id) { return id === state.tab.id ? { ...state.tab } : null; },
+    async create({ url }) { return go(url); },
+    async update(_id, change) { return go(change.url); },
+  };
+  const scripting = {
+    async executeScript({ func, args }) {
+      const arg = args[0] || {};
+      if (func.name === "inspectXhsPageStatus") {
+        return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, hotTopics: [], warnings: [] } }];
+      }
+      if (func.name === "readXhsSearchAndTopics") {
+        if (arg.action === "submit-search") go(`${XHS_ORIGIN}/search_result?keyword=${encodeURIComponent(arg.keyword || "")}&source=web_search_result_notes&type=51`);
+        if (arg.action === "click-note") {
+          return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, notes: [noteCard], hotTopics: [], warnings: [], clicked: true, clickedNoteId: arg.noteId, modalOpen: false, action: "click-note" } }];
+        }
+        return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, notes: [noteCard], hotTopics: [], warnings: [], action: arg.action || "read" } }];
+      }
+      if (func.name === "readXhsNoteDetailAndComments") {
+        const closed = arg.action === "close-note";
+        return [{ result: { ok: true, url: state.tab.url, urlMatches: true, modalOpen: !closed, closed, riskSignal: null, ...detail, warnings: [], action: arg.action || "read" } }];
+      }
+      throw new Error(`unexpected func ${func.name}`);
+    },
+  };
+  const storage = {
+    async get() { return {}; },
+    async set() {},
+    async remove() {},
+    async clear() {},
+  };
+  const receipt = await runXhsCollectAutomation({
+    keywords: ["护肤"],
+    marketingGoal: "找护肤购买意向",
+    pacing: "fast",
+    criteria: { minLikes: 0, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+    tabId: state.tab.id,
+    autoUploadCrm: false,
+  }, {
+    settings: {},
+    storage,
+    tabs,
+    scripting,
+    fetchImpl,
+    sleep: async () => {},
+    requireHost: async () => "",
+    getFlowReleaseStatus: async () => flowReleaseStatus,
+    async getTab(tabId) {
+      assert.equal(tabId, state.tab.id);
+      return { ...state.tab };
+    },
+    pacer: { async run(_origin, fn) { return fn(); } },
+  });
+  assert.equal(receipt.ok, true, receipt.error || receipt.warnings?.join("；"));
+  assert.equal(receipt.aiStatus, "complete");
+  assert.ok(calls.length >= 2);
+  assert.ok(calls.some(call => call.screening));
+  assert.ok(calls.some(call => !call.screening));
+  assert.ok(calls.every(call => call.url === endpoint && call.model === "auto" && call.industry === "6"));
+  assert.equal(Object.hasOwn(receipt, "settings"), false);
+});
+
 console.log(`${passed} XHS automation tests passed`);

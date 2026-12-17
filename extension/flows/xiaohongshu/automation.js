@@ -107,6 +107,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     requireHost = url => requireHostUrl(url, { interactive: false }),
     pacer,
     fetchImpl,
+    sleep,
     getTab = tabId => getXhsTab(tabId, tabs),
   } = deps;
   const request = normalizeXhsCollectJob(job);
@@ -166,7 +167,10 @@ export async function runXhsCollectAutomation(job, deps = {}) {
         baseUrl: request.crmBaseUrl, flowReleaseStatus, settings, fetchImpl,
         requestPermission: requestCrmPermission, resolveIdentity: true, uploadFn: uploadToCrm,
       },
-      storage, settings, signal, tabs, scripting, requireHost, pacer, selectors,
+      flowReleaseStatus,
+      gatewayBaseUrl: request.crmBaseUrl,
+      fetchImpl,
+      storage, settings, signal, tabs, scripting, requireHost, pacer, selectors, sleep,
     });
     return {
       ok: result.ok !== false,

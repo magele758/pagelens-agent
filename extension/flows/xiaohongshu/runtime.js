@@ -30,15 +30,33 @@ import {
 } from "./page-extractors.js";
 import { createBrowsingRhythm, XHS_PACING_PROFILES } from "./human-pacing.js";
 import {
+  XHS_AUTO_MODEL,
+  XHS_GATEWAY_DEFAULT_MODEL,
+  XHS_GATEWAY_MODEL_LABEL,
   XHS_MARKETING_GOAL_KEY,
+  XHS_MODEL_PREF_KEY,
   analyzeXhsLeadsWithModel,
+  listXhsModelChoices,
   loadMarketingGoal,
+  loadXhsModelPref,
+  resolveXhsTextModel,
   saveMarketingGoal,
+  saveXhsModelPref,
   screenXhsFeedNotes,
   suggestXhsSearchKeywords,
 } from "./ai-analyzer.js";
 
 export { XHS_MARKETING_GOAL_KEY, XHS_PACING_PROFILES, loadMarketingGoal, saveMarketingGoal };
+export {
+  XHS_AUTO_MODEL,
+  XHS_GATEWAY_DEFAULT_MODEL,
+  XHS_GATEWAY_MODEL_LABEL,
+  XHS_MODEL_PREF_KEY,
+  listXhsModelChoices,
+  loadXhsModelPref,
+  resolveXhsTextModel,
+  saveXhsModelPref,
+};
 
 export const XHS_LAST_REPORT_KEY = "pagelens.xhs.lastReport.v1";
 
@@ -481,6 +499,11 @@ export async function reanalyzeXhsReport({
   settings,
   getSettings,
   complete,
+  modelRef,
+  flowReleaseStatus,
+  gatewayBaseUrl,
+  crmBaseUrl,
+  fetchImpl,
   signal,
   onProgress,
 } = {}) {
@@ -497,6 +520,11 @@ export async function reanalyzeXhsReport({
     settings,
     getSettings,
     complete,
+    modelRef,
+    flowReleaseStatus,
+    gatewayBaseUrl,
+    crmBaseUrl,
+    fetchImpl,
     signal,
     onProgress,
   });
@@ -520,6 +548,7 @@ export async function runXhsLeadDiscovery({
   tab, keywords, sort = "general", criteria = {}, signal, onProgress, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random,
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
+  modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
   categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null, background = false,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
@@ -547,7 +576,17 @@ export async function runXhsLeadDiscovery({
     let openedPage = false;
     const rhythm = createBrowsingRhythm({ profile: pacing, random: ctx.random });
     const goal = String(marketingGoal || "").trim();
-    const modelArgs = { settings, getSettings, complete, signal };
+    const effectiveFlowReleaseStatus = flowReleaseStatus ?? crm?.flowReleaseStatus ?? null;
+    const effectiveGatewayBaseUrl = gatewayBaseUrl ?? crm?.baseUrl ?? "";
+    const effectiveFetchImpl = fetchImpl ?? crm?.fetchImpl;
+    const modelArgs = {
+      settings, getSettings, complete, modelRef,
+      flowReleaseStatus: effectiveFlowReleaseStatus,
+      gatewayBaseUrl: effectiveGatewayBaseUrl,
+      crmBaseUrl,
+      fetchImpl: effectiveFetchImpl,
+      signal,
+    };
 
     const emit = (stage, message, extra = {}) => {
       try {
