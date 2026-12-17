@@ -400,14 +400,14 @@ try {
   });
   assert.equal(escapedWrapper, '#!/bin/sh\nexport PATH="/usr/bin/\\$\\`bin"\nexec "/usr/bin/node" "/opt/pa\\$\\`g\\\\host.mjs" "$@"\n');
 
-  const shellValue = 'literal $HOME `echo unsafe` "quoted" \\slash\nline\rreturn';
+  const shellValue = '/usr/bin/with $HOME `echo unsafe` "quoted" \\slash\nline\rreturn';
   const roundTripWrapper = hostWrapperSource({
-    nodePath: "/usr/bin/printf",
-    hostPath: "%s",
-    pathEnv: "/usr/bin",
+    nodePath: "/bin/sh",
+    hostPath: "-c",
+    pathEnv: shellValue,
   });
   const roundTripResult = await new Promise((resolve, reject) => {
-    const child = spawn("/bin/sh", ["-c", roundTripWrapper, "wrapper", shellValue]);
+    const child = spawn("/bin/sh", ["-c", roundTripWrapper, "wrapper", 'printf "%s" "$PATH"']);
     const chunks = [];
     child.stdout.on("data", (chunk) => chunks.push(chunk));
     child.once("error", reject);

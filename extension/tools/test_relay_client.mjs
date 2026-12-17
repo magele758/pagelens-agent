@@ -7418,3 +7418,738 @@ test("P2-2: shared-only revocation (FLOW_RELEASE_STORAGE_KEYS.revokedState witho
     }
   }
 });
+
+test("P1-1: pair() serializes against an already-started tryNativeBootstrap(), avoids overlapping daemon calls or stale credential overwrite, and blocks new nativeSend while pairingInFlight", async () => {
+  const relayId = "plr_host_bootstrap_pair_serial";
+
+  // Case 1: connect() starts tryNativeBootstrap() first (blocked on deferred nativeSend), then pair() starts
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const events = [];
+    let nativeCalls = 0;
+    let healthCalls = 0;
+    let pairCalls = 0;
+
+    let nativeEnteredResolve;
+    const nativeEntered = new Promise((resolve) => { nativeEnteredResolve = resolve; });
+    let releaseNative;
+
+    let pairFetchEnteredResolve;
+    const pairFetchEntered = new Promise((resolve) => { pairFetchEnteredResolve = resolve; });
+    let releasePairFetch;
+
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-before-boot-01");
+    await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async (req) => {
+        nativeCalls += 1;
+        events.push(`native.start:${req.op}`);
+        nativeEnteredResolve();
+        await new Promise((resolve) => { releaseNative = resolve; });
+        events.push("native.resolve");
+        return {
+          ok: true,
+          op: "relay.bootstrap",
+          port: 47821,
+          relayId: "plr_host_stale_bootstrap",
+          machineId: "plm-stale-bootstrap-secret",
+          browserToken: "stale-bootstrap-token-must-not-win",
+          deviceId: "pl-stale-bootstrap-99",
+          authSeq: 1,
+        };
+      },
+      fetchImpl: async (url, init) => {
+        const target = String(url);
+        if (target === "http://127.0.0.1:47821/v1/health") {
+          healthCalls += 1;
+          events.push("fetch.health");
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        if (target === "http://127.0.0.1:47821/v1/pair") {
+          pairCalls += 1;
+          events.push("fetch.pair.start");
+          const body = JSON.parse(init.body);
+          assert.equal(body.code, "SERP1111");
+          pairFetchEnteredResolve();
+          await new Promise((resolve) => { releasePairFetch = resolve; });
+          events.push("fetch.pair.resolve");
+          return jsonResponse({
+            ok: true,
+            port: 47821,
+            relayId,
+            machineId: "plm-paired-winner",
+            deviceId: "pl-paired-winner-01",
+            browserToken: "paired-winner-token-01",
+            authSeq: 1,
+          });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      const connectPromise = client.connect();
+      await nativeEntered;
+      assert.equal(nativeCalls, 1);
+
+      const pairPromise = client.pair({ code: "SERP1111" });
+      await flushMicrotasks();
+
+      // While in-flight tryNativeBootstrap() is still pending, pair() MUST wait before probing /v1/health or /v1/pair
+      assert.equal(healthCalls, 0, "pair() must wait for activeBootstrapPromise before calling /v1/health");
+      assert.equal(pairCalls, 0, "pair() must wait for activeBootstrapPromise before calling /v1/pair");
+
+      // Concurrent forced connect/bootstrap while pair() is waiting MUST NOT call nativeSend
+      assert.deepEqual(
+        await client.connect({ forceBootstrap: true, forceReconnect: true }),
+        { ok: false, code: "pairing_in_progress" },
+      );
+      assert.equal(nativeCalls, 1, "no new nativeSend while pairingInFlight is true");
+
+      // Settle the in-flight bootstrap -> pair() proceeds only AFTER bootstrap settles
+      releaseNative();
+      assert.deepEqual(await connectPromise, { ok: false, code: "cancelled" });
+      await pairFetchEntered;
+      assert.equal(healthCalls, 1);
+      assert.equal(pairCalls, 1);
+      assert.deepEqual(
+        events.slice(0, 4),
+        ["native.start:relay.bootstrap", "native.resolve", "fetch.health", "fetch.pair.start"],
+        "daemon calls must be strictly serialized (bootstrap settles before /v1/health and /v1/pair)",
+      );
+
+      // Even while /v1/pair is in flight, no new nativeSend can run
+      assert.deepEqual(
+        await client.connect({ forceBootstrap: true, forceReconnect: true }),
+        { ok: false, code: "pairing_in_progress" },
+      );
+      assert.equal(nativeCalls, 1);
+
+      releasePairFetch();
+      const pairRes = await pairPromise;
+      assert.equal(pairRes.ok, true);
+      assert.equal(pairRes.deviceId, "pl-paired-winner-01");
+      assert.equal(pairRes.relayId, relayId);
+
+      // Cancelled bootstrap must not overwrite paired credentials or machineId
+      const savedCfg = await loadRelayConfig(storage);
+      assert.equal(savedCfg.browserToken, "paired-winner-token-01");
+      assert.equal(savedCfg.relayId, relayId);
+      assert.equal(savedCfg.port, 47821);
+      assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), "pl-paired-winner-01");
+      assert.notEqual(client.getMachineId(), "plm-stale-bootstrap-secret");
+      assert.equal(sockets.length, 1);
+      assert.equal(nativeCalls, 1);
+
+      const ws = sockets[0];
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "serp-nonce-1" });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      assert.equal(auth.deviceId, "pl-paired-winner-01");
+      assert.equal(auth.hmac, await hmacSha256Hex("paired-winner-token-01", "serp-nonce-1"));
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId: "pl-paired-winner-01",
+        authSeq: 2,
+        relayId,
+        machineId: "plm-paired-winner",
+        serverHmac: await signWelcomeHmac("paired-winner-token-01", "serp-nonce-1", auth.clientNonce, relayId, "pl-paired-winner-01"),
+      });
+      await waitFor(() => client.isActiveAndConnected());
+      assert.equal(client.getMachineId(), "plm-paired-winner");
+    } finally {
+      releaseNative?.();
+      releasePairFetch?.();
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Case 2: tryNativeBootstrap() paused BEFORE nativeSend (during getIdentity), then pair() starts -> nativeSend is never called;
+  // also if post-pair connectInternal() fails health while pairingInFlight is still true, step 2 does NOT call nativeSend.
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    let nativeCalls = 0;
+    let healthHealthy = true;
+
+    let identityEnteredResolve;
+    const identityEntered = new Promise((resolve) => { identityEnteredResolve = resolve; });
+    let releaseIdentity;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId: "pl-pre-native-01",
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-pre-native-01");
+    await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      getIdentity: async () => {
+        identityEnteredResolve();
+        await new Promise((resolve) => { releaseIdentity = resolve; });
+        return SCOPE_A;
+      },
+      nativeSend: async () => {
+        nativeCalls += 1;
+        return {
+          ok: true,
+          op: "relay.bootstrap",
+          port: 47821,
+          relayId,
+          browserToken: "must-never-be-called",
+          deviceId: "pl-never-01",
+          authSeq: 1,
+        };
+      },
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target === "http://127.0.0.1:47821/v1/health") {
+          if (!healthHealthy) throw new Error("ECONNREFUSED");
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        if (target === "http://127.0.0.1:47821/v1/pair") {
+          // Drop health right after pair succeeds so post-pair connectInternal enters step 2 while pairingInFlight === true
+          healthHealthy = false;
+          return jsonResponse({
+            ok: true,
+            port: 47821,
+            relayId,
+            deviceId: "pl-pre-native-paired-02",
+            browserToken: "paired-pre-native-tok",
+            authSeq: 1,
+          });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+    });
+
+    try {
+      const connectPromise = client.connect();
+      await identityEntered;
+
+      const pairPromise = client.pair({ code: "PRENAT02" });
+      await flushMicrotasks();
+
+      // Release identity probe while pairingInFlight is true -> tryNativeBootstrap must bail before calling nativeSend
+      releaseIdentity();
+      assert.deepEqual(await connectPromise, { ok: false, code: "cancelled" });
+      const pairRes = await pairPromise;
+      assert.equal(pairRes.ok, true);
+      assert.equal(pairRes.deviceId, "pl-pre-native-paired-02");
+      assert.equal(nativeCalls, 0, "nativeSend must never be called once pairingInFlight is true");
+    } finally {
+      releaseIdentity?.();
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("P1-2: preserveExistingToken=true never overwrites paired credentials when bootstrap returns a different relayId or saved relayId is empty, while forceBootstrap=true still enrolls", async () => {
+  for (const scenario of [
+    { name: "different-relayId", savedRelayId: "plr_host_paired_A", bootRelayId: "plr_host_other_B" },
+    { name: "empty-saved-relayId", savedRelayId: "", bootRelayId: "plr_host_other_B" },
+  ]) {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const savedDeviceId = `pl-paired-keep-${scenario.name}`;
+    const savedToken = `tok-paired-keep-${scenario.name}`;
+    const savedPort = 47821;
+    const savedAuthSeq = 9;
+    let bootPortHealthy = false;
+    let nativeCalls = 0;
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId: savedDeviceId,
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, savedDeviceId);
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, "pl-keep-unenrolled-marker");
+    await saveRelayConfig({
+      enabled: true,
+      port: savedPort,
+      relayId: scenario.savedRelayId,
+      browserToken: savedToken,
+      authSeq: savedAuthSeq,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [savedPort],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => {
+        nativeCalls += 1;
+        return {
+          ok: true,
+          op: "relay.bootstrap",
+          port: 47829,
+          relayId: scenario.bootRelayId,
+          machineId: "plm-other-host-B",
+          browserToken: "tok-other-host-B",
+          deviceId: "pl-other-device-B",
+          authSeq: 1,
+        };
+      },
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target === "http://127.0.0.1:47829/v1/health" && bootPortHealthy) {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId: scenario.bootRelayId });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+      createWebSocket: (url) => {
+        const ws = createMockWebSocket();
+        ws.url = url;
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      // Ordinary retry (forceBootstrap: false): step 2 calls tryNativeBootstrap(..., { preserveExistingToken: true })
+      const retryRes = await client.connect();
+      assert.deepEqual(retryRes, { ok: false, code: "daemon_unavailable" }, scenario.name);
+      assert.equal(nativeCalls, 1, `${scenario.name}: step 2 invoked native bootstrap`);
+
+      const afterRetry = await loadRelayConfig(storage);
+      assert.equal(afterRetry.browserToken, savedToken, `${scenario.name}: browserToken must be preserved`);
+      assert.equal(afterRetry.relayId, scenario.savedRelayId, `${scenario.name}: relayId must be preserved`);
+      assert.equal(afterRetry.authSeq, savedAuthSeq, `${scenario.name}: authSeq must be preserved`);
+      assert.equal(afterRetry.port, savedPort, `${scenario.name}: port must be preserved`);
+      assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), savedDeviceId, `${scenario.name}: deviceId must be preserved`);
+      assert.equal(
+        (await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId,
+        savedDeviceId,
+        `${scenario.name}: flow config deviceId must be preserved`,
+      );
+      assert.equal(
+        await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId),
+        "pl-keep-unenrolled-marker",
+        `${scenario.name}: localUnenrolledDeviceId must not be removed`,
+      );
+      assert.equal(client.getMachineId(), "", `${scenario.name}: memoryMachineId must not be mutated`);
+      assert.equal(sockets.length, 0, `${scenario.name}: no socket opened to mismatched relay`);
+
+      // Explicit forceBootstrap: true still performs normal enrollment and writes new credentials
+      bootPortHealthy = true;
+      const forcedRes = await client.connect({ forceBootstrap: true, forceReconnect: true });
+      assert.deepEqual(forcedRes, { ok: true, port: 47829 }, `${scenario.name}: forceBootstrap connects to new relay`);
+      assert.equal(nativeCalls, 2);
+
+      const afterForce = await loadRelayConfig(storage);
+      assert.equal(afterForce.browserToken, "tok-other-host-B", `${scenario.name}: forceBootstrap updates browserToken`);
+      assert.equal(afterForce.relayId, scenario.bootRelayId, `${scenario.name}: forceBootstrap updates relayId`);
+      assert.equal(afterForce.authSeq, 1, `${scenario.name}: forceBootstrap updates authSeq`);
+      assert.equal(afterForce.port, 47829, `${scenario.name}: forceBootstrap updates port`);
+      assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), "pl-other-device-B", `${scenario.name}: forceBootstrap updates deviceId`);
+      assert.equal(
+        await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId),
+        undefined,
+        `${scenario.name}: forceBootstrap clears localUnenrolledDeviceId`,
+      );
+      assert.equal(client.getMachineId(), "plm-other-host-B", `${scenario.name}: forceBootstrap sets memoryMachineId`);
+      assert.equal(sockets.length, 1);
+      assert.equal(sockets[0].url, "ws://127.0.0.1:47829/v1/ws");
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Same relayId with preserveExistingToken=true still performs port-only update without overwriting token/authSeq/deviceId
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const relayId = "plr_host_same_relay";
+    const savedDeviceId = "pl-same-relay-dev-01";
+    const savedToken = "tok-same-relay-keep";
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, savedDeviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken: savedToken,
+      authSeq: 5,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => ({
+        ok: true,
+        op: "relay.bootstrap",
+        port: 47828,
+        relayId,
+        machineId: "plm-same-relay",
+        browserToken: "tok-must-not-replace-same-relay",
+        deviceId: "pl-must-not-replace-same-relay",
+        authSeq: 1,
+      }),
+      fetchImpl: async (url) => {
+        if (String(url) === "http://127.0.0.1:47828/v1/health") {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+      createWebSocket: (url) => {
+        const ws = createMockWebSocket();
+        ws.url = url;
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      const res = await client.connect();
+      assert.deepEqual(res, { ok: true, port: 47828 });
+      const cfg = await loadRelayConfig(storage);
+      assert.equal(cfg.port, 47828);
+      assert.equal(cfg.browserToken, savedToken);
+      assert.equal(cfg.relayId, relayId);
+      assert.equal(cfg.authSeq, 5);
+      assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), savedDeviceId);
+      assert.equal(sockets.length, 1);
+      assert.equal(sockets[0].url, "ws://127.0.0.1:47828/v1/ws");
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("P1-3: pair() awaits pendingRevocation before closeConnection(), completes revocation persistence and credential clearing, and blocks /v1/pair", async () => {
+  for (const frameType of [RELAY_MESSAGE_TYPES.DEVICE_REVOKED, RELAY_MESSAGE_TYPES.RELAY_REVOKED]) {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const relayId = `plr_host_pending_rev_${frameType}`;
+    const deviceId = `pl-pending-rev-${frameType === RELAY_MESSAGE_TYPES.DEVICE_REVOKED ? "dev" : "rel"}`;
+    const token = `tok-pending-rev-${frameType}`;
+    let pairHttpCalls = 0;
+
+    let gateArmed = false;
+    let statusWriteEnteredResolve;
+    const statusWriteEntered = new Promise((resolve) => { statusWriteEnteredResolve = resolve; });
+    let releaseStatusWrite;
+
+    const origSet = storage.set.bind(storage);
+    storage.set = async (key, value) => {
+      if (gateArmed && key === RELAY_STATUS_STORAGE_KEY && value?.browserCount === 3) {
+        gateArmed = false;
+        statusWriteEnteredResolve();
+        await new Promise((resolve) => { releaseStatusWrite = resolve; });
+      }
+      return origSet(key, value);
+    };
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId,
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId,
+      browserToken: token,
+      authSeq: 1,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async (url) => {
+        const target = String(url);
+        if (target === "http://127.0.0.1:47821/v1/health") {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        if (target === "http://127.0.0.1:47821/v1/pair") {
+          pairHttpCalls += 1;
+          return jsonResponse({
+            ok: true,
+            port: 47821,
+            relayId,
+            deviceId: "pl-must-never-pair",
+            browserToken: "tok-must-never-pair",
+            authSeq: 1,
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      assert.deepEqual(await client.connect(), { ok: true, port: 47821 }, frameType);
+      const ws = sockets[0];
+      ws.serverOpen();
+      ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: `rev-nonce-${frameType}` });
+      await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+      const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.WELCOME,
+        deviceId,
+        authSeq: 2,
+        relayId,
+        serverHmac: await signWelcomeHmac(token, `rev-nonce-${frameType}`, auth.clientNonce, relayId, deviceId),
+      });
+      await waitFor(() => client.isActiveAndConnected());
+
+      // Stall lifecycleChain on an in-flight STATUS_UPDATE write so the revocation frame sits in pendingRevocation
+      // before stopRevoked() runs and sets `revocation`.
+      gateArmed = true;
+      ws.serverSend({
+        type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+        relayId,
+        mode: "waiting",
+        relayMode: "loopback",
+        isAuthLeader: false,
+        browserCount: 3,
+      });
+      await statusWriteEntered;
+
+      const expectedReason = frameType === RELAY_MESSAGE_TYPES.DEVICE_REVOKED ? "device_revoked" : "relay_revoked";
+      ws.serverSend({
+        type: frameType,
+        relayId,
+        ...(frameType === RELAY_MESSAGE_TYPES.DEVICE_REVOKED ? { deviceId } : {}),
+        reason: expectedReason,
+      });
+      await flushMicrotasks();
+
+      // Call pair() immediately while pendingRevocation is queued behind the stalled lifecycle step
+      const pairPromise = client.pair({ code: "REVBLK01" });
+      await flushMicrotasks();
+
+      // pair() MUST NOT have called closeConnection() or /v1/pair while pendingRevocation is in flight
+      assert.equal(ws.closedWith, null, `${frameType}: pair() must await pendingRevocation before closeConnection()`);
+      assert.equal(pairHttpCalls, 0, `${frameType}: pair() must not call /v1/pair while pendingRevocation is pending`);
+
+      // Release the stalled lifecycle step so handleRevocation -> stopRevoked runs to completion
+      releaseStatusWrite();
+      const pairRes = await pairPromise;
+      assert.deepEqual(pairRes, { ok: false, code: "device_revoked" }, `${frameType}: pair() must be blocked with device_revoked`);
+      assert.equal(pairHttpCalls, 0, `${frameType}: /v1/pair must never be called`);
+      assert.deepEqual(
+        ws.closedWith,
+        { code: 1000, reason: expectedReason },
+        `${frameType}: socket closed by revocation, not pairing`,
+      );
+
+      // Revocation persistence and credential clearing must be fully completed
+      const sharedRevoked = await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+      assert.equal(sharedRevoked?.revoked, true, `${frameType}: shared revokedState persisted`);
+      assert.equal(sharedRevoked?.revokedDeviceId, deviceId, `${frameType}: revokedDeviceId persisted`);
+
+      const cfgAfter = await loadRelayConfig(storage);
+      assert.equal(cfgAfter.enabled, false, `${frameType}: relay disabled after revocation`);
+      assert.equal(cfgAfter.browserToken, "", `${frameType}: browserToken cleared after revocation`);
+      assert.equal(cfgAfter.relayId, "", `${frameType}: relayId cleared after revocation`);
+      assert.equal(cfgAfter.port, 0, `${frameType}: port cleared after revocation`);
+
+      const status = await client.getStatus();
+      assert.equal(status.state, "revoked", `${frameType}: live state is revoked`);
+      assert.equal(status.revoked, true, `${frameType}: live revoked flag is true`);
+      assert.equal(
+        status.revokedScope,
+        frameType === RELAY_MESSAGE_TYPES.DEVICE_REVOKED ? "device" : "relay",
+        `${frameType}: revokedScope matches`,
+      );
+      assert.equal(timers.armed().length, 0, `${frameType}: no reconnect timers armed after revocation`);
+    } finally {
+      releaseStatusWrite?.();
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("P2: pl.relay.refreshAuth awaits daemon STATUS_UPDATE ack before returning promoted leader status and degrades safely offline", async () => {
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  const relayId = "plr_host_refresh_auth_ack";
+  const deviceId = "pl-refresh-auth-01";
+  const token = "tok-refresh-auth-01";
+  let identityLoggedIn = false;
+
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId,
+  });
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: token,
+    authSeq: 1,
+  }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    getIdentity: async () => (identityLoggedIn ? SCOPE_A : null),
+    fetchImpl: async (url) => {
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  try {
+    // 1. Offline / disconnected: refreshAuth safely returns status snapshot without throwing
+    const offlineSnap = await client.handleMessage({ type: "pl.relay.refreshAuth" });
+    assert.equal(offlineSnap.connected, false);
+    assert.equal(offlineSnap.authenticated, false);
+    assert.equal(offlineSnap.isAuthLeader, false);
+    assert.equal(offlineSnap.role, "direct");
+
+    // 2. Connect & authenticate initially logged out -> follower
+    assert.deepEqual(await client.connect(), { ok: true, port: 47821 });
+    const ws = sockets[0];
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "refresh-ack-nonce-1" });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId,
+      authSeq: 2,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "refresh-ack-nonce-1", auth.clientNonce, relayId, deviceId),
+    });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT));
+
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      relayId,
+      mode: "waiting",
+      relayMode: "loopback",
+      isAuthLeader: false,
+      paired: false,
+      browserCount: 2,
+      scope: null,
+      baseUrl: "",
+    });
+    await waitFor(async () => (await client.getStatus()).role === "follower");
+    const beforeRefresh = await client.getStatus();
+    assert.equal(beforeRefresh.isAuthLeader, false);
+    assert.equal(beforeRefresh.role, "follower");
+
+    // 3. Gateway logs in; pl.relay.refreshAuth sends AUTH_REPORT with requestId and waits for matching STATUS_UPDATE ack
+    identityLoggedIn = true;
+    const reportsBefore = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length;
+    let refreshSettled = false;
+    const refreshPromise = client.handleMessage({ type: "pl.relay.refreshAuth" }).then((snap) => {
+      refreshSettled = true;
+      return snap;
+    });
+
+    await waitFor(() => ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length > reportsBefore);
+    const refreshReport = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).at(-1);
+    assert.ok(refreshReport.requestId, "refreshAuth AUTH_REPORT must carry requestId for awaitAck");
+    assert.equal(refreshReport.loggedIn, true);
+    assert.deepEqual(refreshReport.scope, SCOPE_A);
+    assert.equal(refreshReport.baseUrl, GATEWAY);
+
+    // Must still be pending before matching STATUS_UPDATE ack arrives (even after an unrelated STATUS_UPDATE)
+    await flushMicrotasks();
+    assert.equal(refreshSettled, false, "pl.relay.refreshAuth must await daemon ack before returning");
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      requestId: "unrelated_req_id",
+      relayId,
+      mode: "waiting",
+      relayMode: "loopback",
+      isAuthLeader: false,
+      paired: false,
+      browserCount: 2,
+    });
+    await flushMicrotasks();
+    assert.equal(refreshSettled, false, "unrelated STATUS_UPDATE must not settle refreshAuth");
+
+    // Send matching STATUS_UPDATE promoting this browser to AuthLeader
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.STATUS_UPDATE,
+      requestId: refreshReport.requestId,
+      relayId,
+      mode: "relay_token",
+      relayMode: "relay_token",
+      isAuthLeader: true,
+      paired: false,
+      browserCount: 2,
+      scope: SCOPE_A,
+      baseUrl: GATEWAY,
+    });
+
+    const refreshedSnap = await refreshPromise;
+    assert.equal(refreshedSnap.connected, true);
+    assert.equal(refreshedSnap.authenticated, true);
+    assert.equal(refreshedSnap.isAuthLeader, true);
+    assert.equal(refreshedSnap.role, "leader");
+    assert.equal(refreshedSnap.mode, "relay_token");
+    assert.deepEqual(refreshedSnap.scope, SCOPE_A);
+    assert.equal(refreshedSnap.baseUrl, GATEWAY);
+
+    // 4. Mid-ack socket drop resolves safely to disconnected snapshot without throwing
+    const reportsBeforeDrop = ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length;
+    const droppedRefreshPromise = client.handleMessage({ type: "pl.relay.refreshAuth" });
+    await waitFor(() => ws.sent.filter((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_REPORT).length > reportsBeforeDrop);
+    ws.serverClose(1006, "dropped_mid_refresh");
+    const droppedSnap = await droppedRefreshPromise;
+    assert.equal(droppedSnap.connected, false);
+    assert.equal(droppedSnap.isAuthLeader, false);
+    assert.equal(droppedSnap.role, "direct");
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});

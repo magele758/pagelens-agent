@@ -185,6 +185,8 @@ async function readBody(response) {
   }
 }
 
+const RECOGNIZED_FINISH_REASONS = new Set(["stop", "end_turn", "length", "max_tokens", "tool_calls", "function_call"]);
+
 function isLengthFinish(reason) {
   return reason === "length" || reason === "max_tokens";
 }
@@ -284,7 +286,11 @@ function absorbSsePayload(json, state, authError) {
     throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
   }
   // length/max_tokens stay sticky so a later "stop" chunk cannot hide truncation.
-  if (finish && !isLengthFinish(state.finish)) state.finish = finish;
+  // Unknown strings and non-strings are not a completion signal at EOF.
+  const normalizedFinish = typeof finish === "string" ? finish.trim().toLowerCase() : "";
+  if (RECOGNIZED_FINISH_REASONS.has(normalizedFinish) && !isLengthFinish(state.finish)) {
+    state.finish = normalizedFinish;
+  }
   // Never fall back to reasoning_content / thinking. Empty delta content stays empty.
   state.text += normalizeContent(choice?.delta?.content ?? choice?.message?.content);
 }
@@ -340,6 +346,7 @@ async function readEventStream(response, signal, authError) {
   let lineBuffer = "";
   let skipLeadingLf = false;
   let eventDataLines = [];
+  let eventOtherLines = 0;
   let sawDone = false;
   const state = { text: "", finish: undefined };
   const onAbort = () => {
@@ -351,6 +358,7 @@ async function readEventStream(response, signal, authError) {
   const outcome = () => ({ text: state.text, finish: state.finish });
   const handleLine = (line) => {
     if (line === "") {
+      eventOtherLines = 0;
       if (eventDataLines.length === 0) return false;
       const kind = dispatchSseEvent(eventDataLines, state, authError);
       eventDataLines = [];
@@ -365,6 +373,7 @@ async function readEventStream(response, signal, authError) {
       if (value.startsWith(" ")) value = value.slice(1);
     }
     if (field === "data") eventDataLines.push(value);
+    else eventOtherLines += 1;
     return false;
   };
   const appendChunk = (chunkText) => {
@@ -393,12 +402,23 @@ async function readEventStream(response, signal, authError) {
     }
     return false;
   };
+  // A framed [DONE] may still have an incomplete UTF-8 sequence buffered in the decoder.
+  // Flush it before accepting the end. A clean stream flushes to "" and still returns immediately.
+  const acceptFramedDone = () => {
+    if (!consumeAvailable()) return false;
+    const danglingUtf8 = decoder.decode();
+    if (danglingUtf8) {
+      throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+    }
+    return true;
+  };
   const rejectUnterminated = () => {
     // Called only on clean EOF. Abort and timeout leave this function via signal.throwIfAborted().
     // ai-agent-node forwards upstream bytes verbatim and may omit the blank line after `data: [DONE]`.
-    // Accept that sentinel only when earlier blank-line-terminated events already delivered content.
+    // Accept that sentinel only when earlier blank-line-terminated events already delivered content
+    // and the same unframed event has no non-data junk lines.
     const delivered = state.text.trim().length > 0;
-    const trailingDone = delivered && (
+    const trailingDone = delivered && eventOtherLines === 0 && (
       (eventDataLines.length === 1
         && eventDataLines[0] === "[DONE]"
         && isIgnorableSseTrailing(lineBuffer))
@@ -425,11 +445,11 @@ async function readEventStream(response, signal, authError) {
       if (value) appendChunk(decoder.decode(value, { stream: true }));
       if (done) {
         appendChunk(decoder.decode());
-        if (consumeAvailable()) return outcome();
+        if (acceptFramedDone()) return outcome();
         rejectUnterminated();
         return outcome();
       }
-      if (consumeAvailable()) return outcome();
+      if (acceptFramedDone()) return outcome();
     }
   } finally {
     signal?.removeEventListener("abort", onAbort);

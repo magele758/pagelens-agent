@@ -235,23 +235,51 @@ try {
   assert(status.status === 0 && /stopped/.test(status.stdout), "status without private dir");
   assert(!fs.existsSync(statusPrivateDir), "status does not create private dir");
 
+  const mode500PrivateDir = path.join(relayDaemonTests, "mode-500-private");
+  fs.mkdirSync(mode500PrivateDir, { mode: 0o500 });
+  fs.chmodSync(mode500PrivateDir, 0o500);
+  let mode500Rejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(mode500PrivateDir);
+  } catch (error) {
+    mode500Rejected = /permissions must be 0700/.test(error.message);
+  }
+  assert(mode500Rejected, "rejects private directory mode 0500");
+
+  if (process.platform !== "win32") {
+    const fifoPrivateDir = path.join(relayDaemonTests, "fifo-private");
+    fs.mkdirSync(fifoPrivateDir, { mode: 0o700 });
+    fs.chmodSync(fifoPrivateDir, 0o700);
+    const fifoLog = path.join(fifoPrivateDir, "relay-daemon.stderr.log");
+    const mkfifo = spawnSync("mkfifo", [fifoLog], { encoding: "utf8" });
+    assert(mkfifo.status === 0, `mkfifo: ${mkfifo.stderr}`);
+    const fifoStarted = performance.now();
+    let fifoRejected = false;
+    try {
+      ensureSecurePrivateDirAndStderrLog(fifoPrivateDir);
+    } catch (error) {
+      fifoRejected = error.code === "ENXIO" || /ENXIO/.test(error.message);
+    }
+    assert(fifoRejected, "FIFO stderr log rejected");
+    assert(performance.now() - fifoStarted < 1000, "FIFO stderr open fails fast");
+  }
+
   const stopCalls = [];
+  let mockedNow = 5000;
   const service = launchAgent([process.execPath, "relay-daemon.mjs"], {
     privateDir: lazyPrivateDir,
     serviceCommandFn(program, args, required, timeoutMs) {
       stopCalls.push({ program, args, required, timeoutMs });
+      if (args[0] === "print") mockedNow += 250;
+      if (args[0] === "bootout") mockedNow += 2100;
       return true;
     },
   });
   const performanceNowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
   const originalPerformanceNow = performance.now;
-  let mockedNow = 5000;
   Object.defineProperty(performance, "now", {
     configurable: true,
-    value: () => {
-      mockedNow += 1000;
-      return mockedNow;
-    },
+    value: () => mockedNow,
   });
   try {
     let timedOut = false;
@@ -260,9 +288,10 @@ try {
     } catch (error) {
       timedOut = /Timed out waiting/.test(error.message);
     }
-    assert(timedOut, "stop times out while launchctl print stays loaded");
-    assert(stopCalls.filter((call) => call.args[0] === "print").length >= 2, "stop rechecks launchctl state");
-    assert(stopCalls.some((call) => call.args[0] === "bootout"), "stop boots out launch agent");
+    assert(timedOut, "stop times out when bootout exceeds deadline");
+    const bootout = stopCalls.find((call) => call.args[0] === "bootout");
+    assert(bootout, "stop boots out launch agent");
+    assert(bootout.timeoutMs === 1750, "bootout receives remaining deadline timeout: " + bootout.timeoutMs);
   } finally {
     if (performanceNowDescriptor) Object.defineProperty(performance, "now", performanceNowDescriptor);
     else delete performance.now;

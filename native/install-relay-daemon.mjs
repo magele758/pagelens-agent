@@ -97,13 +97,13 @@ export function ensureSecurePrivateDirAndStderrLog(privateDir) {
   if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
     throw new Error(`Relay private directory must be owned by the current user: ${privateDir}`);
   }
-  if ((dirStat.mode & 0o077) !== 0) {
+  if ((dirStat.mode & 0o777) !== 0o700) {
     throw new Error(`Relay private directory permissions must be 0700: ${privateDir}`);
   }
 
   const logPath = path.join(privateDir, "relay-daemon.stderr.log");
   const fd = fs.openSync(logPath, fs.constants.O_WRONLY | fs.constants.O_CREAT |
-    fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+    fs.constants.O_APPEND | (fs.constants.O_NONBLOCK || 0) | fs.constants.O_NOFOLLOW, 0o600);
   try {
     const logStat = fs.fstatSync(fd);
     if (!logStat.isFile() || (typeof process.getuid === "function" && logStat.uid !== process.getuid())) {
@@ -120,12 +120,12 @@ export function waitForLaunchAgentUnload(launchctl, target, deadline = performan
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     const probeTimeoutMs = Math.min(2000, Math.max(100, Math.ceil(remaining)));
-    if (!launchctl(["print", target], false, probeTimeoutMs)) return;
+    const loaded = launchctl(["print", target], false, probeTimeoutMs);
+    if (performance.now() >= deadline) break;
+    if (!loaded) return;
     Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, remaining));
   }
-  if (launchctl(["print", target], false, 200)) {
-    throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
-  }
+  throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
 }
 
 export function launchAgent(command, { privateDir, serviceCommandFn = serviceCommand } = {}) {
@@ -138,15 +138,18 @@ export function launchAgent(command, { privateDir, serviceCommandFn = serviceCom
   const stop = () => {
     const deadline = performance.now() + 2000;
     const remaining = deadline - performance.now();
-    if (remaining <= 0) {
-      if (launchctl(["print", target], false, 200)) {
+    const probeTimeoutMs = Math.min(2000, Math.max(100, Math.ceil(remaining)));
+    if (!launchctl(["print", target], false, probeTimeoutMs)) {
+      if (performance.now() >= deadline) {
         throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
       }
       return;
     }
-    const probeTimeoutMs = Math.min(2000, Math.max(100, Math.ceil(remaining)));
-    if (!launchctl(["print", target], false, probeTimeoutMs)) return;
-    launchctl(["bootout", target]);
+    const bootoutTimeoutMs = Math.max(100, Math.ceil(deadline - performance.now()));
+    if (performance.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+    }
+    launchctl(["bootout", target], true, bootoutTimeoutMs);
     waitForLaunchAgentUnload(launchctl, target, deadline);
   };
   const start = () => {

@@ -496,6 +496,7 @@ export function bindFlowReleasePanel(root, {
   const retryConnectButton = root.querySelector("#btn-flow-relay-retry-connect");
   const refreshAuthButton = root.querySelector("#btn-flow-relay-refresh-auth");
   const installGuide = root.querySelector("[data-flow-relay=install-guide]");
+  const installGuideSummary = installGuide?.querySelector("summary");
   const installCmdNode = root.querySelector("[data-flow-relay=install-cmd]");
   const copyInstallCmdButton = root.querySelector("#btn-flow-relay-copy-install-cmd");
 
@@ -1055,7 +1056,11 @@ export function bindFlowReleasePanel(root, {
 
     const isLeader = snapshot.connected && snapshot.isAuthLeader;
     if (relayLeaderPanel) relayLeaderPanel.hidden = !isLeader;
-    if (!isLeader) {
+    if (isLeader) {
+      if (relayFeedback?.dataset.code === "auth_required" || relayFeedback?.dataset.code === "waiting") {
+        setRelayFeedback("");
+      }
+    } else {
       clearPairCodeDisplay();
       clearBatchTicketDisplay();
     }
@@ -1390,6 +1395,11 @@ export function bindFlowReleasePanel(root, {
       setRelayFeedback(error?.message || "切换本机中继开关失败。", "alert");
     } finally {
       relayToggleInFlight = false;
+      if (lastRelaySnapshot) {
+        relayEnabledInput.checked = lastRelaySnapshot.state === "revoked"
+          ? false
+          : lastRelaySnapshot.enabled === true;
+      }
       relayEnabledInput.disabled = false;
     }
   });
@@ -1548,6 +1558,17 @@ export function bindFlowReleasePanel(root, {
       event.preventDefault();
       void submitRelayPair();
     }
+  });
+
+  installGuideSummary?.addEventListener("click", (event) => {
+    if (event?.defaultPrevented) return;
+    if (installGuide.open) {
+      const currentKey = installGuideFailureKey(lastRelaySnapshot) || installGuideAutoKey;
+      if (currentKey) installGuideAutoKey = currentKey;
+      installGuideUserCollapsed = true;
+      return;
+    }
+    installGuideUserCollapsed = false;
   });
 
   installGuide?.addEventListener("toggle", () => {

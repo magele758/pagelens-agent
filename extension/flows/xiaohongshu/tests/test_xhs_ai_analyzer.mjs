@@ -3627,6 +3627,66 @@ test("Bot rejects a finished SSE content event that has neither finish_reason no
   assert.equal(await openDone({ messages: [], maxTokens: 1200 }), "open-ok");
 });
 
+test("Bot rejects unknown SSE finish reasons, junk after unframed [DONE], and dangling UTF-8 after framed [DONE]", async () => {
+  const baseUrl = "https://gateway.example.org";
+  const encoder = new TextEncoder();
+  const incomplete = error => error.code === BOT_MODEL_ERROR_CODES.INCOMPLETE && /未返回完整/.test(error.message);
+
+  for (const [label, finishReason] of [
+    ["unknown finish_reason string", "unknown_reason"],
+    ["non-string finish_reason object", { ok: true }],
+    ["non-string finish_reason number", 123],
+    ["unrecognized finish_reason string", "weird"],
+  ]) {
+    const complete = createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async () => sseResponse([
+        `data: ${JSON.stringify({ choices: [{ delta: { content: "未知结束" }, finish_reason: finishReason }] })}\n\n`,
+      ]),
+    });
+    await assert.rejects(complete({ messages: [], maxTokens: 1200 }), incomplete, label);
+  }
+
+  for (const [label, tail] of [
+    ["junk line after unframed [DONE]", "data: [DONE]\njunk-line\n"],
+    ["non-data field after unframed [DONE]", "data: [DONE]\njunk: foo\n"],
+    ["extra data line after unframed [DONE]", "data: [DONE]\ndata: extra\n"],
+  ]) {
+    const complete = createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async () => sseResponse([
+        'data: {"choices":[{"delta":{"content":"已完成"},"finish_reason":"stop"}]}\n\n',
+        tail,
+      ]),
+    });
+    await assert.rejects(complete({ messages: [], maxTokens: 1200 }), incomplete, label);
+  }
+
+  const head = encoder.encode(
+    'data: {"choices":[{"delta":{"content":"截断字节"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
+  );
+  const dangling = new Uint8Array(head.length + 2);
+  dangling.set(head);
+  dangling.set(new Uint8Array([0xe4, 0xb8]), head.length);
+  const danglingUtf8 = createXhsBotCompletion({ baseUrl }, {
+    fetchImpl: async () => sseResponse([dangling]),
+  });
+  await assert.rejects(danglingUtf8({ messages: [], maxTokens: 1200 }), incomplete);
+
+  const openCrDone = createXhsBotCompletion({ baseUrl }, {
+    timeoutMs: 400,
+    fetchImpl: async () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            'data: {"choices":[{"delta":{"content":"cr-open"},"finish_reason":"stop"}]}\r\rdata: [DONE]\r\r',
+          ));
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  assert.equal(await openCrDone({ messages: [], maxTokens: 1200 }), "cr-open");
+});
+
 test("Bot keeps SSE length and max_tokens sticky when a later stop chunk arrives", async () => {
   const baseUrl = "https://gateway.example.org";
   for (const finishReason of ["length", "max_tokens"]) {

@@ -1792,3 +1792,263 @@ test("failed device_revoked toggle immediately renders revoked state and monoton
   assert.deepEqual(ctxA.jsdomErrors, []);
   assert.deepEqual(ctxC.jsdomErrors, []);
 });
+
+test("synchronous summary click keeps install guide collapsed before async toggle fires and still reopens on new failure key", async (t) => {
+  let relayState = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "native_host_missing",
+    lastError: "",
+  };
+  const ctx = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const install = ctx.q("[data-flow-relay=install-guide]");
+  assert.equal(install.open, true, "auto-opens on initial native_host_missing");
+
+  let toggleEvents = 0;
+  install.addEventListener("toggle", () => {
+    toggleEvents += 1;
+  });
+
+  // Collapse via <summary> click, then emit the same failure SYNCHRONOUSLY before async toggle runs.
+  install.querySelector("summary").click();
+  assert.equal(install.open, false, "summary click closes details immediately");
+  assert.equal(toggleEvents, 0, "async toggle event has not fired yet");
+
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState } } });
+  assert.equal(toggleEvents, 0, "same-failure status update ran before async toggle");
+  assert.equal(install.open, false, "remains collapsed synchronously before async toggle fires");
+
+  // Wait for the queued async toggle macrotask to settle, then verify stability.
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(toggleEvents >= 1, true, "async toggle macrotask settled");
+  assert.equal(install.open, false, "remains collapsed after async toggle settles");
+
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState } } });
+  await flushMicrotasks();
+  assert.equal(install.open, false, "remains collapsed on subsequent same-failure status update");
+
+  // A different failure key must still reopen the install guide.
+  relayState = { ...relayState, bootstrapError: "native_host_outdated" };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  assert.equal(install.open, true, "different failure key reopens the install guide");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("mid-toggle shared revocation reconciles relay checkbox to false even when setEnabled is stale or fails and status refresh errors", async (t) => {
+  // Part A: Mid-enable-toggle revocation + stale non-error setEnabled + failed pl.relay.status refresh.
+  let resolveEnable = null;
+  let statusCalls = 0;
+  const ctxEnable = mountPanel(t, {
+    ensureOptionalAccess: async () => true,
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") {
+        statusCalls += 1;
+        if (statusCalls === 1) {
+          return {
+            ok: true,
+            value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 },
+          };
+        }
+        return { ok: false, code: "runtime_error", error: "status unavailable" };
+      }
+      if (msg?.type === "pl.relay.setEnabled") {
+        return await new Promise((resolve) => {
+          resolveEnable = resolve;
+        });
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const toggleEnable = ctxEnable.q("#flow-release-relay-enabled");
+  assert.equal(toggleEnable.checked, false);
+
+  toggleEnable.checked = true;
+  toggleEnable.dispatchEvent(new ctxEnable.window.Event("change", { bubbles: true }));
+  await flushMicrotasks();
+  assert.equal(typeof resolveEnable, "function");
+  assert.equal(toggleEnable.disabled, true);
+
+  // Shared revocation arrives while pl.relay.setEnabled is still in flight.
+  ctxEnable.emitStorageChange({
+    [FLOW_RELEASE_STORAGE_KEYS.revokedState]: {
+      newValue: {
+        revoked: true,
+        reason: "DEVICE_REVOKED",
+        gatewayBase: "https://gw.example.com/ai-agent-node",
+      },
+    },
+  });
+  assert.equal(ctxEnable.q("[data-flow-relay=state]").dataset.state, "revoked");
+
+  // setEnabled resolves with a stale non-error connecting snapshot while subsequent status refresh fails.
+  resolveEnable({
+    ok: true,
+    value: { enabled: true, connected: false, state: "connecting", role: "direct", mode: "direct", browserCount: 0 },
+  });
+  await flushMicrotasks(16);
+
+  assert.equal(toggleEnable.checked, false, "finally block reconciles checkbox to false on revoked snapshot");
+  assert.equal(toggleEnable.disabled, false);
+  assert.equal(ctxEnable.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.equal(ctxEnable.q("[data-flow-relay=feedback]").dataset.tone, "alert");
+  assert.equal(ctxEnable.q("[data-flow-relay=feedback]").dataset.code, "device_revoked");
+  assert.equal(ctxEnable.q("#flow-release-relay-pair-input").disabled, true);
+  assert.equal(ctxEnable.q("#btn-flow-relay-pair").disabled, true);
+  assert.deepEqual(ctxEnable.jsdomErrors, []);
+
+  // Part B: Mid-disable-toggle DEVICE_REVOKED + failed setEnabled must not revert checkbox back to true.
+  let resolveDisable = null;
+  const ctxDisable = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") {
+        return {
+          ok: true,
+          value: {
+            enabled: true,
+            connected: true,
+            state: "connected",
+            role: "leader",
+            isAuthLeader: true,
+            mode: "relay_token",
+            browserCount: 2,
+          },
+        };
+      }
+      if (msg?.type === "pl.relay.setEnabled") {
+        return await new Promise((resolve) => {
+          resolveDisable = resolve;
+        });
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const toggleDisable = ctxDisable.q("#flow-release-relay-enabled");
+  assert.equal(toggleDisable.checked, true);
+
+  toggleDisable.checked = false;
+  toggleDisable.dispatchEvent(new ctxDisable.window.Event("change", { bubbles: true }));
+  await flushMicrotasks();
+  assert.equal(typeof resolveDisable, "function");
+  assert.equal(toggleDisable.disabled, true);
+
+  ctxDisable.emitRuntimeMessage({ type: FLOW_RELEASE_MESSAGES.DEVICE_REVOKED, reason: "DEVICE_REVOKED" });
+  assert.equal(ctxDisable.q("[data-flow-relay=state]").dataset.state, "revoked");
+
+  resolveDisable({ ok: false, error: "Native host 不可用" });
+  await flushMicrotasks(16);
+
+  assert.equal(toggleDisable.checked, false, "revoked device stays unchecked even when disable toggle errors");
+  assert.equal(toggleDisable.disabled, false);
+  assert.equal(ctxDisable.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.deepEqual(ctxDisable.jsdomErrors, []);
+});
+
+test("background leader promotion clears stale auth_required and waiting feedback while preserving unrelated feedback", async (t) => {
+  const clock = createFakeClock(1_700_000_000_000);
+  let relayState = {
+    enabled: true,
+    connected: true,
+    authenticated: false,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    relayMode: "loopback",
+    browserCount: 1,
+    deviceName: "办公室 Mac",
+    accountSlot: "主号",
+  };
+  const ctx = mountPanel(t, {
+    clock,
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      if (msg?.type === "pl.relay.refreshAuth") return { ok: true, value: relayState };
+      if (msg?.type === "pl.relay.createPairCode") {
+        return {
+          ok: true,
+          value: { ok: true, code: "Ab12_-Cd", expiresAt: clock.now() + 120_000, ttlMs: 120_000 },
+        };
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const feedback = ctx.q("[data-flow-relay=feedback]");
+
+  // 1. Trigger stale auth_required feedback via refreshAuth while still waiting.
+  ctx.q("#btn-flow-relay-refresh-auth").click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.code, "auth_required");
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.className, "status bad");
+  assert.match(feedback.textContent, /仍未检测到公司网关登录/);
+
+  // 2. Background storage update promotes this browser to Leader -> clears stale auth_required feedback cleanly.
+  relayState = {
+    ...relayState,
+    authenticated: true,
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    relayMode: "relay_token",
+    browserCount: 2,
+  };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+
+  assert.equal(feedback.textContent, "");
+  assert.equal(feedback.dataset.code, undefined);
+  assert.equal(feedback.dataset.tone, undefined);
+  assert.equal(feedback.className, "status");
+  assert.equal(ctx.q("[data-flow-relay=leader-panel]").hidden, false);
+  assert.equal(ctx.q("#btn-flow-relay-refresh-auth").hidden, true);
+
+  // 3. Stale waiting code is also cleared on leader status updates.
+  feedback.textContent = "正在等待主浏览器登录";
+  feedback.dataset.tone = "alert";
+  feedback.dataset.code = "waiting";
+  feedback.className = "status bad";
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState, browserCount: 2 } } });
+  await flushMicrotasks();
+  assert.equal(feedback.textContent, "");
+  assert.equal(feedback.dataset.code, undefined);
+  assert.equal(feedback.dataset.tone, undefined);
+  assert.equal(feedback.className, "status");
+
+  // 4. Unrelated feedback (e.g. pair code generation / copy) is preserved on subsequent leader status updates.
+  ctx.q("#btn-flow-relay-create-pair-code").click();
+  await flushMicrotasks(10);
+  assert.equal(feedback.dataset.tone, "ok");
+  assert.match(feedback.textContent, /已生成 8 位配对码/);
+
+  ctx.q("#btn-flow-relay-copy-pair-code").click();
+  await flushMicrotasks();
+  assert.equal(feedback.textContent, "已复制 8 位浏览器配对码。");
+  assert.equal(feedback.dataset.tone, "ok");
+  assert.equal(feedback.className, "status ok");
+
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState, browserCount: 3 } } });
+  await flushMicrotasks();
+  assert.equal(feedback.textContent, "已复制 8 位浏览器配对码。");
+  assert.equal(feedback.dataset.tone, "ok");
+  assert.equal(feedback.className, "status ok");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
