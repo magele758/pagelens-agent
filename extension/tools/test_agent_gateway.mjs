@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { JSDOM } from "jsdom";
 import { installMemoryIndexedDB } from "./idb_mem.mjs";
 import {
   AGENT_SCOPES,
@@ -20,12 +22,19 @@ import { AUDIT_KEY, auditEntry, createAuditLog, summarizeArgs } from "../lib/bri
 import { createBridge } from "../lib/bridge/index.js";
 import { DEFAULT_ALLOWED_ORIGINS, normalizeOriginPatterns, originMatches } from "../lib/bridge/policy.js";
 import { createBridgeTools } from "../lib/bridge/tools.js";
-import { addAgentToken, listAgentTokens, loadAgentTokens, removeAgentToken, revokeAgentToken } from "../lib/bridge/token-store.js";
+import {
+  addAgentToken,
+  listAgentTokens,
+  loadAgentTokens,
+  removeAgentToken,
+  revokeAgentToken,
+  updateAgentTokenOrigins,
+} from "../lib/bridge/token-store.js";
 import { createNativeGateway, reconnectDelay } from "../lib/native-port.js";
 import { shouldRunGateway } from "../lib/bridge/gateway.js";
 import { AGENT_HIDDEN_SETTINGS, isSensitiveSetting, planSettingsChange, settingsSnapshot } from "../lib/agent/settings-tools.js";
 import { defaultSettings, normalizeSettings } from "../lib/storage.js";
-import { describeGatewayStatus, formatAuditLine, setupCommands } from "../sidepanel/agent-gateway-panel.js";
+import { createAgentGatewayPanel, describeGatewayStatus, formatAuditLine, setupCommands } from "../sidepanel/agent-gateway-panel.js";
 
 // ---- tokens ----
 {
@@ -92,6 +101,38 @@ import { describeGatewayStatus, formatAuditLine, setupCommands } from "../sidepa
   await Promise.all([addAgentToken({ name: "b", scopes: ["page:read"] }, { storage: slow }), revokeAgentToken(first.info.id, { storage: slow })]);
   const after = await listAgentTokens({ storage: slow });
   assert.deepEqual(after.map((t) => [t.name, t.state]), [["a", "revoked"], ["b", "active"]], "concurrent add + revoke both persist");
+
+  // updateAgentTokenOrigins: persists normalized origins without rotating hash, takes effect immediately, rejects invalid/revoked/expired
+  const editStore = { data: {}, get: async (k) => ({ [k]: structuredClone(editStore.data[k]) }), set: async (v) => Object.assign(editStore.data, structuredClone(v)) };
+  const added = await addAgentToken(
+    { name: "cursor-xhs", scopes: SCOPE_PRESETS.operate, origins: ["https://creator.douyin.com"], egress: ["https://api.example.com"] },
+    { storage: editStore, now: 1000 },
+  );
+  const beforeRec = (await loadAgentTokens(editStore))[0];
+  const updatedRes = await updateAgentTokenOrigins(
+    added.info.id,
+    "https://creator.douyin.com\nhttps://www.xiaohongshu.com/\nhttps://www.xiaohongshu.com\nchrome://settings",
+    { storage: editStore, now: 2000 },
+  );
+  assert.deepEqual(updatedRes.info.origins, ["https://creator.douyin.com", "https://www.xiaohongshu.com"]);
+  assert.equal(updatedRes.invalidCount, 1, "counts only invalid origins, not deduplicated valid entries");
+  const afterRec = (await loadAgentTokens(editStore))[0];
+  assert.equal(afterRec.hash, beforeRec.hash, "token hash is unchanged so existing token file keeps working");
+  assert.deepEqual(afterRec.scopes, beforeRec.scopes);
+  assert.deepEqual(afterRec.egress, beforeRec.egress);
+  assert.ok(tokenUrlAllowed(afterRec, "https://www.xiaohongshu.com/explore"), "newly added origin allowed immediately");
+  assert.ok(!tokenUrlAllowed(afterRec, "https://mp.weixin.qq.com/"), "unlisted origin remains blocked");
+  const verified = await verifyToken(await loadAgentTokens(editStore), added.token, 2000);
+  assert.deepEqual(verified.origins, ["https://creator.douyin.com", "https://www.xiaohongshu.com"]);
+
+  await assert.rejects(updateAgentTokenOrigins(added.info.id, "   \nchrome://extensions", { storage: editStore, now: 2000 }), /至少填一个有效网站/);
+  await assert.rejects(updateAgentTokenOrigins("missing-id", ["https://www.xiaohongshu.com"], { storage: editStore, now: 2000 }), /未找到/);
+
+  const exp = await addAgentToken({ name: "exp", scopes: ["page:read"], origins: ["https://a.com"], expiresAt: 1500 }, { storage: editStore, now: 1000 });
+  await assert.rejects(updateAgentTokenOrigins(exp.info.id, ["https://b.com"], { storage: editStore, now: 2000 }), /只能修改有效 token/);
+
+  await revokeAgentToken(added.info.id, { storage: editStore, now: 2500 });
+  await assert.rejects(updateAgentTokenOrigins(added.info.id, ["https://b.com"], { storage: editStore, now: 2600 }), /只能修改有效 token/);
 }
 
 // ---- every bridge tool declares a known scope ----
@@ -396,6 +437,109 @@ const asWriter = { session: { token: writer.token, sessionId: "s-w", agentName: 
   assert.ok(!/plk_/.test(cmds), "setup commands never embed the token");
   const line = formatAuditLine(auditEntry({ ts: 0, agent: "cursor", tool: "run_js", origin: "https://a.com", ok: false, code: "SCOPE_DENIED", args: { code: "x" } }));
   assert.match(line, /ERR cursor · run_js @ https:\/\/a\.com \[SCOPE_DENIED\]/);
+}
+
+// ---- sidepanel inline edit of existing token origins persists across reopen ----
+{
+  const html = readFileSync(new URL("../sidepanel/index.html", import.meta.url), "utf8");
+  const prevWindow = globalThis.window;
+  const prevDocument = globalThis.document;
+  const prevChrome = globalThis.chrome;
+  const localData = {};
+  const sessionData = {};
+  const changeListeners = [];
+  const makeArea = (bag, areaName) => ({
+    async get(keys) {
+      if (typeof keys === "string") return { [keys]: structuredClone(bag[keys]) };
+      if (Array.isArray(keys)) return Object.fromEntries(keys.map((k) => [k, structuredClone(bag[k])]));
+      return structuredClone(bag);
+    },
+    async set(patch) {
+      const changes = {};
+      for (const [k, v] of Object.entries(patch)) {
+        changes[k] = { oldValue: structuredClone(bag[k]), newValue: structuredClone(v) };
+        bag[k] = structuredClone(v);
+      }
+      for (const fn of changeListeners) fn(changes, areaName);
+    },
+  });
+  const localArea = makeArea(localData, "local");
+  const sessionArea = makeArea(sessionData, "session");
+  try {
+    const added = await addAgentToken(
+      { name: "xhs-mcp", scopes: SCOPE_PRESETS.operate, origins: ["https://creator.douyin.com"] },
+      { storage: localArea },
+    );
+
+    const mount = () => {
+      const dom = new JSDOM(html, { url: "chrome-extension://dbmbpbmgfbgbmobeoelhhgmnoekmffkp/sidepanel/index.html" });
+      globalThis.window = dom.window;
+      globalThis.document = dom.window.document;
+      globalThis.chrome = {
+        runtime: { id: "dbmbpbmgfbgbmobeoelhhgmnoekmffkp", sendMessage: async () => ({ ok: true }) },
+        storage: {
+          local: localArea,
+          session: sessionArea,
+          onChanged: { addListener: (fn) => changeListeners.push(fn) },
+        },
+      };
+      const panel = createAgentGatewayPanel({
+        root: dom.window.document,
+        copyText: async () => {},
+        hub: { getSnapshot: () => ({ hubs: [] }), onStatus: () => {} },
+        sendMessage: async () => ({ ok: true }),
+      });
+      return { dom, panel };
+    };
+
+    const first = mount();
+    await first.panel.refresh();
+    const li = first.dom.window.document.querySelector(`#agent-token-list li[data-token-id="${added.info.id}"]`);
+    assert.ok(li, "active token rendered");
+    li.querySelector('button[data-action="edit-origins"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+
+    const editorLi = first.dom.window.document.querySelector(`#agent-token-list li[data-token-id="${added.info.id}"]`);
+    const textarea = editorLi.querySelector("textarea.agent-token-origins-edit");
+    assert.equal(textarea.value, "https://creator.douyin.com");
+
+    // Unrelated settings change while typing must preserve open editor & draft
+    textarea.focus();
+    textarea.value = "https://creator.douyin.com\nhttps://www.xiaohongshu.com/";
+    textarea.dispatchEvent(new first.dom.window.Event("input"));
+    await localArea.set({ settings: { agentGatewayEnabled: false } });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(
+      first.dom.window.document.querySelector("textarea.agent-token-origins-edit")?.value,
+      "https://creator.douyin.com\nhttps://www.xiaohongshu.com/",
+      "unrelated settings update does not wipe open editor draft",
+    );
+
+    // Invalid empty submit shows inline error without closing editor
+    textarea.value = "   ";
+    editorLi.querySelector('button[data-action="save-origins"]').click();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.match(editorLi.querySelector(".agent-token-editor .status").textContent, /至少填一个有效网站/);
+
+    // Valid submit persists and updates displayed origins
+    textarea.value = "https://creator.douyin.com\nhttps://www.xiaohongshu.com/";
+    editorLi.querySelector('button[data-action="save-origins"]').click();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(first.dom.window.document.querySelector("textarea.agent-token-origins-edit"), null, "editor closes on save");
+    assert.match(first.dom.window.document.querySelector("#agent-token-status").textContent, /立即生效/);
+
+    // Reopening a fresh panel instance shows persisted origins
+    const reopened = mount();
+    await reopened.panel.refresh();
+    const persistedText = reopened.dom.window.document.querySelector(`#agent-token-list li[data-token-id="${added.info.id}"]`).textContent;
+    assert.match(persistedText, /https:\/\/creator\.douyin\.com, https:\/\/www\.xiaohongshu\.com/);
+    const reloadedTokens = await loadAgentTokens(localArea);
+    assert.deepEqual(reloadedTokens[0].origins, ["https://creator.douyin.com", "https://www.xiaohongshu.com"]);
+  } finally {
+    globalThis.window = prevWindow;
+    globalThis.document = prevDocument;
+    globalThis.chrome = prevChrome;
+  }
 }
 
 console.log("test_agent_gateway: ok");
