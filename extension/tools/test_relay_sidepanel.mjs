@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { JSDOM, VirtualConsole } from "jsdom";
 import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
-import { FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
+import { FLOW_RELEASE_MESSAGES, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import {
   bindFlowReleasePanel,
   formatRelayRoleLabel,
@@ -78,12 +78,17 @@ function mountPanel(t, {
   const sentMessages = [];
   const storageSetCalls = [];
   const storageListeners = new Set();
+  const runtimeListeners = new Set();
   const copiedTexts = [];
 
   window.chrome = {
     runtime: {
       id: runtimeId,
       getManifest: () => ({ version: "0.12.19" }),
+      onMessage: {
+        addListener: (fn) => runtimeListeners.add(fn),
+        removeListener: (fn) => runtimeListeners.delete(fn),
+      },
       sendMessage: async (message) => {
         sentMessages.push(message);
         if (message?.type === "pl.flowTasks.status") {
@@ -163,6 +168,11 @@ function mountPanel(t, {
     emitStorageChange(changes, areaName = "local") {
       for (const listener of [...storageListeners]) {
         listener(changes, areaName);
+      }
+    },
+    emitRuntimeMessage(message) {
+      for (const listener of [...runtimeListeners]) {
+        listener(message);
       }
     },
     q: (selector) => root.querySelector(selector),
@@ -955,7 +965,7 @@ test("enabling relay requests nativeMessaging on the user gesture and never flas
 });
 
 test("setup guide grants native access, retries connect, copies the install command, and auto-opens on host failure", async (t) => {
-  const extensionId = "abcdefghijklmnopqrstuvwxyzabcdef";
+  const extensionId = "abcdefghijklmnopabcdefghijklmnop";
   let relayState = {
     enabled: true,
     connected: false,
@@ -1009,13 +1019,18 @@ test("setup guide grants native access, retries connect, copies the install comm
 
   ctx.q("#btn-flow-relay-retry-connect").click();
   await flushMicrotasks(12);
-  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.connect"), {
+  const retryConnectMsg = ctx.sentMessages.find(message => message?.type === "pl.relay.connect");
+  assert.deepEqual(retryConnectMsg, {
     type: "pl.relay.connect",
-    forceBootstrap: true,
     forceReconnect: true,
   });
+  assert.equal(Object.hasOwn(retryConnectMsg, "forceBootstrap"), false);
   assert.equal(install.open, true);
   assert.match(ctx.q("[data-flow-relay=detail]").textContent, /版本过旧/);
+  assert.equal(ctx.q("[data-flow-relay=feedback]").dataset.tone, "alert");
+  assert.equal(ctx.q("[data-flow-relay=feedback]").dataset.code, "native_host_outdated");
+  assert.match(ctx.q("[data-flow-relay=feedback]").textContent, /版本过旧/);
+  assert.doesNotMatch(ctx.q("[data-flow-relay=feedback]").textContent, /^正在/);
 
   install.querySelector("summary").click();
   await new Promise(resolve => setTimeout(resolve, 0));
@@ -1036,6 +1051,10 @@ test("setup guide grants native access, retries connect, copies the install comm
   const connects = ctx.sentMessages.filter(message => message?.type === "pl.relay.connect");
   assert.equal(connects.length, 2);
   assert.deepEqual(connects.at(-1), { type: "pl.relay.connect", forceBootstrap: true, forceReconnect: true });
+  assert.equal(ctx.q("[data-flow-relay=feedback]").dataset.tone, "alert");
+  assert.equal(ctx.q("[data-flow-relay=feedback]").dataset.code, "native_host_outdated");
+  assert.match(ctx.q("[data-flow-relay=feedback]").textContent, /版本过旧/);
+  assert.doesNotMatch(ctx.q("[data-flow-relay=feedback]").textContent, /^正在/);
   assert.equal(ctx.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
   assert.equal(ctx.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
 });
@@ -1174,4 +1193,602 @@ test("malformed pair codes stay local and revoked state disables pair controls w
   assert.equal("browserToken" in sanitized, false);
   assert.equal(ctx.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
   assert.equal(ctx.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
+});
+
+test("retry omits forceBootstrap and grantNative sets forceBootstrap strictly from hasBrowserToken", async (t) => {
+  let relayState = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    browserCount: 0,
+    hasBrowserToken: true,
+    bootstrapError: "native_permission_denied",
+    lastError: "",
+  };
+  const ctx = mountPanel(t, {
+    ensureOptionalAccess: async () => true,
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      if (msg?.type === "pl.relay.connect") return { ok: true, value: relayState };
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  // 1. Paired follower (hasBrowserToken: true): retry omits forceBootstrap completely.
+  ctx.q("#btn-flow-relay-retry-connect").click();
+  await flushMicrotasks(12);
+  const connectsAfterRetry = ctx.sentMessages.filter(m => m?.type === "pl.relay.connect");
+  assert.equal(connectsAfterRetry.length, 1);
+  assert.deepEqual(connectsAfterRetry[0], { type: "pl.relay.connect", forceReconnect: true });
+  assert.equal(Object.hasOwn(connectsAfterRetry[0], "forceBootstrap"), false);
+
+  // 2. Paired follower (hasBrowserToken: true): grantNative sends forceBootstrap: false.
+  ctx.q("#btn-flow-relay-grant-native").click();
+  await flushMicrotasks(12);
+  const connectsAfterGrantPaired = ctx.sentMessages.filter(m => m?.type === "pl.relay.connect");
+  assert.equal(connectsAfterGrantPaired.length, 2);
+  assert.deepEqual(connectsAfterGrantPaired[1], {
+    type: "pl.relay.connect",
+    forceBootstrap: false,
+    forceReconnect: true,
+  });
+
+  // 3. Unpaired browser (hasBrowserToken: false): grantNative sends forceBootstrap: true,
+  //    while retry still omits forceBootstrap.
+  relayState = { ...relayState, hasBrowserToken: false };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+
+  ctx.q("#btn-flow-relay-grant-native").click();
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-relay-retry-connect").click();
+  await flushMicrotasks(12);
+  const allConnects = ctx.sentMessages.filter(m => m?.type === "pl.relay.connect");
+  assert.equal(allConnects.length, 4);
+  assert.deepEqual(allConnects[2], {
+    type: "pl.relay.connect",
+    forceBootstrap: true,
+    forceReconnect: true,
+  });
+  assert.deepEqual(allConnects[3], { type: "pl.relay.connect", forceReconnect: true });
+  assert.equal(Object.hasOwn(allConnects[3], "forceBootstrap"), false);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("grantNative, retryConnect, and refreshAuth always render final action feedback across success, errors, pairing_in_progress, and waiting", async (t) => {
+  let relayState = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    browserCount: 0,
+    hasBrowserToken: false,
+    bootstrapError: "native_permission_denied",
+    lastError: "",
+  };
+  let nextConnectReply = null;
+  let nextRefreshAuthReply = null;
+
+  const ctx = mountPanel(t, {
+    ensureOptionalAccess: async () => true,
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      if (msg?.type === "pl.relay.connect") return nextConnectReply;
+      if (msg?.type === "pl.relay.refreshAuth") return nextRefreshAuthReply;
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const feedback = ctx.q("[data-flow-relay=feedback]");
+  const retryBtn = ctx.q("#btn-flow-relay-retry-connect");
+  const grantBtn = ctx.q("#btn-flow-relay-grant-native");
+  const refreshBtn = ctx.q("#btn-flow-relay-refresh-auth");
+
+  // 1. retryConnect -> pairing_in_progress
+  nextConnectReply = { ok: true, value: { ok: false, code: "pairing_in_progress" } };
+  retryBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "pairing_in_progress");
+  assert.match(feedback.textContent, /正在配对本机中继，请稍候完成配对后再重试/);
+  assert.doesNotMatch(feedback.textContent, /正在重新检测/);
+
+  // 2. grantNative -> failure with daemon_unavailable / native_host_missing
+  relayState = { ...relayState, bootstrapError: "native_host_missing", lastError: "daemon_unavailable" };
+  nextConnectReply = { ok: true, value: { ok: false, code: "daemon_start_failed", error: "start failed" } };
+  grantBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "native_host_missing");
+  assert.match(feedback.textContent, /未安装 Native Host/);
+  assert.doesNotMatch(feedback.textContent, /^正在/);
+
+  // 3. retryConnect -> runtime error (when bootstrapError cleared)
+  relayState = { ...relayState, bootstrapError: "", lastError: "daemon_unavailable" };
+  nextConnectReply = { ok: false, error: "Background worker disconnected" };
+  retryBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "runtime_error");
+  assert.match(feedback.textContent, /Background worker disconnected/);
+
+  // 4. retryConnect -> daemon_unavailable snapshot (ok reply)
+  nextConnectReply = { ok: true, value: relayState };
+  retryBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "daemon_unavailable");
+  assert.match(feedback.textContent, /未检测到本机中继服务/);
+
+  // 5. retryConnect -> connecting (neutral, not stuck on "正在重新检测…")
+  relayState = { ...relayState, state: "connecting", bootstrapError: "", lastError: "" };
+  nextConnectReply = { ok: true, value: relayState };
+  retryBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, undefined);
+  assert.equal(feedback.textContent, "已发起本机中继连接，正在等待握手确认…");
+
+  // 6. grantNative -> connected waiting non-leader (ok feedback)
+  relayState = { ...relayState, state: "error", bootstrapError: "native_permission_denied", lastError: "" };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  assert.equal(grantBtn.hidden, false);
+  relayState = {
+    enabled: true,
+    connected: true,
+    authenticated: false,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    relayMode: "loopback",
+    browserCount: 1,
+    hasBrowserToken: true,
+    bootstrapError: "",
+    lastError: "",
+  };
+  nextConnectReply = { ok: true, value: relayState };
+  grantBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "ok");
+  assert.match(feedback.textContent, /等待主认证浏览器登录公司网关/);
+  assert.equal(refreshBtn.hidden, false);
+
+  // 7. refreshAuth -> still waiting (unlogged-in) shows alert prompting login
+  nextRefreshAuthReply = { ok: true, value: relayState };
+  refreshBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "auth_required");
+  assert.match(feedback.textContent, /仍未检测到公司网关登录.*打开管理台 \/ 登录/);
+  assert.doesNotMatch(feedback.textContent, /^正在/);
+
+  // 8. refreshAuth -> runtime failure shows alert
+  nextRefreshAuthReply = { ok: false, error: "网关认证探测超时" };
+  refreshBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "runtime_error");
+  assert.match(feedback.textContent, /网关认证探测超时/);
+
+  // 9. refreshAuth -> promoted to leader shows ok feedback
+  relayState = {
+    ...relayState,
+    authenticated: true,
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    relayMode: "relay_token",
+  };
+  nextRefreshAuthReply = { ok: true, value: relayState };
+  refreshBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "ok");
+  assert.match(feedback.textContent, /已识别公司网关登录.*主认证浏览器/);
+  assert.equal(refreshBtn.hidden, true);
+
+  // 10. retryConnect -> connected online shows ok feedback
+  relayState = {
+    ...relayState,
+    connected: false,
+    state: "disconnected",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    lastError: "",
+    bootstrapError: "",
+  };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  relayState = {
+    ...relayState,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    relayMode: "relay_token",
+  };
+  nextConnectReply = { ok: true, value: relayState };
+  retryBtn.click();
+  await flushMicrotasks(12);
+  assert.equal(feedback.dataset.tone, "ok");
+  assert.equal(feedback.textContent, "本机多浏览器中继已在线。");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("dismissed install guide stays collapsed across transient connecting and same-failure retries, reopens on new failure or reset", async (t) => {
+  let relayState = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "native_host_missing",
+    lastError: "",
+  };
+  const ctx = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      if (msg?.type === "pl.relay.connect") {
+        // Simulate transient connecting state before landing back on the same failure key.
+        ctx.emitStorageChange({
+          "pagelens.relay.status.v1": {
+            newValue: { ...relayState, state: "connecting", bootstrapError: "", lastError: "" },
+          },
+        });
+        return { ok: true, value: relayState };
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const install = ctx.q("[data-flow-relay=install-guide]");
+  assert.equal(install.open, true, "auto-opens on initial native_host_missing");
+
+  // User manually collapses the guide.
+  install.querySelector("summary").click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(install.open, false);
+
+  // Transient empty-key states (connecting, pair_required, native_permission_denied) keep collapse memory.
+  for (const transient of [
+    { ...relayState, state: "connecting", bootstrapError: "", lastError: "" },
+    { ...relayState, state: "pair_required", bootstrapError: "", lastError: "pair_required" },
+    { ...relayState, state: "error", bootstrapError: "native_permission_denied", lastError: "" },
+  ]) {
+    ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: transient } });
+    await flushMicrotasks();
+    assert.equal(install.open, false);
+  }
+
+  // Returning to the SAME failure key (via storage and via retry click) must NOT reopen it.
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState } } });
+  await flushMicrotasks();
+  assert.equal(install.open, false, "stays collapsed when same failure returns after transient states");
+
+  ctx.q("#btn-flow-relay-retry-connect").click();
+  await flushMicrotasks(12);
+  assert.equal(install.open, false, "stays collapsed across retry returning the same failure key");
+
+  // A DIFFERENT non-empty failure key MUST reopen the guide.
+  relayState = { ...relayState, bootstrapError: "", lastError: "daemon_unavailable" };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  assert.equal(install.open, true, "reopens for a different non-empty failure key");
+
+  // Collapse again, then reset via connected: true -> same failure later MUST reopen.
+  install.querySelector("summary").click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(install.open, false);
+
+  ctx.emitStorageChange({
+    "pagelens.relay.status.v1": {
+      newValue: {
+        enabled: true,
+        connected: true,
+        state: "connected",
+        role: "leader",
+        isAuthLeader: true,
+        mode: "relay_token",
+        browserCount: 1,
+        bootstrapError: "",
+        lastError: "",
+      },
+    },
+  });
+  await flushMicrotasks();
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState } } });
+  await flushMicrotasks();
+  assert.equal(install.open, true, "resets collapse after connected: true");
+
+  // Collapse again, then reset via enabled: false -> same failure later MUST reopen.
+  install.querySelector("summary").click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(install.open, false);
+
+  ctx.emitStorageChange({
+    "pagelens.relay.status.v1": {
+      newValue: {
+        enabled: false,
+        connected: false,
+        state: "disabled",
+        role: "direct",
+        mode: "direct",
+        browserCount: 0,
+        bootstrapError: "",
+        lastError: "",
+      },
+    },
+  });
+  await flushMicrotasks();
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState } } });
+  await flushMicrotasks();
+  assert.equal(install.open, true, "resets collapse after enabled: false");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("install command only appends --extension-id for strict 32-char a-p Chrome extension IDs", async (t) => {
+  const validId = "abcdefghijklmnopabcdefghijklmnop";
+  const validCtx = mountPanel(t, { runtimeId: validId });
+  await flushMicrotasks();
+  const expectedValid = `node native/install-native-host.mjs --extension-id ${validId}`;
+  assert.equal(validCtx.q("[data-flow-relay=install-cmd]").textContent, expectedValid);
+  validCtx.q("#btn-flow-relay-copy-install-cmd").click();
+  await flushMicrotasks();
+  assert.deepEqual(validCtx.copiedTexts, [expectedValid]);
+
+  const invalidIds = [
+    "",
+    " abcdefghijklmnopabcdefghijklmnop ",
+    "abcdefghijklmnop",
+    "abcdefghijklmnopabcdefghijklmnopa",
+    "ext-abc",
+    "bad id; rm",
+    "abcdefghijklmnopqrstuvwxyzabcdef",
+    "ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOP",
+  ];
+  for (const badId of invalidIds) {
+    const ctx = mountPanel(t, { runtimeId: badId });
+    await flushMicrotasks();
+    assert.equal(
+      ctx.q("[data-flow-relay=install-cmd]").textContent,
+      "node native/install-native-host.mjs",
+      `rejected invalid id: ${JSON.stringify(badId)}`,
+    );
+    ctx.q("#btn-flow-relay-copy-install-cmd").click();
+    await flushMicrotasks();
+    assert.deepEqual(ctx.copiedTexts, ["node native/install-native-host.mjs"]);
+    assert.deepEqual(ctx.jsdomErrors, []);
+  }
+});
+
+test("failed device_revoked toggle immediately renders revoked state and monotonic status sequence rejects stale out-of-order responses", async (t) => {
+  // Part A: Failed toggle with { ok: false, code: "device_revoked", state: "disabled" }
+  //         while an earlier in-flight pl.relay.status resolves later with stale connected state.
+  let resolveSlowStatus = null;
+  let statusCallCount = 0;
+  const nextToggleReply = {
+    ok: true,
+    value: {
+      ok: false,
+      code: "device_revoked",
+      state: "disabled",
+      machineId: "plm-secret-machine-id-9999",
+      browserToken: "plb_secret_browser_token_abc987",
+    },
+  };
+
+  const ctxA = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") {
+        statusCallCount += 1;
+        if (statusCallCount === 1) {
+          return {
+            ok: true,
+            value: {
+              enabled: false,
+              connected: false,
+              state: "disabled",
+              role: "direct",
+              mode: "direct",
+              browserCount: 0,
+            },
+          };
+        }
+        return await new Promise((resolve) => {
+          resolveSlowStatus = resolve;
+        });
+      }
+      if (msg?.type === "pl.relay.setEnabled") {
+        return nextToggleReply;
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  // Start an in-flight status refresh BEFORE the failed toggle.
+  const slowRefresh = ctxA.handle.refreshRelayStatus();
+  await flushMicrotasks();
+  assert.equal(typeof resolveSlowStatus, "function");
+
+  const toggleA = ctxA.q("#flow-release-relay-enabled");
+  toggleA.checked = true;
+  toggleA.dispatchEvent(new ctxA.window.Event("change", { bubbles: true }));
+  await flushMicrotasks(12);
+
+  assert.equal(toggleA.checked, false);
+  assert.equal(ctxA.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.equal(ctxA.q("[data-flow-relay=state]").textContent, "已吊销");
+  assert.equal(ctxA.q("[data-flow-relay=follower-panel]").hidden, false);
+  assert.equal(ctxA.q("#flow-release-relay-pair-input").disabled, true);
+  assert.equal(ctxA.q("#btn-flow-relay-pair").disabled, true);
+  assert.equal(ctxA.q("#btn-flow-relay-retry-connect").hidden, true);
+  assert.equal(ctxA.q("[data-flow-relay=feedback]").dataset.tone, "alert");
+  assert.equal(ctxA.q("[data-flow-relay=feedback]").dataset.code, "device_revoked");
+  assert.match(ctxA.q("[data-flow-relay=feedback]").textContent, /移除或撤销/);
+  assert.equal(ctxA.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
+  assert.equal(ctxA.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
+
+  // Older in-flight pl.relay.status now resolves with stale connected: true -> MUST be ignored!
+  resolveSlowStatus({
+    ok: true,
+    value: {
+      enabled: true,
+      connected: true,
+      state: "connected",
+      role: "leader",
+      isAuthLeader: true,
+      mode: "relay_token",
+      browserCount: 2,
+    },
+  });
+  await slowRefresh;
+  await flushMicrotasks();
+  assert.equal(ctxA.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.equal(ctxA.q("[data-flow-relay=follower-panel]").hidden, false);
+  assert.equal(ctxA.q("#flow-release-relay-pair-input").disabled, true);
+  assert.equal(ctxA.q("#btn-flow-relay-pair").disabled, true);
+
+  // Part B: Failed toggle with { ok: false, state: "revoked", error: "..." } (no code)
+  //         works for both wrapped and unwrapped replies, and shows device_revoked feedback.
+  for (const replyShape of [
+    { ok: true, value: { ok: false, state: "revoked", error: "backend refused" } },
+    { ok: false, state: "revoked", error: "backend refused" },
+  ]) {
+    const ctxB = mountPanel(t, {
+      onMessage: async (msg) => {
+        if (msg?.type === "pl.relay.status") {
+          return {
+            ok: true,
+            value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 },
+          };
+        }
+        if (msg?.type === "pl.relay.setEnabled") return replyShape;
+        return { ok: true, value: {} };
+      },
+    });
+    await flushMicrotasks();
+    const toggleB = ctxB.q("#flow-release-relay-enabled");
+    toggleB.checked = true;
+    toggleB.dispatchEvent(new ctxB.window.Event("change", { bubbles: true }));
+    await flushMicrotasks(12);
+    assert.equal(toggleB.checked, false);
+    assert.equal(ctxB.q("[data-flow-relay=state]").dataset.state, "revoked");
+    assert.equal(ctxB.q("[data-flow-relay=follower-panel]").hidden, false);
+    assert.equal(ctxB.q("#flow-release-relay-pair-input").disabled, true);
+    assert.equal(ctxB.q("#btn-flow-relay-pair").disabled, true);
+    assert.equal(ctxB.q("[data-flow-relay=feedback]").dataset.tone, "alert");
+    assert.equal(ctxB.q("[data-flow-relay=feedback]").dataset.code, "device_revoked");
+    assert.match(ctxB.q("[data-flow-relay=feedback]").textContent, /移除或撤销/);
+  }
+
+  // Part C: Concurrent refreshRelayStatus out-of-order responses + DEVICE_REVOKED / revokedState guard.
+  const pending = [];
+  const ctxC = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") {
+        return await new Promise((resolve) => {
+          pending.push(resolve);
+        });
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(pending.length, 1);
+  pending.shift()({
+    ok: true,
+    value: { enabled: true, connected: true, state: "connected", role: "leader", isAuthLeader: true, mode: "relay_token", browserCount: 2 },
+  });
+  await flushMicrotasks();
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "connected");
+
+  // Issue two concurrent status requests; the newer (#2) resolves first, older (#1) resolves second.
+  const req1 = ctxC.handle.refreshRelayStatus();
+  const req2 = ctxC.handle.refreshRelayStatus();
+  await flushMicrotasks();
+  assert.equal(pending.length, 2);
+  const [resolve1, resolve2] = pending.splice(0, 2);
+
+  resolve2({
+    ok: true,
+    value: { enabled: true, connected: false, state: "pair_required", role: "direct", mode: "direct", browserCount: 0, lastError: "pair_required" },
+  });
+  await req2;
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "pair_required");
+
+  resolve1({
+    ok: true,
+    value: { enabled: true, connected: true, state: "connected", role: "leader", isAuthLeader: true, mode: "relay_token", browserCount: 5 },
+  });
+  await req1;
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "pair_required", "older in-flight response must not overwrite newer snapshot");
+
+  // Emit DEVICE_REVOKED runtime message while another refresh is in-flight; stale non-revoked responses are ignored.
+  const reqBeforeRevoke = ctxC.handle.refreshRelayStatus();
+  await flushMicrotasks();
+  const resolveBeforeRevoke = pending.shift();
+
+  ctxC.emitRuntimeMessage({ type: FLOW_RELEASE_MESSAGES.DEVICE_REVOKED, reason: "DEVICE_REVOKED" });
+  await flushMicrotasks();
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.equal(ctxC.q("[data-flow-relay=follower-panel]").hidden, false);
+  assert.equal(ctxC.q("#flow-release-relay-pair-input").disabled, true);
+  assert.equal(ctxC.q("#btn-flow-relay-pair").disabled, true);
+
+  resolveBeforeRevoke({
+    ok: true,
+    value: { enabled: true, connected: true, state: "connected", role: "leader", isAuthLeader: true, mode: "relay_token", browserCount: 3 },
+  });
+  await reqBeforeRevoke;
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "revoked");
+
+  // Even a stale storage snapshot while revokedState is active must not overwrite revoked state.
+  ctxC.emitStorageChange({
+    "pagelens.relay.status.v1": {
+      newValue: { enabled: true, connected: true, state: "connected", role: "leader", isAuthLeader: true, mode: "relay_token", browserCount: 3 },
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.equal(ctxC.q("#flow-release-relay-pair-input").disabled, true);
+  assert.equal(ctxC.q("#btn-flow-relay-pair").disabled, true);
+
+  // Clearing revokedState allows recovery on the next status update.
+  ctxC.emitStorageChange({
+    [FLOW_RELEASE_STORAGE_KEYS.revokedState]: { oldValue: { revoked: true } },
+  });
+  ctxC.emitStorageChange({
+    "pagelens.relay.status.v1": {
+      newValue: { enabled: true, connected: false, state: "pair_required", role: "direct", mode: "direct", browserCount: 0, lastError: "pair_required" },
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "pair_required");
+  assert.equal(ctxC.q("#flow-release-relay-pair-input").disabled, false);
+  assert.equal(ctxC.q("#btn-flow-relay-pair").disabled, false);
+
+  // Also verify revokedState storage change immediately transitions relay UI to revoked.
+  ctxC.emitStorageChange({
+    [FLOW_RELEASE_STORAGE_KEYS.revokedState]: { newValue: { revoked: true, reason: "admin_revoked" } },
+  });
+  await flushMicrotasks();
+  assert.equal(ctxC.q("[data-flow-relay=state]").dataset.state, "revoked");
+  assert.equal(ctxC.q("[data-flow-relay=follower-panel]").hidden, false);
+  assert.equal(ctxC.q("#flow-release-relay-pair-input").disabled, true);
+  assert.equal(ctxC.q("#btn-flow-relay-pair").disabled, true);
+  assert.deepEqual(ctxA.jsdomErrors, []);
+  assert.deepEqual(ctxC.jsdomErrors, []);
 });

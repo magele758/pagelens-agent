@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 
 const daemonPath = fileURLToPath(new URL("./relay-daemon.mjs", import.meta.url));
 const launchLabel = "com.pagelens.relay-daemon";
@@ -75,8 +76,8 @@ function writeServiceFile(file, contents) {
   return true;
 }
 
-function serviceCommand(program, args, required = true) {
-  const result = spawnSync(program, args, { encoding: "utf8", timeout: 10000 });
+export function serviceCommand(program, args, required = true, timeoutMs = 10000) {
+  const result = spawnSync(program, args, { encoding: "utf8", timeout: Math.max(50, Math.floor(timeoutMs)) });
   if (result.error) throw new Error(`${program} could not run: ${result.error.message}`);
   if (required && result.status !== 0) {
     throw new Error(`${program} ${args.join(" ")} failed: ${result.stderr.trim() || result.status}`);
@@ -84,28 +85,77 @@ function serviceCommand(program, args, required = true) {
   return result.status === 0;
 }
 
-function launchAgent(command, { privateDir } = {}) {
+export function ensureSecurePrivateDirAndStderrLog(privateDir) {
+  if (!fs.existsSync(privateDir)) {
+    fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(privateDir, 0o700);
+  }
+  const dirStat = fs.lstatSync(privateDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Relay private directory must be a real directory: ${privateDir}`);
+  }
+  if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+    throw new Error(`Relay private directory must be owned by the current user: ${privateDir}`);
+  }
+  if ((dirStat.mode & 0o077) !== 0) {
+    throw new Error(`Relay private directory permissions must be 0700: ${privateDir}`);
+  }
+
+  const logPath = path.join(privateDir, "relay-daemon.stderr.log");
+  const fd = fs.openSync(logPath, fs.constants.O_WRONLY | fs.constants.O_CREAT |
+    fs.constants.O_APPEND | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    const logStat = fs.fstatSync(fd);
+    if (!logStat.isFile() || (typeof process.getuid === "function" && logStat.uid !== process.getuid())) {
+      throw new Error(`Relay stderr log must be a regular file owned by the current user: ${logPath}`);
+    }
+    fs.fchmodSync(fd, 0o600);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function waitForLaunchAgentUnload(launchctl, target, deadline = performance.now() + 2000) {
+  while (true) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) break;
+    const probeTimeoutMs = Math.min(2000, Math.max(100, Math.ceil(remaining)));
+    if (!launchctl(["print", target], false, probeTimeoutMs)) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.min(50, remaining));
+  }
+  if (launchctl(["print", target], false, 200)) {
+    throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+  }
+}
+
+export function launchAgent(command, { privateDir, serviceCommandFn = serviceCommand } = {}) {
   const file = path.join(os.homedir(), "Library", "LaunchAgents", `${launchLabel}.plist`);
   const domain = `gui/${process.getuid()}`;
   const target = `${domain}/${launchLabel}`;
-  const launchctl = (args, required) => serviceCommand("/bin/launchctl", args, required);
+  const launchctl = (args, required = true, timeoutMs = 10000) =>
+    serviceCommandFn("/bin/launchctl", args, required, timeoutMs);
   const loaded = () => launchctl(["print", target], false);
   const stop = () => {
-    if (loaded()) {
-      launchctl(["bootout", target]);
-      const deadline = Date.now() + 2000;
-      while (loaded() && Date.now() < deadline) {
-        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    const deadline = performance.now() + 2000;
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) {
+      if (launchctl(["print", target], false, 200)) {
+        throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
       }
+      return;
     }
+    const probeTimeoutMs = Math.min(2000, Math.max(100, Math.ceil(remaining)));
+    if (!launchctl(["print", target], false, probeTimeoutMs)) return;
+    launchctl(["bootout", target]);
+    waitForLaunchAgentUnload(launchctl, target, deadline);
   };
   const start = () => {
+    ensureSecurePrivateDirAndStderrLog(privateDir);
     if (loaded()) return;
     launchctl(["enable", target]);
     launchctl(["bootstrap", domain, file]);
   };
   const xml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-  fs.mkdirSync(privateDir || os.homedir(), { recursive: true, mode: 0o700 });
   const contents = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -127,6 +177,7 @@ ${command.map((arg) => `    <string>${xml(arg)}</string>`).join("\n")}
     start,
     stop,
     install() {
+      ensureSecurePrivateDirAndStderrLog(privateDir);
       if (writeServiceFile(file, contents)) stop();
       start();
     },

@@ -99,14 +99,14 @@ function classifyBootstrapError(res) {
     return code;
   }
   const errText = String(res?.error || "");
-  if (/未授予权限|权限|permission|nativeMessaging/i.test(errText)) {
-    return "native_permission_denied";
+  if (/unknown op|未知.*op|不支持.*op|unsupported.*op|relay\.bootstrap/i.test(errText)) {
+    return "native_host_outdated";
   }
   if (/未安装 Native Host|host not found|native messaging host|forbidden|没有 Native Messaging/i.test(errText)) {
     return "native_host_missing";
   }
-  if (/unknown op|未知.*op|不支持.*op|unsupported.*op|relay\.bootstrap/i.test(errText)) {
-    return "native_host_outdated";
+  if (/未授予.*权限|nativeMessaging|optional permission/i.test(errText)) {
+    return "native_permission_denied";
   }
   return "daemon_start_failed";
 }
@@ -825,16 +825,25 @@ export function createRelayClient(deps = {}) {
   }
 
   async function buildStatusSnapshot({ restoreRevocation = true, flowConfig: storedFlowConfig, persistedOnly = false } = {}) {
-    const [config, flowConfig, storedRevocation] = await Promise.all([
+    const [config, flowConfig, storedRevocation, sharedRevocation] = await Promise.all([
       loadRelayConfig(storage),
       storedFlowConfig ?? readFlowConfig({ persistedOnly }),
       restoreRevocation ? readRelayRevocation() : null,
+      restoreRevocation ? readSharedRevocation() : null,
     ]);
-    const revoked = revocation || storedRevocation;
+    const revoked = revocation
+      || storedRevocation
+      || (sharedRevocation
+        ? {
+            scope: sharedRevocation.scope === "relay" ? "relay" : "device",
+            deviceId: sharedRevocation.revokedDeviceId || "",
+            reason: sharedRevocation.reason || "device_revoked",
+          }
+        : null);
     const online = !revoked && config.enabled && isActiveAndConnected();
     // 注意：绝不把 machineId 或 browserToken 写入持久化状态快照
     return {
-      enabled: config.enabled,
+      enabled: !revoked && config.enabled,
       connected: online,
       authenticated: Boolean(authenticated && online),
       state: computeState(config, revoked),
@@ -844,7 +853,7 @@ export function createRelayClient(deps = {}) {
       relayMode: online ? daemonStatus.relayMode : "direct",
       isAuthLeader: online && daemonStatus.isAuthLeader === true,
       paired: online && daemonStatus.paired === true,
-      role: computeRole(),
+      role: online ? computeRole() : "direct",
       browserCount: online ? (Number(daemonStatus.browserCount) || 1) : 0,
       deviceId: revoked ? revoked.deviceId : flowConfig.deviceId || "",
       deviceName: flowConfig.deviceName || "",
@@ -912,6 +921,7 @@ export function createRelayClient(deps = {}) {
     connecting = false;
     connected = false;
     authenticated = false;
+    lastDaemonReachable = false;
     clearPingTimer();
     clearReconnectTimer();
     clearHandshakeTimer();
@@ -1821,15 +1831,23 @@ export function createRelayClient(deps = {}) {
     void persistStatusSnapshot(closeGen);
   }
 
-  async function connect({ forceBootstrap = false, forceReconnect = false } = {}) {
+  function connect({ forceBootstrap = false, forceReconnect = false } = {}) {
+    return connectInternal({
+      forceBootstrap: Boolean(forceBootstrap),
+      forceReconnect: Boolean(forceReconnect),
+      fromPair: false,
+    });
+  }
+
+  async function connectInternal({ forceBootstrap = false, forceReconnect = false, fromPair = false } = {}) {
     if (pendingRevocation) {
       await pendingRevocation.catch(() => {});
-      return connect({ forceBootstrap, forceReconnect });
+      return connectInternal({ forceBootstrap, forceReconnect, fromPair });
     }
     if (revocation || unregisterPromise || stopPromise) {
       return { ok: false, code: revocation ? "device_revoked" : "relay_stopped" };
     }
-    if (pairingInFlight && !forceReconnect && !forceBootstrap) {
+    if (pairingInFlight && !fromPair) {
       return { ok: false, code: "pairing_in_progress" };
     }
     if (forceReconnect || forceBootstrap) {
@@ -2138,10 +2156,17 @@ export function createRelayClient(deps = {}) {
     if (revocation || unregisterPromise || stopPromise) {
       return { ok: false, code: "device_revoked" };
     }
-    const gen = socketGeneration;
-    clearReconnectTimer();
     pairingInFlight = true;
-    let pairSucceeded = false;
+    clearReconnectTimer();
+    if (socket || connecting) {
+      closeConnection(1000, "pairing", "relay_pairing", "正在配对本机中继");
+      syncPollerAggregation();
+    } else {
+      socketGeneration += 1;
+      sessionAbort.abort();
+      sessionAbort = new AbortController();
+    }
+    const gen = socketGeneration;
     let revokedDuringCheck = false;
     try {
       if (await readRelayRevocation() || await readSharedRevocation()) {
@@ -2236,10 +2261,8 @@ export function createRelayClient(deps = {}) {
       lastError = "";
       lastBootstrapError = "";
       lastDaemonReachable = true;
-      pairSucceeded = true;
-      pairingInFlight = false;
 
-      await connect({ forceReconnect: true });
+      await connectInternal({ forceReconnect: true, fromPair: true });
       return {
         ok: true,
         port: nextPort,
@@ -2251,15 +2274,14 @@ export function createRelayClient(deps = {}) {
     } finally {
       pairingInFlight = false;
       if (
-        !pairSucceeded
-        && !revokedDuringCheck
+        !revokedDuringCheck
         && activeConfig.enabled
         && !intentionallyStopped
         && !revocation
         && !connecting
         && !isActiveAndConnected()
         && reconnectTimer == null
-        && lastError === "daemon_unavailable"
+        && !ALARM_RECONNECT_BLOCKERS.has(lastError)
       ) {
         scheduleReconnect();
       }

@@ -1,9 +1,10 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 import {
   DEFAULT_TIMEOUT_MS,
   HOST_NAME,
@@ -17,6 +18,10 @@ import {
   safeJoinRoot,
   tryReadMessage,
 } from "./pagelens-host.mjs";
+import {
+  ensureSecurePrivateDirAndStderrLog,
+  launchAgent,
+} from "./install-relay-daemon.mjs";
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -172,6 +177,100 @@ const callerId = "abcdefghijklmnopabcdefghijklmnop";
 assert(parseCallerExtensionId(["node", "host.mjs", `chrome-extension://${callerId}/`]) === callerId, "caller origin");
 assert(parseCallerExtensionId(["node", "host.mjs", `chrome-extension://${callerId}`]) === callerId, "caller origin without slash");
 assert(parseCallerExtensionId(["node", "host.mjs", "chrome-extension://not-an-id/"]) === "", "reject non a-p origin");
+
+const relayDaemonTests = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-relay-daemon-tests-"));
+try {
+  const secureDir = path.join(relayDaemonTests, "created-private");
+  ensureSecurePrivateDirAndStderrLog(secureDir);
+  assert((fs.statSync(secureDir).mode & 0o777) === 0o700, "private dir mode");
+  const stderrLog = path.join(secureDir, "relay-daemon.stderr.log");
+  assert((fs.statSync(stderrLog).mode & 0o777) === 0o600, "stderr log mode");
+
+  const groupWritable = path.join(relayDaemonTests, "group-writable");
+  fs.mkdirSync(groupWritable, { mode: 0o750 });
+  fs.chmodSync(groupWritable, 0o750);
+  let groupRejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(groupWritable);
+  } catch (error) {
+    groupRejected = /permissions/.test(error.message);
+  }
+  assert(groupRejected, "group-writable private dir rejected");
+
+  const worldWritable = path.join(relayDaemonTests, "world-writable");
+  fs.mkdirSync(worldWritable, { mode: 0o702 });
+  fs.chmodSync(worldWritable, 0o702);
+  let worldRejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(worldWritable);
+  } catch (error) {
+    worldRejected = /permissions/.test(error.message);
+  }
+  assert(worldRejected, "world-writable private dir rejected");
+
+  const symlinkTarget = path.join(relayDaemonTests, "symlink-target");
+  const symlinkDir = path.join(relayDaemonTests, "symlink-private");
+  fs.mkdirSync(symlinkTarget, { mode: 0o700 });
+  fs.symlinkSync(symlinkTarget, symlinkDir, "dir");
+  let symlinkRejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(symlinkDir);
+  } catch (error) {
+    symlinkRejected = /real directory/.test(error.message);
+  }
+  assert(symlinkRejected, "symlink private dir rejected");
+
+  const lazyPrivateDir = path.join(relayDaemonTests, "lazy-private");
+  launchAgent([process.execPath, "relay-daemon.mjs"], {
+    privateDir: lazyPrivateDir,
+    serviceCommandFn: () => true,
+  });
+  assert(!fs.existsSync(lazyPrivateDir), "launchAgent construction does not create private dir");
+
+  const statusPrivateDir = path.join(relayDaemonTests, "status-private");
+  const relayInstaller = fileURLToPath(new URL("./install-relay-daemon.mjs", import.meta.url));
+  const status = spawnSync(process.execPath, [relayInstaller, "status", "--private-dir", statusPrivateDir], {
+    encoding: "utf8",
+  });
+  assert(status.status === 0 && /stopped/.test(status.stdout), "status without private dir");
+  assert(!fs.existsSync(statusPrivateDir), "status does not create private dir");
+
+  const stopCalls = [];
+  const service = launchAgent([process.execPath, "relay-daemon.mjs"], {
+    privateDir: lazyPrivateDir,
+    serviceCommandFn(program, args, required, timeoutMs) {
+      stopCalls.push({ program, args, required, timeoutMs });
+      return true;
+    },
+  });
+  const performanceNowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
+  const originalPerformanceNow = performance.now;
+  let mockedNow = 5000;
+  Object.defineProperty(performance, "now", {
+    configurable: true,
+    value: () => {
+      mockedNow += 1000;
+      return mockedNow;
+    },
+  });
+  try {
+    let timedOut = false;
+    try {
+      service.stop();
+    } catch (error) {
+      timedOut = /Timed out waiting/.test(error.message);
+    }
+    assert(timedOut, "stop times out while launchctl print stays loaded");
+    assert(stopCalls.filter((call) => call.args[0] === "print").length >= 2, "stop rechecks launchctl state");
+    assert(stopCalls.some((call) => call.args[0] === "bootout"), "stop boots out launch agent");
+  } finally {
+    if (performanceNowDescriptor) Object.defineProperty(performance, "now", performanceNowDescriptor);
+    else delete performance.now;
+    assert(performance.now === originalPerformanceNow, "restore monotonic clock");
+  }
+} finally {
+  fs.rmSync(relayDaemonTests, { recursive: true, force: true });
+}
 
 const relayHome = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-relay-"));
 try {

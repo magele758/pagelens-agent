@@ -283,7 +283,8 @@ function absorbSsePayload(json, state, authError) {
   if (!isLengthFinish(finish) && envelopes.some(isGenericFailure)) {
     throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
   }
-  if (finish) state.finish = finish;
+  // length/max_tokens stay sticky so a later "stop" chunk cannot hide truncation.
+  if (finish && !isLengthFinish(state.finish)) state.finish = finish;
   // Never fall back to reasoning_content / thinking. Empty delta content stays empty.
   state.text += normalizeContent(choice?.delta?.content ?? choice?.message?.content);
 }
@@ -339,6 +340,7 @@ async function readEventStream(response, signal, authError) {
   let lineBuffer = "";
   let skipLeadingLf = false;
   let eventDataLines = [];
+  let sawDone = false;
   const state = { text: "", finish: undefined };
   const onAbort = () => {
     reader.cancel().catch(() => {});
@@ -378,8 +380,16 @@ async function readEventStream(response, signal, authError) {
     const taken = takeCompleteSseLines(lineBuffer);
     lineBuffer = taken.rest;
     if (taken.trailingCr) skipLeadingLf = true;
-    for (const line of taken.lines) {
-      if (handleLine(line)) return true;
+    for (let index = 0; index < taken.lines.length; index += 1) {
+      if (!handleLine(taken.lines[index])) continue;
+      sawDone = true;
+      // [DONE] ends the stream only when nothing meaningful is already buffered after it.
+      // Ignorable padding (`data: [DONE]\n\n`, `data: [DONE]\r\r`, comments) still returns now.
+      const pending = taken.lines.slice(index + 1);
+      if (pending.some(line => !isIgnorableSseTrailing(line)) || !isIgnorableSseTrailing(lineBuffer)) {
+        throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+      }
+      return true;
     }
     return false;
   };
@@ -398,6 +408,10 @@ async function readEventStream(response, signal, authError) {
     if (isIgnorableSseTrailing(lineBuffer)) lineBuffer = "";
     // Truncated JSON, a partial `[DONE]`, or `[DONE]` before any content stays incomplete.
     if (eventDataLines.length > 0 || lineBuffer.trim().length > 0) {
+      throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+    }
+    // Content with neither [DONE] nor finish_reason is not a completed stream.
+    if (!sawDone && !trailingDone && !state.finish) {
       throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
     }
   };

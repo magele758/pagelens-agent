@@ -144,7 +144,8 @@ function findExtensionIds(explicit) {
 }
 
 function shDoubleQuote(value) {
-  const clean = String(value ?? "").replace(/[\r\n]/g, "");
+  const clean = String(value ?? "");
+  if (clean.includes("\0")) throw new TypeError("Shell-quoted values cannot contain NUL");
   return '"' + clean.replace(/[\\"$`]/g, "\\$&") + '"';
 }
 

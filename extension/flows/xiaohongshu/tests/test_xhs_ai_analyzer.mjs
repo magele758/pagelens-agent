@@ -3577,6 +3577,304 @@ test("analyzeXhsLeadsWithModel aborts in-flight batches without an unhandled rej
   }
 });
 
+test("Bot rejects a finished SSE content event that has neither finish_reason nor [DONE], and rejects buffered junk after [DONE]", async () => {
+  const baseUrl = "https://gateway.example.org";
+  const encoder = new TextEncoder();
+
+  let bareCalls = 0;
+  const bareEof = createXhsBotCompletion({ baseUrl }, {
+    fetchImpl: async () => {
+      bareCalls += 1;
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"只有正文"}}]}\n\n',
+      ]);
+    },
+  });
+  await assert.rejects(
+    bareEof({ messages: [], maxTokens: 1200 }),
+    error => error.code === BOT_MODEL_ERROR_CODES.INCOMPLETE && /未返回完整/.test(error.message),
+  );
+  assert.equal(bareCalls, 1);
+
+  let junkCalls = 0;
+  const junkAfterDone = createXhsBotCompletion({ baseUrl }, {
+    fetchImpl: async () => {
+      junkCalls += 1;
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"已完成"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\ndata: {"choices":[{"delta":{"content":"尾巴"',
+      ]);
+    },
+  });
+  await assert.rejects(
+    junkAfterDone({ messages: [], maxTokens: 1200 }),
+    error => error.code === BOT_MODEL_ERROR_CODES.INCOMPLETE && /未返回完整/.test(error.message),
+  );
+  assert.equal(junkCalls, 1);
+
+  const openDone = createXhsBotCompletion({ baseUrl }, {
+    timeoutMs: 400,
+    fetchImpl: async () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode(
+            'data: {"choices":[{"delta":{"content":"open-ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n: ping\n\n',
+          ));
+        },
+      }),
+      { status: 200, headers: { "content-type": "text/event-stream" } },
+    ),
+  });
+  assert.equal(await openDone({ messages: [], maxTokens: 1200 }), "open-ok");
+});
+
+test("Bot keeps SSE length and max_tokens sticky when a later stop chunk arrives", async () => {
+  const baseUrl = "https://gateway.example.org";
+  for (const finishReason of ["length", "max_tokens"]) {
+    const requests = [];
+    const complete = createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async (_, init) => {
+        requests.push(JSON.parse(init.body));
+        if (requests.length === 1) {
+          return sseResponse([
+            `data: {"choices":[{"delta":{"content":"截断正文"},"finish_reason":"${finishReason}"}]}\n\n`,
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n',
+            "data: [DONE]\n\n",
+          ]);
+        }
+        return sseResponse([
+          'data: {"choices":[{"delta":{"content":"扩容后恢复"},"finish_reason":"stop"}]}\n\n',
+          "data: [DONE]\n\n",
+        ]);
+      },
+    });
+    assert.equal(await complete({ messages: [], maxTokens: 2400 }), "扩容后恢复", finishReason);
+    assert.equal(requests.length, 2, finishReason);
+    assert.equal(requests[0].max_tokens, 2400, finishReason);
+    assert.equal(requests[1].max_tokens, 8192, finishReason);
+  }
+});
+
+test("analyzeXhsLeadsWithModel serializes async onProgress across concurrent batches", async () => {
+  const { notes, leads } = concurrencyNotesAndLeads();
+  let active = 0;
+  let maxActive = 0;
+  const trace = [];
+  const result = await analyzeXhsLeadsWithModel({
+    notesWithDetails: notes,
+    leads,
+    marketingGoal: "找需求",
+    onProgress: async (info) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      trace.push(`start-${info.batch}`);
+      await new Promise(resolve => setTimeout(resolve, 15));
+      trace.push(`end-${info.batch}`);
+      active -= 1;
+    },
+    complete: async args => {
+      const payload = parseUntrustedPayloadRaw(args.messages);
+      const index = Number(String(payload.notes[0].noteId).slice(1));
+      return leadReply({
+        insights: [{
+          noteId: payload.notes[0].noteId,
+          relevanceScore: 70,
+          category: "需求",
+          summary: `摘要${index}`,
+          worthReading: true,
+        }],
+        leads: payload.leads.map(lead => ({
+          leadKey: lead.leadKey,
+          qualified: true,
+          fitScore: 60,
+          tier: "medium",
+          buyerStage: "选型",
+          painPoint: "痛点",
+          matchReason: "明确需求",
+          suggestedAngle: SAFE_ANGLE,
+        })),
+      });
+    },
+  });
+  assert.equal(maxActive, 1);
+  assert.deepEqual(trace, ["start-1", "end-1", "start-2", "end-2", "start-3", "end-3"]);
+  assert.equal(result.analysisStatus.status, "complete");
+  assert.equal(result.analysisStatus.analyzedLeads, 24);
+});
+
+test("analyzeXhsLeadsWithModel aborts the sibling immediately when one completion throws AbortError", async () => {
+  const { notes, leads } = concurrencyNotesAndLeads();
+  const siblingAbort = abortError("sibling-stop");
+  const started = [];
+  const timers = [];
+  let siblingSawAbort = false;
+  let releaseSibling = () => {};
+  const siblingStarted = new Promise(resolve => {
+    releaseSibling = resolve;
+  });
+  const unhandled = [];
+  const onUnhandled = (error) => { unhandled.push(error); };
+  process.on("unhandledRejection", onUnhandled);
+  const startedAt = Date.now();
+  try {
+    const run = analyzeXhsLeadsWithModel({
+      notesWithDetails: notes,
+      leads,
+      marketingGoal: "找需求",
+      complete: args => {
+        const payload = parseUntrustedPayloadRaw(args.messages);
+        const index = Number(String(payload.notes[0].noteId).slice(1));
+        started.push(index);
+        if (index === 0) {
+          return siblingStarted.then(() => {
+            throw siblingAbort;
+          });
+        }
+        return new Promise((resolve, reject) => {
+          releaseSibling();
+          const timer = setTimeout(() => resolve("{}"), 5000);
+          timers.push(timer);
+          const fail = () => {
+            clearTimeout(timer);
+            siblingSawAbort = true;
+            reject(args.signal?.reason || siblingAbort);
+          };
+          if (args.signal?.aborted) fail();
+          else args.signal?.addEventListener("abort", fail, { once: true });
+        });
+      },
+    });
+    await assert.rejects(run, error => error === siblingAbort && error.name === "AbortError");
+    assert.equal(Date.now() - startedAt < 1000, true);
+    assert.equal(siblingSawAbort, true);
+    assert.deepEqual(started, [0, 1]);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0);
+  } finally {
+    for (const timer of timers) clearTimeout(timer);
+    process.off("unhandledRejection", onUnhandled);
+  }
+});
+
+test("analyzeXhsLeadsWithModel propagates onProgress AbortError without starting completions", async () => {
+  const { notes, leads } = concurrencyNotesAndLeads();
+  const reason = abortError("progress-stop");
+  let completes = 0;
+  let secondProgressStarted = false;
+  const run = analyzeXhsLeadsWithModel({
+    notesWithDetails: notes,
+    leads,
+    marketingGoal: "找需求",
+    onProgress: async (info) => {
+      if (info.batch !== 1) {
+        secondProgressStarted = true;
+        return;
+      }
+      throw reason;
+    },
+    complete: async () => {
+      completes += 1;
+      return "{}";
+    },
+  });
+  await assert.rejects(run, error => error === reason && error.name === "AbortError");
+  assert.equal(secondProgressStarted, false);
+  assert.equal(completes, 0);
+});
+
+test("analyzeXhsLeadsWithModel merges out-of-order split failures in batch index order", async () => {
+  const { notes, leads } = concurrencyNotesAndLeads();
+  const holdEarlyHalf = deferred();
+  const calls = [];
+  const finished = [];
+  const okReply = (payload, fitScore, overview) => leadReply({
+    insights: payload.notes.map(note => ({
+      noteId: note.noteId,
+      relevanceScore: fitScore,
+      category: "需求",
+      summary: `摘要${note.noteId}`,
+      worthReading: true,
+    })),
+    leads: payload.leads.map(lead => ({
+      leadKey: lead.leadKey,
+      qualified: true,
+      fitScore,
+      tier: "high",
+      buyerStage: "选型",
+      painPoint: `痛点${payload.notes[0].noteId}`,
+      matchReason: "明确需求",
+      suggestedAngle: SAFE_ANGLE,
+    })),
+    market: {
+      overview,
+      topPainPoints: [`痛点${payload.notes[0].noteId}`],
+      recommendedKeywords: [`词${payload.notes[0].noteId}`],
+    },
+  });
+  const run = analyzeXhsLeadsWithModel({
+    notesWithDetails: notes,
+    leads,
+    marketingGoal: "找需求",
+    complete: async args => {
+      const payload = parseUntrustedPayloadRaw(args.messages);
+      const noteId = payload.notes[0].noteId;
+      const leadKey = payload.leads[0]?.leadKey || "";
+      calls.push(`${noteId}:${payload.leads.length}:${leadKey}`);
+      if (noteId === "n0") {
+        if (payload.leads.length > 4) {
+          throw codedError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.TRUNCATED);
+        }
+        if (payload.leads.some(lead => lead.leadKey === "u0-0")) await holdEarlyHalf.promise;
+        finished.push("n0");
+        return okReply(payload, 71, "市场0");
+      }
+      if (noteId === "n1") {
+        if (payload.leads.length > 4) throw codedError("不是 JSON {", "model_invalid_json");
+        if (payload.leads.some(lead => lead.leadKey === "u1-0")) {
+          throw codedError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
+        }
+        throw codedError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+      }
+      finished.push("n2");
+      return okReply(payload, 92, "市场2");
+    },
+  });
+
+  await waitFor(() => finished.includes("n2"), "later batch finished before the held split");
+  assert.equal(finished.includes("n0"), false);
+  holdEarlyHalf.resolve();
+  const result = await run;
+
+  assert.deepEqual(finished, ["n2", "n0", "n0"]);
+  assert.deepEqual(
+    calls.filter(call => call.startsWith("n0:")).map(call => call.split(":")[1]),
+    ["8", "4", "4"],
+  );
+  assert.deepEqual(
+    calls.filter(call => call.startsWith("n1:")).map(call => call.split(":")[1]),
+    ["8", "4", "4"],
+  );
+  assert.deepEqual(calls.filter(call => call.startsWith("n2:")), ["n2:8:u2-0"]);
+  assert.equal(result.analysisStatus.status, "partial");
+  assert.equal(result.analysisStatus.errorCode, BOT_MODEL_ERROR_CODES.TIMEOUT);
+  assert.equal(result.analysisStatus.failedBatches, 1);
+  assert.equal(result.analysisStatus.totalBatches, 3);
+  assert.equal(result.analysisStatus.analyzedLeads, 16);
+  assert.equal(result.analysisStatus.analyzedNotes, 2);
+  assert.match(result.analysisStatus.warning, /部分批次分析失败/);
+  assert.match(result.analysisStatus.warning, /超时/);
+  assert.deepEqual(result.noteInsights.map(item => item.noteId), ["n0", "n2"]);
+  assert.equal(result.marketSummary.overview, "市场0\n市场2");
+  assert.deepEqual(result.marketSummary.topPainPoints, ["痛点n0", "痛点n2"]);
+  assert.equal(result.leads.find(lead => lead.userId === "u0-0").intentScore, 71);
+  assert.equal(result.leads.find(lead => lead.userId === "u0-7").intentScore, 71);
+  assert.equal(result.leads.find(lead => lead.userId === "u0-0").aiAnalyzed, true);
+  assert.equal(result.leads.find(lead => lead.userId === "u1-0").aiAnalyzed, undefined);
+  assert.equal(result.leads.find(lead => lead.userId === "u1-0").intentScore, 10);
+  assert.equal(result.leads.find(lead => lead.userId === "u1-7").aiAnalyzed, undefined);
+  assert.equal(result.leads.find(lead => lead.userId === "u2-0").intentScore, 92);
+  assert.equal(result.leads.find(lead => lead.userId === "u2-0").aiAnalyzed, true);
+});
+
 const failures = [];
 for (const [name, fn] of tests) {
   try {
