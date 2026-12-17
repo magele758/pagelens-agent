@@ -889,7 +889,7 @@ test("enabling relay requests nativeMessaging on the user gesture and never flas
   await flip(true);
   assert.equal(permissionCalls.length, 2);
   assert.equal(feedback.dataset.tone, "alert");
-  assert.match(feedback.textContent, /pagelens-host/);
+  assert.match(feedback.textContent, /pagelens-agent-host/);
   assert.equal(ctx.q("[data-flow-relay=install-guide]").open, true);
   assert.doesNotMatch(feedback.textContent, /已启用本机多浏览器中继/);
 

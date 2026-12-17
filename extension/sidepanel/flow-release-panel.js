@@ -144,8 +144,8 @@ const RELAY_ERROR_MESSAGES = {
   relay_not_connected: "本机中继尚未在线，请先启用并等待连接成功。",
   device_revoked: "当前设备已被移除或撤销，请先点击「重新连接」后再启用本机中继。",
   native_permission_denied: "尚未授予 nativeMessaging 权限，本机中继无法启动。请点击「授权并启动本机中继」。",
-  native_host_missing: "未安装 Native Host（com.pagelens.host）。请先运行下方安装命令，再点击「重新检测本机中继」。",
-  native_host_outdated: "已安装的 Native Host（~/.pagelens/pagelens-host）版本过旧，不支持多浏览器中继。请重新运行下方安装命令，并在 chrome://extensions 重新加载扩展。",
+  native_host_missing: "未安装 Native Host（com.pagelens.agent.host）。请先运行下方安装命令，再点击「重新检测本机中继」。",
+  native_host_outdated: "已安装的 Native Host（~/.pagelens/pagelens-agent-host）版本过旧，不支持多浏览器中继。请重新运行下方安装命令，并在 chrome://extensions 重新加载扩展。",
   daemon_start_failed: "Relay Daemon 启动失败。请查看下方安装 / 诊断命令后重试。",
 };
 

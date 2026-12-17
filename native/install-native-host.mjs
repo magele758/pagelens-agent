@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Register com.pagelens.host for Chrome / Chromium on this machine.
+ * Register com.pagelens.agent.host for Chrome / Chromium on this machine.
  *
  *   node native/install-native-host.mjs
  *   node native/install-native-host.mjs --extension-id <id>
  *   node native/install-native-host.mjs --uninstall
  *
  * 外部 Agent（MCP）：
- *   node native/install-native-host.mjs --save-token <name> [--token plk_...]   # 存到 ~/.pagelens/agents/<name>.token（0600）
+ *   node native/install-native-host.mjs --save-token <name> [--token plk_...]   # 存到 ~/.pagelens/agent-tokens/<name>.token（0600）
  *   node native/install-native-host.mjs --mcp-config <name> [--write-cursor]   # 打印 Cursor / Claude Code / Codex 配置
  */
 
@@ -24,6 +24,10 @@ const repoRoot = path.resolve(here, "..");
 const extensionDir = path.resolve(repoRoot, "extension");
 const hostMjs = path.resolve(here, "pagelens-host.mjs");
 const home = os.homedir();
+export const HOST_WRAPPER_NAME = "pagelens-agent-host";
+export function hostWrapperPath(homeDir = home) {
+  return path.join(homeDir, ".pagelens", HOST_WRAPPER_NAME);
+}
 function safeRealpath(filePath) {
   try {
     return fs.realpathSync(filePath);
@@ -33,7 +37,7 @@ function safeRealpath(filePath) {
 }
 const isMain = Boolean(process.argv[1]) && safeRealpath(fileURLToPath(import.meta.url)) === safeRealpath(process.argv[1]);
 const TOKEN_RE = /^plk_[A-Za-z0-9_-]{43}$/;
-export const MCP_SERVER_NAME = "pagelens";
+export const MCP_SERVER_NAME = "pagelens-agent";
 
 function argValue(flag) {
   const i = process.argv.indexOf(flag);
@@ -157,9 +161,8 @@ exec ${shDoubleQuote(nodePath)} ${shDoubleQuote(hostPath)} "$@"
 }
 
 function writeWrapper() {
-  const dir = path.join(home, ".pagelens");
-  fs.mkdirSync(dir, { recursive: true });
-  const runner = path.join(dir, "pagelens-host");
+  const runner = hostWrapperPath();
+  fs.mkdirSync(path.dirname(runner), { recursive: true });
   const body = hostWrapperSource({
     nodePath: process.execPath,
     hostPath: hostMjs,
@@ -180,7 +183,7 @@ function writeHostManifest(dir, runner, ids) {
   }
   const manifest = {
     name: HOST_NAME,
-    description: "PageLens native host for local shell",
+    description: "PageLens Agent native host for local shell",
     path: runner,
     type: "stdio",
     allowed_origins: [...origins],
@@ -198,7 +201,7 @@ function uninstall() {
       removed.push(dest);
     }
   }
-  const runner = path.join(home, ".pagelens/pagelens-host");
+  const runner = hostWrapperPath();
   if (fs.existsSync(runner)) {
     fs.unlinkSync(runner);
     removed.push(runner);
@@ -215,7 +218,7 @@ export function agentSlug(name) {
 }
 
 export function tokenFilePath(name, homeDir = home) {
-  return path.join(homeDir, ".pagelens", "agents", `${agentSlug(name)}.token`);
+  return path.join(homeDir, ".pagelens", "agent-tokens", `${agentSlug(name)}.token`);
 }
 
 export function saveTokenFile(name, token, homeDir = home) {

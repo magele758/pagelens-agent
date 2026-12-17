@@ -12,9 +12,9 @@ import os from "node:os";
 import path from "node:path";
 import { mock } from "node:test";
 import { fileURLToPath } from "node:url";
-import { encodeMessage, tryReadMessage } from "./pagelens-host.mjs";
+import { HOST_NAME, encodeMessage, tryReadMessage } from "./pagelens-host.mjs";
 import { connectGateway, createBroker, defaultSocketPath } from "./gateway.mjs";
-import { agentSlug, browserUserDataDirs, hostWrapperSource, mcpConfigSnippets, saveTokenFile, writeCursorConfig } from "./install-native-host.mjs";
+import { MCP_SERVER_NAME, agentSlug, browserUserDataDirs, hostWrapperPath, hostWrapperSource, mcpConfigSnippets, saveTokenFile, writeCursorConfig } from "./install-native-host.mjs";
 import { createBridge } from "../extension/lib/bridge/index.js";
 import { createTokenRecord, generateToken } from "../extension/lib/bridge/auth.js";
 import { createAuditLog } from "../extension/lib/bridge/audit.js";
@@ -191,9 +191,17 @@ function spawnMcp(args, env) {
 }
 
 try {
-  assert.equal(defaultSocketPath({ env: {}, platform: "linux", home: "/home/u" }), "/home/u/.pagelens/bridge.sock");
-  assert.equal(defaultSocketPath({ env: {}, platform: "win32", user: "a b" }), "\\\\.\\pipe\\pagelens-bridge-a_b");
-  assert.equal(defaultSocketPath({ env: { PAGELENS_SOCKET: "/x.sock" } }), "/x.sock");
+  assert.equal(HOST_NAME, "com.pagelens.agent.host");
+  assert.equal(hostWrapperPath(tmp), path.join(tmp, ".pagelens", "pagelens-agent-host"));
+  assert.equal(MCP_SERVER_NAME, "pagelens-agent");
+  assert.equal(defaultSocketPath({ env: {}, platform: "linux", home: "/home/u" }), "/home/u/.pagelens/agent-bridge.sock");
+  assert.equal(defaultSocketPath({ env: {}, platform: "win32", user: "a b" }), "\\\\.\\pipe\\pagelens-agent-bridge-a_b");
+  assert.equal(defaultSocketPath({ env: { PAGELENS_SOCKET: "/x.sock" }, platform: "linux", home: "/home/u" }), "/x.sock");
+  assert.equal(defaultSocketPath({ env: { PAGELENS_AGENT_SOCKET: "/agent.sock" }, platform: "linux", home: "/home/u" }), "/agent.sock");
+  assert.equal(
+    defaultSocketPath({ env: { PAGELENS_AGENT_SOCKET: "/agent.sock", PAGELENS_SOCKET: "/x.sock" }, platform: "linux", home: "/home/u" }),
+    "/agent.sock",
+  );
 
   // ---- gateway not running: clear MCP error ----
   {
@@ -368,24 +376,24 @@ try {
   assert.equal(agentSlug("My Cursor!"), "my-cursor");
   assert.throws(() => saveTokenFile("cursor", "not-a-token", fakeHome), /plk_/);
   const saved = saveTokenFile("Cursor", plain, fakeHome);
-  assert.equal(saved, path.join(fakeHome, ".pagelens", "agents", "cursor.token"));
+  assert.equal(saved, path.join(fakeHome, ".pagelens", "agent-tokens", "cursor.token"));
   assert.equal(fs.statSync(saved).mode & 0o777, 0o600);
   assert.equal(fs.statSync(path.dirname(saved)).mode & 0o777, 0o700);
   assert.equal(fs.readFileSync(saved, "utf8").trim(), plain);
   const snip = mcpConfigSnippets("cursor", { home: fakeHome, nodePath: "/usr/bin/node", host: "/opt/pl/host.mjs" });
-  assert.deepEqual(snip.cursor.mcpServers.pagelens, {
+  assert.deepEqual(snip.cursor.mcpServers["pagelens-agent"], {
     command: "/usr/bin/node",
     args: ["/opt/pl/host.mjs", "--mcp", "--token-file", saved],
   });
-  assert.equal(snip.claude, `claude mcp add --scope user pagelens -- /usr/bin/node /opt/pl/host.mjs --mcp --token-file ${saved}`);
-  assert.match(snip.codex, /^\[mcp_servers\.pagelens\]/);
+  assert.equal(snip.claude, `claude mcp add --scope user pagelens-agent -- /usr/bin/node /opt/pl/host.mjs --mcp --token-file ${saved}`);
+  assert.match(snip.codex, /^\[mcp_servers\.pagelens-agent\]/);
   const cursorFile = path.join(fakeHome, ".cursor", "mcp.json");
   fs.mkdirSync(path.dirname(cursorFile), { recursive: true });
   fs.writeFileSync(cursorFile, JSON.stringify({ mcpServers: { other: { command: "x" } }, extra: 1 }));
   writeCursorConfig(snip.cursor, cursorFile);
   const merged = JSON.parse(fs.readFileSync(cursorFile, "utf8"));
   assert.equal(merged.extra, 1);
-  assert.ok(merged.mcpServers.other && merged.mcpServers.pagelens);
+  assert.ok(merged.mcpServers.other && merged.mcpServers["pagelens-agent"]);
   fs.writeFileSync(cursorFile, "{broken");
   assert.throws(() => writeCursorConfig(snip.cursor, cursorFile), /不是合法 JSON/);
   assert.equal(fs.readFileSync(cursorFile, "utf8"), "{broken");
