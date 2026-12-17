@@ -45,6 +45,11 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
     const shopName = normalizeShopName(seller.name);
     if (!isVerifiedTemuShop(shopName)) return review('未能核实浏览器正在使用的 Temu 店铺。');
     await validateTemuSession?.({ shopName });
+    const region = seller.relayRegion;
+    if (region === 'eu' || region === 'us') {
+      return { status: 'completed', message: '已核实区域卖家中心当前店铺，未读取全球站可选站点。',
+        data: { ...data, shopName, region } };
+    }
     const activeMarket = countryName(await readCurrentSite(api, seller, signal));
     tab = await api.tabs.create({ url: temuCategoryUrl, active: false, windowId: seller.tab.windowId });
     await reportProgress?.({ step: '打开 Temu 经营站点表单' });

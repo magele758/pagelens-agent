@@ -69,6 +69,12 @@ const allowedSellerOrigins = new Set([
   "https://agentseller-us.temu.com",
 ]);
 
+function productListUrl(origin) {
+  if (origin == null) return target.href;
+  if (!allowedSellerOrigins.has(origin)) throw Error("未识别的 Temu 卖家中心站点。");
+  return origin + target.pathname;
+}
+
 function scopedUrl(href) {
   let url;
   try { url = new URL(href || "about:blank"); } catch { return null; }
@@ -234,7 +240,7 @@ function appendViewport({ byKey, bySku, skcs, spus, view, viewRows }, records, p
 }
 
 async function readTemuInventoryTab({
-  tabId, expectedAccount, signal, onProgress, preferPageSize: requestedPageSize, activeOnly = false, maxPages,
+  tabId, expectedAccount, sellerOrigin, signal, onProgress, preferPageSize: requestedPageSize, activeOnly = false, maxPages,
   nextTarget, initialEndpoint, baseline, reuseCurrent = false, onPage, onPageProgress, expandVariants = false, saveLegacy = true,
   accelerateViewport = false, paceNavigation, strictPageSize = false, onVerifiedSkcs, recoverPages = false, streamPages = false,
   onStartInventoryPages, observedVariantMinimums = new Map(), fastSweep = false,
@@ -273,7 +279,7 @@ async function readTemuInventoryTab({
     }
   }
   const readTabState = id => tabOperation("读取商品标签页", () => api.tabs.get(id));
-  const openProductList = id => tabOperation("打开商品列表", () => api.tabs.update(id, { url: target.href }));
+  const openProductList = id => tabOperation("打开商品列表", () => api.tabs.update(id, { url: productListUrl(sellerOrigin) }));
   async function waitForNavigation() {
     const deadline = now() + (recoverPages ? fullReadWaitMs : heavyPages ? 25_000 : 10_000);
     do {
@@ -468,7 +474,7 @@ async function readTemuInventoryTab({
     if (temporaryTab || typeof api.tabs.create !== "function") return false;
     signal?.throwIfAborted();
     const source = await readTabState(tabId);
-    const fresh = await tabOperation("打开商品标签页", () => api.tabs.create({ url: target.href, active: false,
+    const fresh = await tabOperation("打开商品标签页", () => api.tabs.create({ url: productListUrl(sellerOrigin), active: false,
       ...(Number.isInteger(source.windowId) && { windowId: source.windowId }) }));
     if (!Number.isInteger(fresh?.id)) return false;
     temporaryTab = inventoryTab = fresh.id;
@@ -600,7 +606,7 @@ async function readTemuInventoryTab({
       const prevTabId = inventoryTab;
       const source = await readTabState(prevTabId);
       const fresh = await tabOperation("重建商品标签页以释放内存", () => api.tabs.create({
-        url: target.href, active: true,
+        url: productListUrl(sellerOrigin), active: true,
         ...(Number.isInteger(source.windowId) && { windowId: source.windowId }),
       }));
       if (!Number.isInteger(fresh?.id)) return false;
@@ -1473,7 +1479,7 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
             for (let i = 1; i < desiredWorkers; i++) {
               if (signal?.aborted) break;
               const tab = await openTemuInventoryWorker(api, { windowId: workerAnchor ?? dest?.windowId,
-                mode: workerMode, index: i, count: desiredWorkers }).catch(() => null);
+                mode: workerMode, url: productListUrl(options.sellerOrigin), index: i, count: desiredWorkers }).catch(() => null);
               if (!tab) { preSpawnIssue = true; break; }
               spawned.push(tab.id);
             }
@@ -1613,7 +1619,7 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
       for (let i = spawned.length + 1; i < workers; i++) {
         signal?.throwIfAborted();
         const tab = await openTemuInventoryWorker(api, { windowId: workerAnchor ?? destination?.windowId,
-          mode: workerMode, index: i, count: workers, ...(paceLargePages && { url: "about:blank" }) }).catch(() => null);
+          mode: workerMode, index: i, count: workers, url: paceLargePages ? "about:blank" : productListUrl(options.sellerOrigin) }).catch(() => null);
         if (!tab) {
           issues.push("部分浏览器读取窗口未能打开，已使用已就绪的工作页。");
           break;

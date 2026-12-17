@@ -7,8 +7,13 @@ export function operateTemuSellerData({
   const scrollOnly = inventory && kind === "products" && action === "inventory-scroll";
   const sweepOnly = inventory && kind === "products" && action === "inventory-sweep";
   const origin = location.origin;
-  if (location.href !== expectedUrl || !["https://agentseller.temu.com", "https://seller.kuajingmaihuo.com",
-      "https://ads.temu.com"].includes(origin)) {
+  const temuSellerOrigins = new Set([
+    "https://agentseller.temu.com",
+    "https://agentseller-eu.temu.com",
+    "https://agentseller-us.temu.com",
+  ]);
+  if (location.href !== expectedUrl || (inventory ? !temuSellerOrigins.has(origin) : !["https://agentseller.temu.com", "https://seller.kuajingmaihuo.com",
+      "https://ads.temu.com"].includes(origin))) {
     return { ok: false, code: "page-changed", error: "Temu 页面已切换，请回到要读取的页面。" };
   }
 
@@ -157,13 +162,8 @@ export function operateTemuSellerData({
     else style.removeProperty(viewportProperty);
     return true;
   }
-  const temuSellerOrigins = new Set([
-    "https://agentseller.temu.com",
-    "https://agentseller-eu.temu.com",
-    "https://agentseller-us.temu.com",
-  ]);
   if (inventory) {
-    if (window.top !== window || !temuSellerOrigins.has(origin) || location.pathname.replace(/\/$/u, "") !== "/goods/list")
+    if (window.top !== window || location.pathname.replace(/\/$/u, "") !== "/goods/list")
       return { ok: false, code: "page-changed", error: "Temu 商品列表已跳转。" };
     const identities = [...document.querySelectorAll(
       '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]',

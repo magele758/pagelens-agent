@@ -133,6 +133,7 @@ export async function executeTemuInventory(params, context = {}, {
       stream = allowStream && fullCloudScan && [100, 200, 500].includes(preferPageSize) && strictPageSize
         ? createTemuInventoryStream(account, { upload, signal }) : undefined;
       const result = await scan({ tabId: workerTab.id, expectedAccount: account,
+        ...(context.relaySellerSession && { sellerOrigin: new URL(seller.tab.url).origin }),
         signal, activeOnly: inventoryScope === 'active', preferPageSize, strictPageSize, concurrency: inventoryTabs,
         maxPages: inventoryMaxPages, cacheMode, accelerateViewport: true, expandVariants: fullCloudScan,
         recoverPages: fullCloudScan, fastSweep: true, asyncStream: Boolean(stream), cacheStreamed: Boolean(stream),
@@ -258,6 +259,7 @@ export async function executeTemuInventory(params, context = {}, {
       ? ` 已同步订单 ${opsSummary.orderCount} 条、活动 ${opsSummary.activityCount} 条、商品流量 ${opsSummary.performanceCount} 条。`
       : '';
     const summary = `已读取 ${pages} 页，核对 ${skcCount} 个 SKC${sampled ? '（测速样本）' : ''}。${opsNote}`;
+    context.onInventory?.(result.products ?? []);
     return { status: uploadIssue ? 'needs_review' : 'completed',
       message: uploadIssue ? `${summary} ${uploadIssue}` : summary,
       data: { ...base, shopName: account, complete: complete && !inventoryMaxPages && !uploadIssue,

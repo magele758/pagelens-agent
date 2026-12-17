@@ -107,6 +107,14 @@ assert.equal(isTemuEnrollmentPage(campaigns + "/auto-sign"), false);
   assert.equal(read(goods, "products", scope).code, "loading", "never ignore a spinner wrapping a table");
   spinner.hidden = true;
   assert.equal(read(goods, "products", scope).ok, true);
+  for (const host of ["agentseller-eu", "agentseller-us", "agentseller-fake"]) {
+    const regional = goods.replace("agentseller.", host + ".");
+    dom.reconfigure({ url: regional });
+    assert.equal(read(regional, "products", scope).ok, host !== "agentseller-fake");
+    assert.equal(read(goods, "products", scope).code, "page-changed");
+    assert.equal(read(regional, "products", {}).code, "page-changed");
+  }
+  dom.reconfigure({ url: goods });
   document.querySelector("main").setAttribute("aria-busy", "true");
   assert.equal(read(goods, "products", scope).code, "loading");
   document.querySelector("main").removeAttribute("aria-busy");
