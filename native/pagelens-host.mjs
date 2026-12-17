@@ -6,7 +6,7 @@
 
 import { accountStore } from "./temu-account-store.mjs";
 import { draftPort } from "./mx-draft-port.mjs";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -28,7 +28,7 @@ import {
 } from "./hubs/types.mjs";
 import { shellPolicyBlock } from "../extension/lib/agent/shell-policy.js";
 import { loadProductDirectory, readProductSizeChartChunk } from "./product-directory.mjs";
-import { pickProductDirectory } from "./product-directory-picker.mjs";
+import { pickProductDirectory, reapPickerProcesses } from "./product-directory-picker.mjs";
 import {
   expandUserPath,
   fileExt,
@@ -43,6 +43,24 @@ import {
   splitRelParts,
   TEXT_FILE_EXT,
 } from "../extension/lib/fs-path.js";
+
+const activeExecChildren = new Set();
+const stubbornPids = new Map();
+// Timeout snapshots the group before SIGTERM. The shell can fork a replacement
+// in that handler and exit, which drops it from activeExecChildren. The leader
+// pid stays here so a later close can still see pgrep -g.
+const liveGroups = new Map();
+// Close only used to snapshot children that had already reached spawn. An exec
+// accepted earlier can still be inside its async import and call spawn after
+// that snapshot. Count those launches and refuse them once shutdown begins.
+let execEpoch = 0;
+let execSetup = 0;
+const execSetupWaiters = new Set();
+let beforeExecSpawn = null;
+const FORCE_KILL_GRACE_MS = 1500;
+// Chrome SIGKILLs a native host about 2s after the port closes. Shutdown must
+// finish inside that window, so it cannot use the longer command-timeout grace.
+const SHUTDOWN_GRACE_MS = 700;
 
 export const HOST_NAME = "com.pagelens.host";
 export const HOST_VERSION = "1.5.0";
@@ -104,88 +122,427 @@ function resolveTimeout(raw) {
 }
 
 function loginShell() {
-  const sh = process.env.SHELL && fs.existsSync(process.env.SHELL) ? process.env.SHELL : "/bin/zsh";
+  const fallback = fs.existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/sh";
+  const sh = process.env.SHELL && fs.existsSync(process.env.SHELL) ? process.env.SHELL : fallback;
   if (process.platform === "win32") return { bin: process.env.ComSpec || "cmd.exe", args: ["/d", "/s", "/c"] };
   return { bin: sh, args: ["-lc"] };
 }
 
-export function execCommand({ command, cwd, timeoutMs } = {}) {
-  const cmd = String(command || "").trim();
-  if (!cmd) return Promise.resolve({ ok: false, error: "command 不能为空。" });
-  if (cmd.length > MAX_COMMAND) return Promise.resolve({ ok: false, error: "command 过长。" });
-  const blocked = shellPolicyBlock(cmd);
-  if (blocked) return Promise.resolve({ ok: false, error: blocked });
-
-  let workdir;
+function signalPid(pid, signal) {
   try {
-    workdir = resolveCwd(cwd);
-  } catch (err) {
-    return Promise.resolve({ ok: false, error: err.message || String(err) });
+    process.kill(pid, signal);
+  } catch {
+    /* already gone */
   }
+}
 
-  const timeout = resolveTimeout(timeoutMs);
-  const shell = loginShell();
-  const started = Date.now();
-
-  return new Promise((resolve) => {
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-    let settled = false;
-
-    const child = spawn(shell.bin, [...shell.args, cmd], {
-      cwd: workdir,
-      env: process.env,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-
-    const finish = (extra) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      resolve({
-        ok: true,
-        code: extra.code,
-        stdout: clip(stdout),
-        stderr: clip(stderr),
-        timedOut,
-        ms: Date.now() - started,
-        cwd: workdir,
-      });
-    };
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        /* ignore */
-      }
-      setTimeout(() => {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          /* ignore */
-        }
-      }, 1500);
-    }, timeout);
-
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => {
-      stdout += chunk;
-    });
-    child.stderr.on("data", (chunk) => {
-      stderr += chunk;
-    });
-    child.on("error", (err) => {
-      stderr += err?.message || String(err);
-      finish({ code: 127 });
-    });
-    child.on("close", (code, signal) => {
-      finish({ code: timedOut ? 124 : code == null ? (signal ? 1 : 0) : code });
-    });
+function processQuery(command, args, timeout = 100) {
+  return spawnSync(command, args, {
+    encoding: "utf8",
+    timeout,
+    maxBuffer: 8 * 1024 * 1024,
+    windowsHide: true,
   });
+}
+
+function pgrepPids(flag, pid) {
+  if (process.platform === "win32") return [];
+  const { stdout = "" } = processQuery("pgrep", [flag, String(pid)]);
+  return (stdout ?? "").trim().split(/\s+/u).map(Number)
+    .filter((value) => Number.isSafeInteger(value) && value > 0 && value !== process.pid);
+}
+
+function descendantPids(pid, seen, pids, deadline) {
+  if (Date.now() >= deadline) return;
+  for (const childPid of pgrepPids("-P", pid)) {
+    if (seen.has(childPid)) continue;
+    seen.add(childPid);
+    descendantPids(childPid, seen, pids, deadline);
+    pids.add(childPid);
+  }
+}
+
+function linuxPidStat(pid) {
+  if (process.platform !== "linux") return null;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  } catch {
+    return null;
+  }
+}
+
+function alivePid(pid) {
+  try {
+    process.kill(pid, 0);
+    // An adopted zombie can be visible until its new parent collects it.
+    return linuxPidStat(pid)?.[0] !== "Z";
+  } catch {
+    return false;
+  }
+}
+
+function pidIdentity(pid) {
+  if (process.platform === "win32") return "";
+  const { stdout } = processQuery("ps", ["-p", String(pid), "-o", "lstart="]);
+  const started = stdout?.trim();
+  const ticks = linuxPidStat(pid)?.[19];
+  return started || ticks ? `${started || ""}:${ticks || ""}` : "";
+}
+
+function collectPipeIds(children) {
+  const ids = new Set();
+  const fds = new Set();
+  for (const child of children) {
+    for (const stream of [child.stdout, child.stderr]) {
+      const fd = stream?._handle?.fd;
+      if (Number.isInteger(fd) && fd >= 0) fds.add(fd);
+    }
+  }
+  if (!fds.size || process.platform === "win32") return ids;
+  if (process.platform === "linux") {
+    for (const fd of fds) {
+      try {
+        const link = fs.readlinkSync(`/proc/self/fd/${fd}`);
+        const inode = link.match(/^(?:socket|pipe):\[(\d+)\]$/u)?.[1];
+        if (inode) ids.add(inode);
+      } catch { /* fd already closed */ }
+    }
+    return ids;
+  }
+  const { stdout } = processQuery("lsof", ["-nP", "-p", String(process.pid), "-a", "-d", [...fds].join(",")], 300);
+  for (const row of (stdout || "").split("\n")) {
+    // The child's NAME column points back to the device ID on the host row.
+    const id = row.match(/(0x[0-9a-f]+).*\s->0x[0-9a-f]+/iu)?.[1];
+    if (id) ids.add(id.toLowerCase());
+  }
+  return ids;
+}
+
+function pipeHolderPids(pipeIds) {
+  const found = new Set();
+  if (!pipeIds.size) return found;
+  const linux = process.platform === "linux";
+  if (linux) {
+    // Linux stdio uses UNIX socket pairs. ss reports their peer inode with
+    // less overhead than enumerating all process descriptors with lsof +E.
+    const { stdout, status } = processQuery("ss", ["-x", "-a", "-n", "-p", "-H"]);
+    if (status === 0) {
+      for (const row of (stdout || "").split("\n")) {
+        const fields = row.trim().split(/\s+/u, 9);
+        if (!pipeIds.has(fields[7])) continue;
+        for (const [, pid, fd] of row.matchAll(/pid=(\d+),fd=([12])\b/gu)) {
+          try {
+            if (fs.readlinkSync(`/proc/${pid}/fd/${fd}`) === `socket:[${fields[5]}]`) found.add(Number(pid));
+          } catch { /* process or socket already gone */ }
+        }
+      }
+      return found;
+    }
+  }
+  const args = ["-nP", "-d", "1,2", "-F", "pn"];
+  if (linux) args.push("+E");
+  const { stdout } = processQuery("lsof", args, 300);
+  let pid = 0;
+  for (const row of (stdout || "").split("\n")) {
+    if (row.startsWith("p")) {
+      pid = Number(row.slice(1));
+    } else if (row.startsWith("n")) {
+      const id = linux ? row.match(/->INO=(\d+)/u)?.[1] : row.match(/^n->(0x[0-9a-f]+)/iu)?.[1]?.toLowerCase();
+      if (pipeIds.has(id)) found.add(pid);
+    }
+  }
+  found.delete(process.pid);
+  found.delete(0);
+  return found;
+}
+
+function trackPipeHolders(pipeIds, leader, pipeLeaders) {
+  // setsid plus reparenting makes the holder invisible to both pgrep queries.
+  for (const pid of pipeHolderPids(pipeIds)) {
+    if (pid === process.pid || stubbornPids.has(pid) || !alivePid(pid)) continue;
+    const identity = pidIdentity(pid);
+    if (!identity) continue;
+    pipeLeaders?.add(pid);
+    stubbornPids.set(pid, { leader: leader ?? pid, identity });
+    signalPid(pid, "SIGTERM");
+  }
+}
+
+function groupExists(leader) {
+  if (process.platform === "win32") return false;
+  try {
+    process.kill(-leader, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function groupPids(leader) {
+  return groupExists(leader) ? pgrepPids("-g", leader) : [];
+}
+
+function snapshotTree(leader, group, deadline) {
+  // A shell can exit before its child, leaving its group as the only link.
+  const pids = new Set([leader, ...group]);
+  const seen = new Set(pids);
+  for (const seed of [...pids]) descendantPids(seed, seen, pids, deadline);
+  return pids;
+}
+
+function signalTree(leader, group, pids, signal) {
+  if (process.platform === "win32") {
+    const args = ["/PID", String(leader), "/T"];
+    if (signal === "SIGKILL") args.push("/F");
+    processQuery("taskkill", args, 300);
+    return;
+  }
+  let groupSignalled = false;
+  if (group) {
+    try {
+      process.kill(-leader, signal);
+      groupSignalled = true;
+    } catch { /* group already gone */ }
+  }
+  for (const pid of pids) {
+    if (!groupSignalled || !group.has(pid)) signalPid(pid, signal);
+  }
+}
+
+function sameProcess(pid, item) {
+  if (!alivePid(pid)) return false;
+  return process.platform === "win32" || Boolean(item.identity && pidIdentity(pid) === item.identity);
+}
+
+function groupStillOwned(leader, item) {
+  return groupExists(leader) && (!alivePid(leader) || sameProcess(leader, item));
+}
+
+function forceKillLeader(leader, item = liveGroups.get(leader)) {
+  const group = item && groupStillOwned(leader, item) ? new Set(groupPids(leader)) : null;
+  const live = [];
+  for (const [pid, tracked] of stubbornPids) {
+    if (tracked.leader !== leader) continue;
+    if (group?.has(pid) || sameProcess(pid, tracked)) live.push(pid);
+  }
+  if (group || live.length) signalTree(leader, group, live, "SIGKILL");
+}
+
+// Remember the PGID even after Node has reaped the login shell. Timeout and
+// host close both rescan the group and inherited pipes before escalation.
+function beginTerminate(leader, graceMs, scheduleKill) {
+  const existing = liveGroups.get(leader);
+  if (existing?.terminating) return;
+  if (existing && !groupStillOwned(leader, existing)) {
+    liveGroups.delete(leader);
+    return;
+  }
+  const deadline = Date.now() + graceMs;
+  const group = new Set(groupPids(leader));
+  const pids = snapshotTree(leader, group, deadline);
+  const item = { identity: existing ? existing.identity : pidIdentity(leader), terminating: true, timer: null };
+  liveGroups.set(leader, item);
+  for (const pid of pids) {
+    if (!alivePid(pid) || stubbornPids.has(pid)) continue;
+    stubbornPids.set(pid, { leader, identity: pid === leader ? item.identity : pidIdentity(pid) });
+  }
+  if (!item.identity && process.platform !== "win32") pids.delete(leader);
+  signalTree(leader, group, pids, "SIGTERM");
+  if (scheduleKill) scheduleKill(item, Math.max(0, deadline - Date.now()));
+}
+
+function rememberOrphanGroup(leader) {
+  if (!leader || liveGroups.has(leader) || alivePid(leader) || !groupExists(leader)) return;
+  liveGroups.set(leader, { identity: "", terminating: false, timer: null });
+}
+
+function clearTerminations(leaders) {
+  for (const leader of leaders) {
+    clearTimeout(liveGroups.get(leader)?.timer);
+    liveGroups.delete(leader);
+  }
+  for (const [pid, item] of stubbornPids) {
+    if (leaders.has(item.leader)) stubbornPids.delete(pid);
+  }
+}
+
+async function reapExecProcesses({ graceMs = FORCE_KILL_GRACE_MS } = {}) {
+  const until = Date.now() + graceMs;
+  const children = [...activeExecChildren];
+  // Save endpoint IDs before TERM can close the shell's streams. A handler
+  // can start a replacement in a new session that inherits the same pipes.
+  const trackedPipeIds = collectPipeIds(children);
+  for (const child of children) {
+    if (!child.pid || liveGroups.has(child.pid)) continue;
+    if (child.exitCode != null || child.signalCode != null) rememberOrphanGroup(child.pid);
+    else beginTerminate(child.pid, Math.max(0, until - Date.now()));
+  }
+  const leaders = new Set(liveGroups.keys());
+  const pipeLeaders = new Set();
+  for (const leader of leaders) {
+    clearTimeout(liveGroups.get(leader)?.timer);
+    beginTerminate(leader, Math.max(0, until - Date.now()));
+  }
+  if (!leaders.size && !trackedPipeIds.size) return;
+  const occupied = () => [...stubbornPids].some(([pid, item]) =>
+    (leaders.has(item.leader) || pipeLeaders.has(pid)) && alivePid(pid))
+    || [...leaders].some((leader) => groupPids(leader).some(alivePid));
+  let wasClear = false;
+  while (Date.now() < until) {
+    trackPipeHolders(trackedPipeIds, undefined, pipeLeaders);
+    const clear = !occupied();
+    if (clear && wasClear) {
+      clearTerminations(new Set([...leaders, ...pipeLeaders]));
+      return;
+    }
+    wasClear = clear;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+  }
+  const kill = () => {
+    trackPipeHolders(trackedPipeIds, undefined, pipeLeaders);
+    for (const leader of leaders) forceKillLeader(leader);
+    for (const pid of pipeLeaders) {
+      const item = stubbornPids.get(pid);
+      if (item && sameProcess(pid, item)) signalTree(pid, null, [pid], "SIGKILL");
+    }
+  };
+  const killUntil = until + 500;
+  kill();
+  // Cover a replacement created between the final pre-KILL scan and signal.
+  if (trackedPipeIds.size && Date.now() + 300 < killUntil) kill();
+  while (Date.now() < killUntil && occupied()) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  clearTerminations(new Set([...leaders, ...pipeLeaders]));
+}
+
+function releaseExecSetup() {
+  execSetup -= 1;
+  if (execSetup > 0) return;
+  for (const wake of execSetupWaiters) wake();
+  execSetupWaiters.clear();
+}
+
+function waitForExecSetup() {
+  if (execSetup === 0) return Promise.resolve();
+  return new Promise((resolve) => execSetupWaiters.add(resolve));
+}
+
+const CLOSING_EXEC = { ok: false, error: "Native host is closing." };
+
+// Tests hold the launch here so close() can be observed before spawn.
+export function setBeforeExecSpawn(fn) {
+  beforeExecSpawn = typeof fn === "function" ? fn : null;
+}
+
+export async function execCommand({ command, cwd, timeoutMs } = {}) {
+  const epoch = execEpoch;
+  execSetup += 1;
+  let launched = null;
+  try {
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const cmd = String(command || "").trim();
+    if (!cmd) return { ok: false, error: "command 不能为空。" };
+    if (cmd.length > MAX_COMMAND) return { ok: false, error: "command 过长。" };
+    const blocked = shellPolicyBlock(cmd);
+    if (blocked) return { ok: false, error: blocked };
+
+    let workdir;
+    try {
+      workdir = resolveCwd(cwd);
+    } catch (err) {
+      return { ok: false, error: err.message || String(err) };
+    }
+
+    const timeout = resolveTimeout(timeoutMs);
+    const shell = loginShell();
+    if (beforeExecSpawn) await beforeExecSpawn();
+    if (epoch !== execEpoch) return CLOSING_EXEC;
+    const started = Date.now();
+
+    launched = new Promise((resolve) => {
+      let stdout = "";
+      let stderr = "";
+      let timedOut = false;
+      let settled = false;
+
+      const child = spawn(shell.bin, [...shell.args, cmd], {
+        cwd: workdir,
+        env: process.env,
+        stdio: ["ignore", "pipe", "pipe"],
+        // Own process group so shutdown can signal the shell and its children together.
+        detached: process.platform !== "win32",
+      });
+      activeExecChildren.add(child);
+      child.once("close", () => {
+        activeExecChildren.delete(child);
+        rememberOrphanGroup(child.pid);
+      });
+      child.once("error", () => activeExecChildren.delete(child));
+
+      const finish = (extra) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({
+          ok: true,
+          code: extra.code,
+          stdout: clip(stdout),
+          stderr: clip(stderr),
+          timedOut,
+          ms: Date.now() - started,
+          cwd: workdir,
+        });
+      };
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        if (!child.pid) return;
+        const pipeIds = collectPipeIds([child]);
+        const scheduleKill = (item, delay) => {
+          trackPipeHolders(pipeIds, child.pid);
+          item.timer = setTimeout(() => {
+            trackPipeHolders(pipeIds, child.pid);
+            forceKillLeader(child.pid, item);
+            clearTerminations(new Set([child.pid]));
+          }, delay);
+          item.timer.unref?.();
+        };
+        if (child.exitCode != null || child.signalCode != null) {
+          rememberOrphanGroup(child.pid);
+          if (!liveGroups.has(child.pid)) {
+            // An escaped pipe holder can keep the command pending after the
+            // shell's group is gone. Never adopt the old shell PID again.
+            const item = { identity: "", terminating: true, timer: null };
+            liveGroups.set(child.pid, item);
+            scheduleKill(item, FORCE_KILL_GRACE_MS);
+            return;
+          }
+        }
+        beginTerminate(child.pid, FORCE_KILL_GRACE_MS, scheduleKill);
+      }, timeout);
+
+      child.stdout.setEncoding("utf8");
+      child.stderr.setEncoding("utf8");
+      child.stdout.on("data", (chunk) => {
+        stdout += chunk;
+      });
+      child.stderr.on("data", (chunk) => {
+        stderr += chunk;
+      });
+      child.on("error", (err) => {
+        stderr += err?.message || String(err);
+        finish({ code: 127 });
+      });
+      child.on("close", (code, signal) => {
+        finish({ code: timedOut ? 124 : code == null ? (signal ? 1 : 0) : code });
+      });
+    });
+  } finally {
+    releaseExecSetup();
+  }
+  return launched || CLOSING_EXEC;
 }
 
 function resolveAbs(raw) {
@@ -648,6 +1005,10 @@ export function prepareOutboundHubFrame(frame, payloadStore) {
     return { ok: false, op: "hub", method: frame.method, error: errorObj };
   }
   return {
+    ...(typeof frame?.type === "string" ? { type: frame.type } : {}),
+    ...(frame && Object.hasOwn(frame, "callId")
+      ? { callId: typeof frame.callId === "string" ? frame.callId.slice(0, 128) : null }
+      : {}),
     ok: false,
     ...(typeof frame?.op === "string" ? { op: frame.op } : {}),
     code: HUB_ERROR_CODES.PAYLOAD_TOO_LARGE,
@@ -1169,6 +1530,88 @@ export async function revokeLocalRelay(req, opts = {}) {
   };
 }
 
+function frameBytes(frame) {
+  return Buffer.byteLength(JSON.stringify(frame), "utf8");
+}
+
+function writeChunkedRpcResult(write, callId, result) {
+  let json;
+  try {
+    json = JSON.stringify(result);
+  } catch {
+    return false;
+  }
+  if (typeof json !== "string") return false;
+  const parts = [];
+  let offset = 0;
+  while (offset < json.length) {
+    let size = Math.min(json.length - offset, 512 * 1024);
+    let frame = null;
+    while (size > 0) {
+      const candidate = { type: "rpc.chunk", callId, index: parts.length, data: json.slice(offset, offset + size) };
+      if (frameBytes(candidate) < MAX_NATIVE_FRAME_BYTES) {
+        frame = candidate;
+        break;
+      }
+      size = Math.floor(size * 0.75);
+    }
+    if (!frame) return false;
+    parts.push(frame);
+    offset += frame.data.length;
+  }
+  const done = { type: "rpc.result", callId, ok: true, chunked: true, count: parts.length };
+  if (!parts.length || frameBytes(done) >= MAX_NATIVE_FRAME_BYTES) return false;
+  for (const part of parts) write(part);
+  write(done);
+  return true;
+}
+
+// A bare result under 1 MiB used to fit in one native frame. Wrapping it in
+// rpc.result can cross that limit; deliver the same result in chunks instead
+// of turning a successful read into PAYLOAD_TOO_LARGE.
+export function emitRpcResult(write, callId, result) {
+  const frame = { type: "rpc.result", callId, ok: true, result };
+  let encoded;
+  try {
+    encoded = JSON.stringify(frame);
+  } catch {
+    write(prepareOutboundHubFrame({ type: "rpc.result", callId, ok: false, error: "RPC result is not JSON serializable" }, null));
+    return;
+  }
+  if (typeof encoded === "string" && Buffer.byteLength(encoded, "utf8") < MAX_NATIVE_FRAME_BYTES) {
+    write(frame);
+    return;
+  }
+  if (!writeChunkedRpcResult(write, callId, result)) write(prepareOutboundHubFrame(frame, null));
+}
+
+// PID plus Date.now() collides when two clipboard writes start in the same
+// millisecond and the second write replaces the script the first one runs.
+export function writeClipboardScript(script) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const tmp = path.join(os.tmpdir(), `pagelens-clip-${process.pid}-${crypto.randomUUID()}.js`);
+    let fd;
+    try {
+      fd = fs.openSync(tmp, "wx", 0o600);
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      continue;
+    }
+    try {
+      try {
+        fs.writeFileSync(fd, script);
+      } finally {
+        fs.closeSync(fd);
+      }
+      return tmp;
+    } catch (err) {
+      try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+      throw err;
+    }
+  }
+  throw new Error("clipboard script path collided");
+}
+
 export async function handleRequest(req, opts = {}) {
   const { pickDirectory = pickProductDirectory, hubRegistry } = opts;
   const op = String(req?.op || "").trim();
@@ -1197,6 +1640,7 @@ export async function handleRequest(req, opts = {}) {
       version: HOST_VERSION,
       shell: process.env.SHELL || "",
       platform: process.platform,
+      capabilities: { rpcMultiplex: true },
       repoRoot: path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."),
     };
   }
@@ -1257,9 +1701,9 @@ export async function handleRequest(req, opts = {}) {
       "pb.setStringForType($(plain), $.NSPasteboardTypeString);\n" +
       "if (html) pb.setStringForType($(html), $.NSPasteboardTypeHTML);\n" +
       "'ok';\n";
-    const tmp = path.join(os.tmpdir(), `pagelens-clip-${process.pid}-${Date.now()}.js`);
+    let tmp;
     try {
-      fs.writeFileSync(tmp, script, "utf8");
+      tmp = writeClipboardScript(script);
       const out = await execCommand({
         command: `osascript -l JavaScript ${JSON.stringify(tmp)}`,
         timeoutMs: 12000,
@@ -1272,7 +1716,7 @@ export async function handleRequest(req, opts = {}) {
       return { ok: false, op: "clipboard_write", error: err?.message || String(err) };
     } finally {
       try {
-        fs.unlinkSync(tmp);
+        if (tmp) fs.unlinkSync(tmp);
       } catch {
         /* ignore */
       }
@@ -1553,12 +1997,15 @@ export function createGatewayMcpHandler({
   let clientName = "";
   let logLevel = "info";
   let customEvents = false;
+  let closed = false;
 
   function onEvent(event) {
+    if (closed) return;
     for (const msg of eventNotifications(event, { logLevel, custom: customEvents })) notify(msg);
   }
 
   async function ensure() {
+    if (closed) throw new Error("MCP gateway is closed");
     if (client && !client.closed) return client;
     connecting ||= connect({
       socketPath,
@@ -1570,6 +2017,10 @@ export function createGatewayMcpHandler({
       profileMarker,
     })
       .then((c) => {
+        if (closed) {
+          c.close();
+          throw new Error("MCP gateway is closed");
+        }
         client = c;
         return c;
       })
@@ -1625,6 +2076,7 @@ export function createGatewayMcpHandler({
       } catch (err) {
         return { jsonrpc: "2.0", id, result: mcpText(err?.message || String(err), true) };
       }
+      if (closed) return { jsonrpc: "2.0", id, result: mcpText("MCP gateway is closed", true) };
       if (LOCAL_TOOL_SCOPES[name]) {
         if (!localAllowed(name)) {
           return { jsonrpc: "2.0", id, result: mcpText(`SCOPE_DENIED: token 没有 ${LOCAL_TOOL_SCOPES[name]} 权限，不能调用 ${name}。`, true) };
@@ -1642,7 +2094,13 @@ export function createGatewayMcpHandler({
     return { jsonrpc: "2.0", id, error: { code: -32601, message: `Method not found: ${method}` } };
   }
 
-  return { handle, close: () => client?.close() };
+  return {
+    handle,
+    close() {
+      closed = true;
+      client?.close();
+    },
+  };
 }
 
 export function resolveMcpToken({ argv = process.argv, env = process.env, home = os.homedir() } = {}) {
@@ -1657,23 +2115,40 @@ export function resolveMcpToken({ argv = process.argv, env = process.env, home =
   return token ? { token, source: "PAGELENS_TOKEN" } : { token: "", source: "" };
 }
 
-export function attachMcpStdio(stdin = process.stdin, stdout = process.stdout, handler = handleMcpRequest) {
+export function attachMcpStdio(
+  stdin = process.stdin,
+  stdout = process.stdout,
+  handler = handleMcpRequest,
+  { close = () => {}, exit = (code) => process.exit(code) } = {},
+) {
   let lineBuf = "";
+  let finishing = false;
+  function finish(code) {
+    if (finishing) return;
+    finishing = true;
+    execEpoch += 1;
+    const gateway = Promise.resolve().then(close);
+    const children = waitForExecSetup().then(() => reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS }));
+    Promise.allSettled([gateway, children]).then(() => exit(code));
+  }
   stdin.setEncoding("utf8");
   stdin.on("data", async (chunk) => {
+    if (finishing) return;
     lineBuf += chunk;
     const lines = lineBuf.split("\n");
     lineBuf = lines.pop();
     for (const line of lines) {
+      if (finishing) return;
       const trimmed = line.trim();
       if (!trimmed) continue;
       try {
         const parsed = JSON.parse(trimmed);
         const reply = await handler(parsed);
-        if (reply) {
+        if (reply && !finishing) {
           stdout.write(JSON.stringify(reply) + "\n");
         }
       } catch (err) {
+        if (finishing) return;
         stdout.write(
           JSON.stringify({
             jsonrpc: "2.0",
@@ -1684,12 +2159,36 @@ export function attachMcpStdio(stdin = process.stdin, stdout = process.stdout, h
       }
     }
   });
-  stdin.on("end", () => process.exit(0));
-  stdin.on("error", () => process.exit(1));
+  stdin.on("end", () => finish(0));
+  stdin.on("error", () => finish(1));
+  if (stdout === process.stdout) stdout.on("error", (err) => finish(brokenPipe(err) ? 0 : 1));
 }
 
+function brokenPipe(err) {
+  return err?.code === "EPIPE" || err?.code === "ERR_STREAM_DESTROYED";
+}
+
+const stdoutFlushes = new Set();
+
 function writeReply(obj) {
-  process.stdout.write(encodeMessage(obj));
+  // Chrome can close the stdout read end while an earlier command is still
+  // writing its reply. An unhandled EPIPE kills the host before siblings are reaped.
+  // process.exit drops bytes still queued behind a full pipe, so the callback
+  // is part of shutdown instead of a no-op.
+  const frame = encodeMessage(obj);
+  let settle = () => {};
+  const flushed = new Promise((resolve) => { settle = resolve; });
+  stdoutFlushes.add(flushed);
+  const done = () => {
+    stdoutFlushes.delete(flushed);
+    settle();
+  };
+  try {
+    process.stdout.write(frame, () => done());
+  } catch (err) {
+    done();
+    if (!brokenPipe(err)) throw err;
+  }
 }
 
 /**
@@ -1757,6 +2256,8 @@ export function createHostMessageHandler({
   }
 
   const draft = draftPort(safeWrite);
+  let closed = false;
+  let closing;
   let pendingRead;
   let inspecting = false;
 
@@ -1775,6 +2276,28 @@ export function createHostMessageHandler({
 
   return {
     async onMessage(msg) {
+      if (closed) return;
+      if (msg?.type === "rpc.call") {
+        if (typeof msg.callId !== "string" || !msg.callId || !msg.payload || typeof msg.payload !== "object") {
+          safeWrite({ type: "rpc.result", callId: msg.callId ?? null, ok: false, error: "Invalid rpc.call frame" });
+          return;
+        }
+        try {
+          const opts = { callerExtensionId: trustedCallerExtensionId };
+          if (msg.payload.op === "hub") opts.hubRegistry = getHubRegistry();
+          const result = await handleRequest(msg.payload, opts);
+          emitRpcResult(write, msg.callId, result);
+        } catch (err) {
+          safeWrite({
+            type: "rpc.result",
+            callId: msg.callId,
+            ok: false,
+            error: err?.message || String(err),
+            ...(err?.code ? { code: err.code } : {}),
+          });
+        }
+        return;
+      }
       if (msg?.type === "mx.create" || msg?.type === "mx.repair" || msg?.type === "mx.seller") {
         try { safeWrite({ type: "mx.done", ok: true, result: await draft.start(msg) }); }
         catch (e) { safeWrite({ type: "mx.done", ok: false, error: e.message }); }
@@ -1786,7 +2309,12 @@ export function createHostMessageHandler({
         inspecting = true;
         try {
           const { inspectWithPtc } = await import("./mx-ptc-inspect.mjs");
+          if (closed) return;
           const result = await inspectWithPtc(msg, () => new Promise((resolve, reject) => {
+            if (closed) {
+              reject(Error("Native port closed"));
+              return;
+            }
             pendingRead = { resolve, reject };
             safeWrite({ type: "ptc.read_saved" });
           }));
@@ -1933,29 +2461,40 @@ export function createHostMessageHandler({
         safeWrite({ ok: false, error: err.message || String(err) });
       }
     },
-    async close() {
-      draft.close();
-      pendingRead?.reject(Error("Native port closed"));
-      if (registryInstance) {
-        for (const [marker, sink] of attachedProfiles.entries()) {
-          try {
-            registryInstance.detachTransport(marker, sink);
-          } catch {
-            /* ignore */
-          }
-        }
-        if (ownsRegistry) {
-          registryInstance.close();
-        }
-      }
-      attachedProfiles.clear();
-      await starting?.catch(() => {});
-      await broker?.close();
-      broker = null;
+    close() {
+      if (closing) return closing;
+      closed = true;
+      execEpoch += 1;
+      const exec = waitForExecSetup().then(() => reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS }));
+      const picker = reapPickerProcesses({ graceMs: SHUTDOWN_GRACE_MS });
+      closing = Promise.allSettled([exec, picker, closeTransports()]).then((results) => {
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure) throw failure.reason;
+      });
+      return closing;
     },
     isBroker: () => Boolean(broker),
     isHubAttached: () => attachedProfiles.size > 0,
   };
+
+  async function closeTransports() {
+    draft.close();
+    pendingRead?.reject(Error("Native port closed"));
+    if (registryInstance) {
+      for (const [marker, sink] of attachedProfiles.entries()) {
+        try {
+          registryInstance.detachTransport(marker, sink);
+        } catch {
+          /* ignore */
+        }
+      }
+      if (ownsRegistry) await registryInstance.close();
+    }
+    attachedProfiles.clear();
+    await starting?.catch(() => {});
+    await broker?.close();
+    broker = null;
+  }
 }
 
 export function attachStdio(
@@ -1967,31 +2506,50 @@ export function attachStdio(
     payloadStore,
     binResolver,
     tasksDir,
+    callerExtensionId,
     exit = (code) => process.exit(code),
   } = {},
 ) {
-  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir });
+  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir, callerExtensionId });
   let buf = Buffer.alloc(0);
-  const inFlight = new Set();
   let finishing = false;
+  const inFlight = new Set();
   const finish = (code) => {
     if (finishing) return;
     finishing = true;
-    const drain =
-      code === 0 && inFlight.size > 0
-        ? Promise.race([
-            Promise.allSettled([...inFlight]),
-            new Promise((resolve) => setTimeout(resolve, 4_000).unref?.()),
-          ])
-        : Promise.resolve();
-    drain
-      .catch(() => {})
-      .then(() => host.close().catch(() => {}))
-      .finally(() => exit(code));
+    // Chrome force-kills the host about 2s after the port closes, so child
+    // cleanup starts immediately. Calls already read from stdin still get to
+    // write their reply; a hung one cannot hold the process open past that window.
+    log("stdio shutdown");
+    let replyTimeout;
+    const replies = Promise.race([
+      (async () => {
+        await Promise.allSettled([...inFlight]);
+        // The handler can return as soon as write() queues the frame. Wait
+        // until that frame is in the kernel before exiting.
+        await Promise.allSettled([...stdoutFlushes]);
+      })(),
+      new Promise((resolve) => { replyTimeout = setTimeout(resolve, 1500); }),
+    ]).finally(() => clearTimeout(replyTimeout));
+    const closed = host.close().catch(() => {});
+    Promise.all([replies, closed]).then(() => exit(code));
   };
+  if (stdoutWrite === writeReply) {
+    process.stdout.on("error", (err) => {
+      if (brokenPipe(err)) {
+        finish(0);
+        return;
+      }
+      try { process.stderr.write(`[pagelens-host] stdout: ${err?.stack || err}\n`); } catch { /* stderr may be gone too */ }
+      finish(1);
+    });
+  }
   stdin.on("data", (chunk) => {
+    // EPIPE on stdout starts shutdown while Chrome can still deliver stdin.
+    // A command accepted in that window used to spawn and outlive the host.
+    if (finishing) return;
     buf = Buffer.concat([buf, chunk]);
-    while (true) {
+    while (!finishing) {
       let parsed;
       try {
         parsed = tryReadMessage(buf);
@@ -2002,10 +2560,10 @@ export function attachStdio(
       }
       if (!parsed) break;
       buf = parsed.rest;
-      const p = Promise.resolve(host.onMessage(parsed.msg)).finally(() => {
-        inFlight.delete(p);
-      });
-      inFlight.add(p);
+      if (finishing) return;
+      const task = Promise.resolve(host.onMessage(parsed.msg));
+      inFlight.add(task);
+      task.finally(() => inFlight.delete(task)).catch(() => {});
     }
   });
   stdin.on("end", () => finish(0));
@@ -2035,7 +2593,7 @@ function startMcp() {
     profileMarker: process.env.PAGELENS_PROFILE_MARKER || undefined,
     notify: (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`),
   });
-  attachMcpStdio(process.stdin, process.stdout, (req) => gateway.handle(req));
+  attachMcpStdio(process.stdin, process.stdout, (req) => gateway.handle(req), { close: gateway.close });
 }
 
 if (isMain) {
