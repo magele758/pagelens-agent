@@ -47,7 +47,7 @@ export function setupCommands(name, extensionId = "") {
   return [
     "# 在仓库根目录执行。首次使用先登记 Native Host：",
     `node native/install-native-host.mjs${extensionId ? ` --extension-id ${extensionId}` : ""}`,
-    "# 保存 token 到 ~/.pagelens/agents/" + slug + ".token（0600；运行后粘贴 token 回车）",
+    "# 保存 token 到 ~/.pagelens/agent-tokens/" + slug + ".token（0600；运行后粘贴 token 回车）",
     `node native/install-native-host.mjs --save-token ${slug}`,
     "# 打印 Cursor / Claude Code 的 MCP 配置（加 --write-cursor 直接合并进 ~/.cursor/mcp.json）",
     `node native/install-native-host.mjs --mcp-config ${slug}`,

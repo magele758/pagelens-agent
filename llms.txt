@@ -31,7 +31,7 @@ git clone --depth 1 https://github.com/magele758/pagelens-agent.git && cd pagele
 
 ## Architecture & License
 
-Chrome MV3 侧栏扩展（当前版本 0.12.29，`extension/manifest.json` 与 `package.json` 均为 0.12.29，要求 Chrome 116+）在本机完成页面正文抽取、DOM 查询、Agent 循环（`extension/vendor/agent-loop-mini.mjs`）与页面操作，由所配置的模型将内容整理为表格与摘要；本机桥源码为 `native/pagelens-host.mjs`（macOS / Linux 安装后生成包装脚本 `~/.pagelens/pagelens-host`，安装脚本不支持 Windows）。许可证为 Apache-2.0（详见 `LICENSE`）。安装期 `host_permissions` 预授权 58 条工作流主机，与 `extension/lib/workflow-host-permissions.js` 的 `WORKFLOW_HOST_PERMISSIONS` 逐条一致（核心工作流 32、TikTok 区域 7、Amazon 19；仅 https、无端口、无 `<all_urls>`，且不含 `http://127.0.0.1/*` 与 `http://localhost/*`）。`<all_urls>`、`http://*/*`、`https://*/*` 与 `file://*/*` 只留在 `optional_host_permissions`。未列入该清单的站点不在安装期授权：读不到当前标签地址时，用 `chrome.permissions.addHostAccessRequest` 在 Chrome 工具栏只申请当前站点，不弹出全局 `tabs`；运行环境没有该 API 时才退回申请 `tabs`。已经读到网址时按该站来源授权，不申请 `tabs`。
+Chrome MV3 侧栏扩展（当前版本 0.12.29，`extension/manifest.json` 与 `package.json` 均为 0.12.29，要求 Chrome 116+）在本机完成页面正文抽取、DOM 查询、Agent 循环（`extension/vendor/agent-loop-mini.mjs`）与页面操作，由所配置的模型将内容整理为表格与摘要；本机桥源码为 `native/pagelens-host.mjs`（macOS / Linux 安装后生成包装脚本 `~/.pagelens/pagelens-agent-host`，安装脚本不支持 Windows）。许可证为 Apache-2.0（详见 `LICENSE`）。安装期 `host_permissions` 预授权 58 条工作流主机，与 `extension/lib/workflow-host-permissions.js` 的 `WORKFLOW_HOST_PERMISSIONS` 逐条一致（核心工作流 32、TikTok 区域 7、Amazon 19；仅 https、无端口、无 `<all_urls>`，且不含 `http://127.0.0.1/*` 与 `http://localhost/*`）。`<all_urls>`、`http://*/*`、`https://*/*` 与 `file://*/*` 只留在 `optional_host_permissions`。未列入该清单的站点不在安装期授权：读不到当前标签地址时，用 `chrome.permissions.addHostAccessRequest` 在 Chrome 工具栏只申请当前站点，不弹出全局 `tabs`；运行环境没有该 API 时才退回申请 `tabs`。已经读到网址时按该站来源授权，不申请 `tabs`。
 
 ## Honest Comparison & Demo Proof
 

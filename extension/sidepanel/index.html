@@ -943,7 +943,7 @@
 
                 <div class="divider"></div>
                 <h4>他们调用 PageLens</h4>
-                <p class="hint">让 Cursor / Claude Code / Codex / 脚本通过 MCP 或本机 socket（~/.pagelens/bridge.sock）操作这个 Chrome。每个 Agent 用自己的 token，按 scope 与 origin 范围放行，调用不弹窗、全部记审计。需要先安装 Native Host。</p>
+                <p class="hint">让 Cursor / Claude Code / Codex / 脚本通过 MCP 或本机 socket（~/.pagelens/agent-bridge.sock）操作这个 Chrome。每个 Agent 用自己的 token，按 scope 与 origin 范围放行，调用不弹窗、全部记审计。需要先安装 Native Host。</p>
                 <label class="check">
                   <input type="checkbox" id="agent-gateway" />
                   启用外部 Agent 网关（至少需要一个有效 token）
@@ -1044,7 +1044,7 @@
                   <span class="status" id="agent-token-status" role="status"></span>
                 </div>
                 <div id="agent-token-reveal" hidden>
-                  <p class="hint"><strong>只显示这一次</strong>，扩展只保存哈希。复制后用下面的命令存到 ~/.pagelens/agents/（0600）并生成 MCP 配置。</p>
+                  <p class="hint"><strong>只显示这一次</strong>，扩展只保存哈希。复制后用下面的命令存到 ~/.pagelens/agent-tokens/（0600）并生成 MCP 配置。</p>
                   <code id="agent-token-value" class="agent-token-value"></code>
                   <div class="row-btns">
                     <button class="compact secondary" type="button" id="btn-agent-token-copy">复制 token</button>

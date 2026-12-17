@@ -5,12 +5,12 @@ description: >
   open tabs, read pages, trusted click/type/paste, screenshots, downloads, and
   hand a high-level task to the in-extension agent. Use when the user asks to
   operate the browser, the current tab, WeChat/知乎/B站/小红书/抖音 editors, or
-  names PageLens, chrome-agent, pagelens MCP, or the agent inbox.
+  names PageLens, chrome-agent, pagelens / pagelens-agent MCP, or the agent inbox.
 ---
 
 # PageLens（给其他项目里的 agent）
 
-PageLens 是用户 Chrome 里的扩展。你负责任务和结果检查；浏览器上的点击、粘贴、读页面由 PageLens 做。日常入口是 MCP 服务 `pagelens`。工具名和参数以 `tools/list` 为准，本文件只定用法。
+PageLens 是用户 Chrome 里的扩展。你负责任务和结果检查；浏览器上的点击、粘贴、读页面由 PageLens 做。日常入口是 MCP 服务 `pagelens-agent`。工具名和参数以 `tools/list` 为准，本文件只定用法。
 
 完整协议在 PageLens 仓库：`docs/agent-interop.md`、`docs/agent-inbox.md`。
 
@@ -19,15 +19,15 @@ PageLens 是用户 Chrome 里的扩展。你负责任务和结果检查；浏览
 MCP 配置（用户在 PageLens 设置 → 外部 Agent 建 token 后生成）：
 
 ```json
-{ "mcpServers": { "pagelens": { "command": "<node>",
-  "args": ["<pagelens-repo>/native/pagelens-host.mjs", "--mcp", "--token-file", "~/.pagelens/agents/<name>.token"] } } }
+{ "mcpServers": { "pagelens-agent": { "command": "<node>",
+  "args": ["<pagelens-repo>/native/pagelens-host.mjs", "--mcp", "--token-file", "~/.pagelens/agent-tokens/<name>.token"] } } }
 ```
 
 调用任何工具。失败文本是「PageLens 网关未运行」时，停下来告诉用户：打开 Chrome，侧栏 → 设置 → 外部 Agent，打开网关，并至少留一个有效 token。
 
 `tools/list` 只列出这个 token 有权使用的工具。某个工具不在列表里，就是没有对应 scope，换参数也调不到。
 
-没有 `pagelens` MCP 时，用 [inbox.md](inbox.md)。专用调试 profile 的 CDP 入口也在那里，日常 Chrome 不用。
+没有 `pagelens-agent` MCP 时，用 [inbox.md](inbox.md)。专用调试 profile 的 CDP 入口也在那里，日常 Chrome 不用。
 
 ## 选哪条路
 

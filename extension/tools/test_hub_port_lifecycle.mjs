@@ -180,7 +180,7 @@ function createFakeAlarms() {
 
   const hubPort = createHubPort({
     connect: (hostName) => {
-      assert.equal(hostName, "com.pagelens.host");
+      assert.equal(hostName, "com.pagelens.agent.host");
       const p = createFakeNativePort();
       ports.push(p);
       return p;

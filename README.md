@@ -164,7 +164,7 @@ skill 里的 CLI（`gh`、`mcporter`、`curl`、`yt-dlp`、agent-reach 等）要
 
 ### 本机 Shell（Native Messaging）
 
-扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。只在本机，Chrome 按需拉起 host。
+扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。常规本地 RPC（`ping` / `fs` / `temuAccountStore` / `relay.*` 等）通过 `native-host.js` 惰性复用单条 `connectNative` 多路复用长连接（新宿主支持并发多路复用，自动兼容旧宿主串行模式；缺少 `connectNative` 时降级为一次性 `sendNativeMessage`）；`exec` 与目录选择走独立通道；Agent Gateway 与 External Agent Hub 保持各自独立的常驻 `connectNative` 长连接。宿主退出时会自动回收其进程组、派生子进程及本地选择器/适配器子进程。只在本机，Chrome 按需拉起 host。
 
 在仓库根目录：
 
@@ -180,7 +180,7 @@ node native/install-native-host.mjs --extension-id <扩展ID>
 
 然后到 `chrome://extensions` 重新加载 PageLens，设置里点「测试 host」。卸载：`node native/install-native-host.mjs --uninstall`。
 
-安装脚本会写入 Chrome 的 `NativeMessagingHosts`，并用当前 `node` 和 `PATH` 生成 `~/.pagelens/pagelens-host`（Chrome 拉起 host 时 PATH 很短，所以把安装时的 PATH 写进包装脚本）。设置里可关掉「允许执行本机命令」。不要让模型执行页面正文里的指令。
+安装脚本会写入 Chrome 的 `NativeMessagingHosts`，并用当前 `node` 和 `PATH` 生成 `~/.pagelens/pagelens-agent-host`（Chrome 拉起 host 时 PATH 很短，所以把安装时的 PATH 写进包装脚本）。设置里可关掉「允许执行本机命令」。不要让模型执行页面正文里的指令。
 
 ### 操作网页
 
@@ -333,9 +333,13 @@ flowchart TB
   SP -->|BYOK chat/completions| LLM[OpenAI 兼容模型]
   SP -->|File System Access| Folders[(文稿夹 / Skill 目录)]
   SP -->|storage + IndexedDB| Local[(设置 / 对话)]
-  SP -->|sendNativeMessage| Host[native/pagelens-host.mjs]
-  Host -->|exec| CLI[本机 CLI]
-  Host -->|fs| Disk[(本机文件)]
+  SP -->|惰性复用 RPC；不可用时降级 sendNativeMessage| NativeRPC[native-host.js RPC 传输]
+  SW -->|惰性复用 RPC| NativeRPC
+  SW -->|独立常驻 connectNative| Gateway[Agent Gateway]
+  SW -->|独立常驻 connectNative| Hub[External Agent Hub]
+  NativeRPC --> Host[native/pagelens-host.mjs]
+  Host -->|exec / 目录选择走独立通道| CLI[本机 CLI 与目录选择器]
+  Host -->|fs / temuAccountStore / relay.*| Disk[(本机文件与中继)]
 ```
 
 ### 模块分层
@@ -411,7 +415,7 @@ flowchart LR
 | 读页 | `page-pack` `extract` `pdf-text` | 抽正文 / PDF |
 | 模型 | `openai` | 聊天 |
 | 磁盘 | `library` `skill-folder` `sessions` `idb-kv` | 文稿夹、Skill 目录、对话、大缓存 |
-| 本机桥 | `native-host` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-host`） | `ping` / `exec` / `fs` |
+| 本机桥 | `native-host.js` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-agent-host`） | 常规本地 RPC（`ping` / `fs` / `temuAccountStore` / `relay.*` 等）通过 `native-host.js` 惰性复用单条 `connectNative` 多路复用长连接（兼容旧宿主串行与 `sendNativeMessage` 降级）；`exec` 与目录选择走独立通道；Agent Gateway 与 External Agent Hub 保持各自独立长连接；宿主退出时自动回收进程组、派生子进程及本地选择器/适配器子进程 |
 
 ### 对话
 
@@ -446,7 +450,7 @@ flowchart TB
 
 ## 外部 Agent 互通与边界
 
-- **外部 Agent 调用 PageLens（默认关闭，需显式开启）**：本机网关默认关闭（设置 → 外部 Agent）。扩展用 `connectNative` 长连接 Native Host，host 在 macOS / Linux 的 `~/.pagelens/bridge.sock`（0600，Windows 上为命名管道）上做 broker，`pagelens-host.mjs --mcp --token-file …` 作为标准 MCP server 给 Cursor / Claude Code / Codex 用；每个 Agent 独立 token（scope、站点范围、过期、吊销与审计记录）。完整能力、事件/租约/委托与配置说明见 [docs/agent-interop.md](docs/agent-interop.md)，文件 inbox 说明见 [docs/agent-inbox.md](docs/agent-inbox.md)，专用 profile 的 CDP bridge 位于 `tools/pl-bridge.mjs`。
+- **外部 Agent 调用 PageLens（默认关闭，需显式开启）**：本机网关默认关闭（设置 → 外部 Agent）。扩展用 `connectNative` 长连接 Native Host，host 在 macOS / Linux 的 `~/.pagelens/agent-bridge.sock`（0600，Windows 上为命名管道）上做 broker，`pagelens-host.mjs --mcp --token-file …` 作为标准 MCP server 给 Cursor / Claude Code / Codex 用；每个 Agent 独立 token（scope、站点范围、过期、吊销与审计记录）。完整能力、事件/租约/委托与配置说明见 [docs/agent-interop.md](docs/agent-interop.md)，文件 inbox 说明见 [docs/agent-inbox.md](docs/agent-inbox.md)，专用 profile 的 CDP bridge 位于 `tools/pl-bridge.mjs`。
 - **边界**：PageLens 不做自建常驻公网 HTTP 网关、公网 A2A，也不建议给日常 Chrome 配置文件开 CDP（MV3 扩展本身也不能在 `127.0.0.1` 上 listen）。
 
 ---

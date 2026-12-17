@@ -346,7 +346,7 @@ const asWriter = { session: { token: writer.token, sessionId: "s-w", agentName: 
       },
     },
     connect: (name) => {
-      assert.equal(name, "com.pagelens.host");
+      assert.equal(name, "com.pagelens.agent.host");
       const p = fakePort();
       ports.push(p);
       return p;

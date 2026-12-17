@@ -115,7 +115,7 @@ export function normalizeTokenName(raw) {
     .slice(0, MAX_TOKEN_NAME);
 }
 
-/** 安装器用名字做文件名（~/.pagelens/agents/<name>.token）。 */
+/** 安装器用名字做文件名（~/.pagelens/agent-tokens/<name>.token）。 */
 export function tokenFileName(name) {
   const slug = String(name || "")
     .toLowerCase()

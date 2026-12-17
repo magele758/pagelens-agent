@@ -618,12 +618,21 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
     }
     return sendNativeMessage(host, msg);
   };
+  const { NATIVE_HOST_NAME, closeNativeTransport } = await import("../lib/native-host.js");
   chrome.runtime.connectNative = () => {
     let source, onMessage;
     return {
-      onMessage: { addListener(listener) { onMessage = listener; } },
-      onDisconnect: { addListener() {} },
+      onMessage: { addListener(listener) { onMessage = listener; }, removeListener() {} },
+      onDisconnect: { addListener() {}, removeListener() {} },
       postMessage(msg) {
+        if (msg?.type === "rpc.call") {
+          Promise.resolve(chrome.runtime.sendNativeMessage(NATIVE_HOST_NAME, msg.payload)).then((result) => {
+            onMessage?.({ type: "rpc.result", callId: msg.callId, ok: true, result });
+          }, (error) => {
+            onMessage?.({ type: "rpc.result", callId: msg.callId, ok: false, error: error?.message || String(error) });
+          });
+          return;
+        }
         assert.equal(msg.type, "mx.create");
         source = msg.sourceId;
         assert.ok(!live.has(source), "one native port at a time for each source");
@@ -634,6 +643,7 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
       disconnect() { live.delete(source); },
     };
   };
+  try {
   installBridge();
 
   const ids = Array.from({ length: 5 }, (_, i) => "170000000000000000" + i);
@@ -715,6 +725,10 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   await writeRejected;
   assert.ok(received("write-sibling"), "one outbox write failure does not skip a sibling's receipt");
   assert.deepEqual(Object.keys(native.directed[target]), ["processing/write-failure.json"]);
+  } finally {
+    delete chrome.runtime.connectNative;
+    closeNativeTransport("test_cleanup");
+  }
 }
 
 // --- inbox agent: focusing a tab and starting the run are one handoff per window ---
@@ -930,6 +944,122 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
     chrome.storage.local.get = getLocal;
     store.settings = oldSettings;
     chrome.runtime.id = oldId;
+  }
+}
+
+// --- shared native port: one connection across polls; release only when inbox opt-in turns off ---
+{
+  const { NATIVE_HOST_NAME, closeNativeTransport, getNativeTransportStats } = await import("../lib/native-host.js");
+  const frames = [];
+  const ports = [];
+  const flush = async () => {
+    for (let i = 0; i < 8; i += 1) await new Promise((resolve) => setImmediate(resolve));
+  };
+  chrome.storage.local.get = async () => ({ settings: store.settings });
+  chrome.runtime.connectNative = (name) => {
+    assert.equal(name, NATIVE_HOST_NAME);
+    let onMessage;
+    const port = {
+      disconnected: false,
+      onMessage: { addListener(listener) { onMessage = listener; }, removeListener() {} },
+      onDisconnect: { addListener() {}, removeListener() {} },
+      postMessage(msg) {
+        assert.equal(msg?.type, "rpc.call");
+        frames.push(msg.type);
+        Promise.resolve(chrome.runtime.sendNativeMessage(name, msg.payload)).then((result) => {
+          onMessage?.({ type: "rpc.result", callId: msg.callId, ok: true, result });
+        });
+      },
+      disconnect() { port.disconnected = true; },
+    };
+    ports.push(port);
+    return port;
+  };
+  const listeners = [];
+  const addSettingsListener = chrome.storage.onChanged.addListener;
+  chrome.storage.onChanged.addListener = (listener) => listeners.push(listener);
+  const baseConnects = getNativeTransportStats().connectCount;
+  try {
+    native.files = {};
+    for (const key of Object.keys(native.directed)) native.directed[key] = {};
+    store.settings = { agentInboxEnabled: false };
+    await inbox.syncAgentInboxAlarm();
+    store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: false };
+    await inbox.syncAgentInboxAlarm();
+
+    native.calls.length = 0;
+    const cold = await inbox.pollAgentInboxOnce();
+    assert.equal(cold.ok, true);
+    assert.equal(ports.length, 1, "cold poll opens one connectNative port");
+    assert.deepEqual(native.calls.map((call) => call.action), ["ensureDir", "ensureDir", "ensureDir", "readdir"]);
+    for (let i = 0; i < 5; i += 1) {
+      native.calls.length = 0;
+      const steady = await inbox.pollAgentInboxOnce();
+      assert.equal(steady.ok, true, `steady poll ${i + 1}`);
+      assert.deepEqual(native.calls.map((call) => call.action), ["readdir"]);
+      assert.equal(ports.length, 1, "steady polls reuse the cold port");
+    }
+    assert.equal(frames.length, 9);
+    assert.ok(frames.every((type) => type === "rpc.call"), "inbox polls stay on rpc.call");
+    assert.equal(getNativeTransportStats().connectCount, baseConnects + 1);
+    assert.equal(getNativeTransportStats().connected, true);
+    assert.equal(ports[0].disconnected, false);
+
+    store.settings = { ...store.settings, agentInboxEnabled: false };
+    await inbox.syncAgentInboxAlarm();
+    assert.equal(ports[0].disconnected, true, "disabling inbox releases the idle port immediately");
+    assert.equal(getNativeTransportStats().connected, false);
+    assert.equal(ports.length, 1);
+
+    store.settings = { ...store.settings, agentInboxEnabled: true, agentInboxVersion: 1 };
+    assert.equal((await inbox.syncAgentInboxAlarm()).enabled, true);
+    native.calls.length = 0;
+    assert.equal((await inbox.pollAgentInboxOnce()).ok, true);
+    assert.equal(ports.length, 2, "re-enabling inbox opens a second shared port");
+    assert.equal(ports[1].disconnected, false);
+    assert.equal(getNativeTransportStats().connectCount, baseConnects + 2);
+    assert.equal(getNativeTransportStats().connected, true);
+    assert.ok(frames.every((type) => type === "rpc.call"));
+
+    store.settings = { uiTheme: "light" };
+    alarms.set(inbox.ALARM_NAME, { name: inbox.ALARM_NAME, periodInMinutes: 0.1 });
+    inbox.wireAgentInboxAlarm();
+    assert.equal(listeners.length, 1);
+    const connectsBeforeTheme = getNativeTransportStats().connectCount;
+    listeners[0]({
+      settings: { oldValue: { uiTheme: "light" }, newValue: { uiTheme: "dark" } },
+    }, "local");
+    await flush();
+    assert.equal(ports[1].disconnected, false, "theme change while inbox is default-off keeps the shared port");
+    assert.equal(getNativeTransportStats().connected, true);
+    assert.equal(getNativeTransportStats().connectCount, connectsBeforeTheme);
+    assert.equal(alarms.has(inbox.ALARM_NAME), true, "unrelated settings do not sync the inbox alarm");
+
+    listeners[0]({
+      settings: {
+        oldValue: { agentInboxEnabled: true, agentInboxVersion: 1, uiTheme: "dark" },
+        newValue: { agentInboxEnabled: true, agentInboxVersion: 1, uiTheme: "light" },
+      },
+    }, "local");
+    await flush();
+    assert.equal(ports[1].disconnected, false, "theme change while inbox stays on keeps the shared port");
+    assert.equal(alarms.has(inbox.ALARM_NAME), true);
+
+    listeners[0]({
+      settings: {
+        oldValue: { agentInboxEnabled: true, agentInboxVersion: 1, uiTheme: "light" },
+        newValue: { agentInboxEnabled: false, agentInboxVersion: 1, uiTheme: "light" },
+      },
+    }, "local");
+    await flush();
+    assert.equal(ports[1].disconnected, true, "turning inbox off releases the idle port");
+    assert.equal(getNativeTransportStats().connected, false);
+    assert.equal(ports.length, 2, "releasing the idle port does not connect again");
+    assert.equal(alarms.has(inbox.ALARM_NAME), false);
+  } finally {
+    chrome.storage.onChanged.addListener = addSettingsListener;
+    delete chrome.runtime.connectNative;
+    closeNativeTransport("test_cleanup");
   }
 }
 

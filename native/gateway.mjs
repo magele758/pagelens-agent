@@ -1,7 +1,7 @@
 /**
  * PageLens 外部 Agent 网关（本机部分）。
  *
- *   Agent / MCP 垫片 ──NDJSON──▶ ~/.pagelens/bridge.sock（0600；Windows 命名管道）
+ *   Agent / MCP 垫片 ──NDJSON──▶ ~/.pagelens/agent-bridge.sock（0600；Windows 命名管道）
  *                                   │  broker（Chrome 用 connectNative 拉起的 pagelens-host）
  *                                   ▼
  *                          Native Messaging port ──▶ 扩展 SW：bridge.call(request, { session })
@@ -30,12 +30,12 @@ export const MAX_FRAME_BYTES = 8 * 1024 * 1024;
 const MAX_AGENT_NAME = 80;
 
 export function defaultSocketPath({ env = process.env, platform = process.platform, home = os.homedir(), user } = {}) {
-  if (env.PAGELENS_SOCKET) return env.PAGELENS_SOCKET;
+  if (env.PAGELENS_AGENT_SOCKET || env.PAGELENS_SOCKET) return env.PAGELENS_AGENT_SOCKET || env.PAGELENS_SOCKET;
   if (platform === "win32") {
     const name = String(user || os.userInfo().username || "user").replace(/[^A-Za-z0-9_.-]/g, "_");
-    return `\\\\.\\pipe\\pagelens-bridge-${name}`;
+    return `\\\\.\\pipe\\pagelens-agent-bridge-${name}`;
   }
-  return path.join(home, ".pagelens", "bridge.sock");
+  return path.join(home, ".pagelens", "agent-bridge.sock");
 }
 
 const isPipe = (p) => String(p).startsWith("\\\\.\\pipe\\");
