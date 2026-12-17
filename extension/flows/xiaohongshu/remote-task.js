@@ -12,8 +12,17 @@ function field(value) {
   return typeof value === "string" ? value.trim().slice(0, 2400) : "";
 }
 
+const REMOTE_TASK_ERROR = Symbol("xhsRemoteTaskError");
+
+function remoteTaskError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  error[REMOTE_TASK_ERROR] = true;
+  return error;
+}
+
 function requireInput(message) {
-  throw Object.assign(new Error(message), { code: "xhs_target_required" });
+  throw remoteTaskError(message, "xhs_target_required");
 }
 
 const KNOWN_AI_ERROR_CODES = new Set([
@@ -39,6 +48,47 @@ const AI_WARNING_BY_CODE = {
 const AI_PARTIAL_WARNING_BY_CODE = {
   model_timeout: "部分批次模型请求超时，未分析线索保留规则评分，已仅上传通过 AI 审核的线索。",
 };
+const RISK_SAFE_MESSAGES = {
+  captcha: "小红书要求人工验证，已立即停止，已保留已采集数据。请手动完成验证后再重试。",
+  login: "小红书出现登录墙，已立即停止，已保留已采集数据。请在浏览器中手动登录后再重试。",
+  rate_limit: "小红书访问被中断，已保留已采集数据。",
+  throttle: "小红书提示访问过于频繁，已立即停止，已保留已采集数据。请稍后再试。",
+  halted: "小红书访问已被熔断停机，未发起新的请求。请人工处理后再恢复。",
+  cooldown: "小红书访问仍在冷却中，未发起新的请求。请稍后再试。",
+};
+const REMOTE_TASK_SAFE_MESSAGES = {
+  missing_permission: "请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。",
+  xhs_target_required: "请提供获客目标、客户画像和搜索关键词，或先在插件保存 Bot 采集配置。",
+  xhs_tab_changed: "小红书任务标签页已跳转，已停止采集。",
+  xhs_collection_failed: "小红书采集失败。",
+  remote_denied: "远程规则未允许本次采集。",
+  verify_fail: "远程规则校验失败，已停止采集。",
+  risk_captcha: RISK_SAFE_MESSAGES.captcha,
+  risk_login: RISK_SAFE_MESSAGES.login,
+  risk_rate_limit: RISK_SAFE_MESSAGES.rate_limit,
+  risk_throttle: RISK_SAFE_MESSAGES.throttle,
+  risk_halted: RISK_SAFE_MESSAGES.halted,
+  risk_cooldown: RISK_SAFE_MESSAGES.cooldown,
+  captcha: RISK_SAFE_MESSAGES.captcha,
+  login: RISK_SAFE_MESSAGES.login,
+  rate_limit: RISK_SAFE_MESSAGES.rate_limit,
+  throttle: RISK_SAFE_MESSAGES.throttle,
+  halted: RISK_SAFE_MESSAGES.halted,
+  cooldown: RISK_SAFE_MESSAGES.cooldown,
+};
+const KNOWN_REMOTE_TASK_ERROR_CODES = new Set([
+  ...Object.keys(REMOTE_TASK_SAFE_MESSAGES),
+  ...KNOWN_AI_ERROR_CODES,
+]);
+// Closed product codes emitted by page extractors and the origin pacer. They are
+// not accepted from a foreign throw; only a collection result with a risk signal may keep them.
+const PRODUCT_RISK_CODES = new Set([
+  "XHS_CAPTCHA",
+  "XHS_LOGIN_REQUIRED",
+  "XHS_THROTTLE",
+  "ORIGIN_HALTED",
+  "ORIGIN_COOLDOWN",
+]);
 
 function boundedCount(value) {
   const number = Number(value);
@@ -58,6 +108,38 @@ function aiWarningFor(code, { crmUploaded = false } = {}) {
   if (!code) return null;
   if (crmUploaded) return AI_PARTIAL_WARNING_BY_CODE[code] || AI_PARTIAL_WARNING;
   return AI_WARNING_BY_CODE[code] || AI_DEGRADED_WARNING;
+}
+
+function fixedMessageForKnownCode(code, riskSignal) {
+  if (riskSignal && RISK_SAFE_MESSAGES[riskSignal]) return RISK_SAFE_MESSAGES[riskSignal];
+  if (KNOWN_AI_ERROR_CODES.has(code)) return aiWarningFor(code) || AI_DEGRADED_WARNING;
+  return REMOTE_TASK_SAFE_MESSAGES[code] || "小红书采集失败。";
+}
+
+function collectionFailureCode(detail) {
+  if (detail.riskSignal) {
+    if (KNOWN_REMOTE_TASK_ERROR_CODES.has(detail.errorCode) || PRODUCT_RISK_CODES.has(detail.errorCode)) {
+      return detail.errorCode;
+    }
+    return KNOWN_REMOTE_TASK_ERROR_CODES.has(detail.riskSignal) ? detail.riskSignal : "xhs_collection_failed";
+  }
+  return KNOWN_REMOTE_TASK_ERROR_CODES.has(detail.errorCode) ? detail.errorCode : "xhs_collection_failed";
+}
+
+function collectionFailureFromResult(detail) {
+  const code = collectionFailureCode(detail);
+  const message = detail.riskSignal
+    ? fixedMessageForKnownCode(code, detail.riskSignal)
+    : (code === "xhs_collection_failed" ? "小红书采集已中止。" : fixedMessageForKnownCode(code, null));
+  return remoteTaskError(message, code);
+}
+
+function sanitizeForeignRemoteError(error) {
+  const { detail } = buildXhsRunReportEvent({ error });
+  if (!KNOWN_REMOTE_TASK_ERROR_CODES.has(detail.errorCode)) {
+    return remoteTaskError("小红书采集失败。", "xhs_collection_failed");
+  }
+  return remoteTaskError(fixedMessageForKnownCode(detail.errorCode, detail.riskSignal), detail.errorCode);
 }
 
 // Use only scoped browser preferences. Requests can narrow the work or opt out,
@@ -113,7 +195,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
   signal?.throwIfAborted();
   const granted = await permissions?.contains?.({ origins: [`${XHS_ORIGIN}/*`] });
   if (!granted) {
-    throw Object.assign(new Error("请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。"), { code: "missing_permission" });
+    throw remoteTaskError("请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。", "missing_permission");
   }
   const plan = await resolveXhsBotJob(params, opts);
   const source = { ...params.criteria, ...params };
@@ -140,7 +222,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     const tab = await tabs.get(id);
     signal?.throwIfAborted();
     if (id !== createdId || !isXiaohongshuUrl(tab?.url) || (tab.pendingUrl && !isXiaohongshuUrl(tab.pendingUrl))) {
-      throw Object.assign(new Error("小红书任务标签页已跳转，已停止采集。"), { code: "xhs_tab_changed" });
+      throw remoteTaskError("小红书任务标签页已跳转，已停止采集。", "xhs_tab_changed");
     }
   }
 
@@ -174,7 +256,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     });
     const { detail } = buildXhsRunReportEvent({ result, durationMs: result.durationMs, useModel: plan.useModel, autoUploadCrm: plan.autoUploadCrm });
     if (!result.ok || detail.riskSignal) {
-      throw Object.assign(new Error(detail.error || "小红书采集已中止。"), { code: detail.errorCode || "xhs_collection_failed" });
+      throw collectionFailureFromResult(detail);
     }
     const aiErrorCode = closedAiErrorCode(detail.aiStatus, result.aiErrorCode);
     const crmUpload = detail.crmUpload || (plan.crmBlocked ? { ok: false, code: "local_approval_required" } : null);
@@ -206,10 +288,9 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       crmUpload,
     };
   } catch (error) {
-    // A synthetic AbortError (model timeout) must still pass through report sanitization.
     if (signal?.aborted) throw error;
-    const { detail } = buildXhsRunReportEvent({ error });
-    throw Object.assign(new Error(detail.error || "小红书采集失败。"), { code: detail.errorCode || "xhs_collection_failed" });
+    if (error?.[REMOTE_TASK_ERROR] === true) throw error;
+    throw sanitizeForeignRemoteError(error);
   } finally {
     if (createdId != null) {
       try {

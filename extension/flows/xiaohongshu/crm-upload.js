@@ -826,11 +826,17 @@ function crmHttpEnvelopeFailed(json) {
 }
 
 function envelopeFailMessage(json, text) {
-  const nested = json?.data && typeof json.data === "object" && !Array.isArray(json.data) ? json.data : null;
-  const topError = json?.error;
-  const topHasMessage = json?.message || topError || topError?.message || json?.reason;
-  const source = topHasMessage ? json : nested;
-  return textMessage(source, text, "CRM 上传失败。");
+  const data = json?.data;
+  const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  // Nested business failures own the message. A generic envelope message must not hide them.
+  const nestedFailed = Boolean(nested && (
+    nested.error || nested.ok === false || nested.success === false || negativeGatewayCode(nested.code)
+  ));
+  if (nestedFailed) {
+    const nestedMessage = textMessage(nested, "", "");
+    if (nestedMessage) return nestedMessage;
+  }
+  return textMessage(json, text, "CRM 上传失败。");
 }
 
 function withRequestId(message, requestId) {
