@@ -169,3 +169,94 @@
 .xhs-automation button { flex: 1 1 auto; min-height: 32px; }
 #xhs-report-criteria { white-space: pre-line; }
 #xhs-bot-settings-status:not([data-error]) { color: var(--muted); }
+
+.xhs-model-card {
+  display: grid;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--bg);
+}
+.xhs-model-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.xhs-model-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+#xhs-model-title {
+  flex: 0 0 auto;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+.xhs-model-badge {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: min(240px, 100%);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.xhs-model-badge[data-state="ready"] {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.xhs-model-badge[data-state="default"] {
+  border-color: #1b7f4a;
+  background: #1b7f4a1a;
+  color: #1b7f4a;
+}
+.xhs-model-badge[data-state="missing"] {
+  border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 8%, var(--surface));
+  color: var(--danger);
+}
+.xhs-model-badge[data-state="off"] {
+  border-color: var(--line);
+  background: transparent;
+  color: var(--muted);
+}
+.xhs-body .xhs-model-config-btn {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface);
+}
+.xhs-body .xhs-model-config-btn:hover:not(:disabled) { background: var(--accent-soft); }
+.xhs-model-action {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+}
+.xhs-model-action span {
+  min-width: 0;
+  flex: 1 1 auto;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.xhs-body .xhs-model-action button {
+  flex: 0 0 auto;
+  color: var(--accent);
+  font-weight: 600;
+  white-space: nowrap;
+  background: var(--surface);
+}
+.xhs-body .xhs-model-action button:hover:not(:disabled) { background: var(--accent-soft); }
+.xhs-body .xhs-model-action button:disabled { opacity: .65; cursor: default; }

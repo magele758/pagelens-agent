@@ -7,8 +7,18 @@
 import { completeChat } from "../../lib/openai.js";
 import { isModelReady, loadSettings, resolveModel } from "../../lib/storage.js";
 import { splitThinking } from "../../lib/markdown.js";
+import { enabledModelOptions, parseModelRef, suggestProviderName, textSlotFromRef } from "../../lib/text-providers.js";
+import {
+  XHS_AUTO_MODEL,
+  XHS_GATEWAY_DEFAULT_MODEL,
+  XHS_GATEWAY_MODEL_LABEL,
+  createXhsGatewayDefaultCompletion,
+  resolveXhsGatewayModelCandidate,
+} from "./bot-model.js";
 
+export { XHS_AUTO_MODEL, XHS_GATEWAY_DEFAULT_MODEL, XHS_GATEWAY_MODEL_LABEL };
 export const XHS_MARKETING_GOAL_KEY = "pagelens.xhs.marketingGoal.v1";
+export const XHS_MODEL_PREF_KEY = "pagelens.xhs.modelPref.v1";
 
 const TIERS = new Set(["high", "medium", "watch", "irrelevant"]);
 function scrubUntrusted(value, replacement) {
@@ -35,6 +45,7 @@ const UNTRUSTED_RULE = [
 ].join("\n");
 
 const MODEL_UNAVAILABLE = "请先在设置中配置可用的文本模型。";
+const GATEWAY_PROVIDER_NAME = "工作流网关";
 const EMPTY_KEYWORD_INPUT = "请先填写市场获客目标或读取当前页热点。";
 const SCREEN_RULE_FALLBACK = "未配置文本模型，已使用规则初筛笔记。";
 const WECHAT_PATTERNS = [
@@ -214,50 +225,212 @@ function isChromeStorageArea(store) {
   return typeof store?.remove === "function" && typeof store?.clear === "function";
 }
 
+async function readStored(key, storage) {
+  const store = storageStore(storage);
+  if (!store) return undefined;
+  try {
+    const result = await callStorage(store.get.bind(store), [key]);
+    return unwrapStored(result, key);
+  } catch {
+    return undefined;
+  }
+}
+
+async function writeStored(key, value, storage) {
+  const store = storageStore(storage);
+  if (!store || typeof store.set !== "function") return false;
+  try {
+    const chromeArea = isChromeStorageArea(store) || store.set.length < 2;
+    if (chromeArea) await callStorage(store.set.bind(store), [{ [key]: value }]);
+    else await callStorage(store.set.bind(store), [key, value]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function storedGoal(value) {
   return typeof value === "string" ? value.trim() : "";
 }
 
 export async function loadMarketingGoal(storage) {
-  const store = storageStore(storage);
-  if (!store) return "";
-  try {
-    const result = await callStorage(store.get.bind(store), [XHS_MARKETING_GOAL_KEY]);
-    return storedGoal(unwrapStored(result, XHS_MARKETING_GOAL_KEY));
-  } catch {
-    return "";
-  }
+  return storedGoal(await readStored(XHS_MARKETING_GOAL_KEY, storage));
 }
 
 export async function saveMarketingGoal(goal, storage) {
-  const text = typeof goal === "string" ? goal.trim() : "";
-  const store = storageStore(storage);
-  if (!store || typeof store.set !== "function") return "";
+  const text = storedGoal(goal);
+  const saved = await writeStored(XHS_MARKETING_GOAL_KEY, text, storage);
+  return saved ? text : "";
+}
+
+function parseXhsModelRef(value) {
+  if (typeof value === "string") {
+    const separator = value.indexOf("::");
+    if (separator === -1) return null;
+    return parseModelRef({
+      providerId: value.slice(0, separator),
+      modelId: value.slice(separator + 2),
+    });
+  }
+  if (typeof value?.providerId !== "string" || typeof value?.modelId !== "string") return null;
+  return parseModelRef(value);
+}
+
+function modelRefKey({ providerId, modelId }) {
+  return `${providerId}::${modelId}`;
+}
+
+function normalizeXhsModelPref(value) {
+  if (typeof value === "string" && value.trim() === XHS_GATEWAY_DEFAULT_MODEL) return XHS_GATEWAY_DEFAULT_MODEL;
+  const ref = parseXhsModelRef(value);
+  return ref ? modelRefKey(ref) : XHS_AUTO_MODEL;
+}
+
+export async function loadXhsModelPref(storage) {
+  return normalizeXhsModelPref(await readStored(XHS_MODEL_PREF_KEY, storage));
+}
+
+export async function saveXhsModelPref(pref, storage) {
+  const value = normalizeXhsModelPref(pref);
+  await writeStored(XHS_MODEL_PREF_KEY, value, storage);
+  return value;
+}
+
+function findModelOption(settings, ref) {
+  if (!ref) return undefined;
+  return enabledModelOptions(settings?.textProviders).find(
+    option => option.providerId === ref.providerId && option.modelId === ref.modelId,
+  );
+}
+
+function readyCatalogSlot(settings, option) {
+  const model = textSlotFromRef(settings.textProviders, option, settings.text ?? {});
+  return isModelReady(model) ? model : null;
+}
+
+function readySettingsModel(settings) {
+  const model = resolveModel(settings || {}, "text");
+  if (!isModelReady(model)) return null;
+  const modelName = clean(model.model);
+  const ref = parseModelRef(settings?.textRef);
+  const option = ref?.modelId === model.model.trim() ? findModelOption(settings, ref) : null;
+  return {
+    model,
+    modelName,
+    providerName: option?.providerName || suggestProviderName(model.baseUrl, model.preset),
+    modelKey: option ? modelRefKey(option) : "",
+  };
+}
+
+export function listXhsModelChoices({ settings, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl } = {}) {
+  const options = enabledModelOptions(settings?.textProviders).flatMap(option => {
+    if (!readyCatalogSlot(settings, option)) return [];
+    return [{
+      ...option,
+      value: modelRefKey(option),
+      label: `${option.providerName} · ${option.modelId}`,
+      ready: true,
+    }];
+  });
+  const readyModel = readySettingsModel(settings);
+  const defaultSettingsModel = readyModel ? {
+    modelName: readyModel.modelName,
+    providerName: readyModel.providerName,
+    modelKey: readyModel.modelKey,
+  } : null;
+  const gatewayCandidate = resolveXhsGatewayModelCandidate({ flowReleaseStatus, gatewayBaseUrl, crmBaseUrl });
+  const autoTarget = {
+    ready: false,
+    source: "none",
+    modelName: "",
+    providerName: "",
+    label: "",
+    modelKey: "",
+    gatewayBaseUrl: "",
+  };
+  if (defaultSettingsModel) {
+    Object.assign(autoTarget, defaultSettingsModel, {
+      ready: true,
+      source: "settings",
+      label: `${defaultSettingsModel.providerName} · ${defaultSettingsModel.modelName}`,
+    });
+  } else if (gatewayCandidate) {
+    Object.assign(autoTarget, {
+      ready: true,
+      source: "gateway-default",
+      modelName: XHS_GATEWAY_MODEL_LABEL,
+      providerName: GATEWAY_PROVIDER_NAME,
+      label: gatewayCandidate.label,
+      modelKey: XHS_GATEWAY_DEFAULT_MODEL,
+      gatewayBaseUrl: gatewayCandidate.baseUrl,
+    });
+  }
+  return { options, defaultSettingsModel, gatewayCandidate, autoTarget };
+}
+
+async function readXhsSettings({ settings, getSettings }) {
   try {
-    const chromeArea = isChromeStorageArea(store) || store.set.length < 2;
-    if (chromeArea) await callStorage(store.set.bind(store), [{ [XHS_MARKETING_GOAL_KEY]: text }]);
-    else await callStorage(store.set.bind(store), [XHS_MARKETING_GOAL_KEY, text]);
-    return text;
-  } catch {
-    return "";
+    return settings ?? await getSettings?.() ?? await loadSettings();
+  } catch (error) {
+    if (isAbortError(error)) throw error;
+    return null;
   }
 }
 
-export async function resolveXhsTextModel({ settings, getSettings } = {}) {
+async function resolveSettingsTextModel({ settings, getSettings, ref }) {
+  const resolvedSettings = await readXhsSettings({ settings, getSettings });
   try {
-    const resolvedSettings = settings ?? await getSettings?.() ?? await loadSettings();
-    const model = resolveModel(resolvedSettings || {}, "text");
-    const ready = isModelReady(model);
-    return {
-      ready,
-      model: model || null,
-      modelName: clean(model?.model),
-      reason: ready ? "" : MODEL_UNAVAILABLE,
-    };
+    const option = findModelOption(resolvedSettings, ref);
+    const selected = option ? readyCatalogSlot(resolvedSettings, option) : null;
+    if (selected) {
+      return {
+        ready: true,
+        source: "selected",
+        model: selected,
+        complete: null,
+        modelName: clean(selected.model),
+        providerName: option.providerName,
+        modelKey: modelRefKey(option),
+        reason: "",
+      };
+    }
+    const defaultModel = readySettingsModel(resolvedSettings);
+    return defaultModel ? {
+      ready: true,
+      source: "settings",
+      ...defaultModel,
+      complete: null,
+      reason: "",
+    } : null;
   } catch (error) {
     if (isAbortError(error)) throw error;
-    return { ready: false, model: null, modelName: "", reason: MODEL_UNAVAILABLE };
+    return null;
   }
+}
+
+export async function resolveXhsTextModel({
+  settings, getSettings, modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
+} = {}) {
+  const pref = typeof modelRef === "string" ? modelRef.trim() : modelRef;
+  if (pref !== XHS_GATEWAY_DEFAULT_MODEL) {
+    const resolved = await resolveSettingsTextModel({ settings, getSettings, ref: parseXhsModelRef(pref) });
+    if (resolved) return resolved;
+  }
+  const gatewayOptions = { flowReleaseStatus, gatewayBaseUrl, crmBaseUrl };
+  const gatewayCandidate = resolveXhsGatewayModelCandidate(gatewayOptions);
+  if (gatewayCandidate) {
+    return {
+      ready: true,
+      source: "gateway-default",
+      model: null,
+      complete: createXhsGatewayDefaultCompletion(gatewayOptions, { fetchImpl }),
+      modelName: XHS_GATEWAY_MODEL_LABEL,
+      providerName: GATEWAY_PROVIDER_NAME,
+      gatewayBaseUrl: gatewayCandidate.baseUrl,
+      reason: "",
+    };
+  }
+  return { ready: false, source: "none", model: null, complete: null, modelName: "", reason: MODEL_UNAVAILABLE };
 }
 
 function balancedEnd(text, start) {
@@ -335,25 +508,22 @@ function wrapUntrusted(payload) {
   return `${UNTRUSTED_RULE}\n<untrusted_xhs_data>\n${encodeUntrustedJson(payload)}\n</untrusted_xhs_data>`;
 }
 
-async function resolveCallModel({ settings, getSettings, complete }) {
-  const required = typeof complete !== "function";
-  if (!required && settings == null && typeof getSettings !== "function") {
-    return { model: null, modelName: "" };
-  }
-  const resolved = await resolveXhsTextModel({ settings, getSettings });
-  if (required && !resolved.ready) return { unavailable: true };
-  return { model: resolved.model, modelName: resolved.modelName || "" };
+async function resolveCallModel({ complete, ...options }) {
+  if (typeof complete !== "function") return resolveXhsTextModel(options);
+
+  // Preserve the settings metadata supplied to explicit completions without
+  // applying the workflow preference or creating a gateway completion.
+  const { settings, getSettings } = options;
+  const configured = settings != null || typeof getSettings === "function"
+    ? await readXhsSettings({ settings, getSettings })
+    : null;
+  const model = resolveModel(configured || {}, "text") || null;
+  return { ready: true, model, modelName: clean(model?.model), complete };
 }
 
-async function runComplete(complete, args) {
-  if (typeof complete === "function") return complete(args);
-  return completeChat(args.model, {
-    messages: args.messages,
-    temperature: args.temperature,
-    maxTokens: args.maxTokens,
-    signal: args.signal,
-    lowLatency: args.lowLatency,
-  });
+function runComplete({ complete, model }, args) {
+  if (typeof complete === "function") return complete({ model, ...args });
+  return completeChat(model, args);
 }
 
 function keywordMessages({ goal, topics, existing, limit }) {
@@ -406,10 +576,8 @@ export async function suggestXhsSearchKeywords({
   hotTopics = [],
   existingKeywords = [],
   maxKeywords = 6,
-  settings,
-  getSettings,
-  complete,
   signal,
+  ...modelOptions
 } = {}) {
   throwIfStopped(signal);
   const goal = clean(marketingGoal);
@@ -420,13 +588,12 @@ export async function suggestXhsSearchKeywords({
   const limit = clampMaxKeywords(maxKeywords);
   const existing = textList(existingKeywords, { limit: 50, itemLimit: 40 });
   try {
-    const resolved = await resolveCallModel({ settings, getSettings, complete });
-    if (resolved.unavailable) {
+    const resolved = await resolveCallModel(modelOptions);
+    if (!resolved.ready) {
       return { ok: false, status: "model-unavailable", keywords: [], error: MODEL_UNAVAILABLE };
     }
     throwIfStopped(signal);
-    const text = await runComplete(complete, {
-      model: resolved.model,
+    const text = await runComplete(resolved, {
       messages: keywordMessages({ goal, topics, existing, limit }),
       temperature: KEYWORD_TEMPERATURE,
       maxTokens: KEYWORD_MAX_TOKENS,
@@ -486,10 +653,8 @@ export async function screenXhsFeedNotes({
   marketingGoal = "",
   keywords = [],
   maxSelect = 8,
-  settings,
-  getSettings,
-  complete,
   signal,
+  ...modelOptions
 } = {}) {
   throwIfStopped(signal);
   const list = Array.isArray(notes) ? notes : [];
@@ -506,8 +671,8 @@ export async function screenXhsFeedNotes({
     warning,
   });
   try {
-    const resolved = await resolveCallModel({ settings, getSettings, complete });
-    if (resolved.unavailable) return ruleFallback(SCREEN_RULE_FALLBACK, "model-unavailable");
+    const resolved = await resolveCallModel(modelOptions);
+    if (!resolved.ready) return ruleFallback(SCREEN_RULE_FALLBACK, "model-unavailable");
     const cards = [];
     for (const note of list) {
       const card = screenCard(note);
@@ -517,8 +682,7 @@ export async function screenXhsFeedNotes({
     }
     const allowed = new Set(cards.map(card => card.noteId));
     throwIfStopped(signal);
-    const text = await runComplete(complete, {
-      model: resolved.model,
+    const text = await runComplete(resolved, {
       messages: screenMessages({
         goal: clean(marketingGoal),
         keywords: textList(keywords, { limit: 20, itemLimit: 40 }),
@@ -928,11 +1092,9 @@ export async function analyzeXhsLeadsWithModel({
   leads = [],
   marketingGoal = "",
   keywords = [],
-  settings,
-  getSettings,
-  complete,
   signal,
   onProgress,
+  ...modelOptions
 } = {}) {
   throwIfStopped(signal);
   const rawLeads = (Array.isArray(leads) ? leads : []).filter(lead => lead && typeof lead === "object");
@@ -951,8 +1113,8 @@ export async function analyzeXhsLeadsWithModel({
       warning: "",
     });
   }
-  const resolved = await resolveCallModel({ settings, getSettings, complete });
-  if (resolved.unavailable) {
+  const resolved = await resolveCallModel(modelOptions);
+  if (!resolved.ready) {
     return analysisResult({
       leads: keyed,
       noteInsights: [],
@@ -985,8 +1147,7 @@ export async function analyzeXhsLeadsWithModel({
         });
       }
       throwIfStopped(signal);
-      const text = await runComplete(complete, {
-        model: resolved.model,
+      const text = await runComplete(resolved, {
         messages: analysisMessages({ goal, keywords: keywordList, pieces }),
         temperature: 0.2,
         maxTokens: 2400,

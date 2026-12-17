@@ -1,12 +1,20 @@
 import assert from "node:assert/strict";
 import {
+  XHS_AUTO_MODEL,
+  XHS_GATEWAY_DEFAULT_MODEL,
+  XHS_GATEWAY_MODEL_LABEL,
   XHS_LAST_REPORT_KEY,
   XHS_MARKETING_GOAL_KEY,
+  XHS_MODEL_PREF_KEY,
   XHS_PACING_PROFILES,
+  listXhsModelChoices,
   loadLastXhsReport,
   loadMarketingGoal,
+  loadXhsModelPref,
+  resolveXhsTextModel,
   saveLastXhsReport,
   saveMarketingGoal,
+  saveXhsModelPref,
   collectXhsHotTopics,
   reanalyzeXhsReport,
   runXhsLeadDiscovery,
@@ -1132,6 +1140,126 @@ await test("runXhsLeadDiscovery 在 autoUploadCrm 被中断时抛出 AbortError 
       assert.equal(err.partialReport.warnings.some(w => w.includes("自动上传 CRM 失败")), false);
     }
   }
+});
+
+const GATEWAY_BASE = "https://gw.example";
+const GATEWAY_ENDPOINT = `${GATEWAY_BASE}/api/model-proxy/v1/chat/completions`;
+const GATEWAY_RELEASE = { enabled: true, baseUrl: GATEWAY_BASE, hasHostPermission: true, industryCode: "6" };
+
+function chatEnvelope(content) {
+  return Response.json({ choices: [{ message: { content } }] });
+}
+
+function analysisPayload() {
+  return JSON.stringify({
+    noteInsights: [{ noteId: "n1", relevanceScore: 77, category: "需求", summary: "有询价", worthReading: true }],
+    leads: [{ leadKey: "userAAAA1", qualified: true, fitScore: 88, tier: "high", buyerStage: "决策", painPoint: "价格", matchReason: "询价", suggestedAngle: "关注价格差异" }],
+    marketInsight: { overview: "价格敏感", topPainPoints: ["价格"], recommendedKeywords: ["平价防晒"] },
+  });
+}
+
+await test("reanalyzeXhsReport: 空 settings 通过已连接网关使用默认模型", async () => {
+  assert.equal(XHS_MODEL_PREF_KEY, "pagelens.xhs.modelPref.v1");
+  assert.equal(XHS_AUTO_MODEL, "auto");
+  assert.equal(XHS_GATEWAY_DEFAULT_MODEL, "__gateway_default__");
+  assert.equal(typeof listXhsModelChoices, "function");
+  assert.equal(typeof loadXhsModelPref, "function");
+  assert.equal(typeof saveXhsModelPref, "function");
+  assert.equal(typeof resolveXhsTextModel, "function");
+  const report = {
+    platform: "xiaohongshu",
+    keywords: ["护肤"],
+    leads: [{ userId: "userAAAA1", nickname: "小王", role: "commenter", intentScore: 40, tier: "medium", sourceNoteId: "n1", commentExcerpt: "多少钱" }],
+    details: [{ noteId: "n1", title: "防晒", content: "正文", url: `${XHS_ORIGIN}/explore/n1?xsec_token=TOK`, comments: [{ text: "多少钱", userId: "userAAAA1", nickname: "小王" }] }],
+    summary: { totalLeads: 1 },
+    warnings: [],
+  };
+  let calls = 0;
+  const next = await reanalyzeXhsReport({
+    report,
+    marketingGoal: "找防晒购买意向",
+    settings: {},
+    flowReleaseStatus: { enabled: true, baseUrl: GATEWAY_BASE },
+    fetchImpl: async (url, init) => {
+      calls += 1;
+      assert.equal(url, GATEWAY_ENDPOINT);
+      assert.equal(JSON.parse(init.body).model, XHS_AUTO_MODEL);
+      return chatEnvelope(analysisPayload());
+    },
+  });
+  assert.equal(calls, 1);
+  assert.equal(next.aiAnalysis.status, "complete");
+  assert.equal(next.aiAnalysis.modelName, XHS_GATEWAY_MODEL_LABEL);
+
+  let bypassed = 0;
+  const viaBot = await reanalyzeXhsReport({
+    report,
+    marketingGoal: "找防晒购买意向",
+    settings: {},
+    flowReleaseStatus: GATEWAY_RELEASE,
+    fetchImpl: async () => {
+      bypassed += 1;
+      throw new Error("explicit completion must bypass the gateway");
+    },
+    complete: async () => analysisPayload(),
+  });
+  assert.equal(bypassed, 0);
+  assert.equal(viaBot.aiAnalysis.status, "complete");
+  assert.equal(viaBot.leads[0].tier, "high");
+});
+
+await test("runXhsLeadDiscovery: 空 settings 时从 crm 继承网关并完成初筛与深析", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    const body = JSON.parse(init.body);
+    const text = JSON.stringify(body.messages);
+    calls.push({ url, model: body.model, screening: text.includes("信息流初筛"), industry: init.headers?.["x-industry-code"] });
+    const content = text.includes("信息流初筛")
+      ? JSON.stringify({ decisions: [{ noteId: "n1", shouldOpen: true, relevanceScore: 90, category: "需求", reason: "询价" }] })
+      : analysisPayload();
+    return chatEnvelope(content);
+  };
+  const { opts } = harness({
+    search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+    details: { n1: detailFor("n1", COMMENTS_A) },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    pacer: spyPacer(),
+    storage: chromeStorage(),
+    keywords: ["护肤"],
+    marketingGoal: "找护肤购买意向",
+    settings: {},
+    criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    crm: { baseUrl: GATEWAY_BASE, flowReleaseStatus: GATEWAY_RELEASE, fetchImpl },
+  });
+  assert.equal(report.aiAnalysis.status, "complete");
+  assert.equal(report.aiAnalysis.modelName, XHS_GATEWAY_MODEL_LABEL);
+  assert.equal(report.marketSummary.overview, "价格敏感");
+  assert.ok(calls.length >= 2);
+  assert.ok(calls.some(call => call.screening));
+  assert.ok(calls.some(call => !call.screening));
+  assert.ok(calls.every(call => call.url === GATEWAY_ENDPOINT && call.model === XHS_AUTO_MODEL && call.industry === "6"));
+});
+
+await test("suggestXhsKeywords 透传 flowReleaseStatus 与 modelRef", async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, model: JSON.parse(init.body).model, industry: init.headers?.["x-industry-code"] });
+    return chatEnvelope(JSON.stringify({ keywords: [{ keyword: "敏感肌防晒", intent: "购买", rationale: "痛点明确" }] }));
+  };
+  const suggested = await suggestXhsKeywords({
+    marketingGoal: "找防晒",
+    settings: { text: { baseUrl: "https://api.example.com/v1", model: "pagelens-text", apiKey: "sk-test" } },
+    modelRef: XHS_GATEWAY_DEFAULT_MODEL,
+    flowReleaseStatus: GATEWAY_RELEASE,
+    fetchImpl,
+  });
+  assert.equal(suggested.ok, true);
+  assert.equal(suggested.status, "complete");
+  assert.equal(suggested.modelName, XHS_GATEWAY_MODEL_LABEL);
+  assert.equal(suggested.keywords[0].keyword, "敏感肌防晒");
+  assert.deepEqual(calls, [{ url: GATEWAY_ENDPOINT, model: XHS_AUTO_MODEL, industry: "6" }]);
 });
 
 console.log(`\n${passed} tests passed`);
