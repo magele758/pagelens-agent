@@ -2054,12 +2054,12 @@ export function createRelayClient(deps = {}) {
     }
   }
 
-  function disconnect({ keepEnabled = true, resetCredentials = false, reason = "client_disconnect" } = {}) {
+  function disconnect({ keepEnabled = true, resetCredentials = false, reason = "client_disconnect", configPatch = null } = {}) {
     if (revocation) return stopPromise ?? buildStatusSnapshot();
     if (stopPromise) {
-      return keepEnabled && !resetCredentials
+      return keepEnabled && !resetCredentials && !configPatch
         ? stopPromise
-        : stopPromise.then(() => disconnect({ keepEnabled, resetCredentials, reason }));
+        : stopPromise.then(() => disconnect({ keepEnabled, resetCredentials, reason, configPatch }));
     }
     intentionallyStopped = true;
     lastError = "";
@@ -2070,7 +2070,9 @@ export function createRelayClient(deps = {}) {
     const run = (async () => {
       const credentials = resetCredentials
         ? clearRelayCredentials(storage, { keepEnabled })
-        : keepEnabled ? activeConfig : saveRelayConfig({ enabled: false }, storage);
+        : keepEnabled && !configPatch
+          ? activeConfig
+          : saveRelayConfig(configPatch || { enabled: false }, storage);
       const [config] = await Promise.all([credentials, clearKeepaliveAlarm(), leaseWriteChain]);
       if (gen === socketGeneration) {
         activeConfig = config;
@@ -2424,16 +2426,28 @@ export function createRelayClient(deps = {}) {
 
   async function setEnabled(enabled, options = {}) {
     if (!enabled) {
-      if (unregisterPromise) return buildStatusSnapshot();
-      // Synchronously advance socketGeneration / mark intentionallyStopped before any
-      // storage await so a pending pair() waiting on bootstrap cancels immediately.
-      const status = await disconnect({ keepEnabled: false });
-      if (Object.hasOwn(options, "preferredLeader") && !revocation && !unregisterPromise) {
-        const updated = await saveRelayConfig({ enabled: false, preferredLeader: Boolean(options.preferredLeader) }, storage);
-        if (updated) activeConfig = updated;
-        return buildStatusSnapshot();
+      const patch = { enabled: false };
+      if (Object.hasOwn(options, "preferredLeader")) {
+        patch.preferredLeader = Boolean(options.preferredLeader);
       }
-      return status;
+      for (;;) {
+        if (unregisterPromise) return buildStatusSnapshot();
+        if (revocation) {
+          if (stopPromise) {
+            await stopPromise.catch(() => {});
+            if (!revocation) continue;
+          }
+          return buildStatusSnapshot();
+        }
+        if (stopPromise) {
+          await stopPromise.catch(() => {});
+          continue;
+        }
+        // Synchronously advance socketGeneration / mark intentionallyStopped before any
+        // storage await so a pending pair() waiting on bootstrap cancels immediately, and
+        // persist configPatch atomically before publishing the status snapshot.
+        return disconnect({ keepEnabled: false, configPatch: patch });
+      }
     }
     const gen = socketGeneration;
     const isCurrent = () => gen === socketGeneration && !unregisterPromise && !stopPromise;

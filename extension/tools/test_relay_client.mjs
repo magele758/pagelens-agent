@@ -8343,14 +8343,8 @@ test("R3r6 P1: setEnabled(false) started with pending storage read cancels pair(
       }
       if (String(url).endsWith("/v1/pair")) {
         pairFetchCalls += 1;
-        return jsonResponse({
-          ok: true,
-          port: 47821,
-          relayId: "plr_host_disable_pending",
-          deviceId: "pl-must-not-pair-02",
-          browserToken: "must-not-save-token-02",
-          authSeq: 1,
-        });
+        releaseConfigGet?.();
+        return jsonResponse({ ok: false, code: "unexpected_pair_call" }, 500);
       }
       throw new Error("ECONNREFUSED");
     },
@@ -8388,5 +8382,119 @@ test("R3r6 P1: setEnabled(false) started with pending storage read cancels pair(
   } finally {
     releaseConfigGet?.();
     await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
+
+test("R3r7 P1/P2: setEnabled(false) survives rolled-back tentative revocation and publishes updated preferredLeader atomically", async () => {
+  // Part A: setEnabled(false) during a tentative revocation that rolls back still disables relay
+  {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    const sockets = [];
+    const oldId = "pl-old-tentative-01";
+    const newId = "pl-newer-device-02";
+
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: oldId });
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, oldId);
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId: "plr_tentative_host",
+      browserToken: "tok-tentative-old",
+      authSeq: 1,
+      preferredLeader: true,
+    }, storage);
+
+    let releaseLock;
+    const lockGate = new Promise((resolve) => { releaseLock = resolve; });
+    let lockEntered = false;
+    const heldLock = withFlowReleaseDeviceLock(async () => {
+      lockEntered = true;
+      await lockGate;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(lockEntered, true);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId: "plr_tentative_host" });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+      createWebSocket: () => {
+        const ws = createMockWebSocket();
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    try {
+      const revPromise = client.onDeviceRevoked({ deviceId: oldId, reason: "device_revoked", scope: "device" });
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // Newer device replaces oldId while stopRevoked is waiting on the shared lock so it will roll back.
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: newId });
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.deviceId, newId);
+
+      // User disables relay while the tentative revocation is still in flight.
+      const disablePromise = client.handleMessage({ type: "pl.relay.setEnabled", enabled: false, preferredLeader: false });
+      await flushMicrotasks();
+
+      // Release lock so tentative revocation rolls back -> setEnabled(false) must proceed and disable relay!
+      releaseLock();
+      await heldLock;
+      await revPromise;
+      const disabledSnap = await disablePromise;
+      assert.equal(disabledSnap.enabled, false);
+      assert.equal(disabledSnap.state, "disabled");
+      assert.equal(disabledSnap.preferredLeader, false);
+
+      const saved = await loadRelayConfig(storage);
+      assert.equal(saved.enabled, false);
+      assert.equal(saved.preferredLeader, false);
+
+      const storedStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+      assert.equal(storedStatus.enabled, false);
+      assert.equal(storedStatus.preferredLeader, false);
+
+      await client.kick();
+      assert.equal(sockets.length, 0, "kick() must NOT open a socket after setEnabled(false)");
+    } finally {
+      releaseLock?.();
+      await heldLock.catch(() => {});
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Part B: setEnabled(false, { preferredLeader }) persists preferredLeader BEFORE publishing status snapshot / onStatusChange
+  {
+    const storage = createMemoryStorage();
+    const published = [];
+    await saveRelayConfig({ enabled: true, preferredLeader: true }, storage);
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      alarms: { async create() {}, async clear() {} },
+      onStatusChange: (snap) => published.push(snap),
+    });
+
+    try {
+      const snap = await client.setEnabled(false, { preferredLeader: false });
+      assert.equal(snap.enabled, false);
+      assert.equal(snap.preferredLeader, false);
+      const storedStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+      assert.equal(storedStatus.preferredLeader, false, "persisted status snapshot must reflect updated preferredLeader");
+      assert.equal(published.at(-1)?.preferredLeader, false, "onStatusChange must reflect updated preferredLeader");
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
   }
 });
