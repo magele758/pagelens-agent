@@ -25,7 +25,7 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
   readCurrentSite = readCurrentSellerSite,
 } = {}) {
   if (params?.platform !== 'temu' || Object.keys(params).some(key => key !== 'platform')) throw Error('Temu 店铺读取参数不正确。');
-  const timeout = AbortSignal.timeout(recoverTemuLogin ? 350_000 : 75_000);
+  const timeout = AbortSignal.timeout(recoverTemuLogin ? 350_000 : 285_000);
   const signal = externalSignal ? AbortSignal.any([externalSignal, timeout]) : timeout;
   const data = { platform: 'temu', sites: [] };
   const review = message => ({ status: 'needs_review', message, data });
