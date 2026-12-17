@@ -1,11 +1,37 @@
 import { industryHeaders } from "../../lib/flow-release/contract.js";
-import { normalizeContent } from "../../lib/openai.js";
+import { expandChatTokens, normalizeContent } from "../../lib/openai.js";
 
 export const XHS_AUTO_MODEL = "auto";
 export const XHS_GATEWAY_DEFAULT_MODEL = "__gateway_default__";
 export const XHS_GATEWAY_MODEL_LABEL = "网关默认模型 (auto)";
 
 const MODEL_COMPLETIONS_PATH = "/api/model-proxy/v1/chat/completions";
+
+// Closed transport codes for ai-analyzer.js / remote-task.js. Gateway
+// precondition failures keep their existing messages and are not in this set.
+export const BOT_MODEL_ERROR_CODES = Object.freeze({
+  TIMEOUT: "model_timeout",
+  AUTH_REQUIRED: "model_auth_required",
+  HTTP_4XX: "model_http_4xx",
+  HTTP_5XX: "model_http_5xx",
+  NETWORK: "model_network",
+  CONTENT_FILTERED: "model_content_filtered",
+  TRUNCATED: "model_truncated",
+  INCOMPLETE: "model_incomplete",
+});
+
+const BOT_MODEL_ERROR_CODE_SET = new Set(Object.values(BOT_MODEL_ERROR_CODES));
+
+// Chrome MV3 terminates a service worker when one fetch() has not received
+// response headers within 30s. Stay under that limit, then keep the longer
+// completion timer only for body / SSE reading.
+export const BOT_MODEL_HEADER_TIMEOUT_MS = 25_000;
+export const BOT_MODEL_SW_KEEPALIVE_MS = 20_000;
+
+const TIMEOUT_FLOOR_MS = 45_000;
+const TIMEOUT_CAP_MS = 120_000;
+const TIMEOUT_MS_PER_TOKEN = 35;
+const RETRY_TOKEN_CAP = 8192;
 
 function isSafeGatewayUrl(gateway, baseUrl) {
   const local = gateway.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(gateway.hostname);
@@ -41,11 +67,387 @@ export function resolveXhsGatewayModelCandidate({ flowReleaseStatus, gatewayBase
   return baseUrl ? gatewayModelCandidate(baseUrl, {}, "gateway-url") : null;
 }
 
-export function createXhsGatewayDefaultCompletion(options = {}, { fetchImpl = globalThis.fetch, timeoutMs = 45_000 } = {}) {
+function botModelError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
+function isAbortError(error) {
+  return error?.name === "AbortError";
+}
+
+/**
+ * Positive finite `overrideMs` wins so tests can pin the clock.
+ * Otherwise scale with the output budget and clamp to 45s–120s.
+ * 1200 -> 45_000, 2400 -> 84_000, 3000 -> 105_000, 3429+ -> 120_000.
+ */
+export function resolveBotModelTimeoutMs(maxTokens, overrideMs) {
+  if (typeof overrideMs === "number" && Number.isFinite(overrideMs) && overrideMs > 0) return overrideMs;
+  const tokens = Number(maxTokens) || 1200;
+  return Math.min(TIMEOUT_CAP_MS, Math.max(TIMEOUT_FLOOR_MS, Math.round(tokens * TIMEOUT_MS_PER_TOKEN)));
+}
+
+function bindRequestSignal(external, totalMs) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const abortTimeout = () => {
+    if (timedOut || controller.signal.aborted) return;
+    timedOut = true;
+    controller.abort(botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT));
+  };
+  const headerMs = Math.min(BOT_MODEL_HEADER_TIMEOUT_MS, totalMs);
+  const headerTimer = globalThis.setTimeout(abortTimeout, headerMs);
+  const totalTimer = globalThis.setTimeout(abortTimeout, totalMs);
+  const onExternalAbort = () => {
+    if (!controller.signal.aborted) controller.abort(external.reason);
+  };
+  if (external) {
+    if (external.aborted) onExternalAbort();
+    else external.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    clearHeader() {
+      globalThis.clearTimeout(headerTimer);
+    },
+    clear() {
+      globalThis.clearTimeout(headerTimer);
+      globalThis.clearTimeout(totalTimer);
+      external?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+function rethrowTransport(error, external, timedOut) {
+  if (external?.aborted) {
+    if (isAbortError(error)) throw error;
+    if (isAbortError(external.reason)) throw external.reason;
+    external.throwIfAborted();
+  }
+  // A status we already classified (401, stalled 429, content filter) must win
+  // over the body timer. Timeout rewrite is only for unclassified transport failures.
+  if (BOT_MODEL_ERROR_CODE_SET.has(error?.code)) throw error;
+  if (timedOut) {
+    throw botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
+  }
+  if (isAbortError(error)) throw error;
+  throw botModelError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK);
+}
+
+function cancelResponseBody(response) {
+  try {
+    response?.body?.cancel?.().catch?.(() => {});
+  } catch {
+    // A synchronous cancel failure must not hide the status we already classified.
+  }
+}
+
+function startSwKeepalive() {
+  if (typeof globalThis.chrome?.runtime?.getPlatformInfo !== "function") return undefined;
+  return globalThis.setInterval(() => {
+    Promise.resolve().then(() => globalThis.chrome?.runtime?.getPlatformInfo?.()).catch(() => {});
+  }, BOT_MODEL_SW_KEEPALIVE_MS);
+}
+
+async function readBody(response) {
+  try {
+    return await response.json();
+  } catch (error) {
+    if (isAbortError(error) || BOT_MODEL_ERROR_CODE_SET.has(error?.code)) throw error;
+    if (response.ok) {
+      throw botModelError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK);
+    }
+    return undefined;
+  }
+}
+
+function isLengthFinish(reason) {
+  return reason === "length" || reason === "max_tokens";
+}
+
+function envelopesOf(json) {
+  return [json, json?.data];
+}
+
+function isAuthEnvelope(body) {
+  return String(body?.code) === "-702" || String(body?.error?.code) === "-702";
+}
+
+function hasContentFilterMarker(value) {
+  const text = String(value ?? "");
+  return text.toLowerCase().includes("content_filter") || text.includes("内容过滤");
+}
+
+function isContentFilterEnvelope(body) {
+  if (!body || typeof body !== "object") return false;
+  return hasContentFilterMarker(body.error?.code)
+    || hasContentFilterMarker(body.error?.type)
+    || hasContentFilterMarker(body.error?.message)
+    || hasContentFilterMarker(body.code)
+    || hasContentFilterMarker(body.reason);
+}
+
+function isGenericFailure(body) {
+  if (!body || typeof body !== "object") return false;
+  return Boolean(body.error) || body.ok === false || body.success === false || Number(body.code) < 0;
+}
+
+function firstChoice(json) {
+  return (json?.choices ?? json?.data?.choices)?.[0];
+}
+
+function throwIfHardFailure(json, authError) {
+  const envelopes = envelopesOf(json);
+  if (envelopes.some(isAuthEnvelope)) {
+    throw botModelError(authError, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
+  }
+  const choice = firstChoice(json);
+  if (choice?.finish_reason === "content_filter" || envelopes.some(isContentFilterEnvelope)) {
+    throw botModelError("工作流网关模型触发内容过滤，未返回分析结果。", BOT_MODEL_ERROR_CODES.CONTENT_FILTERED);
+  }
+  return { envelopes, choice };
+}
+
+function httpStatusError(status) {
+  const code = status >= 400 && status < 500 ? BOT_MODEL_ERROR_CODES.HTTP_4XX : BOT_MODEL_ERROR_CODES.HTTP_5XX;
+  return botModelError(`工作流网关模型不可用（HTTP ${status}）。`, code);
+}
+
+function throwClassifiedHttpFailure(json, status, authError) {
+  const envelopes = envelopesOf(json);
+  if (envelopes.some(isAuthEnvelope)) {
+    throw botModelError(authError, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
+  }
+  if (firstChoice(json)?.finish_reason === "content_filter" || envelopes.some(isContentFilterEnvelope)) {
+    throw botModelError("工作流网关模型触发内容过滤，未返回分析结果。", BOT_MODEL_ERROR_CODES.CONTENT_FILTERED);
+  }
+  throw httpStatusError(status);
+}
+
+function interpretCompletion(json, expanded, authError) {
+  const { envelopes, choice } = throwIfHardFailure(json, authError);
+  const finish = choice?.finish_reason;
+  if (isLengthFinish(finish)) {
+    if (!expanded) return { retry: true };
+    throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.TRUNCATED);
+  }
+  const text = normalizeContent(choice?.message?.content).trim();
+  if (!text || envelopes.some(isGenericFailure)) {
+    throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+  }
+  return { text };
+}
+
+function interpretStreamed(text, finish, expanded) {
+  if (finish === "content_filter") {
+    throw botModelError("工作流网关模型触发内容过滤，未返回分析结果。", BOT_MODEL_ERROR_CODES.CONTENT_FILTERED);
+  }
+  if (isLengthFinish(finish)) {
+    if (!expanded) return { retry: true };
+    throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.TRUNCATED);
+  }
+  const trimmed = String(text || "").trim();
+  if (!trimmed) {
+    throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+  }
+  return { text: trimmed };
+}
+
+function absorbSsePayload(json, state, authError) {
+  const { envelopes, choice } = throwIfHardFailure(json, authError);
+  const finish = choice?.finish_reason;
+  if (!isLengthFinish(finish) && envelopes.some(isGenericFailure)) {
+    throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+  }
+  if (finish) state.finish = finish;
+  // Never fall back to reasoning_content / thinking. Empty delta content stays empty.
+  state.text += normalizeContent(choice?.delta?.content ?? choice?.message?.content);
+}
+
+function consumeSseLine(line, state, authError) {
+  const trimmed = line.trim();
+  if (!trimmed || trimmed.startsWith(":")) return false;
+  if (!trimmed.startsWith("data:")) return false;
+  const payload = trimmed.slice(5).trim();
+  if (!payload) return false;
+  if (payload === "[DONE]") return true;
+  let json;
+  try {
+    json = JSON.parse(payload);
+  } catch {
+    throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+  }
+  absorbSsePayload(json, state, authError);
+  return false;
+}
+
+async function readEventStream(response, signal, authError) {
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const state = { text: "", finish: undefined };
+  const onAbort = () => {
+    reader.cancel().catch(() => {});
+  };
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+
+  const takeLines = (finalFlush) => {
+    if (finalFlush) buffer += decoder.decode();
+    const lines = buffer.split(/\r?\n/);
+    buffer = finalFlush ? "" : (lines.pop() ?? "");
+    return lines;
+  };
+  const consumeLines = (lines) => {
+    for (const line of lines) {
+      if (consumeSseLine(line, state, authError)) return true;
+    }
+    return false;
+  };
+
+  try {
+    while (true) {
+      if (signal?.aborted) signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      if (consumeLines(takeLines(false))) return { text: state.text, finish: state.finish };
+    }
+    consumeLines(takeLines(true));
+    return { text: state.text, finish: state.finish };
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    try { await reader.cancel(); } catch { /* already closed or aborted */ }
+    try { reader.releaseLock(); } catch { /* cancel already released the lock */ }
+  }
+}
+
+function isEventStream(response) {
+  const contentType = String(response.headers?.get?.("content-type") || "").toLowerCase();
+  return contentType.includes("text/event-stream")
+    && Boolean(response.body)
+    && typeof response.body.getReader === "function";
+}
+
+// Race the JSON read against abort. body.cancel() alone does not unblock a
+// mock .json() that ignores cancellation, so the abort listener must reject too.
+async function readJsonBody(response, signal) {
+  if (!signal) return readBody(response);
+  let onAbort = () => {};
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => {
+      cancelResponseBody(response);
+      const reason = signal.reason;
+      reject(reason instanceof Error
+        ? reason
+        : botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT));
+    };
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([readBody(response), aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+function createGatewayCompletion({ endpoint, headers, fetchImpl, timeoutMs, authError, readErrorBody = false }) {
+  async function post(tokens, messages, temperature, signal, expanded) {
+    signal?.throwIfAborted();
+    const totalMs = resolveBotModelTimeoutMs(tokens, timeoutMs);
+    const limit = bindRequestSignal(signal, totalMs);
+    const keepalive = startSwKeepalive();
+    try {
+      const response = await fetchImpl(endpoint, {
+        method: "POST",
+        credentials: "include",
+        redirect: "error",
+        cache: "no-store",
+        headers: {
+          Accept: "text/event-stream, application/json",
+          "Content-Type": "application/json",
+          ...headers,
+        },
+        body: JSON.stringify({
+          model: XHS_AUTO_MODEL,
+          messages,
+          temperature,
+          max_tokens: tokens,
+          stream: true,
+          thinking: { type: "disabled" },
+        }),
+        signal: limit.signal,
+      });
+      // Phase 1 ends the moment headers arrive. Leave the total timer armed
+      // so a stalled SSE/JSON body still dies inside the completion budget.
+      limit.clearHeader();
+      signal?.throwIfAborted();
+      if (response == null) {
+        throw botModelError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK);
+      }
+      // Classify status before touching the body. A stalled 429 must not wait
+      // out the completion budget and come back as model_timeout.
+      if ([401, 403].includes(response.status)) {
+        cancelResponseBody(response);
+        throw botModelError(authError, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
+      }
+      if (!response.ok) {
+        if (!readErrorBody) {
+          cancelResponseBody(response);
+          throw httpStatusError(response.status);
+        }
+        let json;
+        try {
+          json = await readJsonBody(response, limit.signal);
+        } catch (error) {
+          if (signal?.aborted) throw error;
+          cancelResponseBody(response);
+        }
+        throwClassifiedHttpFailure(json, response.status, authError);
+      }
+      if (limit.timedOut()) {
+        cancelResponseBody(response);
+        throw botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
+      }
+      if (isEventStream(response)) {
+        const streamed = await readEventStream(response, limit.signal, authError);
+        if (limit.timedOut()) throw botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
+        signal?.throwIfAborted();
+        return interpretStreamed(streamed.text, streamed.finish, expanded);
+      }
+      const json = await readJsonBody(response, limit.signal);
+      if (limit.timedOut()) throw botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
+      signal?.throwIfAborted();
+      return interpretCompletion(json, expanded, authError);
+    } catch (error) {
+      rethrowTransport(error, signal, limit.timedOut());
+    } finally {
+      if (keepalive !== undefined) globalThis.clearInterval(keepalive);
+      limit.clear();
+    }
+  }
+
+  return async function complete({ messages, temperature, maxTokens, signal }) {
+    let expanded = false;
+    let tokens = maxTokens;
+    for (;;) {
+      const outcome = await post(tokens, messages, temperature, signal, expanded);
+      if (!outcome.retry) return outcome.text;
+      expanded = true;
+      tokens = Math.min(RETRY_TOKEN_CAP, expandChatTokens(maxTokens));
+    }
+  };
+}
+
+export function createXhsGatewayDefaultCompletion(options = {}, { fetchImpl = globalThis.fetch, timeoutMs } = {}) {
   const candidate = resolveXhsGatewayModelCandidate(options);
   if (!candidate) throw new Error("请先连接并授权工作流网关，或在「设置 → 模型连接」配置文本模型。");
   return createGatewayCompletion({
-    ...candidate,
+    endpoint: candidate.endpoint,
+    headers: candidate.headers,
     fetchImpl,
     timeoutMs,
     authError: "请先登录工作流网关后再使用默认文本模型，或在「设置 → 模型连接」配置文本模型。",
@@ -55,7 +457,7 @@ export function createXhsGatewayDefaultCompletion(options = {}, { fetchImpl = gl
 
 // The caller supplies the verified gateway for this task. Neither the dispatch
 // parameters nor the user's preferred chat provider can redirect analysis.
-export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch } = {}) {
+export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch, timeoutMs } = {}) {
   const base = String(status?.baseUrl || "").trim().replace(/\/+$/, "");
   let gateway;
   try {
@@ -74,55 +476,11 @@ export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch } 
     throw new Error("工作流网关的行业与当前账号不一致。");
   }
   return createGatewayCompletion({
-    endpoint, headers: industry, fetchImpl, timeoutMs: 25_000, authError: "请重新登录工作流网关并确认模型权限。",
+    endpoint,
+    headers: industry,
+    fetchImpl,
+    timeoutMs,
+    authError: "请重新登录工作流网关并确认模型权限。",
+    readErrorBody: false,
   });
-}
-
-function createGatewayCompletion({ endpoint, headers, fetchImpl, timeoutMs, authError, readErrorBody = false }) {
-  return async function complete({ messages, temperature, maxTokens, signal }) {
-    signal?.throwIfAborted();
-    const timeout = AbortSignal.timeout(timeoutMs);
-    const requestSignal = signal ? AbortSignal.any([signal, timeout]) : timeout;
-    let response;
-    let json;
-    try {
-      response = await fetchImpl(endpoint, {
-        method: "POST",
-        credentials: "include",
-        redirect: "error",
-        cache: "no-store",
-        headers: { Accept: "application/json", "Content-Type": "application/json", ...headers },
-        body: JSON.stringify({
-          model: XHS_AUTO_MODEL, messages, temperature, max_tokens: maxTokens, stream: false,
-          thinking: { type: "disabled" },
-        }),
-        signal: requestSignal,
-      });
-      if (response.ok) json = await response.json();
-      else if (readErrorBody && ![401, 403].includes(response.status)) {
-        try {
-          json = await response.json();
-        } catch {
-          // Keep the HTTP status when the gateway error has no JSON envelope.
-        }
-      }
-      requestSignal.throwIfAborted();
-    } catch {
-      signal?.throwIfAborted();
-      if (timeout.aborted) throw new Error("工作流网关模型请求超时。");
-      throw new Error("工作流网关模型请求失败，请检查网络和登录状态。");
-    }
-    const envelopes = [json, json?.data];
-    if ([401, 403].includes(response.status) || envelopes.some(body => String(body?.code) === "-702")) {
-      throw new Error(authError);
-    }
-    if (!response.ok) throw new Error(`工作流网关模型不可用（HTTP ${response.status}）。`);
-    const choice = (json?.choices ?? json?.data?.choices)?.[0];
-    const text = normalizeContent(choice?.message?.content).trim();
-    if (!text || envelopes.some(body => body?.error || body?.ok === false || body?.success === false || Number(body?.code) < 0) ||
-        ["length", "max_tokens", "content_filter"].includes(choice.finish_reason)) {
-      throw new Error("工作流网关模型未返回完整的分析结果。");
-    }
-    return text;
-  };
 }
