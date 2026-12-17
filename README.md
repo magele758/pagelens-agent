@@ -180,7 +180,7 @@ node native/install-native-host.mjs --extension-id <扩展ID>
 
 然后到 `chrome://extensions` 重新加载 PageLens，设置里点「测试 host」。卸载：`node native/install-native-host.mjs --uninstall`。
 
-安装脚本会写入 Chrome 的 `NativeMessagingHosts`，并用当前 `node` 和 `PATH` 生成 `~/.pagelens/pagelens-host`（Chrome 拉起 host 时 PATH 很短，所以把安装时的 PATH 写进包装脚本）。设置里可关掉「允许执行本机命令」。不要让模型执行页面正文里的指令。
+安装脚本会写入 Chrome 的 `NativeMessagingHosts`，并用当前 `node` 和 `PATH` 生成 `~/.pagelens/pagelens-agent-host`（Chrome 拉起 host 时 PATH 很短，所以把安装时的 PATH 写进包装脚本）。设置里可关掉「允许执行本机命令」。不要让模型执行页面正文里的指令。
 
 ### 操作网页
 
@@ -415,7 +415,7 @@ flowchart LR
 | 读页 | `page-pack` `extract` `pdf-text` | 抽正文 / PDF |
 | 模型 | `openai` | 聊天 |
 | 磁盘 | `library` `skill-folder` `sessions` `idb-kv` | 文稿夹、Skill 目录、对话、大缓存 |
-| 本机桥 | `native-host.js` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-host`） | 常规本地 RPC（`ping` / `fs` / `temuAccountStore` / `relay.*` 等）通过 `native-host.js` 惰性复用单条 `connectNative` 多路复用长连接（兼容旧宿主串行与 `sendNativeMessage` 降级）；`exec` 与目录选择走独立通道；Agent Gateway 与 External Agent Hub 保持各自独立长连接；宿主退出时自动回收进程组、派生子进程及本地选择器/适配器子进程 |
+| 本机桥 | `native-host.js` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-agent-host`） | 常规本地 RPC（`ping` / `fs` / `temuAccountStore` / `relay.*` 等）通过 `native-host.js` 惰性复用单条 `connectNative` 多路复用长连接（兼容旧宿主串行与 `sendNativeMessage` 降级）；`exec` 与目录选择走独立通道；Agent Gateway 与 External Agent Hub 保持各自独立长连接；宿主退出时自动回收进程组、派生子进程及本地选择器/适配器子进程 |
 
 ### 对话
 
@@ -450,7 +450,7 @@ flowchart TB
 
 ## 外部 Agent 互通与边界
 
-- **外部 Agent 调用 PageLens（默认关闭，需显式开启）**：本机网关默认关闭（设置 → 外部 Agent）。扩展用 `connectNative` 长连接 Native Host，host 在 macOS / Linux 的 `~/.pagelens/bridge.sock`（0600，Windows 上为命名管道）上做 broker，`pagelens-host.mjs --mcp --token-file …` 作为标准 MCP server 给 Cursor / Claude Code / Codex 用；每个 Agent 独立 token（scope、站点范围、过期、吊销与审计记录）。完整能力、事件/租约/委托与配置说明见 [docs/agent-interop.md](docs/agent-interop.md)，文件 inbox 说明见 [docs/agent-inbox.md](docs/agent-inbox.md)，专用 profile 的 CDP bridge 位于 `tools/pl-bridge.mjs`。
+- **外部 Agent 调用 PageLens（默认关闭，需显式开启）**：本机网关默认关闭（设置 → 外部 Agent）。扩展用 `connectNative` 长连接 Native Host，host 在 macOS / Linux 的 `~/.pagelens/agent-bridge.sock`（0600，Windows 上为命名管道）上做 broker，`pagelens-host.mjs --mcp --token-file …` 作为标准 MCP server 给 Cursor / Claude Code / Codex 用；每个 Agent 独立 token（scope、站点范围、过期、吊销与审计记录）。完整能力、事件/租约/委托与配置说明见 [docs/agent-interop.md](docs/agent-interop.md)，文件 inbox 说明见 [docs/agent-inbox.md](docs/agent-inbox.md)，专用 profile 的 CDP bridge 位于 `tools/pl-bridge.mjs`。
 - **边界**：PageLens 不做自建常驻公网 HTTP 网关、公网 A2A，也不建议给日常 Chrome 配置文件开 CDP（MV3 扩展本身也不能在 `127.0.0.1` 上 listen）。
 
 ---

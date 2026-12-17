@@ -24,7 +24,7 @@ export const MANUAL_ACCEPTANCE_SECTIONS = Object.freeze({
   1: '1. Chrome 可选权限弹窗（tabs 与站点访问权限授予、撤销与恢复）',
   2: '2. 原生 chrome.sidePanel 侧栏、工具栏图标与网页右键菜单',
   3: '3. 系统目录 / 文件选择器（Obsidian 文稿目录、Skill 目录及重授权）',
-  4: '4. Native Messaging Host（com.pagelens.host）连接与本机命令权限弹窗',
+  4: '4. Native Messaging Host（com.pagelens.agent.host）连接与本机命令权限弹窗',
   5: '5. 商家官方登录系统弹窗与风控验证码人工介入边界',
 });
 

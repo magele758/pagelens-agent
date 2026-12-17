@@ -324,7 +324,7 @@ test('package.json, MV3 E2E workflow, and native acceptance doc satisfy repo con
     'chrome.sidePanel',
     '#btn-library-pick',
     '#btn-skills-pick',
-    'com.pagelens.host',
+    'com.pagelens.agent.host',
     '用 PageLens 问选区',
     '剪藏到 PageLens 智库',
   ]) {

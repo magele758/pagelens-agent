@@ -98,7 +98,7 @@ flowchart LR
 
 ### 企业 Native Host 的独立交付
 
-现有 `com.pagelens.host` 为 `1.5.0`。开发安装器依赖 checkout 和系统 Node，并把发现的解包 ID 合并进白名单。企业发行候选先验证 Node SEA 对现有 IPC、文件与子进程依赖的兼容性，签名安装包固定浏览器注册位置、宿主路径与企业发行 ID。macOS 使用签名和公证安装包；Windows 与 Linux 在各自首次交付前单独验证注册、安装、卸载和签名信任链。CWS 公共首发无需 Host。 [现有 Host](../native/pagelens-host.mjs) · [开发安装器](../native/install-native-host.mjs) · [Native Messaging 契约](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
+现有 `com.pagelens.agent.host` 为 `1.5.0`。开发安装器依赖 checkout 和系统 Node，并把发现的解包 ID 合并进白名单。企业发行候选先验证 Node SEA 对现有 IPC、文件与子进程依赖的兼容性，签名安装包固定浏览器注册位置、宿主路径与企业发行 ID。macOS 使用签名和公证安装包；Windows 与 Linux 在各自首次交付前单独验证注册、安装、卸载和签名信任链。CWS 公共首发无需 Host。 [现有 Host](../native/pagelens-host.mjs) · [开发安装器](../native/install-native-host.mjs) · [Native Messaging 契约](https://developer.chrome.com/docs/extensions/develop/concepts/native-messaging)
 
 独立宿主握手返回 `version`、`protocol` 和已实现能力。旧宿主缺少的能力在侧栏禁用并给出安装指引，新宿主在兼容窗内继续服务旧扩展。宿主仅处理许可目录和明确授权的本机动作。签名确保发行来源和完整性，策略资产仍在服务端。更新由受管软件中心或经用户确认的独立安装器处理，撤销与卸载清理该渠道的注册、连接令牌和进程状态。发布前演练扩展和宿主任一先升级、进程占用、签名失败、修复重装与用户数据保留。
 
