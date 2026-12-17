@@ -1,7 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { KNOWN_XHS_AI_ERROR_CODES } from "../ai-analyzer.js";
 import {
-  createXhsBotCompletion, createXhsGatewayDefaultCompletion, resolveXhsGatewayModelCandidate,
+  BOT_MODEL_ERROR_CODES,
+  BOT_MODEL_HEADER_TIMEOUT_MS,
+  createXhsBotCompletion,
+  createXhsGatewayDefaultCompletion,
+  resolveXhsGatewayModelCandidate,
   XHS_GATEWAY_MODEL_LABEL,
 } from "../bot-model.js";
 import { loadXhsBotSettings, saveXhsBotSettings } from "../bot-settings.js";
@@ -17,6 +22,90 @@ const keyword = "海外仓怎么选";
 const optedIn = { marketingGoal, keywords: [keyword], useModel: true, autoUploadCrm: true, autoUploadTier: "high" };
 const opts = storage => ({ flowReleaseStatus: status, storage, confirmCrmWrite: async () => true });
 const modelProxyPath = "/api/model-proxy/v1/chat/completions";
+
+const REQUEST_TIMEOUT_THRESHOLD_MS = 20_000;
+
+function installFakeTimers(t) {
+  let clock = Date.now();
+  let nextId = 1;
+  const timers = new Map();
+  const pendingTimeouts = [];
+  const recordedTimeouts = [];
+
+  t.mock.method(Date, "now", () => clock);
+  t.mock.method(globalThis, "setTimeout", (fn, ms = 0, ...args) => {
+    const delay = Math.max(0, Number(ms) || 0);
+    const id = nextId++;
+    const entry = { id, fn, args, ms: delay, canceled: false, fired: false };
+    timers.set(id, entry);
+    if (delay < REQUEST_TIMEOUT_THRESHOLD_MS) {
+      setImmediate(() => {
+        if (entry.canceled || entry.fired) return;
+        entry.fired = true;
+        timers.delete(id);
+        clock += delay;
+        entry.fn(...entry.args);
+      });
+    } else {
+      recordedTimeouts.push(delay);
+      pendingTimeouts.push(entry);
+    }
+    return id;
+  });
+  t.mock.method(globalThis, "clearTimeout", (id) => {
+    const entry = timers.get(id);
+    if (!entry) return;
+    entry.canceled = true;
+    timers.delete(id);
+  });
+  t.after(() => {
+    for (const entry of timers.values()) entry.canceled = true;
+    timers.clear();
+    pendingTimeouts.length = 0;
+  });
+
+  function fireNextRequestTimeout() {
+    while (pendingTimeouts.length) {
+      const entry = pendingTimeouts.shift();
+      if (entry.canceled || entry.fired) continue;
+      entry.fired = true;
+      timers.delete(entry.id);
+      clock += entry.ms;
+      entry.fn(...entry.args);
+      return entry.ms;
+    }
+    return null;
+  }
+
+  return {
+    now: () => clock,
+    recordedTimeouts,
+    fireNextRequestTimeout,
+    activeRequestTimeouts: () => [...timers.values()].filter(entry => entry.ms >= REQUEST_TIMEOUT_THRESHOLD_MS),
+  };
+}
+
+function installBotHarness(t) {
+  const previous = globalThis.chrome;
+  t.after(() => { globalThis.chrome = previous; });
+  globalThis.chrome = { permissions: { contains: async () => true } };
+  return installFakeTimers(t);
+}
+
+function parseUntrustedData(body) {
+  const content = body.messages.at(-1).content;
+  return {
+    content,
+    data: JSON.parse(content.split("<untrusted_xhs_data>\n").pop().split("\n</untrusted_xhs_data>")[0]),
+  };
+}
+
+function assertNoSentinelsInReceipt(receipt, sentinels) {
+  const serialized = JSON.stringify(receipt);
+  for (const token of sentinels) {
+    assert.ok(token && !serialized.includes(token), `receipt must not leak "${token}": ${serialized}`);
+  }
+}
 
 test("default gateway accepts HTTPS or loopback HTTP without credentials, query or fragment", () => {
   for (const baseUrl of [
@@ -77,19 +166,43 @@ test("default gateway prioritizes an allowed flow release and scopes the industr
 });
 
 test("Bot and default gateway use the same request contract with their own timeouts", async t => {
-  const timeout = t.mock.method(AbortSignal, "timeout", () => new AbortController().signal);
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  let currentTimeouts = [];
+  t.mock.method(globalThis, "setTimeout", (_fn, ms) => {
+    const id = nextTimerId++;
+    activeTimers.set(id, ms);
+    currentTimeouts.push(ms);
+    return id;
+  });
+  t.mock.method(globalThis, "clearTimeout", (id) => {
+    activeTimers.delete(id);
+  });
   const messages = [{ role: "user", content: "请分析" }];
   const requests = [];
   const fetchImpl = async (url, init) => {
     requests.push({ url, init });
     return Response.json({ data: { choices: [{ message: { content: " 完成 " } }] } });
   };
-  for (const complete of [
-    createXhsBotCompletion(status, { fetchImpl }),
-    createXhsGatewayDefaultCompletion({ flowReleaseStatus: status }, { fetchImpl }),
-    createXhsGatewayDefaultCompletion({ flowReleaseStatus: status }, { fetchImpl, timeoutMs: 2_000 }),
-  ]) {
+  const cases = [
+    {
+      complete: createXhsBotCompletion(status, { fetchImpl }),
+      expectedTimeouts: [BOT_MODEL_HEADER_TIMEOUT_MS, 45_000],
+    },
+    {
+      complete: createXhsGatewayDefaultCompletion({ flowReleaseStatus: status }, { fetchImpl }),
+      expectedTimeouts: [BOT_MODEL_HEADER_TIMEOUT_MS, 45_000],
+    },
+    {
+      complete: createXhsGatewayDefaultCompletion({ flowReleaseStatus: status }, { fetchImpl, timeoutMs: 2_000 }),
+      expectedTimeouts: [2_000, 2_000],
+    },
+  ];
+  for (const { complete, expectedTimeouts } of cases) {
+    currentTimeouts = [];
     assert.equal(await complete({ messages, temperature: 0.2, maxTokens: 123 }), "完成");
+    assert.deepEqual(currentTimeouts, expectedTimeouts);
+    assert.equal(activeTimers.size, 0);
   }
   assert.equal(requests.length, 3);
   for (const { url, init } of requests) {
@@ -99,13 +212,13 @@ test("Bot and default gateway use the same request contract with their own timeo
     assert.equal(init.redirect, "error");
     assert.equal(init.cache, "no-store");
     assert.deepEqual(init.headers, {
-      Accept: "application/json", "Content-Type": "application/json", "x-industry-code": "6",
+      Accept: "text/event-stream, application/json", "Content-Type": "application/json", "x-industry-code": "6",
     });
     assert.deepEqual(JSON.parse(init.body), {
-      model: "auto", messages, temperature: 0.2, max_tokens: 123, stream: false, thinking: { type: "disabled" },
+      model: "auto", messages, temperature: 0.2, max_tokens: 123, stream: true, thinking: { type: "disabled" },
     });
   }
-  assert.deepEqual(timeout.mock.calls.map(call => call.arguments[0]), [25_000, 45_000, 2_000]);
+  assert.equal(activeTimers.size, 0);
 });
 
 test("gateway authentication failures retain Bot wording and give the default model login guidance", async () => {
@@ -144,6 +257,64 @@ test("Bot model still rejects unsupported gateways and mismatched account editio
   }
 });
 
+test("default gateway classifies a stalled HTTP 429 error body as model_http_4xx instead of model_timeout", async t => {
+  const realSetTimeout = globalThis.setTimeout;
+  const realClearTimeout = globalThis.clearTimeout;
+  const activeTimers = new Set();
+  t.mock.method(globalThis, "setTimeout", (fn, ms, ...args) => {
+    let handle;
+    handle = realSetTimeout(() => {
+      activeTimers.delete(handle);
+      fn(...args);
+    }, ms);
+    activeTimers.add(handle);
+    return handle;
+  });
+  t.mock.method(globalThis, "clearTimeout", (handle) => {
+    activeTimers.delete(handle);
+    return realClearTimeout(handle);
+  });
+  t.after(() => {
+    for (const handle of activeTimers) realClearTimeout(handle);
+    activeTimers.clear();
+  });
+
+  let calls = 0;
+  let cancelled = false;
+  const fetchImpl = async () => {
+    calls += 1;
+    return {
+      ok: false,
+      status: 429,
+      headers: new Headers({ "content-type": "application/json" }),
+      body: {
+        cancel: async () => {
+          cancelled = true;
+        },
+      },
+      json: () => new Promise(() => {}),
+      text: () => new Promise(() => {}),
+    };
+  };
+
+  const complete = createXhsGatewayDefaultCompletion(
+    { flowReleaseStatus: status },
+    { fetchImpl, timeoutMs: 20 },
+  );
+  await assert.rejects(
+    complete({ messages: [{ role: "user", content: "请分析" }], maxTokens: 123 }),
+    (error) => {
+      assert.equal(error?.code, BOT_MODEL_ERROR_CODES.HTTP_4XX);
+      assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.TIMEOUT);
+      assert.match(error?.message || "", /HTTP 429/);
+      return true;
+    },
+  );
+  assert.equal(calls, 1);
+  assert.equal(cancelled, true);
+  assert.equal(activeTimers.size, 0);
+});
+
 test("Bot consent never carries across account, site, device, industry or slot and cannot be asserted in params", async () => {
   const storage = new Map();
   await assert.rejects(saveXhsBotSettings(status, { autoUploadCrm: true }, storage), /获客目标/);
@@ -177,12 +348,7 @@ test("Bot consent never carries across account, site, device, industry or slot a
 });
 
 test("direct Bot uses its scoped goal and model, persists the keyword and sends only qualifying profiles to the verified CRM", async t => {
-  const previous = globalThis.chrome;
-  t.after(() => { globalThis.chrome = previous; });
-  globalThis.chrome = { permissions: { contains: async () => true } };
-  let clock = Date.now();
-  t.mock.method(Date, "now", () => clock);
-  t.mock.method(globalThis, "setTimeout", (fn, ms) => { clock += ms; queueMicrotask(fn); });
+  const timers = installBotHarness(t);
   const storage = new Map();
   await saveXhsBotSettings(status, { ...optedIn, keywords: [] }, storage);
   const note = { noteId: "note001", title: "海外仓怎么选", likes: 400, comments: 8, commentsKnown: true,
@@ -218,9 +384,8 @@ test("direct Bot uses its scoped goal and model, persists the keyword and sends 
         uploads.push(body);
         return Response.json({ ok: true, data: { created: 1, updated: 0, items: [{ index: 0, action: "created", leadId: "crm1" }] } });
       }
-      const content = body.messages.at(-1).content;
+      const { content, data } = parseUntrustedData(body);
       models.push(content);
-      const data = JSON.parse(content.split("<untrusted_xhs_data>\n").pop().split("\n</untrusted_xhs_data>")[0]);
       const json = data.hotTopics ? { keywords: [{ keyword }] }
         : data.cards ? { decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 99 }] }
         : { leads: data.leads.map(lead => ({ leadKey: lead.leadKey, qualified: lead.role !== "author",
@@ -230,6 +395,9 @@ test("direct Bot uses its scoped goal and model, persists the keyword and sends 
   });
   const result = await simulate();
   assert.equal(result.aiStatus, "ok", JSON.stringify(result));
+  assert.equal(result.aiAnalyzedLeads, 3);
+  assert.equal(result.aiErrorCode, null);
+  assert.equal(result.aiWarning, null);
   assert.equal(result.keywordSource, "suggested");
   assert.equal(result.crmUpload?.created, 1, JSON.stringify(result));
   assert.equal(approved, 1);
@@ -243,8 +411,611 @@ test("direct Bot uses its scoped goal and model, persists the keyword and sends 
   assert.deepEqual((await loadLastXhsReport(storage)).keywords, [keyword]);
   assert.equal((await loadLastXhsReport(storage)).marketingGoal, marketingGoal);
   assert.doesNotMatch(JSON.stringify(result), /海外仓|buyer1|卖家|crm1/);
+  assert.equal(timers.activeRequestTimeouts().length, 0);
   authorized = false;
   const denied = await simulate();
   assert.equal(denied.crmUpload.code, "identity_mismatch");
   assert.equal(uploads.length, 1);
+  assert.equal(timers.activeRequestTimeouts().length, 0);
+});
+
+test("Bot E2E regression batches 3 notes / 23 leads across multiple model calls and uploads only tier-matching leads without PII", async t => {
+  const timers = installBotHarness(t);
+  const storage = new Map();
+  const batchKeyword = "北美海外仓报价K3";
+  await saveXhsBotSettings(status, {
+    ...optedIn,
+    keywords: [batchKeyword],
+    autoUploadTier: "high_medium",
+  }, storage);
+
+  const noteSpecs = [
+    { noteId: "note101", title: "海外仓选型笔记T1：北美海外仓报价K3对比", authorId: "u_author_1", authorName: "跨境作者昵称1", likes: 520, commentCount: 9 },
+    { noteId: "note102", title: "海外仓选型笔记T2：北美海外仓报价K3避坑", authorId: "u_author_2", authorName: "跨境作者昵称2", likes: 480, commentCount: 6 },
+    { noteId: "note103", title: "海外仓选型笔记T3：北美海外仓报价K3实测", authorId: "u_author_3", authorName: "跨境作者昵称3", likes: 430, commentCount: 5 },
+  ];
+  const notes = noteSpecs.map(spec => ({
+    noteId: spec.noteId,
+    title: spec.title,
+    content: `${spec.title} 详细费用拆解`,
+    likes: spec.likes,
+    comments: spec.commentCount,
+    commentsKnown: true,
+    url: `https://www.xiaohongshu.com/explore/${spec.noteId}`,
+    authorId: spec.authorId,
+    authorName: spec.authorName,
+  }));
+  const commentsByNote = new Map(noteSpecs.map((spec, noteIdx) => [
+    spec.noteId,
+    Array.from({ length: spec.commentCount }, (_, idx) => ({
+      userId: `u_n${noteIdx + 1}_c${idx + 1}`,
+      nickname: `跨境卖家昵称${noteIdx + 1}_${idx + 1}`,
+      text: `询盘评论内容${noteIdx + 1}_${idx + 1} 需要海外仓报价吗？`,
+    })),
+  ]));
+  const noteById = new Map(notes.map(note => [note.noteId, note]));
+
+  // 3 authors + (9 + 6 + 5) commenters = 23 unique leads.
+  const highQualified = new Set(["u_n1_c1", "u_n2_c1", "u_n3_c1"]);
+  const mediumQualified = new Set(["u_n1_c2", "u_n2_c2", "u_n3_c2"]);
+  const disqualifiedHigh = new Set(["u_author_1", "u_n1_c3"]);
+  const watchQualified = new Set(["u_n1_c4", "u_n1_c5", "u_n2_c3", "u_n2_c4", "u_n3_c3"]);
+  const expectedUploadedIds = [...highQualified, ...mediumQualified].sort();
+
+  const analysisCalls = [];
+  const uploads = [];
+  const crmLeadIds = [];
+  let tab;
+
+  const result = await runXhsRemoteTask({
+    maxNotes: 3,
+    minComments: 3,
+    maxComments: 20,
+    maxScrollRounds: 0,
+  }, {
+    ...opts(storage),
+    tabs: {
+      async create(options) { tab = { ...options, id: 33, status: "complete" }; return tab; },
+      async get() { return tab; },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes, loggedIn: true } }];
+        const detailNote = noteById.get(arg.expectedNoteId);
+        return [{
+          result: {
+            note: detailNote,
+            modalOpen: arg.action !== "close-note",
+            comments: commentsByNote.get(arg.expectedNoteId) || [],
+          },
+        }];
+      },
+    },
+    async fetchImpl(url, init) {
+      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const body = JSON.parse(init.body);
+      if (url.endsWith("/api/crm/leads/import")) {
+        uploads.push(body);
+        const items = body.leads.map((lead, index) => {
+          const leadId = `crm_batch_secret_${index + 1}`;
+          crmLeadIds.push(leadId);
+          return { index, action: "created", userId: lead.userId, leadId };
+        });
+        return Response.json({ ok: true, data: { created: items.length, updated: 0, items } });
+      }
+      const { data } = parseUntrustedData(body);
+      if (data.cards) {
+        return Response.json({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                decisions: data.cards.map((card, index) => ({
+                  noteId: card.noteId,
+                  shouldOpen: true,
+                  relevanceScore: 98 - index,
+                })),
+              }),
+            },
+          }],
+        });
+      }
+      analysisCalls.push({ leadCount: data.leads.length, maxTokens: body.max_tokens, leadKeys: data.leads.map(l => l.leadKey) });
+      const leads = data.leads.map(lead => {
+        if (highQualified.has(lead.leadKey)) {
+          return { leadKey: lead.leadKey, qualified: true, tier: "high", fitScore: 92, matchReason: "明确海外仓选型需求" };
+        }
+        if (mediumQualified.has(lead.leadKey)) {
+          return { leadKey: lead.leadKey, qualified: true, tier: "medium", fitScore: 76, matchReason: "有跨境仓储痛点" };
+        }
+        if (disqualifiedHigh.has(lead.leadKey)) {
+          return { leadKey: lead.leadKey, qualified: false, tier: "high", fitScore: 80, matchReason: "非目标买家" };
+        }
+        if (watchQualified.has(lead.leadKey)) {
+          return { leadKey: lead.leadKey, qualified: true, tier: "watch", fitScore: 50, matchReason: "信息不足暂观察" };
+        }
+        return { leadKey: lead.leadKey, qualified: false, tier: "irrelevant", fitScore: 15, matchReason: "无关讨论" };
+      });
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ leads }) } }] });
+    },
+  });
+
+  assert.ok(analysisCalls.length >= 3, `expected >= 3 analysis calls, got ${analysisCalls.length}`);
+  assert.ok(analysisCalls.every(call => call.leadCount > 0 && call.leadCount <= 8), JSON.stringify(analysisCalls));
+  assert.ok(analysisCalls.every(call => call.maxTokens >= 2048), JSON.stringify(analysisCalls));
+  assert.equal(new Set(analysisCalls.flatMap(call => call.leadKeys)).size, 23);
+
+  assert.equal(result.detailedNotes, 3);
+  assert.equal(result.leadsCount, 23);
+  assert.equal(result.highIntent, 3);
+  assert.equal(result.mediumIntent, 3);
+  assert.equal(result.aiStatus, "ok", JSON.stringify(result));
+  assert.equal(result.aiAnalyzedLeads, 23);
+  assert.equal(result.aiErrorCode, null);
+  assert.equal(result.aiWarning, null);
+
+  assert.equal(uploads.length, 1);
+  assert.deepEqual(uploads[0].leads.map(lead => lead.userId).sort(), expectedUploadedIds);
+  assert.equal(result.crmUpload?.ok, true, JSON.stringify(result.crmUpload));
+  assert.equal(result.crmUpload?.created, expectedUploadedIds.length);
+  assert.equal(timers.activeRequestTimeouts().length, 0);
+
+  const piiSentinels = [
+    batchKeyword,
+    ...notes.map(n => n.title),
+    ...notes.map(n => n.authorId),
+    ...notes.map(n => n.authorName),
+    ...[...commentsByNote.values()].flat().flatMap(c => [c.userId, c.nickname, c.text]),
+    ...crmLeadIds,
+  ];
+  assertNoSentinelsInReceipt(result, piiSentinels);
+});
+
+function createDegradedFixture() {
+  const sentinels = {
+    keyword: "私密关键词K9",
+    noteTitle: "绝密笔记标题T9",
+    authorId: "secret_author_999",
+    authorName: "机密作者昵称A9",
+    userId: "secret_uid_999",
+    nickname: "机密用户昵称N9",
+    comment: "机密评论详情C9 需要海外仓，求推荐报价？ sk_live_secret_token_999 eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSig",
+    apiToken: "sk_live_secret_token_999",
+    jwt: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.secretSig",
+  };
+  const note = {
+    noteId: "note999",
+    title: sentinels.noteTitle,
+    content: `${sentinels.keyword} 选型需求分享`,
+    likes: 450,
+    comments: 8,
+    commentsKnown: true,
+    url: "https://www.xiaohongshu.com/explore/note999",
+    authorId: sentinels.authorId,
+    authorName: sentinels.authorName,
+  };
+  const comments = [
+    { userId: sentinels.userId, nickname: sentinels.nickname, text: sentinels.comment },
+    { userId: "secret_uid_998", nickname: "机密用户昵称N8", text: "需要海外仓，请问怎么收费？" },
+  ];
+  const leakChecks = [
+    sentinels.keyword,
+    sentinels.noteTitle,
+    sentinels.authorId,
+    sentinels.authorName,
+    sentinels.userId,
+    sentinels.nickname,
+    "机密评论详情C9",
+    sentinels.apiToken,
+    sentinels.jwt,
+    "secret_uid_998",
+    "机密用户昵称N8",
+  ];
+  return { sentinels, note, comments, leakChecks };
+}
+
+test("degraded diagnostics on model_timeout report closed code/warning, skip CRM upload, and leak zero PII", async t => {
+  const timers = installBotHarness(t);
+  const { sentinels, note, comments, leakChecks } = createDegradedFixture();
+  const storage = new Map();
+  await saveXhsBotSettings(status, {
+    ...optedIn,
+    keywords: [sentinels.keyword],
+    autoUploadTier: "high_medium",
+  }, storage);
+
+  const crmImports = [];
+  const firedAnalysisTimeouts = [];
+  let tab;
+
+  const result = await runXhsRemoteTask({
+    maxNotes: 1,
+    minComments: 3,
+    maxScrollRounds: 0,
+  }, {
+    ...opts(storage),
+    tabs: {
+      async create(options) { tab = { ...options, id: 44, status: "complete" }; return tab; },
+      async get() { return tab; },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+        return [{ result: { note, modalOpen: arg.action !== "close-note", comments } }];
+      },
+    },
+    async fetchImpl(url, init) {
+      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      if (url.endsWith("/api/crm/leads/import")) {
+        crmImports.push(JSON.parse(init.body));
+        throw new Error("CRM import must not be called when AI analysis degrades");
+      }
+      const body = JSON.parse(init.body);
+      const { data } = parseUntrustedData(body);
+      if (data.cards) {
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }) } }],
+        });
+      }
+      return new Promise((_resolve, reject) => {
+        const onAbort = () => reject(Object.assign(
+          new Error(`Upstream timeout ${sentinels.keyword} ${sentinels.nickname} ${sentinels.apiToken} ${sentinels.jwt}`),
+          { name: "AbortError" },
+        ));
+        if (init.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init.signal?.addEventListener("abort", onAbort, { once: true });
+        queueMicrotask(() => {
+          const ms = timers.fireNextRequestTimeout();
+          firedAnalysisTimeouts.push(ms);
+          if (ms == null) reject(new Error("expected pending bot-model timeout timer"));
+        });
+      });
+    },
+  });
+
+  assert.ok(firedAnalysisTimeouts.length >= 1);
+  assert.ok(
+    firedAnalysisTimeouts.every(ms => typeof ms === "number" && ms === BOT_MODEL_HEADER_TIMEOUT_MS && ms <= 25_000 && ms < 30_000),
+    JSON.stringify(firedAnalysisTimeouts),
+  );
+  assert.ok(
+    timers.recordedTimeouts.some(ms => ms === BOT_MODEL_HEADER_TIMEOUT_MS && ms <= 25_000 && ms < 30_000),
+    JSON.stringify(timers.recordedTimeouts),
+  );
+  assert.ok(
+    timers.recordedTimeouts.some(ms => ms >= 45_000),
+    JSON.stringify(timers.recordedTimeouts),
+  );
+  assert.equal(result.detailedNotes, 1);
+  assert.equal(result.leadsCount, 3);
+  assert.ok(result.highIntent >= 1, "rule-scored high-intent leads exist yet strict CRM upload must stay blocked");
+  assert.equal(result.aiStatus, "degraded", JSON.stringify(result));
+  assert.equal(result.aiAnalyzedLeads, 0);
+  assert.equal(result.aiErrorCode, "model_timeout");
+  assert.equal(result.aiWarning, "工作流网关模型请求超时，已保留规则评分，未触发严格 CRM 上传。");
+  assert.equal(result.crmUpload?.ok, false, JSON.stringify(result.crmUpload));
+  assert.equal(result.crmUpload?.code, "no_valuable_leads");
+  assert.equal(crmImports.length, 0);
+  assert.equal(timers.activeRequestTimeouts().length, 0);
+  assertNoSentinelsInReceipt(result, leakChecks);
+});
+
+test("degraded diagnostics on model_truncated report closed code/warning, skip CRM upload, and leak zero PII", async t => {
+  const timers = installBotHarness(t);
+  const { sentinels, note, comments, leakChecks } = createDegradedFixture();
+  const storage = new Map();
+  await saveXhsBotSettings(status, {
+    ...optedIn,
+    keywords: [sentinels.keyword],
+    autoUploadTier: "high_medium",
+  }, storage);
+
+  const crmImports = [];
+  const truncatedCalls = [];
+  let tab;
+
+  const result = await runXhsRemoteTask({
+    maxNotes: 1,
+    minComments: 3,
+    maxScrollRounds: 0,
+  }, {
+    ...opts(storage),
+    tabs: {
+      async create(options) { tab = { ...options, id: 55, status: "complete" }; return tab; },
+      async get() { return tab; },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+        return [{ result: { note, modalOpen: arg.action !== "close-note", comments } }];
+      },
+    },
+    async fetchImpl(url, init) {
+      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      if (url.endsWith("/api/crm/leads/import")) {
+        crmImports.push(JSON.parse(init.body));
+        throw new Error("CRM import must not be called when AI analysis degrades");
+      }
+      const body = JSON.parse(init.body);
+      const { data } = parseUntrustedData(body);
+      if (data.cards) {
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }) } }],
+        });
+      }
+      truncatedCalls.push({ leadCount: data.leads.length, maxTokens: body.max_tokens });
+      return Response.json({
+        choices: [{ finish_reason: "length", message: { content: "{\"leads\":[" } }],
+      });
+    },
+  });
+
+  // Initial batch retries once with expanded tokens, then splits into 2 sub-batches that each retry once.
+  assert.equal(truncatedCalls.length, 6, JSON.stringify(truncatedCalls));
+  assert.ok(truncatedCalls[1].maxTokens > truncatedCalls[0].maxTokens, JSON.stringify(truncatedCalls));
+  assert.equal(result.detailedNotes, 1);
+  assert.equal(result.leadsCount, 3);
+  assert.ok(result.highIntent >= 1, "rule-scored high-intent leads exist yet strict CRM upload must stay blocked");
+  assert.equal(result.aiStatus, "degraded", JSON.stringify(result));
+  assert.equal(result.aiAnalyzedLeads, 0);
+  assert.equal(result.aiErrorCode, "model_truncated");
+  assert.equal(result.aiWarning, "工作流网关模型输出被截断，已保留规则评分。");
+  assert.equal(result.crmUpload?.ok, false, JSON.stringify(result.crmUpload));
+  assert.equal(result.crmUpload?.code, "no_valuable_leads");
+  assert.equal(crmImports.length, 0);
+  assert.equal(timers.activeRequestTimeouts().length, 0);
+  assertNoSentinelsInReceipt(result, leakChecks);
+});
+
+test("degraded diagnostics sanitize injected non-enum model_* error codes carrying PII and skip CRM upload", async t => {
+  const cases = [
+    {
+      name: "transport rejection with injected non-enum model_* error code",
+      expectedCode: "model_network",
+      expectedWarning: "工作流网关模型请求失败，请检查网络和登录状态。",
+      onAnalyze(sentinels) {
+        throw Object.assign(
+          new Error(`upstream failed ${sentinels.nickname} ${sentinels.apiToken}`),
+          { code: `model_secret_nickname_leak_${sentinels.userId}` },
+        );
+      },
+    },
+    {
+      name: "HTTP 200 JSON error envelope with injected non-enum model_* error code",
+      expectedCode: "model_incomplete",
+      expectedWarning: "工作流网关模型未返回完整的分析结果，已保留规则评分。",
+      onAnalyze(sentinels) {
+        return Response.json({
+          error: {
+            code: `model_secret_nickname_leak_${sentinels.nickname}`,
+            message: sentinels.comment,
+          },
+        });
+      },
+    },
+  ];
+
+  for (const [idx, scenario] of cases.entries()) {
+    await t.test(scenario.name, async st => {
+      const timers = installBotHarness(st);
+      const { sentinels, note, comments, leakChecks } = createDegradedFixture();
+      const storage = new Map();
+      await saveXhsBotSettings(status, {
+        ...optedIn,
+        keywords: [sentinels.keyword],
+        autoUploadTier: "high_medium",
+      }, storage);
+
+      const crmImports = [];
+      let analysisCalls = 0;
+      let tab;
+
+      const result = await runXhsRemoteTask({
+        maxNotes: 1,
+        minComments: 3,
+        maxScrollRounds: 0,
+      }, {
+        ...opts(storage),
+        tabs: {
+          async create(options) { tab = { ...options, id: 66 + idx, status: "complete" }; return tab; },
+          async get() { return tab; },
+          async remove() {},
+        },
+        scripting: {
+          async executeScript({ args: [arg] }) {
+            if (arg.action === "click-note") return [{ result: { clicked: true } }];
+            if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+            return [{ result: { note, modalOpen: arg.action !== "close-note", comments } }];
+          },
+        },
+        async fetchImpl(url, init) {
+          if (url.endsWith("/api/identity")) return Response.json(status.identity);
+          if (url.endsWith("/api/crm/leads/import")) {
+            crmImports.push(JSON.parse(init.body));
+            throw new Error("CRM import must not be called when AI analysis degrades");
+          }
+          const body = JSON.parse(init.body);
+          const { data } = parseUntrustedData(body);
+          if (data.cards) {
+            return Response.json({
+              choices: [{ message: { content: JSON.stringify({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }) } }],
+            });
+          }
+          analysisCalls += 1;
+          return scenario.onAnalyze(sentinels);
+        },
+      });
+
+      assert.ok(analysisCalls >= 1);
+      assert.equal(result.detailedNotes, 1);
+      assert.equal(result.leadsCount, 3);
+      assert.ok(result.highIntent >= 1, "rule-scored high-intent leads exist yet strict CRM upload must stay blocked");
+      assert.equal(result.aiStatus, "degraded", JSON.stringify(result));
+      assert.equal(result.aiAnalyzedLeads, 0);
+      assert.ok(KNOWN_XHS_AI_ERROR_CODES.has(result.aiErrorCode), JSON.stringify(result));
+      assert.equal(result.aiErrorCode, scenario.expectedCode);
+      assert.equal(result.aiErrorCode.includes("model_secret_nickname_leak"), false);
+      assert.equal(typeof result.aiWarning, "string");
+      assert.ok(result.aiWarning.length > 0);
+      assert.equal(result.aiWarning, scenario.expectedWarning);
+      assert.equal(result.crmUpload?.ok, false, JSON.stringify(result.crmUpload));
+      assert.equal(result.crmUpload?.code, "no_valuable_leads");
+      assert.equal(crmImports.length, 0);
+      assert.equal(timers.activeRequestTimeouts().length, 0);
+      assertNoSentinelsInReceipt(result, [...leakChecks, "model_secret_nickname_leak"]);
+    });
+  }
+});
+
+test("partial model_timeout runs strict AI-only CRM upload for analyzed half and reports partial timeout warning without PII", async t => {
+  const timers = installBotHarness(t);
+  const { sentinels, note: baseNote, comments, leakChecks } = createDegradedFixture();
+  // Ensure the author ranks above the second high-intent commenter so splitBatchInHalf
+  // puts [author, first commenter] in half 1 and the high-intent second commenter in half 2.
+  const note = {
+    ...baseNote,
+    content: `${sentinels.keyword} 需要海外仓，求推荐报价，怎么选多少钱？`,
+  };
+  const storage = new Map();
+  await saveXhsBotSettings(status, {
+    ...optedIn,
+    keywords: [sentinels.keyword],
+    autoUploadTier: "high_medium",
+  }, storage);
+
+  const crmImports = [];
+  const firedAnalysisTimeouts = [];
+  const analysisCalls = [];
+  let qualifiedLeadKey = null;
+  let half1LeadKeys = [];
+  let half2LeadKeys = [];
+  let tab;
+
+  const stallWithTimeout = (signal) => new Promise((_resolve, reject) => {
+    const onAbort = () => reject(Object.assign(
+      new Error(`Upstream timeout ${sentinels.keyword} ${sentinels.nickname} ${sentinels.apiToken} ${sentinels.jwt}`),
+      { name: "AbortError" },
+    ));
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener("abort", onAbort, { once: true });
+    queueMicrotask(() => {
+      const ms = timers.fireNextRequestTimeout();
+      firedAnalysisTimeouts.push(ms);
+      if (ms == null) reject(new Error("expected pending bot-model timeout timer"));
+    });
+  });
+
+  const result = await runXhsRemoteTask({
+    maxNotes: 1,
+    minComments: 3,
+    maxScrollRounds: 0,
+  }, {
+    ...opts(storage),
+    tabs: {
+      async create(options) { tab = { ...options, id: 77, status: "complete" }; return tab; },
+      async get() { return tab; },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+        return [{ result: { note, modalOpen: arg.action !== "close-note", comments } }];
+      },
+    },
+    async fetchImpl(url, init) {
+      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const body = JSON.parse(init.body);
+      if (url.endsWith("/api/crm/leads/import")) {
+        crmImports.push(body);
+        const items = body.leads.map((lead, index) => ({
+          index,
+          action: "created",
+          userId: lead.userId,
+          leadId: `crm_partial_secret_${index + 1}`,
+        }));
+        return Response.json({ ok: true, data: { created: items.length, updated: 0, items } });
+      }
+      const { data } = parseUntrustedData(body);
+      if (data.cards) {
+        return Response.json({
+          choices: [{ message: { content: JSON.stringify({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }) } }],
+        });
+      }
+      const callIndex = analysisCalls.length + 1;
+      analysisCalls.push(data.leads.map(lead => ({ leadKey: lead.leadKey, role: lead.role })));
+      if (callIndex === 1) {
+        return stallWithTimeout(init.signal);
+      }
+      if (callIndex === 2) {
+        const commenter = data.leads.find(lead => lead.role === "commenter");
+        assert.ok(commenter, `expected a commenter in half 1: ${JSON.stringify(data.leads)}`);
+        qualifiedLeadKey = commenter.leadKey;
+        half1LeadKeys = data.leads.map(lead => lead.leadKey);
+        const leads = data.leads.map(lead => (
+          lead.leadKey === qualifiedLeadKey
+            ? { leadKey: lead.leadKey, qualified: true, tier: "high", fitScore: 92, matchReason: "明确海外仓选型需求" }
+            : { leadKey: lead.leadKey, qualified: false, tier: "irrelevant", fitScore: 10, matchReason: "非目标买家" }
+        ));
+        return Response.json({ choices: [{ message: { content: JSON.stringify({ leads }) } }] });
+      }
+      half2LeadKeys = data.leads.map(lead => lead.leadKey);
+      return stallWithTimeout(init.signal);
+    },
+  });
+
+  assert.equal(analysisCalls.length, 3, JSON.stringify(analysisCalls));
+  assert.equal(analysisCalls[0].length, 3);
+  assert.equal(half1LeadKeys.length, 2);
+  assert.equal(half2LeadKeys.length, 1);
+  assert.ok(qualifiedLeadKey && half1LeadKeys.includes(qualifiedLeadKey));
+  assert.ok(!half2LeadKeys.includes(qualifiedLeadKey));
+
+  const savedReport = await loadLastXhsReport(storage);
+  const timedOutLead = savedReport?.leads?.find(lead => lead.userId === half2LeadKeys[0]);
+  assert.ok(timedOutLead, "expected timed-out half 2 lead in saved report");
+  assert.equal(timedOutLead.tier, "high", "timed-out half 2 lead must retain high rule-scored tier");
+  assert.notEqual(timedOutLead.aiAnalyzed, true, "timed-out half 2 lead must remain unanalyzed");
+
+  assert.equal(crmImports.length, 1);
+  assert.deepEqual(crmImports[0].leads.map(lead => lead.userId), [qualifiedLeadKey]);
+  assert.equal(result.crmUpload?.ok, true, JSON.stringify(result.crmUpload));
+  assert.equal(result.crmUpload?.created, 1);
+
+  assert.equal(result.detailedNotes, 1);
+  assert.equal(result.leadsCount, 3);
+  assert.equal(result.highIntent, 2, "expected 1 AI-qualified high lead plus 1 unanalyzed rule-scored high lead");
+  assert.equal(result.aiStatus, "degraded", JSON.stringify(result));
+  assert.ok(result.aiAnalyzedLeads > 0 && result.aiAnalyzedLeads < result.leadsCount, JSON.stringify(result));
+  assert.equal(result.aiAnalyzedLeads, 2);
+  assert.equal(result.aiErrorCode, "model_timeout");
+  assert.equal(result.aiWarning, "部分批次模型请求超时，未分析线索保留规则评分，已仅上传通过 AI 审核的线索。");
+  assert.equal(result.aiWarning.includes("未触发严格 CRM 上传"), false);
+
+  assert.equal(firedAnalysisTimeouts.length, 2, JSON.stringify(firedAnalysisTimeouts));
+  assert.ok(
+    firedAnalysisTimeouts.every(ms => typeof ms === "number" && ms === BOT_MODEL_HEADER_TIMEOUT_MS && ms <= 25_000 && ms < 30_000),
+    JSON.stringify(firedAnalysisTimeouts),
+  );
+  assert.ok(
+    timers.recordedTimeouts.some(ms => ms === BOT_MODEL_HEADER_TIMEOUT_MS && ms <= 25_000 && ms < 30_000),
+    JSON.stringify(timers.recordedTimeouts),
+  );
+  assert.ok(
+    timers.recordedTimeouts.some(ms => ms >= 45_000),
+    JSON.stringify(timers.recordedTimeouts),
+  );
+  assert.equal(timers.activeRequestTimeouts().length, 0);
+  assertNoSentinelsInReceipt(result, [...leakChecks, "crm_partial_secret_1"]);
 });
