@@ -46,6 +46,7 @@ import {
 
 const activeExecChildren = new Set();
 const stubbornPids = new Map();
+let activePickerRequests = 0;
 // Timeout snapshots the group before SIGTERM. The shell can fork a replacement
 // in that handler and exit, which drops it from activeExecChildren. The leader
 // pid stays here so a later close can still see pgrep -g.
@@ -1612,8 +1613,17 @@ export function writeClipboardScript(script) {
   throw new Error("clipboard script path collided");
 }
 
+async function pickTrackedProductDirectory() {
+  activePickerRequests += 1;
+  try {
+    return await pickProductDirectory();
+  } finally {
+    activePickerRequests -= 1;
+  }
+}
+
 export async function handleRequest(req, opts = {}) {
-  const { pickDirectory = pickProductDirectory, hubRegistry } = opts;
+  const { pickDirectory = pickTrackedProductDirectory, hubRegistry } = opts;
   const op = String(req?.op || "").trim();
   if (op === "hub") {
     const registry = hubRegistry || getDefaultHubRegistry();
@@ -2202,6 +2212,7 @@ export function createHostMessageHandler({
   makeBroker = createBroker,
   log = () => {},
   hubRegistry,
+  makeHubRegistry = createHubRegistry,
   payloadStore,
   binResolver,
   tasksDir,
@@ -2219,7 +2230,7 @@ export function createHostMessageHandler({
     if (!registryInstance) {
       const store = payloadStore || createPayloadStore();
       const resolver = binResolver || createBinResolver();
-      registryInstance = createHubRegistry({ payloadStore: store, binResolver: resolver, tasksDir });
+      registryInstance = makeHubRegistry({ payloadStore: store, binResolver: resolver, tasksDir });
     }
     return registryInstance;
   }
@@ -2258,6 +2269,7 @@ export function createHostMessageHandler({
   const draft = draftPort(safeWrite);
   let closed = false;
   let closing;
+  let reaping;
   let pendingRead;
   let inspecting = false;
 
@@ -2274,9 +2286,21 @@ export function createHostMessageHandler({
     return starting;
   }
 
+  function reapChildren() {
+    if (reaping) return reaping;
+    execEpoch += 1;
+    const exec = waitForExecSetup().then(() => reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS }));
+    const picker = reapPickerProcesses({ graceMs: SHUTDOWN_GRACE_MS });
+    reaping = Promise.allSettled([exec, picker]).then((results) => {
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure) throw failure.reason;
+    });
+    return reaping;
+  }
+
   return {
     async onMessage(msg) {
-      if (closed) return;
+      if (closed || reaping) return;
       if (msg?.type === "rpc.call") {
         if (typeof msg.callId !== "string" || !msg.callId || !msg.payload || typeof msg.payload !== "object") {
           safeWrite({ type: "rpc.result", callId: msg.callId ?? null, ok: false, error: "Invalid rpc.call frame" });
@@ -2464,15 +2488,16 @@ export function createHostMessageHandler({
     close() {
       if (closing) return closing;
       closed = true;
-      execEpoch += 1;
-      const exec = waitForExecSetup().then(() => reapExecProcesses({ graceMs: SHUTDOWN_GRACE_MS }));
-      const picker = reapPickerProcesses({ graceMs: SHUTDOWN_GRACE_MS });
-      closing = Promise.allSettled([exec, picker, closeTransports()]).then((results) => {
+      closing = Promise.allSettled([reapChildren(), closeTransports()]).then((results) => {
         const failure = results.find((result) => result.status === "rejected");
         if (failure) throw failure.reason;
       });
       return closing;
     },
+    reapChildren,
+    hasActiveChildren: () => Boolean(
+      execSetup || activeExecChildren.size || liveGroups.size || stubbornPids.size || activePickerRequests,
+    ),
     isBroker: () => Boolean(broker),
     isHubAttached: () => attachedProfiles.size > 0,
   };
@@ -2503,6 +2528,7 @@ export function attachStdio(
   {
     log = (m) => process.stderr.write(`[pagelens-host] ${m}\n`),
     hubRegistry,
+    makeHubRegistry,
     payloadStore,
     binResolver,
     tasksDir,
@@ -2510,17 +2536,21 @@ export function attachStdio(
     exit = (code) => process.exit(code),
   } = {},
 ) {
-  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, payloadStore, binResolver, tasksDir, callerExtensionId });
+  const host = createHostMessageHandler({ write: stdoutWrite, log, hubRegistry, makeHubRegistry, payloadStore, binResolver, tasksDir, callerExtensionId });
   let buf = Buffer.alloc(0);
   let finishing = false;
+  let stopWaitingForReplies;
   const inFlight = new Set();
-  const finish = (code) => {
-    if (finishing) return;
+  const finish = (code, { pipeBroken = false } = {}) => {
+    if (finishing) {
+      if (pipeBroken) stopWaitingForReplies?.();
+      return;
+    }
     finishing = true;
-    // Chrome force-kills the host about 2s after the port closes, so child
-    // cleanup starts immediately. Calls already read from stdin still get to
-    // write their reply; a hung one cannot hold the process open past that window.
-    log("stdio shutdown");
+    const replyWaitMs = pipeBroken || host.hasActiveChildren() ? 1500 : 3500;
+    // Reap immediately inside Chrome's kill window. Keep the registry and
+    // transports alive so requests already read from stdin can finish.
+    host.reapChildren().catch(() => {});
     let replyTimeout;
     const replies = Promise.race([
       (async () => {
@@ -2529,15 +2559,21 @@ export function attachStdio(
         // until that frame is in the kernel before exiting.
         await Promise.allSettled([...stdoutFlushes]);
       })(),
-      new Promise((resolve) => { replyTimeout = setTimeout(resolve, 1500); }),
-    ]).finally(() => clearTimeout(replyTimeout));
-    const closed = host.close().catch(() => {});
-    Promise.all([replies, closed]).then(() => exit(code));
+      new Promise((resolve) => {
+        stopWaitingForReplies = resolve;
+        replyTimeout = setTimeout(resolve, replyWaitMs);
+      }),
+    ]).finally(() => {
+      clearTimeout(replyTimeout);
+      stopWaitingForReplies = undefined;
+    });
+    log("stdio shutdown");
+    replies.then(() => host.close().catch(() => {})).then(() => exit(code));
   };
   if (stdoutWrite === writeReply) {
     process.stdout.on("error", (err) => {
       if (brokenPipe(err)) {
-        finish(0);
+        finish(0, { pipeBroken: true });
         return;
       }
       try { process.stderr.write(`[pagelens-host] stdout: ${err?.stack || err}\n`); } catch { /* stderr may be gone too */ }

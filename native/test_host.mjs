@@ -1,3 +1,4 @@
+import { deepStrictEqual } from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -9,6 +10,7 @@ import { performance } from "node:perf_hooks";
 import {
   DEFAULT_TIMEOUT_MS,
   HOST_NAME,
+  HOST_VERSION,
   attachStdio,
   bootstrapRelay,
   createHostMessageHandler,
@@ -99,6 +101,62 @@ async function within(promise, ms, timeoutMessage) {
   assert(exitCode === 0, `delayed hub config.get exit ${exitCode}`);
   assert(written.some((frame) => frame.op === "hub" && frame.ok === true && frame.result?.defaultHub === "opc-os"), "EOF dropped the in-flight hub reply");
   assert(written.some((frame) => frame.callId === "eof-hub" && frame.result?.result?.defaultHub === "opc-os"), "RPC must use the same hub registry");
+}
+
+{
+  const stdin = new PassThrough();
+  const profileMarker = "eof-attach";
+  const config = { defaultHub: "opc-os", repoMappings: [], hubEndpoints: {} };
+  const listed = {
+    defaultHub: config.defaultHub,
+    defaultAvailable: true,
+    fallbackHub: null,
+    fallbackReason: null,
+    hubs: [{ id: config.defaultHub, available: true }],
+  };
+  const written = [];
+  const shutdownEvents = [];
+  const registry = {
+    attachTransport() {},
+    detachTransport() {},
+    async listHubs({ profileMarker: marker }) {
+      assert(marker === profileMarker, "hub.attach must list the requested profile");
+      // Exercise a probe that takes longer than the child-reaping reply budget.
+      await wait(1600);
+      assert(stdin.readableEnded, "the probe must still be running at stdin EOF");
+      return listed;
+    },
+    async call(method, _args, { profileMarker: marker }) {
+      assert(method === "config.get" && marker === profileMarker, "hub.config.get must use the requested profile");
+      return config;
+    },
+    async close() {
+      shutdownEvents.push("registry.close");
+    },
+  };
+  const exited = new Promise((resolve) => {
+    attachStdio(stdin, (frame) => {
+      written.push(frame);
+      if (frame.type === "hub.ready") shutdownEvents.push(frame.type);
+    }, { makeHubRegistry: () => registry, exit: resolve });
+  });
+  stdin.write(encodeMessage({ type: "hub.attach", protocol: 1, profileMarker }));
+  stdin.end(encodeMessage({ op: "hub", method: "config.get", profileMarker }));
+  assert(await within(exited, 4000, "delayed hub.attach host did not exit") === 0, "delayed hub.attach host exit");
+  deepStrictEqual(written.find((frame) => frame.type === "hub.ready"), {
+    type: "hub.ready",
+    protocol: 1,
+    hostVersion: HOST_VERSION,
+    profileMarker,
+    ...listed,
+  }, "EOF must preserve the complete hub.ready frame from the slow probe");
+  deepStrictEqual(written.find((frame) => frame.op === "hub"), {
+    ok: true,
+    op: "hub",
+    method: "config.get",
+    result: config,
+  }, "EOF must preserve the complete config.get reply");
+  deepStrictEqual(shutdownEvents, ["hub.ready", "registry.close"], "close the owned registry after writing hub.ready");
 }
 
 const ping = await handleRequest({ op: "ping" });
