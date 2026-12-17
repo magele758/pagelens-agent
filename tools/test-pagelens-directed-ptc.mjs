@@ -51,9 +51,29 @@ delete env.PAGELENS_MCP;
 delete env.PAGELENS_TOKEN;
 const processes = new Set();
 const responses = [];
+const fsActions = [];
+const fsHostIds = new Set();
+let fsRpcPosts = 0;
+let oneShotFsProcesses = 0;
+let nextHostId = 0;
+
+function rewriteFixtureFsPaths(request) {
+  const copy = { ...request };
+  assert.ok(copy.path || copy.root, "native filesystem operations must stay inside the fixture");
+  for (const key of ["root", "path"]) {
+    if (copy[key] == null) continue;
+    assert.match(copy[key], /^~\/\.pagelens\/agent-(?:inbox|outbox)(?:\/|$)/);
+    const absolute = path.resolve(String(copy[key]).replace("~/.pagelens", fixtureHome));
+    assert.ok(absolute.startsWith(fixtureHome + path.sep), "fixture path traversal");
+    copy[key] = absolute;
+  }
+  return copy;
+}
 
 function connectNative(name) {
   assert.equal(name, HOST_NAME);
+  const hostId = ++nextHostId;
+  let countedFs = false;
   const child = spawn(process.execPath, [hostPath], { env, stdio: ["pipe", "pipe", "pipe"] });
   const messages = new Set();
   const disconnections = new Set();
@@ -89,9 +109,27 @@ function connectNative(name) {
     } catch (error) { fail(error); }
   });
   return {
-    onMessage: { addListener: listener => messages.add(listener) },
-    onDisconnect: { addListener: listener => disconnections.add(listener) },
-    postMessage(message) { child.stdin.write(encodeMessage(message)); },
+    onMessage: {
+      addListener: listener => messages.add(listener),
+      removeListener: listener => messages.delete(listener),
+    },
+    onDisconnect: {
+      addListener: listener => disconnections.add(listener),
+      removeListener: listener => disconnections.delete(listener),
+    },
+    postMessage(message) {
+      let outbound = message;
+      if (message?.type === "rpc.call" && message.payload?.op === "fs") {
+        if (!countedFs) {
+          countedFs = true;
+          fsHostIds.add(hostId);
+        }
+        fsRpcPosts += 1;
+        if (message.payload.action) fsActions.push(message.payload.action);
+        outbound = { ...message, payload: rewriteFixtureFsPaths(message.payload) };
+      }
+      child.stdin.write(encodeMessage(outbound));
+    },
     disconnect() {
       disconnected = true;
       child.stdin.end();
@@ -101,15 +139,8 @@ function connectNative(name) {
 
 function sendNativeMessage(name, message) {
   assert.equal(message.op, "fs");
-  const request = { ...message };
-  assert.ok(request.path || request.root, "native filesystem operations must stay inside the fixture");
-  for (const key of ["root", "path"]) {
-    if (request[key] == null) continue;
-    assert.match(request[key], /^~\/\.pagelens\/agent-(?:inbox|outbox)(?:\/|$)/);
-    const absolute = path.resolve(request[key].replace("~/.pagelens", fixtureHome));
-    assert.ok(absolute.startsWith(fixtureHome + path.sep), "fixture path traversal");
-    request[key] = absolute;
-  }
+  oneShotFsProcesses += 1;
+  const request = rewriteFixtureFsPaths(message);
   return new Promise((resolve, reject) => {
     const port = connectNative(name);
     port.onDisconnect.addListener(() => reject(new Error(globalThis.chrome.runtime.lastError.message)));
@@ -327,11 +358,22 @@ try {
   await Promise.all(ids.map(id => recordJobFinished({ id }, { ok: true }, Date.now())));
   assert.deepEqual((await readActivity()).slice(0, 2).map(entry => entry.id).sort(), ids,
     "a concurrent job and approval must both appear in activity");
+  for (const action of ["readdir", "claimInboxJob", "writeText"]) {
+    assert.ok(fsActions.includes(action), `shared fs RPC missing ${action}: ${fsActions.join(",")}`);
+  }
+  assert.ok(fsRpcPosts > fsHostIds.size, "repeated fs RPC must not spawn a host per call");
+  assert.equal(fsHostIds.size, 1, `fs RPC reused ${fsHostIds.size} pagelens-host processes for ${fsRpcPosts} calls`);
+  assert.equal(oneShotFsProcesses, 0, "fs RPC must stay on the shared connectNative host");
   console.log("Directed inbox, Native Host, and PTC verified the reloaded fixture draft and rejected an altered SKU");
 } finally {
   for (const { dom } of pages.values()) dom.window.close();
-  const cleanup = [...processes];
-  for (const { child } of cleanup) child.kill();
-  await Promise.all(cleanup.map(({ closed }) => closed));
-  await fs.rm(tmp, { recursive: true, force: true });
+  try {
+    const { closeNativeTransport } = await import("../extension/lib/native-host.js");
+    closeNativeTransport("test_cleanup");
+  } finally {
+    const cleanup = [...processes];
+    for (const { child } of cleanup) child.kill();
+    await Promise.all(cleanup.map(({ closed }) => closed));
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
 }
