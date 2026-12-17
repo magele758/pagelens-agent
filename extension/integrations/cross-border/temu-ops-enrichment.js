@@ -718,8 +718,9 @@ export async function enrichTemuShopOperations({
   signal,
   reportProgress,
   uploadOpsData,
+  ordersOnly = false,
 }) {
-  if (!shopName || !uploadOpsData) return null;
+  if (!shopName || (!ordersOnly && !uploadOpsData)) return null;
   const origin = resolveTemuSellerOrigin(sellerUrl);
   if (!await api.permissions.contains({ origins: [origin + '/*'] }).catch(() => false)) return null;
   if (explicitOrderRegion !== undefined && !Object.hasOwn(TEMU_REGION_ORIGINS, explicitOrderRegion))
@@ -778,7 +779,7 @@ export async function enrichTemuShopOperations({
     const verifyRegion = () => verifyOperationsShop(api, tab.id, effectiveOrderOrigin, shopName, signal);
     let homeMetrics = [];
     const homeDeadline = Date.now() + 10_000;
-    while (Date.now() < homeDeadline) {
+    while (!ordersOnly && Date.now() < homeDeadline) {
       signal?.throwIfAborted();
       await wait(900);
       const [homeReply] = await api.scripting.executeScript({
@@ -826,6 +827,12 @@ export async function enrichTemuShopOperations({
     }
     await verifyRegion();
     const { orders, maxOrderMs } = parseOrderTableRows(allOrderRows, watermarkMs);
+    // A read-only relay query must not advance the workbench sync watermark.
+    if (ordersOnly) {
+      signal?.throwIfAborted();
+      if (!orders.length) return { error: '未读取到可核实的订单，请核对订单区域和页面状态。' };
+      return { shopName, orderRegion, orders, pages: pageCount, hasMore: Boolean(orderRaw.hasNext || orders.length >= 1500) };
+    }
     const orderedSkcs = [...new Set([...orders.map(o => o.skcId).filter(Boolean), ...previousOrderedSkcs])].slice(0, 20);
     const orderedSpus = [...new Set([...orders.map(o => o.spuId).filter(Boolean), ...previousOrderedSpus])].slice(0, 20);
 

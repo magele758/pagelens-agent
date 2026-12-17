@@ -1,0 +1,63 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { createCrossBorderRelay } from './relay.js';
+import { createMemoryStorage } from '../../lib/flow-release/cache.js';
+import { createFlowTaskPoller } from '../../lib/flow-release/task-poller.js';
+
+const relayScope = { tenantId: 'tenant', userId: 'operator', edition: 'edition', identify: '0' };
+const shop = { name: 'Store', origin: 'https://seller-mx.tiktok.com', region: 'MX' };
+function harness(overrides = {}) {
+  const crossBorder = createCrossBorderRelay({ confirm: () => ({ approved: false }), ...overrides });
+  const poller = createFlowTaskPoller({
+    storage: createMemoryStorage(), sessionStorage: createMemoryStorage(), crossBorder,
+    packagedDefaults: { enabled: true, baseUrl: 'https://gateway.example' },
+  });
+  const dispatch = (flowId, params = {}, options = {}) => poller.executeDispatchedTask({
+    capabilityKind: 'cross_border', taskId: 'order', flowId, params,
+  }, { relayScope, getRelayScope: () => relayScope, relayBaseUrl: 'https://gateway.example', ...options });
+  return { poller, dispatch };
+}
+
+test('relay advertises distinct seller actions and returns Temu product rows grouped by SKC', async () => {
+  const { poller, dispatch } = harness({ temu(task, context) {
+    assert.equal(task.action, 'temu_inventory');
+    assert.equal(task.params.platform, 'temu');
+    assert.equal(task.approved, false);
+    context.onInventory([{ skcId: '1', title: 'Mug', secret: 'omit' }, { skcId: '1' }, { skcId: '2' }]);
+    return { status: 'completed', data: { complete: true } };
+  } });
+  const caps = poller.listCapabilities().filter(c => c.kind === 'cross_border');
+  assert.equal(caps.find(c => c.id === 'tiktok_publish').sideEffect, 'write');
+  assert.equal(caps.find(c => c.id === 'temu_inventory').sideEffect, 'read');
+  const receipt = await dispatch('temu_inventory', { action: 'list', approved: true, limit: 1 });
+  assert.equal(receipt.status, 'succeeded');
+  assert.equal(receipt.result.data.recordCount, 2);
+  assert.equal(receipt.result.data.nextOffset, 1);
+  assert.equal(receipt.result.data.records[0].title, 'Mug');
+  assert.equal(receipt.result.data.records[0].secret, undefined);
+});
+
+test('TK resolves one shop, verifies operation and keeps pagination and warnings', async () => {
+  const { dispatch } = harness({ tiktok(api, command) {
+    if (command.operation === 'shops') return { shops: [shop] };
+    assert.equal(command.operation, 'products');
+    assert.equal(command.name, shop.name);
+    return { shop, report: { records: [1, 2], warnings: ['partial'] } };
+  } });
+  const receipt = await dispatch('tiktok_products', { operation: 'publish', offset: 1 });
+  assert.equal(receipt.status, 'succeeded');
+  assert.deepEqual(receipt.result.report, { records: [2], recordCount: 2, nextOffset: null, warnings: ['partial'] });
+});
+
+test('fail closed for ambiguous shop, unapproved writes, scope drift and unsupported operations', async () => {
+  let calls = 0;
+  const { dispatch } = harness({ tiktok() { calls++; return { shops: [shop, shop] }; }, temu() { calls++; } });
+  assert.equal((await dispatch('tiktok_orders')).errorCode, 'shop_mismatch');
+  assert.equal((await dispatch('tiktok_publish', { ...shop, approved: true })).errorCode, 'approval_required');
+  assert.equal((await dispatch('temu_pricing_preview', { approved: true })).errorCode, 'approval_required');
+  assert.equal((await dispatch('temu_list', { approved: true })).errorCode, 'approval_required');
+  assert.equal((await dispatch('untrusted')).errorCode, 'unsupported_capability');
+  assert.equal((await dispatch('temu_inventory', {}, { relayScope: null })).errorCode, 'relay_required');
+  assert.equal((await dispatch('temu_inventory', {}, { getRelayScope: () => null })).status, 'failed');
+  assert.equal(calls, 1);
+});

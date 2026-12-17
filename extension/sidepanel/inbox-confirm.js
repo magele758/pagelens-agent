@@ -27,6 +27,11 @@ async function main() {
   const res = await send("pl.inboxConfirm.get").catch(() => null);
   if (!res?.ok) return showGone();
   const s = res.summary || {};
+  if (s.source === "cross_border") {
+    document.querySelector("h1").textContent = "确认跨境助手操作";
+    document.querySelector(".sub").textContent = "来自已连接的浏览器中继。请核对店铺和操作内容。";
+    ACTION_LABELS[s.action] = s.title;
+  }
   $("f-action").textContent = `${ACTION_LABELS[s.action] || s.action}（${s.action}）`;
   $("f-origin").textContent = s.origin || "(未知)";
   $("f-tab").textContent = s.tabTitle || "";

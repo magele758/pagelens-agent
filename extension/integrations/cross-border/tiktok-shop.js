@@ -221,12 +221,12 @@ const taskLabels = {
   'category-template': '读取类目模板', template: '下载商品模板',
 };
 
-export async function manageTiktokShop(api, payload, checkConnection, callerId, scope) {
+export async function manageTiktokShop(api, payload, checkConnection, callerId, scope, signal) {
   const label = taskLabels[payload.operation] || (payload.operation.startsWith('campaign-') ? '处理活动报名' : '操作 TikTok Shop');
-  return withTaskIndicator(api, label, scoped => runShop(scoped, payload, checkConnection, callerId, scope));
+  return withTaskIndicator(api, label, scoped => runShop(scoped, payload, checkConnection, callerId, scope, signal), signal);
 }
 
-async function runShop(api, payload, checkConnection, callerId, scope) {
+async function runShop(api, payload, checkConnection, callerId, scope, signal) {
   const { operation, origin, name, file } = payload;
   const tabs = await api.tabs.query({ url: [...origins].map(url => url + '/*') });
   const candidates = tabs.filter(t => !temporaryTabs.has(t.id) && t.url && !t.incognito && !t.pendingUrl && !isTiktokSellerLoginUrl(t.url) &&
@@ -320,7 +320,7 @@ async function runShop(api, payload, checkConnection, callerId, scope) {
       }
       const current = await api.tabs.get(tab.id);
       if (!accepts(current.url)) return { error: '商家后台页面已发生变化，请重试。' };
-      const report = await readTiktokSellerData({ tab: current, kind, allPages: true, opened: true, background: true, signal: AbortSignal.timeout(135_000) });
+      const report = await readTiktokSellerData({ tab: current, kind, allPages: true, opened: true, background: true, signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(135_000)]) : AbortSignal.timeout(135_000) });
       if (report.shop?.name !== name || report.shop.origin !== origin || (report.shop.region && report.shop.region !== 'MX'))
         return { error: '采集时店铺已切换，已丢弃结果。' };
       const { records, pages, collectedAt, stats, warnings, total, hasMore, emptyMessage, overview } = report;

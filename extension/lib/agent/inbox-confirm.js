@@ -88,6 +88,7 @@ export function installInboxConfirm() {
   });
   chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     if (sender?.id !== chrome.runtime.id || !String(msg?.type || "").startsWith("pl.inboxConfirm.")) return false;
+    if (sender.url !== chrome.runtime.getURL(CONFIRM_PAGE + "?id=" + encodeURIComponent(msg.id))) return false;
     sendResponse(broker.handleMessage(msg));
     return false;
   });

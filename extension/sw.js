@@ -25,6 +25,7 @@ import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openO
 import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
 import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flows/daily-operations/runtime.js";
 import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
+import { createCrossBorderRelay } from "./integrations/cross-border/relay.js";
 import { installFlowTaskPoller } from "./lib/flow-release/task-poller.js";
 import { FLOW_RELEASE_MESSAGES, FLOW_TASK_POLL_ALARM } from "./lib/flow-release/task-contract.js";
 import { installRelayClient, RELAY_KEEPALIVE_ALARM } from "./lib/relay/client.js";
@@ -47,12 +48,14 @@ onAgentTaskEvent((ev) => {
 const bridge = installBridge();
 installAgentGateway(bridge);
 const hubService = installHubService({ bridge, singleton: true });
-installCrossBorderWorker({ execute: executeCrossBorderTask });
-installInboxConfirm();
+const sellerWorker = installCrossBorderWorker({ execute: executeCrossBorderTask });
+const inboxConfirm = installInboxConfirm();
 wireAgentInboxAlarm();
 chrome.alarms.onAlarm.addListener(onDailyAlarm);
 chrome.alarms.onAlarm.addListener(onHostedAlarm);
-const flowTasks = installFlowTaskPoller();
+const flowTasks = installFlowTaskPoller({
+  crossBorder: createCrossBorderRelay({ api: chrome, worker: sellerWorker, confirm: summary => inboxConfirm.request(summary) }),
+});
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== FLOW_TASK_POLL_ALARM) return;
   flowTasks.onAlarm(alarm).catch(() => {});

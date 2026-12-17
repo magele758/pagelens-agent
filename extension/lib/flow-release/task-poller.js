@@ -432,8 +432,9 @@ export function createFlowTaskPoller(deps = {}) {
     return listRegisteredRemoteFlows(localExecutors);
   }
 
-  function listPollerCapabilities() {
-    return listCapabilities({ executors: localExecutors, includeBridge: true, allowBridgeAct });
+  function listPollerCapabilities(relayed = true) {
+    const capabilities = listCapabilities({ executors: localExecutors, includeBridge: true, allowBridgeAct });
+    return relayed && deps.crossBorder ? capabilities.concat(deps.crossBorder.capabilities) : capabilities;
   }
 
   function isRelayAggregating() {
@@ -1123,6 +1124,27 @@ export function createFlowTaskPoller(deps = {}) {
     if (stopped || operation.signal.aborted) return interruptedTask(stopped);
     const finish = (fields) => finishTaskReport(config, task, fields, opts);
 
+    if (task.capabilityKind === "cross_border") {
+      const identity = formatRelayScopeIdentity(opts.relayScope);
+      const check = async () => {
+        operation.signal.throwIfAborted();
+        if (await operationStatus(operation) || !identity ||
+            formatRelayScopeIdentity(opts.getRelayScope?.())?.scope !== identity.scope)
+          throw Error("中继连接或登录身份已变化，请重新发起任务。");
+      };
+      if (!reportViaRelay || !deps.crossBorder || !identity || !opts.relayBaseUrl)
+        return finish({ status: "failed", errorCode: "relay_required", errorMessage: "跨境任务需要已认证的本机中继。" });
+      try {
+        const receipt = await deps.crossBorder.execute(task, { signal: operation.signal, scope: identity,
+          baseUrl: opts.relayBaseUrl, check });
+        await check();
+        return finish(receipt);
+      } catch (error) {
+        return finish({ status: "failed", errorCode: "cross_border_failed",
+          errorMessage: error?.message || "跨境任务未完成，请核对店铺登录状态。" });
+      }
+    }
+
     // 受控 Bridge 任务：严格走 bridge-executor 白名单，绝不允许绕过
     if (task.capabilityKind === "bridge") {
       try {
@@ -1363,7 +1385,7 @@ export function createFlowTaskPoller(deps = {}) {
         browserVendor: who.browserVendor,
         browserProfileHint: browserProfileHint(profileMarker ? { profileMarker } : {}),
         supportedFlows: listSupportedFlows(),
-        capabilities: listPollerCapabilities(),
+        capabilities: listPollerCapabilities(false),
         busy,
       }, config.industryCode, signal);
     } catch (error) {

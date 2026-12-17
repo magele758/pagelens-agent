@@ -875,7 +875,7 @@ test("config changes stop a pending active timer, and the service worker wires t
   assert.equal((await installed.readConfig()).taskPollingEnabled, false);
 
   const source = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
-  assert.match(source, /installFlowTaskPoller\(\)/);
+  assert.match(source, /installFlowTaskPoller\(\{\s*crossBorder: createCrossBorderRelay\(/);
   assert.match(source, /FLOW_TASK_POLL_ALARM/);
   assert.equal(source.split("flowTasks.kick()").length - 1, 2);
   assert.match(source, /pl\.flowTasks\.status[\s\S]{0,280}isExtensionPanelSender\(_sender\)/);

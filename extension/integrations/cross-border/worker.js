@@ -701,7 +701,19 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
   }
 
   const resumeTemuLogin = (payload, sender, expectedConfig) => managePlatformAccounts({ ...payload, action: 'login' }, sender, expectedConfig);
-  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, recoverConnection, tick, async start() {
+  async function relayListingContext(scope, baseUrl) {
+    const config = (await current())[CONFIG];
+    if (!config || new URL(config.base).origin !== new URL(baseUrl).origin) return {};
+    const saved = (await storage.get(SAVED_WORKBENCHES))[SAVED_WORKBENCHES];
+    const matched = Array.isArray(saved) && saved.some(row => sameConnection(row?.config, config) &&
+      matchesPlatformAccountScope(row.scope, scope));
+    if (!matched || !temuLogin) return {};
+    return { mediaOrigins: config.mediaOrigins, validateTemuSession: async shop => {
+      await requireConnection(config);
+      return temuLogin.validateBotSession(config, shop);
+    } };
+  }
+  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, recoverConnection, tick, relayListingContext, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();
