@@ -2,11 +2,18 @@ import assert from "node:assert/strict";
 import { mock } from "node:test";
 import { createXhsBotCompletion } from "../bot-model.js";
 import {
+  XHS_AUTO_MODEL,
+  XHS_GATEWAY_DEFAULT_MODEL,
+  XHS_GATEWAY_MODEL_LABEL,
   XHS_MARKETING_GOAL_KEY,
+  XHS_MODEL_PREF_KEY,
   analyzeXhsLeadsWithModel,
+  listXhsModelChoices,
   loadMarketingGoal,
+  loadXhsModelPref,
   resolveXhsTextModel,
   saveMarketingGoal,
+  saveXhsModelPref,
   screenXhsFeedNotes,
   suggestXhsSearchKeywords,
 } from "../ai-analyzer.js";
@@ -19,6 +26,33 @@ const READY_SETTINGS = {
     apiKey: "sk-test",
   },
 };
+const CATALOG_SETTINGS = {
+  ...READY_SETTINGS,
+  textRef: { providerId: "custom", modelId: "pagelens-text" },
+  textProviders: [
+    {
+      id: "custom",
+      name: "自定义服务",
+      baseUrl: READY_SETTINGS.text.baseUrl,
+      apiKey: READY_SETTINGS.text.apiKey,
+      models: [
+        { id: "pagelens-text", enabled: true },
+        { id: "other-text", enabled: true },
+        { id: "disabled-text", enabled: false },
+      ],
+    },
+    {
+      id: "incomplete",
+      name: "待配置服务",
+      baseUrl: "https://incomplete.example.net/v1",
+      models: [{ id: "unconfigured-text", enabled: true }],
+    },
+  ],
+};
+const GATEWAY_BASE = "https://workbench.example.org/ai-agent-node";
+const GATEWAY_ENDPOINT = `${GATEWAY_BASE}/api/model-proxy/v1/chat/completions`;
+const FLOW_RELEASE_STATUS = { baseUrl: `${GATEWAY_BASE}/`, enabled: true, hasHostPermission: true, industryCode: "6" };
+const GATEWAY_LOGIN_HINT = "请先登录工作流网关后再使用默认文本模型，或在「设置 → 模型连接」配置文本模型。";
 const SAFE_ANGLE = "可以先说说你现在用的步骤和预算";
 
 const tests = [];
@@ -66,6 +100,10 @@ function leadReply({ insights = [], leads = [], market = {} } = {}) {
       ...market,
     },
   });
+}
+
+function chatReply(content) {
+  return Response.json({ choices: [{ message: { content } }] });
 }
 
 test("marketing goal round-trips through mock storage and chrome storage", async () => {
@@ -168,6 +206,193 @@ test("resolveXhsTextModel reports readiness without throwing", async () => {
   );
 });
 
+test("model preference round-trips through key-value and callback Chrome storage", async () => {
+  assert.equal(XHS_MODEL_PREF_KEY, "pagelens.xhs.modelPref.v1");
+  assert.equal(XHS_AUTO_MODEL, "auto");
+  assert.equal(XHS_GATEWAY_DEFAULT_MODEL, "__gateway_default__");
+  assert.equal(XHS_GATEWAY_MODEL_LABEL, "网关默认模型 (auto)");
+  const map = new Map();
+  const storage = {
+    async get(key) { return map.get(key); },
+    async set(key, value) { map.set(key, value); },
+  };
+  assert.equal(await loadXhsModelPref(storage), XHS_AUTO_MODEL);
+  assert.equal(await loadXhsModelPref(null), XHS_AUTO_MODEL);
+  assert.equal(await saveXhsModelPref("  custom :: other-text  ", storage), "custom::other-text");
+  assert.equal(map.get(XHS_MODEL_PREF_KEY), "custom::other-text");
+  assert.equal(await loadXhsModelPref(storage), "custom::other-text");
+  for (const invalid of ["", "legacy", "custom::", "::other-text", 42]) {
+    map.set(XHS_MODEL_PREF_KEY, invalid);
+    assert.equal(await loadXhsModelPref(storage), XHS_AUTO_MODEL);
+  }
+  assert.equal(await saveXhsModelPref("invalid", storage), XHS_AUTO_MODEL);
+  assert.equal(map.get(XHS_MODEL_PREF_KEY), XHS_AUTO_MODEL);
+
+  const items = {};
+  const chromeStore = {
+    get(key, callback) { callback({ [key]: items[key] }); },
+    set(values, callback) { Object.assign(items, values); callback(); },
+    remove() {},
+    clear() {},
+  };
+  assert.equal(await saveXhsModelPref(XHS_GATEWAY_DEFAULT_MODEL, { local: chromeStore }), XHS_GATEWAY_DEFAULT_MODEL);
+  assert.deepEqual(items, { [XHS_MODEL_PREF_KEY]: XHS_GATEWAY_DEFAULT_MODEL });
+  assert.equal(await loadXhsModelPref(chromeStore), XHS_GATEWAY_DEFAULT_MODEL);
+});
+
+test("listXhsModelChoices includes only ready models and explains the automatic target", () => {
+  const choices = listXhsModelChoices({ settings: CATALOG_SETTINGS, flowReleaseStatus: FLOW_RELEASE_STATUS });
+  assert.deepEqual(choices.options, ["pagelens-text", "other-text"].map(modelId => ({
+    value: `custom::${modelId}`,
+    providerId: "custom",
+    providerName: "自定义服务",
+    modelId,
+    label: `自定义服务 · ${modelId}`,
+    ready: true,
+  })));
+  assert.deepEqual(choices.defaultSettingsModel, {
+    modelName: "pagelens-text", providerName: "自定义服务", modelKey: "custom::pagelens-text",
+  });
+  assert.equal(choices.gatewayCandidate.endpoint, GATEWAY_ENDPOINT);
+  assert.deepEqual(choices.autoTarget, {
+    ready: true,
+    source: "settings",
+    modelName: "pagelens-text",
+    providerName: "自定义服务",
+    label: "自定义服务 · pagelens-text",
+    modelKey: "custom::pagelens-text",
+    gatewayBaseUrl: "",
+  });
+
+  const gateway = listXhsModelChoices({ gatewayBaseUrl: GATEWAY_BASE });
+  assert.equal(gateway.defaultSettingsModel, null);
+  assert.equal(gateway.autoTarget.ready, true);
+  assert.equal(gateway.autoTarget.source, "gateway-default");
+  assert.equal(gateway.autoTarget.providerName, "工作流网关");
+  assert.equal(gateway.autoTarget.label, XHS_GATEWAY_MODEL_LABEL);
+  assert.equal(gateway.autoTarget.modelKey, XHS_GATEWAY_DEFAULT_MODEL);
+  assert.equal(gateway.autoTarget.gatewayBaseUrl, GATEWAY_BASE);
+
+  const none = listXhsModelChoices({ gatewayBaseUrl: "http://untrusted.example.org" });
+  assert.deepEqual(none.options, []);
+  assert.equal(none.gatewayCandidate, null);
+  assert.equal(none.autoTarget.ready, false);
+  assert.equal(none.autoTarget.source, "none");
+});
+
+test("all XHS analysis stages automatically use the connected gateway with empty settings", async () => {
+  const note = { noteId: "n1", title: "通勤防晒怎么选" };
+  const replies = [
+    keywordReply([{ keyword: "通勤防晒怎么选", intent: "选型" }]),
+    json({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 85 }] }),
+    leadReply({ insights: [{ noteId: note.noteId, relevanceScore: 85, worthReading: true }] }),
+  ];
+  const requests = [];
+  const common = {
+    marketingGoal: "寻找防晒需求",
+    settings: {},
+    flowReleaseStatus: FLOW_RELEASE_STATUS,
+    fetchImpl: async (url, init) => {
+      requests.push({ url, body: JSON.parse(init.body), headers: init.headers });
+      return chatReply(replies.shift());
+    },
+  };
+  const suggested = await suggestXhsSearchKeywords(common);
+  const screened = await screenXhsFeedNotes({ ...common, notes: [note] });
+  const analyzed = await analyzeXhsLeadsWithModel({ ...common, notesWithDetails: [note] });
+  for (const result of [suggested, screened, analyzed.analysisStatus]) {
+    assert.equal(result.status, "complete");
+    assert.equal(result.modelName, XHS_GATEWAY_MODEL_LABEL);
+  }
+  assert.equal(suggested.keywords[0].keyword, note.title);
+  assert.equal(screened.decisions.get(note.noteId).relevanceScore, 85);
+  assert.equal(analyzed.noteInsights[0].noteId, note.noteId);
+  assert.equal(requests.length, 3);
+  for (const { url, body, headers } of requests) {
+    assert.equal(url, GATEWAY_ENDPOINT);
+    assert.equal(body.model, XHS_AUTO_MODEL);
+    assert.equal(body.stream, false);
+    assert.deepEqual(body.thinking, { type: "disabled" });
+    assert.equal(headers["x-industry-code"], "6");
+  }
+});
+
+test("model preferences select the actual provider and adapt when a model disappears", async () => {
+  const requests = [];
+  const fetchReply = async (url, init) => {
+    requests.push([url, JSON.parse(init.body).model]);
+    return chatReply(keywordReply([{ keyword: "防晒怎么选" }]));
+  };
+  const mockedFetch = mock.method(globalThis, "fetch", fetchReply);
+  const common = { marketingGoal: "寻找防晒需求", gatewayBaseUrl: GATEWAY_BASE, fetchImpl: fetchReply };
+  try {
+    const cases = [
+      [{ settings: {} }, XHS_GATEWAY_MODEL_LABEL, GATEWAY_ENDPOINT, XHS_AUTO_MODEL],
+      [{ settings: CATALOG_SETTINGS }, "pagelens-text", "https://api.example.com/v1/chat/completions", "pagelens-text"],
+      [{ settings: CATALOG_SETTINGS, modelRef: "custom::other-text" }, "other-text", "https://api.example.com/v1/chat/completions", "other-text"],
+      [{ settings: CATALOG_SETTINGS, modelRef: XHS_GATEWAY_DEFAULT_MODEL }, XHS_GATEWAY_MODEL_LABEL, GATEWAY_ENDPOINT, XHS_AUTO_MODEL],
+      [{ settings: CATALOG_SETTINGS, modelRef: "custom::deleted-text" }, "pagelens-text", "https://api.example.com/v1/chat/completions", "pagelens-text"],
+      [{ settings: {}, modelRef: "custom::deleted-text" }, XHS_GATEWAY_MODEL_LABEL, GATEWAY_ENDPOINT, XHS_AUTO_MODEL],
+    ];
+    for (const [inputs, modelName, endpoint, bodyModel] of cases) {
+      const result = await suggestXhsSearchKeywords({ ...common, ...inputs });
+      assert.equal(result.status, "complete", result.error);
+      assert.equal(result.modelName, modelName);
+      assert.deepEqual(requests.pop(), [endpoint, bodyModel]);
+      assert.equal(requests.length, 0);
+    }
+  } finally {
+    mockedFetch.mock.restore();
+  }
+
+  const selected = await resolveXhsTextModel({
+    settings: CATALOG_SETTINGS, modelRef: { providerId: "custom", modelId: "other-text" },
+  });
+  assert.equal(selected.source, "selected");
+  assert.equal(selected.modelKey, "custom::other-text");
+  assert.equal(selected.providerName, "自定义服务");
+  assert.equal(selected.complete, null);
+
+  const disabled = await resolveXhsTextModel({ settings: CATALOG_SETTINGS, modelRef: "custom::disabled-text" });
+  assert.equal(disabled.source, "settings");
+  assert.equal(disabled.modelName, "pagelens-text");
+
+  const unavailable = await resolveXhsTextModel({ settings: CATALOG_SETTINGS, modelRef: XHS_GATEWAY_DEFAULT_MODEL });
+  assert.deepEqual(unavailable, {
+    ready: false, source: "none", model: null, complete: null, modelName: "", reason: "请先在设置中配置可用的文本模型。",
+  });
+});
+
+test("keyword suggestions report the gateway login hint for HTTP and application auth failures", async () => {
+  for (const response of [new Response(null, { status: 401 }), Response.json({ code: -702 })]) {
+    const result = await suggestXhsSearchKeywords({
+      marketingGoal: "寻找防晒需求",
+      settings: {},
+      crmBaseUrl: GATEWAY_BASE,
+      fetchImpl: async () => response,
+    });
+    assert.equal(result.status, "failed");
+    assert.equal(result.error, GATEWAY_LOGIN_HINT);
+  }
+});
+
+test("explicit completion keeps caller settings metadata even when the configured slot is incomplete", async () => {
+  const text = { model: "caller-provided" };
+  const result = await suggestXhsSearchKeywords({
+    marketingGoal: "寻找防晒需求",
+    settings: { text },
+    modelRef: XHS_GATEWAY_DEFAULT_MODEL,
+    flowReleaseStatus: FLOW_RELEASE_STATUS,
+    fetchImpl: async () => assert.fail("explicit completion must handle the request"),
+    complete: async ({ model }) => {
+      assert.equal(model, text);
+      return keywordReply([{ keyword: "防晒怎么选" }]);
+    },
+  });
+  assert.equal(result.status, "complete", result.error);
+  assert.equal(result.modelName, "caller-provided");
+});
+
 test("Bot uses only the confirmed industry gateway to generate buyer-intent keywords", async () => {
   const baseUrl = "https://workbench.example.org/ai-agent-node";
   const status = { enabled: true, baseUrl: baseUrl + "/", industryCode: "6" };
@@ -182,7 +407,14 @@ test("Bot uses only the confirmed industry gateway to generate buyer-intent keyw
   status.baseUrl = "https://other.example.org";
   status.industryCode = "88";
   const goal = "服务跨境小店，寻找需要同步库存的店主，排除服务商";
-  const result = await suggestXhsSearchKeywords({ marketingGoal: goal, settings: READY_SETTINGS, complete });
+  const result = await suggestXhsSearchKeywords({
+    marketingGoal: goal,
+    settings: READY_SETTINGS,
+    modelRef: XHS_GATEWAY_DEFAULT_MODEL,
+    gatewayBaseUrl: "https://other.example.org",
+    fetchImpl: async () => assert.fail("an explicit completion must bypass the default gateway"),
+    complete,
+  });
   assert.equal(result.keywords[0].keyword, "跨境库存同步怎么选");
   assert.equal(received.url, baseUrl + "/api/model-proxy/v1/chat/completions");
   assert.equal(received.method, "POST");
@@ -843,7 +1075,7 @@ test("analyzeXhsLeadsWithModel degrades partial, failed, unavailable, and empty 
     settings: {},
   });
   assert.equal(unavailable.analysisStatus.status, "model-unavailable");
-  assert.match(unavailable.analysisStatus.warning, /未配置文本模型/);
+  assert.equal(unavailable.analysisStatus.warning, "未配置文本模型，已保留规则评分。");
   assert.equal(unavailable.leads[0].intentScore, 15);
   assert.equal(unavailable.leads[0].ruleIntentScore, 15);
   assert.equal(unavailable.leads[0].ruleTier, "watch");
