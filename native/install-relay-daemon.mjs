@@ -84,14 +84,20 @@ function serviceCommand(program, args, required = true) {
   return result.status === 0;
 }
 
-function launchAgent(command) {
+function launchAgent(command, { privateDir } = {}) {
   const file = path.join(os.homedir(), "Library", "LaunchAgents", `${launchLabel}.plist`);
   const domain = `gui/${process.getuid()}`;
   const target = `${domain}/${launchLabel}`;
   const launchctl = (args, required) => serviceCommand("/bin/launchctl", args, required);
   const loaded = () => launchctl(["print", target], false);
   const stop = () => {
-    if (loaded()) launchctl(["bootout", target]);
+    if (loaded()) {
+      launchctl(["bootout", target]);
+      const deadline = Date.now() + 2000;
+      while (loaded() && Date.now() < deadline) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+      }
+    }
   };
   const start = () => {
     if (loaded()) return;
@@ -99,6 +105,7 @@ function launchAgent(command) {
     launchctl(["bootstrap", domain, file]);
   };
   const xml = (value) => value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
+  fs.mkdirSync(privateDir || os.homedir(), { recursive: true, mode: 0o700 });
   const contents = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -111,6 +118,7 @@ ${command.map((arg) => `    <string>${xml(arg)}</string>`).join("\n")}
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardErrorPath</key><string>${xml(path.join(privateDir, "relay-daemon.stderr.log"))}</string>
 </dict>
 </plist>
 `;
@@ -296,7 +304,7 @@ async function main() {
   }
   const { action, manual, privateDir } = options;
   const command = daemonCommand(options);
-  const service = process.platform === "darwin" ? launchAgent(command) :
+  const service = process.platform === "darwin" ? launchAgent(command, { privateDir }) :
     process.platform === "linux" ? systemdService(command) : null;
   const installed = service && fs.existsSync(service.file);
   const readState = () => relayStatus(privateDir);
@@ -341,8 +349,16 @@ async function main() {
   }
 }
 
+function safeRealpath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 const entryPath = process.argv[1];
-if (entryPath && fs.existsSync(entryPath) && fs.realpathSync(entryPath) === fileURLToPath(import.meta.url)) {
+if (entryPath && safeRealpath(entryPath) === safeRealpath(fileURLToPath(import.meta.url))) {
   main().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;

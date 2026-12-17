@@ -24,7 +24,14 @@ const repoRoot = path.resolve(here, "..");
 const extensionDir = path.resolve(repoRoot, "extension");
 const hostMjs = path.resolve(here, "pagelens-host.mjs");
 const home = os.homedir();
-const isMain = Boolean(process.argv[1]) && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+function safeRealpath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+const isMain = Boolean(process.argv[1]) && safeRealpath(fileURLToPath(import.meta.url)) === safeRealpath(process.argv[1]);
 const TOKEN_RE = /^plk_[A-Za-z0-9_-]{43}$/;
 export const MCP_SERVER_NAME = "pagelens";
 
@@ -99,11 +106,11 @@ function tryParseJson(file) {
 function idsFromSettings(settings, wantPath) {
   const ids = [];
   if (!settings || typeof settings !== "object") return ids;
-  const resolved = path.resolve(wantPath);
+  const resolved = safeRealpath(wantPath);
   for (const [id, info] of Object.entries(settings)) {
     if (!/^[a-p]{32}$/.test(id)) continue;
     const p = info?.path;
-    if (p && path.resolve(String(p)) === resolved) ids.push(id);
+    if (p && safeRealpath(String(p)) === resolved) ids.push(id);
   }
   return ids;
 }
@@ -136,10 +143,15 @@ function findExtensionIds(explicit) {
   return [...found];
 }
 
+function shDoubleQuote(value) {
+  const clean = String(value ?? "").replace(/[\r\n]/g, "");
+  return '"' + clean.replace(/[\\"$`]/g, "\\$&") + '"';
+}
+
 export function hostWrapperSource({ nodePath, hostPath, pathEnv }) {
   return `#!/bin/sh
-export PATH=${JSON.stringify(pathEnv)}
-exec ${JSON.stringify(nodePath)} ${JSON.stringify(hostPath)} "$@"
+export PATH=${shDoubleQuote(pathEnv)}
+exec ${shDoubleQuote(nodePath)} ${shDoubleQuote(hostPath)} "$@"
 `;
 }
 

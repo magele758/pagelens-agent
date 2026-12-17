@@ -6005,3 +6005,527 @@ test("C6: continuous 0-0 <-> 0-6 <-> standard 1 switching with 20-flow sync, 8 d
     rmSync(privateDir, { recursive: true, force: true });
   }
 });
+
+test("bootstrapError classifies closed enum strictly, tracks daemonReachable, and never persists raw errors or secrets", async () => {
+  const cases = [
+    {
+      name: "permission-code",
+      reply: { ok: false, code: "native_permission_denied", error: "arbitrary detail" },
+      expected: "native_permission_denied",
+    },
+    {
+      name: "permission-zh",
+      reply: { ok: false, error: "未授予权限。需要连接本机助手" },
+      expected: "native_permission_denied",
+    },
+    {
+      name: "permission-en",
+      reply: { ok: false, error: "User denied nativeMessaging permission" },
+      expected: "native_permission_denied",
+    },
+    {
+      name: "host-missing-code",
+      reply: { ok: false, code: "native_host_missing", error: "nativeMessaging host missing" },
+      expected: "native_host_missing",
+    },
+    {
+      name: "host-missing-zh",
+      reply: { ok: false, error: "未安装 Native Host，或 allowed_origins 对不上当前扩展 ID。" },
+      expected: "native_host_missing",
+    },
+    {
+      name: "host-missing-en-forbidden",
+      reply: { ok: false, error: "Access to the specified native messaging host is forbidden." },
+      expected: "native_host_missing",
+    },
+    {
+      name: "host-missing-no-api",
+      reply: { ok: false, error: "当前环境没有 Native Messaging。" },
+      expected: "native_host_missing",
+    },
+    {
+      name: "host-outdated-code",
+      reply: { ok: false, code: "native_host_outdated" },
+      expected: "native_host_outdated",
+    },
+    {
+      name: "host-outdated-zh",
+      reply: { ok: false, error: "未知 op：relay.bootstrap" },
+      expected: "native_host_outdated",
+    },
+    {
+      name: "host-outdated-en",
+      reply: { ok: false, error: "unsupported op" },
+      expected: "native_host_outdated",
+    },
+    {
+      name: "daemon-start-failed-timeout",
+      reply: { ok: false, error: "Native Host 超时（12s）" },
+      expected: "daemon_start_failed",
+    },
+    {
+      name: "daemon-start-failed-sanitizes-raw",
+      reply: { ok: false, code: "raw_secret_code_xyz", error: "raw_secret_token=abc123" },
+      expected: "daemon_start_failed",
+    },
+    {
+      name: "daemon-start-failed-empty",
+      reply: null,
+      expected: "daemon_start_failed",
+    },
+  ];
+
+  const relayId = "plr_host_bootstrap_enum_01";
+  for (const tc of cases) {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+    let daemonOnline = true;
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => tc.reply,
+      fetchImpl: async (url) => {
+        if (daemonOnline && String(url) === "http://127.0.0.1:47821/v1/health") {
+          return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+        }
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    try {
+      const resOnline = await client.connect();
+      assert.deepEqual(resOnline, { ok: false, code: "pair_required" }, tc.name);
+      const snapOnline = await client.getStatus();
+      assert.equal(snapOnline.bootstrapError, tc.expected, `${tc.name} bootstrapError`);
+      assert.equal(snapOnline.daemonReachable, true, `${tc.name} daemonReachable when health ok`);
+      assert.equal(Object.hasOwn(snapOnline, "machineId"), false, `${tc.name} no machineId`);
+      assert.equal(Object.hasOwn(snapOnline, "browserToken"), false, `${tc.name} no browserToken`);
+
+      const persisted = await storage.get(RELAY_STATUS_STORAGE_KEY);
+      assert.equal(persisted.bootstrapError, tc.expected, `${tc.name} persisted bootstrapError`);
+      assert.equal(persisted.daemonReachable, true, `${tc.name} persisted daemonReachable`);
+      assert.equal(Object.hasOwn(persisted, "machineId"), false);
+      assert.equal(Object.hasOwn(persisted, "browserToken"), false);
+
+      // When daemon goes down -> daemonReachable flips false
+      daemonOnline = false;
+      const resOffline = await client.connect({ forceReconnect: true });
+      assert.deepEqual(resOffline, { ok: false, code: "daemon_unavailable" }, tc.name);
+      const snapOffline = await client.getStatus();
+      assert.equal(snapOffline.bootstrapError, tc.expected, `${tc.name} bootstrapError offline`);
+      assert.equal(snapOffline.daemonReachable, false, `${tc.name} daemonReachable false when unavailable`);
+
+      // disconnect() clears bootstrapError and daemonReachable
+      const afterDisconnect = await client.disconnect({ keepEnabled: false });
+      assert.equal(afterDisconnect.bootstrapError, "", `${tc.name} cleared on disconnect`);
+      assert.equal(afterDisconnect.daemonReachable, false, `${tc.name} false on disconnect`);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Successful bootstrap + WS handshake clears bootstrapError and sets daemonReachable=true; stopRevoked clears both
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  const deviceId = "pl-bootstrap-recover-01";
+  const token = "boot-recover-tok-001";
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+  let allowBootstrap = false;
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    nativeSend: async () => {
+      if (!allowBootstrap) {
+        return { ok: false, error: "未授予权限。需要连接本机助手" };
+      }
+      return {
+        ok: true,
+        op: "relay.bootstrap",
+        port: 47821,
+        relayId,
+        machineId: "plm-secret-never-in-status",
+        browserToken: token,
+        deviceId,
+        authSeq: 1,
+      };
+    },
+    fetchImpl: async (url) => {
+      if (String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+  try {
+    await client.connect();
+    let status = await client.getStatus();
+    assert.equal(status.bootstrapError, "native_permission_denied");
+    assert.equal(status.daemonReachable, true);
+
+    allowBootstrap = true;
+    const retry = await client.connect({ forceBootstrap: true, forceReconnect: true });
+    assert.equal(retry.ok, true);
+    const ws = sockets[0];
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "boot-nonce-1" });
+    await waitFor(() => ws.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    const auth = ws.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId,
+      authSeq: 2,
+      relayId,
+      machineId: "plm-secret-never-in-status",
+      serverHmac: await signWelcomeHmac(token, "boot-nonce-1", auth.clientNonce, relayId, deviceId),
+    });
+    await waitFor(() => client.isActiveAndConnected());
+    status = await client.getStatus();
+    assert.equal(status.bootstrapError, "");
+    assert.equal(status.daemonReachable, true);
+    assert.equal(Object.hasOwn(status, "machineId"), false);
+    assert.equal(Object.hasOwn(status, "browserToken"), false);
+
+    // Revocation clears bootstrapError and daemonReachable
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.RELAY_REVOKED, relayId, reason: "relay_revoked" });
+    await waitFor(async () => (await client.getStatus()).state === "revoked");
+    const revokedStatus = await client.getStatus();
+    assert.equal(revokedStatus.bootstrapError, "");
+    assert.equal(revokedStatus.daemonReachable, false);
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
+
+test("connect() invokes tryNativeBootstrap only once on terminal permission/host errors (no double bootstrap stall)", async () => {
+  const terminalCases = [
+    {
+      name: "native_permission_denied",
+      reply: { ok: false, error: "未授予权限。需要连接本机助手" },
+      expected: "native_permission_denied",
+    },
+    {
+      name: "native_host_missing",
+      reply: { ok: false, error: "未安装 Native Host，或 allowed_origins 对不上当前扩展 ID。" },
+      expected: "native_host_missing",
+    },
+    {
+      name: "native_host_outdated",
+      reply: { ok: false, error: "未知 op：relay.bootstrap" },
+      expected: "native_host_outdated",
+    },
+  ];
+
+  for (const tc of terminalCases) {
+    const storage = createMemoryStorage();
+    const timers = createFakeTimerHarness();
+    await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+    let nativeCallCount = 0;
+    let healthCallCount = 0;
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821, 47822],
+      setTimer: timers.setTimer,
+      clearTimer: timers.clearTimer,
+      alarms: { async create() {}, async clear() {} },
+      nativeSend: async () => {
+        nativeCallCount += 1;
+        return tc.reply;
+      },
+      fetchImpl: async (url) => {
+        if (String(url).endsWith("/v1/health")) healthCallCount += 1;
+        throw new Error("ECONNREFUSED");
+      },
+    });
+    try {
+      const res = await client.connect();
+      assert.deepEqual(res, { ok: false, code: "daemon_unavailable" }, tc.name);
+      assert.equal(nativeCallCount, 1, `${tc.name} must call nativeSend exactly ONCE (no Step 2 double stall)`);
+      assert.equal(healthCallCount, 2, `${tc.name} still probes relay ports once`);
+      const snap = await client.getStatus();
+      assert.equal(snap.bootstrapError, tc.expected, tc.name);
+      assert.equal(snap.daemonReachable, false, tc.name);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+});
+
+test("pair() clears reconnectTimer, blocks concurrent connect/kick/onAlarm mid-flight so single-use codes cannot be burned, and re-arms reconnect on failure", async () => {
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  const relayId = "plr_host_pair_race_01";
+  const singleUseCode = "ONCE8888";
+  let codeConsumed = false;
+  let daemonUp = false;
+  let healthProbes = 0;
+  let pairEnteredResolve;
+  const pairEntered = new Promise((resolve) => { pairEnteredResolve = resolve; });
+  let releasePairFetch;
+
+  await saveRelayConfig({ enabled: true, browserToken: "" }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    nativeSend: async () => ({ ok: false, error: "未安装 Native Host" }),
+    fetchImpl: async (url, init) => {
+      const target = String(url);
+      if (target === "http://127.0.0.1:47821/v1/health") {
+        healthProbes += 1;
+        if (!daemonUp) throw new Error("ECONNREFUSED");
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      if (target === "http://127.0.0.1:47821/v1/pair") {
+        const body = JSON.parse(init.body);
+        if (body.code === "FAILCODE") {
+          return jsonResponse({ ok: false, code: "invalid_pair_credential" }, 401);
+        }
+        assert.equal(body.code, singleUseCode);
+        if (codeConsumed) {
+          return jsonResponse({ ok: false, code: "invalid_pair_credential" }, 401);
+        }
+        codeConsumed = true;
+        pairEnteredResolve();
+        await new Promise((resolve) => { releasePairFetch = resolve; });
+        return jsonResponse({
+          ok: true,
+          port: 47821,
+          relayId,
+          deviceId: "pl-paired-safe-0001",
+          browserToken: "paired-safe-token-001",
+          authSeq: 1,
+        });
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  try {
+    // 1. Initial connect fails with daemon_unavailable and arms reconnectTimer
+    const firstConn = await client.connect();
+    assert.deepEqual(firstConn, { ok: false, code: "daemon_unavailable" });
+    assert.equal(timers.armed().length, 1, "reconnectTimer must be armed after daemon_unavailable");
+    const armedBeforeFailPair = timers.armed()[0];
+
+    // 2. Failed pair() while daemon_unavailable clears timer mid-flight and re-arms reconnectTimer in finally
+    const failPair = await client.pair({ code: "FAILCODE" });
+    assert.equal(failPair.ok, false);
+    assert.equal(failPair.code, "daemon_unavailable");
+    assert.equal(armedBeforeFailPair.armed, false, "previous reconnectTimer must have been cleared");
+    assert.equal(timers.armed().length, 1, "finally must re-arm reconnectTimer after failed pair while daemon_unavailable");
+
+    // 3. Daemon comes online; start pair() with a single-use code and stall mid-flight
+    daemonUp = true;
+    const armedBeforeSuccessPair = timers.armed()[0];
+    const pairPromise = client.pair({ code: singleUseCode });
+
+    // Immediately after invoking pair(), reconnectTimer is already cleared and concurrent triggers are blocked
+    assert.equal(armedBeforeSuccessPair.armed, false, "pair() must clear reconnectTimer synchronously");
+    assert.equal(timers.armed().length, 0);
+
+    await pairEntered;
+    healthProbes = 0;
+
+    // Concurrent connect(), onAlarm(), kick(), and duplicate pair() must all be blocked while pairingInFlight
+    assert.deepEqual(await client.connect(), { ok: false, code: "pairing_in_progress" });
+    assert.deepEqual(await client.onAlarm({ name: RELAY_KEEPALIVE_ALARM }), { skipped: true, reason: "pairing_in_progress" });
+    await client.kick();
+    const dupPair = await client.pair({ code: "OTHER999" });
+    assert.equal(dupPair.ok, false);
+    assert.equal(dupPair.code, "pairing_in_progress");
+    assert.equal(healthProbes, 0, "no background connect port scan while pairing is in flight");
+    assert.equal(sockets.length, 0, "no WebSocket opened while pairing is in flight");
+
+    // Release stalled /v1/pair -> pair() saves credentials, clears pairingInFlight, and connects cleanly
+    releasePairFetch();
+    const pairResult = await pairPromise;
+    assert.equal(pairResult.ok, true);
+    assert.equal(pairResult.deviceId, "pl-paired-safe-0001");
+    assert.equal(pairResult.status.bootstrapError, "");
+    assert.equal(pairResult.status.daemonReachable, true);
+    assert.equal(sockets.length, 1, "post-pair forceReconnect must open WebSocket");
+    const cfg = await loadRelayConfig(storage);
+    assert.equal(cfg.browserToken, "paired-safe-token-001");
+    assert.equal(cfg.enabled, true);
+  } finally {
+    releasePairFetch?.();
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
+
+test("setEnabled(true) returns structured { ok: false, code: 'device_revoked', error } when revoked", async () => {
+  const expectedError = "当前设备已被移除或撤销，请先点击「重新连接」后再启用本机中继。";
+
+  // Case A: Persisted Relay revocation in RELAY_STATUS_STORAGE_KEY
+  {
+    const storage = createMemoryStorage();
+    await storage.set(RELAY_STATUS_STORAGE_KEY, {
+      revoked: true,
+      revokedScope: "device",
+      revokedReason: "device_revoked",
+      deviceId: "pl-revoked-relay-01",
+      state: "revoked",
+      enabled: false,
+    });
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      alarms: { async create() {}, async clear() {} },
+    });
+    const res = await client.setEnabled(true);
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "device_revoked");
+    assert.equal(res.error, expectedError);
+    assert.equal(res.state, "revoked");
+    assert.equal(res.enabled, false);
+    assert.equal(res.bootstrapError, "");
+    assert.equal(res.daemonReachable, false);
+    assert.equal((await loadRelayConfig(storage)).enabled, false);
+  }
+
+  // Case B: Shared revocation in FLOW_RELEASE_STORAGE_KEYS.revokedState via pl.relay.setEnabled message
+  {
+    const storage = createMemoryStorage();
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.revokedState, {
+      revoked: true,
+      revokedDeviceId: "pl-revoked-shared-02",
+      reason: "device_revoked",
+    });
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      alarms: { async create() {}, async clear() {} },
+    });
+    const res = await client.handleMessage({ type: "pl.relay.setEnabled", enabled: true });
+    assert.equal(res.ok, false);
+    assert.equal(res.code, "device_revoked");
+    assert.equal(res.error, expectedError);
+    assert.equal((await loadRelayConfig(storage)).enabled, false);
+    assert.equal(Object.hasOwn(res, "machineId"), false);
+    assert.equal(Object.hasOwn(res, "browserToken"), false);
+  }
+});
+
+test("pl.relay.connect forwards forceReconnect and forceBootstrap to retry immediately without waiting for backoff", async () => {
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  const relayId = "plr_host_msg_force_reconn";
+  const deviceId = "pl-force-reconn-01";
+  const token = "tok-force-reconn-01";
+  let daemonUp = false;
+  let bootstrapCalls = 0;
+
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: token,
+    authSeq: 1,
+  }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    nativeSend: async () => {
+      bootstrapCalls += 1;
+      return { ok: false, error: "未授予权限" };
+    },
+    fetchImpl: async (url) => {
+      if (daemonUp && String(url) === "http://127.0.0.1:47821/v1/health") {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  try {
+    // 1. Initial connect fails and arms reconnect backoff timer
+    const first = await client.connect();
+    assert.deepEqual(first, { ok: false, code: "daemon_unavailable" });
+    assert.equal(timers.armed().length, 1);
+    assert.equal(bootstrapCalls, 1);
+
+    // 2. Daemon starts; pl.relay.connect with forceReconnect: true connects immediately without firing backoff timer
+    daemonUp = true;
+    const retryRes = await client.handleMessage({ type: "pl.relay.connect", forceReconnect: true });
+    assert.deepEqual(retryRes, { ok: true, port: 47821 });
+    assert.equal(sockets.length, 1);
+
+    // Complete handshake so client is actively connected
+    const ws1 = sockets[0];
+    ws1.serverOpen();
+    ws1.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "fr-nonce-1" });
+    await waitFor(() => ws1.sent.some((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE));
+    const auth1 = ws1.sent.find((m) => m.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws1.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId,
+      authSeq: 2,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "fr-nonce-1", auth1.clientNonce, relayId, deviceId),
+    });
+    await waitFor(() => client.isActiveAndConnected());
+
+    // 3. Without forceReconnect, pl.relay.connect returns alreadyConnected
+    const noopRes = await client.handleMessage({ type: "pl.relay.connect" });
+    assert.deepEqual(noopRes, { ok: true, alreadyConnected: true });
+    assert.equal(sockets.length, 1);
+
+    // 4. With forceReconnect: true (and forceBootstrap omitted), pl.relay.connect tears down ws1 and opens ws2
+    const forcedRes = await client.handleMessage({ type: "pl.relay.connect", forceReconnect: true });
+    assert.deepEqual(forcedRes, { ok: true, port: 47821 });
+    assert.equal(ws1.closedWith?.reason, "force_reconnect");
+    assert.equal(sockets.length, 2);
+    assert.equal(bootstrapCalls, 1, "forceReconnect without forceBootstrap must not trigger bootstrap when token exists");
+
+    // 5. With forceBootstrap: true + forceReconnect: true, bootstrap runs again immediately
+    const forcedBootRes = await client.handleMessage({
+      type: "pl.relay.connect",
+      forceBootstrap: true,
+      forceReconnect: true,
+    });
+    assert.deepEqual(forcedBootRes, { ok: true, port: 47821 });
+    assert.equal(bootstrapCalls, 2);
+    assert.equal(sockets.length, 3);
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});

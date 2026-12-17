@@ -65,6 +65,9 @@ function mountPanel(t, {
   pollerStatus = { state: "idle", browserVendor: "chrome", nextPollAt: 0, lastTask: null },
   storedValues = {},
   clock = createFakeClock(),
+  ensureOptionalAccess,
+  permissions,
+  runtimeId = "",
 } = {}) {
   const jsdomErrors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", err => jsdomErrors.push(err));
@@ -79,6 +82,7 @@ function mountPanel(t, {
 
   window.chrome = {
     runtime: {
+      id: runtimeId,
       getManifest: () => ({ version: "0.12.19" }),
       sendMessage: async (message) => {
         sentMessages.push(message);
@@ -107,6 +111,7 @@ function mountPanel(t, {
       },
     },
   };
+  if (permissions) window.chrome.permissions = permissions;
 
   Object.defineProperty(window.navigator, "clipboard", {
     configurable: true,
@@ -134,7 +139,11 @@ function mountPanel(t, {
   };
 
   const root = document.getElementById("block-flow-release");
-  const handle = bindFlowReleasePanel(root, { flowRelease, clock });
+  const handle = bindFlowReleasePanel(root, {
+    flowRelease,
+    clock,
+    ...(typeof ensureOptionalAccess === "function" ? { ensureOptionalAccess } : {}),
+  });
 
   t.after(() => {
     handle?.destroy?.();
@@ -353,6 +362,8 @@ test("renders all relay states, roles, upstream modes, browser counts, and devic
   });
   assert.equal("machineId" in sanitized, false);
   assert.equal("browserToken" in sanitized, false);
+  assert.equal(sanitized.bootstrapError, "");
+  assert.equal(sanitized.daemonReachable, false);
   assert.equal(ctx.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
   assert.equal(ctx.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
   assert.equal(ctx.root.textContent.includes("plm-secret-machine-id-9999"), false);
@@ -784,4 +795,383 @@ test("follower submits pair code for zero-login join, handles validation, invali
   });
   assert.equal(ctx.q("[data-flow-relay=state]").textContent, "本机中继在线");
   assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("enabling relay requests nativeMessaging on the user gesture and never flashes success while disconnected", async (t) => {
+  const permissionCalls = [];
+  let relayState = {
+    enabled: false,
+    connected: false,
+    state: "disabled",
+    role: "direct",
+    mode: "direct",
+    browserCount: 0,
+    lastError: "",
+    bootstrapError: "",
+  };
+  const phases = [
+    { bootstrapError: "", lastError: "daemon_unavailable", state: "error" },
+    { bootstrapError: "native_host_outdated", lastError: "daemon_unavailable", state: "error" },
+    { bootstrapError: "native_permission_denied", lastError: "", state: "error" },
+    { bootstrapError: "", lastError: "", state: "revoked" },
+  ];
+  let phase = 0;
+  const ctx = mountPanel(t, {
+    permissions: {
+      contains: async () => false,
+      request: async (query) => {
+        permissionCalls.push(query);
+        return false;
+      },
+    },
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.setEnabled") {
+        const next = phases[Math.min(phase, phases.length - 1)];
+        relayState = msg.enabled
+          ? {
+            enabled: true,
+            connected: false,
+            role: "direct",
+            isAuthLeader: false,
+            mode: "direct",
+            browserCount: 0,
+            state: next.state,
+            lastError: next.lastError,
+            bootstrapError: next.bootstrapError,
+            daemonReachable: false,
+          }
+          : {
+            enabled: false,
+            connected: false,
+            state: "disabled",
+            role: "direct",
+            mode: "direct",
+            browserCount: 0,
+            lastError: "",
+            bootstrapError: "",
+          };
+        return { ok: true, value: relayState };
+      }
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const toggle = ctx.q("#flow-release-relay-enabled");
+  const feedback = ctx.q("[data-flow-relay=feedback]");
+  async function flip(checked) {
+    toggle.checked = checked;
+    toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+    await flushMicrotasks(16);
+  }
+
+  await flip(true);
+  assert.deepEqual(permissionCalls, [{ permissions: ["nativeMessaging"] }]);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled" && message.enabled === true), true);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.classList.contains("ok"), false);
+  assert.doesNotMatch(feedback.textContent, /已启用本机多浏览器中继/);
+  assert.match(feedback.textContent, /未检测到本机中继服务/);
+
+  phase = 1;
+  await flip(false);
+  await flip(true);
+  assert.equal(permissionCalls.length, 2);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.match(feedback.textContent, /pagelens-host/);
+  assert.equal(ctx.q("[data-flow-relay=install-guide]").open, true);
+  assert.doesNotMatch(feedback.textContent, /已启用本机多浏览器中继/);
+
+  phase = 2;
+  await flip(false);
+  await flip(true);
+  assert.equal(permissionCalls.length, 3);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.match(feedback.textContent, /nativeMessaging/);
+  assert.match(feedback.textContent, /授权并启动本机中继/);
+  assert.equal(ctx.q("#btn-flow-relay-grant-native").hidden, false);
+  assert.doesNotMatch(feedback.textContent, /已启用本机多浏览器中继/);
+
+  phase = 3;
+  await flip(false);
+  await flip(true);
+  assert.equal(feedback.dataset.tone, "alert");
+  assert.equal(feedback.dataset.code, "device_revoked");
+  assert.match(feedback.textContent, /移除或撤销/);
+  assert.doesNotMatch(feedback.textContent, /已启用本机多浏览器中继/);
+
+  const injected = [];
+  let injectedState = {
+    enabled: false,
+    connected: false,
+    state: "disabled",
+    role: "direct",
+    mode: "direct",
+    browserCount: 0,
+    lastError: "",
+    bootstrapError: "",
+  };
+  const injectedPanel = mountPanel(t, {
+    ensureOptionalAccess: async (opts) => {
+      injected.push(opts);
+      throw new Error("user declined");
+    },
+    permissions: {
+      contains: async () => false,
+      request: async () => {
+        throw new Error("deps.ensureOptionalAccess must replace chrome.permissions");
+      },
+    },
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.setEnabled") {
+        injectedState = {
+          enabled: true,
+          connected: false,
+          state: "reconnecting",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
+          lastError: "daemon_unavailable",
+          bootstrapError: "",
+        };
+        return { ok: true, value: injectedState };
+      }
+      if (msg?.type === "pl.relay.status") return { ok: true, value: injectedState };
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+  const injectedToggle = injectedPanel.q("#flow-release-relay-enabled");
+  injectedToggle.checked = true;
+  injectedToggle.dispatchEvent(new injectedPanel.window.Event("change", { bubbles: true }));
+  await flushMicrotasks(16);
+  assert.deepEqual(injected, [{ permission: "nativeMessaging", userGesture: true }]);
+  assert.equal(injectedPanel.sentMessages.some(message => message?.type === "pl.relay.setEnabled" && message.enabled === true), true);
+  assert.equal(injectedPanel.q("[data-flow-relay=feedback]").dataset.tone, "alert");
+  assert.match(injectedPanel.q("[data-flow-relay=feedback]").textContent, /未检测到本机中继服务/);
+  assert.doesNotMatch(injectedPanel.q("[data-flow-relay=feedback]").textContent, /已启用本机多浏览器中继/);
+  assert.equal(injectedPanel.q("[data-flow-relay=feedback]").textContent.includes("本机中继连接已断开，正在尝试自动重连"), false);
+});
+
+test("setup guide grants native access, retries connect, copies the install command, and auto-opens on host failure", async (t) => {
+  const extensionId = "abcdefghijklmnopqrstuvwxyzabcdef";
+  let relayState = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "native_host_missing",
+    lastError: "",
+    daemonReachable: false,
+    machineId: "plm-secret-machine-id-9999",
+    browserToken: "plb_secret_browser_token_abc987",
+  };
+  const permissionCalls = [];
+  const ctx = mountPanel(t, {
+    runtimeId: extensionId,
+    permissions: {
+      contains: async () => false,
+      request: async (query) => {
+        permissionCalls.push(query);
+        return true;
+      },
+    },
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      if (msg?.type === "pl.relay.connect") {
+        relayState = { ...relayState, bootstrapError: "native_host_outdated" };
+        return { ok: true, value: relayState };
+      }
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const guide = ctx.q("[data-flow-relay=setup-guide]");
+  const install = ctx.q("[data-flow-relay=install-guide]");
+  const command = `node native/install-native-host.mjs --extension-id ${extensionId}`;
+  assert.match(guide.textContent, /生成 8 位浏览器配对码/);
+  assert.match(guide.textContent, /从浏览器 \/ 指纹浏览器无需登录/);
+  assert.equal(ctx.q("#flow-release-dev-form").contains(ctx.q("#flow-release-relay")), false);
+  assert.equal(ctx.q("#btn-flow-relay-grant-native").hidden, true);
+  assert.equal(ctx.q("#btn-flow-relay-retry-connect").hidden, false);
+  assert.equal(install.open, true);
+  assert.equal(ctx.q("[data-flow-relay=install-cmd]").textContent, command);
+  assert.match(guide.textContent, /install-relay-daemon\.mjs install/);
+
+  ctx.q("#btn-flow-relay-copy-install-cmd").click();
+  await flushMicrotasks();
+  assert.deepEqual(ctx.copiedTexts, [command]);
+
+  ctx.q("#btn-flow-relay-retry-connect").click();
+  await flushMicrotasks(12);
+  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.connect"), {
+    type: "pl.relay.connect",
+    forceBootstrap: true,
+    forceReconnect: true,
+  });
+  assert.equal(install.open, true);
+  assert.match(ctx.q("[data-flow-relay=detail]").textContent, /版本过旧/);
+
+  install.querySelector("summary").click();
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(install.open, false);
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: { ...relayState } } });
+  await flushMicrotasks();
+  assert.equal(install.open, false, "manual collapse stays closed for the same host failure");
+
+  relayState = { ...relayState, bootstrapError: "native_permission_denied", lastError: "" };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  assert.equal(ctx.q("#btn-flow-relay-grant-native").hidden, false);
+  assert.equal(ctx.q("#btn-flow-relay-retry-connect").hidden, false);
+
+  ctx.q("#btn-flow-relay-grant-native").click();
+  await flushMicrotasks(12);
+  assert.deepEqual(permissionCalls, [{ permissions: ["nativeMessaging"] }]);
+  const connects = ctx.sentMessages.filter(message => message?.type === "pl.relay.connect");
+  assert.equal(connects.length, 2);
+  assert.deepEqual(connects.at(-1), { type: "pl.relay.connect", forceBootstrap: true, forceReconnect: true });
+  assert.equal(ctx.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
+  assert.equal(ctx.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
+});
+
+test("waiting non-leader shows the unauthenticated role and refreshAuth promotes it", async (t) => {
+  let relayState = {
+    enabled: true,
+    connected: true,
+    authenticated: false,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    relayMode: "loopback",
+    browserCount: 1,
+    deviceName: "办公室 Mac",
+    accountSlot: "主号",
+    bootstrapError: "",
+    lastError: "",
+    daemonReachable: true,
+    machineId: "plm-secret-machine-id-9999",
+    browserToken: "plb_secret_browser_token_abc987",
+  };
+  const ctx = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.refreshAuth") {
+        relayState = {
+          ...relayState,
+          role: "leader",
+          isAuthLeader: true,
+          mode: "relay_token",
+          relayMode: "relay_token",
+          authenticated: true,
+        };
+        return { ok: true, value: { ok: true } };
+      }
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  assert.equal(formatRelayRoleLabel({ connected: true, role: "follower" }), "共享登录从节点");
+  assert.equal(formatRelayRoleLabel({
+    connected: true,
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+  }), "待认证浏览器（未登录网关）");
+  assert.equal(ctx.q("[data-flow-relay=role]").textContent, "当前角色：待认证浏览器（未登录网关）");
+  assert.equal(ctx.q("#btn-flow-relay-refresh-auth").hidden, false);
+  assert.equal(ctx.q("[data-flow-relay=leader-panel]").hidden, true);
+  assert.equal(ctx.q("[data-flow-relay=follower-panel]").hidden, true);
+
+  ctx.q("#btn-flow-relay-refresh-auth").click();
+  await flushMicrotasks(12);
+  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.refreshAuth"), { type: "pl.relay.refreshAuth" });
+  assert.equal(ctx.q("[data-flow-relay=role]").textContent, "当前角色：主认证浏览器");
+  assert.equal(ctx.q("[data-flow-relay=leader-panel]").hidden, false);
+  assert.equal(ctx.q("#btn-flow-relay-refresh-auth").hidden, true);
+  assert.equal(ctx.q("#btn-flow-relay-create-pair-code").hidden, false);
+  assert.equal(ctx.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
+  assert.equal(ctx.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
+  assert.equal(ctx.storageSetCalls.length, 0);
+});
+
+test("malformed pair codes stay local and revoked state disables pair controls without hiding them", async (t) => {
+  let relayState = {
+    enabled: true,
+    connected: false,
+    state: "pair_required",
+    role: "direct",
+    isAuthLeader: false,
+    mode: "direct",
+    browserCount: 0,
+    lastError: "pair_required",
+    bootstrapError: "",
+  };
+  const ctx = mountPanel(t, {
+    onMessage: async (msg) => {
+      if (msg?.type === "pl.relay.status") return { ok: true, value: relayState };
+      return { ok: true, value: {} };
+    },
+  });
+  await flushMicrotasks();
+
+  const input = ctx.q("#flow-release-relay-pair-input");
+  const button = ctx.q("#btn-flow-relay-pair");
+  const feedback = ctx.q("[data-flow-relay=feedback]");
+  assert.match(ctx.q("label[for='flow-release-relay-pair-input']").textContent, /仅从浏览器 \/ 指纹浏览器填写/);
+  assert.match(input.getAttribute("placeholder"), /区分大小写/);
+  assert.match(input.getAttribute("placeholder"), /43 位批量票据/);
+
+  for (const bad of ["1234", "bad code"]) {
+    input.value = bad;
+    button.click();
+    await flushMicrotasks(8);
+    assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false, bad);
+    assert.equal(feedback.dataset.tone, "alert");
+    assert.equal(feedback.dataset.code, "invalid_pair_input");
+    assert.match(feedback.textContent, /格式不正确/);
+    assert.equal(button.disabled, false);
+  }
+
+  relayState = { ...relayState, state: "revoked", lastError: "device_revoked" };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  assert.equal(ctx.q("[data-flow-relay=follower-panel]").hidden, false);
+  assert.equal(input.disabled, true);
+  assert.equal(button.disabled, true);
+  assert.equal(ctx.q("#btn-flow-relay-retry-connect").hidden, true);
+  input.value = "Ab12_-Cd";
+  button.click();
+  await flushMicrotasks(8);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+
+  relayState = { ...relayState, state: "pair_required", lastError: "pair_required" };
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relayState } });
+  await flushMicrotasks();
+  assert.equal(ctx.q("[data-flow-relay=follower-panel]").hidden, false);
+  assert.equal(input.disabled, false);
+  assert.equal(button.disabled, false);
+
+  const sanitized = sanitizeRelaySnapshot({
+    enabled: true,
+    connected: false,
+    state: "error",
+    bootstrapError: "native_host_missing",
+    daemonReachable: true,
+    machineId: "plm-secret-machine-id-9999",
+    browserToken: "plb_secret_browser_token_abc987",
+  });
+  assert.equal(sanitized.bootstrapError, "native_host_missing");
+  assert.equal(sanitized.daemonReachable, true);
+  assert.equal("machineId" in sanitized, false);
+  assert.equal("browserToken" in sanitized, false);
+  assert.equal(ctx.root.innerHTML.includes("plm-secret-machine-id-9999"), false);
+  assert.equal(ctx.root.innerHTML.includes("plb_secret_browser_token_abc987"), false);
 });

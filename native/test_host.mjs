@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -205,9 +206,13 @@ try {
       spawnImpl(exe, args, opts) {
         spawns += 1;
         assert(exe === process.execPath, "spawn uses process.execPath");
-        assert(Array.isArray(args) && args.length === 1 && args[0].endsWith(daemonPathSuffix), "spawn daemon path");
+        assert(Array.isArray(args) && args.length === 3 && args[0].endsWith(daemonPathSuffix), "spawn daemon path and private-dir args");
+        assert(args[1] === "--private-dir" && args[2] === relayHome, "spawn passes private dir");
         assert(opts?.detached === true && opts.stdio === "ignore", "detached stdio ignore");
-        return { unref() { unrefed = true; } };
+        const emitter = new EventEmitter();
+        emitter.unref = () => { unrefed = true; };
+        process.nextTick(() => emitter.emit("error", Object.assign(new Error("spawn failed"), { code: "ENOENT" })));
+        return emitter;
       },
       async requestControl(action, body, ctx) {
         assert(action === "bootstrap", action);

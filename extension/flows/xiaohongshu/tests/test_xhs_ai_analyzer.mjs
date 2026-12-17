@@ -2996,14 +2996,14 @@ test("analyzeXhsLeadsWithModel commits batch leads and noteInsights atomically w
 test("Bot enforces strict SSE blank-line framing for [DONE], avoids malformed-JSON content_filter heuristic, and preserves multi-data content_filter", async () => {
   const baseUrl = "https://gateway.example.org";
 
-  // 1. Stream ending with `data: [DONE]\n` (single newline, no blank line) after valid content delta rejects with INCOMPLETE.
+  // 1. Clean EOF accepts a trailing [DONE] without a blank line after content already arrived.
   for (const [label, doneTail] of [
     ["single LF without blank line", "data: [DONE]\n"],
     ["single CRLF without blank line", "data: [DONE]\r\n"],
     ["bare [DONE] without trailing newline", "data: [DONE]"],
   ]) {
     let doneCalls = 0;
-    const incompleteDone = createXhsBotCompletion({ baseUrl }, {
+    const trailingDone = createXhsBotCompletion({ baseUrl }, {
       fetchImpl: async () => {
         doneCalls += 1;
         return sseResponse([
@@ -3012,12 +3012,26 @@ test("Bot enforces strict SSE blank-line framing for [DONE], avoids malformed-JS
         ]);
       },
     });
+    assert.equal(await trailingDone({ messages: [], maxTokens: 1200 }), "已输出的有效内容", label);
+    assert.equal(doneCalls, 1, label);
+  }
+
+  for (const [label, chunks] of [
+    ["unterminated JSON content", ['data: {"choices":[{"delta":{"content":"x"}}]}\n']],
+    ["partial DONE sentinel", [
+      'data: {"choices":[{"delta":{"content":"已输出的有效内容"},"finish_reason":"stop"}]}\n\n',
+      "data: [DO",
+    ]],
+    ["empty content plus DONE", ["data: [DONE]\n"]],
+  ]) {
+    const rejected = createXhsBotCompletion({ baseUrl }, {
+      fetchImpl: async () => sseResponse(chunks),
+    });
     await assert.rejects(
-      incompleteDone({ messages: [], maxTokens: 1200 }),
+      rejected({ messages: [], maxTokens: 1200 }),
       error => error.code === BOT_MODEL_ERROR_CODES.INCOMPLETE && /未返回完整/.test(error.message),
       label,
     );
-    assert.equal(doneCalls, 1, label);
   }
 
   // 2. Malformed/truncated JSON SSE event mentioning "content_filter" classifies as INCOMPLETE (not CONTENT_FILTERED)
@@ -3403,6 +3417,164 @@ test("bot-model handles bare-CR SSE [DONE] immediately, classifies mid-frame dea
     coincidingAbort({ messages: [], signal: caller.signal }),
     error => error === callerReason && error.code === undefined && !String(error.message).includes("FOREIGN_PRIVATE_LEAK"),
   );
+});
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitFor(predicate, label) {
+  const startedAt = Date.now();
+  while (!predicate()) {
+    if (Date.now() - startedAt > 2000) throw new Error(`timed out waiting for ${label}`);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+}
+
+function concurrencyNotesAndLeads() {
+  const notes = [0, 1, 2].map(index => ({
+    noteId: `n${index}`,
+    title: `标题${index}`,
+    content: "正文",
+  }));
+  const leads = [];
+  for (let noteIndex = 0; noteIndex < notes.length; noteIndex += 1) {
+    for (let leadIndex = 0; leadIndex < 8; leadIndex += 1) {
+      leads.push({
+        userId: `u${noteIndex}-${leadIndex}`,
+        nickname: `用户${noteIndex}`,
+        role: "commenter",
+        sourceNoteId: notes[noteIndex].noteId,
+        commentExcerpt: "想了解",
+        intentScore: 10,
+        tier: "watch",
+      });
+    }
+  }
+  return { notes, leads };
+}
+
+test("analyzeXhsLeadsWithModel runs at most two batches at once and merges in index order", async () => {
+  const { notes, leads } = concurrencyNotesAndLeads();
+  const gates = [deferred(), deferred(), deferred()];
+  const started = [];
+  const finished = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const run = analyzeXhsLeadsWithModel({
+    notesWithDetails: notes,
+    leads,
+    marketingGoal: "找需求",
+    complete: async args => {
+      const payload = parseUntrustedPayloadRaw(args.messages);
+      const index = Number(String(payload.notes[0].noteId).slice(1));
+      started.push(index);
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await gates[index].promise;
+      } finally {
+        inFlight -= 1;
+      }
+      finished.push(index);
+      return leadReply({
+        insights: [{
+          noteId: payload.notes[0].noteId,
+          relevanceScore: 70 + index,
+          category: "需求",
+          summary: `摘要${index}`,
+          worthReading: true,
+        }],
+        leads: payload.leads.map(lead => ({
+          leadKey: lead.leadKey,
+          qualified: true,
+          fitScore: 60 + index,
+          tier: "medium",
+          buyerStage: "选型",
+          painPoint: `痛点${index}`,
+          matchReason: `原因${index}`,
+          suggestedAngle: SAFE_ANGLE,
+        })),
+        market: {
+          overview: `市场${index}`,
+          topPainPoints: [`痛点${index}`],
+          recommendedKeywords: [`词${index}`],
+        },
+      });
+    },
+  });
+
+  await waitFor(() => inFlight === 2 && started.length === 2, "two batches in flight");
+  assert.deepEqual(started.slice(), [0, 1]);
+  gates[0].resolve();
+  await waitFor(() => started.includes(2) && inFlight === 2, "batch 2 started");
+  assert.equal(maxInFlight, 2);
+  gates[2].resolve();
+  await waitFor(() => finished.includes(2) && !finished.includes(1), "batch 2 finished before batch 1");
+  gates[1].resolve();
+  const result = await run;
+
+  assert.equal(maxInFlight, 2);
+  assert.deepEqual(started, [0, 1, 2]);
+  assert.deepEqual(finished, [0, 2, 1]);
+  assert.deepEqual(result.noteInsights.map(item => item.noteId), ["n0", "n1", "n2"]);
+  assert.equal(result.marketSummary.overview, "市场0\n市场1\n市场2");
+  assert.deepEqual(result.marketSummary.topPainPoints, ["痛点0", "痛点1", "痛点2"]);
+  assert.equal(result.analysisStatus.status, "complete");
+  assert.equal(result.analysisStatus.totalBatches, 3);
+  assert.equal(result.analysisStatus.failedBatches, 0);
+  assert.equal(result.analysisStatus.analyzedLeads, 24);
+  assert.equal(result.leads.find(lead => lead.userId === "u0-0").intentScore, 60);
+  assert.equal(result.leads.find(lead => lead.userId === "u1-0").intentScore, 61);
+  assert.equal(result.leads.find(lead => lead.userId === "u2-0").intentScore, 62);
+});
+
+test("analyzeXhsLeadsWithModel aborts in-flight batches without an unhandled rejection", async () => {
+  const { notes, leads } = concurrencyNotesAndLeads();
+  const controller = new AbortController();
+  const reason = abortError("stop-batches");
+  const started = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const unhandled = [];
+  const onUnhandled = (error) => { unhandled.push(error); };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    const run = analyzeXhsLeadsWithModel({
+      notesWithDetails: notes,
+      leads,
+      marketingGoal: "找需求",
+      signal: controller.signal,
+      complete: args => new Promise((resolve, reject) => {
+        const payload = parseUntrustedPayloadRaw(args.messages);
+        started.push(payload.notes[0].noteId);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        const fail = () => {
+          inFlight -= 1;
+          reject(controller.signal.reason || reason);
+        };
+        if (controller.signal.aborted) fail();
+        else controller.signal.addEventListener("abort", fail, { once: true });
+      }),
+    });
+    await waitFor(() => inFlight === 2, "two batches in flight");
+    controller.abort(reason);
+    await assert.rejects(run, error => error === reason && error.name === "AbortError");
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(unhandled.length, 0);
+    assert.equal(maxInFlight, 2);
+    assert.equal(started.length, 2);
+    assert.equal(inFlight, 0);
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
 });
 
 const failures = [];

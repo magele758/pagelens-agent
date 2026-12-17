@@ -185,16 +185,22 @@ export async function openXhsWorkflowTab({
     const current = await tabApi.get(target.id).catch(() => null);
     signal?.throwIfAborted();
     if (!current || current.id !== target.id || (wantActive && current.active !== true)) {
-      throw new Error("小红书标签已关闭或切换，请重试。");
+      const error = new Error("小红书标签已关闭或切换，请重试。");
+      error.code = "xhs_tab_changed";
+      throw error;
     }
     if (current.status !== "loading") {
       if (matchesPage(current, accept)) return current;
       if (current.url && /^https?:/iu.test(current.url) && !current.pendingUrl) {
-        throw new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
+        const error = new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
+        error.code = "xhs_tab_changed";
+        throw error;
       }
     }
     if (Date.now() >= deadline) break;
     await waitWithAbort(signal, TAB_POLL_MS);
   }
-  throw new Error("小红书页面加载超时，请检查登录状态或页面访问权限后重试。");
+  const timeout = new Error("小红书页面加载超时，请检查登录状态或页面访问权限后重试。");
+  timeout.code = "xhs_page_timeout";
+  throw timeout;
 }

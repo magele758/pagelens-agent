@@ -271,3 +271,39 @@ withSettingsPage(defaultSettings(), ({ root, page }) => {
 }
 
 console.log('Passed openModelSettings direct navigation tests.');
+
+// Relay pair input must not mark the settings form dirty.
+{
+  const pageDom = new JSDOM(sidepanelHtml, { url: 'https://fixture.invalid/' });
+  const prevDoc = globalThis.document;
+  const prevOption = globalThis.Option;
+  const prevStorage = globalThis.localStorage;
+  globalThis.document = pageDom.window.document;
+  globalThis.Option = pageDom.window.Option;
+  globalThis.localStorage = pageDom.window.localStorage;
+  try {
+    const root = pageDom.window.document.getElementById('view-settings');
+    createSettingsPage({
+      root,
+      getSettings: () => defaultSettings(),
+      onModelChange() {},
+    });
+    const saveStatus = root.querySelector('#save-status');
+    const pairInput = root.querySelector('#flow-release-relay-pair-input');
+    pairInput.value = 'Ab12_-Cd';
+    pairInput.dispatchEvent(new pageDom.window.Event('input', { bubbles: true }));
+    assert.notEqual(saveStatus.textContent, '有未保存的更改');
+
+    const deviceName = root.querySelector('#flow-release-device-name');
+    deviceName.value = '办公室 Mac';
+    deviceName.dispatchEvent(new pageDom.window.Event('input', { bubbles: true }));
+    assert.equal(saveStatus.textContent, '有未保存的更改');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.Option = prevOption;
+    globalThis.localStorage = prevStorage;
+    pageDom.window.close();
+  }
+}
+
+console.log('Passed relay field dirty-form exclusion.');

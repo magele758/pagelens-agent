@@ -384,8 +384,19 @@ async function readEventStream(response, signal, authError) {
     return false;
   };
   const rejectUnterminated = () => {
+    // Called only on clean EOF. Abort and timeout leave this function via signal.throwIfAborted().
+    // ai-agent-node forwards upstream bytes verbatim and may omit the blank line after `data: [DONE]`.
+    // Accept that sentinel only when earlier blank-line-terminated events already delivered content.
+    const delivered = state.text.trim().length > 0;
+    const trailingDone = delivered && (
+      (eventDataLines.length === 1
+        && eventDataLines[0] === "[DONE]"
+        && isIgnorableSseTrailing(lineBuffer))
+      || (eventDataLines.length === 0 && /^data: ?\[DONE\]$/.test(lineBuffer))
+    );
+    if (trailingDone) return;
     if (isIgnorableSseTrailing(lineBuffer)) lineBuffer = "";
-    // WHATWG: no event, including `data: [DONE]`, is complete without a blank line.
+    // Truncated JSON, a partial `[DONE]`, or `[DONE]` before any content stays incomplete.
     if (eventDataLines.length > 0 || lineBuffer.trim().length > 0) {
       throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
     }
@@ -611,6 +622,12 @@ export function createXhsGatewayDefaultCompletion(options = {}, { fetchImpl = gl
   });
 }
 
+function preconditionError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 // The caller supplies the verified gateway for this task. Neither the dispatch
 // parameters nor the user's preferred chat provider can redirect analysis.
 export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch, timeoutMs } = {}) {
@@ -619,17 +636,17 @@ export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch, t
   try {
     gateway = new URL(base);
   } catch {
-    throw new Error("请先连接并授权工作流网关。");
+    throw preconditionError("请先连接并授权工作流网关。", "gateway_not_ready");
   }
   if (status?.enabled === false || status?.hasHostPermission === false ||
       !isSafeGatewayUrl(gateway, base)) {
-    throw new Error("请先连接并授权工作流网关。");
+    throw preconditionError("请先连接并授权工作流网关。", "gateway_not_ready");
   }
   const endpoint = `${base}${MODEL_COMPLETIONS_PATH}`;
   const industry = industryHeaders(status.industryCode);
   const edition = status.identity?.edition ?? status.identity?.clientType;
   if (edition && (status.industryCode || String(edition).startsWith("0-")) && edition !== `0-${status.industryCode}`) {
-    throw new Error("工作流网关的行业与当前账号不一致。");
+    throw preconditionError("工作流网关的行业与当前账号不一致。", "industry_mismatch");
   }
   return createGatewayCompletion({
     endpoint,

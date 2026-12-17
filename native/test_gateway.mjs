@@ -392,6 +392,13 @@ try {
 
   const wrapper = hostWrapperSource({ nodePath: "/usr/bin/node", hostPath: "/opt/pagelens-host.mjs", pathEnv: "/usr/bin" });
   assert.match(wrapper, /exec "\/usr\/bin\/node" "\/opt\/pagelens-host\.mjs" "\$@"\n$/);
+  assert.equal(wrapper, '#!/bin/sh\nexport PATH="/usr/bin"\nexec "/usr/bin/node" "/opt/pagelens-host.mjs" "$@"\n');
+  const escapedWrapper = hostWrapperSource({
+    nodePath: "/usr/bin/node",
+    hostPath: '/opt/pa$`g\\host.mjs',
+    pathEnv: '/usr/bin/$`bin',
+  });
+  assert.equal(escapedWrapper, '#!/bin/sh\nexport PATH="/usr/bin/\\$\\`bin"\nexec "/usr/bin/node" "/opt/pa\\$\\`g\\\\host.mjs" "$@"\n');
   const macDirs = browserUserDataDirs({ platform: "darwin", home: "/Users/u" });
   for (const suffix of ["Microsoft Edge", "BraveSoftware/Brave-Browser", "Arc/User Data", "com.operasoftware.Opera", "Vivaldi"]) {
     assert.ok(macDirs.some((dir) => dir.endsWith(suffix)), suffix);
