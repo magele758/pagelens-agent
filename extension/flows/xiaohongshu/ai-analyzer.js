@@ -46,7 +46,7 @@ const MAX_BATCH_CHARS = 6000;
 const KEYWORD_TEMPERATURE = 0.3;
 const KEYWORD_MAX_TOKENS = 1200;
 const JSON_OBJECT_START_RE = /^\{\s*"/;
-const JSON_ARRAY_START_RE = /^\[\s*(?:\{|\[|")/;
+const JSON_ARRAY_START_RE = /^\[\s*(?:"|-?\d|true\b|false\b|null\b|\{|\[)/;
 const SPLITTABLE_ERROR_CODES = new Set([
   BOT_MODEL_ERROR_CODES.TRUNCATED,
   "model_invalid_json",
@@ -824,6 +824,18 @@ function leadKeyOf(lead, index) {
   return ident(lead?.userId) || ident(lead?.profileUrl) || ident(lead?.nickname) || `lead-${index}`;
 }
 
+function uniqueLeadKey(lead, index, usedKeys) {
+  const base = leadKeyOf(lead, index);
+  let candidate = base;
+  let suffix = index;
+  while (usedKeys.has(candidate)) {
+    candidate = `${base}#${suffix}`;
+    suffix += 1;
+  }
+  usedKeys.add(candidate);
+  return candidate;
+}
+
 function commentOf(lead) {
   return lead?.commentExcerpt || lead?.commentSnippet || lead?.comment || lead?.text || "";
 }
@@ -981,7 +993,7 @@ function regroupLeadEntries(entries, extraNotePieces = []) {
   return order.map(key => grouped.get(key));
 }
 
-function splitBatchInHalf(pieces, updates) {
+function splitBatchInHalf(pieces, updatesByIndex, leadIndexByRef) {
   const uncovered = [];
   const leadlessNotes = [];
   for (const piece of pieces) {
@@ -990,7 +1002,10 @@ function splitBatchInHalf(pieces, updates) {
       continue;
     }
     for (const lead of piece.leads) {
-      if (!updates.has(lead.leadKey)) uncovered.push({ note: piece.note, lead });
+      const entryIndex = leadIndexByRef.get(lead);
+      if (entryIndex === undefined || !updatesByIndex.has(entryIndex)) {
+        uncovered.push({ note: piece.note, lead });
+      }
     }
   }
   if (uncovered.length <= 1) return [];
@@ -1036,7 +1051,7 @@ function normalizeTier(value, qualified) {
 }
 
 function normalizeLeadUpdate(item) {
-  const qualified = Boolean(item?.qualified);
+  const qualified = item?.qualified === true;
   const tier = normalizeTier(item?.tier, qualified);
   return {
     qualified,
@@ -1071,11 +1086,11 @@ function normalizeMarketInsight(item) {
   };
 }
 
-function baselineLead(lead, index) {
+function baselineLead(lead, index, leadKey = leadKeyOf(lead, index)) {
   // Repeated re-analysis must keep the original rule score, not the previous AI score.
   return {
     ...lead,
-    leadKey: leadKeyOf(lead, index),
+    leadKey,
     ruleIntentScore: lead?.ruleIntentScore ?? lead?.intentScore ?? 0,
     ruleTier: lead?.ruleTier ?? lead?.tier ?? "watch",
   };
@@ -1233,7 +1248,13 @@ export async function analyzeXhsLeadsWithModel({
 } = {}) {
   throwIfStopped(signal);
   const rawLeads = (Array.isArray(leads) ? leads : []).filter(lead => lead && typeof lead === "object");
-  const keyed = rawLeads.map((lead, index) => baselineLead(lead, index));
+  const usedKeys = new Set();
+  const leadIndexByRef = new WeakMap();
+  const keyed = rawLeads.map((lead, index) => {
+    const entry = baselineLead(lead, index, uniqueLeadKey(lead, index, usedKeys));
+    leadIndexByRef.set(entry, index);
+    return entry;
+  });
   const units = buildUnits(notesWithDetails, keyed);
   const goal = clean(marketingGoal);
   const keywordList = textList(keywords, { limit: 20, itemLimit: 40 });
@@ -1268,7 +1289,7 @@ export async function analyzeXhsLeadsWithModel({
   }
   const batches = packUnits(units);
   const totalBatches = batches.length;
-  const updates = new Map();
+  const updatesByIndex = new Map();
   const noteInsights = [];
   const marketInsights = [];
   const analyzedNoteIds = new Set();
@@ -1280,7 +1301,15 @@ export async function analyzeXhsLeadsWithModel({
   const executeBatch = async (pieces) => {
     throwIfStopped(signal);
     const batchNotes = new Set(pieces.map(piece => piece.note.noteId).filter(Boolean));
-    const batchLeads = new Set(pieces.flatMap(piece => piece.leads.map(lead => lead.leadKey)));
+    const batchLeadIndexByKey = new Map();
+    for (const piece of pieces) {
+      for (const lead of piece.leads) {
+        const entryIndex = leadIndexByRef.get(lead);
+        if (entryIndex !== undefined && !batchLeadIndexByKey.has(lead.leadKey)) {
+          batchLeadIndexByKey.set(lead.leadKey, entryIndex);
+        }
+      }
+    }
     const text = await runComplete(resolved, {
       messages: analysisMessages({ goal, keywords: keywordList, pieces }),
       temperature: 0.2,
@@ -1305,17 +1334,19 @@ export async function analyzeXhsLeadsWithModel({
       }
     }
     const matchedBatchUpdates = [];
-    const seenBatchLeads = new Set();
+    const seenBatchIndices = new Set();
     if (hasLeadsArray) {
       for (const item of parsed.leads) {
         if (!item || typeof item !== "object" || Array.isArray(item)) continue;
         const leadKey = ident(item.leadKey);
-        if (!batchLeads.has(leadKey) || seenBatchLeads.has(leadKey)) continue;
-        seenBatchLeads.add(leadKey);
-        matchedBatchUpdates.push([leadKey, normalizeLeadUpdate(item)]);
+        if (!batchLeadIndexByKey.has(leadKey)) continue;
+        const entryIndex = batchLeadIndexByKey.get(leadKey);
+        if (seenBatchIndices.has(entryIndex)) continue;
+        seenBatchIndices.add(entryIndex);
+        matchedBatchUpdates.push([entryIndex, normalizeLeadUpdate(item)]);
       }
     }
-    if (batchLeads.size > 0) {
+    if (batchLeadIndexByKey.size > 0) {
       if (!hasLeadsArray || matchedBatchUpdates.length === 0) {
         throw modelError("模型没有返回完整的线索分析对象。", "model_invalid_json");
       }
@@ -1323,8 +1354,8 @@ export async function analyzeXhsLeadsWithModel({
       throw modelError("模型没有返回线索分析对象。", "model_invalid_json");
     }
     for (const insight of stagedInsights) noteInsights.push(insight);
-    for (const [leadKey, update] of matchedBatchUpdates) {
-      if (!updates.has(leadKey)) updates.set(leadKey, update);
+    for (const [entryIndex, update] of matchedBatchUpdates) {
+      if (!updatesByIndex.has(entryIndex)) updatesByIndex.set(entryIndex, update);
     }
     marketInsights.push(normalizeMarketInsight(parsed.marketInsight));
     for (const noteId of batchNotes) analyzedNoteIds.add(noteId);
@@ -1349,7 +1380,7 @@ export async function analyzeXhsLeadsWithModel({
       if (isAbortError(error)) throw error;
       const initialCode = resolveModelErrorCode(error);
       const subBatches = isSplittableError(error) && batchLeadCount(pieces) > 1
-        ? splitBatchInHalf(pieces, updates)
+        ? splitBatchInHalf(pieces, updatesByIndex, leadIndexByRef)
         : [];
       if (subBatches.length < 2) {
         failedBatches += 1;
@@ -1381,10 +1412,9 @@ export async function analyzeXhsLeadsWithModel({
       }
     }
   }
-  const analyzed = keyed.map(lead => {
-    const update = updates.get(lead.leadKey);
-    return update ? applyLeadUpdate(lead, update) : lead;
-  });
+  const analyzed = keyed.map((lead, idx) => (
+    updatesByIndex.has(idx) ? applyLeadUpdate(lead, updatesByIndex.get(idx)) : lead
+  ));
   const status = succeeded && failedBatches ? "partial" : succeeded ? "complete" : "failed";
   const warning = failedBatches
     ? `${status === "partial" ? "部分批次分析失败，已保留未完成线索的规则评分。" : "线索分析失败，已保留规则评分。"}${failures[0]}`
