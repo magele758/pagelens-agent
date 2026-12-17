@@ -816,8 +816,13 @@ function crmHttpEnvelopeFailed(json) {
   const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
   if (json?.success === false || nested?.success === false) return true;
   if (nested?.ok === false) return true;
-  if (json?.error || nested?.error) return true;
-  return negativeGatewayCode(json?.code) || negativeGatewayCode(nested?.code);
+  if (nested?.error) return true;
+  if (negativeGatewayCode(json?.code) || negativeGatewayCode(nested?.code)) return true;
+  // { ok:false, error, message } keeps the historical http_error path. An error
+  // with no top-level message, including { ok:false, error }, is a business failure.
+  if (!json?.error) return false;
+  const explicitRejection = json.ok === false && typeof json.message === "string" && json.message.trim();
+  return !explicitRejection;
 }
 
 function envelopeFailMessage(json, text) {
@@ -1015,8 +1020,10 @@ export async function uploadXhsLeadsToCrm({
         ...requestIdField,
       });
     }
-    if (json.ok === false) {
-      return fail("http_error", withRequestId(textMessage(json, text, "CRM 上传失败。"), requestId), {
+    // Nested business errors ({ ok:false, data:{ error } } / { ok:false, error }) are
+    // server_error. A bare { ok:false } or { ok:false, message } stays http_error.
+    if (crmHttpEnvelopeFailed(json)) {
+      return fail("server_error", withRequestId(envelopeFailMessage(json, text), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
@@ -1024,8 +1031,8 @@ export async function uploadXhsLeadsToCrm({
         ...requestIdField,
       });
     }
-    if (crmHttpEnvelopeFailed(json)) {
-      return fail("server_error", withRequestId(envelopeFailMessage(json, text), requestId), {
+    if (json.ok === false) {
+      return fail("http_error", withRequestId(textMessage(json, text, "CRM 上传失败。"), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
