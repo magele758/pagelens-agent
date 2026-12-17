@@ -35,6 +35,8 @@ export function formatToolArchivePreview(manifest, fullText, previewChars = PREV
 
 export function parseHandleFromText(text) {
   if (typeof text !== "string") return undefined;
+  const pub = /`?(pl\.art\.art_[a-zA-Z0-9_-]+)`?/.exec(text);
+  if (pub) return pub[1];
   const match = /`?(art_[a-zA-Z0-9_-]+)`?/.exec(text);
   return match ? match[1] : undefined;
 }

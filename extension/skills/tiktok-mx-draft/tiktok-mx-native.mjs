@@ -1,6 +1,24 @@
 import { NATIVE_HOST_NAME } from "../../lib/native-host.js";
+import { executePtcToolCall, PTC_DENIED_TOOLS } from "../../lib/agent/ptc-tool-gate.js";
 import { isMxSellerManageReturn, runMxDraftJob, runMxDraftRead } from "./tiktok-mx-editor.mjs";
 import { SELLER_LOGIN_ERROR, isSellerLoginUrl, mxManageUrl, mxSellerRequest, mxSellerUrlAllowed } from "./tiktok-mx-seller-request.mjs";
+
+// Host scripts pass code strings with no ptc flag. Only PTC-marked calls consult the gate.
+async function callGuarded(tool, args, call, effectiveArgs, bannedMessage) {
+  if (args?.ptc === true) {
+    const gated = await executePtcToolCall({
+      tool,
+      args,
+      targetUrl: args.url || "",
+      userUrl: args.url || "",
+      native: (name, next) => call(name, next),
+    });
+    if (!gated.allowed) throw Error(gated.denial || "PTC tool denied");
+    return gated.result;
+  }
+  if (PTC_DENIED_TOOLS.has(tool)) throw Error(bannedMessage);
+  return call(tool, effectiveArgs);
+}
 
 const tools = new Set(["open_tab", "list_tabs", "close_tab", "run_js", "reload_tab", "activate_tab",
   "wait_for", "upload_file", "trusted_type", "press_keys", "navigate_tab"]);
@@ -68,7 +86,7 @@ export function createDraftTransport(sourceId, call, tabUrl, { draftId } = {}) {
     const effectiveArgs = tool === "open_tab" && (args?.groupTitle != null || args?.groupWithTab != null)
       ? { ...args, newWindow: true }
       : args;
-    const reply = await call(tool, effectiveArgs);
+    const reply = await callGuarded(tool, args, call, effectiveArgs, "Unexpected draft tool " + tool);
     if (!reply.ok) throw Error(reply.error?.message || JSON.stringify(reply.error));
     if (tool === "open_tab") for (const id of [reply.result.tabId, ...(reply.result.backgroundTabIds || [])]) owned.add(id);
     if (tool === "list_tabs") {
@@ -124,7 +142,7 @@ export function createMxSellerTransport(parameters, call, tabUrl) {
     const effectiveArgs = tool === "open_tab" && (args?.groupTitle != null || args?.groupWithTab != null)
       ? { ...args, newWindow: true }
       : args;
-    const reply = await call(tool, effectiveArgs);
+    const reply = await callGuarded(tool, args, call, effectiveArgs, "Unexpected TikTok MX seller action or tool");
     if (!reply.ok) throw Error(reply.error?.message || JSON.stringify(reply.error));
     if (tool === "open_tab") owned.add(reply.result.tabId);
     if (tool === "close_tab") owned.delete(args.tabId);

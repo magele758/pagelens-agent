@@ -202,6 +202,8 @@ export function formatToolResultStub(name = "tool", ref = null) {
 
 export function extractHandle(text) {
   if (typeof text !== "string") return null;
+  const pub = /`?(pl\.art\.art_[a-zA-Z0-9_-]+)`?/.exec(text);
+  if (pub) return pub[1];
   const m = /`?(art_[a-zA-Z0-9_-]+)`?/.exec(text);
   return m ? m[1] : null;
 }

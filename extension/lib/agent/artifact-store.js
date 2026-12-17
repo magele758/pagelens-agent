@@ -75,18 +75,25 @@ export async function saveArtifact({ sessionId = "default", toolName = "tool", c
   return manifest;
 }
 
+function storedHandle(handle) {
+  const h = String(handle);
+  // One public prefix only. pl.art.art_* resolves to the stored art_* record.
+  return h.startsWith(ARTIFACT_PREFIX) ? h.slice(ARTIFACT_PREFIX.length) : h;
+}
+
 export async function getArtifact(handle, sessionId) {
   if (!handle) return null;
+  const key = storedHandle(handle);
   // 1. Check L1 Memory
-  let record = memoryArtifacts.get(handle);
+  let record = memoryArtifacts.get(key);
   if (record) return record;
 
   // 2. Check L2 IndexedDB
   if (idbAvailable()) {
     try {
-      record = await idbGet(ARTIFACT_PREFIX + handle);
+      record = await idbGet(ARTIFACT_PREFIX + key);
       if (record) {
-        memoryArtifacts.set(handle, record);
+        memoryArtifacts.set(key, record);
         return record;
       }
     } catch {
