@@ -60,6 +60,7 @@ import { initSessionTabs } from "./session-tabs.js";
 import { initOriginPacerBar } from "./origin-pacer-bar.js";
 import {
   applyMerchantDefaultModel,
+  isMerchantProfileLocked,
   loadUiProfile,
   readMerchantSupportUnlocked,
   resolveMerchantWorkbenchUrl,
@@ -664,6 +665,11 @@ function wire(flowRelease) {
   const prepareXhs = options => flowRelease.prepareWorkflow(XHS_PILOT_FLOW_ID, options);
   const openXiaohongshuLeadDiscovery = bindXiaohongshuLeadPanel({
     getTargetTab: pickTargetTab, getSettings: () => state.settings, isAgentBusy: () => hasAnyBusySession(), downloadText, onBack,
+    onOpenModelSettings: () => {
+      renderSettingsForm();
+      setView("settings");
+      settingsPage?.openModelSettings?.({ isMerchantLocked: isMerchantProfileLocked(document.documentElement) });
+    },
     prepareRemoteFlow: prepareXhs,
     reportRemoteEvent: typeof flowRelease.reportFlowEvent === "function"
       ? (event, info) => (flowRelease.enabled
@@ -1217,7 +1223,16 @@ setTimeout(() => {
   line.textContent = "侧栏脚本未启动。请在侧栏空白处右键→检查，看 [pagelens] 日志（不要看 chrome://extensions 的 Service Worker）。";
 }, 3000);
 
-async function initMerchantProfile(uiProfile, flowRelease) {
+async function readFlowReleaseStatus(flowRelease) {
+  if (typeof flowRelease?.getStatus !== "function") return null;
+  try {
+    return await Promise.resolve(flowRelease.getStatus());
+  } catch {
+    return null;
+  }
+}
+
+async function initMerchantProfile(uiProfile, flowRelease, { flowReleaseBaseUrl = "" } = {}) {
   if (!uiProfile?.isMerchant) return;
   const docEl = document.documentElement;
   docEl.dataset.uiProfile = "merchant";
@@ -1252,10 +1267,11 @@ async function initMerchantProfile(uiProfile, flowRelease) {
       const conn = data?.["pl.crossBorderWorker.connection"];
       const st = data?.["pl.crossBorderWorker.status"];
       const connected = Boolean(conn?.token && (st?.connected !== false));
+      const flowReleaseStatus = await readFlowReleaseStatus(flowRelease);
       const workbenchHref = resolveMerchantWorkbenchUrl({
         profileWorkbenchUrl: uiProfile.workbenchUrl,
         workerWorkbenchUrl: conn?.workbenchUrl,
-        gatewayBaseUrl: uiProfile.gatewayBaseUrl || flowRelease?.baseUrl,
+        gatewayBaseUrl: uiProfile.gatewayBaseUrl || (flowReleaseStatus?.baseUrl ?? flowReleaseBaseUrl) || flowRelease?.baseUrl || "",
       });
       const badge = $("merchant-conn-badge");
       if (badge) {
@@ -1339,14 +1355,16 @@ async function boot() {
       } catch {
         // ignore
       }
+      const initialFlowReleaseStatus = await readFlowReleaseStatus(flowRelease);
+      const flowReleaseBaseUrl = initialFlowReleaseStatus?.baseUrl || flowRelease?.baseUrl || "";
       state.settings = applyMerchantDefaultModel(state.settings, {
         isModelReadyFn: isModelReady,
         resolveModelFn: resolveModel,
         gatewayBaseUrl: uiProfile.gatewayBaseUrl,
         workerBase,
-        flowReleaseBaseUrl: flowRelease?.baseUrl,
+        flowReleaseBaseUrl,
       });
-      await initMerchantProfile(uiProfile, flowRelease);
+      await initMerchantProfile(uiProfile, flowRelease, { flowReleaseBaseUrl });
     }
     wire(flowRelease);
     syncHistSortControls(state.histSort);

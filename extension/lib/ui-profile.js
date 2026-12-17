@@ -155,3 +155,8 @@ export function writeMerchantSupportUnlocked(unlocked, storage = globalThis.sess
     // Ignore storage errors
   }
 }
+
+export function isMerchantProfileLocked(rootElement = globalThis.document?.documentElement) {
+  return rootElement?.dataset?.uiProfile === MERCHANT_PROFILE
+    && rootElement?.dataset?.merchantUnlocked !== "1";
+}
