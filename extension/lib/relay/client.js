@@ -1738,24 +1738,24 @@ export function createRelayClient(deps = {}) {
       } catch (error) {
         res = { code: error?.code, status: error?.status, error: error?.message };
       }
-      if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+      if (!isConnectAttempt(attemptGen)) return null;
       if ((res?.code === "device_revoked" || Number(res?.status) === 410) && res?.overflow === true
           && bootstrapDeviceId && !config?.relayId && !config?.browserToken && !(Number(config?.authSeq) > 0)) {
         const localUnenrolled = await withFlowReleaseDeviceLock(async () =>
           String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim());
-        if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+        if (!isConnectAttempt(attemptGen)) return null;
         if (localUnenrolled === bootstrapDeviceId) {
+          if (pairingInFlight) return null;
           const freshRequest = {
             op: "relay.bootstrap",
             ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
           };
-          if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
           try {
             res = await nativeSendImpl(freshRequest, { interactive: false, timeoutMs: BOOTSTRAP_TIMEOUT_MS });
           } catch (error) {
             res = { code: error?.code, status: error?.status, error: error?.message };
           }
-          if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+          if (!isConnectAttempt(attemptGen)) return null;
         }
       }
       if (res?.code === "device_revoked" || Number(res?.status) === 410) {
@@ -1768,6 +1768,7 @@ export function createRelayClient(deps = {}) {
         }, { generation: attemptGen });
         return null;
       }
+      if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
       if (!res || res.ok !== true || !res.browserToken || !isValidPort(res.port)) {
         lastBootstrapError = classifyBootstrapError(res);
         return null;
@@ -1912,7 +1913,10 @@ export function createRelayClient(deps = {}) {
       if (forceBootstrap || !current.browserToken) {
         step1Bootstrapped = true;
         const bootstrapped = await tryNativeBootstrap(current, attemptGen);
-        if (!isConnectAttempt(attemptGen)) return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        if (!isConnectAttempt(attemptGen) || (pairingInFlight && !fromPair)) {
+          if (attemptGen === socketGeneration) connecting = false;
+          return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        }
         if (bootstrapped?.browserToken) {
           current = bootstrapped;
         }
@@ -1940,7 +1944,10 @@ export function createRelayClient(deps = {}) {
         const bootstrapped = await tryNativeBootstrap(current, attemptGen, {
           preserveExistingToken: Boolean(current.browserToken),
         });
-        if (!isConnectAttempt(attemptGen)) return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        if (!isConnectAttempt(attemptGen) || (pairingInFlight && !fromPair)) {
+          if (attemptGen === socketGeneration) connecting = false;
+          return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        }
         if (bootstrapped && isValidPort(bootstrapped.port)) {
           current = bootstrapped;
           const rechecked = await discoverRelayPort({
@@ -2178,35 +2185,35 @@ export function createRelayClient(deps = {}) {
     if (pairingInFlight) {
       return { ok: false, code: "pairing_in_progress", error: "正在配对本机中继，请稍候。" };
     }
-    while (pendingRevocation) {
-      await pendingRevocation.catch(() => {});
-    }
-    if (pairingInFlight) {
-      return { ok: false, code: "pairing_in_progress", error: "正在配对本机中继，请稍候。" };
-    }
     if (revocation || unregisterPromise || stopPromise) {
       return { ok: false, code: "device_revoked" };
     }
     pairingInFlight = true;
     clearReconnectTimer();
-    if (socket || connecting) {
-      closeConnection(1000, "pairing", "relay_pairing", "正在配对本机中继");
-      syncPollerAggregation();
-    } else {
-      socketGeneration += 1;
-      sessionAbort.abort();
-      sessionAbort = new AbortController();
-    }
-    const gen = socketGeneration;
     let revokedDuringCheck = false;
     try {
-      while (activeBootstrapPromise) {
-        await activeBootstrapPromise.catch(() => {});
+      // Wait for any already-started native bootstrap or queued socket revocation BEFORE
+      // closing sockets / bumping socketGeneration so an in-flight 410 device_revoked
+      // can still pass its generation guard and persist terminal revocation.
+      while (activeBootstrapPromise || pendingRevocation) {
+        if (activeBootstrapPromise) await activeBootstrapPromise.catch(() => {});
+        if (pendingRevocation) await pendingRevocation.catch(() => {});
       }
-      while (pendingRevocation) {
-        await pendingRevocation.catch(() => {});
+      if (revocation) {
+        revokedDuringCheck = true;
+        return { ok: false, code: "device_revoked" };
       }
-      if (revocation || await readRelayRevocation() || await readSharedRevocation()) {
+      if (unregisterPromise || stopPromise) return { ok: false, code: "cancelled" };
+      if (socket || connecting) {
+        closeConnection(1000, "pairing", "relay_pairing", "正在配对本机中继");
+        syncPollerAggregation();
+      } else {
+        socketGeneration += 1;
+        sessionAbort.abort();
+        sessionAbort = new AbortController();
+      }
+      const gen = socketGeneration;
+      if (await readRelayRevocation() || await readSharedRevocation()) {
         revokedDuringCheck = true;
         return { ok: false, code: "device_revoked" };
       }

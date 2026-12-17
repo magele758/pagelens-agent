@@ -247,6 +247,19 @@ try {
   assert(mode500Rejected, "rejects private directory mode 0500");
 
   if (process.platform !== "win32") {
+    const mode1700PrivateDir = path.join(relayDaemonTests, "mode-1700-private");
+    fs.mkdirSync(mode1700PrivateDir, { mode: 0o700 });
+    fs.chmodSync(mode1700PrivateDir, 0o1700);
+    let mode1700Rejected = false;
+    try {
+      ensureSecurePrivateDirAndStderrLog(mode1700PrivateDir);
+    } catch (error) {
+      mode1700Rejected = /permissions must be 0700/.test(error.message);
+    }
+    assert(mode1700Rejected, "rejects private directory with sticky bit mode 01700");
+  }
+
+  if (process.platform !== "win32") {
     const fifoPrivateDir = path.join(relayDaemonTests, "fifo-private");
     fs.mkdirSync(fifoPrivateDir, { mode: 0o700 });
     fs.chmodSync(fifoPrivateDir, 0o700);
@@ -292,6 +305,31 @@ try {
     const bootout = stopCalls.find((call) => call.args[0] === "bootout");
     assert(bootout, "stop boots out launch agent");
     assert(bootout.timeoutMs === 1750, "bootout receives remaining deadline timeout: " + bootout.timeoutMs);
+
+    // Sub-100ms remaining budget must NOT be inflated to 100ms for either bootout or post-bootout print.
+    const tightCalls = [];
+    mockedNow = 10000;
+    const tightService = launchAgent([process.execPath, "relay-daemon.mjs"], {
+      privateDir: lazyPrivateDir,
+      serviceCommandFn(program, args, required, timeoutMs) {
+        tightCalls.push({ args, timeoutMs });
+        if (tightCalls.length === 1) {
+          mockedNow += 1975; // leaves exactly 25ms before 2000ms deadline
+          return true;
+        }
+        mockedNow += timeoutMs;
+        return true;
+      },
+    });
+    let tightTimedOut = false;
+    try {
+      tightService.stop();
+    } catch (error) {
+      tightTimedOut = /Timed out waiting/.test(error.message);
+    }
+    assert(tightTimedOut, "stop enforces strict sub-100ms remaining deadline");
+    const tightBootout = tightCalls.find((call) => call.args[0] === "bootout");
+    assert(tightBootout && tightBootout.timeoutMs === 25, "bootout caps timeout to exact 25ms remaining: " + tightBootout?.timeoutMs);
   } finally {
     if (performanceNowDescriptor) Object.defineProperty(performance, "now", performanceNowDescriptor);
     else delete performance.now;

@@ -8153,3 +8153,71 @@ test("P2: pl.relay.refreshAuth awaits daemon STATUS_UPDATE ack before returning 
     await client.disconnect({ keepEnabled: false }).catch(() => {});
   }
 });
+
+test("R3r4 P1: pair() preserves active bootstrap generation while awaiting it so native 410 device_revoked persists revocation and blocks /v1/pair", async () => {
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  let pairFetchCalls = 0;
+  let nativeEnteredResolve;
+  const nativeEntered = new Promise((resolve) => { nativeEnteredResolve = resolve; });
+  let releaseNative;
+
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-revoked-during-boot-01");
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId: "plr_old_relay",
+    browserToken: "old-token-must-be-cleared",
+    authSeq: 2,
+  }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    nativeSend: async () => {
+      nativeEnteredResolve();
+      await new Promise((resolve) => { releaseNative = resolve; });
+      return { ok: false, op: "relay.bootstrap", status: 410, code: "device_revoked", error: "device_revoked" };
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/pair")) {
+        pairFetchCalls += 1;
+        return jsonResponse({ ok: false, code: "invalid_pair_credential" }, 403);
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => createMockWebSocket(),
+  });
+
+  try {
+    const connectPromise = client.connect({ forceBootstrap: true });
+    await nativeEntered;
+
+    const pairPromise = client.pair({ code: "REVK1234" });
+    await flushMicrotasks();
+
+    // Release native 410 device_revoked while pair() is awaiting activeBootstrapPromise.
+    releaseNative();
+
+    const [connectRes, pairRes] = await Promise.all([connectPromise, pairPromise]);
+    assert.equal(connectRes.ok, false);
+    assert.equal(connectRes.code, "device_revoked");
+    assert.equal(pairRes.ok, false);
+    assert.equal(pairRes.code, "device_revoked");
+    assert.equal(pairFetchCalls, 0, "pair() must NOT call /v1/pair after in-flight bootstrap receives 410 device_revoked");
+
+    const snap = await client.getStatus();
+    assert.equal(snap.state, "revoked");
+    assert.equal(snap.revoked, true);
+    assert.equal(snap.hasBrowserToken, false);
+    const saved = await loadRelayConfig(storage);
+    assert.equal(saved.browserToken, "", "old browserToken must be wiped on native 410 revocation");
+    assert.equal(timers.armed().length, 0, "no reconnect timer may remain scheduled after revocation");
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
