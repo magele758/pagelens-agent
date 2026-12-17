@@ -14,7 +14,7 @@
 ## 0. 本机网关（日常 Chrome，per-agent token）
 
 ```
-MCP 客户端 ──stdio──▶ pagelens-host --mcp ──NDJSON──▶ ~/.pagelens/bridge.sock ──▶ pagelens-host（broker）──Native Messaging──▶ 扩展 SW bridge
+MCP 客户端 ──stdio──▶ pagelens-host.mjs --mcp ──NDJSON──▶ ~/.pagelens/agent-bridge.sock ──▶ pagelens-agent-host（broker）──Native Messaging──▶ 扩展 SW bridge
 ```
 
 实现：扩展侧 `lib/native-port.js`（`connectNative` 长连接、断线指数退避 1s→60s、每分钟 alarm 唤醒检查）、`lib/bridge/gateway.js`（按设置启停）、`lib/bridge/auth.js` / `token-store.js`（token）、`lib/bridge/audit.js`（持久审计）；本机侧 `native/gateway.mjs`（socket broker 与客户端）、`native/pagelens-host.mjs --mcp`（MCP 垫片）。
@@ -25,7 +25,7 @@ MCP 客户端 ──stdio──▶ pagelens-host --mcp ──NDJSON──▶ ~/.
 2. 侧栏 → 设置 → **外部 Agent**：新建 token（名称、权限预设或勾选 scope、允许的站点、过期时间）。**明文只显示一次**，页面同时给出保存命令。
 3. 保存 token 并生成 MCP 配置：
    ```bash
-   node native/install-native-host.mjs --save-token cursor        # 从 stdin 粘贴 token → ~/.pagelens/agents/cursor.token（0600）
+   node native/install-native-host.mjs --save-token cursor        # 从 stdin 粘贴 token → ~/.pagelens/agent-tokens/cursor.token（0600）
    node native/install-native-host.mjs --mcp-config cursor        # 打印 Cursor / Claude Code / Codex 配置
    node native/install-native-host.mjs --mcp-config cursor --write-cursor   # 合并进 ~/.cursor/mcp.json
    ```
@@ -34,18 +34,18 @@ MCP 客户端 ──stdio──▶ pagelens-host --mcp ──NDJSON──▶ ~/.
 MCP 配置（`<node>` 为 node 绝对路径，`<repo>` 为仓库路径；`--mcp-config` 会填好）：
 
 ```json
-{ "mcpServers": { "pagelens": { "command": "<node>",
-  "args": ["<repo>/native/pagelens-host.mjs", "--mcp", "--token-file", "~/.pagelens/agents/cursor.token"] } } }
+{ "mcpServers": { "pagelens-agent": { "command": "<node>",
+  "args": ["<repo>/native/pagelens-host.mjs", "--mcp", "--token-file", "~/.pagelens/agent-tokens/cursor.token"] } } }
 ```
 
 ```bash
-claude mcp add --scope user pagelens -- <node> <repo>/native/pagelens-host.mjs --mcp --token-file ~/.pagelens/agents/claude.token
+claude mcp add --scope user pagelens-agent -- <node> <repo>/native/pagelens-host.mjs --mcp --token-file ~/.pagelens/agent-tokens/claude.token
 ```
 
 ```toml
-[mcp_servers.pagelens]   # ~/.codex/config.toml
+[mcp_servers.pagelens-agent]   # ~/.codex/config.toml
 command = "<node>"
-args = ["<repo>/native/pagelens-host.mjs", "--mcp", "--token-file", "/home/me/.pagelens/agents/codex.token"]
+args = ["<repo>/native/pagelens-host.mjs", "--mcp", "--token-file", "/home/me/.pagelens/agent-tokens/codex.token"]
 ```
 
 token 也可用环境变量 `PAGELENS_TOKEN` 给出；`--agent-name` / `PAGELENS_AGENT_NAME` 设置审计里的显示名；`PAGELENS_SOCKET` 覆盖 socket 路径。不带 token 的 `--mcp` 维持旧行为（只有本机 shell/文件工具，不连网关）。
@@ -81,7 +81,7 @@ token 也可用环境变量 `PAGELENS_TOKEN` 给出；`--agent-name` / `PAGELENS
 
 ### 0.3 socket 协议（直连客户端）
 
-路径：`~/.pagelens/bridge.sock`（目录 0700、socket 0600；Windows 为 `\\.\pipe\pagelens-bridge-<用户名>`）。每行一个 JSON：
+路径：`~/.pagelens/agent-bridge.sock`（目录 0700、socket 0600；Windows 为 `\\.\pipe\pagelens-agent-bridge-<用户名>`）。每行一个 JSON：
 
 ```text
 → {"type":"hello","token":"plk_…","agentName":"my-script"}

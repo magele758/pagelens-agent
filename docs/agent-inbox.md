@@ -18,7 +18,7 @@ Poll interval: 30s for packaged installs (Chrome clamps alarms to ≥30s), ~6s w
 
 Page actions (`paste_html`, `wechat_fill_draft`, `cose_publish`) only target tabs whose origin is in `agentBridgeOrigins` (same allowlist as the bridge), and each job opens a confirmation window. Unanswered within 60s → rejected (`failCriteria: "not_confirmed"`). Use `wait --timeout` ≥ 90000 so there is time to click 允许.
 
-Requires **Native Host** (`com.pagelens.host`) so the extension can read/write those directories:
+Requires **Native Host** (`com.pagelens.agent.host`) so the extension can read/write those directories:
 
 ```bash
 node native/install-native-host.mjs --extension-id anpjolmpgjncncpocenkchhpkefopjne
@@ -213,14 +213,14 @@ node tools/agent-inbox.mjs cancel --all        # 同上，并撤销 inbox 里所
 ### 每天 9:45 无人值守发布（建议配置）
 
 1. 设置里打开「启用文件 inbox」，Native Host 已登记（见上）；Chrome 要在运行（登录项里加 Chrome 即可开机自启，**不需要**打开侧栏）。
-2. 设置 → 外部 Agent：建一个 token，origins 只放发布页（如 `http://localhost:8080`），勾选「免不可逆清单确认」。`~/.pagelens/agents/<name>.token` 用 `--save-token` 保存（0600）。
+2. 设置 → 外部 Agent：建一个 token，origins 只放发布页（如 `http://localhost:8080`），勾选「免不可逆清单确认」。`~/.pagelens/agent-tokens/<name>.token` 用 `--save-token` 保存（0600）。
 3. 定时任务（cron / launchd）里投递：
 
 ```bash
 node tools/agent-inbox.mjs enqueue --action agent_prompt --runtime headless \
   --prompt-file ~/.pagelens/publish-prompt.txt --tab-url-includes localhost:8080 --url http://localhost:8080/ \
   --capsule-json '{"actions":["publish"],"platforms":["wechat","zhihu","bilibili","xiaohongshu","douyin"]}' \
-  --max-steps 30 --timeout-ms 600000 --token-file ~/.pagelens/agents/<name>.token
+  --max-steps 30 --timeout-ms 600000 --token-file ~/.pagelens/agent-tokens/<name>.token
 node tools/agent-inbox.mjs wait <id> --timeout 660000
 ```
 
@@ -261,7 +261,7 @@ node tools/agent-inbox.mjs status
 
 ## Token jobs (no confirmation window)
 
-A job may carry `"token": "plk_…"` (a per-agent token from 设置 → 外部 Agent, see [agent-interop.md §0](agent-interop.md)). CLI: `--token-file ~/.pagelens/agents/<name>.token` or env `PAGELENS_TOKEN`; the job file is written 0600.
+A job may carry `"token": "plk_…"` (a per-agent token from 设置 → 外部 Agent, see [agent-interop.md §0](agent-interop.md)). CLI: `--token-file ~/.pagelens/agent-tokens/<name>.token` or env `PAGELENS_TOKEN`; the job file is written 0600.
 
 - Valid token with enough scope → runs **without** the confirmation window, on tabs matching the token's origins (not `agentBridgeOrigins`), audited as `inbox.<action>`.
 - Required scopes: `clipboard_write` → `clipboard`; `paste_html` / `wechat_fill_draft` → `page:act` + `clipboard`; `cose_publish` → `page:act`; `bridge_call` → the tool's own scope.

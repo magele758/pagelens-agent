@@ -1,6 +1,6 @@
 /**
  * 与 Native Host 的长连接（chrome.runtime.connectNative）。host 收到 broker.start 后在
- * ~/.pagelens/bridge.sock 上监听，把外部 Agent 的调用以 bridge.call 转进来；端口断开 host 即退出。
+ * ~/.pagelens/agent-bridge.sock 上监听，把外部 Agent 的调用以 bridge.call 转进来；端口断开 host 即退出。
  * 打开的 native port 让 MV3 Service Worker 保持存活；断开后按指数退避重连。
  * nativeSend（ping / fs 等）使用 native-host.js 的独立惰性 RPC 复用端口；exec 走隔离一次性通道。Gateway 仍保持独立 connectNative 端口。
  * 事件：bridge.events 的推送出口接到当前 port（{type:"bridge.event", sessionId, event}）；

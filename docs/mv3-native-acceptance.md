@@ -25,7 +25,7 @@
 | Chrome 可选权限弹窗，以及方案 A 的 57 条工作流预授权、带端口申请、`activeTab` 零弹窗注入、Relay 跨行业共享 | 无头浏览器无法点击原生权限弹窗。自动化覆盖回环临时副本（只追加 `http://127.0.0.1/*`）与权限/中继单测，不代替实机授权框 | **必须人工验收（第 1 节与第 4 节）** |
 | 原生 `chrome.sidePanel` 工具栏图标开关与网页右键菜单 | `chrome.sidePanel.open()` 已在隔离浏览器验证；浏览器原生右键菜单与工具栏图标无法由 DOM 驱动 | **必须人工验收（第 2 节）** |
 | 系统目录/文件选择器（Obsidian 文稿目录、Skill 目录及重授权） | 仅单测覆盖（OS 原生目录选择对话框无法由 Playwright 控制） | **必须人工验收（第 3 节）** |
-| Native Messaging Host（`com.pagelens.host`）与本机命令权限 | 仅协议/Mock 单测覆盖 | **必须人工验收（第 4 节）** |
+| Native Messaging Host（`com.pagelens.agent.host`）与本机命令权限 | 仅协议/Mock 单测覆盖 | **必须人工验收（第 4 节）** |
 | 商家官方登录系统弹窗与风控验证码人工介入边界 | 离线风控沙盒单测覆盖；严禁自动化触碰真实商业站点 | **必须人工验收（第 5 节）** |
 
 ### 本地运行自动化 MV3 E2E
@@ -103,7 +103,7 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
 
 ---
 
-### 4. Native Messaging Host（`com.pagelens.host`）连接与本机命令权限弹窗
+### 4. Native Messaging Host（`com.pagelens.agent.host`）连接与本机命令权限弹窗
 
 - **关联实现**：`extension/lib/native-host.js`、`extension/sidepanel/native-host-ui.js`、`extension/sidepanel/agent-gateway-panel.js`、`native/install-native-host.mjs`、`extension/lib/relay/leader-proxy.js`、`extension/lib/relay/client.js`、`native/relay-daemon.mjs`
 - **前置条件**：
@@ -115,7 +115,7 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
   4. **本机命令授权边界**：确认 `#native-shell` 开关与 `#hitl-mode`（`balanced` / `strict`）联动生效；触发只读本机诊断命令（如 `echo pagelens-native-ok`）时，在 `strict` 或非免确认模式下必须弹出特权确认框（`#hitl-modal`），点击「拒绝」必须中止执行且不调用 Host。
   5. **Relay 跨行业共享边界（测试租户）**：在同一测试租户/账号下保持 `tenantId`、`userId`、`identify` 不变，仅切换「Bot 所属行业」使 `/api/identity` 返回的 `edition` 变化（如 `0-6` 与 `0-88`，客户端继续发送 `x-industry-code`），确认配对、代发与 Relay Token 签发保持连通且不报 `403 proxy_scope_mismatch`；若切换为不同 `tenantId`、`userId` 或 `identify`，确认代发立即拒绝并返回 `proxy_scope_mismatch`。
 - **预期结果**：
-  - 未安装或 `allowed_origins` 不匹配时展示可操作安装提示；安装并授权后 `com.pagelens.host` `ping` 正常联通。
+  - 未安装或 `allowed_origins` 不匹配时展示可操作安装提示；安装并授权后 `com.pagelens.agent.host` `ping` 正常联通。
   - 特权命令确认框拒绝即中止，绝不绕过人工审批执行命令；跨行业仅改变 `edition` 时中继不断，跨租户/跨用户/跨身份类型仍然严格隔离。
 - **安全红线**：
   - 验收本机命令仅允许无副作用只读命令（如 `echo`、`pwd`），严禁执行删除、修改系统配置或访问真实凭据目录的命令；若修改过本机 Native Host 清单的 `allowed_origins`，验收后请恢复原配置。
@@ -148,5 +148,5 @@ npm run test:e2e:mv3 -- --output /tmp/pagelens-mv3-e2e
 | 1. 可选权限弹窗（57 条预授权 / 剥端口 / `activeTab` / 撤销与恢复） | | | | |
 | 2. 原生 `chrome.sidePanel`、工具栏图标与网页右键菜单 | | | | |
 | 3. 系统目录选择器（`#btn-library-pick` / `#btn-skills-pick` / 重授权） | | | | |
-| 4. Native Messaging Host（`com.pagelens.host`）、命令审批与 Relay 跨行业共享 | | | | |
+| 4. Native Messaging Host（`com.pagelens.agent.host`）、命令审批与 Relay 跨行业共享 | | | | |
 | 5. 官方登录弹窗、停机恢复条与风控人工介入边界 | | | | |

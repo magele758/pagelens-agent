@@ -154,7 +154,7 @@ globalThis.chrome = {
     getURL: (p) => "chrome-extension://x/" + p,
     sendMessage: async () => ({ ok: false, error: "test-no-audio" }),
     sendNativeMessage: async (name, msg) => {
-      if (name !== "com.pagelens.host") throw new Error("Specified native messaging host not found.");
+      if (name !== "com.pagelens.agent.host") throw new Error("Specified native messaging host not found.");
       if (msg?.op === "ping") return { ok: true, op: "ping", name, version: "1.0.0" };
       if (msg?.op === "exec") {
         return {

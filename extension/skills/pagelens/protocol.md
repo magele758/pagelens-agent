@@ -11,7 +11,7 @@ details: {…}
 
 没有「可重试」这行就不要重试。
 
-直连 `~/.pagelens/bridge.sock`（NDJSON）时，请求要自己带 id：
+直连 `~/.pagelens/agent-bridge.sock`（NDJSON）时，请求要自己带 id：
 
 ```json
 { "v": 1, "id": "run-001-step3", "tool": "extract_page", "args": { "tabId": 12 }, "timeoutMs": 30000 }

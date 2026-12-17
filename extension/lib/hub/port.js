@@ -2,7 +2,7 @@
  * Service Worker 侧独立的外部 Agent Hub Native Port 传输层。
  *
  * 与入站网关（native-port.js 的 broker.start / agentGatewayEnabled）完全解耦：
- * - 连接 com.pagelens.host 后发送 hub.attach（永不发送 broker.start）
+ * - 连接 com.pagelens.agent.host 后发送 hub.attach（永不发送 broker.start）
  * - 指数退避重连（1s -> 60s）+ kick() 立即重连（供 1 分钟 alarm 唤醒）
  * - hub.ready 后立即用持久化游标做 hub.reconcile，按 seq 幂等回放并仅在应用完成后落盘游标
  * - onDisconnect 只更新传输状态为 retrying/offline，永不取消或标记外部运行中任务失败

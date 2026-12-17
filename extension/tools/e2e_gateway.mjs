@@ -4,7 +4,7 @@
  *
  *   CHROME_BIN=/usr/bin/google-chrome node extension/tools/e2e_gateway.mjs [--keep]
  *
- * 流程：加载解包扩展 → 在临时 profile 登记 com.pagelens.host → 在设置页 UI 里创建 token →
+ * 流程：加载解包扩展 → 在临时 profile 登记 com.pagelens.agent.host → 在设置页 UI 里创建 token →
  * 打开网关 → MCP 垫片 initialize / tools/list / list_tabs / screenshot / query_dom / run_js（应 SCOPE_DENIED）
  * → 事件推送（MCP notifications、范围外标签不泄露）、第二个会话的标签租约、会话标签组、async 任务写入 storage.session
  * → 吊销 token 后调用被拒 → 关网关后 socket 消失。
@@ -81,14 +81,14 @@ function launchChrome(profile, env) {
 }
 
 function registerHost(profile, extensionId, work) {
-  const runner = join(work, "pagelens-host");
+  const runner = join(work, "pagelens-agent-host");
   writeFileSync(runner, `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(join(ROOT, "native/pagelens-host.mjs"))} "$@"\n`);
   chmodSync(runner, 0o755);
   const dir = join(profile, "NativeMessagingHosts");
   mkdirSync(dir, { recursive: true });
   writeFileSync(
-    join(dir, "com.pagelens.host.json"),
-    JSON.stringify({ name: "com.pagelens.host", description: "e2e", path: runner, type: "stdio", allowed_origins: [`chrome-extension://${extensionId}/`] }),
+    join(dir, "com.pagelens.agent.host.json"),
+    JSON.stringify({ name: "com.pagelens.agent.host", description: "e2e", path: runner, type: "stdio", allowed_origins: [`chrome-extension://${extensionId}/`] }),
   );
 }
 
@@ -139,7 +139,7 @@ async function step(name, fn) {
 
 const work = mkdtempSync(join(tmpdir(), "pagelens-e2e-gw-"));
 const profile = join(work, "profile");
-const socketPath = join(work, "bridge.sock");
+const socketPath = join(work, "agent-bridge.sock");
 const env = { ...process.env, PAGELENS_SOCKET: socketPath };
 const server = http.createServer((_req, res) => res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(FIXTURE));
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
@@ -200,7 +200,7 @@ try {
 
   await step("UI 打开网关 → connectNative → broker socket", async () => {
     await page(`(() => { const b = document.querySelector("#agent-gateway"); b.checked = true; b.dispatchEvent(new Event("change")); })()`);
-    await waitFor(() => existsSync(socketPath), 15000, "bridge.sock");
+    await waitFor(() => existsSync(socketPath), 15000, "agent-bridge.sock");
     const status = await waitFor(
       () => page(`document.querySelector("#agent-gateway-status").textContent`).then((t) => (/运行中/.test(t) ? t : null)),
       10000,
