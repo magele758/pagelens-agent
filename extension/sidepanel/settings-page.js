@@ -78,7 +78,26 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
     for (let node = target; node && node !== root; node = node.parentElement) {
       if (node.tagName === "DETAILS") node.open = true;
     }
-    target.scrollIntoView({ block: "nearest" });
+    target.scrollIntoView?.({ block: "nearest" });
+  }
+
+  function openModelSettings(opts = {}) {
+    if (opts?.isMerchantLocked === true) {
+      reveal("block-merchant-status");
+      find("merchant-open-workbench")?.focus?.();
+      return;
+    }
+    reveal("block-text");
+    const settings = getSettings();
+    const options = enabledModelOptions(settings?.textProviders);
+    if (providerManager && (!isModelReady(settings?.text) || !options.length)) {
+      providerManager.open = true;
+    }
+    const textSelect = find("settings-text-model");
+    const focusTarget = options.length && textSelect && !textSelect.disabled
+      ? textSelect
+      : find("btn-toggle-provider-manager");
+    focusTarget?.focus?.();
   }
 
   function refreshSummary() {
@@ -235,5 +254,5 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
   });
   rememberDisclosures(root);
   render();
-  return { render, refreshModels, refreshSummary, showTab, reveal };
+  return { render, refreshModels, refreshSummary, showTab, reveal, openModelSettings };
 }

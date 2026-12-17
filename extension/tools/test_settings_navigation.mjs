@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { JSDOM, VirtualConsole } from 'jsdom';
 import { settingsFixture } from '../../scripts/bombadil/settings-fixture.mjs';
 import { readSettingsState } from '../../scripts/bombadil/settings-state.js';
+import { defaultSettings, normalizeSettings } from '../lib/storage.js';
+import { createSettingsPage } from '../sidepanel/settings-page.js';
 
 const errors = [];
 const virtualConsole = new VirtualConsole().on('jsdomError', err => errors.push(err));
@@ -47,3 +50,224 @@ try {
 } finally {
   dom.window.close();
 }
+
+const sidepanelHtml = await readFile(new URL('../sidepanel/index.html', import.meta.url), 'utf8');
+
+function withSettingsPage(settings, run) {
+  const pageDom = new JSDOM(sidepanelHtml, { url: 'https://fixture.invalid/' });
+  const prevDoc = globalThis.document;
+  const prevOption = globalThis.Option;
+  const prevStorage = globalThis.localStorage;
+  globalThis.document = pageDom.window.document;
+  globalThis.Option = pageDom.window.Option;
+  globalThis.localStorage = pageDom.window.localStorage;
+  try {
+    const root = pageDom.window.document.getElementById('view-settings');
+    const page = createSettingsPage({
+      root,
+      getSettings: () => settings,
+      onModelChange() {},
+    });
+    run({ document: pageDom.window.document, root, page });
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.Option = prevOption;
+    globalThis.localStorage = prevStorage;
+    pageDom.window.close();
+  }
+}
+
+// (a) Unconfigured model: reveals basic tab & #block-text, expands provider manager, focuses toggle summary
+withSettingsPage(defaultSettings(), ({ root, page }) => {
+  const providerManager = root.querySelector('#settings-provider-manager');
+  const blockText = root.querySelector('#block-text');
+  const toggleBtn = root.querySelector('#btn-toggle-provider-manager');
+  const textSelect = root.querySelector('#settings-text-model');
+  providerManager.open = false;
+  page.showTab('advanced');
+
+  const scrollCalls = [];
+  blockText.scrollIntoView = (opts) => scrollCalls.push(opts);
+  let focusCalls = 0;
+  const origFocus = toggleBtn.focus.bind(toggleBtn);
+  toggleBtn.focus = (...args) => {
+    focusCalls += 1;
+    return origFocus(...args);
+  };
+
+  page.openModelSettings();
+
+  assert.equal(root.querySelector('#settings-tab-basic').getAttribute('aria-selected'), 'true');
+  assert.equal(root.querySelector('#settings-basic').hidden, false);
+  assert.equal(root.querySelector('#settings-advanced').hidden, true);
+  assert.equal(providerManager.open, true);
+  assert.deepEqual(scrollCalls, [{ block: 'nearest' }]);
+  assert.equal(textSelect.disabled, true);
+  assert.equal(focusCalls, 1);
+});
+
+// (b) Configured & ready text model: reveals basic tab & #block-text, keeps provider manager collapsed, focuses model select
+withSettingsPage(
+  normalizeSettings({
+    textProviders: [
+      {
+        id: 'openai-ready',
+        name: 'OpenAI',
+        preset: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: 'sk-test-ready',
+        models: [{ id: 'gpt-4o-mini', enabled: true }],
+      },
+    ],
+    textRef: { providerId: 'openai-ready', modelId: 'gpt-4o-mini' },
+  }),
+  ({ document, root, page }) => {
+    const providerManager = root.querySelector('#settings-provider-manager');
+    const blockText = root.querySelector('#block-text');
+    const textSelect = root.querySelector('#settings-text-model');
+    providerManager.open = false;
+    page.showTab('advanced');
+
+    const scrollCalls = [];
+    blockText.scrollIntoView = (opts) => scrollCalls.push(opts);
+
+    page.openModelSettings();
+
+    assert.equal(root.querySelector('#settings-tab-basic').getAttribute('aria-selected'), 'true');
+    assert.equal(root.querySelector('#settings-basic').hidden, false);
+    assert.equal(root.querySelector('#settings-advanced').hidden, true);
+    assert.deepEqual(scrollCalls, [{ block: 'nearest' }]);
+    assert.equal(providerManager.open, false);
+    assert.equal(textSelect.disabled, false);
+    assert.equal(document.activeElement, textSelect);
+  },
+);
+
+// (c) Enabled model option exists but model is not ready: expands provider manager while focusing model select
+withSettingsPage(
+  normalizeSettings({
+    textProviders: [
+      {
+        id: 'openai-missing-key',
+        name: 'OpenAI',
+        preset: 'openai',
+        baseUrl: 'https://api.openai.com/v1',
+        apiKey: '',
+        models: [{ id: 'gpt-4o-mini', enabled: true }],
+      },
+    ],
+    textRef: { providerId: 'openai-missing-key', modelId: 'gpt-4o-mini' },
+  }),
+  ({ document, root, page }) => {
+    const providerManager = root.querySelector('#settings-provider-manager');
+    const blockText = root.querySelector('#block-text');
+    const textSelect = root.querySelector('#settings-text-model');
+    providerManager.open = false;
+    page.showTab('advanced');
+
+    const scrollCalls = [];
+    blockText.scrollIntoView = (opts) => scrollCalls.push(opts);
+
+    page.openModelSettings();
+
+    assert.equal(root.querySelector('#settings-tab-basic').getAttribute('aria-selected'), 'true');
+    assert.equal(root.querySelector('#settings-basic').hidden, false);
+    assert.equal(root.querySelector('#settings-advanced').hidden, true);
+    assert.deepEqual(scrollCalls, [{ block: 'nearest' }]);
+    assert.equal(providerManager.open, true);
+    assert.equal(textSelect.disabled, false);
+    assert.equal(document.activeElement, textSelect);
+  },
+);
+
+// (d) Merchant locked: reveals #block-merchant-status and focuses workbench link without touching #block-text
+withSettingsPage(defaultSettings(), ({ document, root, page }) => {
+  const providerManager = root.querySelector('#settings-provider-manager');
+  const blockMerchant = root.querySelector('#block-merchant-status');
+  const blockText = root.querySelector('#block-text');
+  const workbenchLink = root.querySelector('#merchant-open-workbench');
+  workbenchLink.href = 'https://workbench.example/';
+  providerManager.open = false;
+  page.showTab('advanced');
+
+  const merchantScrollCalls = [];
+  const textScrollCalls = [];
+  blockMerchant.scrollIntoView = (opts) => merchantScrollCalls.push(opts);
+  blockText.scrollIntoView = (opts) => textScrollCalls.push(opts);
+
+  page.openModelSettings({ isMerchantLocked: true });
+
+  assert.equal(root.querySelector('#settings-tab-basic').getAttribute('aria-selected'), 'true');
+  assert.equal(root.querySelector('#settings-basic').hidden, false);
+  assert.equal(root.querySelector('#settings-advanced').hidden, true);
+  assert.deepEqual(merchantScrollCalls, [{ block: 'nearest' }]);
+  assert.deepEqual(textScrollCalls, []);
+  assert.equal(providerManager.open, false);
+  assert.equal(document.activeElement, workbenchLink);
+});
+
+// (e) Explicit isMerchantLocked: false (unlocked merchant / full profile) targets #block-text rather than #block-merchant-status
+withSettingsPage(defaultSettings(), ({ root, page }) => {
+  const providerManager = root.querySelector('#settings-provider-manager');
+  const blockMerchant = root.querySelector('#block-merchant-status');
+  const blockText = root.querySelector('#block-text');
+  providerManager.open = false;
+  page.showTab('advanced');
+
+  const merchantScrollCalls = [];
+  const textScrollCalls = [];
+  blockMerchant.scrollIntoView = (opts) => merchantScrollCalls.push(opts);
+  blockText.scrollIntoView = (opts) => textScrollCalls.push(opts);
+
+  page.openModelSettings({ isMerchantLocked: false });
+
+  assert.equal(root.querySelector('#settings-basic').hidden, false);
+  assert.deepEqual(textScrollCalls, [{ block: 'nearest' }]);
+  assert.deepEqual(merchantScrollCalls, []);
+  assert.equal(providerManager.open, true);
+});
+
+// (f) Resilient when getSettings() returns null and scrollIntoView is absent in JSDOM
+{
+  const pageDom = new JSDOM(sidepanelHtml, { url: 'https://fixture.invalid/' });
+  const prevDoc = globalThis.document;
+  const prevOption = globalThis.Option;
+  const prevStorage = globalThis.localStorage;
+  globalThis.document = pageDom.window.document;
+  globalThis.Option = pageDom.window.Option;
+  globalThis.localStorage = pageDom.window.localStorage;
+  try {
+    const root = pageDom.window.document.getElementById('view-settings');
+    let activeSettings = defaultSettings();
+    const page = createSettingsPage({
+      root,
+      getSettings: () => activeSettings,
+      onModelChange() {},
+    });
+    const providerManager = root.querySelector('#settings-provider-manager');
+    const toggleBtn = root.querySelector('#btn-toggle-provider-manager');
+    providerManager.open = false;
+    page.showTab('advanced');
+    activeSettings = null;
+
+    let focusCalls = 0;
+    const origFocus = toggleBtn.focus.bind(toggleBtn);
+    toggleBtn.focus = (...args) => {
+      focusCalls += 1;
+      return origFocus(...args);
+    };
+
+    page.openModelSettings(null);
+
+    assert.equal(root.querySelector('#settings-basic').hidden, false);
+    assert.equal(providerManager.open, true);
+    assert.equal(focusCalls, 1);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.Option = prevOption;
+    globalThis.localStorage = prevStorage;
+    pageDom.window.close();
+  }
+}
+
+console.log('Passed openModelSettings direct navigation tests.');

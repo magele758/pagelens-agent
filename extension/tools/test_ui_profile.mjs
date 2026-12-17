@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   MERCHANT_DEFAULT_PROVIDER_ID,
   applyMerchantDefaultModel,
+  isMerchantProfileLocked,
   loadUiProfile,
   normalizeUiProfile,
   resetUiProfileCache,
@@ -77,9 +78,44 @@ test("applyMerchantDefaultModel injects zero-API-key cookie-proxy gateway model 
   assert.equal(resolveModel(untouched, "text").model, "gpt-4o");
 });
 
+test("applyMerchantDefaultModel uses flowReleaseBaseUrl when gatewayBaseUrl and workerBase are absent", () => {
+  const hydrated = applyMerchantDefaultModel(defaultSettings(), {
+    isModelReadyFn: isModelReady,
+    resolveModelFn: resolveModel,
+    flowReleaseBaseUrl: "https://release.example.com/aipaas-cgw/ai-agent-node/",
+  });
+  const textModel = resolveModel(hydrated, "text");
+  assert.equal(isModelReady(textModel), true);
+  assert.equal(textModel.authMode, "cookie-proxy");
+  assert.equal(textModel.baseUrl, "https://release.example.com/aipaas-cgw/ai-agent-node/api/model-proxy/v1");
+  assert.equal(textModel.cookieUrl, "https://release.example.com");
+  assert.equal(textModel.model, "auto");
+  assert.equal(hydrated.textRef.providerId, MERCHANT_DEFAULT_PROVIDER_ID);
+});
+
 test("resolveMerchantWorkbenchUrl derives workbench URL from gateway origin", () => {
   assert.equal(
     resolveMerchantWorkbenchUrl({ gatewayBaseUrl: "https://allinone.uban360.com/aipaas-cgw/ai-agent-node" }),
     "https://allinone.uban360.com/ai-shop-cross-country/#/ai-tools-kj-cross?view=tools&menu=market",
   );
+});
+
+test("isMerchantProfileLocked returns true only for locked merchant profile", () => {
+  // Missing / null / undefined root element or missing dataset
+  assert.equal(isMerchantProfileLocked(), false);
+  assert.equal(isMerchantProfileLocked(null), false);
+  assert.equal(isMerchantProfileLocked(undefined), false);
+  assert.equal(isMerchantProfileLocked({}), false);
+
+  // Full profile
+  assert.equal(isMerchantProfileLocked({ dataset: {} }), false);
+  assert.equal(isMerchantProfileLocked({ dataset: { uiProfile: "full" } }), false);
+  assert.equal(isMerchantProfileLocked({ dataset: { uiProfile: "full", merchantUnlocked: "0" } }), false);
+
+  // Merchant profile locked
+  assert.equal(isMerchantProfileLocked({ dataset: { uiProfile: "merchant" } }), true);
+  assert.equal(isMerchantProfileLocked({ dataset: { uiProfile: "merchant", merchantUnlocked: "0" } }), true);
+
+  // Merchant profile unlocked
+  assert.equal(isMerchantProfileLocked({ dataset: { uiProfile: "merchant", merchantUnlocked: "1" } }), false);
 });
