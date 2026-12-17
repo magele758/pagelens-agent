@@ -61,6 +61,19 @@ function panelMarkup(scoring, pacingProfiles) {
         <label class="xhs-check">
           <input id="xhs-use-model" type="checkbox" aria-label="启用模型分析">启用模型分析
         </label>
+        <div class="xhs-model-card" id="xhs-model-box" role="group" aria-labelledby="xhs-model-title">
+          <div class="xhs-model-head">
+            <div class="xhs-model-meta">
+              <strong id="xhs-model-title">分析文本模型</strong>
+              <span id="xhs-model-badge" class="xhs-badge xhs-model-badge"></span>
+            </div>
+            <button id="xhs-open-model-settings" class="xhs-model-config-btn" type="button" aria-label="配置文本模型">配置模型</button>
+          </div>
+          <label class="xhs-field" id="xhs-model-select-wrap">模型选择
+            <select id="xhs-model-select" aria-label="分析文本模型"></select>
+          </label>
+          <p id="xhs-model-hint" class="xhs-muted"></p>
+        </div>
         <div class="xhs-automation" role="group" aria-labelledby="xhs-automation-title">
           <h3 id="xhs-automation-title">CRM 自动上传</h3>
           <label class="xhs-check">
@@ -129,6 +142,10 @@ function panelMarkup(scoring, pacingProfiles) {
         <p id="xhs-summary" class="xhs-caption"></p>
         <p id="xhs-report-criteria" class="xhs-muted" hidden></p>
         <p id="xhs-status" role="status" aria-label="工作流状态"></p>
+        <div id="xhs-model-action" class="xhs-model-action" hidden>
+          <span>尚未配置文本模型，当前仅使用规则评分</span>
+          <button id="xhs-status-config-model" type="button">去配置文本模型</button>
+        </div>
         <div id="xhs-ai-summary" role="region" aria-label="AI 市场洞察" hidden></div>
         <div class="xhs-row">
           <label class="xhs-field">意向筛选
@@ -258,7 +275,9 @@ function connectPanel(deps, scoring) {
     collectTopics, discoverLeads, loadReport,
     suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
-    loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm } = deps;
+    loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm,
+    loadModelPref, saveModelPref, onOpenModelSettings = null, analyzer } = deps;
+  const { listXhsModelChoices, XHS_AUTO_MODEL, XHS_GATEWAY_DEFAULT_MODEL } = analyzer;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
   const { panel: p, dialog } = panelMarkup(scoring, pacingProfiles);
   const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
@@ -291,6 +310,7 @@ function connectPanel(deps, scoring) {
   const botStatus = p["bot-settings-status"];
   const edited = new Set();
   let crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
+  let modelPref = XHS_AUTO_MODEL;
   const missingCrmUrlMessage = "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811 或公司网关地址。";
 
   function status(message, failed = false) {
@@ -304,6 +324,142 @@ function connectPanel(deps, scoring) {
   function currentSettings() {
     if (typeof getSettings !== "function") return undefined;
     try { return getSettings() ?? undefined; } catch { return undefined; }
+  }
+
+  function selectedModelRef() {
+    return modelPref || XHS_AUTO_MODEL;
+  }
+
+  function modelCallOptions() {
+    return {
+      modelRef: selectedModelRef(),
+      flowReleaseStatus: gatewayStatus,
+      gatewayBaseUrl: crmResolved.baseUrl,
+    };
+  }
+
+  function currentModelChoices() {
+    return listXhsModelChoices({
+      settings: currentSettings(),
+      flowReleaseStatus: gatewayStatus,
+      gatewayBaseUrl: crmResolved.baseUrl,
+    });
+  }
+
+  function autoOptionLabel(choices) {
+    const configured = choices.defaultSettingsModel;
+    if (configured?.modelName) {
+      const provider = choices.autoTarget?.providerName ? `${choices.autoTarget.providerName} · ` : "";
+      return `自动（默认：${provider}${configured.modelName}）`;
+    }
+    if (choices.gatewayCandidate) return "自动（网关默认模型 · auto）";
+    return "自动（未配置文本模型）";
+  }
+
+  function describeModel(choices, useModel) {
+    if (!useModel) {
+      return {
+        state: "off",
+        badge: "已关闭",
+        hint: "模型分析已关闭，当前仅使用规则评分。",
+        available: false,
+      };
+    }
+    const selected = (choices.options || []).find(option => option.value === modelPref);
+    if (selected) {
+      const modelName = selected.modelId || selected.label;
+      return {
+        state: "ready",
+        badge: `已配置 · ${modelName}`,
+        hint: `当前使用自定义文本模型 ${selected.label}。`,
+        available: true,
+      };
+    }
+    if (modelPref === XHS_GATEWAY_DEFAULT_MODEL && choices.gatewayCandidate) {
+      return {
+        state: "default",
+        badge: "网关默认 · auto",
+        hint: "当前固定使用工作流网关默认模型（免配）。",
+        available: true,
+      };
+    }
+    const auto = choices.autoTarget || {};
+    if ((modelPref === XHS_AUTO_MODEL || !modelPref) && auto.source === "settings" && auto.modelName) {
+      const name = `${auto.providerName ? `${auto.providerName} · ` : ""}${auto.modelName}`;
+      return {
+        state: "ready",
+        badge: `已配置 · ${auto.modelName}`,
+        hint: `当前自动使用已配置的文本模型 ${name}。`,
+        available: true,
+      };
+    }
+    if ((modelPref === XHS_AUTO_MODEL || !modelPref) && (auto.source === "gateway-default" || choices.gatewayCandidate)) {
+      return {
+        state: "default",
+        badge: "网关默认 · auto",
+        hint: "当前使用工作流网关默认模型（免配），无需单独配置文本模型。",
+        available: true,
+      };
+    }
+    return {
+      state: "missing",
+      badge: "未配置",
+      hint: "尚未配置文本模型。点击「配置模型」后即可用于搜索词建议与线索分析。",
+      available: false,
+    };
+  }
+
+  function modelAvailable(choices) {
+    if (modelPref === XHS_GATEWAY_DEFAULT_MODEL) return Boolean(choices.gatewayCandidate);
+    if ((choices.options || []).some(option => option.value === modelPref)) return true;
+    if (modelPref === XHS_AUTO_MODEL || !modelPref) return Boolean(choices.autoTarget?.ready);
+    return false;
+  }
+
+  function renderModelState() {
+    const choices = currentModelChoices();
+    const specs = [{ value: XHS_AUTO_MODEL, label: autoOptionLabel(choices) }];
+    if (choices.gatewayCandidate) {
+      specs.push({ value: XHS_GATEWAY_DEFAULT_MODEL, label: "工作流网关 · auto（默认免配）" });
+    }
+    for (const option of choices.options || []) {
+      if (!option?.value) continue;
+      specs.push({ value: option.value, label: option.label || option.value });
+    }
+    if (!specs.some(item => item.value === modelPref)) modelPref = XHS_AUTO_MODEL;
+    const select = p["model-select"];
+    select.replaceChildren(...specs.map(item => {
+      const node = element("option", item.label);
+      node.value = item.value;
+      return node;
+    }));
+    select.value = modelPref;
+    const useModel = p["use-model"].checked;
+    p["model-select-wrap"].hidden = !useModel;
+    const view = describeModel(choices, useModel);
+    const badge = p["model-badge"];
+    badge.dataset.state = view.state;
+    badge.textContent = view.badge;
+    badge.title = view.badge;
+    p["model-hint"].textContent = view.hint;
+    const ready = modelAvailable(choices);
+    const reportMissing = report?.aiAnalysis?.status === "model-unavailable";
+    p["model-action"].hidden = ready || (!useModel && !reportMissing);
+  }
+
+  function closeDialog() {
+    dismiss();
+    dialog.close();
+  }
+
+  function openModelSettings(event) {
+    if (event?.currentTarget?.disabled || working) return;
+    if (typeof onOpenModelSettings === "function") {
+      closeDialog();
+      onOpenModelSettings();
+      return;
+    }
+    status("请前往侧栏「设置 → 基础配置 → 模型连接」配置文本模型。");
   }
 
   function crmPageUrl(baseUrl) {
@@ -433,6 +589,7 @@ function connectPanel(deps, scoring) {
         gatewayStatus = null;
         crmResolved = { baseUrl: "", source: "gateway-error", locked: true, crmUrl: "" };
         paintCrmChrome();
+        renderModelState();
         return;
       }
       const flowReleaseStatus = gatewayOutcome.value;
@@ -445,11 +602,13 @@ function connectPanel(deps, scoring) {
       if (!stillOpen(current)) return;
       crmResolved = { ...resolved, crmUrl: crmPageUrl(resolved.baseUrl) };
       paintCrmChrome();
+      renderModelState();
     } catch {
       if (!stillOpen(current)) return;
       const failClosed = typeof getCrmGatewayStatus === "function";
       crmResolved = { baseUrl: "", source: failClosed ? "gateway-error" : "none", locked: failClosed, crmUrl: "" };
       paintCrmChrome();
+      renderModelState();
     }
   }
 
@@ -599,6 +758,7 @@ function connectPanel(deps, scoring) {
     p["upload-crm"].textContent = crmLabel;
     p["upload-crm"].setAttribute("aria-label", crmLabel);
     p["upload-crm"].disabled = unavailable || crmCount === 0;
+    p["model-select"].disabled = p["open-model-settings"].disabled = p["status-config-model"].disabled = unavailable;
   }
 
   function renderSummary() {
@@ -793,6 +953,7 @@ function connectPanel(deps, scoring) {
       renderTopics();
     }
     renderLeads();
+    renderModelState();
   }
 
   function stillOpen(current) {
@@ -1005,6 +1166,14 @@ function connectPanel(deps, scoring) {
     input.addEventListener("change", () => draftChanged(input));
     if (input.type !== "checkbox") input.addEventListener("input", () => draftChanged(input));
   }
+  p["use-model"].addEventListener("change", () => renderModelState());
+  p["open-model-settings"].addEventListener("click", openModelSettings);
+  p["status-config-model"].addEventListener("click", openModelSettings);
+  p["model-select"].addEventListener("change", () => {
+    modelPref = p["model-select"].value || XHS_AUTO_MODEL;
+    renderModelState();
+    void saveModelPref?.(modelPref, storage);
+  });
   botTier.addEventListener("change", () => draftChanged(botTier));
   botAuto.addEventListener("change", () => {
     if (!botAuto.checked && botSettings?.autoUploadCrm) void persistBotSettings(true);
@@ -1052,7 +1221,9 @@ function connectPanel(deps, scoring) {
       message: "正在让模型建议搜索词…",
       action: async ({ signal }) => {
         await persistGoal(marketingGoal);
-        return suggestKeywords({ marketingGoal, hotTopics: topics, existingKeywords, getSettings, signal });
+        return suggestKeywords({
+          marketingGoal, hotTopics: topics, existingKeywords, getSettings, signal, ...modelCallOptions(),
+        });
       },
       onResult(result) {
         const added = Array.isArray(result?.keywords) ? result.keywords : [];
@@ -1087,7 +1258,7 @@ function connectPanel(deps, scoring) {
       action: async ({ signal, onProgress }) => {
         await persistGoal(marketingGoal);
         return reanalyzeReport({
-          report: target, marketingGoal, keywords, storage, getSettings, signal,
+          report: target, marketingGoal, keywords, storage, getSettings, signal, ...modelCallOptions(),
           onProgress: info => onProgress({
             message: info?.message || (info?.batch ? `正在分析第 ${info.batch}/${info.batches} 批笔记与线索…` : ""),
           }),
@@ -1096,8 +1267,11 @@ function connectPanel(deps, scoring) {
       onResult(result) {
         showReport(result);
         const analysis = result?.aiAnalysis;
-        const message = analysis?.warning || (result?.warnings || []).at(-1) || "";
-        status(`重新分析完成，识别 ${leads().filter(lead => lead.tier !== "irrelevant").length} 位匹配用户。${message}`.trim());
+        const matched = leads().filter(lead => lead.tier !== "irrelevant").length;
+        const warning = analysis?.warning || "";
+        const message = warning || (result?.warnings || []).at(-1) || "";
+        const modelNote = !warning && analysis?.modelName ? `（模型：${analysis.modelName}）` : "";
+        status(`重新分析完成，识别 ${matched} 位匹配用户。${modelNote}${message}`.trim());
       },
     });
   });
@@ -1128,6 +1302,7 @@ function connectPanel(deps, scoring) {
       const request = {
         storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
         marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
+        ...modelCallOptions(),
         categoryTags, autoTagKeywords, autoUploadCrm,
         crm: {
           baseUrl: crmResolved.baseUrl,
@@ -1339,11 +1514,12 @@ function connectPanel(deps, scoring) {
     renderTopics();
     showReport(null);
     dialog.showModal();
-    const [saved, savedGoal, savedPrefs, savedBot] = await Promise.allSettled([
+    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
       refreshCrmTarget(current).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
+      Promise.resolve().then(() => loadModelPref?.(storage)),
     ]);
     if (stillOpen(current)) {
       restoring = false;
@@ -1380,6 +1556,9 @@ function connectPanel(deps, scoring) {
       p["category-tags"].value = effectiveTags.join(", ");
       p["auto-tag-keywords"].checked = prefs ? prefs.autoTagKeywords !== false : (savedReport?.autoTagKeywords !== false);
       p["auto-upload-crm"].checked = prefs?.autoUploadCrm === true;
+      modelPref = savedModelPref.status === "fulfilled" && typeof savedModelPref.value === "string" && savedModelPref.value
+        ? savedModelPref.value
+        : XHS_AUTO_MODEL;
       showReport(savedReport);
       if (saved.status === "rejected") status("暂时无法读取上次采集结果。", true);
     }
@@ -1409,18 +1588,23 @@ export function bindXiaohongshuLeadPanel({
   loadCrmPrefs = storage => import("./crm-upload.js").then(module => module.loadXhsCrmPrefs(storage)),
   saveCrmPrefs = (prefs, storage) => import("./crm-upload.js").then(module => module.saveXhsCrmPrefs(prefs, storage)),
   ensureCrmPermission = baseUrl => import("./crm-upload.js").then(module => module.ensureCrmHostPermission(baseUrl)),
+  onOpenModelSettings = null,
+  loadModelPref = storage => import("./ai-analyzer.js").then(module => module.loadXhsModelPref(storage)),
+  saveModelPref = (pref, storage) => import("./ai-analyzer.js").then(module => module.saveXhsModelPref(pref, storage)),
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
     if (!open) {
-      const [scoring, pacing, crm, bot] = await Promise.all([
+      const [scoring, pacing, crm, bot, analyzer] = await Promise.all([
         import("./scoring.js"), import("./human-pacing.js"), import("./crm-upload.js"), import("./bot-settings.js"),
+        import("./ai-analyzer.js"),
       ]);
       open ??= connectPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads,
         loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
+        loadModelPref, saveModelPref, onOpenModelSettings, analyzer,
       }, scoring);
     }
     return open();
