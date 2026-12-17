@@ -178,6 +178,11 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     }
     const aiErrorCode = closedAiErrorCode(detail.aiStatus, result.aiErrorCode);
     const crmUpload = detail.crmUpload || (plan.crmBlocked ? { ok: false, code: "local_approval_required" } : null);
+    // A later CRM batch can fail after earlier batches already synced AI-qualified leads.
+    const crmSynced = crmUpload?.ok === true
+      || (crmUpload?.syncedCount ?? 0) > 0
+      || (crmUpload?.created ?? 0) > 0
+      || (crmUpload?.updated ?? 0) > 0;
     // The complete report stays in the extension for review/export.
     return {
       platform: result.platform,
@@ -196,12 +201,13 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       aiStatus: detail.aiStatus,
       aiAnalyzedLeads: boundedCount(result.summary?.aiAnalyzedLeads),
       aiErrorCode,
-      aiWarning: aiWarningFor(aiErrorCode, { crmUploaded: crmUpload?.ok === true }),
+      aiWarning: aiWarningFor(aiErrorCode, { crmUploaded: crmSynced }),
       autoUploadCrm: plan.autoUploadCrm,
       crmUpload,
     };
   } catch (error) {
-    if (signal?.aborted || error?.name === "AbortError") throw error;
+    // A synthetic AbortError (model timeout) must still pass through report sanitization.
+    if (signal?.aborted) throw error;
     const { detail } = buildXhsRunReportEvent({ error });
     throw Object.assign(new Error(detail.error || "小红书采集失败。"), { code: detail.errorCode || "xhs_collection_failed" });
   } finally {
