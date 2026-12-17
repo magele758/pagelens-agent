@@ -99,7 +99,9 @@ for (const name of PREVIOUS_API) {
 for (const pattern of PREVIOUS_HOSTS) {
   assert.equal(declaredHosts.has(pattern), true, `upgrade keeps host ${pattern}`);
 }
-assert.equal(manifest.name, "chrome-auto-agent");
+assert.equal(manifest.name, "跨境助手");
+assert.equal(manifest.action?.default_title, "跨境助手");
+assert.equal(manifest.commands?._execute_action?.description, "打开 跨境助手 侧栏");
 assert.deepEqual([...manifest.permissions].sort(), [...INSTALL_API].sort());
 assert.deepEqual([...(manifest.optional_permissions || [])].sort(), [...OPTIONAL_API].sort());
 assert.deepEqual([...(manifest.host_permissions || [])].sort(), [...INSTALL_HOSTS].sort());

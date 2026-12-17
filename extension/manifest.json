@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "name": "chrome-auto-agent",
+  "name": "跨境助手",
   "version": "0.12.29",
   "minimum_chrome_version": "116",
   "description": "侧栏页面 Agent：读网页/PDF/视频，并用 Chrome 扩展 API 作为工具。",
@@ -14,7 +14,7 @@
     "256": "icons/icon256.png"
   },
   "action": {
-    "default_title": "chrome-auto-agent",
+    "default_title": "跨境助手",
     "default_icon": {
       "16": "icons/icon16.png",
       "24": "icons/icon24.png",
@@ -136,7 +136,7 @@
         "default": "Alt+L",
         "mac": "Alt+L"
       },
-      "description": "打开 chrome-auto-agent 侧栏"
+      "description": "打开 跨境助手 侧栏"
     }
   },
   "optional_permissions": [
