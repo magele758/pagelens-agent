@@ -676,7 +676,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
       await requireWorkbenchScope(sender, browserScope);
       return invoke(action === 'refresh' ? 'list' : action);
     }
-    if (pairing || (running && !receiving) || temuLogin.isSwitching())
+    if (pairing || (running && !receiving) || (temuLogin.isSwitching() && action !== 'delete'))
       throw platformAccountError('platform-account-busy');
     pairing = true;
     cancelRetry();

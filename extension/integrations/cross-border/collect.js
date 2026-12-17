@@ -41,15 +41,15 @@ export function selectReadActions({ platform, metrics, shopId, site }) {
   return [...collected.values()];
 }
 
-async function openShopeeMetric(url, signal) {
-  if (!await chrome.permissions.contains({ origins: [SHOPEE + '/*'] })) throw Error('插件无 Shopee 站点读取权限。');
-  const tab = await chrome.tabs.create({ url: url.href, active: false });
+async function openShopeeMetric(url, signal, api = chrome) {
+  if (!await api.permissions.contains({ origins: [SHOPEE + '/*'] })) throw Error('插件无 Shopee 站点读取权限。');
+  const tab = await api.tabs.create({ url: url.href, active: false });
   try {
     const start = Date.now();
     let live;
     do {
       signal.throwIfAborted();
-      live = await chrome.tabs.get(tab.id);
+      live = await api.tabs.get(tab.id);
       if (isHostedLoginUrl(live.url, 'shopee')) return { complete: false, code: 'login-required', message: '请先登录 Shopee 卖家中心。' };
       if (!live.pendingUrl && live.status === 'complete' && live.url && live.url !== 'about:blank') break;
       await new Promise(resolve => setTimeout(resolve, 300));
@@ -65,11 +65,11 @@ async function openShopeeMetric(url, signal) {
       scope: report.scope, capturedAt: report.capturedAt, warnings: report.warnings,
       records: report.records.slice(0, 24).map(row => ({ title: row.title, type: row.type, status: row.status })),
     };
-  } finally { await chrome.tabs.remove(tab.id).catch(() => {}); }
+  } finally { await api.tabs.remove(tab.id).catch(() => {}); }
 }
 
 export async function executeCollect(params, {
-  signal, daily = readRequestedDailySections, shopee = openShopeeMetric, includeMetricValues = false,
+  signal, api, daily = readRequestedDailySections, shopee = openShopeeMetric, includeMetricValues = false,
 } = {}) {
   if (params.platform === 'temu' && params.shopId && !params.shopName)
     throw Error('当前 Temu 数据页只支持按准确店铺名称核对目标。');
@@ -78,9 +78,9 @@ export async function executeCollect(params, {
   for (const item of actions) {
     signal.throwIfAborted();
     try {
-      if (item.url) metrics.push({ metric: item.metric, ...await shopee(item.url, signal) });
+      if (item.url) metrics.push({ metric: item.metric, ...await shopee(item.url, signal, api) });
       else metrics.push(...await daily(item.source, item.sections, {
-        startDay: params.startDay, endDay: params.endDay, expectedAccount: params.shopName, signal, includeMetricValues,
+        startDay: params.startDay, endDay: params.endDay, expectedAccount: params.shopName, signal, includeMetricValues, ...(api && { api }),
       }));
     } catch (error) {
       signal.throwIfAborted();

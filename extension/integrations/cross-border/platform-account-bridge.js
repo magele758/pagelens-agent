@@ -20,6 +20,7 @@ const failures = {
   'platform-account-agreement': 'Temu 登录协议已更新，请刷新状态后重新授权。',
   'platform-account-invalid': '请核对平台与账号信息后重试。',
   'platform-account-busy': '浏览器正在处理任务，请稍后再操作平台账号。',
+  'platform-account-logging-in': '该账号正在登录，请先完成或取消登录。',
   'platform-account-unsupported': '此平台暂未接入浏览器登录。',
   'platform-account-shop-switch': '未核实店铺切换结果，请刷新状态。',
   'platform-account-missing': '此账号已移除，请刷新账号列表。',
@@ -447,7 +448,7 @@ export function platformAccountRequest(input) {
       } };
     }
     case 'delete':
-      return { action, payload: { id: field(input, 'id', 128, true),
+      return { action, payload: { ...(input.stopLogin === true && { stopLogin: true }), id: field(input, 'id', 128, true),
         platformId: field(input, 'platformId', 128, true) } };
     case 'check-shop':
     case 'observe':

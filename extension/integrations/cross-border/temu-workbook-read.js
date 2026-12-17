@@ -93,7 +93,7 @@ function capturedSheets(workbook) {
   return result;
 }
 
-export async function executeTemuWorkbookRead(input, { approved, signal, reportProgress } = {}, { read = readOnlineWorkbook, now = Date.now } = {}) {
+export async function executeTemuWorkbookRead(input, { approved, signal, reportProgress } = {}, { api, read = readOnlineWorkbook, now = Date.now } = {}) {
   if (approved !== true) throw Error('请先确认读取此店铺的工作簿。');
   const { platform, shopId, sourceId, url, sheet } = input || {};
   if (platform !== 'temu' || typeof shopId !== 'string' || !shopIdPattern.test(shopId) ||
@@ -105,7 +105,7 @@ export async function executeTemuWorkbookRead(input, { approved, signal, reportP
   signal?.throwIfAborted();
   let sheets;
   try {
-    sheets = capturedSheets(await read(url, { signal, limits, progressive: true, reportProgress,
+    sheets = capturedSheets(await read(url, { ...(api && { api }), signal, limits, progressive: true, reportProgress,
       ...(sheet !== undefined && { sheet }) }));
   } catch (error) {
     signal?.throwIfAborted();
