@@ -8295,3 +8295,98 @@ test("R3r5 P1: setEnabled(false) while pair() awaits in-flight bootstrap cancels
     await client.disconnect({ keepEnabled: false }).catch(() => {});
   }
 });
+
+test("R3r6 P1: setEnabled(false) started with pending storage read cancels pair() even when bootstrap settles before storage read completes", async () => {
+  const baseStorage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  let pairFetchCalls = 0;
+  let holdConfigGet = false;
+  let configGetEnteredResolve;
+  const configGetEntered = new Promise((resolve) => { configGetEnteredResolve = resolve; });
+  let releaseConfigGet;
+
+  const storage = {
+    async get(key) {
+      if (holdConfigGet && key === RELAY_CONFIG_STORAGE_KEY) {
+        holdConfigGet = false;
+        configGetEnteredResolve();
+        await new Promise((resolve) => { releaseConfigGet = resolve; });
+      }
+      return baseStorage.get(key);
+    },
+    set: (key, value) => baseStorage.set(key, value),
+    remove: (key) => baseStorage.remove(key),
+  };
+
+  let nativeEnteredResolve;
+  const nativeEntered = new Promise((resolve) => { nativeEnteredResolve = resolve; });
+  let releaseNative;
+
+  await baseStorage.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-disable-pending-read-01");
+  await saveRelayConfig({ enabled: true, browserToken: "" }, baseStorage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    nativeSend: async () => {
+      nativeEnteredResolve();
+      await new Promise((resolve) => { releaseNative = resolve; });
+      return { ok: false, op: "relay.bootstrap", error: "daemon failed to start" };
+    },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/health")) {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId: "plr_host_disable_pending" });
+      }
+      if (String(url).endsWith("/v1/pair")) {
+        pairFetchCalls += 1;
+        return jsonResponse({
+          ok: true,
+          port: 47821,
+          relayId: "plr_host_disable_pending",
+          deviceId: "pl-must-not-pair-02",
+          browserToken: "must-not-save-token-02",
+          authSeq: 1,
+        });
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => createMockWebSocket(),
+  });
+
+  try {
+    const connectPromise = client.connect();
+    await nativeEntered;
+
+    const pairPromise = client.pair({ code: "PEND1234" });
+    await flushMicrotasks();
+
+    // Start setEnabled(false) while storage.get for saveRelayConfig is suspended.
+    holdConfigGet = true;
+    const disablePromise = client.setEnabled(false);
+    await configGetEntered;
+
+    // Bootstrap settles BEFORE setEnabled(false)'s storage read completes!
+    releaseNative();
+    const [connectRes, pairRes] = await Promise.all([connectPromise, pairPromise]);
+    assert.equal(connectRes.ok, false);
+    assert.equal(pairRes.ok, false);
+    assert.equal(pairRes.code, "cancelled");
+    assert.equal(pairFetchCalls, 0, "pair() must NOT POST /v1/pair while setEnabled(false) has pending storage read");
+
+    releaseConfigGet();
+    const disabledSnap = await disablePromise;
+    assert.equal(disabledSnap.enabled, false);
+    assert.equal(disabledSnap.state, "disabled");
+
+    const saved = await loadRelayConfig(baseStorage);
+    assert.equal(saved.enabled, false);
+    assert.equal(saved.browserToken, "");
+  } finally {
+    releaseConfigGet?.();
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});

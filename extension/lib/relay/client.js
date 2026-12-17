@@ -2423,35 +2423,41 @@ export function createRelayClient(deps = {}) {
   }
 
   async function setEnabled(enabled, options = {}) {
-    const gen = socketGeneration;
-    const isCurrent = () => gen === socketGeneration && !unregisterPromise && (!enabled || !stopPromise);
-    if (enabled) {
-      if (await readRelayRevocation() || await readSharedRevocation()) {
-        return buildRevokedEnableResponse();
-      }
-      if (!isCurrent()) {
+    if (!enabled) {
+      if (unregisterPromise) return buildStatusSnapshot();
+      // Synchronously advance socketGeneration / mark intentionallyStopped before any
+      // storage await so a pending pair() waiting on bootstrap cancels immediately.
+      const status = await disconnect({ keepEnabled: false });
+      if (Object.hasOwn(options, "preferredLeader") && !revocation && !unregisterPromise) {
+        const updated = await saveRelayConfig({ enabled: false, preferredLeader: Boolean(options.preferredLeader) }, storage);
+        if (updated) activeConfig = updated;
         return buildStatusSnapshot();
       }
+      return status;
     }
-    const patch = { enabled: Boolean(enabled) };
+    const gen = socketGeneration;
+    const isCurrent = () => gen === socketGeneration && !unregisterPromise && !stopPromise;
+    if (await readRelayRevocation() || await readSharedRevocation()) {
+      return buildRevokedEnableResponse();
+    }
+    if (!isCurrent()) {
+      return buildStatusSnapshot();
+    }
+    const patch = { enabled: true };
     if (Object.hasOwn(options, "preferredLeader")) {
       patch.preferredLeader = Boolean(options.preferredLeader);
     }
     const config = await saveRelayConfig(patch, storage, { isCurrent });
     if (!config || !isCurrent()) {
-      if (enabled && (await readRelayRevocation() || await readSharedRevocation())) {
+      if (await readRelayRevocation() || await readSharedRevocation()) {
         return buildRevokedEnableResponse();
       }
       return buildStatusSnapshot();
     }
     activeConfig = config;
-    if (activeConfig.enabled) {
-      const conn = await connect();
-      if (conn?.code === "device_revoked") {
-        return buildRevokedEnableResponse();
-      }
-    } else {
-      await disconnect({ keepEnabled: false });
+    const conn = await connect();
+    if (conn?.code === "device_revoked") {
+      return buildRevokedEnableResponse();
     }
     return buildStatusSnapshot();
   }
