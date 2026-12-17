@@ -4,7 +4,7 @@
  * Zero new daemon — external agents drop jobs; the service worker picks them up.
  */
 
-import { nativeFs, nativeSend } from "../native-host.js";
+import { closeIdleNativeTransport, nativeFs, nativeSend } from "../native-host.js";
 import { getCdp } from "../cdp.js";
 import { keyEvents } from "../cdp-input.js";
 import { inject, injectMain, restrictedUrl } from "../chrome.js";
@@ -1125,6 +1125,8 @@ export async function syncAgentInboxAlarm() {
   if (settings.agentInboxEnabled !== true) {
     if (existing) await chrome.alarms.clear(ALARM_NAME);
     gate.reset();
+    // In-flight calls keep the port. Only an idle shared connection is released.
+    closeIdleNativeTransport("inbox_disabled");
     return { enabled: false };
   }
   const periodInMinutes = pollMinutesFor({ packaged: await isPackagedInstall() });
@@ -1142,6 +1144,10 @@ export function wireAgentInboxAlarm() {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes.settings) return;
+    // Default-off inbox must not treat a theme write as an opt-out. Other
+    // features share this idle port, so sync only when the opt-in itself flips.
+    const optedIn = (value) => value?.agentInboxVersion >= 1 && value?.agentInboxEnabled === true;
+    if (optedIn(changes.settings.oldValue) === optedIn(changes.settings.newValue)) return;
     syncAgentInboxAlarm()
       .then((res) => (res.created ? pollAgentInboxOnce() : null))
       .catch(() => {});
