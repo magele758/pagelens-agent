@@ -1916,3 +1916,926 @@ test("XHS direct and relay dispatch share a verified, capped, read-only backgrou
   assert.equal(created.length, 4);
   assert.deepEqual(removed, [71, 72, 73], "leave the redirected tab alone");
 });
+
+test("direct XHS poll injects flowReleaseStatus and confirmCrmWrite validates write entitlement and config drift", async () => {
+  const flowId = "xhs-lead-discovery";
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0",
+    scope: "acme:9001:1:0",
+  };
+  const baseConfig = {
+    ...SAVED,
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId: "pl-xhs-device",
+    accountSlot: "slot-xhs",
+    industryCode: "88",
+  };
+  const payload = { limits: { maxNotes: 4 } };
+  const paramsCap = { maxNotes: 2 };
+  const prepareCalls = [];
+  let nextPrepared = {
+    allowed: true,
+    mode: "remote",
+    payload,
+    paramsCap,
+    verifiedIdentity,
+    degradedOffline: false,
+  };
+  let executorRan = 0;
+
+  const h = await createHarness({
+    packagedDefaults: { ...PACKAGED, locked: false },
+    flowReleaseClient: {
+      async prepareFlowExecution(id, options) {
+        prepareCalls.push({ flowId: id, options });
+        return nextPrepared;
+      },
+    },
+    executors: {
+      [flowId]: async (params, execOpts) => {
+        executorRan += 1;
+        assert.deepEqual(params, { keywords: ["AI 工具"] });
+        assert.deepEqual(execOpts.flowReleaseStatus, {
+          enabled: true,
+          baseUrl: baseConfig.baseUrl,
+          deviceId: baseConfig.deviceId,
+          accountSlot: baseConfig.accountSlot,
+          industryCode: baseConfig.industryCode,
+          identity: verifiedIdentity,
+        });
+        assert.equal(typeof execOpts.confirmCrmWrite, "function");
+        assert.equal(prepareCalls.length, 1);
+        assert.equal(prepareCalls[0].flowId, flowId);
+        assertAbortableOptions(prepareCalls[0].options, { requireWrite: false });
+        assert.equal(prepareCalls[0].options.signal, execOpts.signal);
+
+        // Unchanged config + matching scope + online write-entitled preparation => true
+        assert.equal(await execOpts.confirmCrmWrite(), true);
+        assert.equal(prepareCalls.length, 2);
+        assert.equal(prepareCalls[1].flowId, flowId);
+        assertAbortableOptions(prepareCalls[1].options, { requireWrite: true });
+        assert.equal(prepareCalls[1].options.signal, execOpts.signal);
+
+        // Fresh preparation drift/denials => false
+        for (const [label, fresh] of [
+          ["scope changed", {
+            ...nextPrepared,
+            verifiedIdentity: { ...verifiedIdentity, userId: "9002", scope: "acme:9002:1:0" },
+          }],
+          ["verifiedIdentity missing", { ...nextPrepared, verifiedIdentity: undefined }],
+          ["degradedOffline", { ...nextPrepared, degradedOffline: true }],
+          ["allowed false", { ...nextPrepared, allowed: false }],
+          ["non-remote mode", { ...nextPrepared, mode: "local" }],
+        ]) {
+          nextPrepared = fresh;
+          const before = prepareCalls.length;
+          assert.equal(await execOpts.confirmCrmWrite(), false, label);
+          assert.equal(prepareCalls.length, before + 1, label);
+          assert.equal(prepareCalls.at(-1).flowId, flowId, label);
+          assertAbortableOptions(prepareCalls.at(-1).options, { requireWrite: true });
+          assert.equal(prepareCalls.at(-1).options.signal, execOpts.signal, label);
+        }
+
+        // Restore valid write-entitled preparation before testing mid-task config mutations
+        nextPrepared = {
+          allowed: true,
+          mode: "remote",
+          payload,
+          paramsCap,
+          verifiedIdentity,
+          degradedOffline: false,
+        };
+        assert.equal(await execOpts.confirmCrmWrite(), true);
+
+        // Stored config changes mid-task => false before re-calling prepareFlowExecution
+        for (const [label, patch] of [
+          ["industryCode changed", { industryCode: "99" }],
+          ["enabled false", { enabled: false }],
+          ["baseUrl changed", { baseUrl: "https://other-gateway.example" }],
+          ["deviceId changed", { deviceId: "pl-other-device" }],
+          ["accountSlot changed", { accountSlot: "slot-other" }],
+        ]) {
+          await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...baseConfig, ...patch });
+          const before = prepareCalls.length;
+          assert.equal(await execOpts.confirmCrmWrite(), false, label);
+          assert.equal(prepareCalls.length, before, `${label} must short-circuit before prepareFlowExecution`);
+        }
+
+        // Restoring original config restores confirmation
+        await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, baseConfig);
+        assert.equal(await execOpts.confirmCrmWrite(), true);
+        return { ok: true };
+      },
+    },
+    onFetch: (call) => {
+      if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+      return jsonResponse({
+        nextPollAfterMs: 15_000,
+        task: {
+          taskId: "xhs-direct-verified",
+          flowId,
+          leaseToken: "lease-xhs-verified",
+          params: { keywords: ["AI 工具"] },
+        },
+      });
+    },
+  });
+
+  await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, baseConfig);
+  const outcome = await h.poller.poll();
+  assert.deepEqual(outcome, { ok: true, task: "xhs-direct-verified" });
+  assert.equal(executorRan, 1);
+  assert.equal(h.reports().length, 1);
+  assert.equal(h.reports()[0].body.status, "succeeded");
+});
+
+test("direct polling skips flowReleaseStatus and confirmCrmWrite when offline, unverified, or non-XHS", async () => {
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0",
+    scope: "acme:9001:1:0",
+  };
+  const scenarios = [
+    {
+      label: "XHS degradedOffline with verifiedIdentity",
+      flowId: "xhs-lead-discovery",
+      prepared: {
+        allowed: true,
+        mode: "remote",
+        payload: { limits: { maxNotes: 2 } },
+        paramsCap: { maxNotes: 1 },
+        verifiedIdentity,
+        degradedOffline: true,
+      },
+    },
+    {
+      label: "XHS without verifiedIdentity",
+      flowId: "xhs-lead-discovery",
+      prepared: {
+        allowed: true,
+        mode: "remote",
+        payload: { limits: { maxNotes: 2 } },
+        paramsCap: { maxNotes: 1 },
+        degradedOffline: false,
+      },
+    },
+    {
+      label: "non-XHS flow with verifiedIdentity and online",
+      flowId: "web-page-collector",
+      prepared: {
+        allowed: true,
+        mode: "remote",
+        payload: { selector: "h1" },
+        paramsCap: { maxChars: 100 },
+        verifiedIdentity,
+        degradedOffline: false,
+      },
+    },
+  ];
+
+  for (const { label, flowId, prepared } of scenarios) {
+    const seen = [];
+    const h = await createHarness({
+      flowReleaseClient: {
+        async prepareFlowExecution() {
+          return prepared;
+        },
+      },
+      executors: {
+        [flowId]: async (_params, execOpts) => {
+          seen.push(execOpts);
+          return { ok: true };
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+        return jsonResponse({
+          nextPollAfterMs: 15_000,
+          task: {
+            taskId: `task-${flowId}`,
+            flowId,
+            leaseToken: "lease-guardrail",
+            params: {},
+          },
+        });
+      },
+    });
+    await seed(h, { industryCode: "88" });
+    const result = await h.poller.poll();
+    assert.deepEqual(result, { ok: true, task: `task-${flowId}` }, label);
+    assert.equal(seen.length, 1, label);
+    assert.equal(seen[0].flowReleaseStatus, undefined, label);
+    assert.equal(seen[0].confirmCrmWrite, undefined, label);
+    assert.equal(Object.hasOwn(seen[0], "flowReleaseStatus"), false, label);
+    assert.equal(Object.hasOwn(seen[0], "confirmCrmWrite"), false, label);
+    assertAbortableOptions(seen[0], {
+      headless: true,
+      paramsCap: prepared.paramsCap,
+      remotePayload: prepared.payload,
+    });
+    assert.equal(h.reports().length, 1, label);
+    assert.equal(h.reports()[0].body.status, "succeeded", label);
+  }
+});
+
+test("relay dispatch never injects flowReleaseStatus or confirmCrmWrite for XHS even with verified identity", async () => {
+  const flowId = "xhs-lead-discovery";
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0",
+    scope: "acme:9001:1:0",
+  };
+  const prepared = {
+    allowed: true,
+    mode: "remote",
+    payload: { limits: { maxNotes: 3 } },
+    paramsCap: { maxNotes: 1 },
+    verifiedIdentity,
+    degradedOffline: false,
+  };
+  const task = {
+    taskId: "xhs-relay-verified",
+    flowId,
+    capabilityKind: "flow",
+    leaseToken: "lease-xhs-relay",
+    params: { keywords: ["AI 工具"] },
+  };
+  const makeRelayClient = () => ({
+    isActiveAndConnected: () => true,
+    isAggregating: () => true,
+    async fetchUpstreamOperation() {
+      throw new Error("injected flowReleaseClient handles prepareFlowExecution");
+    },
+  });
+
+  const modes = [
+    {
+      label: "active attached relay with reportViaRelay: true",
+      attachRelay: true,
+      dispatchOpts: () => ({
+        reportViaRelay: true,
+        relayScope: verifiedIdentity,
+        relayBaseUrl: GATEWAY,
+        getRelayScope: () => verifiedIdentity,
+      }),
+    },
+    {
+      label: "reportViaRelay: true without attached relay",
+      attachRelay: false,
+      dispatchOpts: () => ({
+        reportViaRelay: true,
+        getRelayScope: () => verifiedIdentity,
+      }),
+    },
+    {
+      label: "active relayClient option even when reportViaRelay: false",
+      attachRelay: false,
+      dispatchOpts: () => ({
+        reportViaRelay: false,
+        relayClient: makeRelayClient(),
+        relayScope: verifiedIdentity,
+        relayBaseUrl: GATEWAY,
+        getRelayScope: () => verifiedIdentity,
+      }),
+    },
+  ];
+
+  for (const { label, attachRelay, dispatchOpts } of modes) {
+    const seen = [];
+    const h = await createHarness({
+      flowReleaseClient: {
+        async prepareFlowExecution(id, options) {
+          assert.equal(id, flowId, label);
+          assertAbortableOptions(options, { requireWrite: false });
+          return prepared;
+        },
+      },
+      executors: {
+        [flowId]: async (_params, execOpts) => {
+          seen.push(execOpts);
+          return { ok: true };
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith("/report")) return jsonResponse({ ok: true });
+        assert.fail(`unexpected fetch during relay dispatch (${label}): ${call.url}`);
+      },
+    });
+    await seed(h, { industryCode: "88" });
+    if (attachRelay) h.poller.attachRelayClient(makeRelayClient());
+
+    const outcome = await h.poller.executeDispatchedTask(task, dispatchOpts());
+    assert.equal(outcome.status, "succeeded", label);
+    assert.equal(seen.length, 1, label);
+    assert.equal(seen[0].flowReleaseStatus, undefined, label);
+    assert.equal(seen[0].confirmCrmWrite, undefined, label);
+    assert.equal(Object.hasOwn(seen[0], "flowReleaseStatus"), false, label);
+    assert.equal(Object.hasOwn(seen[0], "confirmCrmWrite"), false, label);
+    assertAbortableOptions(seen[0], {
+      headless: true,
+      paramsCap: prepared.paramsCap,
+      remotePayload: prepared.payload,
+    });
+  }
+});
+
+test("XHS Bot synthetic AbortError with active poller signal never leaks secret code or message", async (t) => {
+  const flowId = "xhs-lead-discovery";
+  const verifiedIdentity = {
+    tenantId: "acme",
+    userId: "9001",
+    identify: "1",
+    edition: "0-6",
+    scope: "acme:9001:1:0-6",
+  };
+  const prepared = {
+    allowed: true,
+    mode: "remote",
+    payload: { limits: { maxNotes: 2 } },
+    paramsCap: { maxNotes: 1 },
+    verifiedIdentity,
+    degradedOffline: false,
+  };
+  const modelEndpoint = `${GATEWAY}/api/model-proxy/v1/chat/completions`;
+  const notes = ["note001", "note002"].map(noteId => ({
+    noteId,
+    url: `https://www.xiaohongshu.com/explore/${noteId}?xsec_token=private`,
+    title: "AI 工具 效率提升实战",
+    authorName: "测试作者",
+    authorId: "author001",
+    likes: 1000,
+    comments: 10,
+    commentsKnown: true,
+  }));
+
+  function installProbeEnv(subTest, { onExecuteScript, onModelFetch }) {
+    const previousChrome = globalThis.chrome;
+    const previousFetch = globalThis.fetch;
+    subTest.after(() => {
+      globalThis.chrome = previousChrome;
+      globalThis.fetch = previousFetch;
+    });
+
+    let clock = Date.now();
+    subTest.mock.method(Date, "now", () => clock);
+    let nextTimerId = 1;
+    const pendingShortTimers = new Set();
+    const pendingLongTimers = new Map();
+    let longTimersScheduled = 0;
+    subTest.mock.method(globalThis, "setTimeout", (fn, ms = 0, ...args) => {
+      const id = nextTimerId;
+      nextTimerId += 1;
+      const delay = Number(ms) || 0;
+      if (delay >= 20_000) {
+        longTimersScheduled += 1;
+        pendingLongTimers.set(id, { fn, delay, args });
+        return id;
+      }
+      pendingShortTimers.add(id);
+      queueMicrotask(() => {
+        if (!pendingShortTimers.delete(id)) return;
+        clock += Math.max(0, delay);
+        fn(...args);
+      });
+      return id;
+    });
+    subTest.mock.method(globalThis, "clearTimeout", (id) => {
+      pendingShortTimers.delete(id);
+      pendingLongTimers.delete(id);
+    });
+
+    const created = [];
+    const removed = [];
+    const scriptCalls = [];
+    const modelFetchCalls = [];
+    globalThis.chrome = {
+      permissions: {
+        async contains({ origins }) {
+          assert.deepEqual(origins, ["https://www.xiaohongshu.com/*"]);
+          return true;
+        },
+        async request() {
+          assert.fail("background tasks must not prompt for permission");
+        },
+      },
+      tabs: {
+        async create(options) {
+          assert.equal(options.active, false);
+          assert.equal(new URL(options.url).origin, "https://www.xiaohongshu.com");
+          const tab = { ...options, id: 91 + created.length, status: "complete" };
+          created.push(tab);
+          return tab;
+        },
+        async get(id) {
+          return created.find(tab => tab.id === id);
+        },
+        async remove(id) {
+          removed.push(id);
+        },
+      },
+      scripting: {
+        async executeScript(invocation) {
+          scriptCalls.push({ tabId: invocation.target.tabId, expectedTabId: created.at(-1)?.id });
+          return onExecuteScript(invocation);
+        },
+      },
+      storage: {
+        local: {
+          async get() { return {}; },
+          async set() {},
+        },
+      },
+    };
+
+    globalThis.fetch = async (url, init) => {
+      const callIndex = modelFetchCalls.length + 1;
+      const body = init?.body ? JSON.parse(init.body) : null;
+      modelFetchCalls.push({
+        callIndex,
+        url: String(url),
+        hasAbortSignal: init?.signal instanceof AbortSignal,
+        signalAborted: init?.signal?.aborted,
+        systemPrompt: body?.messages?.[0]?.content ?? "",
+      });
+      return onModelFetch({ url: String(url), init, body, callIndex });
+    };
+
+    return {
+      created,
+      removed,
+      scriptCalls,
+      modelFetchCalls,
+      pendingShortTimers,
+      pendingLongTimers,
+      getModelCalls: () => modelFetchCalls.length,
+      getLongTimersScheduled: () => longTimersScheduled,
+    };
+  }
+
+  async function createDirectXhsHarness(task) {
+    let pollerSignal = null;
+    const h = await createHarness({
+      flowReleaseClient: {
+        async prepareFlowExecution(id, options) {
+          assert.equal(id, flowId);
+          assertAbortableOptions(options, { requireWrite: false });
+          pollerSignal = options.signal;
+          return prepared;
+        },
+      },
+      onFetch: (call) => jsonResponse(call.url.endsWith("/report") ? { ok: true } : { nextPollAfterMs: 15_000, task }),
+    });
+    await seed(h, { industryCode: "6" });
+    return { h, getPollerSignal: () => pollerSignal };
+  }
+
+  await t.test("lead analysis synthetic AbortError degrades to model_network without leaking code or message", async (st) => {
+    let getPollerSignal = () => null;
+    const pollerSignalStates = [];
+    const env = installProbeEnv(st, {
+      onExecuteScript: ({ args: [arg] }) => {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes, loggedIn: true } }];
+        return [{
+          result: {
+            modalOpen: arg.action !== "close-note",
+            note: notes.find(note => note.noteId === arg.expectedNoteId),
+            comments: [{ nickname: "评论用户A", userId: "user001", text: "想了解这套 AI 工具怎么采购" }],
+          },
+        }];
+      },
+      onModelFetch: ({ callIndex }) => {
+        const pollerSignal = getPollerSignal();
+        pollerSignalStates.push({ isSignal: pollerSignal instanceof AbortSignal, aborted: pollerSignal?.aborted });
+        if (callIndex === 1) {
+          return jsonResponse({
+            choices: [{
+              finish_reason: "stop",
+              message: {
+                content: JSON.stringify({
+                  decisions: [{
+                    noteId: "note001",
+                    shouldOpen: true,
+                    relevanceScore: 95,
+                    category: "高相关",
+                    reason: "匹配目标客群",
+                  }],
+                }),
+              },
+            }],
+          });
+        }
+        throw Object.assign(new Error("secret_pii"), { name: "AbortError", code: "model_secret_pii" });
+      },
+    });
+
+    const task = {
+      taskId: "xhs-p2-analysis-abort",
+      flowId,
+      leaseToken: "lease-xhs-p2-1",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    getPollerSignal = harness.getPollerSignal;
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.ok(env.getModelCalls() >= 2, `expected screening + analysis model calls, got ${env.getModelCalls()}`);
+    for (const call of env.modelFetchCalls) {
+      assert.equal(call.url, modelEndpoint);
+      assert.equal(call.hasAbortSignal, true);
+      assert.equal(call.signalAborted, false, "model fetch signal must remain active");
+    }
+    assert.match(env.modelFetchCalls[0].systemPrompt, /信息流初筛/);
+    assert.match(env.modelFetchCalls[1].systemPrompt, /获客线索分析/);
+    assert.equal(pollerSignalStates.length, env.getModelCalls());
+    for (const state of pollerSignalStates) {
+      assert.equal(state.isSignal, true);
+      assert.equal(state.aborted, false, "poller operation signal must stay active");
+    }
+    for (const call of env.scriptCalls) assert.equal(call.tabId, call.expectedTabId);
+    assert.ok(env.getLongTimersScheduled() >= 4, "expected bot-model header and total timeout timers");
+    assert.equal(env.pendingLongTimers.size, 0, "all long bot-model timers must be cleared");
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "succeeded");
+    assert.equal(report.body.result.aiStatus, "degraded");
+    assert.equal(report.body.result.aiErrorCode, "model_network");
+    assert.equal(report.body.result.aiWarning, "工作流网关模型请求失败，请检查网络和登录状态。");
+    assert.equal(report.body.errorCode, null);
+    assert.equal(report.body.errorMessage, null);
+
+    const serializedReport = JSON.stringify(report.body);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.doesNotMatch(serializedReport, /model_secret_pii|secret_pii/);
+    assert.doesNotMatch(serializedStatus, /model_secret_pii|secret_pii/);
+  });
+
+  await t.test("keyword suggestion synthetic AbortError fails with xhs_target_required without leaking code or message", async (st) => {
+    let getPollerSignal = () => null;
+    const pollerSignalStates = [];
+    const env = installProbeEnv(st, {
+      onExecuteScript: () => {
+        throw new Error("unexpected_execute_script");
+      },
+      onModelFetch: () => {
+        const pollerSignal = getPollerSignal();
+        pollerSignalStates.push({ isSignal: pollerSignal instanceof AbortSignal, aborted: pollerSignal?.aborted });
+        throw Object.assign(new Error("secret_pii"), { name: "AbortError", code: "model_secret_pii" });
+      },
+    });
+
+    const task = {
+      taskId: "xhs-p2-keyword-abort",
+      flowId,
+      leaseToken: "lease-xhs-p2-2",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    getPollerSignal = harness.getPollerSignal;
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.scriptCalls.length, 0, "executeScript must not run when keyword suggestion fails");
+    assert.equal(env.getModelCalls(), 1);
+    assert.equal(env.modelFetchCalls[0].url, modelEndpoint);
+    assert.equal(env.modelFetchCalls[0].hasAbortSignal, true);
+    assert.equal(env.modelFetchCalls[0].signalAborted, false, "model fetch signal must remain active");
+    assert.match(env.modelFetchCalls[0].systemPrompt, /关键词/);
+    assert.deepEqual(pollerSignalStates, [{ isSignal: true, aborted: false }]);
+    assert.ok(env.getLongTimersScheduled() >= 2, "expected bot-model header and total timeout timers");
+    assert.equal(env.pendingLongTimers.size, 0, "all long bot-model timers must be cleared");
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "failed");
+    assert.equal(report.body.errorCode, "xhs_target_required");
+
+    const serializedReport = JSON.stringify(report.body);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.doesNotMatch(serializedReport, /model_secret_pii|secret_pii/);
+    assert.doesNotMatch(serializedStatus, /model_secret_pii|secret_pii/);
+  });
+
+  await t.test("executeScript synthetic AbortError is sanitized through buildXhsRunReportEvent without leaking secrets", async (st) => {
+    let getPollerSignal = () => null;
+    const pollerSignalStates = [];
+    const env = installProbeEnv(st, {
+      onExecuteScript: () => {
+        const pollerSignal = getPollerSignal();
+        pollerSignalStates.push({ isSignal: pollerSignal instanceof AbortSignal, aborted: pollerSignal?.aborted });
+        throw Object.assign(
+          new Error("nickname: secret_pii https://www.xiaohongshu.com/user/profile/u999"),
+          { name: "AbortError", code: "sk_live_secret_pii" },
+        );
+      },
+      onModelFetch: () => {
+        throw new Error("unexpected_model_fetch");
+      },
+    });
+
+    const task = {
+      taskId: "xhs-p2-script-abort",
+      flowId,
+      leaseToken: "lease-xhs-p2-3",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    getPollerSignal = harness.getPollerSignal;
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.getModelCalls(), 0, "model fetch must not run when executeScript fails first");
+    assert.equal(env.scriptCalls.length, 1);
+    assert.equal(env.scriptCalls[0].tabId, env.scriptCalls[0].expectedTabId);
+    assert.deepEqual(pollerSignalStates, [{ isSignal: true, aborted: false }]);
+    assert.equal(getPollerSignal().aborted, false);
+    assert.equal(env.created.length, 1);
+    assert.deepEqual(env.removed, [env.created[0].id], "background task tab must still be removed after error");
+    assert.equal(env.pendingLongTimers.size, 0, "no long timers should remain pending");
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "failed");
+    assert.equal(report.body.errorCode, "xhs_collection_failed");
+
+    const serializedReport = JSON.stringify(report.body);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.doesNotMatch(serializedReport, /secret_pii|sk_live_secret_pii|u999/);
+    assert.doesNotMatch(serializedStatus, /secret_pii|sk_live_secret_pii|u999/);
+  });
+
+  await t.test("lead analysis foreign AbortError with allowlisted code model_timeout degrades to model_network without leaking unlabeled message", async (st) => {
+    let getPollerSignal = () => null;
+    const pollerSignalStates = [];
+    const env = installProbeEnv(st, {
+      onExecuteScript: ({ args: [arg] }) => {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes, loggedIn: true } }];
+        return [{
+          result: {
+            modalOpen: arg.action !== "close-note",
+            note: notes.find(note => note.noteId === arg.expectedNoteId),
+            comments: [{ nickname: "评论用户A", userId: "user001", text: "想了解这套 AI 工具怎么采购" }],
+          },
+        }];
+      },
+      onModelFetch: ({ callIndex }) => {
+        const pollerSignal = getPollerSignal();
+        pollerSignalStates.push({ isSignal: pollerSignal instanceof AbortSignal, aborted: pollerSignal?.aborted });
+        if (callIndex === 1) {
+          return jsonResponse({
+            choices: [{
+              finish_reason: "stop",
+              message: {
+                content: JSON.stringify({
+                  decisions: [{
+                    noteId: "note001",
+                    shouldOpen: true,
+                    relevanceScore: 95,
+                    category: "高相关",
+                    reason: "匹配目标客群",
+                  }],
+                }),
+              },
+            }],
+          });
+        }
+        throw Object.assign(new Error("unlabeled private secret"), { name: "AbortError", code: "model_timeout" });
+      },
+    });
+
+    const task = {
+      taskId: "xhs-p2-analysis-allowlisted-abort",
+      flowId,
+      leaseToken: "lease-xhs-p2-4",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    getPollerSignal = harness.getPollerSignal;
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.getModelCalls(), 2, `expected screening + non-split analysis model calls, got ${env.getModelCalls()}`);
+    for (const call of env.modelFetchCalls) {
+      assert.equal(call.url, modelEndpoint);
+      assert.equal(call.hasAbortSignal, true);
+      assert.equal(call.signalAborted, false, "model fetch signal must remain active");
+    }
+    assert.match(env.modelFetchCalls[0].systemPrompt, /信息流初筛/);
+    assert.match(env.modelFetchCalls[1].systemPrompt, /获客线索分析/);
+    assert.equal(pollerSignalStates.length, env.getModelCalls());
+    for (const state of pollerSignalStates) {
+      assert.equal(state.isSignal, true);
+      assert.equal(state.aborted, false, "poller operation signal must stay active");
+    }
+    assert.equal(getPollerSignal().aborted, false);
+    for (const call of env.scriptCalls) assert.equal(call.tabId, call.expectedTabId);
+    assert.equal(env.created.length, 1);
+    assert.deepEqual(env.removed, [env.created[0].id]);
+    assert.ok(env.getLongTimersScheduled() >= 4, "expected bot-model header and total timeout timers");
+    assert.equal(env.pendingLongTimers.size, 0, "all long bot-model timers must be cleared");
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "succeeded");
+    assert.equal(report.body.result.aiStatus, "degraded");
+    assert.equal(report.body.result.aiErrorCode, "model_network");
+    assert.notEqual(report.body.result.aiErrorCode, "model_timeout");
+    assert.equal(report.body.result.aiWarning, "工作流网关模型请求失败，请检查网络和登录状态。");
+    assert.equal(report.body.errorCode, null);
+    assert.equal(report.body.errorMessage, null);
+
+    const serializedReport = JSON.stringify(report);
+    const serializedReportBody = JSON.stringify(report.body);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.equal(serializedReport.includes("unlabeled private secret"), false);
+    assert.equal(serializedReport.includes("model_timeout"), false);
+    assert.doesNotMatch(serializedReportBody, /unlabeled private secret|model_timeout/);
+    assert.doesNotMatch(serializedStatus, /unlabeled private secret|model_timeout/);
+  });
+
+  await t.test("executeScript foreign AbortError with arbitrary code maps to xhs_collection_failed without leaking code or unlabeled message", async (st) => {
+    let getPollerSignal = () => null;
+    const pollerSignalStates = [];
+    const env = installProbeEnv(st, {
+      onExecuteScript: () => {
+        const pollerSignal = getPollerSignal();
+        pollerSignalStates.push({ isSignal: pollerSignal instanceof AbortSignal, aborted: pollerSignal?.aborted });
+        throw Object.assign(new Error("unlabeled private secret"), { name: "AbortError", code: "arbitrary_code_99" });
+      },
+      onModelFetch: () => {
+        throw new Error("unexpected_model_fetch");
+      },
+    });
+
+    const task = {
+      taskId: "xhs-p2-script-arbitrary-abort",
+      flowId,
+      leaseToken: "lease-xhs-p2-5",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    getPollerSignal = harness.getPollerSignal;
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.getModelCalls(), 0, "model fetch must not run when executeScript fails first");
+    assert.equal(env.scriptCalls.length, 1);
+    assert.equal(env.scriptCalls[0].tabId, env.scriptCalls[0].expectedTabId);
+    assert.deepEqual(pollerSignalStates, [{ isSignal: true, aborted: false }]);
+    assert.equal(getPollerSignal().aborted, false);
+    assert.equal(env.created.length, 1);
+    assert.deepEqual(env.removed, [env.created[0].id], "background task tab must still be removed after error");
+    assert.equal(env.pendingLongTimers.size, 0, "no long timers should remain pending");
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "failed");
+    assert.equal(report.body.errorCode, "xhs_collection_failed");
+    assert.equal(report.body.errorMessage, "小红书采集失败。");
+    assert.notEqual(report.body.errorCode, "arbitrary_code_99");
+    assert.equal(report.body.errorMessage.includes("unlabeled private secret"), false);
+    assert.equal(report.body.errorMessage.includes("arbitrary_code_99"), false);
+
+    const serializedReport = JSON.stringify(report);
+    const serializedReportBody = JSON.stringify(report.body);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.equal(serializedReport.includes("arbitrary_code_99"), false);
+    assert.equal(serializedReport.includes("unlabeled private secret"), false);
+    assert.doesNotMatch(serializedReportBody, /arbitrary_code_99|unlabeled private secret/);
+    assert.doesNotMatch(serializedStatus, /arbitrary_code_99|unlabeled private secret/);
+  });
+
+  await t.test("executeScript foreign AbortError with allowlisted code model_timeout replaces unlabeled message with fixed message", async (st) => {
+    let getPollerSignal = () => null;
+    const pollerSignalStates = [];
+    const env = installProbeEnv(st, {
+      onExecuteScript: () => {
+        const pollerSignal = getPollerSignal();
+        pollerSignalStates.push({ isSignal: pollerSignal instanceof AbortSignal, aborted: pollerSignal?.aborted });
+        throw Object.assign(new Error("unlabeled private secret"), { name: "AbortError", code: "model_timeout" });
+      },
+      onModelFetch: () => {
+        throw new Error("unexpected_model_fetch");
+      },
+    });
+
+    const task = {
+      taskId: "xhs-p2-script-allowlisted-abort",
+      flowId,
+      leaseToken: "lease-xhs-p2-6",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    getPollerSignal = harness.getPollerSignal;
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.getModelCalls(), 0, "model fetch must not run when executeScript fails first");
+    assert.equal(env.scriptCalls.length, 1);
+    assert.equal(env.scriptCalls[0].tabId, env.scriptCalls[0].expectedTabId);
+    assert.deepEqual(pollerSignalStates, [{ isSignal: true, aborted: false }]);
+    assert.equal(getPollerSignal().aborted, false);
+    assert.equal(env.created.length, 1);
+    assert.deepEqual(env.removed, [env.created[0].id], "background task tab must still be removed after error");
+    assert.equal(env.pendingLongTimers.size, 0, "no long timers should remain pending");
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "failed");
+    assert.equal(report.body.errorCode, "model_timeout");
+    assert.equal(report.body.errorMessage, "工作流网关模型请求超时，已保留规则评分，未触发严格 CRM 上传。");
+    assert.equal(report.body.errorMessage.includes("unlabeled private secret"), false);
+
+    const serializedReport = JSON.stringify(report);
+    const serializedReportBody = JSON.stringify(report.body);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.equal(serializedReport.includes("unlabeled private secret"), false);
+    assert.doesNotMatch(serializedReportBody, /unlabeled private secret/);
+    assert.doesNotMatch(serializedStatus, /unlabeled private secret/);
+  });
+
+  await t.test("permission check rejection during setup is sanitized before poller gateway report and lastError", async (st) => {
+    const env = installProbeEnv(st, {
+      onExecuteScript: () => {
+        throw new Error("unexpected_execute_script");
+      },
+      onModelFetch: () => {
+        throw new Error("unexpected_model_fetch");
+      },
+    });
+    globalThis.chrome.permissions.contains = async () => {
+      throw Object.assign(new Error("permission_private_diagnostic"), { code: "perm_custom_leak_77" });
+    };
+    const task = {
+      taskId: "xhs-p2-setup-permission-error",
+      flowId,
+      leaseToken: "lease-xhs-p2-7",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.getModelCalls(), 0);
+    assert.equal(env.scriptCalls.length, 0);
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "failed");
+    assert.equal(report.body.errorCode, "xhs_collection_failed");
+    assert.equal(report.body.errorMessage, "小红书采集失败。");
+    const serializedReport = JSON.stringify(report);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.doesNotMatch(serializedReport, /perm_custom_leak_77|permission_private_diagnostic/);
+    assert.doesNotMatch(serializedStatus, /perm_custom_leak_77|permission_private_diagnostic/);
+  });
+});

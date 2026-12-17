@@ -559,10 +559,39 @@ export async function ensureCrmHostPermission(baseUrl, requestPermission) {
   return ensureHostPermission(clean, requestPermission);
 }
 
-async function readBody(response) {
+function rejectionFromSignal(signal) {
+  const reason = signal?.reason;
+  if (reason instanceof Error) return reason;
+  const name = typeof reason?.name === "string" && reason.name ? reason.name : "AbortError";
+  const message = typeof reason === "string" && reason ? reason : "The operation was aborted";
+  return new DOMException(message, name);
+}
+
+// Race the body read against caller cancel and the import deadline. The abort
+// listener is removed in finally so a settled body does not retain the signal.
+async function awaitWithSignal(work, signal) {
+  const pending = Promise.resolve(work);
+  if (!signal) return pending;
+  if (signal.aborted) {
+    pending.catch(() => {});
+    throw rejectionFromSignal(signal);
+  }
+  let onAbort;
+  const aborted = new Promise((_, reject) => {
+    onAbort = () => reject(rejectionFromSignal(signal));
+    signal.addEventListener("abort", onAbort);
+  });
+  try {
+    return await Promise.race([pending, aborted]);
+  } finally {
+    signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function readBody(response, signal) {
   try {
     if (typeof response?.text === "function") {
-      const text = await response.text();
+      const text = await awaitWithSignal(response.text(), signal);
       if (!text) return { text: "", json: null };
       try {
         return { text, json: JSON.parse(text) };
@@ -571,9 +600,10 @@ async function readBody(response) {
       }
     }
     if (typeof response?.json === "function") {
-      return { text: "", json: await response.json() };
+      return { text: "", json: await awaitWithSignal(response.json(), signal) };
     }
-  } catch {
+  } catch (error) {
+    if (signal?.aborted || error?.name === "AbortError" || error?.name === "TimeoutError") throw error;
     return { text: "", json: null };
   }
   return { text: "", json: null };
@@ -595,7 +625,12 @@ function expectedCrmScope(expected) {
 }
 
 function textMessage(json, text, fallback) {
-  const candidates = [json?.message, json?.error, json?.reason];
+  const error = json?.error;
+  const candidates = [
+    json?.message,
+    typeof error === "string" ? error : error?.message,
+    json?.reason,
+  ];
   for (const candidate of candidates) {
     if (typeof candidate !== "string") continue;
     const message = candidate.trim();
@@ -734,6 +769,76 @@ function extractRequestId(response, json) {
   return headerId || safeRequestId(json?.requestId) || safeRequestId(json?.request_id) || "";
 }
 
+const CRM_IMPORT_TIMEOUT_MS = 30_000;
+
+function crmImportTimeoutMs(timeoutMs) {
+  if (timeoutMs == null || timeoutMs === "") return CRM_IMPORT_TIMEOUT_MS;
+  const value = Number(timeoutMs);
+  if (!Number.isFinite(value) || value < 0) return CRM_IMPORT_TIMEOUT_MS;
+  return value;
+}
+
+function openCrmImportSignal(external, timeoutMs) {
+  const ms = crmImportTimeoutMs(timeoutMs);
+  let timedOut = false;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+  }, ms);
+  const abortFromCaller = () => controller.abort(external?.reason);
+  if (external?.aborted) abortFromCaller();
+  else external?.addEventListener("abort", abortFromCaller);
+  return {
+    signal: controller.signal,
+    cancel() {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", abortFromCaller);
+    },
+    didTimeout(error) {
+      return timedOut || error?.name === "TimeoutError";
+    },
+  };
+}
+
+function gatewayLoginExpired(json) {
+  return [json?.code, json?.data?.code].some(code => Number(code) === -702);
+}
+
+function negativeGatewayCode(code) {
+  if (code == null || code === "") return false;
+  const number = Number(code);
+  return Number.isFinite(number) && number < 0 && number !== -702;
+}
+
+function crmHttpEnvelopeFailed(json) {
+  const data = json?.data;
+  const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  if (json?.success === false || nested?.success === false) return true;
+  if (nested?.ok === false) return true;
+  if (nested?.error) return true;
+  if (negativeGatewayCode(json?.code) || negativeGatewayCode(nested?.code)) return true;
+  // { ok:false, error, message } keeps the historical http_error path. An error
+  // with no top-level message, including { ok:false, error }, is a business failure.
+  if (!json?.error) return false;
+  const explicitRejection = json.ok === false && typeof json.message === "string" && json.message.trim();
+  return !explicitRejection;
+}
+
+function envelopeFailMessage(json, text, fallback = "CRM 上传失败。") {
+  const data = json?.data;
+  const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  // Nested business failures own the message. A generic envelope message must not hide them.
+  const nestedFailed = Boolean(nested && (
+    nested.error || nested.ok === false || nested.success === false || negativeGatewayCode(nested.code)
+  ));
+  if (nestedFailed) {
+    const nestedMessage = textMessage(nested, "", "");
+    if (nestedMessage) return nestedMessage;
+  }
+  return textMessage(json, text, fallback);
+}
+
 function withRequestId(message, requestId) {
   if (!requestId || String(message).includes(requestId)) return message;
   return `${message}（请求号 ${requestId}）`;
@@ -756,6 +861,7 @@ export async function uploadXhsLeadsToCrm({
   requireAiQualified = false,
   categoryTags,
   autoTagKeywords,
+  timeoutMs,
 } = {}) {
   if (signal?.aborted) return aborted();
   const explicit = normalizeCrmBaseUrl(baseUrl);
@@ -813,7 +919,7 @@ export async function uploadXhsLeadsToCrm({
     if (signal?.aborted) return aborted(partialReceipt(parts, meta));
     // Check every batch. A user can switch accounts during a long import.
     if (bound || (resolveIdentity && !parts.length)) {
-      const current = await fetchGatewayIdentity(cleanBase, fetchFn, industryCode).catch(() => null);
+      const current = await fetchGatewayIdentity(cleanBase, fetchFn, industryCode, { signal }).catch(() => null);
       if (signal?.aborted) return aborted(partialReceipt(parts, meta));
       if (bound && (!current || !expected || current.scope !== expected ||
           (industryCode && current.edition !== `0-${industryCode}`))) {
@@ -834,6 +940,8 @@ export async function uploadXhsLeadsToCrm({
       autoTagKeywords,
     });
     let response;
+    let parsed = { text: "", json: null };
+    const deadline = openCrmImportSignal(signal, timeoutMs);
     try {
       const init = {
         method: "POST",
@@ -846,26 +954,42 @@ export async function uploadXhsLeadsToCrm({
           ...industryHeaders(industryCode),
         },
         body: JSON.stringify(payload),
+        signal: deadline.signal,
       };
-      if (signal) init.signal = signal;
       response = await fetchFn(`${cleanBase}${CRM_IMPORT_PATH}`, init);
+      parsed = await readBody(response, deadline.signal);
     } catch (error) {
-      if (error?.name === "AbortError" || signal?.aborted) {
-        return aborted(partialReceipt(parts, meta));
+      if (signal?.aborted) return aborted(partialReceipt(parts, meta));
+      if (deadline.didTimeout(error)) {
+        return fail("timeout", "CRM 上传请求超时。", {
+          baseUrl: cleanBase,
+          crmUrl,
+          ...partialReceipt(parts, meta),
+        });
       }
+      if (error?.name === "AbortError") return aborted(partialReceipt(parts, meta));
       return fail("network", error?.message || "网络异常，无法连接 CRM。", {
         baseUrl: cleanBase,
         crmUrl,
         ...partialReceipt(parts, meta),
       });
+    } finally {
+      deadline.cancel();
     }
     const status = Number(response?.status);
-    const { text, json } = await readBody(response);
+    const { text, json } = parsed;
     if (signal?.aborted) return aborted(partialReceipt(parts, meta));
+    if (!json && deadline.didTimeout()) {
+      return fail("timeout", "CRM 上传请求超时。", {
+        baseUrl: cleanBase,
+        crmUrl,
+        ...partialReceipt(parts, meta),
+      });
+    }
     const requestId = extractRequestId(response, json);
     const requestIdField = requestId ? { requestId } : {};
-    if (status === 401 || status === 403 || Number(json?.code) === -702) {
-      const message = Number(json?.code) === -702 ? "网关登录已失效，请重新登录 ai-agent-node。"
+    if (status === 401 || status === 403 || gatewayLoginExpired(json)) {
+      const message = gatewayLoginExpired(json) ? "网关登录已失效，请重新登录 ai-agent-node。"
         : textMessage(json, text, "请先登录 ai-agent-node，再上传到 CRM。");
       return fail("auth_required", withRequestId(message, requestId), {
         status,
@@ -885,7 +1009,7 @@ export async function uploadXhsLeadsToCrm({
       });
     }
     if (!response?.ok) {
-      return fail("http_error", withRequestId(textMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), requestId), {
+      return fail("http_error", withRequestId(envelopeFailMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
@@ -895,6 +1019,17 @@ export async function uploadXhsLeadsToCrm({
     }
     if (!json || typeof json !== "object" || Array.isArray(json)) {
       return fail("http_error", withRequestId(textMessage(null, text, "CRM 返回了非 JSON 响应，请检查网关地址或登录状态。"), requestId), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, meta),
+        ...requestIdField,
+      });
+    }
+    // Nested business errors ({ ok:false, data:{ error } } / { ok:false, error }) are
+    // server_error. A bare { ok:false } or { ok:false, message } stays http_error.
+    if (crmHttpEnvelopeFailed(json)) {
+      return fail("server_error", withRequestId(envelopeFailMessage(json, text), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,
