@@ -1087,13 +1087,36 @@ function normalizeMarketInsight(item) {
 }
 
 function baselineLead(lead, index, leadKey = leadKeyOf(lead, index)) {
-  // Repeated re-analysis must keep the original rule score, not the previous AI score.
-  return {
+  // Repeated re-analysis must keep the original rule score, not the previous AI score,
+  // and clear stale AI fields so failed or unavailable reruns never carry over an old goal.
+  const ruleIntentScore = lead?.ruleIntentScore ?? lead?.intentScore ?? 0;
+  const ruleTier = lead?.ruleTier ?? lead?.tier ?? "watch";
+  const next = {
     ...lead,
     leadKey,
-    ruleIntentScore: lead?.ruleIntentScore ?? lead?.intentScore ?? 0,
-    ruleTier: lead?.ruleTier ?? lead?.tier ?? "watch",
+    ruleIntentScore,
+    ruleTier,
   };
+  if (
+    lead?.aiAnalyzed
+    || lead?.scoreSource === "ai"
+    || lead?.aiQualified !== undefined
+    || lead?.aiTier !== undefined
+    || lead?.aiScore !== undefined
+  ) {
+    next.intentScore = ruleIntentScore;
+    next.tier = ruleTier;
+    delete next.aiAnalyzed;
+    delete next.aiScore;
+    delete next.aiTier;
+    delete next.aiQualified;
+    delete next.buyerStage;
+    delete next.painPoint;
+    delete next.matchReason;
+    delete next.suggestedAngle;
+    delete next.scoreSource;
+  }
+  return next;
 }
 
 function applyLeadUpdate(lead, update) {
@@ -1321,10 +1344,11 @@ export async function analyzeXhsLeadsWithModel({
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw modelError("模型没有返回线索分析对象。", "model_invalid_json");
     }
+    const rawMarketInsight = parsed.marketInsight;
     const hasLeadsArray = Array.isArray(parsed.leads);
     const hasInsightsArray = Array.isArray(parsed.noteInsights);
     const hasMarketObject = Boolean(
-      parsed.marketInsight && typeof parsed.marketInsight === "object" && !Array.isArray(parsed.marketInsight),
+      rawMarketInsight && typeof rawMarketInsight === "object" && !Array.isArray(rawMarketInsight),
     );
     const stagedInsights = [];
     if (hasInsightsArray) {
@@ -1353,11 +1377,12 @@ export async function analyzeXhsLeadsWithModel({
     } else if (!hasInsightsArray && !hasLeadsArray && !hasMarketObject) {
       throw modelError("模型没有返回线索分析对象。", "model_invalid_json");
     }
+    const stagedMarket = normalizeMarketInsight(rawMarketInsight);
     for (const insight of stagedInsights) noteInsights.push(insight);
     for (const [entryIndex, update] of matchedBatchUpdates) {
       if (!updatesByIndex.has(entryIndex)) updatesByIndex.set(entryIndex, update);
     }
-    marketInsights.push(normalizeMarketInsight(parsed.marketInsight));
+    marketInsights.push(stagedMarket);
     for (const noteId of batchNotes) analyzedNoteIds.add(noteId);
   };
 
