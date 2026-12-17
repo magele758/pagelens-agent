@@ -1,3 +1,4 @@
+import { sellerPageWait, tabLoading, SELLER_READY_MS } from "../../../lib/seller-page-wait.js";
 import { shopeeShopId } from "../../shopee/product-listing/definition.js";
 import { waitForTemu } from "../workflow-tab.js";
 
@@ -102,7 +103,7 @@ export function inspectHostedSellerPage(platform, { identityOnly = false, prefer
 }
 
 export async function hostedSession(platform, { shopId = defaultHostedShopId, region, windowId, signal,
-  create = true, timeout = 25000, chromeApi = chrome, previousTabId, previousOwned = false, keep = false,
+  create = true, timeout, chromeApi = chrome, previousTabId, previousOwned = false, keep = false,
   preferredTabId, fresh = false, keepLoginTab = true } = {}) {
   const target = new URL(hostedListUrl(platform, shopId, region || "global"));
   const anyTemuRegion = platform === "temu" && !region;
@@ -131,6 +132,9 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
     owned = true;
   }
   if (!tab) return null;
+  const readyMs = timeout ?? (platform === "temu" ? SELLER_READY_MS : 25000);
+  const waiting = sellerPageWait({ readyMs });
+  const limit = timeout ?? (platform === "temu" ? Infinity : readyMs);
   const startedAt = Date.now();
   let nameDeadline;
   let leaveForLogin = false;
@@ -149,7 +153,8 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
       if (!live) throw new Error(`${shopName(platform)} 商品列表标签已关闭。`);
       const url = live.url;
       let view;
-      if (!live.pendingUrl && live.status !== "loading") {
+      const busy = tabLoading(live);
+      if (!busy) {
         if (isHostedLoginUrl(url, platform)) view = { status: "login" };
         else if (sameList(url, target)) {
           const results = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage, args: [platform] })
@@ -157,10 +162,11 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
           if ((await tabs.get(live.id).catch(() => null))?.url === url) view = results[0]?.result;
         }
       }
+      const canWait = waiting(busy) && Date.now() - startedAt < limit;
       if (view?.status === "ready") {
         // Seller accounts hydrate independently from the product list on a new tab.
-        if (!view.name) {
-          nameDeadline ??= Math.min(startedAt + timeout, Date.now() + 3000);
+        if (!view.name && canWait && create) {
+          nameDeadline ??= Math.min(startedAt + limit, Date.now() + (platform === "temu" ? readyMs : 3000));
           const remaining = nameDeadline - Date.now();
           if (remaining > 0) {
             await waitForTemu(signal, Math.min(250, remaining));
@@ -177,7 +183,7 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
           login: { platform, tabId: live.id, windowId: live.windowId, owned: owned || undefined } });
       }
       if (!create) return null;
-      if (Date.now() - startedAt >= timeout) break;
+      if (!canWait) break;
       await waitForTemu(signal, 250);
     } while (true);
     throw new Error(`${shopName(platform)} 商品列表尚未就绪，请稍后重试。`);

@@ -1,3 +1,4 @@
+import { sellerPageWait, tabLoading } from "../../../lib/seller-page-wait.js";
 import { requireHostUrl } from "../../../lib/optional-permissions.js";
 import { operateTiktokSellerData } from "./page-state.js";
 import { isTiktokSellerLoginUrl, tiktokSellerDataPage } from "./routes.js";
@@ -49,7 +50,8 @@ async function getBoundTab(target, { pagination = false } = {}) {
   const tab = await chrome.tabs.get(target.id);
   target.signal?.throwIfAborted();
   if (isTiktokSellerLoginUrl(tab.url) || isTiktokSellerLoginUrl(tab.pendingUrl)) throw new Error(LOGIN_ERROR);
-  if (!tab.active || !target.accepts(tab.url)) throw new Error("TikTok Shop 标签已切换或跳转。");
+  if ((!target.background && !tab.active) || tab.incognito || !target.accepts(tab.url) ||
+      (tab.pendingUrl && !target.accepts(tab.pendingUrl))) throw new Error("TikTok Shop 标签已切换或跳转。");
   if (tab.url === target.url) return tab;
   // The SPA may hydrate default query params or drop shop_region before the first read,
   // while switching origins, paths, or regions must still fail.
@@ -70,6 +72,8 @@ async function getBoundTab(target, { pagination = false } = {}) {
 
 async function inject(target, func, args, options) {
   const tab = await getBoundTab(target, options);
+  if (options?.waitForLoad && tabLoading(tab))
+    return { ok: false, code: "loading", error: "TikTok Shop 正在加载页面。" };
   const locator = target.documentId ? { documentIds: [target.documentId] } : { frameIds: [0] };
   target.signal?.throwIfAborted();
   const outcomes = await chrome.scripting.executeScript({
@@ -96,11 +100,11 @@ function hasOnlyPlaceholderFinanceStats(kind, oldKey, snapshot) {
 }
 
 async function waitForPage(target, kind, { oldKey, opened = false, expectedShop } = {}) {
-  const deadline = Date.now() + (opened ? 12000 : 5200);
+  const waiting = sellerPageWait({ readyMs: opened ? 12000 : 5200 });
   const supportsSummary = kind === "finance" || kind === "marketing" || kind === "orders";
   let snapshot;
   do {
-    snapshot = await inject(target, operateTiktokSellerData, { kind, expectedShop }, { pagination: Boolean(oldKey) });
+    snapshot = await inject(target, operateTiktokSellerData, { kind, expectedShop }, { pagination: Boolean(oldKey), waitForLoad: true });
     if (!snapshot.ok && snapshot.code !== "loading") throw new Error(snapshot.error);
     if (snapshot.ok && (oldKey
       ? snapshot.records.length && snapshot.pageKey !== oldKey
@@ -111,8 +115,9 @@ async function waitForPage(target, kind, { oldKey, opened = false, expectedShop 
       return snapshot;
     }
     // The seller can show an empty table or placeholder finance metrics before its initial fetch finishes.
+    if (!waiting(snapshot.code === "loading")) break;
     await waitForTiktok(target.signal, 250);
-  } while (Date.now() < deadline);
+  } while (true);
   if (oldKey) return null;
   if (snapshot?.ok) return snapshot;
   throw new Error(snapshot?.error || "TikTok Shop 页面数据加载超时。");
@@ -204,9 +209,10 @@ async function collectVirtualPage(target, kind, snapshot, expectedShop) {
   return { ...snapshot, records: [...merged.values()], warnings };
 }
 
-export async function readTiktokSellerData({ tab, kind, allPages = false, opened = false, signal, onProgress } = {}) {
+export async function readTiktokSellerData({ tab, kind, allPages = false, opened = false, background = false, signal, onProgress } = {}) {
   kind ||= tiktokSellerDataPage(tab?.url)?.kind;
   const target = await bind(tab, url => canReadTiktokSellerData(url, kind), signal);
+  target.background = background;
   const sourceUrl = target.url;
   const firstRaw = await waitForPage(target, kind, { opened });
   const first = await collectVirtualPage(target, kind, firstRaw, firstRaw.shop);

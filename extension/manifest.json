@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "跨境助手",
-  "version": "0.12.29",
+  "version": "0.12.32",
   "minimum_chrome_version": "116",
   "description": "侧栏页面 Agent：读网页/PDF/视频，并用 Chrome 扩展 API 作为工具。",
   "icons": {

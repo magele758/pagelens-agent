@@ -1,3 +1,4 @@
+import { sellerPageWait, tabLoading } from '../../lib/seller-page-wait.js';
 import { isOnlineSheetUrl, readOnlineWorkbook, feishuSheetPermissionError, tencentSheetPermissionError, tencentSheetLimitError } from '../../flows/temu/hosted/pricing/online.js';
 import { templatePage } from './tiktok-template.js';
 import { campaignCommand, runCampaign } from './tiktok-campaign.js';
@@ -36,11 +37,12 @@ export function tiktokCommand(input) {
   }
   const transfer = operation === 'upload' || operation === 'publish';
   if (operation === 'publish' && (!Number.isInteger(file?.count) || file.count < 1 || file.count > 300 ||
+      (file.skuCount != null && (!Number.isInteger(file.skuCount) || file.skuCount < file.count || file.skuCount > 300)) ||
       !/^MX-[0-9]{13}\.xlsx$/.test(file.name))) return null;
   if (transfer && (typeof file?.name !== 'string' || !/^[^/\\\0]{1,180}\.xlsx$/iu.test(file?.name || '') ||
       typeof file?.data !== 'string' || file.data.length > 27962028 ||
       !file.data.startsWith('UEsDB') || !/^[A-Za-z0-9+/=]+$/u.test(file.data))) return null;
-  return { operation, origin, name, ...(transfer && { file: { name: file.name, data: file.data, ...(operation === 'publish' && { count: file.count }) } }) };
+  return { operation, origin, name, ...(transfer && { file: { name: file.name, data: file.data, ...(operation === 'publish' && { count: file.count, ...(file.skuCount != null && { skuCount: file.skuCount }) }) } }) };
 }
 
 // Serialized into an isolated world. Never accept a selector, script or URL from the workbench.
@@ -109,7 +111,9 @@ export function sellerPage({ origin, name, phase, file, path }) {
     return { attached: true, shop };
   }
   const text = document.body.innerText;
-  const issue = text.split('\n').find(s => /上传失败|文件格式错误|模板(?:格式)?错误|请重新下载模板|无法解析|模板不匹配|导入失败|upload failed|invalid template|plantilla incorrecta|error al subir/i.test(s));
+  const issue = /无法处理该图片 URL|无法导入出错商品|修复\s*[1-9]\d*\s*件出错的商品/.test(text)
+    ? '平台预览发现商品或图片错误，未导入，请查看在线编辑器。'
+    : text.split('\n').find(s => /上传失败|文件格式错误|模板(?:格式)?错误|请重新下载模板|无法解析|模板不匹配|导入失败|upload failed|invalid template|plantilla incorrecta|error al subir/i.test(s));
   const ready = text.match(/(\d+)\s*款商品准备就绪/);
   const imported = text.match(/(\d+)\s*件商品导入成功/);
   if (phase === 'import') {
@@ -117,7 +121,7 @@ export function sellerPage({ origin, name, phase, file, path }) {
     const buttons = [...document.querySelectorAll('button')].filter(b => b.getClientRects().length &&
       clean(b.innerText) === '导入' && !b.disabled && b.getAttribute('aria-disabled') !== 'true');
     if (issue || imported || !text.split('\n').some(s => s.trim() === file.name) ||
-        Number(ready?.[1]) !== file.count || Number(count?.[1]) !== file.count || Number(count?.[2]) !== file.count ||
+        Number(ready?.[1]) !== file.count || Number(count?.[1]) !== file.count || Number(count?.[2]) !== (file.skuCount ?? file.count) ||
         buttons.length !== 1 || document.querySelector('[role=dialog][aria-modal=true]'))
       return { error: '表格、商品数或导入状态不一致，未点击导入。请查看平台预览。' };
     buttons[0].click();
@@ -161,10 +165,57 @@ export async function readTikTokWorkbook(api, url, read = readOnlineWorkbook) {
   }
 }
 
+// Track ownership before navigation starts so redirects and timeouts also release the tab.
+const temporaryTabs = new Set();
+async function withSellerTab(api, href, accepts, read) {
+  let id;
+  try {
+    const tab = await openTiktokWorkflowTab({ tabs: api.tabs, href, accepts,
+      onTemporaryTab(value) { id = value; temporaryTabs.add(id); } });
+    return await read(tab);
+  } finally {
+    if (id !== undefined) {
+      temporaryTabs.delete(id);
+      const current = await api.tabs.get(id).catch(() => null);
+      const url = current?.pendingUrl || current?.url;
+      // Leave tabs the user has taken over or navigated elsewhere alone.
+      if (current && !current.active && (!url || url === 'about:blank' || accepts(url) || isTiktokSellerLoginUrl(url)))
+        await api.tabs.remove(id).catch(() => {});
+    }
+  }
+}
+
+async function identifySeller(api, tab, origin) {
+  const waiting = sellerPageWait();
+  while (true) {
+    const current = await api.tabs.get(tab.id);
+    if (isTiktokSellerLoginUrl(current.pendingUrl || current.url)) throw Object.assign(Error('请先登录 TikTok Shop 商家后台。'), { code: 'seller-login' });
+    const busy = tabLoading(current);
+    if (!busy) {
+      if (new URL(current.url).origin !== origin) throw Error('TikTok Shop 页面已跳转。');
+      const identity = await inspect(api, tab, { origin, phase: 'identify' });
+      if (identity.shop) return identity;
+    }
+    if (!waiting(busy)) return {};
+    await waitForTiktok(null, 300);
+  }
+}
+
+function visitSeller(api, origin, read) {
+  const href = origin + '/product/manage?shop_region=MX';
+  return withSellerTab(api, href, value => {
+    try {
+      const u = new URL(value);
+      return u.origin === origin && u.pathname === '/product/manage' &&
+        (u.searchParams.get('shop_region') || (origin === localMX ? 'MX' : '')) === 'MX';
+    } catch { return false; }
+  }, read);
+}
+
 export async function manageTiktokShop(api, payload, checkConnection, callerId, scope) {
   const { operation, origin, name, file } = payload;
   const tabs = await api.tabs.query({ url: [...origins].map(url => url + '/*') });
-  const candidates = tabs.filter(t => t.url && !t.incognito && !t.pendingUrl && !isTiktokSellerLoginUrl(t.url) &&
+  const candidates = tabs.filter(t => !temporaryTabs.has(t.id) && t.url && !t.incognito && !t.pendingUrl && !isTiktokSellerLoginUrl(t.url) &&
     origins.has(new URL(t.url).origin) && (!origin || new URL(t.url).origin === origin));
   if (operation === 'shops') {
     const byShop = new Map();
@@ -172,28 +223,38 @@ export async function manageTiktokShop(api, payload, checkConnection, callerId, 
       const { shop } = await inspect(api, t, { origin: new URL(t.url).origin, phase: 'identify' }).catch(() => ({}));
       if (shop) byShop.set(JSON.stringify([shop.origin, shop.name]), shop);
     }
+    if (!byShop.size && api.tabs.create) {
+      let failed = false;
+      for (const seller of [TIKTOK_SELLER_ORIGIN, localMX]) {
+        await checkConnection();
+        const identity = await visitSeller(api, seller, tab => identifySeller(api, tab, seller)).catch(error => {
+          if (error.code !== 'seller-login') failed = true;
+          return null;
+        });
+        await checkConnection();
+        if (identity?.shop) return { shops: [identity.shop] };
+      }
+      if (failed) return { error: '商家后台暂时无法读取，请检查网络和插件访问权限后重新识别。' };
+    }
     return { shops: [...byShop.values()] };
   }
-  if (!candidates.length) return { error: '请登录 TikTok Shop 墨西哥站后刷新。' };
   if (inFlight.has(origin)) return { error: '该站点有任务正在处理，请稍后重试。' };
   inFlight.add(origin);
   let sent = false;
   try {
     if (operation === 'workbook') {
       // The paired workbench supplies a sheet link. Verify the selected MX seller before and after reading.
-      for (const tab of candidates) {
-        const verify = async () => {
-          const { shop } = await inspect(api, tab, { origin, phase: 'identify' }).catch(() => ({}));
-          return shop?.name === name && shop.origin === origin && shop.region === 'MX';
-        };
-        if (!await verify()) continue;
+      await checkConnection();
+      return await visitSeller(api, origin, async tab => {
+        const { shop, documentId } = await identifySeller(api, tab, origin);
+        const mismatch = { error: '请重新核对当前 TikTok Shop 店铺。' };
+        if (shop?.name !== name || shop.origin !== origin || shop.region !== 'MX') return mismatch;
         await checkConnection();
         const result = await readTikTokWorkbook(api, file.url);
         await checkConnection();
-        if (!await verify()) break;
-        return { shop: { origin, name, region: 'MX' }, ...result };
-      }
-      return { error: '请重新核对当前 TikTok Shop 店铺。' };
+        const after = await inspect(api, tab, { origin, name, phase: 'identify' }, documentId);
+        return after.shop?.name === name ? { shop, ...result } : mismatch;
+      });
     }
     if (operation.startsWith('campaign-')) return await runCampaign(api, payload, checkConnection, callerId, scope);
     const [path, kind] = pages[operation];
@@ -209,19 +270,17 @@ export async function manageTiktokShop(api, payload, checkConnection, callerId, 
     // A previous workbook may still be waiting for confirmation in an existing tab.
     const publish = operation === 'publish';
     const discover = operation === 'category-template';
-    const existing = !discover && !publish && operation !== 'upload' && candidates.find(t => accepts(t.url));
-    const tab = await openTiktokWorkflowTab({ tabs: api.tabs, href, accepts,
-      tab: existing && await api.tabs.update(existing.id, { active: true }) });
-    let identity;
-    for (let i = 0; i < 24; i++) {
-      identity = await inspect(api, tab, { origin, phase: 'identify' });
-      if (identity.shop) break;
-      await waitForTiktok(null, 300);
-    }
-    if (!identity.shop || identity.shop.name !== name) return { error: '无法核对目标店铺，请返回店铺管理刷新。' };
     await checkConnection();
-    if (discover) {
-      try {
+    const verify = async tab => {
+      const identity = await identifySeller(api, tab, origin);
+      if (identity.shop?.name !== name || identity.shop.origin !== origin || identity.shop.region !== 'MX')
+        throw Error('无法核对目标店铺，请返回店铺管理刷新。');
+      await checkConnection();
+      return identity;
+    };
+    if (kind || discover) return await withSellerTab(api, href, accepts, async tab => {
+      const identity = await verify(tab);
+      if (discover) {
         const [output] = await api.scripting.executeScript({
           target: { tabId: tab.id, documentIds: [identity.documentId] }, world: 'ISOLATED',
           func: templatePage, args: [{ origin, name, path: file.path }],
@@ -230,12 +289,7 @@ export async function manageTiktokShop(api, payload, checkConnection, callerId, 
         if (!output?.result || output.documentId !== identity.documentId || output.frameId !== 0)
           return { error: '模板下载页已变化。' };
         return { shop: identity.shop, ...output.result };
-      } finally {
-        const current = await api.tabs.get(tab.id).catch(() => null);
-        if (current && !current.pendingUrl && accepts(current.url)) await api.tabs.remove(tab.id).catch(() => {});
       }
-    }
-    if (kind) {
       if (['products', 'stock', 'campaigns', 'orders'].includes(operation)) {
         const page = phase => inspect(api, tab, { origin, name, phase, path }, identity.documentId);
         let start = await page('first');
@@ -252,18 +306,20 @@ export async function manageTiktokShop(api, payload, checkConnection, callerId, 
       }
       const current = await api.tabs.get(tab.id);
       if (!accepts(current.url)) return { error: '商家后台页面已发生变化，请重试。' };
-      const report = await readTiktokSellerData({ tab: current, kind, allPages: true, opened: !existing, signal: AbortSignal.timeout(70000) });
+      const report = await readTiktokSellerData({ tab: current, kind, allPages: true, opened: true, background: true, signal: AbortSignal.timeout(135_000) });
       if (report.shop?.name !== name || report.shop.origin !== origin || (report.shop.region && report.shop.region !== 'MX'))
         return { error: '采集时店铺已切换，已丢弃结果。' };
       const { records, pages, collectedAt, stats, warnings, total, hasMore, emptyMessage, overview } = report;
       if (kind === 'products' && total && records.length < total && !warnings.length)
         warnings.push(`读取到 ${records.length} / ${total} 条商品，请回到商品第一页刷新。`);
-      if (callerId && (await api.tabs.get(tab.id)).active) {
-        const caller = await api.tabs.get(callerId).catch(() => null);
-        if (caller?.windowId === tab.windowId) await api.tabs.update(callerId, { active: true });
-      }
+      await checkConnection();
       return { shop: identity.shop, report: { records: publicRecords(records, kind), pages, collectedAt, stats, warnings, total, hasMore, emptyMessage, overview } };
-    }
+    });
+    // Explicit navigation and writes require a visible, verified seller tab.
+    const existing = !publish && operation !== 'upload' && candidates.find(t => accepts(t.url));
+    const tab = await openTiktokWorkflowTab({ tabs: api.tabs, href, accepts,
+      tab: existing && await api.tabs.update(existing.id, { active: true }) });
+    const identity = await verify(tab);
     if (!publish && operation !== 'upload') return { shop: identity.shop, opened: true };
     const step = (phase, extra = {}) => inspect(api, tab, { origin, name, phase, ...extra }, identity.documentId);
     const ready = await step('prepare');
@@ -281,7 +337,7 @@ export async function manageTiktokShop(api, payload, checkConnection, callerId, 
       if (publish && !status.issue && !status.error && !status.imported) {
         if (!clicked && status.ready && status.preview) {
           await checkConnection();
-          const result = await step('import', { file: { name: file.name, count: file.count } });
+          const result = await step('import', { file: { name: file.name, count: file.count, skuCount: file.skuCount } });
           if (!result.clicked) return result;
           clicked = true;
         }

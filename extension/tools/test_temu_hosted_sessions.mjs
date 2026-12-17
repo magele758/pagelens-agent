@@ -155,3 +155,24 @@ test("waits briefly for the seller identity on a freshly loaded list, then permi
   assert.equal((await hostedSession("temu", { chromeApi: missing.api, timeout: 30 })).name, "当前登录的 Temu 店铺");
   assert.equal(missing.closes.length, 1);
 });
+
+test("Temu waits through long navigation and independently hydrated seller name", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1 });
+  const { api, closes } = browser([], () => {
+    t.mock.timers.tick(23_000);
+    return { status: "ready", name: Date.now() > 60_000 ? "Shop A" : "" };
+  });
+  let reads = 0;
+  const get = api.tabs.get;
+  api.tabs.get = async id => {
+    const tab = await get(id);
+    if (!reads++) {
+      t.mock.timers.tick(35_000);
+      return { ...tab, pendingUrl: tab.url, status: "loading" };
+    }
+    return tab;
+  };
+  const result = await hostedSession("temu", { chromeApi: api });
+  assert.equal(result.name, "Shop A");
+  assert.equal(closes.length, 1);
+});

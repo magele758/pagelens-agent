@@ -1,3 +1,5 @@
+import { isTiktokSellerLoginUrl } from '../../flows/tiktok-shop/seller-operations/routes.js';
+
 // Serialized by chrome.scripting. Only operate on the MX online registration form.
 export function campaignPage({ origin, name, phase, title, page = 1, id, items = [] }) {
   const clean = value => (value || '').normalize('NFKC').replace(/\s+/gu, ' ').trim();
@@ -270,6 +272,7 @@ export async function runCampaign(api, payload, check, callerId, scope) {
     do {
       await check();
       const tab = await api.tabs.get(state.tabId);
+      if (isTiktokSellerLoginUrl(tab.pendingUrl || tab.url)) throw Error('请先登录 TikTok Shop 商家后台。');
       if (!tab.url || tab.url === 'about:blank' || tab.pendingUrl || tab.status === 'loading') { await pause(250); continue; }
       if (tab.incognito || new URL(tab.url).origin !== origin) throw Error('商家页面已切换，请重新识别。');
       const [response] = await api.scripting.executeScript({
@@ -386,8 +389,10 @@ export async function runCampaign(api, payload, check, callerId, scope) {
     // Only close the temporary tab created for this scan, never a pre-existing seller tab.
     if (batch && created) {
       const tab = await api.tabs.get(created).catch(() => null);
-      if (tab && !tab.active && !tab.pendingUrl && (tab.url?.startsWith(origin + '/promotion/campaign/') ||
-          tab.url?.startsWith(origin + '/promotion/campaign-tools/all'))) await api.tabs.remove(created).catch(() => {});
+      const url = tab?.pendingUrl || tab?.url;
+      if (tab && !tab.active && (!url || url === 'about:blank' || isTiktokSellerLoginUrl(url) ||
+          url.startsWith(origin + '/promotion/campaign/') || url.startsWith(origin + '/promotion/campaign-tools/all')))
+        await api.tabs.remove(created).catch(() => {});
     }
   }
 }

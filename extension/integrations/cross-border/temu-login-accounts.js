@@ -535,7 +535,7 @@ export function createTemuLoginAccounts(api, {
     }
     if (action === 'refresh' || action === 'logout') {
       requireTemu(input.platformId);
-      const signal = AbortSignal.timeout(30000);
+      const signal = AbortSignal.timeout(action === 'refresh' ? 160_000 : 30_000);
       try {
         await readSellerRights();
         const seller = checking
@@ -593,7 +593,7 @@ export function createTemuLoginAccounts(api, {
           entry.id !== accountId || entry.id !== current.selectedId || !menuNames?.includes(target) ||
           target === shopName || input.fromShopName !== shopName || current.verifiedShop !== shopName) throw fail();
       await readSellerRights();
-      const signal = AbortSignal.timeout(25000);
+      const signal = AbortSignal.timeout(160_000);
       const options = { chromeApi: api, keep: true, region: 'global', signal };
       const seller = await session('temu', options);
       const tabId = seller?.tab?.id;
