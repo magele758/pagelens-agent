@@ -387,6 +387,343 @@ test("default gateway classifies a stalled HTTP 429 immediately before body read
   assert.equal(activeTimers.size, 0);
 });
 
+test("default gateway aborts the fetch signal and unlocks a stalled HTTP 400 ReadableStream body at the 2s error-body cap", async t => {
+  let now = 0;
+  let nextTimerId = 1;
+  const activeTimers = new Map();
+  const scheduledDelays = [];
+  const firedDelays = [];
+  let resolveCapTimerScheduled;
+  const capTimerScheduled = new Promise(resolve => {
+    resolveCapTimerScheduled = resolve;
+  });
+
+  t.mock.method(globalThis, "setTimeout", (fn, ms = 0, ...args) => {
+    const id = nextTimerId++;
+    const delay = Math.max(0, Number(ms) || 0);
+    scheduledDelays.push(delay);
+    activeTimers.set(id, { id, delay, deadline: now + delay, fn, args });
+    if (delay === 2_000) resolveCapTimerScheduled();
+    return id;
+  });
+  t.mock.method(globalThis, "clearTimeout", (id) => {
+    activeTimers.delete(id);
+  });
+  t.after(() => {
+    activeTimers.clear();
+  });
+
+  function advanceBy(ms) {
+    const target = now + ms;
+    while (true) {
+      let nextEntry = null;
+      for (const entry of activeTimers.values()) {
+        if (entry.deadline <= target && (!nextEntry || entry.deadline < nextEntry.deadline)) {
+          nextEntry = entry;
+        }
+      }
+      if (!nextEntry) break;
+      activeTimers.delete(nextEntry.id);
+      now = nextEntry.deadline;
+      firedDelays.push(nextEntry.delay);
+      nextEntry.fn(...nextEntry.args);
+    }
+    now = target;
+  }
+
+  let fetchSignal = null;
+  let capturedBody = null;
+  let streamCancelled = false;
+  let resolvePullStarted;
+  const pullStarted = new Promise(resolve => {
+    resolvePullStarted = resolve;
+  });
+
+  const fetchImpl = async (_url, init) => {
+    fetchSignal = init.signal;
+    const stream = new ReadableStream(
+      {
+        pull() {
+          resolvePullStarted();
+          return new Promise(() => {});
+        },
+        cancel() {
+          streamCancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const response = new Response(stream, {
+      status: 400,
+      headers: { "content-type": "application/json" },
+    });
+    capturedBody = response.body;
+    return response;
+  };
+
+  const complete = createXhsGatewayDefaultCompletion(
+    { flowReleaseStatus: status },
+    { fetchImpl },
+  );
+  const pending = complete({ messages: [{ role: "user", content: "请分析" }], maxTokens: 1200 });
+
+  await Promise.all([capTimerScheduled, pullStarted]);
+  assert.ok(fetchSignal instanceof AbortSignal);
+  assert.equal(fetchSignal.aborted, false);
+  assert.equal(capturedBody.locked, true);
+  assert.equal(streamCancelled, false);
+  assert.deepEqual(scheduledDelays, [BOT_MODEL_HEADER_TIMEOUT_MS, 45_000, 2_000]);
+  assert.deepEqual(
+    [...activeTimers.values()].map(entry => entry.delay).sort((a, b) => a - b),
+    [2_000, 45_000],
+  );
+
+  advanceBy(2_000);
+
+  await assert.rejects(
+    pending,
+    (error) => {
+      assert.equal(error?.code, BOT_MODEL_ERROR_CODES.HTTP_4XX);
+      assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.TIMEOUT);
+      assert.match(error?.message || "", /HTTP 400/);
+      return true;
+    },
+  );
+  assert.equal(fetchSignal.aborted, true);
+  assert.equal(capturedBody.locked, false);
+  assert.equal(streamCancelled, true);
+  assert.deepEqual(firedDelays, [2_000]);
+  assert.equal(activeTimers.size, 0);
+});
+
+test("default gateway recognizes -702 auth errors in streamed and JSON bodies on HTTP 409 and 422", async t => {
+  const expectedLoginGuidance = "请先登录工作流网关后再使用默认文本模型";
+  const expectedDefaultMessage = "请先登录工作流网关后再使用默认文本模型，或在「设置 → 模型连接」配置文本模型。";
+  const encoder = new TextEncoder();
+
+  for (const httpStatus of [409, 422]) {
+    const variants = [
+      {
+        label: "Response.json",
+        createResponse() {
+          const response = Response.json({ code: -702 }, { status: httpStatus });
+          return { response, body: response.body };
+        },
+      },
+      {
+        label: "chunked ReadableStream",
+        createResponse() {
+          const chunks = [encoder.encode("{\"code\":"), encoder.encode("-702}")];
+          const stream = new ReadableStream({
+            pull(controller) {
+              if (chunks.length) controller.enqueue(chunks.shift());
+              else controller.close();
+            },
+          });
+          const response = new Response(stream, {
+            status: httpStatus,
+            headers: { "content-type": "application/json" },
+          });
+          return { response, body: response.body };
+        },
+      },
+      {
+        label: "JSON-only response",
+        createResponse() {
+          return {
+            response: {
+              ok: false,
+              status: httpStatus,
+              headers: new Headers({ "content-type": "application/json" }),
+              json: async () => ({ code: -702 }),
+            },
+            body: null,
+          };
+        },
+      },
+    ];
+
+    for (const variant of variants) {
+      await t.test(`HTTP ${httpStatus} (${variant.label})`, async st => {
+        let nextTimerId = 1;
+        let firedTimers = 0;
+        const activeTimers = new Map();
+        st.mock.method(globalThis, "setTimeout", (fn, _ms = 0, ...args) => {
+          const id = nextTimerId++;
+          activeTimers.set(id, () => {
+            firedTimers += 1;
+            activeTimers.delete(id);
+            return fn(...args);
+          });
+          return id;
+        });
+        st.mock.method(globalThis, "clearTimeout", (id) => {
+          activeTimers.delete(id);
+        });
+
+        let capturedBody = null;
+        const fetchImpl = async () => {
+          const built = variant.createResponse();
+          capturedBody = built.body;
+          return built.response;
+        };
+
+        const complete = createXhsGatewayDefaultCompletion(
+          { flowReleaseStatus: status },
+          { fetchImpl },
+        );
+        await assert.rejects(
+          complete({ messages: [{ role: "user", content: "请分析" }], maxTokens: 1200 }),
+          (error) => {
+            assert.equal(error?.code, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
+            assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.HTTP_4XX);
+            assert.ok(error?.message?.includes(expectedLoginGuidance), error?.message);
+            assert.equal(error?.message, expectedDefaultMessage);
+            return true;
+          },
+        );
+        if (capturedBody) assert.equal(capturedBody.locked, false);
+        assert.equal(firedTimers, 0);
+        assert.equal(activeTimers.size, 0);
+      });
+    }
+  }
+});
+
+test("default gateway rejects HTTP 429 and 500 immediately without reading -702 error bodies or waiting for timers", async t => {
+  const cases = [
+    { httpStatus: 429, expectedCode: BOT_MODEL_ERROR_CODES.HTTP_4XX },
+    { httpStatus: 500, expectedCode: BOT_MODEL_ERROR_CODES.HTTP_5XX },
+  ];
+
+  for (const { httpStatus, expectedCode } of cases) {
+    await t.test(`HTTP ${httpStatus} with stalled spy body`, async st => {
+      let nextTimerId = 1;
+      let firedTimers = 0;
+      const activeTimers = new Map();
+      const scheduledDelays = [];
+      st.mock.method(globalThis, "setTimeout", (fn, ms = 0, ...args) => {
+        const id = nextTimerId++;
+        scheduledDelays.push(Number(ms));
+        activeTimers.set(id, () => {
+          firedTimers += 1;
+          activeTimers.delete(id);
+          return fn(...args);
+        });
+        return id;
+      });
+      st.mock.method(globalThis, "clearTimeout", (id) => {
+        activeTimers.delete(id);
+      });
+
+      let getReaderCalled = false;
+      let jsonCalled = false;
+      let textCalled = false;
+      let cancelled = false;
+      const fetchImpl = async () => ({
+        ok: false,
+        status: httpStatus,
+        headers: new Headers({ "content-type": "application/json" }),
+        body: {
+          getReader() {
+            getReaderCalled = true;
+            return {
+              read: () => new Promise(() => {}),
+              cancel: async () => {},
+              releaseLock() {},
+            };
+          },
+          cancel: async () => {
+            cancelled = true;
+          },
+        },
+        json: () => {
+          jsonCalled = true;
+          return Promise.resolve({ code: -702 });
+        },
+        text: () => {
+          textCalled = true;
+          return Promise.resolve(JSON.stringify({ code: -702 }));
+        },
+      });
+
+      const complete = createXhsGatewayDefaultCompletion(
+        { flowReleaseStatus: status },
+        { fetchImpl },
+      );
+      await assert.rejects(
+        complete({ messages: [{ role: "user", content: "请分析" }], maxTokens: 1200 }),
+        (error) => {
+          assert.equal(error?.code, expectedCode);
+          assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
+          assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.TIMEOUT);
+          assert.match(error?.message || "", new RegExp(`HTTP ${httpStatus}`));
+          return true;
+        },
+      );
+      assert.equal(getReaderCalled, false);
+      assert.equal(jsonCalled, false);
+      assert.equal(textCalled, false);
+      assert.equal(cancelled, true);
+      assert.deepEqual(scheduledDelays, [BOT_MODEL_HEADER_TIMEOUT_MS, 45_000]);
+      assert.equal(firedTimers, 0);
+      assert.equal(activeTimers.size, 0);
+    });
+
+    await t.test(`HTTP ${httpStatus} with Response.json({ code: -702 })`, async st => {
+      let nextTimerId = 1;
+      let firedTimers = 0;
+      const activeTimers = new Map();
+      const scheduledDelays = [];
+      st.mock.method(globalThis, "setTimeout", (fn, ms = 0, ...args) => {
+        const id = nextTimerId++;
+        scheduledDelays.push(Number(ms));
+        activeTimers.set(id, () => {
+          firedTimers += 1;
+          activeTimers.delete(id);
+          return fn(...args);
+        });
+        return id;
+      });
+      st.mock.method(globalThis, "clearTimeout", (id) => {
+        activeTimers.delete(id);
+      });
+
+      let capturedBody = null;
+      let getReaderSpy = null;
+      let jsonSpy = null;
+      const fetchImpl = async () => {
+        const response = Response.json({ code: -702 }, { status: httpStatus });
+        capturedBody = response.body;
+        getReaderSpy = st.mock.method(capturedBody, "getReader");
+        jsonSpy = st.mock.method(response, "json");
+        return response;
+      };
+
+      const complete = createXhsGatewayDefaultCompletion(
+        { flowReleaseStatus: status },
+        { fetchImpl },
+      );
+      await assert.rejects(
+        complete({ messages: [{ role: "user", content: "请分析" }], maxTokens: 1200 }),
+        (error) => {
+          assert.equal(error?.code, expectedCode);
+          assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
+          assert.notEqual(error?.code, BOT_MODEL_ERROR_CODES.TIMEOUT);
+          assert.match(error?.message || "", new RegExp(`HTTP ${httpStatus}`));
+          return true;
+        },
+      );
+      assert.equal(getReaderSpy.mock.callCount(), 0);
+      assert.equal(jsonSpy.mock.callCount(), 0);
+      assert.equal(capturedBody.locked, false);
+      assert.deepEqual(scheduledDelays, [BOT_MODEL_HEADER_TIMEOUT_MS, 45_000]);
+      assert.equal(firedTimers, 0);
+      assert.equal(activeTimers.size, 0);
+    });
+  }
+});
+
 test("Bot consent never carries across account, site, device, industry or slot and cannot be asserted in params", async () => {
   const storage = new Map();
   await assert.rejects(saveXhsBotSettings(status, { autoUploadCrm: true }, storage), /获客目标/);

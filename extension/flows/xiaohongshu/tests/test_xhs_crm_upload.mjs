@@ -1503,6 +1503,96 @@ describe("uploadXhsLeadsToCrm", () => {
     }
   });
 
+  test("prefers nested CRM business failure message over generic top-level envelope message", async () => {
+    const cases = [
+      {
+        label: "ok: true generic 'ok' outer message with nested string data.error",
+        body: { ok: true, message: "ok", data: { error: "quota_exceeded" } },
+        outerMessage: "ok",
+        expectedMessage: "quota_exceeded",
+        expectedExactMessage: "quota_exceeded",
+      },
+      {
+        label: "generic outer message with nested object data.error.message",
+        body: { message: "request failed", data: { error: { message: "crm_daily_cap" } } },
+        outerMessage: "request failed",
+        expectedMessage: "crm_daily_cap",
+        expectedExactMessage: "crm_daily_cap",
+      },
+      {
+        label: "generic outer message with nested success: false message",
+        body: { ok: true, message: "ok", data: { success: false, message: "nested_batch_rejected" } },
+        outerMessage: "ok",
+        expectedMessage: "nested_batch_rejected",
+        expectedExactMessage: "nested_batch_rejected",
+      },
+      {
+        label: "generic outer message with nested negative code and X-Request-Id",
+        body: { ok: true, message: "ok", data: { code: -500, message: "nested_db_error" } },
+        headers: { "X-Request-Id": "req-nested-msg" },
+        outerMessage: "ok",
+        expectedMessage: "nested_db_error",
+        expectedExactMessage: "nested_db_error（请求号 req-nested-msg）",
+        expectedRequestId: "req-nested-msg",
+      },
+    ];
+
+    for (const tc of cases) {
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "https://gw.example/node",
+        requestPermission: () => true,
+        fetchImpl: async () => jsonResponse(tc.body, 200, tc.headers),
+      });
+      assert.equal(result.ok, false, tc.label);
+      assert.equal(result.code, "server_error", tc.label);
+      assert.equal(result.status, 200, tc.label);
+      assert.equal(result.message.includes(tc.expectedMessage), true, `${tc.label}: ${result.message}`);
+      assert.equal(result.message, tc.expectedExactMessage, tc.label);
+      assert.notEqual(result.message, tc.outerMessage, tc.label);
+      assert.equal(result.message.includes(tc.outerMessage), false, `${tc.label}: ${result.message}`);
+      assert.equal(result.syncedIndices?.length || 0, 0, tc.label);
+      if (tc.expectedRequestId) {
+        assert.equal(result.requestId, tc.expectedRequestId, tc.label);
+        assert.equal(result.message.includes(tc.expectedRequestId), true, tc.label);
+      } else {
+        assert.equal(Object.hasOwn(result, "requestId"), false, tc.label);
+      }
+    }
+  });
+
+  test("falls back to top-level envelope message when nested CRM business failure message is blank", async () => {
+    const outerFallback = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse(
+        { ok: true, message: "outer_fallback_msg", data: { ok: false, message: "   " } },
+        200,
+      ),
+    });
+    assert.equal(outerFallback.ok, false);
+    assert.equal(outerFallback.code, "server_error");
+    assert.equal(outerFallback.status, 200);
+    assert.equal(outerFallback.message, "outer_fallback_msg");
+    assert.equal(outerFallback.syncedIndices?.length || 0, 0);
+
+    const defaultFallback = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse(
+        { ok: true, message: "   ", data: { ok: false, message: "   " } },
+        200,
+      ),
+    });
+    assert.equal(defaultFallback.ok, false);
+    assert.equal(defaultFallback.code, "server_error");
+    assert.equal(defaultFallback.status, 200);
+    assert.equal(defaultFallback.message, "CRM 上传失败。");
+    assert.equal(defaultFallback.syncedIndices?.length || 0, 0);
+  });
+
   test("returns timeout when CRM import exceeds timeoutMs and aborted when caller signal fires first", async () => {
     let observedSignal = null;
     const timedOut = await uploadXhsLeadsToCrm({
