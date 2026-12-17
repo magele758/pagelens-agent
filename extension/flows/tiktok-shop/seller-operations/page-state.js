@@ -544,6 +544,12 @@ export function operateTiktokSellerData({
   const total = count ? Number(count.replaceAll(",", "")) : null;
   emptyMessage ??= emptyPattern.exec(summary)?.[0] || null;
   if (!emptyMessage && total === 0) emptyMessage = totalMatch[0];
+  // An unstocked shop renders onboarding actions instead of a table or a zero count.
+  if (!emptyMessage && kind === "products" && url.pathname === "/product/stock" &&
+      !records.length && total == null && summary.includes("添加库存") &&
+      summary.includes("查看、调整库存，并管理库存提醒") && summary.includes("添加新商品")) {
+    emptyMessage = "暂无库存记录，页面提示添加新商品";
+  }
   if (!emptyMessage) {
     const placeholder = query(main, ".p-table-empty,.arco-table-empty").map(text).find(message => emptyPattern.test(message));
     if (placeholder) emptyMessage = emptyPattern.exec(placeholder)[0];

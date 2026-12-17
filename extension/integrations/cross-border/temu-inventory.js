@@ -133,6 +133,7 @@ export async function executeTemuInventory(params, context = {}, {
       stream = allowStream && fullCloudScan && [100, 200, 500].includes(preferPageSize) && strictPageSize
         ? createTemuInventoryStream(account, { upload, signal }) : undefined;
       const result = await scan({ tabId: workerTab.id, expectedAccount: account,
+        ...(context.relaySellerSession && { sellerOrigin: new URL(seller.tab.url).origin }),
         signal, activeOnly: inventoryScope === 'active', preferPageSize, strictPageSize, concurrency: inventoryTabs,
         maxPages: inventoryMaxPages, cacheMode, accelerateViewport: true, expandVariants: fullCloudScan,
         recoverPages: fullCloudScan, fastSweep: true, asyncStream: Boolean(stream), cacheStreamed: Boolean(stream),

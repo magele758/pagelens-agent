@@ -1,6 +1,33 @@
 import { executeCrossBorderTask } from './task.js';
 import { manageTiktokShop, tiktokCommand } from './tiktok-shop.js';
 
+import { hostedSession, isHostedLoginUrl, TEMU_REGION_ORIGINS } from '../../flows/temu/hosted/sessions.js';
+
+// A valid EU/US seller session may coexist with a logged-out global site.
+// Tabs are hints only. Verify the actual account in a fresh, owned tab.
+export async function relaySellerSession(platform, options, session = hostedSession) {
+  const origins = Object.entries(TEMU_REGION_ORIGINS);
+  const tabs = await options.chromeApi.tabs.query({ url: origins.map(([, origin]) => origin + '/*') });
+  const regions = new Set();
+  for (const tab of tabs.sort((a, b) => Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0))) {
+    const entry = origins.find(([, origin]) => tab.url?.startsWith(origin + '/'));
+    if (entry && !isHostedLoginUrl(tab.url, 'temu')) regions.add(entry[0]);
+  }
+  for (const [region] of origins) regions.add(region);
+  let loginError;
+  for (const region of regions) {
+    options.signal?.throwIfAborted();
+    try {
+      const seller = await session(platform, { ...options, fresh: true, keepLoginTab: false, region });
+      return { ...seller, relayRegion: region };
+    } catch (error) {
+      if (!['hosted-login', 'login-required'].includes(error.code)) throw error;
+      loginError = error;
+    }
+  }
+  throw loginError;
+}
+
 // The capability, never params.action/operation, selects a bundled handler.
 // Local files, external sheets, form fills and submissions require local consent.
 const operations = new Map();
@@ -73,13 +100,13 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
     let result;
     if (platform === 'temu') {
       let items;
-      const context = { signal, includeMetricValues: true, workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
+      const context = { signal, relaySellerSession, includeMetricValues: true, workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
         onInventory: products => { items = page(inventoryRows(products), offset, limit); } };
       if (action === 'list' && worker) {
         Object.assign(context, await worker.relayListingContext(scope, baseUrl));
         await check();
       }
-      const args = { ...(action === 'temu_inventory' && { inventoryWorkerMode: 'tabs' }), ...input, platform };
+      const args = { ...(action === 'temu_inventory' && { inventoryWorkerMode: 'tabs', cacheMode: 'full', inventoryPageSize: 50 }), ...input, platform };
       const receipt = await temu({ id: taskId, action, params: args, approved: approval }, context, { api });
       await check();
       if (action === 'temu_orders' && receipt.data?.orders) {

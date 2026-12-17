@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { createCrossBorderRelay } from './relay.js';
+import { createCrossBorderRelay, relaySellerSession } from './relay.js';
 import { createMemoryStorage } from '../../lib/flow-release/cache.js';
 import { createFlowTaskPoller } from '../../lib/flow-release/task-poller.js';
 
@@ -60,4 +60,21 @@ test('fail closed for ambiguous shop, unapproved writes, scope drift and unsuppo
   assert.equal((await dispatch('temu_inventory', {}, { relayScope: null })).errorCode, 'relay_required');
   assert.equal((await dispatch('temu_inventory', {}, { getRelayScope: () => null })).status, 'failed');
   assert.equal(calls, 1);
+});
+
+test('seller reads use a fresh verified regional session, ignoring login tabs and unrelated domains', async () => {
+  const tabs = [{ url: 'https://agentseller.temu.com/auth/authentication', active: true },
+    { url: 'https://agentseller.temu.com.fake.example/goods/list' },
+    { url: 'https://agentseller-eu.temu.com/mmsos/orders.html' }];
+  const options = { chromeApi: { tabs: { query: async () => tabs } } };
+  const calls = [];
+  const seller = await relaySellerSession('temu', options, async (_, opts) => {
+    calls.push(opts.region);
+    assert.ok(opts.fresh && !opts.keepLoginTab);
+    if (opts.region === 'eu') throw Object.assign(new Error('login'), { code: 'hosted-login' });
+    return { name: 'verified' };
+  });
+  assert.deepEqual(calls, ['eu', 'global']);
+  assert.equal(seller.name, 'verified');
+  await assert.rejects(relaySellerSession('temu', options, async () => { throw Error('cancel'); }), /cancel/);
 });

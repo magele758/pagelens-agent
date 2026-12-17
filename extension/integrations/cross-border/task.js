@@ -41,7 +41,7 @@ async function dispatch(task, context, {
 }, options) {
   if (task.action === 'temu_orders') {
     const { signal } = context;
-    const seller = await hostedSession('temu', { signal, keep: true, chromeApi: options.api });
+    const seller = await (context.relaySellerSession || hostedSession)('temu', { signal, keep: true, chromeApi: options.api });
     try {
       const shopName = normalizeShopName(seller.name);
       if (!isVerifiedTemuShop(shopName) || task.params.shopName && normalizeShopName(task.params.shopName) !== shopName)
@@ -61,9 +61,9 @@ async function dispatch(task, context, {
   if (task.action === 'market_search') return market(task.params, { ...context, approved: task.approved }, options);
   if (task.action === 'pricing_sheet_read') return pricingSheet(task.params, { ...context, approved: task.approved }, options);
   if (task.action === 'pricing_preview') return pricing(task.params, context, options);
-  if (task.action === 'temu_shop_probe') return temuShopProbe(task.params, context, options);
+  if (task.action === 'temu_shop_probe') return temuShopProbe(task.params, context, { ...options, session: context.relaySellerSession });
   if (task.action === 'temu_workbook_read') return temuWorkbookRead(task.params, { ...context, approved: task.approved }, options);
-  if (task.action === 'temu_inventory') return temuInventory(task.params, context, options);
+  if (task.action === 'temu_inventory') return temuInventory(task.params, context, { ...options, session: context.relaySellerSession });
   if (task.action === 'temu_listing_review') return temuListingReview(task.params, context, options);
   if (task.action === 'temu_verify_created_product') return temuVerifyCreatedProduct(task.params, context, options);
   if (task.action === 'temu_seller_support') return temuSellerSupport(task.params, { ...context, approved: task.approved }, options);

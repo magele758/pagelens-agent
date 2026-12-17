@@ -361,6 +361,18 @@ test("page state reads an empty order list and zero fulfillment metrics", () => 
   });
 });
 
+test("stock onboarding is an empty result only after loading on the stock route", () => {
+  const markup = "<h1>添加库存</h1><p>查看、调整库存，并管理库存提醒。</p><button>添加新商品</button>";
+  for (const [path, pending, empty] of [["stock", false, true], ["stock", true, false], ["manage", false, false]]) {
+    withTiktokSellerPage({ url: sellerOrigin + "/product/" + path + "?shop_region=MX", kind: "products",
+      markup: markup + (pending ? '<div aria-busy="true">正在加载</div>' : "") }, read => {
+      const state = read();
+      if (empty) assert.match(state.emptyMessage, /暂无库存记录/);
+      else assert.equal(state.code, "loading");
+    });
+  }
+});
+
 test("page state excludes order PII and operation columns", () => {
   withTiktokSellerPage({ url: sellerOrigin + "/order?shop_region=MX", kind: "orders", markup: `
     <h1>管理订单</h1>
