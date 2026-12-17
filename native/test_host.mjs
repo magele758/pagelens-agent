@@ -159,6 +159,7 @@ async function within(promise, ms, timeoutMessage) {
   deepStrictEqual(shutdownEvents, ["hub.ready", "registry.close"], "close the owned registry after writing hub.ready");
 }
 
+assert(HOST_NAME === "com.pagelens.agent.host", "agent host uses its own native messaging name");
 const ping = await handleRequest({ op: "ping" });
 assert(ping.ok && ping.name === HOST_NAME && ping.version === "1.5.0", "ping");
 assert(
@@ -937,8 +938,7 @@ if (process.platform !== "win32") {
     let shellPid = 0;
     let childPid = 0;
     try {
-      // The shell's stdio stays open while the child ignores SIGTERM, so the
-      // exec promise resolves only after the forced kill. Check the grace window first.
+      // The timeout gives a SIGTERM-ignoring child a grace period after its shell exits.
       const timeoutMs = 1200;
       const started = Date.now();
       const pending = execCommand({ command, cwd: root, timeoutMs });
@@ -1397,6 +1397,62 @@ if (process.platform !== "win32") {
       killPid(readPid(replacementFile));
       killPid(readPid(parentFile));
       await host.close().catch(() => {});
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-reap-timeout-"));
+    const parentFile = path.join(root, "parent.pid");
+    const holderFile = path.join(root, "holder.pid");
+    const termFile = path.join(root, "term.txt");
+    const parentScript = path.join(root, "detach.mjs");
+    const holderScript = path.join(root, "holder.mjs");
+    // On Linux, move the inherited stdout to fd 7 and leave fd 1 and 2 closed
+    // to the exec pipe. The holder scan has to inspect descriptors beyond stdio.
+    const stdio = process.platform === "linux"
+      ? ["ignore", "ignore", "ignore", "ignore", "ignore", "ignore", "ignore", 1]
+      : ["ignore", 1, "ignore"];
+    fs.writeFileSync(holderScript, [
+      "import fs from 'node:fs';",
+      "process.on('SIGTERM', () => fs.writeFileSync(process.argv[3], 'SIGTERM'));",
+      "process.on('SIGHUP', () => {});",
+      "fs.writeFileSync(process.argv[2], String(process.pid));",
+      "setInterval(() => {}, 1000);",
+    ].join("\n"));
+    fs.writeFileSync(parentScript, [
+      "import { spawn } from 'node:child_process';",
+      "import fs from 'node:fs';",
+      "const [parentFile, holderScript, holderFile, termFile] = process.argv.slice(2);",
+      "fs.writeFileSync(parentFile, String(process.pid));",
+      `spawn(process.execPath, [holderScript, holderFile, termFile], { detached: true, stdio: ${JSON.stringify(stdio)} }).unref();`,
+    ].join("\n"));
+    const command = `exec ${[process.execPath, parentScript, parentFile, holderScript, holderFile, termFile]
+      .map((value) => JSON.stringify(value)).join(" ")}`;
+    const timeoutMs = 1000;
+    const returnBudgetMs = 2000;
+    const started = performance.now();
+    const pending = within(execCommand({ command, cwd: root, timeoutMs }), returnBudgetMs,
+      "detached pipe holder kept the timed-out exec pending");
+    try {
+      const [holderPid, result] = await Promise.all([
+        waitForPid(holderFile).then(async (pid) => {
+          await waitForReparent(pid, readPid(parentFile), pid);
+          return pid;
+        }),
+        pending,
+      ]);
+      assert(result.timedOut === true && result.code === 124, `timeout result ${JSON.stringify(result)}`);
+      const elapsed = performance.now() - started;
+      assert(elapsed < returnBudgetMs, `timed-out exec returned after ${Math.round(elapsed)}ms`);
+      assert(alive(holderPid), "timeout result waited for the detached holder to exit");
+      const killDeadline = performance.now() + 2000;
+      while (alive(holderPid) && performance.now() < killDeadline) await wait(20);
+      assert(fs.existsSync(termFile), "detached pipe holder did not receive SIGTERM");
+      assert(!alive(holderPid), `timeout left detached pipe holder ${holderPid} alive`);
+    } finally {
+      killPid(readPid(holderFile));
+      killPid(readPid(parentFile));
       fs.rmSync(root, { recursive: true, force: true });
     }
   }
