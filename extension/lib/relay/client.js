@@ -995,6 +995,9 @@ export function createRelayClient(deps = {}) {
         pollerAggregating = priorPollerAggregating;
       }
       activeConfig = await loadRelayConfig(storage);
+      if (gen === socketGeneration && !activeConfig.enabled) {
+        return persistStatusSnapshot(gen);
+      }
       return buildStatusSnapshot();
     };
     const isRevocationStillCurrent = async (store = storage) => {
@@ -2431,7 +2434,10 @@ export function createRelayClient(deps = {}) {
         patch.preferredLeader = Boolean(options.preferredLeader);
       }
       for (;;) {
-        if (unregisterPromise) return buildStatusSnapshot();
+        if (unregisterPromise) {
+          await unregisterPromise.catch(() => {});
+          continue;
+        }
         if (revocation) {
           if (stopPromise) {
             await stopPromise.catch(() => {});
