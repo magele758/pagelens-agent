@@ -30,6 +30,7 @@ export const BOT_MODEL_SW_KEEPALIVE_MS = 20_000;
 
 const TIMEOUT_FLOOR_MS = 45_000;
 const TIMEOUT_CAP_MS = 120_000;
+const ERROR_BODY_TIMEOUT_MS = 2_000;
 const TIMEOUT_MS_PER_TOKEN = 35;
 const RETRY_TOKEN_CAP = 8192;
 
@@ -132,7 +133,8 @@ function rethrowTransport(error, external, timedOut) {
   if (timedOut) {
     throw botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
   }
-  if (isAbortError(error)) throw error;
+  // An AbortError that the caller did not raise and that is not our deadline
+  // is untrusted transport. Drop its code and message.
   throw botModelError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK);
 }
 
@@ -266,27 +268,58 @@ function absorbSsePayload(json, state, authError) {
   state.text += normalizeContent(choice?.delta?.content ?? choice?.message?.content);
 }
 
-function consumeSseLine(line, state, authError) {
-  const trimmed = line.trim();
-  if (!trimmed || trimmed.startsWith(":")) return false;
-  if (!trimmed.startsWith("data:")) return false;
-  const payload = trimmed.slice(5).trim();
-  if (!payload) return false;
-  if (payload === "[DONE]") return true;
+// WHATWG event-stream: only a blank line dispatches. Multiple `data:` lines
+// join with "\n" into one payload. A trailing CR is held so it can still be CRLF.
+function takeCompleteSseLines(lineBuffer, eof) {
+  const lines = [];
+  let rest = lineBuffer;
+  while (rest.length > 0) {
+    const cr = rest.indexOf("\r");
+    const lf = rest.indexOf("\n");
+    if (cr === -1 && lf === -1) break;
+    let cut;
+    let skip;
+    if (cr !== -1 && (lf === -1 || cr < lf)) {
+      if (cr === rest.length - 1 && !eof) break;
+      cut = cr;
+      skip = rest.charCodeAt(cr + 1) === 10 ? 2 : 1;
+    } else {
+      cut = lf;
+      skip = 1;
+    }
+    lines.push(rest.slice(0, cut));
+    rest = rest.slice(cut + skip);
+  }
+  return { lines, rest };
+}
+
+function isIgnorableSseTrailing(text) {
+  return !text || !text.trim() || text.trimStart().startsWith(":");
+}
+
+function dispatchSseEvent(eventDataLines, state, authError) {
+  const payload = eventDataLines.join("\n");
+  if (payload === "[DONE]") return "done";
   let json;
   try {
     json = JSON.parse(payload);
   } catch {
+    // A multi-line `data:` event can still name a filter even when the joined
+    // text is not one JSON value, for example `{"error":\n{"code":"content_filter"}}`.
+    if (hasContentFilterMarker(payload)) {
+      throw botModelError("工作流网关模型触发内容过滤，未返回分析结果。", BOT_MODEL_ERROR_CODES.CONTENT_FILTERED);
+    }
     throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
   }
   absorbSsePayload(json, state, authError);
-  return false;
+  return "event";
 }
 
 async function readEventStream(response, signal, authError) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  let lineBuffer = "";
+  let eventDataLines = [];
   const state = { text: "", finish: undefined };
   const onAbort = () => {
     reader.cancel().catch(() => {});
@@ -294,29 +327,58 @@ async function readEventStream(response, signal, authError) {
   if (signal?.aborted) onAbort();
   else signal?.addEventListener("abort", onAbort, { once: true });
 
-  const takeLines = (finalFlush) => {
-    if (finalFlush) buffer += decoder.decode();
-    const lines = buffer.split(/\r?\n/);
-    buffer = finalFlush ? "" : (lines.pop() ?? "");
-    return lines;
+  const outcome = () => ({ text: state.text, finish: state.finish });
+  const handleLine = (line) => {
+    if (line === "") {
+      if (eventDataLines.length === 0) return false;
+      const kind = dispatchSseEvent(eventDataLines, state, authError);
+      eventDataLines = [];
+      return kind === "done";
+    }
+    if (line.startsWith(":")) return false;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = "";
+    if (colon !== -1) {
+      value = line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+    }
+    if (field === "data") eventDataLines.push(value);
+    return false;
   };
-  const consumeLines = (lines) => {
-    for (const line of lines) {
-      if (consumeSseLine(line, state, authError)) return true;
+  const consumeAvailable = (eof) => {
+    const taken = takeCompleteSseLines(lineBuffer, eof);
+    lineBuffer = taken.rest;
+    for (const line of taken.lines) {
+      if (handleLine(line)) return true;
     }
     return false;
+  };
+  const rejectUnterminated = () => {
+    if (isIgnorableSseTrailing(lineBuffer)) lineBuffer = "";
+    // `data: [DONE]` plus a newline, but no blank line, is still a clean end.
+    if (!lineBuffer.trim() && eventDataLines.length === 1 && eventDataLines[0] === "[DONE]") {
+      eventDataLines = [];
+      return;
+    }
+    if (eventDataLines.length > 0 || lineBuffer.trim().length > 0) {
+      throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+    }
   };
 
   try {
     while (true) {
       if (signal?.aborted) signal.throwIfAborted();
       const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      if (consumeLines(takeLines(false))) return { text: state.text, finish: state.finish };
+      if (value) lineBuffer += decoder.decode(value, { stream: true });
+      if (done) {
+        lineBuffer += decoder.decode();
+        if (consumeAvailable(true)) return outcome();
+        rejectUnterminated();
+        return outcome();
+      }
+      if (consumeAvailable(false)) return outcome();
     }
-    consumeLines(takeLines(true));
-    return { text: state.text, finish: state.finish };
   } finally {
     signal?.removeEventListener("abort", onAbort);
     try { await reader.cancel(); } catch { /* already closed or aborted */ }
@@ -351,6 +413,32 @@ async function readJsonBody(response, signal) {
     return await Promise.race([readBody(response), aborted]);
   } finally {
     signal.removeEventListener("abort", onAbort);
+  }
+}
+
+// HTTP 400 may carry `{ code: -702 }`. Bound that read so a stalled body
+// cannot spend the completion budget; every other error status is classified
+// before the body is touched.
+async function readBoundedErrorBody(response, signal, totalMs) {
+  const capMs = Math.min(ERROR_BODY_TIMEOUT_MS, totalMs);
+  const controller = new AbortController();
+  const onAbort = () => {
+    if (!controller.signal.aborted) controller.abort(signal.reason);
+  };
+  if (signal) {
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  }
+  const timer = globalThis.setTimeout(() => {
+    if (!controller.signal.aborted) {
+      controller.abort(botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT));
+    }
+  }, capMs);
+  try {
+    return await readJsonBody(response, controller.signal);
+  } finally {
+    globalThis.clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
   }
 }
 
@@ -395,18 +483,19 @@ function createGatewayCompletion({ endpoint, headers, fetchImpl, timeoutMs, auth
         throw botModelError(authError, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
       }
       if (!response.ok) {
-        if (!readErrorBody) {
+        const status = response.status;
+        if (!(readErrorBody && status === 400)) {
           cancelResponseBody(response);
-          throw httpStatusError(response.status);
+          throw httpStatusError(status);
         }
         let json;
         try {
-          json = await readJsonBody(response, limit.signal);
+          json = await readBoundedErrorBody(response, signal, totalMs);
         } catch (error) {
           if (signal?.aborted) throw error;
           cancelResponseBody(response);
         }
-        throwClassifiedHttpFailure(json, response.status, authError);
+        throwClassifiedHttpFailure(json, status, authError);
       }
       if (limit.timedOut()) {
         cancelResponseBody(response);
