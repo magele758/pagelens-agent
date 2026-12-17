@@ -164,7 +164,7 @@ skill 里的 CLI（`gh`、`mcporter`、`curl`、`yt-dlp`、agent-reach 等）要
 
 ### 本机 Shell（Native Messaging）
 
-扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。只在本机，Chrome 按需拉起 host。
+扩展自己不能 `spawn`。装好本机 host 之后，Agent 可以用 `run_shell` 在你的登录环境里跑一条命令（超时默认 60 秒，输出截断）。常规本地 RPC（`ping` / `fs` / `temuAccountStore` / `relay.*` 等）通过 `native-host.js` 惰性复用单条 `connectNative` 多路复用长连接（新宿主支持并发多路复用，自动兼容旧宿主串行模式；缺少 `connectNative` 时降级为一次性 `sendNativeMessage`）；`exec` 与目录选择走独立通道；Agent Gateway 与 External Agent Hub 保持各自独立的常驻 `connectNative` 长连接。宿主退出时会自动回收其进程组、派生子进程及本地选择器/适配器子进程。只在本机，Chrome 按需拉起 host。
 
 在仓库根目录：
 
@@ -333,9 +333,13 @@ flowchart TB
   SP -->|BYOK chat/completions| LLM[OpenAI 兼容模型]
   SP -->|File System Access| Folders[(文稿夹 / Skill 目录)]
   SP -->|storage + IndexedDB| Local[(设置 / 对话)]
-  SP -->|sendNativeMessage| Host[native/pagelens-host.mjs]
-  Host -->|exec| CLI[本机 CLI]
-  Host -->|fs| Disk[(本机文件)]
+  SP -->|惰性复用 RPC；不可用时降级 sendNativeMessage| NativeRPC[native-host.js RPC 传输]
+  SW -->|惰性复用 RPC| NativeRPC
+  SW -->|独立常驻 connectNative| Gateway[Agent Gateway]
+  SW -->|独立常驻 connectNative| Hub[External Agent Hub]
+  NativeRPC --> Host[native/pagelens-host.mjs]
+  Host -->|exec / 目录选择走独立通道| CLI[本机 CLI 与目录选择器]
+  Host -->|fs / temuAccountStore / relay.*| Disk[(本机文件与中继)]
 ```
 
 ### 模块分层
@@ -411,7 +415,7 @@ flowchart LR
 | 读页 | `page-pack` `extract` `pdf-text` | 抽正文 / PDF |
 | 模型 | `openai` | 聊天 |
 | 磁盘 | `library` `skill-folder` `sessions` `idb-kv` | 文稿夹、Skill 目录、对话、大缓存 |
-| 本机桥 | `native-host` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-host`） | `ping` / `exec` / `fs` |
+| 本机桥 | `native-host.js` + `native/pagelens-host.mjs`（安装后包装至 `~/.pagelens/pagelens-host`） | 常规本地 RPC（`ping` / `fs` / `temuAccountStore` / `relay.*` 等）通过 `native-host.js` 惰性复用单条 `connectNative` 多路复用长连接（兼容旧宿主串行与 `sendNativeMessage` 降级）；`exec` 与目录选择走独立通道；Agent Gateway 与 External Agent Hub 保持各自独立长连接；宿主退出时自动回收进程组、派生子进程及本地选择器/适配器子进程 |
 
 ### 对话
 

@@ -14,7 +14,7 @@ node tools/agent-inbox.mjs wait JOB_ID --extension-id "$PAGELENS_EXTENSION_ID"
 
 For the installed TikTok draft runner, set `PAGELENS_EXTENSION_ID` or put the target ID in `~/.pagelens/agent-inbox-extension-id`. The file is a local routing preference.
 
-Poll interval: 30s for packaged installs (Chrome clamps alarms to ≥30s), ~6s when loaded unpacked. Each poll costs one Native Host process (`readdir`); if the host is unavailable, polling backs off from 1 to 30 minutes.
+Poll interval: 30s for packaged installs (Chrome clamps alarms to ≥30s), ~6s when loaded unpacked. Polling lazily reuses the shared persistent `connectNative` RPC port by default instead of spawning a new Native Host process on every poll (`readdir`). The current Native Host multiplexes concurrent `rpc.call` / `rpc.result` requests; older hosts are detected and used in serial mode. The port closes after 90s idle in the service worker or 45s idle in a page; disabling Agent Inbox immediately releases an idle port without interrupting in-flight requests. Where `connectNative` is unavailable, requests gracefully fall back to one-shot `sendNativeMessage`. If the host is unavailable, polling backs off from 1 to 30 minutes.
 
 Page actions (`paste_html`, `wechat_fill_draft`, `cose_publish`) only target tabs whose origin is in `agentBridgeOrigins` (same allowlist as the bridge), and each job opens a confirmation window. Unanswered within 60s → rejected (`failCriteria: "not_confirmed"`). Use `wait --timeout` ≥ 90000 so there is time to click 允许.
 
@@ -270,7 +270,7 @@ A job may carry `"token": "plk_…"` (a per-agent token from 设置 → 外部 A
 
 ## Settings
 
-- `agentInboxEnabled` (default `false`) — toggle “启用文件 inbox” in settings. Off means no alarm and no Native Host calls.
+- `agentInboxEnabled` (default `false`) — toggle “启用文件 inbox” in settings. Off means no alarm, no Native Host calls, and any idle shared Native Host RPC port is released immediately (in-flight requests are allowed to finish).
 - `agentBridgeOrigins` — origin allowlist for page actions (defaults include `https://mp.weixin.qq.com`, localhost).
 - `cdpInput` must stay enabled for trusted paste.
 - `nativeShell` / Native Host must be installed for the current extension id.
