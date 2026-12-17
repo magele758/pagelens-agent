@@ -1312,17 +1312,41 @@ export async function analyzeXhsLeadsWithModel({
   }
   const batches = packUnits(units);
   const totalBatches = batches.length;
-  const updatesByIndex = new Map();
-  const noteInsights = [];
-  const marketInsights = [];
-  const analyzedNoteIds = new Set();
-  const failures = [];
-  const failureCodes = [];
-  let succeeded = 0;
-  let failedBatches = 0;
+  const BATCH_CONCURRENCY = 2;
 
-  const executeBatch = async (pieces) => {
-    throwIfStopped(signal);
+  const emptyBatchSlot = () => ({
+    noteInsights: [],
+    marketInsights: [],
+    updates: [],
+    analyzedNoteIds: [],
+    succeeded: 0,
+    failedBatches: 0,
+    failures: [],
+    failureCodes: [],
+  });
+
+  const batchAbort = new AbortController();
+  const abortFromCaller = () => {
+    if (!batchAbort.signal.aborted) batchAbort.abort(signal?.reason);
+  };
+  if (signal?.aborted) abortFromCaller();
+  else signal?.addEventListener("abort", abortFromCaller, { once: true });
+  let progressChain = Promise.resolve();
+  const enqueueProgress = (info) => {
+    const run = progressChain.then(() => {
+      throwIfStopped(batchAbort.signal);
+      return onProgress(info);
+    });
+    // Abort before the chain continues so the next callback sees cancellation
+    // and does not overlap or start another onProgress.
+    progressChain = run.then(() => {}, (error) => {
+      if (isAbortError(error) && !batchAbort.signal.aborted) batchAbort.abort(error);
+    });
+    return run;
+  };
+
+  const executeBatch = async (pieces, slot, stagedUpdates) => {
+    throwIfStopped(batchAbort.signal);
     const batchNotes = new Set(pieces.map(piece => piece.note.noteId).filter(Boolean));
     const batchLeadIndexByKey = new Map();
     for (const piece of pieces) {
@@ -1337,9 +1361,9 @@ export async function analyzeXhsLeadsWithModel({
       messages: analysisMessages({ goal, keywords: keywordList, pieces }),
       temperature: 0.2,
       maxTokens: analysisMaxTokensForBatch(batchLeadCount(pieces)),
-      signal,
+      signal: batchAbort.signal,
     });
-    throwIfStopped(signal);
+    throwIfStopped(batchAbort.signal);
     const parsed = parseModelJson(responseText(text));
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw modelError("模型没有返回线索分析对象。", "model_invalid_json");
@@ -1378,82 +1402,181 @@ export async function analyzeXhsLeadsWithModel({
       throw modelError("模型没有返回线索分析对象。", "model_invalid_json");
     }
     const stagedMarket = normalizeMarketInsight(rawMarketInsight);
-    for (const insight of stagedInsights) noteInsights.push(insight);
+    for (const insight of stagedInsights) slot.noteInsights.push(insight);
     for (const [entryIndex, update] of matchedBatchUpdates) {
-      if (!updatesByIndex.has(entryIndex)) updatesByIndex.set(entryIndex, update);
+      if (stagedUpdates.has(entryIndex)) continue;
+      stagedUpdates.set(entryIndex, update);
+      slot.updates.push([entryIndex, update]);
     }
-    marketInsights.push(stagedMarket);
-    for (const noteId of batchNotes) analyzedNoteIds.add(noteId);
+    slot.marketInsights.push(stagedMarket);
+    for (const noteId of batchNotes) {
+      if (!slot.analyzedNoteIds.includes(noteId)) slot.analyzedNoteIds.push(noteId);
+    }
   };
 
-  for (let index = 0; index < batches.length; index += 1) {
-    const pieces = batches[index];
+  const runOneBatch = async (pieces, index) => {
+    const slot = emptyBatchSlot();
+    // Split retries stay inside this batch so sibling batches cannot change seen-lead order.
+    const stagedUpdates = new Map();
     try {
-      throwIfStopped(signal);
+      throwIfStopped(batchAbort.signal);
       if (typeof onProgress === "function") {
-        await onProgress({
+        await enqueueProgress({
           batch: index + 1,
           batches: batches.length,
           noteIds: pieces.map(piece => piece.note.noteId).filter(Boolean),
           leadCount: batchLeadCount(pieces),
         });
       }
-      await executeBatch(pieces);
-      succeeded += 1;
+      await executeBatch(pieces, slot, stagedUpdates);
+      slot.succeeded += 1;
     } catch (error) {
-      throwIfStopped(signal);
+      throwIfStopped(batchAbort.signal);
       if (isAbortError(error)) throw error;
       const initialCode = resolveModelErrorCode(error);
       const subBatches = isSplittableError(error) && batchLeadCount(pieces) > 1
-        ? splitBatchInHalf(pieces, updatesByIndex, leadIndexByRef)
+        ? splitBatchInHalf(pieces, stagedUpdates, leadIndexByRef)
         : [];
       if (subBatches.length < 2) {
-        failedBatches += 1;
-        failures.push(errorMessage(error));
-        failureCodes.push(initialCode);
-        continue;
+        slot.failedBatches += 1;
+        slot.failures.push(errorMessage(error));
+        slot.failureCodes.push(initialCode);
+        return slot;
       }
       let subSucceeded = 0;
       const subFailures = [];
       const subFailureCodes = [];
       for (const subPieces of subBatches) {
         try {
-          await executeBatch(subPieces);
+          await executeBatch(subPieces, slot, stagedUpdates);
           subSucceeded += 1;
         } catch (subError) {
-          throwIfStopped(signal);
+          throwIfStopped(batchAbort.signal);
           if (isAbortError(subError)) throw subError;
           subFailures.push(errorMessage(subError));
           subFailureCodes.push(resolveModelErrorCode(subError));
         }
       }
       if (!subFailures.length) {
-        succeeded += 1;
+        slot.succeeded += 1;
       } else {
-        if (subSucceeded > 0) succeeded += 1;
-        failedBatches += 1;
-        failures.push(subFailures[0] || errorMessage(error));
-        failureCodes.push(subFailureCodes.find(Boolean) || initialCode);
+        if (subSucceeded > 0) slot.succeeded += 1;
+        slot.failedBatches += 1;
+        slot.failures.push(subFailures[0] || errorMessage(error));
+        slot.failureCodes.push(subFailureCodes.find(Boolean) || initialCode);
       }
     }
-  }
-  const analyzed = keyed.map((lead, idx) => (
-    updatesByIndex.has(idx) ? applyLeadUpdate(lead, updatesByIndex.get(idx)) : lead
-  ));
-  const status = succeeded && failedBatches ? "partial" : succeeded ? "complete" : "failed";
-  const warning = failedBatches
-    ? `${status === "partial" ? "部分批次分析失败，已保留未完成线索的规则评分。" : "线索分析失败，已保留规则评分。"}${failures[0]}`
-    : "";
-  return analysisResult({
-    leads: analyzed,
-    noteInsights,
-    marketInsights,
-    status,
-    analyzedNotes: analyzedNoteIds.size,
-    modelName: resolved.modelName || "",
-    warning,
-    errorCode: failureCodes.find(Boolean) || null,
-    failedBatches,
-    totalBatches,
+    return slot;
+  };
+
+  const batchResults = new Array(batches.length);
+  let nextBatch = 0;
+  let abortError = null;
+  const captureAbort = (error) => {
+    if (abortError) return abortError;
+    if (isAbortError(error)) {
+      abortError = error;
+      return abortError;
+    }
+    if (isAbortError(batchAbort.signal.reason)) {
+      abortError = batchAbort.signal.reason;
+      return abortError;
+    }
+    if (isAbortError(signal?.reason)) {
+      abortError = signal.reason;
+      return abortError;
+    }
+    const fallback = new Error("The operation was aborted.");
+    fallback.name = "AbortError";
+    abortError = fallback;
+    return abortError;
+  };
+  const workerCount = Math.min(BATCH_CONCURRENCY, batches.length);
+  const workers = Array.from({ length: workerCount }, () => {
+    const worker = (async () => {
+      while (abortError == null && !batchAbort.signal.aborted && !signal?.aborted) {
+        const index = nextBatch;
+        if (index >= batches.length) return;
+        nextBatch += 1;
+        try {
+          batchResults[index] = await runOneBatch(batches[index], index);
+        } catch (error) {
+          if (isAbortError(error) || batchAbort.signal.aborted || signal?.aborted) {
+            const abortErr = captureAbort(error);
+            if (!batchAbort.signal.aborted) batchAbort.abort(abortErr);
+            return;
+          }
+          throw error;
+        }
+      }
+      if (batchAbort.signal.aborted || signal?.aborted) {
+        captureAbort(batchAbort.signal.reason || signal?.reason);
+      }
+    })();
+    worker.catch(() => {});
+    return worker;
   });
+  let stopWatchingAbort = () => {};
+  const abortWatch = new Promise(resolve => {
+    const onAbort = () => resolve("aborted");
+    if (batchAbort.signal.aborted) onAbort();
+    else batchAbort.signal.addEventListener("abort", onAbort, { once: true });
+    stopWatchingAbort = () => batchAbort.signal.removeEventListener("abort", onAbort);
+  });
+  try {
+    const raced = await Promise.race([
+      Promise.allSettled(workers),
+      abortWatch,
+    ]);
+    if (raced === "aborted" || abortError || batchAbort.signal.aborted || signal?.aborted) {
+      throw captureAbort(abortError || batchAbort.signal.reason || signal?.reason);
+    }
+    const rejected = raced.find(item => item.status === "rejected");
+    if (rejected) throw rejected.reason;
+
+    const updatesByIndex = new Map();
+    const noteInsights = [];
+    const marketInsights = [];
+    const analyzedNoteIds = new Set();
+    const failures = [];
+    const failureCodes = [];
+    let succeeded = 0;
+    let failedBatches = 0;
+    for (let index = 0; index < batches.length; index += 1) {
+      const slot = batchResults[index];
+      if (!slot) continue;
+      noteInsights.push(...slot.noteInsights);
+      marketInsights.push(...slot.marketInsights);
+      for (const [entryIndex, update] of slot.updates) {
+        if (!updatesByIndex.has(entryIndex)) updatesByIndex.set(entryIndex, update);
+      }
+      for (const noteId of slot.analyzedNoteIds) analyzedNoteIds.add(noteId);
+      succeeded += slot.succeeded;
+      failedBatches += slot.failedBatches;
+      failures.push(...slot.failures);
+      failureCodes.push(...slot.failureCodes);
+    }
+    const analyzed = keyed.map((lead, idx) => (
+      updatesByIndex.has(idx) ? applyLeadUpdate(lead, updatesByIndex.get(idx)) : lead
+    ));
+    const status = succeeded && failedBatches ? "partial" : succeeded ? "complete" : "failed";
+    const warning = failedBatches
+      ? `${status === "partial" ? "部分批次分析失败，已保留未完成线索的规则评分。" : "线索分析失败，已保留规则评分。"}${failures[0]}`
+      : "";
+    return analysisResult({
+      leads: analyzed,
+      noteInsights,
+      marketInsights,
+      status,
+      analyzedNotes: analyzedNoteIds.size,
+      modelName: resolved.modelName || "",
+      warning,
+      errorCode: failureCodes.find(Boolean) || null,
+      failedBatches,
+      totalBatches,
+    });
+  } finally {
+    stopWatchingAbort();
+    signal?.removeEventListener("abort", abortFromCaller);
+  }
 }

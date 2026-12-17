@@ -1115,3 +1115,82 @@
 #btn-flow-release-reconnect[hidden] {
   display: none;
 }
+
+#flow-release-relay .flow-release-relay-guide {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--line, #ddd7cd);
+  border-radius: 8px;
+  background: var(--bg, #faf8f5);
+  min-width: 0;
+}
+
+#flow-release-relay .flow-release-relay-guide > .hint {
+  margin: 0;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#flow-release-relay .flow-release-relay-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+#flow-release-relay .flow-release-relay-actions .compact {
+  flex: 1 1 148px;
+  min-width: 0;
+  white-space: normal;
+  text-align: center;
+  height: auto;
+}
+
+#flow-release-relay .flow-release-relay-actions [hidden] {
+  display: none;
+}
+
+#flow-release-relay .flow-release-relay-install {
+  margin-top: 8px;
+  min-width: 0;
+}
+
+#flow-release-relay .flow-release-relay-install summary {
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--ink, #292621);
+}
+
+#flow-release-relay .flow-release-relay-install-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+#flow-release-relay [data-flow-relay="install-cmd"] {
+  display: block;
+  flex: 1 1 180px;
+  min-width: 0;
+  margin: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--line, #ddd7cd);
+  border-radius: 6px;
+  background: var(--surface, #fff);
+  color: var(--ink, #292621);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+#flow-release-relay .flow-release-relay-install .hint {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
+#flow-release-relay .flow-release-relay-install .hint code {
+  overflow-wrap: anywhere;
+}

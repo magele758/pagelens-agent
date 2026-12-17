@@ -79,8 +79,37 @@ const UNREGISTER_TIMEOUT_MS = 2_000;
 const MAX_LEADER_PROXY_CONCURRENCY = 6;
 const LEADER_PROXY_TIMEOUT_MS = 6_500;
 const ALARM_RECONNECT_BLOCKERS = new Set(["pair_required", "auth_failed", "server_auth_failed"]);
+const TERMINAL_BOOTSTRAP_ERRORS = new Set([
+  "native_permission_denied",
+  "native_host_missing",
+  "native_host_outdated",
+]);
+const REVOKED_ENABLE_ERROR = "当前设备已被移除或撤销，请先点击「重新连接」后再启用本机中继。";
 const MAX_CANCELLED_TASK_CACHE = 512;
 const HEX_SHA256_RE = /^[a-f0-9]{64}$/iu;
+
+function classifyBootstrapError(res) {
+  const code = clampString(res?.code, 64);
+  if (
+    code === "native_permission_denied"
+    || code === "native_host_missing"
+    || code === "native_host_outdated"
+    || code === "daemon_start_failed"
+  ) {
+    return code;
+  }
+  const errText = String(res?.error || "");
+  if (/unknown op|未知.*op|不支持.*op|unsupported.*op|relay\.bootstrap/i.test(errText)) {
+    return "native_host_outdated";
+  }
+  if (/未安装 Native Host|host not found|native messaging host|forbidden|没有 Native Messaging/i.test(errText)) {
+    return "native_host_missing";
+  }
+  if (/未授予.*权限|nativeMessaging|optional permission/i.test(errText)) {
+    return "native_permission_denied";
+  }
+  return "daemon_start_failed";
+}
 
 function defaultDaemonStatus() {
   return {
@@ -344,6 +373,10 @@ export function createRelayClient(deps = {}) {
   let handshakeTimer = null;
   let lastPongAt = 0;
   let lastError = "";
+  let lastBootstrapError = "";
+  let lastDaemonReachable = false;
+  let pairingInFlight = false;
+  let activeBootstrapPromise = null;
   let memoryMachineId = "";
   let activeConfig = { enabled: false, port: 0, relayId: "", browserToken: "", authSeq: 0, preferredLeader: false };
   let daemonStatus = defaultDaemonStatus();
@@ -793,16 +826,25 @@ export function createRelayClient(deps = {}) {
   }
 
   async function buildStatusSnapshot({ restoreRevocation = true, flowConfig: storedFlowConfig, persistedOnly = false } = {}) {
-    const [config, flowConfig, storedRevocation] = await Promise.all([
+    const [config, flowConfig, storedRevocation, sharedRevocation] = await Promise.all([
       loadRelayConfig(storage),
       storedFlowConfig ?? readFlowConfig({ persistedOnly }),
       restoreRevocation ? readRelayRevocation() : null,
+      restoreRevocation ? readSharedRevocation() : null,
     ]);
-    const revoked = revocation || storedRevocation;
+    const revoked = revocation
+      || storedRevocation
+      || (sharedRevocation
+        ? {
+            scope: sharedRevocation.scope === "relay" ? "relay" : "device",
+            deviceId: sharedRevocation.revokedDeviceId || "",
+            reason: sharedRevocation.reason || "device_revoked",
+          }
+        : null);
     const online = !revoked && config.enabled && isActiveAndConnected();
     // 注意：绝不把 machineId 或 browserToken 写入持久化状态快照
     return {
-      enabled: config.enabled,
+      enabled: !revoked && config.enabled,
       connected: online,
       authenticated: Boolean(authenticated && online),
       state: computeState(config, revoked),
@@ -812,7 +854,7 @@ export function createRelayClient(deps = {}) {
       relayMode: online ? daemonStatus.relayMode : "direct",
       isAuthLeader: online && daemonStatus.isAuthLeader === true,
       paired: online && daemonStatus.paired === true,
-      role: computeRole(),
+      role: online ? computeRole() : "direct",
       browserCount: online ? (Number(daemonStatus.browserCount) || 1) : 0,
       deviceId: revoked ? revoked.deviceId : flowConfig.deviceId || "",
       deviceName: flowConfig.deviceName || "",
@@ -822,6 +864,8 @@ export function createRelayClient(deps = {}) {
       baseUrl: (online ? daemonStatus.baseUrl : "") || flowConfig.baseUrl || "",
       preferredLeader: config.preferredLeader === true,
       hasBrowserToken: !revoked && Boolean(config.browserToken),
+      bootstrapError: revoked ? "" : lastBootstrapError,
+      daemonReachable: Boolean(!revoked && (online || lastDaemonReachable)),
       lastPongAt,
       lastError: revoked?.reason || lastError,
       ...(revoked ? { revoked: true, revokedScope: revoked.scope, revokedReason: revoked.reason } : {}),
@@ -878,6 +922,7 @@ export function createRelayClient(deps = {}) {
     connecting = false;
     connected = false;
     authenticated = false;
+    lastDaemonReachable = false;
     clearPingTimer();
     clearReconnectTimer();
     clearHandshakeTimer();
@@ -918,10 +963,14 @@ export function createRelayClient(deps = {}) {
     const priorIntentionallyStopped = intentionallyStopped;
     const priorRevocation = revocation;
     const priorLastError = lastError;
+    const priorLastBootstrapError = lastBootstrapError;
+    const priorLastDaemonReachable = lastDaemonReachable;
     const priorPollerAggregating = pollerAggregating;
     revocation = { deviceId: deviceId || sessionDeviceId, scope: revokedScope, reason: revokedReason };
     intentionallyStopped = true;
     lastError = revokedReason;
+    lastBootstrapError = "";
+    lastDaemonReachable = false;
     closeConnection(1000, revokedReason, revokedScope === "relay" ? "relay_revoked" : "device_revoked", revokedReason);
     const gen = socketGeneration;
     pollerAggregating = false;
@@ -941,9 +990,14 @@ export function createRelayClient(deps = {}) {
         revocation = priorRevocation;
         intentionallyStopped = priorIntentionallyStopped;
         lastError = priorLastError;
+        lastBootstrapError = priorLastBootstrapError;
+        lastDaemonReachable = priorLastDaemonReachable;
         pollerAggregating = priorPollerAggregating;
       }
       activeConfig = await loadRelayConfig(storage);
+      if (gen === socketGeneration && !activeConfig.enabled) {
+        return persistStatusSnapshot(gen);
+      }
       return buildStatusSnapshot();
     };
     const isRevocationStillCurrent = async (store = storage) => {
@@ -1532,6 +1586,8 @@ export function createRelayClient(deps = {}) {
           connecting = false;
           reconnectAttempt = 0;
           lastError = "";
+          lastBootstrapError = "";
+          lastDaemonReachable = true;
           if (daemonStatus.mode === "direct") {
             daemonStatus = {
               ...daemonStatus,
@@ -1645,7 +1701,7 @@ export function createRelayClient(deps = {}) {
 
   function scheduleReconnect(delayMsOverride = null) {
     clearReconnectTimer();
-    if (intentionallyStopped || revocation || !activeConfig.enabled) return;
+    if (intentionallyStopped || revocation || !activeConfig.enabled || pairingInFlight) return;
     const delay = delayMsOverride != null
       ? delayMsOverride
       : computeReconnectDelay(reconnectAttempt, { random });
@@ -1657,85 +1713,116 @@ export function createRelayClient(deps = {}) {
     }, delay);
   }
 
-  async function tryNativeBootstrap(config, attemptGen, { preserveExistingToken = false } = {}) {
-    if (typeof nativeSendImpl !== "function" || !isConnectAttempt(attemptGen)) return null;
-    const sharedRevocation = await readSharedRevocation();
-    if (sharedRevocation || !isConnectAttempt(attemptGen)) return null;
-    const tokenBefore = config?.browserToken || "";
-    const flowConfig = await readFlowConfig({ persistedOnly: true });
-    const bootstrapDeviceId = isValidDeviceId(flowConfig.deviceId) ? flowConfig.deviceId : "";
-    if (!isConnectAttempt(attemptGen)) return null;
-    const probe = await probeGatewayAuth(configuredLocalBaseUrl(flowConfig), flowConfig, sessionAbort.signal);
-    if (!isConnectAttempt(attemptGen) || await readSharedRevocation() || !isConnectAttempt(attemptGen)) return null;
-    const request = {
-      op: "relay.bootstrap",
-      ...(isValidDeviceId(bootstrapDeviceId) ? { deviceId: bootstrapDeviceId } : {}),
-      ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
-    };
-    let res;
-    try {
-      res = await nativeSendImpl(request, { interactive: false, timeoutMs: BOOTSTRAP_TIMEOUT_MS });
-    } catch (error) {
-      res = { code: error?.code, status: error?.status };
+  function tryNativeBootstrap(config, attemptGen, { preserveExistingToken = false } = {}) {
+    if (pairingInFlight || typeof nativeSendImpl !== "function" || !isConnectAttempt(attemptGen)) {
+      return Promise.resolve(null);
     }
-    if (!isConnectAttempt(attemptGen)) return null;
-    if ((res?.code === "device_revoked" || Number(res?.status) === 410) && res?.overflow === true
-        && bootstrapDeviceId && !config?.relayId && !config?.browserToken && !(Number(config?.authSeq) > 0)) {
-      const localUnenrolled = await withFlowReleaseDeviceLock(async () =>
-        String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim());
-      if (!isConnectAttempt(attemptGen)) return null;
-      if (localUnenrolled === bootstrapDeviceId) {
-        const freshRequest = {
-          op: "relay.bootstrap",
-          ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
-        };
-        try {
-          res = await nativeSendImpl(freshRequest, { interactive: false, timeoutMs: BOOTSTRAP_TIMEOUT_MS });
-        } catch (error) {
-          res = { code: error?.code, status: error?.status };
-        }
-        if (!isConnectAttempt(attemptGen)) return null;
+    const run = (async () => {
+      const sharedRevocation = await readSharedRevocation();
+      if (pairingInFlight || sharedRevocation || !isConnectAttempt(attemptGen)) return null;
+      lastBootstrapError = "";
+      const tokenBefore = config?.browserToken || "";
+      const flowConfig = await readFlowConfig({ persistedOnly: true });
+      const bootstrapDeviceId = isValidDeviceId(flowConfig.deviceId) ? flowConfig.deviceId : "";
+      if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+      const probe = await probeGatewayAuth(configuredLocalBaseUrl(flowConfig), flowConfig, sessionAbort.signal);
+      if (pairingInFlight || !isConnectAttempt(attemptGen) || await readSharedRevocation() || pairingInFlight || !isConnectAttempt(attemptGen)) {
+        return null;
       }
-    }
-    if (res?.code === "device_revoked" || Number(res?.status) === 410) {
-      await stopRevoked({
-        deviceId: bootstrapDeviceId,
-        reason: "device_revoked",
-        scope: "device",
-        gatewayBase: flowConfig.baseUrl,
-      }, { generation: attemptGen });
-      return null;
-    }
-    if (!res || res.ok !== true || !res.browserToken || !isValidPort(res.port)) return null;
-    await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
+      const request = {
+        op: "relay.bootstrap",
+        ...(isValidDeviceId(bootstrapDeviceId) ? { deviceId: bootstrapDeviceId } : {}),
+        ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
+      };
+      if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+      let res;
+      try {
+        res = await nativeSendImpl(request, { interactive: false, timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+      } catch (error) {
+        res = { code: error?.code, status: error?.status, error: error?.message };
+      }
+      if (!isConnectAttempt(attemptGen)) return null;
+      if ((res?.code === "device_revoked" || Number(res?.status) === 410) && res?.overflow === true
+          && bootstrapDeviceId && !config?.relayId && !config?.browserToken && !(Number(config?.authSeq) > 0)) {
+        const localUnenrolled = await withFlowReleaseDeviceLock(async () =>
+          String((await storage.get(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId)) || "").trim());
+        if (!isConnectAttempt(attemptGen)) return null;
+        if (localUnenrolled === bootstrapDeviceId) {
+          if (pairingInFlight) return null;
+          const freshRequest = {
+            op: "relay.bootstrap",
+            ...(probe.loggedIn && probe.scope && probe.baseUrl ? { scope: probe.scope, baseUrl: probe.baseUrl } : {}),
+          };
+          try {
+            res = await nativeSendImpl(freshRequest, { interactive: false, timeoutMs: BOOTSTRAP_TIMEOUT_MS });
+          } catch (error) {
+            res = { code: error?.code, status: error?.status, error: error?.message };
+          }
+          if (!isConnectAttempt(attemptGen)) return null;
+        }
+      }
+      if (res?.code === "device_revoked" || Number(res?.status) === 410) {
+        lastBootstrapError = "";
+        await stopRevoked({
+          deviceId: bootstrapDeviceId,
+          reason: "device_revoked",
+          scope: "device",
+          gatewayBase: flowConfig.baseUrl,
+        }, { generation: attemptGen });
+        return null;
+      }
+      if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+      if (!res || res.ok !== true || !res.browserToken || !isValidPort(res.port)) {
+        lastBootstrapError = classifyBootstrapError(res);
+        return null;
+      }
+      lastBootstrapError = "";
 
-    // 避免并发 disconnect/pair 在 bootstrap 耗时期间被旧状态覆盖
-    const latest = await loadRelayConfig(storage);
-    if (!latest.enabled || !isConnectAttempt(attemptGen)) return null;
-    if (latest.browserToken && latest.browserToken !== tokenBefore) {
-      activeConfig = latest;
-      return latest;
-    }
-    if (typeof res.machineId === "string" && res.machineId.trim()) {
-      memoryMachineId = res.machineId.trim();
-    }
+      // 避免并发 disconnect/pair 在 bootstrap 耗时期间被旧状态覆盖
+      const latest = await loadRelayConfig(storage);
+      if (pairingInFlight || !latest.enabled || !isConnectAttempt(attemptGen)) return null;
+      if (latest.browserToken && latest.browserToken !== tokenBefore) {
+        activeConfig = latest;
+        return latest;
+      }
 
-    const sameRelay = Boolean(preserveExistingToken && tokenBefore && latest.relayId && latest.relayId === clampString(res.relayId, 128));
-    const patch = sameRelay
-      ? { port: Number(res.port) }
-      : {
-          port: Number(res.port),
-          relayId: clampString(res.relayId, 128),
-          browserToken: clampString(res.browserToken, 512),
-          authSeq: Number.isSafeInteger(Number(res.authSeq)) && Number(res.authSeq) >= 1 ? Number(res.authSeq) : 1,
-        };
-    const nextConfig = await saveRelayConfig(patch, storage, { isCurrent: () => isConnectAttempt(attemptGen) });
-    if (!nextConfig || !isConnectAttempt(attemptGen)) return null;
-    activeConfig = nextConfig;
-    if (!sameRelay && isValidDeviceId(res.deviceId)) {
-      await syncDeviceIdToStorage(res.deviceId, attemptGen);
-    }
-    return nextConfig;
+      const sameRelay = Boolean(preserveExistingToken && tokenBefore && latest.relayId && latest.relayId === clampString(res.relayId, 128));
+      if (preserveExistingToken && tokenBefore && !sameRelay) {
+        return null;
+      }
+
+      await storage.remove(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId).catch(() => {});
+      if (pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+
+      const patch = sameRelay
+        ? { port: Number(res.port) }
+        : {
+            port: Number(res.port),
+            relayId: clampString(res.relayId, 128),
+            browserToken: clampString(res.browserToken, 512),
+            authSeq: Number.isSafeInteger(Number(res.authSeq)) && Number(res.authSeq) >= 1 ? Number(res.authSeq) : 1,
+          };
+      const nextConfig = await saveRelayConfig(patch, storage, { isCurrent: () => !pairingInFlight && isConnectAttempt(attemptGen) });
+      if (!nextConfig || pairingInFlight || !isConnectAttempt(attemptGen)) return null;
+      if (typeof res.machineId === "string" && res.machineId.trim()) {
+        memoryMachineId = res.machineId.trim();
+      }
+      activeConfig = nextConfig;
+      if (!sameRelay && isValidDeviceId(res.deviceId)) {
+        await syncDeviceIdToStorage(res.deviceId, attemptGen);
+      }
+      return nextConfig;
+    })();
+    const prev = activeBootstrapPromise;
+    const settled = run.then(() => {}, () => {});
+    const combined = prev ? Promise.all([prev, settled]).then(() => {}) : settled;
+    activeBootstrapPromise = combined;
+    void combined.finally(() => {
+      if (activeBootstrapPromise === combined) {
+        activeBootstrapPromise = null;
+      }
+    });
+    return run;
   }
 
   function handleSocketClose(gen, code, reason) {
@@ -1773,13 +1860,24 @@ export function createRelayClient(deps = {}) {
     void persistStatusSnapshot(closeGen);
   }
 
-  async function connect({ forceBootstrap = false, forceReconnect = false } = {}) {
+  function connect({ forceBootstrap = false, forceReconnect = false } = {}) {
+    return connectInternal({
+      forceBootstrap: Boolean(forceBootstrap),
+      forceReconnect: Boolean(forceReconnect),
+      fromPair: false,
+    });
+  }
+
+  async function connectInternal({ forceBootstrap = false, forceReconnect = false, fromPair = false } = {}) {
     if (pendingRevocation) {
       await pendingRevocation.catch(() => {});
-      return connect({ forceBootstrap, forceReconnect });
+      return connectInternal({ forceBootstrap, forceReconnect, fromPair });
     }
     if (revocation || unregisterPromise || stopPromise) {
       return { ok: false, code: revocation ? "device_revoked" : "relay_stopped" };
+    }
+    if (pairingInFlight && !fromPair) {
+      return { ok: false, code: "pairing_in_progress" };
     }
     if (forceReconnect || forceBootstrap) {
       closeConnection(1000, "force_reconnect", "relay_reconnecting", "正在重新连接本机中继");
@@ -1814,9 +1912,14 @@ export function createRelayClient(deps = {}) {
       let current = config;
 
       // 1. 若缺少 browserToken 或显式要求重新 bootstrap，优先尝试常规 Chrome 免密 native bootstrap
+      let step1Bootstrapped = false;
       if (forceBootstrap || !current.browserToken) {
+        step1Bootstrapped = true;
         const bootstrapped = await tryNativeBootstrap(current, attemptGen);
-        if (!isConnectAttempt(attemptGen)) return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        if (!isConnectAttempt(attemptGen) || (pairingInFlight && !fromPair)) {
+          if (attemptGen === socketGeneration) connecting = false;
+          return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        }
         if (bootstrapped?.browserToken) {
           current = bootstrapped;
         }
@@ -1836,13 +1939,18 @@ export function createRelayClient(deps = {}) {
       if (discovered) {
         // 未完成服务端 serverHmac 双向认证前，绝不将未验真的 /v1/health port/relayId 写入持久化 storage，
         // 避免伪造回环服务在握手前污染存储的 relayId/port 导致持久性 DoS 或绕过 relayId 固定校验。
+        lastDaemonReachable = true;
         targetPort = discovered.port;
-      } else {
+      } else if (!(step1Bootstrapped && TERMINAL_BOOTSTRAP_ERRORS.has(lastBootstrapError))) {
         // Daemon 未启动或宿主机重启后旧端口已死：尝试通过 Native Host 自动拉起 daemon
+        // 若步骤 1 已尝试 bootstrap 并命中终态权限/Host 错误，避免重复调用造成双倍卡顿。
         const bootstrapped = await tryNativeBootstrap(current, attemptGen, {
           preserveExistingToken: Boolean(current.browserToken),
         });
-        if (!isConnectAttempt(attemptGen)) return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        if (!isConnectAttempt(attemptGen) || (pairingInFlight && !fromPair)) {
+          if (attemptGen === socketGeneration) connecting = false;
+          return { ok: false, code: revocation ? "device_revoked" : "cancelled" };
+        }
         if (bootstrapped && isValidPort(bootstrapped.port)) {
           current = bootstrapped;
           const rechecked = await discoverRelayPort({
@@ -1853,7 +1961,10 @@ export function createRelayClient(deps = {}) {
             signal,
           });
           if (!isConnectAttempt(attemptGen)) return { ok: false, code: "cancelled" };
-          if (rechecked) targetPort = rechecked.port;
+          if (rechecked) {
+            lastDaemonReachable = true;
+            targetPort = rechecked.port;
+          }
         }
       }
 
@@ -1868,6 +1979,7 @@ export function createRelayClient(deps = {}) {
       }
 
       if (!isValidPort(targetPort)) {
+        lastDaemonReachable = false;
         lastError = "daemon_unavailable";
         connecting = false;
         syncPollerAggregation({ forceNotifyFalse: true });
@@ -1945,21 +2057,25 @@ export function createRelayClient(deps = {}) {
     }
   }
 
-  function disconnect({ keepEnabled = true, resetCredentials = false, reason = "client_disconnect" } = {}) {
+  function disconnect({ keepEnabled = true, resetCredentials = false, reason = "client_disconnect", configPatch = null } = {}) {
     if (revocation) return stopPromise ?? buildStatusSnapshot();
     if (stopPromise) {
-      return keepEnabled && !resetCredentials
+      return keepEnabled && !resetCredentials && !configPatch
         ? stopPromise
-        : stopPromise.then(() => disconnect({ keepEnabled, resetCredentials, reason }));
+        : stopPromise.then(() => disconnect({ keepEnabled, resetCredentials, reason, configPatch }));
     }
     intentionallyStopped = true;
     lastError = "";
+    lastBootstrapError = "";
+    lastDaemonReachable = false;
     closeConnection(1000, reason, "relay_stopped", "本机中继已关闭");
     const gen = socketGeneration;
     const run = (async () => {
       const credentials = resetCredentials
         ? clearRelayCredentials(storage, { keepEnabled })
-        : keepEnabled ? activeConfig : saveRelayConfig({ enabled: false }, storage);
+        : keepEnabled && !configPatch
+          ? activeConfig
+          : saveRelayConfig(configPatch || { enabled: false }, storage);
       const [config] = await Promise.all([credentials, clearKeepaliveAlarm(), leaseWriteChain]);
       if (gen === socketGeneration) {
         activeConfig = config;
@@ -2047,6 +2163,8 @@ export function createRelayClient(deps = {}) {
           }
           revocation = null;
           lastError = "";
+          lastBootstrapError = "";
+          lastDaemonReachable = false;
           await persistStatusSnapshot(gen);
           if (gen !== socketGeneration || unregisterPromise || stopPromise) continue;
         }
@@ -2069,102 +2187,155 @@ export function createRelayClient(deps = {}) {
     if (typeof fetchImpl !== "function") {
       return { ok: false, code: "fetch_unavailable", error: "当前环境不支持 fetch。" };
     }
-    const gen = socketGeneration;
-    if (unregisterPromise || stopPromise || await readRelayRevocation() || await readSharedRevocation()) {
+    if (pairingInFlight) {
+      return { ok: false, code: "pairing_in_progress", error: "正在配对本机中继，请稍候。" };
+    }
+    if (revocation || unregisterPromise || stopPromise) {
       return { ok: false, code: "device_revoked" };
     }
-    if (gen !== socketGeneration) return { ok: false, code: "cancelled" };
-    const signal = AbortSignal.any([sessionAbort.signal, AbortSignal.timeout(PAIR_REQUEST_TIMEOUT_MS)]);
-
-    let targetPort = isValidPort(port) ? Number(port) : 0;
-    if (!targetPort) {
-      const discovered = await discoverRelayPort({
-        preferredPort: activeConfig.port,
-        ports,
-        fetchImpl,
-        signal,
-      });
-      if (!discovered) {
-        return {
-          ok: false,
-          code: "daemon_unavailable",
-          error: "未检测到本机中继服务（127.0.0.1:47821-47830），请先在主浏览器开启本机中继。",
-        };
-      }
-      targetPort = discovered.port;
-    }
-
-    const existingDeviceId = await ensureLocalDeviceId(gen, { allowStopped: true });
-    if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
-    const body = {
-      ...(cleanCode ? { code: cleanCode } : { ticket: cleanTicket }),
-      ...(isValidDeviceId(existingDeviceId) ? { deviceId: existingDeviceId } : {}),
-    };
-
-    let response;
+    pairingInFlight = true;
+    clearReconnectTimer();
+    const entryGen = socketGeneration;
+    let revokedDuringCheck = false;
     try {
-      const init = {
-        method: "POST",
-        cache: "no-store",
-        redirect: "error",
-        headers: {
-          Accept: "application/json",
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify(body),
-        signal,
+      // Wait for any already-started native bootstrap or queued socket revocation BEFORE
+      // closing sockets / bumping socketGeneration so an in-flight 410 device_revoked
+      // can still pass its generation guard and persist terminal revocation.
+      while (activeBootstrapPromise || pendingRevocation) {
+        if (activeBootstrapPromise) await activeBootstrapPromise.catch(() => {});
+        if (pendingRevocation) await pendingRevocation.catch(() => {});
+      }
+      if (revocation) {
+        revokedDuringCheck = true;
+        return { ok: false, code: "device_revoked" };
+      }
+      if (socketGeneration !== entryGen || unregisterPromise || stopPromise) return { ok: false, code: "cancelled" };
+      if (socket || connecting) {
+        closeConnection(1000, "pairing", "relay_pairing", "正在配对本机中继");
+        syncPollerAggregation();
+      } else {
+        socketGeneration += 1;
+        sessionAbort.abort();
+        sessionAbort = new AbortController();
+      }
+      const gen = socketGeneration;
+      if (await readRelayRevocation() || await readSharedRevocation()) {
+        revokedDuringCheck = true;
+        return { ok: false, code: "device_revoked" };
+      }
+      if (gen !== socketGeneration || unregisterPromise || stopPromise) return { ok: false, code: "cancelled" };
+      const signal = AbortSignal.any([sessionAbort.signal, AbortSignal.timeout(PAIR_REQUEST_TIMEOUT_MS)]);
+
+      let targetPort = isValidPort(port) ? Number(port) : 0;
+      if (!targetPort) {
+        const discovered = await discoverRelayPort({
+          preferredPort: activeConfig.port,
+          ports,
+          fetchImpl,
+          signal,
+        });
+        if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
+        if (!discovered) {
+          lastDaemonReachable = false;
+          return {
+            ok: false,
+            code: "daemon_unavailable",
+            error: "未检测到本机中继服务（127.0.0.1:47821-47830），请先在主浏览器开启本机中继。",
+          };
+        }
+        lastDaemonReachable = true;
+        targetPort = discovered.port;
+      }
+
+      const existingDeviceId = await ensureLocalDeviceId(gen, { allowStopped: true });
+      if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
+      const body = {
+        ...(cleanCode ? { code: cleanCode } : { ticket: cleanTicket }),
+        ...(isValidDeviceId(existingDeviceId) ? { deviceId: existingDeviceId } : {}),
       };
-      response = await fetchImpl(`http://127.0.0.1:${targetPort}/v1/pair`, init);
-    } catch (error) {
-      return { ok: false, code: "network", error: error?.message || "无法连接本机中继配对接口。" };
-    }
 
-    const json = response.status === 410 ? null : await response.json().catch(() => null);
-    if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
-    if (response.status === 410 || json?.code === "device_revoked") {
-      await stopRevoked({ deviceId: existingDeviceId, reason: "device_revoked", scope: "device" });
-      return { ok: false, status: response.status, code: "device_revoked", error: "device_revoked" };
-    }
-    if (!response.ok || !json || json.ok !== true || !json.browserToken || !isValidDeviceId(json.deviceId)) {
-      const errCode = clampString(json?.code, 64) || `http_${response.status}`;
-      const errMsg = errCode === "pair_locked"
-        ? "配对码连续输错次数过多，已锁定 60 秒，请稍后重试。"
-        : errCode === "invalid_pair_credential"
-          ? "配对码无效、已过期或已被使用，请在主浏览器重新生成。"
-          : clampString(json?.error, 200) || `配对失败（${errCode}）`;
-      return { ok: false, status: response.status, code: errCode, error: errMsg };
-    }
+      let response;
+      try {
+        const init = {
+          method: "POST",
+          cache: "no-store",
+          redirect: "error",
+          headers: {
+            Accept: "application/json",
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify(body),
+          signal,
+        };
+        response = await fetchImpl(`http://127.0.0.1:${targetPort}/v1/pair`, init);
+      } catch (error) {
+        return { ok: false, code: "network", error: error?.message || "无法连接本机中继配对接口。" };
+      }
 
-    if (typeof json.machineId === "string" && json.machineId.trim()) {
-      memoryMachineId = json.machineId.trim();
-    }
-    const nextPort = isValidPort(json.port) ? Number(json.port) : targetPort;
-    const nextAuthSeq = Number.isSafeInteger(Number(json.authSeq)) && Number(json.authSeq) >= 1
-      ? Number(json.authSeq)
-      : 1;
-    const isCurrentPair = () => gen === socketGeneration && !unregisterPromise;
-    const savedConfig = await saveRelayConfig({
-      enabled: true,
-      port: nextPort,
-      relayId: clampString(json.relayId, 128),
-      browserToken: clampString(json.browserToken, 512),
-      authSeq: nextAuthSeq,
-    }, storage, { isCurrent: isCurrentPair });
-    if (!savedConfig || !isCurrentPair()) return { ok: false, code: "cancelled" };
-    activeConfig = savedConfig;
-    await syncDeviceIdToStorage(json.deviceId, gen, { allowStopped: true });
-    if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
-    lastError = "";
+      const json = response.status === 410 ? null : await response.json().catch(() => null);
+      if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
+      if (response.status === 410 || json?.code === "device_revoked") {
+        revokedDuringCheck = true;
+        await stopRevoked({ deviceId: existingDeviceId, reason: "device_revoked", scope: "device" });
+        return { ok: false, status: response.status, code: "device_revoked", error: "device_revoked" };
+      }
+      if (!response.ok || !json || json.ok !== true || !json.browserToken || !isValidDeviceId(json.deviceId)) {
+        const errCode = clampString(json?.code, 64) || `http_${response.status}`;
+        const errMsg = errCode === "pair_locked"
+          ? "配对码连续输错次数过多，已锁定 60 秒，请稍后重试。"
+          : errCode === "invalid_pair_credential"
+            ? "配对码无效、已过期或已被使用，请在主浏览器重新生成。"
+            : clampString(json?.error, 200) || `配对失败（${errCode}）`;
+        return { ok: false, status: response.status, code: errCode, error: errMsg };
+      }
 
-    await connect({ forceReconnect: true });
-    return {
-      ok: true,
-      port: nextPort,
-      relayId: activeConfig.relayId,
-      deviceId: json.deviceId,
-      authSeq: nextAuthSeq,
-      status: await buildStatusSnapshot(),
-    };
+      if (typeof json.machineId === "string" && json.machineId.trim()) {
+        memoryMachineId = json.machineId.trim();
+      }
+      const nextPort = isValidPort(json.port) ? Number(json.port) : targetPort;
+      const nextAuthSeq = Number.isSafeInteger(Number(json.authSeq)) && Number(json.authSeq) >= 1
+        ? Number(json.authSeq)
+        : 1;
+      const isCurrentPair = () => gen === socketGeneration && !unregisterPromise;
+      const savedConfig = await saveRelayConfig({
+        enabled: true,
+        port: nextPort,
+        relayId: clampString(json.relayId, 128),
+        browserToken: clampString(json.browserToken, 512),
+        authSeq: nextAuthSeq,
+      }, storage, { isCurrent: isCurrentPair });
+      if (!savedConfig || !isCurrentPair()) return { ok: false, code: "cancelled" };
+      activeConfig = savedConfig;
+      await syncDeviceIdToStorage(json.deviceId, gen, { allowStopped: true });
+      if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
+      lastError = "";
+      lastBootstrapError = "";
+      lastDaemonReachable = true;
+
+      await connectInternal({ forceReconnect: true, fromPair: true });
+      return {
+        ok: true,
+        port: nextPort,
+        relayId: activeConfig.relayId,
+        deviceId: json.deviceId,
+        authSeq: nextAuthSeq,
+        status: await buildStatusSnapshot(),
+      };
+    } finally {
+      pairingInFlight = false;
+      if (
+        !revokedDuringCheck
+        && activeConfig.enabled
+        && !intentionallyStopped
+        && !revocation
+        && !connecting
+        && !isActiveAndConnected()
+        && reconnectTimer == null
+        && !ALARM_RECONNECT_BLOCKERS.has(lastError)
+      ) {
+        scheduleReconnect();
+      }
+    }
   }
 
   async function requestPairCode({ extensionId = "" } = {}) {
@@ -2247,29 +2418,72 @@ export function createRelayClient(deps = {}) {
     };
   }
 
+  async function buildRevokedEnableResponse() {
+    return {
+      ...(await buildStatusSnapshot()),
+      ok: false,
+      code: "device_revoked",
+      error: REVOKED_ENABLE_ERROR,
+    };
+  }
+
   async function setEnabled(enabled, options = {}) {
+    if (!enabled) {
+      const patch = { enabled: false };
+      if (Object.hasOwn(options, "preferredLeader")) {
+        patch.preferredLeader = Boolean(options.preferredLeader);
+      }
+      for (;;) {
+        if (unregisterPromise) {
+          await unregisterPromise.catch(() => {});
+          continue;
+        }
+        if (revocation) {
+          if (stopPromise) {
+            await stopPromise.catch(() => {});
+            if (!revocation) continue;
+          }
+          return buildStatusSnapshot();
+        }
+        if (stopPromise) {
+          await stopPromise.catch(() => {});
+          continue;
+        }
+        // Synchronously advance socketGeneration / mark intentionallyStopped before any
+        // storage await so a pending pair() waiting on bootstrap cancels immediately, and
+        // persist configPatch atomically before publishing the status snapshot.
+        return disconnect({ keepEnabled: false, configPatch: patch });
+      }
+    }
     const gen = socketGeneration;
-    const isCurrent = () => gen === socketGeneration && !unregisterPromise && (!enabled || !stopPromise);
-    if (enabled && (!isCurrent() || await readRelayRevocation() || await readSharedRevocation())) {
+    const isCurrent = () => gen === socketGeneration && !unregisterPromise && !stopPromise;
+    if (await readRelayRevocation() || await readSharedRevocation()) {
+      return buildRevokedEnableResponse();
+    }
+    if (!isCurrent()) {
       return buildStatusSnapshot();
     }
-    const patch = { enabled: Boolean(enabled) };
+    const patch = { enabled: true };
     if (Object.hasOwn(options, "preferredLeader")) {
       patch.preferredLeader = Boolean(options.preferredLeader);
     }
     const config = await saveRelayConfig(patch, storage, { isCurrent });
-    if (!config || !isCurrent()) return buildStatusSnapshot();
+    if (!config || !isCurrent()) {
+      if (await readRelayRevocation() || await readSharedRevocation()) {
+        return buildRevokedEnableResponse();
+      }
+      return buildStatusSnapshot();
+    }
     activeConfig = config;
-    if (activeConfig.enabled) {
-      await connect();
-    } else {
-      await disconnect({ keepEnabled: false });
+    const conn = await connect();
+    if (conn?.code === "device_revoked") {
+      return buildRevokedEnableResponse();
     }
     return buildStatusSnapshot();
   }
 
   async function kick() {
-    if (!intentionallyStopped && !revocation && !connecting && reconnectTimer == null
+    if (!intentionallyStopped && !revocation && !pairingInFlight && !connecting && reconnectTimer == null
       && !ALARM_RECONNECT_BLOCKERS.has(lastError) && !isActiveAndConnected()) {
       await connect();
     }
@@ -2278,11 +2492,14 @@ export function createRelayClient(deps = {}) {
 
   async function onAlarm(alarm) {
     if (alarm?.name && alarm.name !== RELAY_KEEPALIVE_ALARM) return { skipped: true };
+    if (pairingInFlight) return { skipped: true, reason: "pairing_in_progress" };
     const gen = socketGeneration;
     const [config, relayRevocation, sharedRevocation] = await Promise.all([
       loadRelayConfig(storage), readRelayRevocation(), readSharedRevocation(),
     ]);
-    if (gen !== socketGeneration) return { skipped: true };
+    if (gen !== socketGeneration || pairingInFlight) {
+      return { skipped: true, ...(pairingInFlight ? { reason: "pairing_in_progress" } : {}) };
+    }
     if (relayRevocation || sharedRevocation || intentionallyStopped) {
       await clearKeepaliveAlarm();
       return { skipped: true, reason: relayRevocation || sharedRevocation ? "revoked" : "stopped" };
@@ -2292,8 +2509,8 @@ export function createRelayClient(deps = {}) {
       return { skipped: true, reason: "disabled" };
     }
     if (!isActiveAndConnected()) {
-      if (connecting || reconnectTimer != null || ALARM_RECONNECT_BLOCKERS.has(lastError)) {
-        return { skipped: true, reason: lastError || "backoff" };
+      if (pairingInFlight || connecting || reconnectTimer != null || ALARM_RECONNECT_BLOCKERS.has(lastError)) {
+        return { skipped: true, reason: pairingInFlight ? "pairing_in_progress" : (lastError || "backoff") };
       }
       await connect();
       return { ok: true, action: "reconnect" };
@@ -2318,6 +2535,7 @@ export function createRelayClient(deps = {}) {
       await enqueueAuthReport(gen).catch(() => {});
       return persistStatusSnapshot(gen);
     }
+    if (pairingInFlight) return buildStatusSnapshot();
     await connect();
     return buildStatusSnapshot();
   }
@@ -2331,7 +2549,10 @@ export function createRelayClient(deps = {}) {
           ...(Object.hasOwn(msg, "preferredLeader") ? { preferredLeader: msg.preferredLeader === true } : {}),
         });
       case "pl.relay.connect":
-        return connect({ forceBootstrap: msg.forceBootstrap === true });
+        return connect({
+          forceBootstrap: msg.forceBootstrap === true,
+          forceReconnect: msg.forceReconnect === true,
+        });
       case "pl.relay.reconnect":
         return clearRevokedAndReconnect({ forceBootstrap: msg.forceBootstrap === true });
       case "pl.relay.unregister":
@@ -2345,7 +2566,7 @@ export function createRelayClient(deps = {}) {
       case "pl.relay.pair":
         return pair({ code: msg.code, ticket: msg.ticket, port: msg.port });
       case "pl.relay.refreshAuth":
-        await enqueueAuthReport(socketGeneration);
+        await enqueueAuthReport(socketGeneration, { awaitAck: true }).catch(() => {});
         return buildStatusSnapshot();
       case "pl.relay.configChanged":
         return onConfigChanged();

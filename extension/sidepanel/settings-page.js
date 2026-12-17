@@ -242,7 +242,10 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
     } finally { button.disabled = false; }
   });
   root.addEventListener("input", (event) => {
-    if (!event.target.matches("[data-theme-color], #mx-approval-enabled")) {
+    const target = event.target;
+    const relayField = target?.closest?.("#flow-release-relay")
+      && target.matches?.("input, select, textarea");
+    if (!relayField && !target.matches("[data-theme-color], #mx-approval-enabled")) {
       setText("save-status", "有未保存的更改");
       find("save-status").className = "status";
     }

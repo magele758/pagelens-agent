@@ -1,5 +1,6 @@
 import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
 import { FLOW_RELEASE_MESSAGES, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
+import { ensureOptionalAccess } from "../lib/optional-permissions.js";
 import { getActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
 import { countVisibleRemoteFlows, formatShellUpdateNotice } from "./workflow-catalog.js";
 
@@ -138,9 +139,19 @@ const RELAY_ERROR_MESSAGES = {
   handshake_timeout: "本机中继握手超时，正在尝试自动重连。",
   pair_locked: "配对码连续输错次数过多，已锁定 60 秒，请稍后重试。",
   invalid_pair_credential: "配对码无效、已过期或已被使用，请在主认证浏览器重新生成。",
+  pairing_in_progress: "正在配对本机中继，请稍候完成配对后再重试。",
   leader_required: "仅主认证浏览器可以生成配对码或批量票据。",
   relay_not_connected: "本机中继尚未在线，请先启用并等待连接成功。",
+  device_revoked: "当前设备已被移除或撤销，请先点击「重新连接」后再启用本机中继。",
+  native_permission_denied: "尚未授予 nativeMessaging 权限，本机中继无法启动。请点击「授权并启动本机中继」。",
+  native_host_missing: "未安装 Native Host（com.pagelens.host）。请先运行下方安装命令，再点击「重新检测本机中继」。",
+  native_host_outdated: "已安装的 Native Host（~/.pagelens/pagelens-host）版本过旧，不支持多浏览器中继。请重新运行下方安装命令，并在 chrome://extensions 重新加载扩展。",
+  daemon_start_failed: "Relay Daemon 启动失败。请查看下方安装 / 诊断命令后重试。",
 };
+
+const RELAY_PAIR_CODE_RE = /^[A-Za-z0-9_-]{8}$/;
+const RELAY_PAIR_TICKET_RE = /^[A-Za-z0-9_-]{43}$/;
+const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
 
 function clampText(raw, maxLen = 160) {
   const value = String(raw || "").trim();
@@ -151,7 +162,13 @@ function clampText(raw, maxLen = 160) {
 function unwrapRuntimeMessage(raw) {
   if (!raw || typeof raw !== "object") return null;
   if (raw.ok === true && Object.hasOwn(raw, "value")) return raw.value;
-  if (raw.ok === false && typeof raw.error === "string" && !Object.hasOwn(raw, "code") && !Object.hasOwn(raw, "value")) {
+  if (
+    raw.ok === false
+    && typeof raw.error === "string"
+    && !Object.hasOwn(raw, "code")
+    && !Object.hasOwn(raw, "value")
+    && !Object.hasOwn(raw, "state")
+  ) {
     return { ok: false, code: "runtime_error", error: raw.error };
   }
   return raw;
@@ -220,6 +237,8 @@ export function sanitizeRelaySnapshot(raw) {
     browserVendor: clampText(src.browserVendor, 40),
     hasBrowserToken: src.hasBrowserToken === true,
     lastError: clampText(src.lastError, 160),
+    bootstrapError: clampText(src.bootstrapError, 64),
+    daemonReachable: src.daemonReachable === true,
   };
 }
 
@@ -230,6 +249,9 @@ export function formatRelayStateLabel(state) {
 }
 
 export function formatRelayRoleLabel(snapshot) {
+  if (snapshot?.connected && !snapshot?.isAuthLeader && snapshot?.mode === "waiting") {
+    return "待认证浏览器（未登录网关）";
+  }
   const role = snapshot?.role || (snapshot?.connected ? (snapshot?.isAuthLeader ? "leader" : "follower") : "direct");
   return RELAY_ROLE_LABELS[role] || RELAY_ROLE_LABELS.direct;
 }
@@ -251,15 +273,8 @@ function formatRelayDetail(snapshot) {
   if (snapshot.state === "pair_required") {
     return RELAY_ERROR_MESSAGES.pair_required;
   }
-  if (snapshot.state === "reconnecting") {
-    return "本机中继连接已断开，正在尝试自动重连…";
-  }
   if (snapshot.state === "connecting") {
     return "正在连接本机多浏览器中继服务…";
-  }
-  if (snapshot.state === "error") {
-    return RELAY_ERROR_MESSAGES[snapshot.lastError]
-      || (snapshot.lastError ? `本机中继连接异常：${snapshot.lastError}` : "本机中继连接异常，请检查主浏览器是否已启动本机中继。");
   }
   if (snapshot.state === "connected") {
     if (snapshot.mode === "relay_token") {
@@ -273,7 +288,21 @@ function formatRelayDetail(snapshot) {
     }
     return "本机多浏览器中继在线。";
   }
-  if (snapshot.state === "disconnected") {
+  if (snapshot.state === "reconnecting" || snapshot.state === "error" || snapshot.state === "disconnected") {
+    if (snapshot.bootstrapError && RELAY_ERROR_MESSAGES[snapshot.bootstrapError]) {
+      return RELAY_ERROR_MESSAGES[snapshot.bootstrapError];
+    }
+    if (snapshot.lastError && RELAY_ERROR_MESSAGES[snapshot.lastError]) {
+      return RELAY_ERROR_MESSAGES[snapshot.lastError];
+    }
+    if (snapshot.state === "reconnecting") {
+      return "本机中继连接已断开，正在尝试自动重连…";
+    }
+    if (snapshot.state === "error") {
+      return snapshot.lastError
+        ? `本机中继连接异常：${snapshot.lastError}`
+        : "本机中继连接异常，请检查主浏览器是否已启动本机中继。";
+    }
     return "本机中继已开启但尚未建立连接，可尝试在下方输入配对码或等待重连。";
   }
   return "开启后，本机多个浏览器可共享主认证浏览器的登录态接收 Bot 任务，不复制任何登录 Cookie。";
@@ -392,7 +421,14 @@ function formatRemoveDeviceMessage(result) {
   return "";
 }
 
-export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flowTasks, relay, clock } = {}) {
+export function bindFlowReleasePanel(root, {
+  flowRelease,
+  onCatalogRefresh,
+  flowTasks,
+  relay,
+  clock,
+  ensureOptionalAccess: ensureOptionalAccessDep,
+} = {}) {
   if (!root || !flowRelease) return;
   const doc = root.ownerDocument || globalThis.document;
   const getView = () => root.ownerDocument?.defaultView || globalThis.window || globalThis;
@@ -456,6 +492,13 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   const relayFollowerPanel = root.querySelector("[data-flow-relay=follower-panel]");
   const relayPairInput = root.querySelector("#flow-release-relay-pair-input");
   const relayPairButton = root.querySelector("#btn-flow-relay-pair");
+  const grantNativeButton = root.querySelector("#btn-flow-relay-grant-native");
+  const retryConnectButton = root.querySelector("#btn-flow-relay-retry-connect");
+  const refreshAuthButton = root.querySelector("#btn-flow-relay-refresh-auth");
+  const installGuide = root.querySelector("[data-flow-relay=install-guide]");
+  const installGuideSummary = installGuide?.querySelector("summary");
+  const installCmdNode = root.querySelector("[data-flow-relay=install-cmd]");
+  const copyInstallCmdButton = root.querySelector("#btn-flow-relay-copy-install-cmd");
 
   let busy = false;
   let knownVersion = "";
@@ -467,6 +510,7 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   let fallbackDeviceName = "";
   let fallbackAccountSlot = "";
   let lastRelaySnapshot = null;
+  let relayStatusSeq = 0;
   let activePairCode = "";
   let pairCodeExpiresAt = 0;
   let pairCodeTimer = null;
@@ -475,6 +519,10 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   let batchTicketExpiresAt = 0;
   let batchTicketTimer = null;
   let relayToggleInFlight = false;
+  let relayPairInFlight = false;
+  let installGuideAutoKey = "";
+  let installGuideUserCollapsed = false;
+  let installGuideSyncing = false;
   let destroyed = false;
   let lastConfig = null;
   let lastPollerStatus = null;
@@ -711,6 +759,237 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     return false;
   }
 
+  function currentInstallCommand() {
+    const rawId = typeof getChrome()?.runtime?.id === "string" ? getChrome().runtime.id : "";
+    return CHROME_EXTENSION_ID_RE.test(rawId)
+      ? `node native/install-native-host.mjs --extension-id ${rawId}`
+      : "node native/install-native-host.mjs";
+  }
+
+  function installGuideFailureKey(snapshot) {
+    if (!snapshot?.enabled || snapshot.connected === true) return "";
+    if (snapshot.bootstrapError === "native_host_missing" || snapshot.bootstrapError === "native_host_outdated") {
+      return snapshot.bootstrapError;
+    }
+    if (snapshot.lastError === "daemon_unavailable") return "daemon_unavailable";
+    return "";
+  }
+
+  function syncInstallGuide(snapshot) {
+    if (!installGuide) return;
+    if (!snapshot || snapshot.connected === true || snapshot.enabled === false) {
+      installGuideAutoKey = "";
+      installGuideUserCollapsed = false;
+      return;
+    }
+    const key = installGuideFailureKey(snapshot);
+    if (!key) return;
+    if (key !== installGuideAutoKey) {
+      installGuideAutoKey = key;
+      installGuideUserCollapsed = false;
+    }
+    if (installGuideUserCollapsed || installGuide.open) return;
+    installGuideSyncing = true;
+    installGuide.open = true;
+    installGuideSyncing = false;
+  }
+
+  function syncRelayChrome(snapshot) {
+    text(installCmdNode, currentInstallCommand());
+    const enabled = snapshot?.enabled === true;
+    const connected = snapshot?.connected === true;
+    const revoked = snapshot?.state === "revoked";
+    if (grantNativeButton) {
+      grantNativeButton.hidden = !(enabled && !connected && snapshot?.bootstrapError === "native_permission_denied");
+    }
+    if (retryConnectButton) {
+      retryConnectButton.hidden = !(enabled && !connected && !revoked);
+    }
+    if (refreshAuthButton) {
+      refreshAuthButton.hidden = !(connected && snapshot?.isAuthLeader !== true && snapshot?.mode === "waiting");
+    }
+    if (!relayPairInFlight) {
+      if (relayPairInput) relayPairInput.disabled = revoked;
+      if (relayPairButton) relayPairButton.disabled = revoked;
+    }
+    syncInstallGuide(snapshot);
+  }
+
+  async function requestNativeMessagingAccess() {
+    const injected = typeof ensureOptionalAccessDep === "function" ? ensureOptionalAccessDep : null;
+    const permissionsApi = getChrome()?.permissions;
+    const accessFn = injected || (permissionsApi ? ensureOptionalAccess : null);
+    if (!accessFn) return;
+    try {
+      const request = { permission: "nativeMessaging", userGesture: true };
+      if (!injected && permissionsApi) request.permissionsApi = permissionsApi;
+      await accessFn(request);
+    } catch {
+      // A declined or missing permission must not block Follower browsers from enabling relay and pairing.
+    }
+  }
+
+  function paintRelayToggleResult(nextEnabled) {
+    const snap = lastRelaySnapshot;
+    if (!nextEnabled) {
+      setRelayFeedback("已关闭本机多浏览器中继，恢复直连模式。");
+      return;
+    }
+    if (snap?.connected === true) {
+      setRelayFeedback("已启用本机多浏览器中继。", "ok");
+      return;
+    }
+    if (snap?.state === "revoked") {
+      setRelayFeedback(RELAY_ERROR_MESSAGES.device_revoked, "alert", "device_revoked");
+      return;
+    }
+    if (snap?.state === "pair_required") {
+      setRelayFeedback("本机中继已开启。请在下方输入主浏览器生成的 8 位配对码（区分大小写）完成接入。");
+      return;
+    }
+    if (snap?.state === "error" || snap?.bootstrapError || snap?.lastError === "daemon_unavailable") {
+      setRelayFeedback(formatRelayDetail(snap), "alert", snap?.bootstrapError || snap?.lastError || "");
+      return;
+    }
+    setRelayFeedback(formatRelayDetail(snap) || "本机中继已开启，正在连接…");
+  }
+
+  function paintRelayConnectResult(rawReply, snap, { isGrant = false } = {}) {
+    const reply = unwrapRuntimeMessage(rawReply);
+    if (reply?.ok === false) {
+      const replyCode = clampText(reply?.code, 64);
+      if (replyCode === "pairing_in_progress") {
+        setRelayFeedback(RELAY_ERROR_MESSAGES.pairing_in_progress, "alert", "pairing_in_progress");
+        return;
+      }
+      if (replyCode === "device_revoked" || reply?.state === "revoked" || snap?.state === "revoked") {
+        setRelayFeedback(RELAY_ERROR_MESSAGES.device_revoked, "alert", "device_revoked");
+        return;
+      }
+      const bootstrapMsg = snap?.bootstrapError ? RELAY_ERROR_MESSAGES[snap.bootstrapError] : "";
+      const replyError = clampText(reply?.error, 200);
+      const resolvedReplyError = (replyError && replyError === replyCode && RELAY_ERROR_MESSAGES[replyCode])
+        ? RELAY_ERROR_MESSAGES[replyCode]
+        : replyError;
+      const detailFallback = snap && snap.state !== "connecting" ? formatRelayDetail(snap) : "";
+      const fallback = isGrant
+        ? "授权并启动本机中继失败，请查看下方安装指引后重试。"
+        : "重新检测本机中继失败，请稍后重试。";
+      setRelayFeedback(
+        bootstrapMsg || resolvedReplyError || RELAY_ERROR_MESSAGES[replyCode] || detailFallback || fallback,
+        "alert",
+        snap?.bootstrapError || replyCode || snap?.lastError || "",
+      );
+      return;
+    }
+    const effectiveSnap = snap || sanitizeRelaySnapshot(rawReply);
+    if (!reply && !effectiveSnap) {
+      setRelayFeedback(
+        isGrant ? "无法联系扩展后台，请重新打开侧边栏后再尝试授权启动。" : "无法联系扩展后台，请重新打开侧边栏后再试。",
+        "alert",
+        "runtime_error",
+      );
+      return;
+    }
+    if (effectiveSnap?.state === "revoked") {
+      setRelayFeedback(RELAY_ERROR_MESSAGES.device_revoked, "alert", "device_revoked");
+      return;
+    }
+    if (effectiveSnap?.connected === true) {
+      if (effectiveSnap.mode === "waiting" && !effectiveSnap.isAuthLeader) {
+        setRelayFeedback("已连接本机中继，当前正在等待主认证浏览器登录公司网关。", "ok");
+      } else {
+        setRelayFeedback("本机多浏览器中继已在线。", "ok");
+      }
+      return;
+    }
+    if (effectiveSnap?.state === "pair_required") {
+      if (effectiveSnap.bootstrapError && RELAY_ERROR_MESSAGES[effectiveSnap.bootstrapError]) {
+        setRelayFeedback(RELAY_ERROR_MESSAGES[effectiveSnap.bootstrapError], "alert", effectiveSnap.bootstrapError);
+      } else {
+        setRelayFeedback(RELAY_ERROR_MESSAGES.pair_required, "", "pair_required");
+      }
+      return;
+    }
+    if (effectiveSnap?.bootstrapError || effectiveSnap?.state === "error" || effectiveSnap?.lastError) {
+      const code = effectiveSnap.bootstrapError || effectiveSnap.lastError || "";
+      const message = (effectiveSnap.bootstrapError && RELAY_ERROR_MESSAGES[effectiveSnap.bootstrapError])
+        || (effectiveSnap.lastError && RELAY_ERROR_MESSAGES[effectiveSnap.lastError])
+        || (effectiveSnap.state === "connecting" ? `本机中继连接异常：${code}` : formatRelayDetail(effectiveSnap));
+      setRelayFeedback(message, "alert", code);
+      return;
+    }
+    if (effectiveSnap?.state === "connecting" || effectiveSnap?.state === "reconnecting") {
+      setRelayFeedback("已发起本机中继连接，正在等待握手确认…");
+      return;
+    }
+    if (effectiveSnap?.enabled === false || effectiveSnap?.state === "disabled") {
+      setRelayFeedback("本机中继当前未启用，请先打开上方开关。", "alert", "disabled");
+      return;
+    }
+    setRelayFeedback((effectiveSnap ? formatRelayDetail(effectiveSnap) : "") || "已完成本机中继检测。");
+  }
+
+  function paintRelayRefreshAuthResult(rawReply, snap) {
+    const reply = unwrapRuntimeMessage(rawReply);
+    if (reply?.ok === false) {
+      const errCode = clampText(reply?.code, 64) || (reply?.state === "revoked" ? "device_revoked" : "");
+      if (errCode === "device_revoked" || reply?.state === "revoked" || snap?.state === "revoked") {
+        setRelayFeedback(RELAY_ERROR_MESSAGES.device_revoked, "alert", "device_revoked");
+        return;
+      }
+      const replyError = clampText(reply?.error, 200);
+      const resolvedError = (replyError && replyError === errCode && RELAY_ERROR_MESSAGES[errCode])
+        ? RELAY_ERROR_MESSAGES[errCode]
+        : replyError;
+      setRelayFeedback(
+        resolvedError || RELAY_ERROR_MESSAGES[errCode] || "刷新登录身份失败，请稍后重试。",
+        "alert",
+        errCode,
+      );
+      return;
+    }
+    const effectiveSnap = snap || sanitizeRelaySnapshot(rawReply);
+    if (!reply && !effectiveSnap) {
+      setRelayFeedback("无法联系扩展后台，刷新登录身份失败，请稍后重试。", "alert", "runtime_error");
+      return;
+    }
+    if (effectiveSnap?.state === "revoked") {
+      setRelayFeedback(RELAY_ERROR_MESSAGES.device_revoked, "alert", "device_revoked");
+      return;
+    }
+    if (effectiveSnap?.connected === true && effectiveSnap.isAuthLeader === true) {
+      setRelayFeedback("已识别公司网关登录，当前浏览器已升级为主认证浏览器。", "ok");
+      return;
+    }
+    if (effectiveSnap?.connected === true && effectiveSnap.mode === "waiting") {
+      setRelayFeedback("仍未检测到公司网关登录，请先点击「打开管理台 / 登录」完成登录后再重试。", "alert", "auth_required");
+      return;
+    }
+    if (effectiveSnap?.connected === true) {
+      setRelayFeedback("已刷新身份状态，本机中继在线。", "ok");
+      return;
+    }
+    setRelayFeedback(
+      effectiveSnap && effectiveSnap.state !== "connecting"
+        ? formatRelayDetail(effectiveSnap)
+        : "本机中继尚未在线，请先重新连接后再刷新身份。",
+      "alert",
+      effectiveSnap?.bootstrapError || effectiveSnap?.lastError || "relay_not_connected",
+    );
+  }
+
+  async function runRelayButton(button, work) {
+    if (!button || button.disabled) return;
+    button.disabled = true;
+    try {
+      await work();
+    } finally {
+      button.disabled = false;
+      if (!destroyed) syncRelayChrome(lastRelaySnapshot);
+    }
+  }
+
   function applyRelayBadgeTone(state) {
     if (!relayStateBadge) return;
     relayStateBadge.dataset.state = state || "unknown";
@@ -729,7 +1008,8 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     }
   }
 
-  function renderRelayStatus(rawSnapshot) {
+  function renderRelayStatus(rawSnapshot, { seq = null } = {}) {
+    if (seq !== null && seq !== relayStatusSeq) return;
     const snapshot = sanitizeRelaySnapshot(rawSnapshot);
     if (!snapshot) {
       if (lastRelaySnapshot) return;
@@ -744,7 +1024,14 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       if (relayEnabledInput && !relayToggleInFlight) relayEnabledInput.checked = false;
       if (relayLeaderPanel) relayLeaderPanel.hidden = true;
       if (relayFollowerPanel) relayFollowerPanel.hidden = false;
+      syncRelayChrome(null);
       return;
+    }
+    if (lastRelaySnapshot?.state === "revoked" && snapshot.state !== "revoked" && activeRevokedState(lastConfig)) {
+      return;
+    }
+    if (seq === null) {
+      relayStatusSeq += 1;
     }
 
     lastRelaySnapshot = snapshot;
@@ -769,11 +1056,16 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
 
     const isLeader = snapshot.connected && snapshot.isAuthLeader;
     if (relayLeaderPanel) relayLeaderPanel.hidden = !isLeader;
-    if (!isLeader) {
+    if (isLeader) {
+      if (relayFeedback?.dataset.code === "auth_required" || relayFeedback?.dataset.code === "waiting") {
+        setRelayFeedback("");
+      }
+    } else {
       clearPairCodeDisplay();
       clearBatchTicketDisplay();
     }
     if (relayFollowerPanel) relayFollowerPanel.hidden = snapshot.connected === true;
+    syncRelayChrome(snapshot);
   }
 
   async function sendRelayMessage(message) {
@@ -788,9 +1080,10 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   }
 
   async function refreshRelayStatus() {
+    const seq = ++relayStatusSeq;
     const response = await sendRelayMessage({ type: "pl.relay.status" });
-    if (destroyed) return null;
-    renderRelayStatus(response);
+    if (destroyed || seq !== relayStatusSeq) return lastRelaySnapshot;
+    renderRelayStatus(response, { seq });
     return lastRelaySnapshot;
   }
 
@@ -1012,6 +1305,15 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     if (changes && Object.hasOwn(changes, FLOW_RELEASE_STORAGE_KEYS.revokedState)) {
       storedRevokedState = asRevokedState(changes[FLOW_RELEASE_STORAGE_KEYS.revokedState]?.newValue);
       applyDeviceLifecycle(lastConfig);
+      if (storedRevokedState) {
+        renderRelayStatus({
+          ...(lastRelaySnapshot || {}),
+          state: "revoked",
+          enabled: false,
+          connected: false,
+          lastError: clampText(storedRevokedState.reason, 160) || "device_revoked",
+        });
+      }
     }
     if (!changes || !Object.hasOwn(changes, RELAY_STATUS_STORAGE_KEY)) return;
     const prevConnected = lastRelaySnapshot?.connected === true;
@@ -1034,6 +1336,13 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       gatewayBase: String(message?.gatewayBase || lastConfig?.baseUrl || "").trim(),
     };
     applyDeviceLifecycle(lastConfig);
+    renderRelayStatus({
+      ...(lastRelaySnapshot || {}),
+      state: "revoked",
+      enabled: false,
+      connected: false,
+      lastError: clampText(storedRevokedState.reason, 160) || "device_revoked",
+    });
   };
   if (typeof runtimeEvents?.addListener === "function") {
     runtimeEvents.addListener(handleRuntimeMessage);
@@ -1046,16 +1355,30 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     relayEnabledInput.disabled = true;
     setRelayFeedback(nextEnabled ? "正在启用本机多浏览器中继…" : "正在关闭本机多浏览器中继…");
     try {
+      if (nextEnabled) await requestNativeMessagingAccess();
       const raw = await sendRelayMessage({ type: "pl.relay.setEnabled", enabled: nextEnabled });
       const unwrapped = unwrapRuntimeMessage(raw);
       if (!unwrapped || unwrapped.ok === false) {
         relayToggleInFlight = false;
         relayEnabledInput.checked = !nextEnabled;
-        setRelayFeedback(
-          unwrapped?.error || RELAY_ERROR_MESSAGES[unwrapped?.code] || "切换本机中继开关失败。",
-          "alert",
-          unwrapped?.code || "",
-        );
+        const isRevoked = unwrapped?.state === "revoked" || unwrapped?.code === "device_revoked";
+        if (isRevoked) {
+          const { ok: _ok, error: _error, value: _value, ...rest } = unwrapped || {};
+          renderRelayStatus({
+            ...rest,
+            state: "revoked",
+            enabled: false,
+            connected: false,
+            lastError: "device_revoked",
+          });
+        }
+        const rawCode = clampText(unwrapped?.code, 64);
+        const errCode = rawCode || (isRevoked ? "device_revoked" : "");
+        const errorText = clampText(unwrapped?.error, 200);
+        const message = isRevoked
+          ? (!rawCode ? RELAY_ERROR_MESSAGES.device_revoked : (errorText && errorText !== "device_revoked" ? errorText : RELAY_ERROR_MESSAGES.device_revoked))
+          : (errorText || RELAY_ERROR_MESSAGES[errCode] || "切换本机中继开关失败。");
+        setRelayFeedback(message, "alert", errCode);
         return;
       }
       if (!nextEnabled) {
@@ -1065,19 +1388,18 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       relayToggleInFlight = false;
       renderRelayStatus(unwrapped);
       await Promise.all([refreshRelayStatus(), refreshPoller()]);
-      if (lastRelaySnapshot?.state === "error") {
-        setRelayFeedback(formatRelayDetail(lastRelaySnapshot), "alert", lastRelaySnapshot.lastError);
-      } else if (nextEnabled) {
-        setRelayFeedback("已启用本机多浏览器中继。", "ok");
-      } else {
-        setRelayFeedback("已关闭本机多浏览器中继，恢复直连模式。");
-      }
+      paintRelayToggleResult(nextEnabled);
     } catch (error) {
       relayToggleInFlight = false;
       relayEnabledInput.checked = !nextEnabled;
       setRelayFeedback(error?.message || "切换本机中继开关失败。", "alert");
     } finally {
       relayToggleInFlight = false;
+      if (lastRelaySnapshot) {
+        relayEnabledInput.checked = lastRelaySnapshot.state === "revoked"
+          ? false
+          : lastRelaySnapshot.enabled === true;
+      }
       relayEnabledInput.disabled = false;
     }
   });
@@ -1176,13 +1498,19 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
   });
 
   async function submitRelayPair() {
-    if (!relayPairButton || relayPairButton.disabled) return;
+    if (!relayPairButton || relayPairButton.disabled || relayPairInFlight) return;
     const input = clampText(relayPairInput?.value, 128);
     if (!input) {
       setRelayFeedback("请先输入主认证浏览器生成的 8 位配对码。", "alert", "invalid_pair_input");
       relayPairInput?.focus?.();
       return;
     }
+    if (!RELAY_PAIR_CODE_RE.test(input) && !RELAY_PAIR_TICKET_RE.test(input)) {
+      setRelayFeedback("配对码格式不正确。请粘贴主浏览器生成的 8 位配对码（区分大小写）或 43 位批量票据。", "alert", "invalid_pair_input");
+      relayPairInput?.focus?.();
+      return;
+    }
+    relayPairInFlight = true;
     relayPairButton.disabled = true;
     if (relayPairInput) relayPairInput.disabled = true;
     setRelayFeedback("正在零登录接入本机中继…");
@@ -1215,8 +1543,10 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
     } catch (error) {
       setRelayFeedback(error?.message || "接入本机中继失败。", "alert");
     } finally {
-      relayPairButton.disabled = false;
-      if (relayPairInput) relayPairInput.disabled = false;
+      relayPairInFlight = false;
+      const revoked = lastRelaySnapshot?.state === "revoked";
+      if (relayPairButton) relayPairButton.disabled = revoked;
+      if (relayPairInput) relayPairInput.disabled = revoked;
     }
   }
 
@@ -1228,6 +1558,90 @@ export function bindFlowReleasePanel(root, { flowRelease, onCatalogRefresh, flow
       event.preventDefault();
       void submitRelayPair();
     }
+  });
+
+  installGuideSummary?.addEventListener("click", (event) => {
+    if (event?.defaultPrevented) return;
+    if (installGuide.open) {
+      const currentKey = installGuideFailureKey(lastRelaySnapshot) || installGuideAutoKey;
+      if (currentKey) installGuideAutoKey = currentKey;
+      installGuideUserCollapsed = true;
+      return;
+    }
+    installGuideUserCollapsed = false;
+  });
+
+  installGuide?.addEventListener("toggle", () => {
+    if (installGuideSyncing) return;
+    if (!installGuide.open) {
+      const currentKey = installGuideFailureKey(lastRelaySnapshot) || installGuideAutoKey;
+      if (currentKey) {
+        installGuideAutoKey = currentKey;
+        installGuideUserCollapsed = true;
+      }
+      return;
+    }
+    installGuideUserCollapsed = false;
+  });
+
+  grantNativeButton?.addEventListener("click", () => {
+    void runRelayButton(grantNativeButton, async () => {
+      setRelayFeedback("正在请求 nativeMessaging 权限并启动本机中继…");
+      try {
+        await requestNativeMessagingAccess();
+        const raw = await sendRelayMessage({
+          type: "pl.relay.connect",
+          forceBootstrap: !lastRelaySnapshot?.hasBrowserToken,
+          forceReconnect: true,
+        });
+        const snap = await refreshRelayStatus();
+        if (!destroyed) paintRelayConnectResult(raw, snap, { isGrant: true });
+      } catch (error) {
+        if (!destroyed) {
+          setRelayFeedback(clampText(error?.message, 200) || "授权并启动本机中继失败，请稍后重试。", "alert", "runtime_error");
+        }
+      }
+    });
+  });
+
+  retryConnectButton?.addEventListener("click", () => {
+    void runRelayButton(retryConnectButton, async () => {
+      setRelayFeedback("正在重新检测本机中继…");
+      try {
+        const raw = await sendRelayMessage({ type: "pl.relay.connect", forceReconnect: true });
+        const snap = await refreshRelayStatus();
+        if (!destroyed) paintRelayConnectResult(raw, snap, { isGrant: false });
+      } catch (error) {
+        if (!destroyed) {
+          setRelayFeedback(clampText(error?.message, 200) || "重新检测本机中继失败，请稍后重试。", "alert", "runtime_error");
+        }
+      }
+    });
+  });
+
+  refreshAuthButton?.addEventListener("click", () => {
+    void runRelayButton(refreshAuthButton, async () => {
+      setRelayFeedback("正在刷新登录身份…");
+      try {
+        const raw = await sendRelayMessage({ type: "pl.relay.refreshAuth" });
+        const snap = await refreshRelayStatus();
+        if (!destroyed) paintRelayRefreshAuthResult(raw, snap);
+      } catch (error) {
+        if (!destroyed) {
+          setRelayFeedback(clampText(error?.message, 200) || "刷新登录身份失败，请稍后重试。", "alert", "runtime_error");
+        }
+      }
+    });
+  });
+
+  copyInstallCmdButton?.addEventListener("click", async () => {
+    const command = currentInstallCommand();
+    text(installCmdNode, command);
+    const copied = await copyToClipboard(command);
+    setRelayFeedback(
+      copied ? "已复制本机中继安装命令。" : "复制失败，请手动选中安装命令复制。",
+      copied ? "ok" : "alert",
+    );
   });
 
   button?.addEventListener("click", async () => {

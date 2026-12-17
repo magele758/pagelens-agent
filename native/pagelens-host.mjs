@@ -51,8 +51,16 @@ export const MAX_TIMEOUT_MS = 300_000;
 export const MAX_OUTPUT = 200_000;
 export const MAX_COMMAND = 32_000;
 
+function safeRealpath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 const isMain =
-  Boolean(process.argv[1]) && fileURLToPath(import.meta.url) === path.resolve(process.argv[1]);
+  Boolean(process.argv[1]) && safeRealpath(fileURLToPath(import.meta.url)) === safeRealpath(process.argv[1]);
 
 export function encodeMessage(obj) {
   const body = Buffer.from(JSON.stringify(obj), "utf8");
@@ -759,8 +767,9 @@ function spawnRelayDaemon(opts) {
   const execPath = opts.execPath || process.execPath;
   const relayDaemonPath = opts.relayDaemonPath
     || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "relay-daemon.mjs");
-  const child = spawnImpl(execPath, [relayDaemonPath], { detached: true, stdio: "ignore" });
-  child.unref();
+  const child = spawnImpl(execPath, [relayDaemonPath, "--private-dir", relayPrivateDir(opts)], { detached: true, stdio: "ignore" });
+  if (typeof child?.on === "function") child.on("error", () => {});
+  if (typeof child?.unref === "function") child.unref();
 }
 
 export async function bootstrapRelay(req, opts = {}) {

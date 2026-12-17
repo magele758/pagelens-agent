@@ -392,6 +392,30 @@ try {
 
   const wrapper = hostWrapperSource({ nodePath: "/usr/bin/node", hostPath: "/opt/pagelens-host.mjs", pathEnv: "/usr/bin" });
   assert.match(wrapper, /exec "\/usr\/bin\/node" "\/opt\/pagelens-host\.mjs" "\$@"\n$/);
+  assert.equal(wrapper, '#!/bin/sh\nexport PATH="/usr/bin"\nexec "/usr/bin/node" "/opt/pagelens-host.mjs" "$@"\n');
+  const escapedWrapper = hostWrapperSource({
+    nodePath: "/usr/bin/node",
+    hostPath: '/opt/pa$`g\\host.mjs',
+    pathEnv: '/usr/bin/$`bin',
+  });
+  assert.equal(escapedWrapper, '#!/bin/sh\nexport PATH="/usr/bin/\\$\\`bin"\nexec "/usr/bin/node" "/opt/pa\\$\\`g\\\\host.mjs" "$@"\n');
+
+  const shellValue = '/usr/bin/with $HOME `echo unsafe` "quoted" \\slash\nline\rreturn';
+  const roundTripWrapper = hostWrapperSource({
+    nodePath: "/bin/sh",
+    hostPath: "-c",
+    pathEnv: shellValue,
+  });
+  const roundTripResult = await new Promise((resolve, reject) => {
+    const child = spawn("/bin/sh", ["-c", roundTripWrapper, "wrapper", 'printf "%s" "$PATH"']);
+    const chunks = [];
+    child.stdout.on("data", (chunk) => chunks.push(chunk));
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, output: Buffer.concat(chunks) }));
+  });
+  assert.equal(roundTripResult.code, 0);
+  assert.deepEqual(roundTripResult.output, Buffer.from(shellValue));
+  assert.throws(() => hostWrapperSource({ nodePath: "/bin/true", hostPath: "\0", pathEnv: "/usr/bin" }), /NUL/);
   const macDirs = browserUserDataDirs({ platform: "darwin", home: "/Users/u" });
   for (const suffix of ["Microsoft Edge", "BraveSoftware/Brave-Browser", "Arc/User Data", "com.operasoftware.Opera", "Vivaldi"]) {
     assert.ok(macDirs.some((dir) => dir.endsWith(suffix)), suffix);

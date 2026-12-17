@@ -1,8 +1,10 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 import {
   DEFAULT_TIMEOUT_MS,
   HOST_NAME,
@@ -16,6 +18,10 @@ import {
   safeJoinRoot,
   tryReadMessage,
 } from "./pagelens-host.mjs";
+import {
+  ensureSecurePrivateDirAndStderrLog,
+  launchAgent,
+} from "./install-relay-daemon.mjs";
 
 function assert(cond, msg) {
   if (!cond) throw new Error(msg);
@@ -172,6 +178,193 @@ assert(parseCallerExtensionId(["node", "host.mjs", `chrome-extension://${callerI
 assert(parseCallerExtensionId(["node", "host.mjs", `chrome-extension://${callerId}`]) === callerId, "caller origin without slash");
 assert(parseCallerExtensionId(["node", "host.mjs", "chrome-extension://not-an-id/"]) === "", "reject non a-p origin");
 
+const relayDaemonTests = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-relay-daemon-tests-"));
+try {
+  const secureDir = path.join(relayDaemonTests, "created-private");
+  ensureSecurePrivateDirAndStderrLog(secureDir);
+  assert((fs.statSync(secureDir).mode & 0o777) === 0o700, "private dir mode");
+  const stderrLog = path.join(secureDir, "relay-daemon.stderr.log");
+  assert((fs.statSync(stderrLog).mode & 0o777) === 0o600, "stderr log mode");
+
+  const groupWritable = path.join(relayDaemonTests, "group-writable");
+  fs.mkdirSync(groupWritable, { mode: 0o750 });
+  fs.chmodSync(groupWritable, 0o750);
+  let groupRejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(groupWritable);
+  } catch (error) {
+    groupRejected = /permissions/.test(error.message);
+  }
+  assert(groupRejected, "group-writable private dir rejected");
+
+  const worldWritable = path.join(relayDaemonTests, "world-writable");
+  fs.mkdirSync(worldWritable, { mode: 0o702 });
+  fs.chmodSync(worldWritable, 0o702);
+  let worldRejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(worldWritable);
+  } catch (error) {
+    worldRejected = /permissions/.test(error.message);
+  }
+  assert(worldRejected, "world-writable private dir rejected");
+
+  const symlinkTarget = path.join(relayDaemonTests, "symlink-target");
+  const symlinkDir = path.join(relayDaemonTests, "symlink-private");
+  fs.mkdirSync(symlinkTarget, { mode: 0o700 });
+  fs.symlinkSync(symlinkTarget, symlinkDir, "dir");
+  let symlinkRejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(symlinkDir);
+  } catch (error) {
+    symlinkRejected = /real directory/.test(error.message);
+  }
+  assert(symlinkRejected, "symlink private dir rejected");
+
+  const lazyPrivateDir = path.join(relayDaemonTests, "lazy-private");
+  launchAgent([process.execPath, "relay-daemon.mjs"], {
+    privateDir: lazyPrivateDir,
+    serviceCommandFn: () => true,
+  });
+  assert(!fs.existsSync(lazyPrivateDir), "launchAgent construction does not create private dir");
+
+  const statusPrivateDir = path.join(relayDaemonTests, "status-private");
+  const relayInstaller = fileURLToPath(new URL("./install-relay-daemon.mjs", import.meta.url));
+  const status = spawnSync(process.execPath, [relayInstaller, "status", "--private-dir", statusPrivateDir], {
+    encoding: "utf8",
+  });
+  assert(status.status === 0 && /stopped/.test(status.stdout), "status without private dir");
+  assert(!fs.existsSync(statusPrivateDir), "status does not create private dir");
+
+  const mode500PrivateDir = path.join(relayDaemonTests, "mode-500-private");
+  fs.mkdirSync(mode500PrivateDir, { mode: 0o500 });
+  fs.chmodSync(mode500PrivateDir, 0o500);
+  let mode500Rejected = false;
+  try {
+    ensureSecurePrivateDirAndStderrLog(mode500PrivateDir);
+  } catch (error) {
+    mode500Rejected = /permissions must be 0700/.test(error.message);
+  }
+  assert(mode500Rejected, "rejects private directory mode 0500");
+
+  if (process.platform !== "win32") {
+    const mode1700PrivateDir = path.join(relayDaemonTests, "mode-1700-private");
+    fs.mkdirSync(mode1700PrivateDir, { mode: 0o700 });
+    fs.chmodSync(mode1700PrivateDir, 0o1700);
+    let mode1700Rejected = false;
+    try {
+      ensureSecurePrivateDirAndStderrLog(mode1700PrivateDir);
+    } catch (error) {
+      mode1700Rejected = /permissions must be 0700/.test(error.message);
+    }
+    assert(mode1700Rejected, "rejects private directory with sticky bit mode 01700");
+  }
+
+  if (process.platform !== "win32") {
+    const fifoPrivateDir = path.join(relayDaemonTests, "fifo-private");
+    fs.mkdirSync(fifoPrivateDir, { mode: 0o700 });
+    fs.chmodSync(fifoPrivateDir, 0o700);
+    const fifoLog = path.join(fifoPrivateDir, "relay-daemon.stderr.log");
+    const mkfifo = spawnSync("mkfifo", [fifoLog], { encoding: "utf8" });
+    assert(mkfifo.status === 0, `mkfifo: ${mkfifo.stderr}`);
+    const fifoStarted = performance.now();
+    let fifoRejected = false;
+    try {
+      ensureSecurePrivateDirAndStderrLog(fifoPrivateDir);
+    } catch (error) {
+      fifoRejected = error.code === "ENXIO" || /ENXIO/.test(error.message);
+    }
+    assert(fifoRejected, "FIFO stderr log rejected");
+    assert(performance.now() - fifoStarted < 1000, "FIFO stderr open fails fast");
+  }
+
+  const stopCalls = [];
+  let mockedNow = 5000;
+  const service = launchAgent([process.execPath, "relay-daemon.mjs"], {
+    privateDir: lazyPrivateDir,
+    serviceCommandFn(program, args, required, timeoutMs) {
+      stopCalls.push({ program, args, required, timeoutMs });
+      if (args[0] === "print") mockedNow += 250;
+      if (args[0] === "bootout") mockedNow += 2100;
+      return true;
+    },
+  });
+  const performanceNowDescriptor = Object.getOwnPropertyDescriptor(performance, "now");
+  const originalPerformanceNow = performance.now;
+  Object.defineProperty(performance, "now", {
+    configurable: true,
+    value: () => mockedNow,
+  });
+  try {
+    let timedOut = false;
+    try {
+      service.stop();
+    } catch (error) {
+      timedOut = /Timed out waiting/.test(error.message);
+    }
+    assert(timedOut, "stop times out when bootout exceeds deadline");
+    const bootout = stopCalls.find((call) => call.args[0] === "bootout");
+    assert(bootout, "stop boots out launch agent");
+    assert(bootout.timeoutMs === 1750, "bootout receives remaining deadline timeout: " + bootout.timeoutMs);
+
+    // Sub-100ms remaining budget must NOT be inflated to 100ms for either bootout or post-bootout print.
+    const tightCalls = [];
+    mockedNow = 10000;
+    const tightService = launchAgent([process.execPath, "relay-daemon.mjs"], {
+      privateDir: lazyPrivateDir,
+      serviceCommandFn(program, args, required, timeoutMs) {
+        tightCalls.push({ args, timeoutMs });
+        if (tightCalls.length === 1) {
+          mockedNow += 1960; // leaves 40ms for bootout
+          return true;
+        }
+        if (tightCalls.length === 2) {
+          mockedNow += 25; // leaves 15ms for post-bootout print
+          return true;
+        }
+        mockedNow += timeoutMs;
+        return true;
+      },
+    });
+    let tightTimedOut = false;
+    try {
+      tightService.stop();
+    } catch (error) {
+      tightTimedOut = /Timed out waiting/.test(error.message);
+    }
+    assert(tightTimedOut, "stop enforces strict sub-100ms remaining deadline");
+    const tightBootout = tightCalls.find((call) => call.args[0] === "bootout");
+    const postPrint = tightCalls[2];
+    assert(tightBootout && tightBootout.timeoutMs === 40, "bootout caps timeout to exact 40ms remaining: " + tightBootout?.timeoutMs);
+    assert(postPrint && postPrint.args[0] === "print" && postPrint.timeoutMs === 15, "post-bootout print caps timeout to exact 15ms remaining: " + postPrint?.timeoutMs);
+
+    // Sub-1ms fractional remaining budget must fail immediately without rounding up to 1ms.
+    const fracCalls = [];
+    mockedNow = 20000;
+    const fracService = launchAgent([process.execPath, "relay-daemon.mjs"], {
+      privateDir: lazyPrivateDir,
+      serviceCommandFn(program, args, required, timeoutMs) {
+        fracCalls.push({ args, timeoutMs });
+        mockedNow += 1999.75; // leaves 0.25ms
+        return true;
+      },
+    });
+    let fracTimedOut = false;
+    try {
+      fracService.stop();
+    } catch (error) {
+      fracTimedOut = /Timed out waiting/.test(error.message);
+    }
+    assert(fracTimedOut, "stop rejects fractional sub-1ms remaining budget without calling bootout");
+    assert(fracCalls.length === 1, "bootout must not run when less than 1ms remains");
+  } finally {
+    if (performanceNowDescriptor) Object.defineProperty(performance, "now", performanceNowDescriptor);
+    else delete performance.now;
+    assert(performance.now === originalPerformanceNow, "restore monotonic clock");
+  }
+} finally {
+  fs.rmSync(relayDaemonTests, { recursive: true, force: true });
+}
+
 const relayHome = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-relay-"));
 try {
   const spoofed = await handleRequest({ op: "relay.bootstrap", extensionId: callerId });
@@ -205,9 +398,13 @@ try {
       spawnImpl(exe, args, opts) {
         spawns += 1;
         assert(exe === process.execPath, "spawn uses process.execPath");
-        assert(Array.isArray(args) && args.length === 1 && args[0].endsWith(daemonPathSuffix), "spawn daemon path");
+        assert(Array.isArray(args) && args.length === 3 && args[0].endsWith(daemonPathSuffix), "spawn daemon path and private-dir args");
+        assert(args[1] === "--private-dir" && args[2] === relayHome, "spawn passes private dir");
         assert(opts?.detached === true && opts.stdio === "ignore", "detached stdio ignore");
-        return { unref() { unrefed = true; } };
+        const emitter = new EventEmitter();
+        emitter.unref = () => { unrefed = true; };
+        process.nextTick(() => emitter.emit("error", Object.assign(new Error("spawn failed"), { code: "ENOENT" })));
+        return emitter;
       },
       async requestControl(action, body, ctx) {
         assert(action === "bootstrap", action);

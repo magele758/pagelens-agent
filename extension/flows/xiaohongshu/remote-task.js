@@ -1,7 +1,7 @@
 import { runXhsCollectAutomation } from "./automation.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
 import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
-import { runXhsLeadDiscovery, suggestXhsKeywords } from "./runtime.js";
+import { runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
 import { cleanBotKeywords, loadXhsBotSettings } from "./bot-settings.js";
 import { BOT_MODEL_ERROR_CODES, createXhsBotCompletion } from "./bot-model.js";
 import { uploadXhsLeadsToCrm } from "./crm-upload.js";
@@ -60,6 +60,9 @@ const REMOTE_TASK_SAFE_MESSAGES = {
   missing_permission: "请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。",
   xhs_target_required: "请提供获客目标、客户画像和搜索关键词，或先在插件保存 Bot 采集配置。",
   xhs_tab_changed: "小红书任务标签页已跳转，已停止采集。",
+  xhs_page_timeout: "小红书页面加载超时，请稍后重试。",
+  gateway_not_ready: "工作流网关未连接或未授权，请先在插件设置中连接网关。",
+  industry_mismatch: "工作流网关的行业与当前账号不一致，请先在插件设置中核对行业。",
   xhs_collection_failed: "小红书采集失败。",
   remote_denied: "远程规则未允许本次采集。",
   verify_fail: "远程规则校验失败，已停止采集。",
@@ -193,10 +196,15 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
   const tabs = opts.tabs ?? globalThis.chrome?.tabs;
   const permissions = opts.permissions ?? globalThis.chrome?.permissions;
   let createdId;
-  async function assertTaskTab(id) {
+  async function assertTaskTab(id, { allowTransitionalBlank = false } = {}) {
     const tab = await tabs.get(id);
     signal?.throwIfAborted();
-    if (id !== createdId || !isXiaohongshuUrl(tab?.url) || (tab.pendingUrl && !isXiaohongshuUrl(tab.pendingUrl))) {
+    const pendingOk = !tab?.pendingUrl || isXiaohongshuUrl(tab.pendingUrl);
+    const onHost = isXiaohongshuUrl(tab?.url);
+    const transitionalBlank = allowTransitionalBlank === true
+      && (tab?.url === "" || tab?.url === "about:blank")
+      && isXiaohongshuUrl(tab?.pendingUrl);
+    if (id !== createdId || !pendingOk || (!onHost && !transitionalBlank)) {
       throw remoteTaskError("小红书任务标签页已跳转，已停止采集。", "xhs_tab_changed");
     }
   }
@@ -226,6 +234,9 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       autoTagKeywords: true,
       useModel: plan.useModel,
       autoUploadCrm: plan.autoUploadCrm,
+      pacing: typeof params.pacing === "string" && Object.hasOwn(XHS_PACING_PROFILES, params.pacing)
+        ? params.pacing
+        : "fast",
     };
     const result = await runXhsCollectAutomation(job, {
       signal,
@@ -242,7 +253,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
         },
         get: id => tabs.get(id),
         async update(id, options) {
-          await assertTaskTab(id);
+          await assertTaskTab(id, { allowTransitionalBlank: true });
           return tabs.update(id, options);
         },
       },

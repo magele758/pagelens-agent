@@ -185,6 +185,8 @@ async function readBody(response) {
   }
 }
 
+const RECOGNIZED_FINISH_REASONS = new Set(["stop", "end_turn", "length", "max_tokens", "tool_calls", "function_call"]);
+
 function isLengthFinish(reason) {
   return reason === "length" || reason === "max_tokens";
 }
@@ -283,7 +285,12 @@ function absorbSsePayload(json, state, authError) {
   if (!isLengthFinish(finish) && envelopes.some(isGenericFailure)) {
     throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
   }
-  if (finish) state.finish = finish;
+  // length/max_tokens stay sticky so a later "stop" chunk cannot hide truncation.
+  // Unknown strings and non-strings are not a completion signal at EOF.
+  const normalizedFinish = typeof finish === "string" ? finish.trim().toLowerCase() : "";
+  if (RECOGNIZED_FINISH_REASONS.has(normalizedFinish) && !isLengthFinish(state.finish)) {
+    state.finish = normalizedFinish;
+  }
   // Never fall back to reasoning_content / thinking. Empty delta content stays empty.
   state.text += normalizeContent(choice?.delta?.content ?? choice?.message?.content);
 }
@@ -339,6 +346,8 @@ async function readEventStream(response, signal, authError) {
   let lineBuffer = "";
   let skipLeadingLf = false;
   let eventDataLines = [];
+  let eventOtherLines = 0;
+  let sawDone = false;
   const state = { text: "", finish: undefined };
   const onAbort = () => {
     reader.cancel().catch(() => {});
@@ -349,6 +358,7 @@ async function readEventStream(response, signal, authError) {
   const outcome = () => ({ text: state.text, finish: state.finish });
   const handleLine = (line) => {
     if (line === "") {
+      eventOtherLines = 0;
       if (eventDataLines.length === 0) return false;
       const kind = dispatchSseEvent(eventDataLines, state, authError);
       eventDataLines = [];
@@ -363,6 +373,7 @@ async function readEventStream(response, signal, authError) {
       if (value.startsWith(" ")) value = value.slice(1);
     }
     if (field === "data") eventDataLines.push(value);
+    else eventOtherLines += 1;
     return false;
   };
   const appendChunk = (chunkText) => {
@@ -378,15 +389,49 @@ async function readEventStream(response, signal, authError) {
     const taken = takeCompleteSseLines(lineBuffer);
     lineBuffer = taken.rest;
     if (taken.trailingCr) skipLeadingLf = true;
-    for (const line of taken.lines) {
-      if (handleLine(line)) return true;
+    for (let index = 0; index < taken.lines.length; index += 1) {
+      if (!handleLine(taken.lines[index])) continue;
+      sawDone = true;
+      // [DONE] ends the stream only when nothing meaningful is already buffered after it.
+      // Ignorable padding (`data: [DONE]\n\n`, `data: [DONE]\r\r`, comments) still returns now.
+      const pending = taken.lines.slice(index + 1);
+      if (pending.some(line => !isIgnorableSseTrailing(line)) || !isIgnorableSseTrailing(lineBuffer)) {
+        throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+      }
+      return true;
     }
     return false;
   };
+  // A framed [DONE] may still have an incomplete UTF-8 sequence buffered in the decoder.
+  // Flush it before accepting the end. A clean stream flushes to "" and still returns immediately.
+  const acceptFramedDone = () => {
+    if (!consumeAvailable()) return false;
+    const danglingUtf8 = decoder.decode();
+    if (danglingUtf8) {
+      throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+    }
+    return true;
+  };
   const rejectUnterminated = () => {
+    // Called only on clean EOF. Abort and timeout leave this function via signal.throwIfAborted().
+    // ai-agent-node forwards upstream bytes verbatim and may omit the blank line after `data: [DONE]`.
+    // Accept that sentinel only when earlier blank-line-terminated events already delivered content
+    // and the same unframed event has no non-data junk lines.
+    const delivered = state.text.trim().length > 0;
+    const trailingDone = delivered && eventOtherLines === 0 && (
+      (eventDataLines.length === 1
+        && eventDataLines[0] === "[DONE]"
+        && isIgnorableSseTrailing(lineBuffer))
+      || (eventDataLines.length === 0 && /^data: ?\[DONE\]$/.test(lineBuffer))
+    );
+    if (trailingDone) return;
     if (isIgnorableSseTrailing(lineBuffer)) lineBuffer = "";
-    // WHATWG: no event, including `data: [DONE]`, is complete without a blank line.
+    // Truncated JSON, a partial `[DONE]`, or `[DONE]` before any content stays incomplete.
     if (eventDataLines.length > 0 || lineBuffer.trim().length > 0) {
+      throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
+    }
+    // Content with neither [DONE] nor finish_reason is not a completed stream.
+    if (!sawDone && !trailingDone && !state.finish) {
       throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
     }
   };
@@ -400,11 +445,11 @@ async function readEventStream(response, signal, authError) {
       if (value) appendChunk(decoder.decode(value, { stream: true }));
       if (done) {
         appendChunk(decoder.decode());
-        if (consumeAvailable()) return outcome();
+        if (acceptFramedDone()) return outcome();
         rejectUnterminated();
         return outcome();
       }
-      if (consumeAvailable()) return outcome();
+      if (acceptFramedDone()) return outcome();
     }
   } finally {
     signal?.removeEventListener("abort", onAbort);
@@ -611,6 +656,12 @@ export function createXhsGatewayDefaultCompletion(options = {}, { fetchImpl = gl
   });
 }
 
+function preconditionError(message, code) {
+  const error = new Error(message);
+  error.code = code;
+  return error;
+}
+
 // The caller supplies the verified gateway for this task. Neither the dispatch
 // parameters nor the user's preferred chat provider can redirect analysis.
 export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch, timeoutMs } = {}) {
@@ -619,17 +670,17 @@ export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch, t
   try {
     gateway = new URL(base);
   } catch {
-    throw new Error("请先连接并授权工作流网关。");
+    throw preconditionError("请先连接并授权工作流网关。", "gateway_not_ready");
   }
   if (status?.enabled === false || status?.hasHostPermission === false ||
       !isSafeGatewayUrl(gateway, base)) {
-    throw new Error("请先连接并授权工作流网关。");
+    throw preconditionError("请先连接并授权工作流网关。", "gateway_not_ready");
   }
   const endpoint = `${base}${MODEL_COMPLETIONS_PATH}`;
   const industry = industryHeaders(status.industryCode);
   const edition = status.identity?.edition ?? status.identity?.clientType;
   if (edition && (status.industryCode || String(edition).startsWith("0-")) && edition !== `0-${status.industryCode}`) {
-    throw new Error("工作流网关的行业与当前账号不一致。");
+    throw preconditionError("工作流网关的行业与当前账号不一致。", "industry_mismatch");
   }
   return createGatewayCompletion({
     endpoint,

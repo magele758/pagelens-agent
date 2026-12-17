@@ -13,6 +13,7 @@ import { loadXhsBotSettings, saveXhsBotSettings } from "../bot-settings.js";
 import { MAX_CRM_IMPORT_BATCH } from "../crm-upload.js";
 import { resolveXhsBotJob, runXhsRemoteTask } from "../remote-task.js";
 import { loadLastXhsReport } from "../runtime.js";
+import { buildSearchUrl, openXhsWorkflowTab } from "../routes.js";
 
 const status = {
   baseUrl: "https://test.example/node", deviceId: "desktop", enabled: true, industryCode: "6",
@@ -1631,4 +1632,246 @@ test("partial model_timeout with >200 AI-qualified leads preserves partial timeo
     ...crmLeadIds,
   ];
   assertNoSentinelsInReceipt(result, leakChecks);
+});
+
+test("openXhsWorkflowTab attaches closed tab codes without changing the existing messages", async () => {
+  const explore = "https://www.xiaohongshu.com/explore";
+  const tabsFor = (current) => ({
+    async create() { return { id: 3, active: true, url: explore, status: "loading" }; },
+    async get() { return current; },
+  });
+  await assert.rejects(
+    openXhsWorkflowTab({ href: explore, timeoutMs: 0, tabs: tabsFor({ id: 3, active: true, status: "loading", url: explore }) }),
+    error => error.code === "xhs_page_timeout" && error.message === "小红书页面加载超时，请检查登录状态或页面访问权限后重试。",
+  );
+  await assert.rejects(
+    openXhsWorkflowTab({ href: explore, timeoutMs: 0, tabs: tabsFor(null) }),
+    error => error.code === "xhs_tab_changed" && error.message === "小红书标签已关闭或切换，请重试。",
+  );
+  await assert.rejects(
+    openXhsWorkflowTab({
+      href: explore,
+      timeoutMs: 0,
+      tabs: tabsFor({ id: 3, active: false, status: "complete", url: explore }),
+    }),
+    error => error.code === "xhs_tab_changed" && error.message === "小红书标签已关闭或切换，请重试。",
+  );
+  await assert.rejects(
+    openXhsWorkflowTab({
+      href: explore,
+      timeoutMs: 0,
+      tabs: tabsFor({ id: 3, active: true, status: "complete", url: "https://example.com/away" }),
+    }),
+    error => error.code === "xhs_tab_changed" && error.message === "小红书页面已跳转，请检查登录状态或页面访问权限后重试。",
+  );
+});
+
+test("Bot completion attaches gateway precondition codes outside BOT_MODEL_ERROR_CODES", () => {
+  assert.equal(Object.values(BOT_MODEL_ERROR_CODES).includes("gateway_not_ready"), false);
+  assert.equal(Object.values(BOT_MODEL_ERROR_CODES).includes("industry_mismatch"), false);
+  for (const changes of [{ baseUrl: "not a url" }, { enabled: false }, { hasHostPermission: false }]) {
+    assert.throws(() => createXhsBotCompletion({ ...status, ...changes }), error => {
+      assert.equal(error.code, "gateway_not_ready");
+      assert.equal(error.message, "请先连接并授权工作流网关。");
+      return true;
+    });
+  }
+  assert.throws(() => createXhsBotCompletion({ ...status, identity: { edition: "0-8" } }), error => {
+    assert.equal(error.code, "industry_mismatch");
+    assert.equal(error.message, "工作流网关的行业与当前账号不一致。");
+    return true;
+  });
+});
+
+test("foreign closed codes keep fixed zero-PII messages", async t => {
+  installBotHarness(t);
+  const cases = [
+    ["xhs_page_timeout", "小红书页面加载超时，请稍后重试。"],
+    ["gateway_not_ready", "工作流网关未连接或未授权，请先在插件设置中连接网关。"],
+    ["industry_mismatch", "工作流网关的行业与当前账号不一致，请先在插件设置中核对行业。"],
+  ];
+  for (const [code, message] of cases) {
+    const secret = `LEAK ${code} https://evil.example/user/profile/abc sk-secret-token`;
+    await assert.rejects(
+      runXhsRemoteTask({ keywords: ["词"], useModel: false, maxNotes: 0, maxScrollRounds: 0 }, {
+        flowReleaseStatus: status,
+        storage: new Map(),
+        permissions: { contains: async () => true },
+        tabs: {
+          async create() { throw Object.assign(new Error(secret), { code }); },
+          async get() { return null; },
+          async remove() {},
+        },
+        scripting: { async executeScript() { return []; } },
+      }),
+      error => {
+        const serialized = JSON.stringify(error);
+        assert.equal(error.code, code);
+        assert.equal(error.message, message);
+        assert.equal(serialized.includes("LEAK"), false);
+        assert.equal(serialized.includes("evil.example"), false);
+        assert.equal(serialized.includes("sk-secret"), false);
+        return true;
+      },
+    );
+  }
+});
+
+test("Bot tasks default to fast pacing and honor an explicit profile", async t => {
+  installBotHarness(t);
+  async function collect(pacing) {
+    const storage = new Map();
+    const keyword = "节奏词";
+    let tab;
+    await runXhsRemoteTask({
+      keywords: [keyword],
+      marketingGoal: "找买家",
+      useModel: false,
+      maxNotes: 0,
+      maxScrollRounds: 0,
+      ...(pacing === undefined ? {} : { pacing }),
+    }, {
+      flowReleaseStatus: status,
+      storage,
+      permissions: { contains: async () => true },
+      tabs: {
+        async create(options) {
+          tab = { ...options, id: 81, active: true, status: "complete" };
+          return tab;
+        },
+        async get() { return tab; },
+        async update(id, options) {
+          tab = { ...tab, ...options, id, status: "complete" };
+          return tab;
+        },
+        async remove() {},
+      },
+      scripting: {
+        async executeScript() {
+          return [{ result: { notes: [], loggedIn: true, url: tab?.url, urlMatches: true, searchSubmitted: true } }];
+        },
+      },
+    });
+    return loadLastXhsReport(storage);
+  }
+  assert.equal((await collect()).pacing, "fast");
+  assert.equal((await collect("relaxed")).pacing, "relaxed");
+  assert.equal((await collect("nope")).pacing, "fast");
+});
+
+test("transitional blank tabs are allowed on update and rejected by executeScript or an off-host pendingUrl", async t => {
+  installBotHarness(t);
+  const explore = "https://www.xiaohongshu.com/explore";
+  for (const blankUrl of ["about:blank", ""]) {
+    let gets = 0;
+    await assert.rejects(
+      runXhsRemoteTask({ keywords: ["词"], useModel: false, maxNotes: 0, maxScrollRounds: 0 }, {
+        flowReleaseStatus: status,
+        storage: new Map(),
+        permissions: { contains: async () => true },
+        tabs: {
+          async create() { return { id: 91, active: true, status: "complete", url: explore }; },
+          async get() {
+            gets += 1;
+            if (gets === 1) return { id: 91, active: true, status: "complete", url: explore };
+            return { id: 91, active: true, status: "complete", url: blankUrl, pendingUrl: explore };
+          },
+          async update() { throw new Error("update should not run"); },
+          async remove() {},
+        },
+        scripting: { async executeScript() { throw new Error("script should not run on a blank tab"); } },
+      }),
+      error => error.code === "xhs_tab_changed" && error.message === "小红书任务标签页已跳转，已停止采集。",
+    );
+  }
+
+  const first = buildSearchUrl("词一");
+  const second = buildSearchUrl("词二");
+  let phase = "ready";
+  const updates = [];
+  let tab = null;
+  await runXhsRemoteTask({
+    keywords: ["词一", "词二"],
+    marketingGoal: "找买家",
+    useModel: false,
+    maxNotes: 0,
+    maxScrollRounds: 0,
+  }, {
+    flowReleaseStatus: status,
+    storage: new Map(),
+    permissions: { contains: async () => true },
+    tabs: {
+      async create(options) {
+        tab = { ...options, id: 92, active: true, status: "complete" };
+        return tab;
+      },
+      async get() {
+        if (phase === "transitional") {
+          return { id: 92, active: true, status: "loading", url: "about:blank", pendingUrl: second };
+        }
+        return tab;
+      },
+      async update(id, options) {
+        updates.push({ phase, url: options.url });
+        phase = "ready";
+        tab = { ...tab, ...options, id, status: "complete" };
+        return tab;
+      },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "submit-search" && arg.keyword === "词二") {
+          phase = "transitional";
+          return [{ result: { searchSubmitted: false, url: first, urlMatches: false } }];
+        }
+        return [{ result: { notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true, searchSubmitted: true } }];
+      },
+    },
+  });
+  assert.equal(updates.length, 1);
+  assert.equal(updates[0].phase, "transitional");
+  assert.equal(updates[0].url, second);
+
+  phase = "ready";
+  tab = null;
+  await assert.rejects(
+    runXhsRemoteTask({
+      keywords: ["词一", "词二"],
+      marketingGoal: "找买家",
+      useModel: false,
+      maxNotes: 0,
+      maxScrollRounds: 0,
+    }, {
+      flowReleaseStatus: status,
+      storage: new Map(),
+      permissions: { contains: async () => true },
+      tabs: {
+        async create(options) {
+          tab = { ...options, id: 93, active: true, status: "complete" };
+          return tab;
+        },
+        async get() {
+          if (phase === "offhost") {
+            return { id: 93, active: true, status: "complete", url: "about:blank", pendingUrl: "https://evil.example/phish" };
+          }
+          return tab;
+        },
+        async update() { throw new Error("off-host pendingUrl must be rejected before update"); },
+        async remove() {},
+      },
+      scripting: {
+        async executeScript({ args: [arg] }) {
+          if (arg.action === "submit-search" && arg.keyword === "词二") {
+            phase = "offhost";
+            return [{ result: { searchSubmitted: false, url: first } }];
+          }
+          return [{ result: { notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true, searchSubmitted: true } }];
+        },
+      },
+    }),
+    error => error.code === "xhs_tab_changed"
+      && error.message === "小红书任务标签页已跳转，已停止采集。"
+      && !String(error.message).includes("evil.example"),
+  );
 });

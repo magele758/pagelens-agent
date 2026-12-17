@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { performance } from "node:perf_hooks";
 
 const daemonPath = fileURLToPath(new URL("./relay-daemon.mjs", import.meta.url));
 const launchLabel = "com.pagelens.relay-daemon";
@@ -75,8 +76,8 @@ function writeServiceFile(file, contents) {
   return true;
 }
 
-function serviceCommand(program, args, required = true) {
-  const result = spawnSync(program, args, { encoding: "utf8", timeout: 10000 });
+export function serviceCommand(program, args, required = true, timeoutMs = 10000) {
+  const result = spawnSync(program, args, { encoding: "utf8", timeout: Math.max(1, Math.floor(timeoutMs)) });
   if (result.error) throw new Error(`${program} could not run: ${result.error.message}`);
   if (required && result.status !== 0) {
     throw new Error(`${program} ${args.join(" ")} failed: ${result.stderr.trim() || result.status}`);
@@ -84,16 +85,82 @@ function serviceCommand(program, args, required = true) {
   return result.status === 0;
 }
 
-function launchAgent(command) {
+export function ensureSecurePrivateDirAndStderrLog(privateDir) {
+  if (!fs.existsSync(privateDir)) {
+    fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+    fs.chmodSync(privateDir, 0o700);
+  }
+  const dirStat = fs.lstatSync(privateDir);
+  if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+    throw new Error(`Relay private directory must be a real directory: ${privateDir}`);
+  }
+  if (typeof process.getuid === "function" && dirStat.uid !== process.getuid()) {
+    throw new Error(`Relay private directory must be owned by the current user: ${privateDir}`);
+  }
+  if ((dirStat.mode & 0o7777) !== 0o700) {
+    throw new Error(`Relay private directory permissions must be 0700: ${privateDir}`);
+  }
+
+  const logPath = path.join(privateDir, "relay-daemon.stderr.log");
+  const fd = fs.openSync(logPath, fs.constants.O_WRONLY | fs.constants.O_CREAT |
+    fs.constants.O_APPEND | (fs.constants.O_NONBLOCK || 0) | fs.constants.O_NOFOLLOW, 0o600);
+  try {
+    const logStat = fs.fstatSync(fd);
+    if (!logStat.isFile() || (typeof process.getuid === "function" && logStat.uid !== process.getuid())) {
+      throw new Error(`Relay stderr log must be a regular file owned by the current user: ${logPath}`);
+    }
+    fs.fchmodSync(fd, 0o600);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function waitForLaunchAgentUnload(launchctl, target, deadline = performance.now() + 2000) {
+  while (true) {
+    const remaining = deadline - performance.now();
+    const probeTimeoutMs = Math.min(2000, Math.floor(remaining));
+    if (probeTimeoutMs < 1) break;
+    const loaded = launchctl(["print", target], false, probeTimeoutMs);
+    if (performance.now() >= deadline) break;
+    if (!loaded) return;
+    const sleepMs = Math.min(50, Math.floor(deadline - performance.now()));
+    if (sleepMs < 1) break;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, sleepMs);
+  }
+  throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+}
+
+export function launchAgent(command, { privateDir, serviceCommandFn = serviceCommand } = {}) {
   const file = path.join(os.homedir(), "Library", "LaunchAgents", `${launchLabel}.plist`);
   const domain = `gui/${process.getuid()}`;
   const target = `${domain}/${launchLabel}`;
-  const launchctl = (args, required) => serviceCommand("/bin/launchctl", args, required);
+  const launchctl = (args, required = true, timeoutMs = 10000) =>
+    serviceCommandFn("/bin/launchctl", args, required, timeoutMs);
   const loaded = () => launchctl(["print", target], false);
   const stop = () => {
-    if (loaded()) launchctl(["bootout", target]);
+    const deadline = performance.now() + 2000;
+    const probeTimeoutMs = Math.min(2000, Math.floor(deadline - performance.now()));
+    if (probeTimeoutMs < 1) {
+      throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+    }
+    if (!launchctl(["print", target], false, probeTimeoutMs)) {
+      if (performance.now() >= deadline) {
+        throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+      }
+      return;
+    }
+    const bootoutTimeoutMs = Math.min(2000, Math.floor(deadline - performance.now()));
+    if (bootoutTimeoutMs < 1) {
+      throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+    }
+    launchctl(["bootout", target], true, bootoutTimeoutMs);
+    if (performance.now() >= deadline) {
+      throw new Error(`Timed out waiting for ${launchLabel} to unload after launchctl bootout`);
+    }
+    waitForLaunchAgentUnload(launchctl, target, deadline);
   };
   const start = () => {
+    ensureSecurePrivateDirAndStderrLog(privateDir);
     if (loaded()) return;
     launchctl(["enable", target]);
     launchctl(["bootstrap", domain, file]);
@@ -111,6 +178,7 @@ ${command.map((arg) => `    <string>${xml(arg)}</string>`).join("\n")}
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>5</integer>
+  <key>StandardErrorPath</key><string>${xml(path.join(privateDir, "relay-daemon.stderr.log"))}</string>
 </dict>
 </plist>
 `;
@@ -119,6 +187,7 @@ ${command.map((arg) => `    <string>${xml(arg)}</string>`).join("\n")}
     start,
     stop,
     install() {
+      ensureSecurePrivateDirAndStderrLog(privateDir);
       if (writeServiceFile(file, contents)) stop();
       start();
     },
@@ -296,7 +365,7 @@ async function main() {
   }
   const { action, manual, privateDir } = options;
   const command = daemonCommand(options);
-  const service = process.platform === "darwin" ? launchAgent(command) :
+  const service = process.platform === "darwin" ? launchAgent(command, { privateDir }) :
     process.platform === "linux" ? systemdService(command) : null;
   const installed = service && fs.existsSync(service.file);
   const readState = () => relayStatus(privateDir);
@@ -341,8 +410,16 @@ async function main() {
   }
 }
 
+function safeRealpath(filePath) {
+  try {
+    return fs.realpathSync(filePath);
+  } catch {
+    return path.resolve(filePath);
+  }
+}
+
 const entryPath = process.argv[1];
-if (entryPath && fs.existsSync(entryPath) && fs.realpathSync(entryPath) === fileURLToPath(import.meta.url)) {
+if (entryPath && safeRealpath(entryPath) === safeRealpath(fileURLToPath(import.meta.url))) {
   main().catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
