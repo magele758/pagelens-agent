@@ -3351,6 +3351,60 @@ test("analyzeXhsLeadsWithModel resets stale AI qualification on failed split hal
   assert.deepEqual(previousLeads, originalSnapshot);
 });
 
+test("bot-model handles bare-CR SSE [DONE] immediately, classifies mid-frame deadline abort as timeout, and hides foreign AbortError on caller cancel", async () => {
+  const baseUrl = "https://gateway.example.org";
+  const encoder = new TextEncoder();
+
+  // 1. Bare CR (`\r\r`) completes immediately even while the underlying stream remains open.
+  const openBareCr = createXhsBotCompletion({ baseUrl }, {
+    timeoutMs: 500,
+    fetchImpl: async () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"bare-cr-ok"}}]}\r\rdata: [DONE]\r\r'));
+          // Intentionally keep stream open — parser must return on [DONE]\r\r without waiting for EOF.
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } },
+    ),
+  });
+  assert.equal(await openBareCr({ messages: [] }), "bare-cr-ok");
+
+  // 2. Deadline firing mid-frame surfaces model_timeout (NOT model_incomplete from reader.cancel EOF).
+  const midFrameTimeout = createXhsBotCompletion({ baseUrl }, {
+    timeoutMs: 25,
+    fetchImpl: async () => new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"partial"}}]}\n\n'));
+          controller.enqueue(encoder.encode('data: {"choices":[{"delta":{"content":"stalled'));
+          // Never closes or sends blank line; deadline abort cancels reader.
+        },
+      }),
+      { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } },
+    ),
+  });
+  await assert.rejects(
+    midFrameTimeout({ messages: [] }),
+    error => error.code === BOT_MODEL_ERROR_CODES.TIMEOUT && /超时/.test(error.message),
+  );
+
+  // 3. When caller signal aborts simultaneously with a foreign AbortError carrying code/message,
+  // rethrowTransport returns the caller's own abort reason instead of the foreign error.
+  const caller = new AbortController();
+  const callerReason = Object.assign(new Error("caller_stop"), { name: "AbortError" });
+  const coincidingAbort = createXhsBotCompletion({ baseUrl }, {
+    fetchImpl: async () => {
+      caller.abort(callerReason);
+      throw Object.assign(new Error("FOREIGN_PRIVATE_LEAK"), { name: "AbortError", code: "model_timeout" });
+    },
+  });
+  await assert.rejects(
+    coincidingAbort({ messages: [], signal: caller.signal }),
+    error => error === callerReason && error.code === undefined && !String(error.message).includes("FOREIGN_PRIVATE_LEAK"),
+  );
+});
+
 const failures = [];
 for (const [name, fn] of tests) {
   try {

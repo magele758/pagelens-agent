@@ -1591,6 +1591,21 @@ describe("uploadXhsLeadsToCrm", () => {
     assert.equal(defaultFallback.status, 200);
     assert.equal(defaultFallback.message, "CRM 上传失败。");
     assert.equal(defaultFallback.syncedIndices?.length || 0, 0);
+
+    // Non-2xx HTTP error responses also prefer nested CRM business failure messages over generic outer text.
+    const conflictNested = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://gw.example/node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse(
+        { ok: false, message: "request conflict", data: { error: { message: "quota_exceeded_409" } } },
+        409,
+      ),
+    });
+    assert.equal(conflictNested.ok, false);
+    assert.equal(conflictNested.code, "http_error");
+    assert.equal(conflictNested.status, 409);
+    assert.equal(conflictNested.message, "quota_exceeded_409");
   });
 
   test("returns timeout when CRM import exceeds timeoutMs and aborted when caller signal fires first", async () => {

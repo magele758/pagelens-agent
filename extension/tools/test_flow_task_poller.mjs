@@ -2796,4 +2796,46 @@ test("XHS Bot synthetic AbortError with active poller signal never leaks secret 
     assert.doesNotMatch(serializedReportBody, /unlabeled private secret/);
     assert.doesNotMatch(serializedStatus, /unlabeled private secret/);
   });
+
+  await t.test("permission check rejection during setup is sanitized before poller gateway report and lastError", async (st) => {
+    const env = installProbeEnv(st, {
+      onExecuteScript: () => {
+        throw new Error("unexpected_execute_script");
+      },
+      onModelFetch: () => {
+        throw new Error("unexpected_model_fetch");
+      },
+    });
+    globalThis.chrome.permissions.contains = async () => {
+      throw Object.assign(new Error("permission_private_diagnostic"), { code: "perm_custom_leak_77" });
+    };
+    const task = {
+      taskId: "xhs-p2-setup-permission-error",
+      flowId,
+      leaseToken: "lease-xhs-p2-7",
+      params: {
+        marketingGoal: "寻找需要 AI 效率工具的职场用户",
+        keywords: ["AI 工具"],
+        maxNotes: 2,
+        minComments: 0,
+        maxScrollRounds: 0,
+        useModel: true,
+      },
+    };
+    const harness = await createDirectXhsHarness(task);
+    const outcome = await harness.h.poller.poll();
+    assert.deepEqual(outcome, { ok: true, task: task.taskId });
+    assert.equal(env.getModelCalls(), 0);
+    assert.equal(env.scriptCalls.length, 0);
+    assert.equal(harness.h.reports().length, 1);
+
+    const report = harness.h.reports()[0];
+    assert.equal(report.body.status, "failed");
+    assert.equal(report.body.errorCode, "xhs_collection_failed");
+    assert.equal(report.body.errorMessage, "小红书采集失败。");
+    const serializedReport = JSON.stringify(report);
+    const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
+    assert.doesNotMatch(serializedReport, /perm_custom_leak_77|permission_private_diagnostic/);
+    assert.doesNotMatch(serializedStatus, /perm_custom_leak_77|permission_private_diagnostic/);
+  });
 });

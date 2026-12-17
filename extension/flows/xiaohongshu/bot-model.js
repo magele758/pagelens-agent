@@ -144,7 +144,6 @@ function bindRequestSignal(external, totalMs) {
 
 function rethrowTransport(error, external, timedOut) {
   if (external?.aborted) {
-    if (isAbortError(error)) throw error;
     if (isAbortError(external.reason)) throw external.reason;
     external.throwIfAborted();
   }
@@ -289,29 +288,30 @@ function absorbSsePayload(json, state, authError) {
   state.text += normalizeContent(choice?.delta?.content ?? choice?.message?.content);
 }
 
-// WHATWG event-stream: only a blank line dispatches. Multiple `data:` lines
-// join with "\n" into one payload. A trailing CR is held so it can still be CRLF.
-function takeCompleteSseLines(lineBuffer, eof) {
+// WHATWG event-stream: CR, LF, and CRLF all terminate a line immediately.
+// A trailing CR sets skipLeadingLf so a CRLF split across chunks consumes the next LF.
+function takeCompleteSseLines(lineBuffer) {
   const lines = [];
   let rest = lineBuffer;
+  let trailingCr = false;
   while (rest.length > 0) {
     const cr = rest.indexOf("\r");
     const lf = rest.indexOf("\n");
     if (cr === -1 && lf === -1) break;
-    let cut;
-    let skip;
     if (cr !== -1 && (lf === -1 || cr < lf)) {
-      if (cr === rest.length - 1 && !eof) break;
-      cut = cr;
-      skip = rest.charCodeAt(cr + 1) === 10 ? 2 : 1;
+      lines.push(rest.slice(0, cr));
+      if (cr === rest.length - 1) {
+        rest = "";
+        trailingCr = true;
+        break;
+      }
+      rest = rest.slice(cr + (rest.charCodeAt(cr + 1) === 10 ? 2 : 1));
     } else {
-      cut = lf;
-      skip = 1;
+      lines.push(rest.slice(0, lf));
+      rest = rest.slice(lf + 1);
     }
-    lines.push(rest.slice(0, cut));
-    rest = rest.slice(cut + skip);
   }
-  return { lines, rest };
+  return { lines, rest, trailingCr };
 }
 
 function isIgnorableSseTrailing(text) {
@@ -337,6 +337,7 @@ async function readEventStream(response, signal, authError) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let lineBuffer = "";
+  let skipLeadingLf = false;
   let eventDataLines = [];
   const state = { text: "", finish: undefined };
   const onAbort = () => {
@@ -364,9 +365,19 @@ async function readEventStream(response, signal, authError) {
     if (field === "data") eventDataLines.push(value);
     return false;
   };
-  const consumeAvailable = (eof) => {
-    const taken = takeCompleteSseLines(lineBuffer, eof);
+  const appendChunk = (chunkText) => {
+    let text = chunkText;
+    if (!text) return;
+    if (skipLeadingLf) {
+      skipLeadingLf = false;
+      if (text.startsWith("\n")) text = text.slice(1);
+    }
+    if (text) lineBuffer += text;
+  };
+  const consumeAvailable = () => {
+    const taken = takeCompleteSseLines(lineBuffer);
     lineBuffer = taken.rest;
+    if (taken.trailingCr) skipLeadingLf = true;
     for (const line of taken.lines) {
       if (handleLine(line)) return true;
     }
@@ -384,14 +395,16 @@ async function readEventStream(response, signal, authError) {
     while (true) {
       if (signal?.aborted) signal.throwIfAborted();
       const { value, done } = await reader.read();
-      if (value) lineBuffer += decoder.decode(value, { stream: true });
+      // Abort-triggered reader.cancel() resolves { done: true }; surface the abort/timeout first.
+      if (signal?.aborted) signal.throwIfAborted();
+      if (value) appendChunk(decoder.decode(value, { stream: true }));
       if (done) {
-        lineBuffer += decoder.decode();
-        if (consumeAvailable(true)) return outcome();
+        appendChunk(decoder.decode());
+        if (consumeAvailable()) return outcome();
         rejectUnterminated();
         return outcome();
       }
-      if (consumeAvailable(false)) return outcome();
+      if (consumeAvailable()) return outcome();
     }
   } finally {
     signal?.removeEventListener("abort", onAbort);

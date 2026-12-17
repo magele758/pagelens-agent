@@ -825,7 +825,7 @@ function crmHttpEnvelopeFailed(json) {
   return !explicitRejection;
 }
 
-function envelopeFailMessage(json, text) {
+function envelopeFailMessage(json, text, fallback = "CRM 上传失败。") {
   const data = json?.data;
   const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
   // Nested business failures own the message. A generic envelope message must not hide them.
@@ -836,7 +836,7 @@ function envelopeFailMessage(json, text) {
     const nestedMessage = textMessage(nested, "", "");
     if (nestedMessage) return nestedMessage;
   }
-  return textMessage(json, text, "CRM 上传失败。");
+  return textMessage(json, text, fallback);
 }
 
 function withRequestId(message, requestId) {
@@ -1009,7 +1009,7 @@ export async function uploadXhsLeadsToCrm({
       });
     }
     if (!response?.ok) {
-      return fail("http_error", withRequestId(textMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), requestId), {
+      return fail("http_error", withRequestId(envelopeFailMessage(json, text, `CRM 上传失败（HTTP ${status || "未知"}）。`), requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,

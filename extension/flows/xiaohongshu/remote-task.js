@@ -192,31 +192,6 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
   const { signal, remotePayload, paramsCap } = opts;
   const tabs = opts.tabs ?? globalThis.chrome?.tabs;
   const permissions = opts.permissions ?? globalThis.chrome?.permissions;
-  signal?.throwIfAborted();
-  const granted = await permissions?.contains?.({ origins: [`${XHS_ORIGIN}/*`] });
-  if (!granted) {
-    throw remoteTaskError("请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。", "missing_permission");
-  }
-  const plan = await resolveXhsBotJob(params, opts);
-  const source = { ...params.criteria, ...params };
-  const { config } = applyXhsRemotePayload(source, remotePayload, paramsCap);
-  const job = {
-    keywords: plan.keywords,
-    sort: params.sort,
-    criteria: {
-      minLikes: source.minLikes,
-      minComments: source.minComments,
-      maxNotes: Math.min(config.maxNotes, DEFAULT_COLLECTION_CRITERIA.maxNotes),
-      maxComments: source.maxComments,
-      maxScrollRounds: source.maxScrollRounds,
-      includeAuthors: source.includeAuthors,
-    },
-    marketingGoal: plan.marketingGoal,
-    categoryTags: [],
-    autoTagKeywords: true,
-    useModel: plan.useModel,
-    autoUploadCrm: plan.autoUploadCrm,
-  };
   let createdId;
   async function assertTaskTab(id) {
     const tab = await tabs.get(id);
@@ -227,6 +202,31 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
   }
 
   try {
+    signal?.throwIfAborted();
+    const granted = await permissions?.contains?.({ origins: [`${XHS_ORIGIN}/*`] });
+    if (!granted) {
+      throw remoteTaskError("请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。", "missing_permission");
+    }
+    const plan = await resolveXhsBotJob(params, opts);
+    const source = { ...params.criteria, ...params };
+    const { config } = applyXhsRemotePayload(source, remotePayload, paramsCap);
+    const job = {
+      keywords: plan.keywords,
+      sort: params.sort,
+      criteria: {
+        minLikes: source.minLikes,
+        minComments: source.minComments,
+        maxNotes: Math.min(config.maxNotes, DEFAULT_COLLECTION_CRITERIA.maxNotes),
+        maxComments: source.maxComments,
+        maxScrollRounds: source.maxScrollRounds,
+        includeAuthors: source.includeAuthors,
+      },
+      marketingGoal: plan.marketingGoal,
+      categoryTags: [],
+      autoTagKeywords: true,
+      useModel: plan.useModel,
+      autoUploadCrm: plan.autoUploadCrm,
+    };
     const result = await runXhsCollectAutomation(job, {
       signal,
       settings: {},
