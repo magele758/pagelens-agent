@@ -22,6 +22,10 @@ export const BOT_MODEL_ERROR_CODES = Object.freeze({
 
 const BOT_MODEL_ERROR_CODE_SET = new Set(Object.values(BOT_MODEL_ERROR_CODES));
 
+// Marks errors this module raised. A foreign throw can copy an allowlisted
+// code and a private message; rethrowTransport must not treat that as ours.
+const BOT_MODEL_INTERNAL = Symbol("botModelError");
+
 // Chrome MV3 terminates a service worker when one fetch() has not received
 // response headers within 30s. Stay under that limit, then keep the longer
 // completion timer only for body / SSE reading.
@@ -71,6 +75,7 @@ export function resolveXhsGatewayModelCandidate({ flowReleaseStatus, gatewayBase
 function botModelError(message, code) {
   const error = new Error(message);
   error.code = code;
+  error[BOT_MODEL_INTERNAL] = true;
   return error;
 }
 
@@ -92,6 +97,7 @@ export function resolveBotModelTimeoutMs(maxTokens, overrideMs) {
 function bindRequestSignal(external, totalMs) {
   const controller = new AbortController();
   let timedOut = false;
+  let capTimer;
   const abortTimeout = () => {
     if (timedOut || controller.signal.aborted) return;
     timedOut = true;
@@ -113,9 +119,24 @@ function bindRequestSignal(external, totalMs) {
     clearHeader() {
       globalThis.clearTimeout(headerTimer);
     },
+    // Aborts the same signal passed to fetch. Does not set timedOut, so a
+    // stalled 4xx body still classifies as model_http_4xx.
+    armErrorBodyCap(capMs) {
+      globalThis.clearTimeout(capTimer);
+      capTimer = globalThis.setTimeout(() => {
+        capTimer = undefined;
+        if (!controller.signal.aborted) controller.abort();
+      }, capMs);
+      return () => {
+        globalThis.clearTimeout(capTimer);
+        capTimer = undefined;
+      };
+    },
     clear() {
       globalThis.clearTimeout(headerTimer);
       globalThis.clearTimeout(totalTimer);
+      globalThis.clearTimeout(capTimer);
+      capTimer = undefined;
       external?.removeEventListener("abort", onExternalAbort);
     },
   };
@@ -128,8 +149,8 @@ function rethrowTransport(error, external, timedOut) {
     external.throwIfAborted();
   }
   // A status we already classified (401, stalled 429, content filter) must win
-  // over the body timer. Timeout rewrite is only for unclassified transport failures.
-  if (BOT_MODEL_ERROR_CODE_SET.has(error?.code)) throw error;
+  // over the body timer. Only errors this module raised carry that code.
+  if (error?.[BOT_MODEL_INTERNAL] === true && BOT_MODEL_ERROR_CODE_SET.has(error?.code)) throw error;
   if (timedOut) {
     throw botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT);
   }
@@ -304,11 +325,8 @@ function dispatchSseEvent(eventDataLines, state, authError) {
   try {
     json = JSON.parse(payload);
   } catch {
-    // A multi-line `data:` event can still name a filter even when the joined
-    // text is not one JSON value, for example `{"error":\n{"code":"content_filter"}}`.
-    if (hasContentFilterMarker(payload)) {
-      throw botModelError("工作流网关模型触发内容过滤，未返回分析结果。", BOT_MODEL_ERROR_CODES.CONTENT_FILTERED);
-    }
+    // Malformed JSON never matches on substrings. A valid multi-line `data:`
+    // payload parses here and reaches absorbSsePayload for a real filter.
     throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
   }
   absorbSsePayload(json, state, authError);
@@ -356,11 +374,7 @@ async function readEventStream(response, signal, authError) {
   };
   const rejectUnterminated = () => {
     if (isIgnorableSseTrailing(lineBuffer)) lineBuffer = "";
-    // `data: [DONE]` plus a newline, but no blank line, is still a clean end.
-    if (!lineBuffer.trim() && eventDataLines.length === 1 && eventDataLines[0] === "[DONE]") {
-      eventDataLines = [];
-      return;
-    }
+    // WHATWG: no event, including `data: [DONE]`, is complete without a blank line.
     if (eventDataLines.length > 0 || lineBuffer.trim().length > 0) {
       throw botModelError("工作流网关模型未返回完整的分析结果。", BOT_MODEL_ERROR_CODES.INCOMPLETE);
     }
@@ -416,29 +430,68 @@ async function readJsonBody(response, signal) {
   }
 }
 
-// HTTP 400 may carry `{ code: -702 }`. Bound that read so a stalled body
-// cannot spend the completion budget; every other error status is classified
-// before the body is touched.
-async function readBoundedErrorBody(response, signal, totalMs) {
-  const capMs = Math.min(ERROR_BODY_TIMEOUT_MS, totalMs);
-  const controller = new AbortController();
-  const onAbort = () => {
-    if (!controller.signal.aborted) controller.abort(signal.reason);
+// Non-429 4xx may carry `{ code: -702 }`. Bound that read on the fetch signal
+// so a stalled body cannot spend the completion budget or stay locked.
+async function readStreamedErrorBody(body, signal) {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let rejectAbort = () => {};
+  const aborted = new Promise((_, reject) => {
+    rejectAbort = reject;
+  });
+  const failFromSignal = () => {
+    reader.cancel().catch(() => {});
+    const reason = signal?.reason;
+    rejectAbort(reason instanceof Error
+      ? reason
+      : botModelError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK));
   };
-  if (signal) {
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
-  }
-  const timer = globalThis.setTimeout(() => {
-    if (!controller.signal.aborted) {
-      controller.abort(botModelError("工作流网关模型请求超时。", BOT_MODEL_ERROR_CODES.TIMEOUT));
+  if (signal?.aborted) failFromSignal();
+  else signal?.addEventListener("abort", failFromSignal, { once: true });
+  const readAll = async () => {
+    let text = "";
+    while (true) {
+      if (signal?.aborted) signal.throwIfAborted();
+      const { value, done } = await reader.read();
+      if (value) text += decoder.decode(value, { stream: true });
+      if (done) {
+        text += decoder.decode();
+        break;
+      }
     }
-  }, capMs);
+    if (!text.trim()) return undefined;
+    try {
+      return JSON.parse(text);
+    } catch (error) {
+      if (isAbortError(error) || (error?.[BOT_MODEL_INTERNAL] === true && BOT_MODEL_ERROR_CODE_SET.has(error?.code))) throw error;
+      return undefined;
+    }
+  };
+  // Convert both sides so a loser cannot surface as an unhandled rejection.
+  const wrapped = promise => promise.then(
+    value => ({ ok: true, value }),
+    error => ({ ok: false, error }),
+  );
   try {
-    return await readJsonBody(response, controller.signal);
+    const outcome = await Promise.race([wrapped(readAll()), wrapped(aborted)]);
+    if (!outcome.ok) throw outcome.error;
+    return outcome.value;
   } finally {
-    globalThis.clearTimeout(timer);
-    signal?.removeEventListener("abort", onAbort);
+    signal?.removeEventListener("abort", failFromSignal);
+    await reader.cancel().catch(() => {});
+    try { reader.releaseLock(); } catch { /* cancel already released the lock */ }
+  }
+}
+
+async function readBoundedErrorBody(response, limit, totalMs) {
+  const clearCap = limit.armErrorBodyCap(Math.min(ERROR_BODY_TIMEOUT_MS, totalMs));
+  try {
+    if (response?.body && typeof response.body.getReader === "function") {
+      return await readStreamedErrorBody(response.body, limit.signal);
+    }
+    return await readJsonBody(response, limit.signal);
+  } finally {
+    clearCap();
   }
 }
 
@@ -476,21 +529,22 @@ function createGatewayCompletion({ endpoint, headers, fetchImpl, timeoutMs, auth
       if (response == null) {
         throw botModelError("工作流网关模型请求失败，请检查网络和登录状态。", BOT_MODEL_ERROR_CODES.NETWORK);
       }
-      // Classify status before touching the body. A stalled 429 must not wait
-      // out the completion budget and come back as model_timeout.
+      // Classify status before touching the body. A stalled 429 or 5xx must
+      // not wait out the completion budget and come back as model_timeout.
       if ([401, 403].includes(response.status)) {
         cancelResponseBody(response);
         throw botModelError(authError, BOT_MODEL_ERROR_CODES.AUTH_REQUIRED);
       }
       if (!response.ok) {
         const status = response.status;
-        if (!(readErrorBody && status === 400)) {
+        const classifyBody = readErrorBody && status >= 400 && status < 500 && status !== 429;
+        if (!classifyBody) {
           cancelResponseBody(response);
           throw httpStatusError(status);
         }
         let json;
         try {
-          json = await readBoundedErrorBody(response, signal, totalMs);
+          json = await readBoundedErrorBody(response, limit, totalMs);
         } catch (error) {
           if (signal?.aborted) throw error;
           cancelResponseBody(response);
