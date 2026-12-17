@@ -68,6 +68,12 @@ test("default gateway prioritizes an allowed flow release and scopes the industr
   assert.equal(crmFallback.source, "gateway-url");
   assert.equal(crmFallback.baseUrl, crmBaseUrl);
   assert.equal(crmFallback.headers["x-industry-code"], undefined);
+
+  assert.equal(resolveXhsGatewayModelCandidate({
+    flowReleaseStatus: { ...status, hasHostPermission: false },
+    gatewayBaseUrl: ` ${status.baseUrl}/ `,
+    crmBaseUrl: status.baseUrl,
+  }), null);
 });
 
 test("Bot and default gateway use the same request contract with their own timeouts", async t => {

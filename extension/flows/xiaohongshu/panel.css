@@ -200,7 +200,7 @@
   line-height: 1.4;
 }
 .xhs-model-badge {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: min(240px, 100%);
   overflow: hidden;
@@ -227,14 +227,14 @@
   background: transparent;
   color: var(--muted);
 }
-.xhs-model-config-btn {
+.xhs-body .xhs-model-config-btn {
   flex: 0 0 auto;
   color: var(--accent);
   font-weight: 600;
   white-space: nowrap;
   background: var(--surface);
 }
-.xhs-model-config-btn:hover:not(:disabled) { background: var(--accent-soft); }
+.xhs-body .xhs-model-config-btn:hover:not(:disabled) { background: var(--accent-soft); }
 .xhs-model-action {
   display: flex;
   align-items: center;
@@ -251,12 +251,12 @@
   color: var(--muted);
   overflow-wrap: anywhere;
 }
-.xhs-model-action button {
+.xhs-body .xhs-model-action button {
   flex: 0 0 auto;
   color: var(--accent);
   font-weight: 600;
   white-space: nowrap;
   background: var(--surface);
 }
-.xhs-model-action button:hover:not(:disabled) { background: var(--accent-soft); }
-.xhs-model-action button:disabled { opacity: .65; cursor: default; }
+.xhs-body .xhs-model-action button:hover:not(:disabled) { background: var(--accent-soft); }
+.xhs-body .xhs-model-action button:disabled { opacity: .65; cursor: default; }

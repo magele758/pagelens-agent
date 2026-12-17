@@ -28,11 +28,9 @@ function gatewayModelCandidate(baseUrl, headers, source) {
 }
 
 export function resolveXhsGatewayModelCandidate({ flowReleaseStatus, gatewayBaseUrl, crmBaseUrl } = {}) {
-  const flowBaseUrl = flowReleaseStatus && typeof flowReleaseStatus === "object" &&
-    flowReleaseStatus.enabled !== false && flowReleaseStatus.hasHostPermission !== false
-    ? normalizeGatewayBaseUrl(flowReleaseStatus.baseUrl)
-    : "";
-  if (flowBaseUrl) {
+  const flowEnabled = Boolean(flowReleaseStatus && typeof flowReleaseStatus === "object" && flowReleaseStatus.enabled !== false);
+  const flowBaseUrl = flowEnabled ? normalizeGatewayBaseUrl(flowReleaseStatus.baseUrl) : "";
+  if (flowBaseUrl && flowReleaseStatus.hasHostPermission !== false) {
     try {
       return gatewayModelCandidate(flowBaseUrl, industryHeaders(flowReleaseStatus.industryCode), "flow-release");
     } catch {
