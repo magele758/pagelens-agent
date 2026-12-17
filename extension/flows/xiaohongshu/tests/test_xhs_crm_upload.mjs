@@ -1448,6 +1448,61 @@ describe("uploadXhsLeadsToCrm", () => {
     }
   });
 
+  test("classifies HTTP 200 { ok: false } business error envelopes as server_error while keeping plain rejections as http_error", async () => {
+    const cases = [
+      {
+        label: "ok: false with nested string data.error",
+        body: { ok: false, data: { error: "quota_exceeded" } },
+        expectedCode: "server_error",
+        expectedMessage: "quota_exceeded",
+      },
+      {
+        label: "ok: false with nested object data.error.message",
+        body: { ok: false, data: { error: { message: "crm_daily_cap" } } },
+        expectedCode: "server_error",
+        expectedMessage: "crm_daily_cap",
+      },
+      {
+        label: "plain ok: false with message",
+        body: { ok: false, message: "拒绝导入" },
+        expectedCode: "http_error",
+        expectedMessage: "拒绝导入",
+      },
+      {
+        label: "ok: false with top-level error and no message",
+        body: { ok: false, error: "quota_exceeded" },
+        expectedCode: "server_error",
+        expectedMessage: "quota_exceeded",
+      },
+      {
+        label: "ok: false with top-level error and blank message",
+        body: { ok: false, error: "quota_exceeded", message: "   " },
+        expectedCode: "server_error",
+        expectedMessage: "quota_exceeded",
+      },
+      {
+        label: "ok: false with top-level error and explicit message",
+        body: { ok: false, error: "INVALID_IMPORT", message: "拒绝导入" },
+        expectedCode: "http_error",
+        expectedMessage: "拒绝导入",
+      },
+    ];
+
+    for (const tc of cases) {
+      const result = await uploadXhsLeadsToCrm({
+        report: report([lead("u1", { tier: "high" })]),
+        baseUrl: "https://gw.example/node",
+        requestPermission: () => true,
+        fetchImpl: async () => jsonResponse(tc.body, 200),
+      });
+      assert.equal(result.ok, false, tc.label);
+      assert.equal(result.code, tc.expectedCode, tc.label);
+      assert.equal(result.status, 200, tc.label);
+      assert.equal(result.message, tc.expectedMessage, tc.label);
+      assert.equal(result.syncedIndices?.length || 0, 0, tc.label);
+    }
+  });
+
   test("returns timeout when CRM import exceeds timeoutMs and aborted when caller signal fires first", async () => {
     let observedSignal = null;
     const timedOut = await uploadXhsLeadsToCrm({
