@@ -696,6 +696,7 @@ function wire(flowRelease) {
       setView("chat");
       return;
     }
+    settingsPage?.clearSearch?.();
     renderSettingsForm();
     setView("settings");
   });

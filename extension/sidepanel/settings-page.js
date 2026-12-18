@@ -3,6 +3,7 @@ import { enabledModelOptions, enabledMultimodalOptions, hasCustomMultimodal } fr
 import { isCookieProxyModel } from "../lib/cookie-proxy.js";
 import { isModelReady } from "../lib/storage.js";
 import { normalizeJevSettings, isJevConfigured, testJevConnection } from "../lib/jev.js";
+import { createSettingsSearch } from "./settings-search.js";
 
 const CUSTOM_MULTIMODAL_VALUE = "__custom__";
 
@@ -54,10 +55,49 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
   let active = "basic";
   let modelPreviouslyAvailable;
   let customMultimodal = false;
+  let activeHitNode = null;
+  let activeHitTimer = null;
   const setText = (id, text) => { find(id).textContent = text; };
+
+  function clearHitHighlight() {
+    if (activeHitTimer) {
+      clearTimeout(activeHitTimer);
+      activeHitTimer = null;
+    }
+    if (activeHitNode) {
+      activeHitNode.classList.remove("settings-search-hit");
+      activeHitNode = null;
+    }
+  }
+
+  function flashHighlight(node) {
+    clearHitHighlight();
+    if (!node?.classList) return;
+    activeHitNode = node;
+    node.classList.add("settings-search-hit");
+    activeHitTimer = setTimeout(() => {
+      if (activeHitNode === node) {
+        node.classList.remove("settings-search-hit");
+        activeHitNode = null;
+      }
+      activeHitTimer = null;
+    }, 1800);
+  }
+
+  const searchController = createSettingsSearch({
+    root,
+    onSelect(entry) {
+      revealElement(entry.target, {
+        block: entry.target?.tagName === "DETAILS" ? "start" : "center",
+        highlight: true,
+        focusTarget: entry.focusTarget,
+      });
+    },
+  });
 
   function showTab(name, focus = false) {
     if (!["basic", "advanced"].includes(name)) return;
+    if (searchController.isActive()) searchController.clear({ focusInput: false });
     positions[active] = scroll.scrollTop;
     active = name;
     for (const tab of tabs) {
@@ -70,15 +110,23 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
     scroll.scrollTop = positions[name];
   }
 
-  function reveal(id) {
-    const target = find(id);
+  function revealElement(target, { block = "nearest", highlight = false, focusTarget = null } = {}) {
     if (!target) return;
+    if (searchController.isActive()) searchController.clear({ focusInput: false });
     const panel = target.closest('[role="tabpanel"]');
     if (panel) showTab(panel.id === "settings-basic" ? "basic" : "advanced");
     for (let node = target; node && node !== root; node = node.parentElement) {
       if (node.tagName === "DETAILS") node.open = true;
     }
-    target.scrollIntoView?.({ block: "nearest" });
+    target.scrollIntoView?.({ block });
+    if (highlight) flashHighlight(target);
+    if (focusTarget && typeof focusTarget.focus === "function" && !focusTarget.disabled) {
+      focusTarget.focus();
+    }
+  }
+
+  function reveal(id) {
+    revealElement(find(id), { block: "nearest" });
   }
 
   function openModelSettings(opts = {}) {
@@ -243,6 +291,7 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
   });
   root.addEventListener("input", (event) => {
     const target = event.target;
+    if (target?.id === "settings-search") return;
     const relayField = target?.closest?.("#flow-release-relay")
       && target.matches?.("input, select, textarea");
     if (!relayField && !target.matches("[data-theme-color], #mx-approval-enabled")) {
@@ -257,5 +306,15 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
   });
   rememberDisclosures(root);
   render();
-  return { render, refreshModels, refreshSummary, showTab, reveal, openModelSettings };
+  return {
+    render,
+    refreshModels,
+    refreshSummary,
+    showTab,
+    reveal,
+    openModelSettings,
+    clearSearch: (opts) => searchController.clear(opts),
+    focusSearch: () => searchController.focus(),
+    searchSettings: (query) => searchController.search(query),
+  };
 }
