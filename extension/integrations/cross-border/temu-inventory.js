@@ -26,12 +26,14 @@ export async function executeTemuInventory(params, context = {}, {
 } = {}) {
   const { signal: callerSignal, reportProgress, uploadInventory, uploadOpsData, workerBase } = context;
   const { platform, shopName, inventoryScope = 'active', inventoryTabs = 1, inventoryPageSize = 200,
-    inventoryMaxPages, cacheMode = 'auto', inventoryWorkerMode = 'windows' } = params || {};
+    inventoryMaxPages, cacheMode = 'auto', inventoryWorkerMode: requestedMode = 'windows' } = params || {};
   if (platform !== 'temu' || !['active', 'all'].includes(inventoryScope) || !['auto', 'full'].includes(cacheMode) ||
-      !sizes.has(inventoryPageSize) || !['tabs', 'windows'].includes(inventoryWorkerMode) ||
+      !sizes.has(inventoryPageSize) || !['tabs', 'windows'].includes(requestedMode) ||
       !Number.isSafeInteger(inventoryTabs) || inventoryTabs < 1 || inventoryTabs > 10 ||
       inventoryMaxPages !== undefined && (!Number.isSafeInteger(inventoryMaxPages) || inventoryMaxPages < 1 || inventoryMaxPages > 50))
     throw Error('Temu 商品读取参数不正确。');
+  const singleTab = inventoryTabs === 1;
+  const inventoryWorkerMode = singleTab ? 'tabs' : requestedMode;
   const base = { platform, inventoryScope };
   callerSignal?.throwIfAborted();
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
@@ -114,13 +116,15 @@ export async function executeTemuInventory(params, context = {}, {
   try {
     await reportProgress?.({ step: '核对 Temu 店铺' });
     signal.throwIfAborted();
-    seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api }, context);
+    seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api,
+      ...(singleTab && { fresh: true, region: 'global' }) }, context);
     signal.throwIfAborted();
     account = normalizeShopName(seller?.name);
     if (!isVerifiedTemuShop(account) || shopName && normalizeShopName(shopName) !== account)
       return { status: 'needs_review', message: '当前 Temu 店铺与任务指定店铺不同。', data: base };
-    workerTab = await openTemuInventoryWorker(api, { url: 'about:blank', windowId: seller.tab.windowId,
-      mode: inventoryWorkerMode, count: inventoryTabs, visible: inventoryWorkerMode === 'tabs' && inventoryTabs === 1 && inventoryPageSize === 500 });
+    workerTab = singleTab ? seller.tab : await openTemuInventoryWorker(api, { url: 'about:blank', windowId: seller.tab.windowId,
+      mode: inventoryWorkerMode, count: inventoryTabs });
+    let reuseCurrent = singleTab;
     await reportProgress?.({ step: '打开 Temu 商品列表', tabId: workerTab.id });
     let stream;
     const attempt = async (preferPageSize, strictPageSize, allowStream = true) => {
@@ -132,7 +136,9 @@ export async function executeTemuInventory(params, context = {}, {
       restartIdleTimer();
       stream = allowStream && fullCloudScan && [100, 200, 500].includes(preferPageSize) && strictPageSize
         ? createTemuInventoryStream(account, { upload, signal }) : undefined;
-      const result = await scan({ tabId: workerTab.id, expectedAccount: account,
+      const reuse = reuseCurrent;
+      reuseCurrent = false;
+      const result = await scan({ tabId: workerTab.id, expectedAccount: account, singleTab, reuseCurrent: reuse,
         ...(context.relaySellerSession && { sellerOrigin: new URL(seller.tab.url).origin }),
         signal, activeOnly: inventoryScope === 'active', preferPageSize, strictPageSize, concurrency: inventoryTabs,
         maxPages: inventoryMaxPages, cacheMode, accelerateViewport: true, expandVariants: fullCloudScan,
@@ -238,6 +244,7 @@ export async function executeTemuInventory(params, context = {}, {
         : undefined;
       opsSummary = orderRegion === null ? { error: '未核实账号经营区域，未同步经营数据' } : await enrichTemuShopOperations({
         orderRegion,
+        ...(singleTab && { inventoryTab: workerTab }),
         api,
         windowId: seller?.tab?.windowId,
         shopName: account,
@@ -282,7 +289,7 @@ export async function executeTemuInventory(params, context = {}, {
       'inventory-incomplete', partial);
   } finally {
     clearIdleTimer();
-    if (workerTab) await api.tabs.remove(workerTab.id).catch(() => {});
+    if (workerTab && !singleTab) await api.tabs.remove(workerTab.id).catch(() => {});
     await seller?.release?.().catch(() => {});
   }
 }

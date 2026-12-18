@@ -63,6 +63,10 @@
     if (typeof body !== 'string' || body.length > 4096 || !/^[A-Za-z0-9_-]{43}\n/u.test(body)) return false;
     try {
       const input = JSON.parse(body.slice(44));
+      if (input?.action === 'launch-temu-inventory') return hasFields(input, ['action', 'sessionId', 'shopName', 'cacheMode']) &&
+        typeof input.sessionId === 'string' && /^[A-Za-z0-9._:-]{1,192}$/u.test(input.sessionId) &&
+        typeof input.shopName === 'string' && input.shopName.length > 0 && input.shopName.length <= 120 &&
+        ['auto', 'full'].includes(input.cacheMode);
       if (input?.action === 'launch-temu-operations-probe') return Object.keys(input).length === 2 &&
         typeof input.sessionId === 'string' && /^[A-Za-z0-9._:-]{1,192}$/u.test(input.sessionId);
       if (input?.action === 'launch-pod-shop-probe') return hasFields(input,

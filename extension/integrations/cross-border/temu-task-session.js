@@ -17,6 +17,8 @@ export async function openTemuTaskSession(session, options, context = {}) {
     signal?.throwIfAborted();
     seller = await session('temu', {
       ...options, preferredTabId: ready.id, previousTabId: ready.id,
+      ...(options.fresh && error.login?.owned && ready.id === error.login.tabId &&
+        { fresh: false, previousOwned: true }),
       windowId: ready.windowId ?? options.windowId,
     });
   }

@@ -307,11 +307,14 @@ export function createTemuLoginAccounts(api, {
       throw Error('请重新关联当前工作台的 Temu 账号。');
     return readPlatform(api, config.workbenchUrl, entry.selection, signal);
   };
-  async function openLogin(value, { signal, reportProgress, sourceTabId, region = 'global', approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
+  async function openLogin(value, { signal, reportProgress, sourceTabId, onCreated, region = 'global', approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
     return withTaskIndicator(api, '登录 Temu', async loginApi => {
       const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
       const response = { api: loginApi, region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
-      return source ? recoverFromSource(source, value, response) : recover(value, response);
+      if (source) return recoverFromSource(source, value, response);
+      const tab = await recover(value, response);
+      onCreated?.(tab.id);
+      return tab;
     }, signal);
   }
   async function readShopMembership(seller, signal, reportSignOut = false) {
@@ -422,12 +425,16 @@ export function createTemuLoginAccounts(api, {
     const value = options.credential === undefined ? await credentials(entry, config, signal) : options.credential;
     let approvedOfficialLogin = knownOfficialApproval(entry);
     let credentialLogin = false;
+    let ownedTabId = options.sourceOwned ? options.sourceTabId : undefined;
     const tab = await openLogin(value, { ...options, region, approvedOfficialLogin,
+      onCreated: id => { ownedTabId = id; },
       onOfficialApproval: () => { approvedOfficialLogin = true; }, onCredentialLogin: () => { credentialLogin = true; },
     });
     const seller = await session('temu', {
       signal, chromeApi: api, keep: true, region, previousTabId: tab.id, windowId: tab.windowId,
       preferredTabId: tab.id,
+      // A resumed Bot task still needs its login tab. Interactive switches end here.
+      ...(options.switchingAccount && ownedTabId === tab.id && { previousOwned: true }),
     });
     try {
       if (!seller.name || seller.name === '当前登录的 Temu 店铺' ||
@@ -819,11 +826,12 @@ export function createTemuLoginAccounts(api, {
       await save(switchingState);
       switching = withTaskIndicator(api, '登录 Temu', async loginApi => {
         let seller;
-        let sourceTabId;
+        let sourceTabId, sourceOwned;
         try { seller = await session('temu', { signal, chromeApi: loginApi, keep: true }); }
         catch (error) {
           if (!usableLogin.has(error.code)) throw error;
           sourceTabId = error.login?.tabId;
+          sourceOwned = error.login?.owned === true;
         }
         if (seller) {
           try {
@@ -839,7 +847,7 @@ export function createTemuLoginAccounts(api, {
             await signOut(loginApi, seller, signal);
           } finally { await seller.release?.().catch(() => {}); }
         }
-        await finishLogin(switchingState, entry, config, { signal, credential, sourceTabId, expectedShop,
+        await finishLogin(switchingState, entry, config, { signal, credential, sourceTabId, sourceOwned, expectedShop,
           switchingAccount: true, saveCredential: Boolean(suppliedCredential),
           reportProgress: ({ step, tabId }) => updateLogin(current.owner, latest => ({ ...latest, message: step,
             currentView: { status: step.startsWith('请在') ? 'requires-action' : 'signing-in', message: step, tabId },

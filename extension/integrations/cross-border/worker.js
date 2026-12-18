@@ -643,7 +643,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
   async function managePlatformAccounts(input, sender, expectedConfig) {
     const { action, payload } = platformAccountRequest(input);
     if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
-    if (['task-center', 'workbook-sources', 'temu-operations-probe', 'shop-pricing'].includes(action))
+    if (['task-center', 'workbook-sources', 'temu-operations-probe', 'temu-inventory', 'shop-pricing'].includes(action))
       return manageWorkbenchRequest(action, payload, sender);
     if (action === 'connect') return connectWorkbench(sender);
     if (action === 'tiktok-shop') {

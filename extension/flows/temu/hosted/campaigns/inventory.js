@@ -241,7 +241,7 @@ function appendViewport({ byKey, bySku, skcs, spus, view, viewRows }, records, p
 
 async function readTemuInventoryTab({
   tabId, expectedAccount, sellerOrigin, signal, onProgress, preferPageSize: requestedPageSize, activeOnly = false, maxPages,
-  nextTarget, initialEndpoint, baseline, reuseCurrent = false, onPage, onPageProgress, expandVariants = false, saveLegacy = true,
+  nextTarget, initialEndpoint, baseline, reuseCurrent = false, singleTab = false, onPage, onPageProgress, expandVariants = false, saveLegacy = true,
   accelerateViewport = false, paceNavigation, strictPageSize = false, onVerifiedSkcs, recoverPages = false, streamPages = false,
   onStartInventoryPages, observedVariantMinimums = new Map(), fastSweep = false,
 } = {}, {
@@ -485,6 +485,13 @@ async function readTemuInventoryTab({
   }
 
   async function reopenAtSmallSize() {
+    if (singleTab) {
+      await openProductList(inventoryTab);
+      expectedScope = undefined;
+      await waitForNavigation();
+      current = await readFirstPage();
+      return current.size === 20 || choosePageSize(20);
+    }
     if (temporaryTab || typeof api.tabs.create !== "function") return false;
     signal?.throwIfAborted();
     const source = await readTabState(tabId);
@@ -621,7 +628,7 @@ async function readTemuInventoryTab({
     let heapPressure = 0;
     const canRecycle = fastSweep && recoverPages && typeof api.tabs.create === "function";
 
-    async function recycleWorkerTab() {
+    async function replaceWorkerTab() {
       signal?.throwIfAborted();
       const prevTabId = inventoryTab;
       const source = await readTabState(prevTabId);
@@ -641,6 +648,16 @@ async function readTemuInventoryTab({
       } else if (prevTabId === tabId) {
         await api.tabs.update(tabId, { url: "about:blank" }).catch(() => {});
       }
+      return true;
+    }
+
+    async function recycleWorkerTab() {
+      if (singleTab) {
+        await openProductList(inventoryTab);
+        expectedScope = undefined;
+        expandedViewport = false;
+        nativeViewportHeight = undefined;
+      } else if (!await replaceWorkerTab()) return false;
       await waitForNavigation();
       current = await readFirstPage();
       if (current.total > 0 && current.size !== pageSize) {
