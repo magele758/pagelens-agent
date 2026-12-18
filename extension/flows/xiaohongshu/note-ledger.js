@@ -36,9 +36,16 @@ const TIER2_QUERY_PATH = "/api/crm/xhs/collected-notes/query";
 const TIER2_RECORD_PATH = "/api/crm/xhs/collected-notes/record";
 const CAPTURES_PATH = "/api/crm/captures";
 
-const lockTails = new Map();
-const storageIds = new WeakMap();
-let storageSeq = 0;
+const LOCKS_SYMBOL = Symbol.for("pagelens.xhs.noteLedger.locks.v1");
+const IDENTITY_PATH = "/api/identity";
+
+function lockState() {
+  const existing = globalThis[LOCKS_SYMBOL];
+  if (existing?.tails instanceof Map && existing?.ids instanceof WeakMap) return existing;
+  const created = { tails: new Map(), ids: new WeakMap(), seq: 0 };
+  globalThis[LOCKS_SYMBOL] = created;
+  return created;
+}
 
 /* ---------- storage (chrome area + map mocks, runtime.js:71-108) ---------- */
 
@@ -104,21 +111,51 @@ async function writeStored(store, key, value) {
 }
 
 function storageToken(store) {
+  const state = lockState();
   if (!store || (typeof store !== "object" && typeof store !== "function")) return "none";
-  let id = storageIds.get(store);
+  let id = state.ids.get(store);
   if (!id) {
-    storageSeq += 1;
-    id = String(storageSeq);
-    storageIds.set(store, id);
+    state.seq += 1;
+    id = String(state.seq);
+    state.ids.set(store, id);
   }
   return id;
 }
 
+function ledgerStorageKey(scopeKey) {
+  return `${XHS_NOTE_LEDGER_KEY}:${scopeKey}`;
+}
+
+function keywordStorageKey(scopeKey) {
+  return `${XHS_KEYWORD_STATE_KEY}:${scopeKey}`;
+}
+
+async function withWebLock(storageKey, fn) {
+  let locks = null;
+  try {
+    locks = globalThis.navigator?.locks;
+  } catch {
+    locks = null;
+  }
+  if (!locks || typeof locks.request !== "function") return fn();
+  let started = false;
+  try {
+    return await locks.request(storageKey, () => {
+      started = true;
+      return fn();
+    });
+  } catch (error) {
+    if (started) throw error;
+    return fn();
+  }
+}
+
 function withLock(store, storageKey, fn) {
+  const state = lockState();
   const token = `${storageToken(store)}:${storageKey}`;
-  const prev = lockTails.get(token) || Promise.resolve();
-  const run = prev.then(fn, fn);
-  lockTails.set(token, run.then(() => {}, () => {}));
+  const prev = state.tails.get(token) || Promise.resolve();
+  const run = prev.then(() => withWebLock(storageKey, fn), () => withWebLock(storageKey, fn));
+  state.tails.set(token, run.then(() => {}, () => {}));
   return run;
 }
 
@@ -336,32 +373,6 @@ function bucketWasPruned(existing, bucket) {
   return false;
 }
 
-function capBuckets(doc, keepKey) {
-  const keys = Object.keys(doc.buckets || {});
-  if (keys.length <= MAX_SCOPE_BUCKETS) return;
-  const ranked = keys
-    .filter(key => key !== keepKey)
-    .sort((left, right) => (nonNeg(doc.buckets[left]?.touchedAt) - nonNeg(doc.buckets[right]?.touchedAt))
-      || (left < right ? -1 : 1));
-  while (Object.keys(doc.buckets).length > MAX_SCOPE_BUCKETS && ranked.length) {
-    delete doc.buckets[ranked.shift()];
-  }
-}
-
-async function readDoc(store, key) {
-  const empty = key === XHS_KEYWORD_STATE_KEY ? { v: 1, scopes: {} } : { v: 1, buckets: {} };
-  if (!store) return empty;
-  const raw = await readStored(store, key);
-  const parsed = typeof raw === "string" ? cloneData(safeJson(raw)) : cloneData(raw);
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return empty;
-  if (key === XHS_KEYWORD_STATE_KEY) {
-    const scopes = parsed.scopes && typeof parsed.scopes === "object" && !Array.isArray(parsed.scopes) ? parsed.scopes : {};
-    return { v: 1, scopes };
-  }
-  const buckets = parsed.buckets && typeof parsed.buckets === "object" && !Array.isArray(parsed.buckets) ? parsed.buckets : {};
-  return { v: 1, buckets };
-}
-
 function safeJson(text) {
   try {
     return JSON.parse(text);
@@ -370,9 +381,110 @@ function safeJson(text) {
   }
 }
 
-async function writeLedger(store, doc) {
+async function removeStored(store, key) {
   if (!store) return;
-  await writeStored(store, XHS_NOTE_LEDGER_KEY, { v: 1, buckets: doc.buckets });
+  if (store instanceof Map) {
+    store.delete(key);
+    return;
+  }
+  if (typeof store.remove === "function") {
+    await callStorage(store.remove.bind(store), [key]);
+    return;
+  }
+  await writeStored(store, key, undefined);
+}
+
+async function listStoredKeys(store) {
+  if (!store) return [];
+  if (store instanceof Map) return [...store.keys()].filter(key => typeof key === "string");
+  if (typeof store.get !== "function") return [];
+  try {
+    const all = await callStorage(store.get.bind(store), [null]);
+    if (!all || typeof all !== "object" || Array.isArray(all)) return [];
+    return Object.keys(all);
+  } catch {
+    return [];
+  }
+}
+
+function parseStored(raw) {
+  if (typeof raw === "string") return safeJson(raw);
+  return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
+}
+
+function ownBucket(doc, scopeKey) {
+  const buckets = doc?.buckets;
+  if (!buckets || typeof buckets !== "object" || Array.isArray(buckets)) return null;
+  if (!Object.prototype.hasOwnProperty.call(buckets, scopeKey)) return null;
+  return buckets[scopeKey];
+}
+
+async function readScopeBucket(store, scopeKey, now) {
+  const empty = { bucket: emptyBucket(now), existed: false, pruned: false };
+  if (!store) return empty;
+  const directRaw = await readStored(store, ledgerStorageKey(scopeKey));
+  if (directRaw != null) {
+    const parsed = parseStored(directRaw);
+    const bucket = sanitizeBucket(parsed, now);
+    return { bucket, existed: true, pruned: bucketWasPruned(parsed, bucket) };
+  }
+  const legacyBucket = ownBucket(parseStored(await readStored(store, XHS_NOTE_LEDGER_KEY)), scopeKey);
+  if (legacyBucket == null) return empty;
+  const bucket = sanitizeBucket(legacyBucket, now);
+  return { bucket, existed: true, pruned: bucketWasPruned(legacyBucket, bucket) };
+}
+
+async function stripLegacyField(store, docKey, field, scopeKey) {
+  const parsed = parseStored(await readStored(store, docKey));
+  const table = parsed?.[field];
+  if (!table || typeof table !== "object" || Array.isArray(table)) return;
+  if (!Object.prototype.hasOwnProperty.call(table, scopeKey)) return;
+  const next = { ...table };
+  delete next[scopeKey];
+  if (Object.keys(next).length === 0) await removeStored(store, docKey);
+  else await writeStored(store, docKey, { v: 1, [field]: next });
+}
+
+async function writeScopeBucket(store, scopeKey, bucket) {
+  if (!store) return;
+  await writeStored(store, ledgerStorageKey(scopeKey), cloneData({
+    v: 1,
+    entries: bucket.entries,
+    hydratedAt: bucket.hydratedAt || 0,
+    lastBackendSyncAt: bucket.lastBackendSyncAt || 0,
+    nextSince: bucket.nextSince || "",
+    tier2UnsupportedAt: bucket.tier2UnsupportedAt || 0,
+    touchedAt: bucket.touchedAt || 0,
+  }));
+  await stripLegacyField(store, XHS_NOTE_LEDGER_KEY, "buckets", scopeKey);
+}
+
+async function removeScopeBucket(store, scopeKey) {
+  if (!store) return;
+  await removeStored(store, ledgerStorageKey(scopeKey));
+  await stripLegacyField(store, XHS_NOTE_LEDGER_KEY, "buckets", scopeKey);
+}
+
+async function capPrefixedScopes(store, prefix, keepScopeKey) {
+  const keys = (await listStoredKeys(store)).filter(key => key.startsWith(prefix));
+  if (keys.length <= MAX_SCOPE_BUCKETS) return;
+  const keep = `${prefix}${keepScopeKey}`;
+  const ranked = [];
+  for (const key of keys) {
+    if (key === keep) continue;
+    const raw = parseStored(await readStored(store, key));
+    ranked.push([key, nonNeg(raw?.touchedAt)]);
+  }
+  ranked.sort((left, right) => (left[1] - right[1]) || (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  let size = keys.length;
+  for (const [key] of ranked) {
+    if (size <= MAX_SCOPE_BUCKETS) break;
+    await removeStored(store, key);
+    const scopeKey = key.slice(prefix.length);
+    if (prefix === `${XHS_NOTE_LEDGER_KEY}:`) await stripLegacyField(store, XHS_NOTE_LEDGER_KEY, "buckets", scopeKey);
+    if (prefix === `${XHS_KEYWORD_STATE_KEY}:`) await stripLegacyField(store, XHS_KEYWORD_STATE_KEY, "scopes", scopeKey);
+    size -= 1;
+  }
 }
 
 function viewOf(bucket, scope) {
@@ -432,27 +544,55 @@ function statsOf(view) {
   };
 }
 
+function mergeEntryMaps(base, incoming, now) {
+  const entries = {};
+  const absorb = (id, entry) => {
+    if (!entry || !NOTE_ID_RE.test(id) || isDangerousKey(id)) return;
+    mergeOne(entries, { noteId: id, status: entry.status, at: entry.at }, now);
+  };
+  for (const [id, entry] of Object.entries(base || {})) absorb(id, entry);
+  for (const [id, entry] of Object.entries(incoming || {})) absorb(id, entry);
+  evictOldest(entries, NOTE_LEDGER_MAX_ENTRIES);
+  return entries;
+}
+
+function mergeBucketState(base, incoming, now, flags = {}) {
+  const bucket = emptyBucket(now);
+  bucket.entries = mergeEntryMaps(base?.entries, incoming?.entries, now);
+  bucket.hydratedAt = Math.max(nonNeg(base?.hydratedAt), nonNeg(incoming?.hydratedAt));
+  bucket.lastBackendSyncAt = Math.max(nonNeg(base?.lastBackendSyncAt), nonNeg(incoming?.lastBackendSyncAt));
+  if (flags.clearTier2) bucket.tier2UnsupportedAt = 0;
+  else if (flags.tier2UnsupportedAt != null) bucket.tier2UnsupportedAt = nonNeg(flags.tier2UnsupportedAt);
+  else bucket.tier2UnsupportedAt = Math.max(nonNeg(base?.tier2UnsupportedAt), nonNeg(incoming?.tier2UnsupportedAt));
+  if (flags.nextSince !== undefined) bucket.nextSince = flags.nextSince || "";
+  else bucket.nextSince = base?.nextSince || incoming?.nextSince || "";
+  bucket.touchedAt = now;
+  return bucket;
+}
+
 async function mutateBucket(opts, store, mutator) {
   const now = timeOf(opts);
   const scope = resolveScope(opts);
-  const doc = await readDoc(store, XHS_NOTE_LEDGER_KEY);
-  const existing = doc.buckets[scope.scopeKey];
-  const bucket = sanitizeBucket(existing, now);
-  const pruned = bucketWasPruned(existing, bucket);
-  const outcome = await mutator({ now, scope, bucket, existed: Boolean(existing), pruned });
+  const loaded = await readScopeBucket(store, scope.scopeKey, now);
+  const bucket = loaded.bucket;
+  const outcome = await mutator({ now, scope, bucket, existed: loaded.existed, pruned: loaded.pruned });
   if (outcome?.remove) {
-    if (existing) delete doc.buckets[scope.scopeKey];
-    if (store && existing) await writeLedger(store, doc);
+    if (loaded.existed) await removeScopeBucket(store, scope.scopeKey);
     return outcome.result;
   }
-  const shouldWrite = outcome?.write !== false || pruned;
+  const shouldWrite = outcome?.write !== false || loaded.pruned;
   if (shouldWrite) {
-    bucket.touchedAt = now;
-    doc.buckets[scope.scopeKey] = bucket;
-    capBuckets(doc, scope.scopeKey);
-    if (store) await writeLedger(store, doc);
+    const fresh = await readScopeBucket(store, scope.scopeKey, now);
+    const merged = mergeBucketState(fresh.bucket, bucket, now);
+    merged.touchedAt = now;
+    await writeScopeBucket(store, scope.scopeKey, merged);
+    await capPrefixedScopes(store, `${XHS_NOTE_LEDGER_KEY}:`, scope.scopeKey);
   }
   return outcome?.result;
+}
+
+function withScopeLock(store, scopeKey, fn) {
+  return withLock(store, ledgerStorageKey(scopeKey), fn);
 }
 
 function eachRawRecord(raw, out) {
@@ -552,15 +692,17 @@ function applyRecords(entries, raw, now, defaultStatus) {
 
 export async function loadXhsNoteLedger(opts = {}) {
   const store = storageStore(opts.storage);
-  return withLock(store, XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ scope, bucket, existed }) => {
-    if (!existed) return { write: false, result: emptyView(scope.scopeKey) };
-    return { result: viewOf(bucket, scope) };
+  const scope = resolveScope(opts);
+  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ scope: active, bucket, existed }) => {
+    if (!existed) return { write: false, result: emptyView(active.scopeKey) };
+    return { result: viewOf(bucket, active) };
   }));
 }
 
 export async function recordXhsNotesToLedger(records, opts = {}) {
   const store = storageStore(opts.storage);
-  return withLock(store, XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ now, scope, bucket, existed }) => {
+  const scope = resolveScope(opts);
+  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ now, scope: active, bucket, existed }) => {
     const applied = applyRecords(bucket.entries, records, now, "collected");
     if (!existed && applied.added === 0 && applied.updated === 0) {
       return {
@@ -568,7 +710,7 @@ export async function recordXhsNotesToLedger(records, opts = {}) {
         result: { added: 0, updated: 0, totalActive: 0, entries: {} },
       };
     }
-    const view = viewOf(bucket, scope);
+    const view = viewOf(bucket, active);
     return {
       result: {
         added: applied.added,
@@ -582,7 +724,8 @@ export async function recordXhsNotesToLedger(records, opts = {}) {
 
 export async function clearXhsNoteLedger(opts = {}) {
   const store = storageStore(opts.storage);
-  return withLock(store, XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ bucket, existed }) => {
+  const scope = resolveScope(opts);
+  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ bucket, existed }) => {
     if (!existed) return { write: false, result: { cleared: 0 } };
     return { remove: true, result: { cleared: Object.keys(bucket.entries).length } };
   }));
@@ -590,9 +733,10 @@ export async function clearXhsNoteLedger(opts = {}) {
 
 export async function getXhsNoteLedgerStats(opts = {}) {
   const store = storageStore(opts.storage);
-  return withLock(store, XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ scope, bucket, existed }) => {
-    if (!existed) return { write: false, result: statsOf(emptyView(scope.scopeKey)) };
-    return { write: false, result: statsOf(viewOf(bucket, scope)) };
+  const scope = resolveScope(opts);
+  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ scope: active, bucket, existed }) => {
+    if (!existed) return { write: false, result: statsOf(emptyView(active.scopeKey)) };
+    return { write: false, result: statsOf(viewOf(bucket, active)) };
   }));
 }
 
@@ -680,22 +824,22 @@ function normalizeRotationState(state, now) {
   return { keywords, setOffsets };
 }
 
-function capScopes(scopes, keepKey) {
-  const keys = Object.keys(scopes);
-  if (keys.length <= MAX_SCOPE_BUCKETS) return;
-  const ranked = keys
-    .filter(key => key !== keepKey)
-    .sort((left, right) => (nonNeg(scopes[left]?.touchedAt) - nonNeg(scopes[right]?.touchedAt))
-      || (left < right ? -1 : 1));
-  while (Object.keys(scopes).length > MAX_SCOPE_BUCKETS && ranked.length) delete scopes[ranked.shift()];
+async function readKeywordRaw(store, scopeKey) {
+  const direct = await readStored(store, keywordStorageKey(scopeKey));
+  if (direct != null) return direct;
+  const legacy = parseStored(await readStored(store, XHS_KEYWORD_STATE_KEY));
+  const scopes = legacy?.scopes;
+  if (!scopes || typeof scopes !== "object" || Array.isArray(scopes)) return null;
+  if (!Object.prototype.hasOwnProperty.call(scopes, scopeKey)) return null;
+  return scopes[scopeKey];
 }
 
 export async function loadXhsKeywordRotationState(opts = {}) {
   const store = storageStore(opts.storage);
-  return withLock(store, XHS_KEYWORD_STATE_KEY, async () => {
-    const scope = resolveScope(opts);
-    const doc = await readDoc(store, XHS_KEYWORD_STATE_KEY);
-    const raw = doc.scopes[scope.scopeKey];
+  const scope = resolveScope(opts);
+  return withLock(store, keywordStorageKey(scope.scopeKey), async () => {
+    if (!store) return emptyRotation();
+    const raw = await readKeywordRaw(store, scope.scopeKey);
     if (!raw || typeof raw !== "object") return emptyRotation();
     return normalizeRotationState(raw, timeOf(opts));
   });
@@ -707,13 +851,17 @@ export async function saveXhsKeywordRotationState(state, opts = {}) {
   if (!state || typeof state !== "object") return normalized;
   const store = storageStore(opts.storage);
   if (!store) return normalized;
-  return withLock(store, XHS_KEYWORD_STATE_KEY, async () => {
-    const scope = resolveScope(opts);
-    const doc = await readDoc(store, XHS_KEYWORD_STATE_KEY);
-    doc.scopes[scope.scopeKey] = { ...normalized, touchedAt: now };
-    capScopes(doc.scopes, scope.scopeKey);
+  const scope = resolveScope(opts);
+  return withLock(store, keywordStorageKey(scope.scopeKey), async () => {
     try {
-      await writeStored(store, XHS_KEYWORD_STATE_KEY, { v: 1, scopes: doc.scopes });
+      await writeStored(store, keywordStorageKey(scope.scopeKey), {
+        v: 1,
+        keywords: normalized.keywords,
+        setOffsets: normalized.setOffsets,
+        touchedAt: now,
+      });
+      await stripLegacyField(store, XHS_KEYWORD_STATE_KEY, "scopes", scope.scopeKey);
+      await capPrefixedScopes(store, `${XHS_KEYWORD_STATE_KEY}:`, scope.scopeKey);
     } catch { /* return the normalized state even if persistence fails */ }
     return normalized;
   });
@@ -870,33 +1018,99 @@ function buildHeaders(industryCode, post) {
   return headers;
 }
 
-async function fetchTimed(fetchFn, url, init, opts) {
+function swallow(promise) {
+  if (promise && typeof promise.then === "function") promise.then(() => {}, () => {});
+}
+
+function cancelBody(response, reader) {
+  try {
+    if (reader) swallow(reader.cancel());
+  } catch { /* the reader may already be closed */ }
+  try {
+    swallow(response?.body?.cancel?.());
+  } catch { /* the body may already be locked or closed */ }
+}
+
+async function readResponseText(response, onReader) {
+  const body = response?.body;
+  if (body && typeof body.getReader === "function") {
+    const reader = body.getReader();
+    onReader(reader);
+    const decoder = new TextDecoder();
+    let text = "";
+    while (true) {
+      const { done, value } = await reader.read();
+      if (value) text += decoder.decode(value, { stream: !done });
+      if (done) break;
+    }
+    text += decoder.decode();
+    return text;
+  }
+  if (response && typeof response.text === "function") return response.text();
+  return "";
+}
+
+function readJsonBody(response, deadline) {
+  let reader = null;
+  const stop = () => cancelBody(response, reader);
+  const aborted = new Promise(resolve => {
+    const fail = () => {
+      stop();
+      resolve({ error: deadline.timedOut() ? "timeout" : "aborted" });
+    };
+    if (deadline.signal.aborted) fail();
+    else deadline.signal.addEventListener("abort", fail, { once: true });
+  });
+  const read = (async () => {
+    try {
+      const text = await readResponseText(response, active => {
+        reader = active;
+      });
+      if (!text) return { value: null };
+      try {
+        return { value: JSON.parse(text) };
+      } catch {
+        return { value: null };
+      }
+    } catch (error) {
+      stop();
+      if (deadline.timedOut() || error?.name === "TimeoutError") return { error: "timeout" };
+      if (deadline.signal.aborted || error?.name === "AbortError") {
+        return { error: deadline.timedOut() ? "timeout" : "aborted" };
+      }
+      return { value: null };
+    }
+  })();
+  return Promise.race([read, aborted]);
+}
+
+async function fetchJsonTimed(fetchFn, url, init, opts) {
   if (opts.signal?.aborted) return { error: "aborted" };
   const deadline = openDeadline(opts.signal, timeoutOf(opts));
+  let response = null;
   try {
     if (deadline.signal.aborted) return { error: deadline.timedOut() ? "timeout" : "aborted" };
-    const response = await fetchFn(url, { ...init, signal: deadline.signal });
-    return { response };
-  } catch (error) {
-    if (opts.signal?.aborted) return { error: "aborted" };
-    if (deadline.timedOut() || error?.name === "TimeoutError") return { error: "timeout" };
-    if (error?.name === "AbortError") return { error: "aborted" };
-    return { error: "network" };
+    try {
+      response = await fetchFn(url, { ...init, signal: deadline.signal });
+    } catch (error) {
+      cancelBody(response);
+      if (opts.signal?.aborted && !deadline.timedOut()) return { error: "aborted" };
+      if (deadline.timedOut() || error?.name === "TimeoutError") return { error: "timeout" };
+      if (error?.name === "AbortError" || deadline.signal.aborted) {
+        return { error: deadline.timedOut() ? "timeout" : "aborted" };
+      }
+      return { error: "network" };
+    }
+    if (deadline.signal.aborted) {
+      cancelBody(response);
+      return { error: deadline.timedOut() ? "timeout" : "aborted" };
+    }
+    const body = await readJsonBody(response, deadline);
+    if (body.error) return { error: body.error, response };
+    return { response, json: body.value };
   } finally {
     deadline.close();
   }
-}
-
-async function readJson(response) {
-  try {
-    if (response && typeof response.json === "function") return await response.json();
-    if (response && typeof response.text === "function") {
-      const text = await response.text();
-      if (!text) return null;
-      return JSON.parse(text);
-    }
-  } catch { /* invalid payloads become a structured error */ }
-  return null;
 }
 
 function tier2Body(json) {
@@ -942,213 +1156,230 @@ function activeCount(bucket) {
   return Object.keys(bucket.entries).length;
 }
 
-async function syncUnlocked(opts, store) {
-  return mutateBucket(opts, store, async ({ now, scope, bucket, existed }) => {
-    if (opts.signal?.aborted) {
-      return {
-        write: false,
-        result: syncResult({ ok: false, source: "skipped", totalActive: activeCount(bucket), code: "aborted" }),
-      };
-    }
-    const fresh = existed && bucket.hydratedAt > 0 && now - bucket.hydratedAt < NOTE_LEDGER_HYDRATE_COOLDOWN_MS;
-    if (!opts.force && fresh) {
-      return {
-        write: false,
-        result: syncResult({
-          ok: true,
-          source: "cached",
-          added: 0,
-          totalActive: activeCount(bucket),
-          code: "cached",
-        }),
-      };
-    }
-    if (!scope.canSyncBackend || !scope.baseUrl) {
-      return {
-        write: false,
-        result: syncResult({ ok: false, source: "skipped", totalActive: activeCount(bucket), code: "sync_disabled" }),
-      };
-    }
-    let allowed = false;
-    try {
-      allowed = await hasHostPermission(scope.baseUrl, opts.requestPermission);
-    } catch {
-      allowed = false;
-    }
-    if (!allowed) {
-      return {
-        write: false,
-        result: syncResult({
-          ok: false,
-          source: "permission",
-          totalActive: activeCount(bucket),
-          code: "permission_denied",
-        }),
-      };
-    }
-    const fetchFn = resolveFetch(opts);
-    if (!fetchFn) {
-      return {
-        write: false,
-        result: syncResult({ ok: false, source: "error", totalActive: activeCount(bucket), code: "network" }),
-      };
-    }
+function isUnauthorizedCode(value) {
+  return value === -702 || value === "-702";
+}
 
-    let useCaptures = tier2UnsupportedFresh(bucket, now);
-    if (!useCaptures) {
-      const payload = { limit: TIER2_QUERY_LIMIT };
-      if (bucket.nextSince) payload.since = bucket.nextSince;
-      const queried = await fetchTimed(fetchFn, joinUrl(scope.baseUrl, TIER2_QUERY_PATH), {
-        method: "POST",
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        headers: buildHeaders(scope.industryCode, true),
-        body: JSON.stringify(payload),
-      }, opts);
-      if (queried.error) {
-        return {
-          write: false,
-          result: syncResult({
-            ok: false,
-            source: "collected_notes",
-            totalActive: activeCount(bucket),
-            code: queried.error,
-          }),
-        };
-      }
-      const status = Number(queried.response?.status);
-      if (status === 404) {
-        bucket.tier2UnsupportedAt = now;
-        useCaptures = true;
-      } else if (status !== 200) {
-        return {
-          write: false,
-          result: syncResult({
-            ok: false,
-            source: "collected_notes",
-            totalActive: activeCount(bucket),
-            code: httpCode(status),
-          }),
-        };
-      } else {
-        const parsed = tier2Body(await readJson(queried.response));
-        if (!parsed) {
-          return {
-            write: false,
-            result: syncResult({
-              ok: false,
-              source: "collected_notes",
-              totalActive: activeCount(bucket),
-              code: "invalid_payload",
-            }),
-          };
-        }
-        const applied = applyRecords(bucket.entries, parsed.notes, now, "collected");
-        if (parsed.nextSince !== undefined) bucket.nextSince = parsed.nextSince;
-        bucket.hydratedAt = now;
-        bucket.lastBackendSyncAt = now;
-        bucket.tier2UnsupportedAt = 0;
-        return {
-          result: syncResult({
-            ok: true,
-            source: "collected_notes",
-            added: applied.added,
-            totalActive: activeCount(bucket),
-            code: "ok",
-          }),
-        };
-      }
-    }
+function parseLiveIdentity(status, json) {
+  if (status === 401 || status === 403) return { unauthorized: true };
+  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+  if (isUnauthorizedCode(json.code) || isUnauthorizedCode(json.data?.code)) return { unauthorized: true };
+  const data = json.data;
+  const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
+  const nestedHasAccount = nested && (nested.tenantId != null || nested.userId != null || nested.identify != null);
+  const source = nestedHasAccount ? nested : json;
+  return {
+    tenantId: fieldText(source.tenantId),
+    userId: fieldText(source.userId),
+    identify: fieldText(source.identify),
+  };
+}
 
-    const collected = [];
-    const pages = pageLimit(opts);
-    for (let page = 0; page < pages; page += 1) {
-      if (opts.signal?.aborted) {
-        const applied = applyRecords(bucket.entries, collected, now, "collected");
-        return {
-          result: syncResult({
-            ok: false,
-            source: "crm_captures",
-            added: applied.added,
-            totalActive: activeCount(bucket),
-            code: "aborted",
-          }),
-        };
-      }
-      const params = new URLSearchParams({
-        platform: "xiaohongshu",
-        limit: String(CAPTURE_PAGE_SIZE),
-        offset: String(page * CAPTURE_PAGE_SIZE),
-        sort: "capturedAt",
-      });
-      const fetched = await fetchTimed(fetchFn, joinUrl(scope.baseUrl, `${CAPTURES_PATH}?${params}`), {
-        method: "GET",
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-        headers: buildHeaders(scope.industryCode, false),
-      }, opts);
-      if (fetched.error) {
-        const applied = applyRecords(bucket.entries, collected, now, "collected");
-        return {
-          result: syncResult({
-            ok: false,
-            source: "crm_captures",
-            added: applied.added,
-            totalActive: activeCount(bucket),
-            code: fetched.error,
-          }),
-        };
-      }
-      const status = Number(fetched.response?.status);
-      if (status !== 200) {
-        const applied = applyRecords(bucket.entries, collected, now, "collected");
-        return {
-          result: syncResult({
-            ok: false,
-            source: "crm_captures",
-            added: applied.added,
-            totalActive: activeCount(bucket),
-            code: httpCode(status),
-          }),
-        };
-      }
-      const items = captureItems(await readJson(fetched.response));
-      if (!items) {
-        const applied = applyRecords(bucket.entries, collected, now, "collected");
-        return {
-          result: syncResult({
-            ok: false,
-            source: "crm_captures",
-            added: applied.added,
-            totalActive: activeCount(bucket),
-            code: "invalid_payload",
-          }),
-        };
-      }
-      collected.push(...captureRecords(items, now));
-      if (items.length < CAPTURE_PAGE_SIZE) break;
-    }
-    const applied = applyRecords(bucket.entries, collected, now, "collected");
-    bucket.hydratedAt = now;
-    bucket.lastBackendSyncAt = now;
-    return {
-      result: syncResult({
-        ok: true,
-        source: "crm_captures",
-        added: applied.added,
-        totalActive: activeCount(bucket),
-        code: "ok",
-      }),
-    };
+function identityMatches(scope, live) {
+  if (!live || live.unauthorized) return false;
+  if (scope.identify === "1" && scope.tenantId && scope.tenantId !== "0") {
+    if (live.identify !== "1" || live.tenantId !== scope.tenantId) return false;
+    if (scope.userId && live.userId !== scope.userId) return false;
+    return true;
+  }
+  return live.tenantId === scope.tenantId && live.userId === scope.userId && live.identify === scope.identify;
+}
+
+function identityResultCode(result) {
+  if (result?.code === "unauthorized" || result?.code === "identity_mismatch") return result.code;
+  return result?.code || "identity_mismatch";
+}
+
+async function verifyLiveGatewayIdentity(fetchFn, scope, opts = {}) {
+  if (typeof fetchFn !== "function" || !scope?.baseUrl) return { ok: false, code: "network" };
+  if (opts.signal?.aborted) return { ok: false, code: "aborted" };
+  const fetched = await fetchJsonTimed(fetchFn, joinUrl(scope.baseUrl, IDENTITY_PATH), {
+    method: "GET",
+    credentials: "include",
+    cache: "no-store",
+    redirect: "error",
+    headers: buildHeaders(scope.industryCode, false),
+  }, opts);
+  if (fetched.error) return { ok: false, code: fetched.error };
+  const live = parseLiveIdentity(Number(fetched.response?.status) || 0, fetched.json);
+  if (live?.unauthorized) return { ok: false, code: "unauthorized" };
+  if (!identityMatches(scope, live)) return { ok: false, code: "identity_mismatch" };
+  return { ok: true, live };
+}
+
+async function safePermission(baseUrl, requestPermission) {
+  try {
+    return await hasHostPermission(baseUrl, requestPermission);
+  } catch {
+    return false;
+  }
+}
+
+async function commitHydration(store, scope, now, patch) {
+  return withScopeLock(store, scope.scopeKey, async () => {
+    const loaded = await readScopeBucket(store, scope.scopeKey, now);
+    const bucket = loaded.bucket;
+    const applied = applyRecords(bucket.entries, patch.records || [], now, "collected");
+    if (patch.hydratedAt != null) bucket.hydratedAt = patch.hydratedAt;
+    if (patch.lastBackendSyncAt != null) bucket.lastBackendSyncAt = patch.lastBackendSyncAt;
+    if (patch.clearTier2) bucket.tier2UnsupportedAt = 0;
+    else if (patch.tier2UnsupportedAt != null) bucket.tier2UnsupportedAt = patch.tier2UnsupportedAt;
+    if (patch.nextSince !== undefined) bucket.nextSince = patch.nextSince;
+    const fresh = await readScopeBucket(store, scope.scopeKey, now);
+    const merged = mergeBucketState(fresh.bucket, bucket, now, {
+      clearTier2: patch.clearTier2 === true,
+      tier2UnsupportedAt: patch.clearTier2 ? null : patch.tier2UnsupportedAt,
+      nextSince: patch.nextSince,
+    });
+    merged.touchedAt = now;
+    await writeScopeBucket(store, scope.scopeKey, merged);
+    await capPrefixedScopes(store, `${XHS_NOTE_LEDGER_KEY}:`, scope.scopeKey);
+    return { added: applied.added, totalActive: activeCount(merged) };
   });
+}
+
+async function hydrateFromBackend(fetchFn, scope, bucket, opts, now) {
+  let discoveredTier2Gap = false;
+  let useCaptures = tier2UnsupportedFresh(bucket, now);
+  if (!useCaptures) {
+    const payload = { limit: TIER2_QUERY_LIMIT };
+    if (bucket.nextSince) payload.since = bucket.nextSince;
+    const queried = await fetchJsonTimed(fetchFn, joinUrl(scope.baseUrl, TIER2_QUERY_PATH), {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: buildHeaders(scope.industryCode, true),
+      body: JSON.stringify(payload),
+    }, opts);
+    if (queried.error) return { write: false, source: "collected_notes", code: queried.error };
+    const status = Number(queried.response?.status) || 0;
+    if (status === 404) {
+      discoveredTier2Gap = true;
+      useCaptures = true;
+    } else if (status !== 200) {
+      return { write: false, source: "collected_notes", code: httpCode(status) };
+    } else {
+      const parsed = tier2Body(queried.json);
+      if (!parsed) return { write: false, source: "collected_notes", code: "invalid_payload" };
+      return {
+        write: true,
+        ok: true,
+        source: "collected_notes",
+        code: "ok",
+        records: parsed.notes,
+        nextSince: parsed.nextSince,
+        hydratedAt: now,
+        lastBackendSyncAt: now,
+        clearTier2: true,
+      };
+    }
+  }
+
+  const collected = [];
+  const pages = pageLimit(opts);
+  const gapPatch = discoveredTier2Gap ? { tier2UnsupportedAt: now } : {};
+  for (let page = 0; page < pages; page += 1) {
+    if (opts.signal?.aborted) {
+      return { write: true, ok: false, source: "crm_captures", code: "aborted", records: collected, ...gapPatch };
+    }
+    const params = new URLSearchParams({
+      platform: "xiaohongshu",
+      limit: String(CAPTURE_PAGE_SIZE),
+      offset: String(page * CAPTURE_PAGE_SIZE),
+      sort: "capturedAt",
+    });
+    const fetched = await fetchJsonTimed(fetchFn, joinUrl(scope.baseUrl, `${CAPTURES_PATH}?${params}`), {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: buildHeaders(scope.industryCode, false),
+    }, opts);
+    const failed = (code) => ({
+      write: true,
+      ok: false,
+      source: "crm_captures",
+      code,
+      records: collected,
+      ...gapPatch,
+    });
+    if (fetched.error) return failed(fetched.error);
+    const status = Number(fetched.response?.status) || 0;
+    if (status !== 200) return failed(httpCode(status));
+    const items = captureItems(fetched.json);
+    if (!items) return failed("invalid_payload");
+    collected.push(...captureRecords(items, now));
+    if (items.length < CAPTURE_PAGE_SIZE) break;
+  }
+  return {
+    write: true,
+    ok: true,
+    source: "crm_captures",
+    code: "ok",
+    records: collected,
+    hydratedAt: now,
+    lastBackendSyncAt: now,
+    ...gapPatch,
+  };
 }
 
 export async function syncXhsNoteLedgerFromBackend(opts = {}) {
   try {
     const store = storageStore(opts.storage);
-    return await withLock(store, XHS_NOTE_LEDGER_KEY, () => syncUnlocked(opts, store));
+    const scope = resolveScope(opts);
+    const now = timeOf(opts);
+    const snap = await withScopeLock(store, scope.scopeKey, () => readScopeBucket(store, scope.scopeKey, now));
+    const totalActive = activeCount(snap.bucket);
+    if (opts.signal?.aborted) {
+      return syncResult({ ok: false, source: "skipped", totalActive, code: "aborted" });
+    }
+    const fresh = snap.existed && snap.bucket.hydratedAt > 0 && now - snap.bucket.hydratedAt < NOTE_LEDGER_HYDRATE_COOLDOWN_MS;
+    if (!opts.force && fresh) {
+      return syncResult({ ok: true, source: "cached", added: 0, totalActive, code: "cached" });
+    }
+    if (!scope.canSyncBackend || !scope.baseUrl) {
+      return syncResult({ ok: false, source: "skipped", totalActive, code: "sync_disabled" });
+    }
+    if (!(await safePermission(scope.baseUrl, opts.requestPermission))) {
+      return syncResult({ ok: false, source: "permission", totalActive, code: "permission_denied" });
+    }
+    const fetchFn = resolveFetch(opts);
+    if (!fetchFn) return syncResult({ ok: false, source: "error", totalActive, code: "network" });
+    const identity = await verifyLiveGatewayIdentity(fetchFn, scope, opts);
+    if (!identity.ok) {
+      return syncResult({
+        ok: false,
+        source: "identity",
+        added: 0,
+        totalActive,
+        code: identityResultCode(identity),
+      });
+    }
+    const outcome = await hydrateFromBackend(fetchFn, scope, snap.bucket, opts, now);
+    if (!outcome.write) {
+      return syncResult({ ok: false, source: outcome.source, added: 0, totalActive, code: outcome.code });
+    }
+    if (!opts.signal?.aborted) {
+      const again = await verifyLiveGatewayIdentity(fetchFn, scope, opts);
+      if (!again.ok) {
+        return syncResult({
+          ok: false,
+          source: "identity",
+          added: 0,
+          totalActive,
+          code: identityResultCode(again),
+        });
+      }
+    }
+    const saved = await commitHydration(store, scope, now, outcome);
+    return syncResult({
+      ok: outcome.ok === true,
+      source: outcome.source,
+      added: saved.added,
+      totalActive: saved.totalActive,
+      code: outcome.code,
+    });
   } catch {
     return syncResult({ ok: false, source: "error", added: 0, totalActive: 0, code: "network" });
   }
@@ -1165,58 +1396,57 @@ function pushNotes(raw, now) {
   return notes;
 }
 
-async function pushUnlocked(records, opts, store) {
-  const now = timeOf(opts);
-  const scope = resolveScope(opts);
-  const notes = pushNotes(records, now);
-  if (!notes.length) return pushResult({ ok: true, synced: 0, code: "empty" });
-  const doc = await readDoc(store, XHS_NOTE_LEDGER_KEY);
-  const existing = doc.buckets[scope.scopeKey];
-  const bucket = sanitizeBucket(existing, now);
-  if (!scope.canSyncBackend || !scope.baseUrl) return pushResult({ code: "sync_disabled" });
-  if (tier2UnsupportedFresh(bucket, now)) return pushResult({ code: "endpoint_not_available" });
-  let allowed = false;
-  try {
-    allowed = await hasHostPermission(scope.baseUrl, opts.requestPermission);
-  } catch {
-    allowed = false;
-  }
-  if (!allowed) return pushResult({ code: "permission_denied" });
-  const fetchFn = resolveFetch(opts);
-  if (!fetchFn) return pushResult({ code: "network" });
-  if (opts.signal?.aborted) return pushResult({ code: "aborted" });
-  const fetched = await fetchTimed(fetchFn, joinUrl(scope.baseUrl, TIER2_RECORD_PATH), {
-    method: "POST",
-    credentials: "include",
-    cache: "no-store",
-    redirect: "error",
-    headers: buildHeaders(scope.industryCode, true),
-    body: JSON.stringify({ notes }),
-  }, opts);
-  if (fetched.error) return pushResult({ code: fetched.error });
-  const status = Number(fetched.response?.status);
-  if (status === 404) {
+async function rememberTier2Gap(store, scope, now) {
+  await withScopeLock(store, scope.scopeKey, async () => {
+    const loaded = await readScopeBucket(store, scope.scopeKey, now);
+    const bucket = loaded.bucket;
     bucket.tier2UnsupportedAt = now;
-    bucket.touchedAt = now;
-    doc.buckets[scope.scopeKey] = bucket;
-    capBuckets(doc, scope.scopeKey);
-    try {
-      if (store) await writeLedger(store, doc);
-    } catch { /* still report the endpoint gap */ }
-    return pushResult({ code: "endpoint_not_available" });
-  }
-  if (status !== 200 && status !== 201) return pushResult({ code: httpCode(status) });
-  const json = await readJson(fetched.response);
-  if (json && json.ok === false) return pushResult({ code: "rejected" });
-  const reported = Number(json?.data?.synced ?? json?.synced);
-  const synced = Number.isFinite(reported) && reported >= 0 ? Math.min(Math.floor(reported), notes.length) : notes.length;
-  return pushResult({ ok: true, synced, code: "ok" });
+    const fresh = await readScopeBucket(store, scope.scopeKey, now);
+    const merged = mergeBucketState(fresh.bucket, bucket, now, { tier2UnsupportedAt: now });
+    merged.touchedAt = now;
+    await writeScopeBucket(store, scope.scopeKey, merged);
+    await capPrefixedScopes(store, `${XHS_NOTE_LEDGER_KEY}:`, scope.scopeKey);
+  });
 }
 
 export async function pushXhsNotesToBackend(records, opts = {}) {
   try {
+    const now = timeOf(opts);
+    const scope = resolveScope(opts);
+    const notes = pushNotes(records, now);
+    if (!notes.length) return pushResult({ ok: true, synced: 0, code: "empty" });
     const store = storageStore(opts.storage);
-    return await withLock(store, XHS_NOTE_LEDGER_KEY, () => pushUnlocked(records, opts, store));
+    const snap = await withScopeLock(store, scope.scopeKey, () => readScopeBucket(store, scope.scopeKey, now));
+    if (!scope.canSyncBackend || !scope.baseUrl) return pushResult({ code: "sync_disabled" });
+    if (tier2UnsupportedFresh(snap.bucket, now)) return pushResult({ code: "endpoint_not_available" });
+    if (!(await safePermission(scope.baseUrl, opts.requestPermission))) return pushResult({ code: "permission_denied" });
+    const fetchFn = resolveFetch(opts);
+    if (!fetchFn) return pushResult({ code: "network" });
+    if (opts.signal?.aborted) return pushResult({ code: "aborted" });
+    const identity = await verifyLiveGatewayIdentity(fetchFn, scope, opts);
+    if (!identity.ok) return pushResult({ code: identityResultCode(identity) });
+    const fetched = await fetchJsonTimed(fetchFn, joinUrl(scope.baseUrl, TIER2_RECORD_PATH), {
+      method: "POST",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: buildHeaders(scope.industryCode, true),
+      body: JSON.stringify({ notes }),
+    }, opts);
+    if (fetched.error) return pushResult({ code: fetched.error });
+    const status = Number(fetched.response?.status) || 0;
+    if (status === 404) {
+      try {
+        await rememberTier2Gap(store, scope, now);
+      } catch { /* still report the endpoint gap */ }
+      return pushResult({ code: "endpoint_not_available" });
+    }
+    if (status !== 200 && status !== 201) return pushResult({ code: httpCode(status) });
+    const json = fetched.json;
+    if (json && json.ok === false) return pushResult({ code: "rejected" });
+    const reported = Number(json?.data?.synced ?? json?.synced);
+    const synced = Number.isFinite(reported) && reported >= 0 ? Math.min(Math.floor(reported), notes.length) : notes.length;
+    return pushResult({ ok: true, synced, code: "ok" });
   } catch {
     return pushResult({ code: "network" });
   }
