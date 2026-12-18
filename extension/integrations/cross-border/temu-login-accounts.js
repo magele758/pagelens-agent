@@ -384,7 +384,7 @@ export function createTemuLoginAccounts(api, {
     if (!entry.credential || view?.status !== 'logged-in' || view.accountId || !view.shopId ||
         current.accounts.some(row => row.id !== entry.id && row.shops?.some(shop => shop.shopId === view.shopId))) return;
     const signal = AbortSignal.timeout(12000);
-    const seller = await session('temu', { signal, chromeApi: api, keep: true, keepLoginTab: false, region: 'global' });
+    const seller = await session('temu', { signal, chromeApi: api, keep: true, accountOnly: true, waitForSellerRedirect: true, keepLoginTab: false, region: 'global' });
     if (!seller) return;
     try {
       if (shopKey(seller.name) !== shopKey(view.shopName)) return;
@@ -583,7 +583,7 @@ export function createTemuLoginAccounts(api, {
       // Opening the panel must never create a seller tab or initiate a login.
       if (!current.verifiedId || current.pendingId || switching) return viewOf(current, config);
       const signal = AbortSignal.timeout(15000);
-      const seller = await session('temu', { signal, chromeApi: browser, keep: true, region: 'global', create: false })
+      const seller = await session('temu', { signal, chromeApi: browser, keep: true, accountOnly: true, region: 'global', create: false })
         .catch(() => null);
       if (!seller) return viewOf(current, config);
       try {
@@ -599,8 +599,8 @@ export function createTemuLoginAccounts(api, {
       const signal = AbortSignal.timeout(action === 'refresh' ? 160_000 : 30_000);
       try {
         await readSellerRights();
-        const seller = checking
-          ? await session('temu', { signal, chromeApi: browser, keep: true, keepLoginTab: false, region: 'global' })
+        const seller = action === 'refresh'
+          ? await session('temu', { signal, chromeApi: browser, keep: true, accountOnly: true, waitForSellerRedirect: true, keepLoginTab: false, region: 'global' })
             .catch(error => { if (!usableLogin.has(error.code)) throw error; return null; })
           : await currentSeller(signal, browser);
         let active = signedOut();
