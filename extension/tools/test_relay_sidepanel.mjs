@@ -2792,3 +2792,124 @@ test("quick connect does not keep a stale success when a skipped poll later repo
   assert.doesNotMatch(quick.textContent, /已一键连接/);
   assert.doesNotMatch(status.textContent, /已一键连接/);
 });
+
+const QUICK_RELAY_TEXT = "已通过本机中继连接，可直接接收 Bot 任务。";
+const QUICK_ACTION_TEXT = "一键连接并开启 Bot 接单";
+
+function healthyTaskRelay(extra = {}) {
+  return {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+    ...extra,
+  };
+}
+
+function assertQuickConnectDropped(ctx) {
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  const status = ctx.q("[data-flow-release=status]");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(quick.dataset.tone, undefined);
+  assert.doesNotMatch(quick.textContent, /已通过本机中继连接/);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.doesNotMatch(status.textContent, /已通过本机中继连接/);
+  assert.doesNotMatch(status.textContent, /已一键连接/);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, QUICK_ACTION_TEXT);
+}
+
+async function connectThroughHealthyRelay(t, { poller, onMessage }) {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: poller,
+    pollNowResult: { ok: true, mode: "relay", skipped: true, reason: "relay_connected" },
+    onMessage,
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_RELAY_TEXT);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").dataset.tone, "ok");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
+  return ctx;
+}
+
+test("quick connect drops green relay status when relay disconnects during direct poll backoff", async (t) => {
+  let relay = healthyTaskRelay();
+  const poller = {
+    state: "relay_connected",
+    mode: "relay",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "",
+  };
+  const ctx = await connectThroughHealthyRelay(t, {
+    poller,
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+        relay = {
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
+        };
+      }
+      return { ok: true, value: relay };
+    },
+  });
+  Object.assign(poller, { state: "backoff", mode: "direct", lastError: "network_error" });
+  const toggle = ctx.q("#flow-release-relay-enabled");
+  toggle.checked = false;
+  toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+  await flushMicrotasks(24);
+  assertQuickConnectDropped(ctx);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
+  assert.equal(ctx.q("[data-flow-relay=state]").dataset.state, "disabled");
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled" && message.enabled === false), true);
+});
+
+test("quick connect drops green relay status when relay enters waiting during direct poll backoff", async (t) => {
+  const relay = healthyTaskRelay();
+  const poller = {
+    state: "relay_connected",
+    mode: "relay",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "",
+  };
+  const ctx = await connectThroughHealthyRelay(t, {
+    poller,
+    onMessage: async () => ({ ok: true, value: relay }),
+  });
+  const waiting = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    browserCount: 1,
+  };
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: {
+      newValue: { state: "backoff", lastError: "network_error" },
+    },
+    "pagelens.relay.status.v1": { newValue: waiting },
+  });
+  await flushMicrotasks(4);
+  assertQuickConnectDropped(ctx);
+  assert.equal(ctx.q("[data-flow-relay=upstream]").textContent, "当前上行模式：等待主浏览器登录");
+});
