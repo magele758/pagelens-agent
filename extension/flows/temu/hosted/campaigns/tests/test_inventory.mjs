@@ -561,3 +561,40 @@ for (const pageSize of [20, 500]) {
   assert.equal(result.skuCount, total);
   assert.ok(moves.length >= 6);
 }
+
+// Seller Central splits header/body tables and leaves page size blank for zero products.
+for (const mode of ["all", "live", "placeholder", "conflicting-count"]) {
+  const { api, dom, statusActivity } = fixture({ count: 0, plainStatusTabs: true });
+  const { document } = dom.window;
+  const selected = mode === "live" ? 1 : 0;
+  document.querySelector("main").innerHTML = `
+    <div class="TAB_tabContentInnerContainer_5">
+      <div class="TAB_tabItem_5 ${selected ? "" : "TAB_active_5"}">全部 ${selected ? 2 : 0}</div>
+      <div class="TAB_tabItem_5 ${selected ? "TAB_active_5" : ""}">在售中 ${mode === "conflicting-count" ? 1 : 0}</div>
+    </div>
+    <div class="TB_innerMiddle_5">
+      <div class="TB_header_5"><table><thead><tr><th>商品信息</th><th>经营站点</th><th>SKU ID</th><th>库存</th></tr></thead></table></div>
+      <div class="TB_body_5"><table><tbody></tbody></table>
+        <div class="TB_emptyData_5" ${mode === "placeholder" ? "hidden" : ""}><div>暂无数据</div></div>
+      </div>
+    </div>
+    <ul class="PGT_outerWrapper_5"><li>共有 0 条</li><li>每页 条</li></ul>
+    <div>更多机会商品</div><div class="TB_emptyData_5">暂无数据</div>`;
+  const streamed = [];
+  const begin = time;
+  const result = await readTemuInventory({ tabId: 1, expectedAccount: "Sample Shop A", activeOnly: true,
+    concurrency: 1, preferPageSize: 200, strictPageSize: true, expandVariants: true, fastSweep: true,
+    streamInventory: page => streamed.push(page) }, { api, storage, now: () => time,
+    pause: async (_, ms) => { time += Math.max(250, ms); } });
+  dom.window.close();
+  assert.equal(result.complete, mode === "all" || mode === "live", mode + JSON.stringify(result));
+  assert.equal(statusActivity().statusAttempts, 0);
+  assert.deepEqual(streamed, []);
+  if (result.complete) {
+    assert.equal(result.total, 0);
+    assert.equal(result.liveCount, 0);
+    assert.equal(result.pages, 1);
+    assert.deepEqual(result.products, []);
+    assert.ok(time - begin >= 1250);
+  }
+}

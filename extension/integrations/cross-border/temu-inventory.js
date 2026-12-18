@@ -258,7 +258,9 @@ export async function executeTemuInventory(params, context = {}, {
     const opsNote = opsSummary?.error ? " 部分经营数据未核实，请查看同步详情。" : opsSummary
       ? ` 已同步订单 ${opsSummary.orderCount} 条、活动 ${opsSummary.activityCount} 条、商品流量 ${opsSummary.performanceCount} 条。`
       : '';
-    const summary = `已读取 ${pages} 页，核对 ${skcCount} 个 SKC${sampled ? '（测速样本）' : ''}。${opsNote}`;
+    const summary = inventoryScope === 'active' && complete && !inventoryMaxPages && total === 0 && skcCount === 0
+      ? `当前店铺没有在售商品。${opsNote}`
+      : `已读取 ${pages} 页，核对 ${skcCount} 个 SKC${sampled ? '（测速样本）' : ''}。${opsNote}`;
     context.onInventory?.(result.products ?? []);
     return { status: uploadIssue ? 'needs_review' : 'completed',
       message: uploadIssue ? `${summary} ${uploadIssue}` : summary,
