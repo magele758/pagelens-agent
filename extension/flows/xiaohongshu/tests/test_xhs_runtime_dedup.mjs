@@ -1234,7 +1234,10 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
   const keyword = "护肤";
   const generalUrl = buildSearchUrl(keyword);
   const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
-  for (const mode of ["already-loading", "first-get-rejects", "pending-target-url"]) {
+  for (const mode of ["already-loading", "first-get-rejects", "pending-target-url", "pending-noisy-target-url"]) {
+    const noisyLatestUrl = `${latestUrl}&x=1`;
+    const pendingHref = mode === "pending-noisy-target-url" ? noisyLatestUrl : latestUrl;
+    const isPendingMode = mode === "pending-target-url" || mode === "pending-noisy-target-url";
     const makeHarness = () => {
       const base = createHarness({
         url: XHS_EXPLORE_URL,
@@ -1260,9 +1263,9 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
             rejectNextGet = mode === "first-get-rejects";
             base.state.tab = {
               ...base.state.tab,
-              url: mode === "pending-target-url" ? generalUrl : latestUrl,
-              ...(mode === "pending-target-url" ? { pendingUrl: latestUrl } : {}),
-              status: mode === "already-loading" || mode === "pending-target-url" ? "loading" : "complete",
+              url: isPendingMode ? generalUrl : latestUrl,
+              ...(isPendingMode ? { pendingUrl: pendingHref } : {}),
+              status: mode === "already-loading" || isPendingMode ? "loading" : "complete",
             };
             base.state.scripts.push({ name: req.func.name, arg });
             throw new Error("The frame was removed.");
@@ -1281,12 +1284,12 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
           if (movedToLatest && mode === "already-loading" && current) {
             return { ...current, status: "loading" };
           }
-          if (movedToLatest && mode === "pending-target-url" && current) {
+          if (movedToLatest && isPendingMode && current) {
             if (!pendingCompleted) {
               pendingCompleted = true;
-              return { ...current, url: generalUrl, pendingUrl: latestUrl, status: "loading" };
+              return { ...current, url: generalUrl, pendingUrl: pendingHref, status: "loading" };
             }
-            return { ...current, url: latestUrl, pendingUrl: undefined, status: "complete" };
+            return { ...current, url: pendingHref, pendingUrl: undefined, status: "complete" };
           }
           return current;
         },

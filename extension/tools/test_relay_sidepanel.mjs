@@ -3083,21 +3083,32 @@ test("quick connect never stays green on cached relay or direct polling/catalog 
   assert.equal(ctxA.q("[data-flow-release=quick-status]").dataset.tone, "alert");
   assert.doesNotMatch(ctxA.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
 
-  // Case B: direct mode reopening with polling enabled + catalog refresh while background rejects.
+  // Case B: direct mode reopening with polling enabled + codeless SW error + catalog refresh after background loss.
+  let releaseStatus = null;
+  let statusReply = () => new Promise((resolve) => {
+    releaseStatus = () => resolve({ ok: false, error: "service worker unavailable" });
+  });
   const ctxB = mountPanel(t, {
     flowStatus: connectedGatewayStatus({ taskPollingEnabled: true }),
     flowRelease: {
       fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
     },
   });
-  ctxB.window.chrome.runtime.sendMessage = async () => {
+  ctxB.window.chrome.runtime.sendMessage = async (message) => {
+    if (message?.type === "pl.flowTasks.status") return statusReply();
     throw new Error("Receiving end does not exist.");
   };
-  await flushMicrotasks(16);
+  await flushMicrotasks(8);
+  assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.notEqual(ctxB.q("[data-flow-release=quick-status]").dataset.tone, "ok");
+  releaseStatus?.();
+  await flushMicrotasks(12);
+  assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  statusReply = async () => ({ ok: false, error: "background gone" });
   ctxB.document.dispatchEvent(new ctxB.window.CustomEvent("pagelens-flow-catalog", {
     detail: { ok: true, mode: "remote", flows: [] },
   }));
-  await flushMicrotasks(8);
+  await flushMicrotasks(12);
   assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
   assert.notEqual(ctxB.q("[data-flow-release=quick-status]").dataset.tone, "ok");
   assert.doesNotMatch(ctxB.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);

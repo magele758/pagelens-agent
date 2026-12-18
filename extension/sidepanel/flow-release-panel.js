@@ -610,6 +610,7 @@ export function bindFlowReleasePanel(root, {
   let fallbackAccountSlot = "";
   let lastRelaySnapshot = null;
   let relayStatusSeq = 0;
+  let relaySnapshotSeq = 0;
   let activePairCode = "";
   let pairCodeExpiresAt = 0;
   let pairCodeTimer = null;
@@ -625,6 +626,7 @@ export function bindFlowReleasePanel(root, {
   let destroyed = false;
   let lastConfig = null;
   let lastPollerStatus = null;
+  let pollerChecked = false;
   let storedRevokedState = null;
   let quickConnectInFlight = false;
   let quickStatusLocked = false;
@@ -1172,6 +1174,7 @@ export function bindFlowReleasePanel(root, {
     }
 
     lastRelaySnapshot = snapshot;
+    relaySnapshotSeq += 1;
     const stateLabel = formatRelayStateLabel(snapshot.state);
     const roleLabel = formatRelayRoleLabel(snapshot);
     const upstreamLabel = formatRelayUpstreamModeLabel(snapshot);
@@ -1352,11 +1355,13 @@ export function bindFlowReleasePanel(root, {
 
   async function refreshPoller() {
     const raw = await sendFlowTask("pl.flowTasks.status");
+    pollerChecked = true;
     const parsed = unwrapRuntimeMessage(raw);
     if (parsed && typeof parsed === "object" && parsed.ok !== false && parsed.state) {
       lastPollerStatus = parsed;
-    } else if (raw?.ok === false && (raw?.code === "runtime_error" || raw?.code === "runtime_unavailable")) {
-      lastPollerStatus = { state: "error", code: raw.code, lastError: raw.code };
+    } else if (raw?.ok === false || raw == null) {
+      const errCode = clampText(raw?.code || raw?.error || "", 120) || "runtime_error";
+      lastPollerStatus = { state: "error", code: errCode, lastError: errCode };
     }
     if (isDeviceRevoked(lastConfig, lastPollerStatus)) {
       text(pollerLine, REVOKED_POLLER_TEXT);
@@ -1807,6 +1812,7 @@ export function bindFlowReleasePanel(root, {
     if (!current?.enabled) return false;
     if (current.revoked === true || current.revokedState?.revoked === true) return false;
     if (isDeviceRevoked(current)) return false;
+    if (!pollerChecked && !lastPollerStatus) return false;
     if (pollerBlocksQuickConnect(lastPollerStatus)) return false;
     if (current.taskPollingEnabled === true) return true;
     return isRelayReadyForTasks(lastRelaySnapshot);
@@ -1928,7 +1934,10 @@ export function bindFlowReleasePanel(root, {
       }
       return;
     }
-    if (result && result.ok !== false && result.mode === "remote") quickStatusLocked = false;
+    if (result && result.ok !== false && result.mode === "remote") {
+      quickStatusLocked = false;
+      void refreshPoller();
+    }
     if (!quickStatusLocked) applyQuickConnectChrome(lastConfig);
   }
 
@@ -2086,13 +2095,19 @@ export function bindFlowReleasePanel(root, {
 
   async function retireBrokenLocalRelay() {
     const seq = ++relayStatusSeq;
+    const snapBefore = relaySnapshotSeq;
     const fresh = await readFreshRelaySnapshot();
     if (destroyed) return lastRelaySnapshot;
     const stale = seq !== relayStatusSeq;
     if (fresh && !stale) renderRelayStatus(fresh, { seq });
-    if (!fresh && !stale) return null;
-    const snapshot = stale ? lastRelaySnapshot : fresh;
-    const enabled = snapshot?.enabled === true;
+    if (!fresh) {
+      if (relaySnapshotSeq !== snapBefore) return lastRelaySnapshot;
+      if (lastRelaySnapshot?.connected === true) return null;
+      const enabled = lastRelaySnapshot?.enabled === true || relayEnabledInput?.checked === true;
+      if (!enabled) return null;
+    }
+    const snapshot = fresh && !stale ? fresh : lastRelaySnapshot;
+    const enabled = snapshot?.enabled === true || (!fresh && relayEnabledInput?.checked === true);
     if (!enabled || snapshot?.connected === true) return snapshot || null;
     const disableSeq = ++relayStatusSeq;
     const raw = await sendRelayMessage({
@@ -2225,10 +2240,10 @@ export function bindFlowReleasePanel(root, {
         if (pollingInput) pollingInput.checked = true;
       }
       const relaySnapshot = await retireBrokenLocalRelay();
-      const relaySeqAfterRetire = relayStatusSeq;
+      const relaySnapAfterRetire = relaySnapshotSeq;
       const liveRelayHealthy = () => {
         if (String(lastPollerStatus?.state || "") === "error") return false;
-        if (!relaySnapshot && relayStatusSeq === relaySeqAfterRetire) return false;
+        if (!relaySnapshot && relaySnapshotSeq === relaySnapAfterRetire) return false;
         return lastRelaySnapshot
           ? isRelayReadyForTasks(lastRelaySnapshot)
           : isRelayReadyForTasks(relaySnapshot);

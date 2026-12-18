@@ -284,7 +284,10 @@ async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {
       navigateIfMatched: true,
       allowInactive: ctx.allowInactive,
     });
-    if (forceSameUrl && result && liveUrl && liveUrl !== href && result.url === liveUrl) return null;
+    if (forceSameUrl && result) {
+      if (liveUrl && liveUrl !== href && result.url === liveUrl) return null;
+      if (live?.pendingUrl && live.pendingUrl !== href && result.url === live.pendingUrl) return null;
+    }
     return result;
   });
   if (next) ctx.tab = next;
