@@ -242,12 +242,30 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
         : "fast",
     };
     const discover = typeof opts.discoverLeads === "function" ? opts.discoverLeads : runXhsLeadDiscovery;
+    const readOnlyRelay = opts.dedupScopeStatus?.readOnlyRelay === true && !opts.flowReleaseStatus;
+    const allowBackendDedupWrite = readOnlyRelay
+      ? false
+      : plan.autoUploadCrm === true && typeof opts.confirmCrmWrite === "function";
+    const confirmBackendDedupWrite = allowBackendDedupWrite
+      ? async () => {
+          if (plan.autoUploadCrm !== true || typeof opts.confirmCrmWrite !== "function") return false;
+          if (!await opts.confirmCrmWrite()) return false;
+          const current = await loadXhsBotSettings(opts.flowReleaseStatus, opts.storage);
+          return current.autoUploadCrm === true
+            && current.marketingGoal === plan.marketingGoal
+            && current.autoUploadTier === plan.autoUploadTier;
+        }
+      : null;
     const result = await runXhsCollectAutomation(job, {
       signal,
       settings: {},
       storage: opts.storage,
       fetchImpl: opts.fetchImpl,
       flowReleaseStatus: opts.flowReleaseStatus,
+      dedupScopeStatus: opts.dedupScopeStatus ?? null,
+      syncBackendDedup: readOnlyRelay ? false : undefined,
+      allowBackendDedupWrite,
+      confirmBackendDedupWrite,
       requestCrmPermission: async pattern => (await permissions?.contains?.({ origins: [pattern] })) === true,
       uploadToCrm: input => uploadXhsBotLeads(input, plan, opts),
       getTab: async () => undefined,

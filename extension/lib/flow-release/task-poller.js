@@ -1265,6 +1265,19 @@ export function createFlowTaskPoller(deps = {}) {
           return Boolean(fresh?.allowed && fresh.mode === "remote" && !fresh.degradedOffline &&
             fresh.verifiedIdentity?.scope && fresh.verifiedIdentity.scope === identity.scope);
         };
+      } else if (task.flowId === XHS_PILOT_FLOW_ID && (reportViaRelay || activeRelay) && prepared.verifiedIdentity) {
+        // Relay stays read-only: no gateway model client and no CRM write confirmation.
+        // The verified identity still isolates the local dedup ledger per account.
+        const { baseUrl, deviceId, accountSlot, industryCode } = config;
+        execOpts.dedupScopeStatus = {
+          enabled: true,
+          baseUrl,
+          deviceId,
+          accountSlot,
+          industryCode,
+          identity: prepared.verifiedIdentity,
+          readOnlyRelay: true,
+        };
       }
       const result = await executor(task.params, execOpts);
       return finish({ status: "succeeded", result });

@@ -14,6 +14,11 @@ import {
 } from "../lib/flow-release/index.js";
 import { createFlowTaskPoller, installFlowTaskPoller } from "../lib/flow-release/task-poller.js";
 import {
+  loadXhsNoteLedger,
+  recordXhsNotesToLedger,
+  resolveXhsDedupScope,
+} from "../flows/xiaohongshu/note-ledger.js";
+import {
   computeJitteredDelay,
   detectBrowserProfileHint,
   detectBrowserVendor,
@@ -2247,8 +2252,132 @@ test("relay dispatch never injects flowReleaseStatus or confirmCrmWrite for XHS 
       headless: true,
       paramsCap: prepared.paramsCap,
       remotePayload: prepared.payload,
+      dedupScopeStatus: {
+        enabled: true,
+        baseUrl: GATEWAY,
+        deviceId: SAVED.deviceId,
+        accountSlot: SAVED.accountSlot,
+        industryCode: "88",
+        identity: verifiedIdentity,
+        readOnlyRelay: true,
+      },
     });
   }
+});
+
+test("relay XHS tasks isolate verified accounts and stay read-only", async () => {
+  const flowId = "xhs-lead-discovery";
+  const accounts = [
+    {
+      label: "account-a",
+      noteId: "relayNoteA1",
+      identity: {
+        tenantId: "tenant-a",
+        userId: "user-a",
+        identify: "0",
+        edition: "0",
+        scope: "tenant-a:user-a:0:0",
+      },
+    },
+    {
+      label: "account-b",
+      noteId: "relayNoteB2",
+      identity: {
+        tenantId: "tenant-b",
+        userId: "user-b",
+        identify: "0",
+        edition: "0",
+        scope: "tenant-b:user-b:0:0",
+      },
+    },
+  ];
+  const seen = [];
+  const crmOrModel = [];
+  const h = await createHarness({
+    flowReleaseClient: {
+      async prepareFlowExecution(_id, _options) {
+        const account = accounts[seen.length];
+        return {
+          allowed: true,
+          mode: "remote",
+          payload: { limits: { maxNotes: 2 } },
+          paramsCap: { maxNotes: 1 },
+          verifiedIdentity: account.identity,
+          degradedOffline: false,
+        };
+      },
+    },
+    executors: {
+      [flowId]: async (_params, execOpts) => {
+        seen.push(execOpts);
+        return { ok: true };
+      },
+    },
+    onFetch: (call) => {
+      const url = String(call.url);
+      if (url.includes("/api/crm") || url.includes("/chat/completions") || url.includes("collected-notes")) {
+        crmOrModel.push(url);
+      }
+      assert.fail(`relay dispatch must not call the network: ${url}`);
+    },
+  });
+  await seed(h, { industryCode: "88" });
+
+  for (const account of accounts) {
+    const outcome = await h.poller.executeDispatchedTask({
+      taskId: `xhs-relay-${account.label}`,
+      flowId,
+      capabilityKind: "flow",
+      leaseToken: `lease-${account.label}`,
+      params: { keywords: ["AI 工具"] },
+    }, {
+      reportViaRelay: true,
+      relayScope: account.identity,
+      relayBaseUrl: GATEWAY,
+      getRelayScope: () => account.identity,
+    });
+    assert.equal(outcome.status, "succeeded", account.label);
+  }
+
+  assert.equal(seen.length, 2);
+  assert.equal(crmOrModel.length, 0);
+  assert.equal(h.calls.length, 0);
+  const ledger = new Map();
+  const scopes = [];
+  for (const [index, account] of accounts.entries()) {
+    const execOpts = seen[index];
+    assert.equal(execOpts.flowReleaseStatus, undefined, account.label);
+    assert.equal(execOpts.confirmCrmWrite, undefined, account.label);
+    assert.equal(Object.hasOwn(execOpts, "flowReleaseStatus"), false, account.label);
+    assert.equal(Object.hasOwn(execOpts, "confirmCrmWrite"), false, account.label);
+    assert.equal(execOpts.dedupScopeStatus.readOnlyRelay, true, account.label);
+    assert.deepEqual(execOpts.dedupScopeStatus.identity, account.identity, account.label);
+    assert.equal(execOpts.dedupScopeStatus.enabled, true, account.label);
+    assert.equal(execOpts.dedupScopeStatus.baseUrl, GATEWAY, account.label);
+    const scope = resolveXhsDedupScope({ flowReleaseStatus: execOpts.dedupScopeStatus });
+    scopes.push(scope);
+    assert.notEqual(scope.scopeKey, "local:default", account.label);
+    assert.equal(scope.scopeKey.startsWith("local:"), false, account.label);
+    await recordXhsNotesToLedger(
+      [{ noteId: account.noteId, status: "collected", at: 1_700_000_000_000 }],
+      { storage: ledger, flowReleaseStatus: execOpts.dedupScopeStatus, now: 1_700_000_000_000 },
+    );
+  }
+  assert.notEqual(scopes[0].scopeKey, scopes[1].scopeKey);
+  const loadedA = await loadXhsNoteLedger({
+    storage: ledger,
+    flowReleaseStatus: seen[0].dedupScopeStatus,
+    now: 1_700_000_000_000,
+  });
+  const loadedB = await loadXhsNoteLedger({
+    storage: ledger,
+    flowReleaseStatus: seen[1].dedupScopeStatus,
+    now: 1_700_000_000_000,
+  });
+  assert.equal(loadedA.skipIds.has(accounts[0].noteId), true);
+  assert.equal(loadedA.skipIds.has(accounts[1].noteId), false);
+  assert.equal(loadedB.skipIds.has(accounts[1].noteId), true);
+  assert.equal(loadedB.skipIds.has(accounts[0].noteId), false);
 });
 
 test("XHS Bot synthetic AbortError with active poller signal never leaks secret code or message", async (t) => {
