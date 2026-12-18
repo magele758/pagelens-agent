@@ -105,16 +105,23 @@ export function inspectHostedSellerPage(platform, { identityOnly = false, prefer
 
 export async function hostedSession(platform, { shopId = defaultHostedShopId, region, windowId, signal,
   create = true, timeout, chromeApi = chrome, previousTabId, previousOwned = false, keep = false,
-  preferredTabId, fresh = false, keepLoginTab = true, waitForSellerRedirect = false } = {}) {
+  preferredTabId, accountOnly = false, fresh = false, keepLoginTab = true, waitForSellerRedirect = false } = {}) {
   const target = new URL(hostedListUrl(platform, shopId, region || "global"));
   const anyTemuRegion = platform === "temu" && !region;
+  const identity = platform === "temu" && accountOnly;
+  const matches = (value, anyRegion = false) => {
+    if (sameList(value, target, anyRegion)) return true;
+    if (!identity) return false;
+    const url = urlOf(value);
+    return url?.origin === target.origin && ["/", "/main", "/home", "/portal", "/portal/"].includes(url.pathname);
+  };
   const tabs = chromeApi.tabs;
   const previous = !fresh && Number.isInteger(previousTabId) && await tabs.get(previousTabId).catch(() => null);
   const queryUrls = anyTemuRegion
     ? Object.values(TEMU_REGION_ORIGINS).map(o => o + "/*")
     : [target.origin + "/*"];
   const all = fresh ? [] : await tabs.query({ url: queryUrls });
-  const matching = all.filter(tab => sameList(tab.pendingUrl || tab.url, target, anyTemuRegion));
+  const matching = all.filter(tab => matches(tab.pendingUrl || tab.url, anyTemuRegion));
   matching.sort((a, b) => Number(b.id === preferredTabId) - Number(a.id === preferredTabId) ||
     Number(b.windowId === windowId) - Number(a.windowId === windowId) ||
     Number(b.active) - Number(a.active) || (b.lastAccessed || 0) - (a.lastAccessed || 0));
@@ -122,14 +129,14 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
   let owned = Boolean(tab && tab.id === previousTabId && previousOwned);
   const prevOrigin = urlOf(previous?.url)?.origin;
   const prevOriginMatches = prevOrigin && (prevOrigin === target.origin || (anyTemuRegion && Object.values(TEMU_REGION_ORIGINS).includes(prevOrigin)));
-  if (!tab && previous && previousOwned && prevOriginMatches &&
+  if (!identity && !tab && previous && previousOwned && prevOriginMatches &&
       ["/", "/portal", "/portal/", "/home", "/main"].includes(urlOf(previous.url).pathname)) {
     tab = await tabs.update(previous.id, { url: (anyTemuRegion ? prevOrigin + "/goods/list" : target.href) });
     owned = true;
   }
   if (!tab && create) {
     signal?.throwIfAborted();
-    tab = await tabs.create({ url: target.href, active: false, ...(Number.isInteger(windowId) && { windowId }) });
+    tab = await tabs.create({ url: identity ? target.origin + "/" : target.href, active: false, ...(Number.isInteger(windowId) && { windowId }) });
     owned = true;
   }
   if (!tab) return null;
@@ -145,13 +152,13 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
     const live = await tabs.get(tab.id).catch(() => null);
     const url = live?.pendingUrl || live?.url;
     if (live && live.windowId === tab.windowId &&
-        (sameList(url, target) || !keepLoginTab && isHostedLoginUrl(url, platform))) await tabs.remove(tab.id).catch(() => {});
+        (matches(url) || !keepLoginTab && isHostedLoginUrl(url, platform))) await tabs.remove(tab.id).catch(() => {});
   };
   try {
     do {
       signal?.throwIfAborted();
       const live = await tabs.get(tab.id).catch(() => null);
-      if (!live) throw new Error(`${shopName(platform)} 商品列表标签已关闭。`);
+      if (!live) throw new Error(`${shopName(platform)} ${identity ? "卖家中心" : "商品列表"}标签已关闭。`);
       const url = live.url;
       let view;
       const busy = tabLoading(live);
@@ -162,8 +169,9 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
             urlOf(url)?.origin === target.origin && urlOf(url)?.pathname === "/auth/authentication";
           if (!redirect || Date.now() - startedAt >= 15_000) view = { status: "login" };
         }
-        else if (sameList(url, target)) {
-          const results = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage, args: [platform] })
+        else if (matches(url)) {
+          const results = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage,
+            args: identity ? [platform, { identityOnly: true, preferSellerHeader: true, expectedUrl: url }] : [platform] })
             .catch(() => []);
           if ((await tabs.get(live.id).catch(() => null))?.url === url) view = results[0]?.result;
         }
@@ -193,7 +201,7 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
       if (!canWait) break;
       await waitForTemu(signal, 250);
     } while (true);
-    throw new Error(`${shopName(platform)} 商品列表尚未就绪，请稍后重试。`);
+    throw new Error(`${shopName(platform)} ${identity ? "卖家中心" : "商品列表"}尚未就绪，请稍后重试。`);
   } finally {
     if (!leaveForLogin && (!leased || signal?.aborted)) await release();
   }

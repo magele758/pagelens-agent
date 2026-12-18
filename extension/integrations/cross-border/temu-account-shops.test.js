@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
-import { inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
+import { hostedSession, inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
 import { inspectShopMenu, fetchSellerAccountShops } from './temu-account-shops.js';
 
 const url = 'https://agentseller.temu.com/goods/list';
@@ -131,4 +131,31 @@ test('only a complete matching Temu mobile can link a manually authenticated sho
       assert.equal(JSON.stringify(result).includes('1234'), false);
     }
   } finally { window.close(); }
+});
+
+test('account verification reuses seller headers or leases one inactive home, never a product form', async () => {
+  const home = new URL('/', url).href;
+  for (const existing of [home, url, home + 'goods/create/category', null]) {
+    const reuse = existing === home || existing === url;
+    const created = [], removed = [];
+    const tab = { id: 7, windowId: 1, url: existing, status: 'complete' };
+    const chromeApi = {
+      tabs: {
+        query: async () => existing ? [tab] : [],
+        create: async opts => { created.push(opts); return { ...tab, id: 8, ...opts }; },
+        get: async id => id === 7 ? tab : { ...tab, id, url: home },
+        remove: async id => { removed.push(id); },
+      },
+      scripting: { executeScript: async ({ args }) => {
+        assert.deepEqual(args, ['temu', { identityOnly: true, preferSellerHeader: true, expectedUrl: reuse ? existing : home }]);
+        return [{ result: { status: 'ready', name: 'One' } }];
+      } },
+    };
+    const result = await hostedSession('temu', { chromeApi, region: 'global', accountOnly: true, keep: true, timeout: 500 });
+    assert.equal(result.name, 'One');
+    assert.deepEqual(created, reuse ? [] : [{ url: home, active: false }]);
+    assert.deepEqual(removed, []);
+    await result.release();
+    assert.deepEqual(removed, reuse ? [] : [8]);
+  }
 });
