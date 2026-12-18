@@ -101,7 +101,7 @@ export async function readTemuAccountShops(api, seller, signal, { reportSignOut 
     catalogTab(live) && live.url === url && live.windowId === windowId ? data.result : null;
 }
 
-// Serialized into the top frame. The menu only establishes names. Never use a
+// Serialized into the top frame. The menu establishes names and management modes only. Never use a
 // row index or a display name as a mall ID, or interact with confirmation dialogs.
 export async function inspectShopMenu(expectedUrl, current, target, expectedNames) {
   if (location.href !== expectedUrl || location.origin !== 'https://agentseller.temu.com' ||
@@ -128,13 +128,22 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
         continue;
       }
       const nodes = rows.map(row => unique(row, 'mallName'));
-      // Temu nests the semi-managed badge inside mallName. Strip only the
-      // badge on a detached copy, never a substring of a real shop name.
-      const names = nodes.map(node => {
+      // In this switcher full management is the unbadged default. Read the
+      // badge separately: a real shop name can itself contain “半托管”.
+      const shops = nodes.map((node, index) => {
         const copy = node?.cloneNode(true);
-        copy?.querySelectorAll('[class*="account-info_semiTag__"]').forEach(tag => tag.remove());
-        return label(copy);
+        const badge = '[class*="account-info_semiTag__"],[class*="account-info_fullTag__"]';
+        copy?.querySelectorAll(badge).forEach(tag => tag.remove());
+        const row = rows[index];
+        const tags = [...row.querySelectorAll(badge)].filter(visible);
+        // Some layouts put the badge beside mallName instead of inside it.
+        const siblings = [...row.children].filter(el => !el.contains(node) && /^(半|全)托管$/u.test(label(el)) && visible(el));
+        const modes = new Set([...tags, ...siblings].map(label));
+        const mode = modes.size ? [...modes][0] : '全托管';
+        const managementType = modes.size > 1 ? '' : mode === '半托管' ? 'semi' : mode === '全托管' ? 'full' : '';
+        return { shopName: label(copy), ...(managementType && { managementType }) };
       });
+      const names = shops.map(shop => shop.shopName);
       const active = rows.filter(row => row.innerText.split(/\n/u).some(line => line.trim() === '当前登录'));
       if (location.href !== expectedUrl || label(unique(button, 'mallInfo')) !== current ||
           active.length !== 1 || names[rows.indexOf(active[0])] !== current ||
@@ -146,7 +155,7 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
         switching = true;
         nodes[names.indexOf(target)].click();
       }
-      return names;
+      return shops;
     }
     return null;
   } finally {
