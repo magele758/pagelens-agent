@@ -81,6 +81,14 @@ function emptyLangfuse() {
 }
 
 export const SUMMARY_INPUT_TOKENS = 200000;
+export const AGENT_INBOX_VERSION = 2;
+
+export function isAgentInboxEnabled(raw) {
+  // v1 defaulted agentInboxEnabled and agentBridgeEnabled to false and persisted those implicit values.
+  // Upgrading v1 storage to v2 turns both on by default; explicit opt-out on v2+ (or partial overrides without v1) is respected.
+  if (raw?.agentInboxVersion === 1) return true;
+  return raw?.agentInboxEnabled !== false;
+}
 
 export function normalizeSummaryInputTokens(value) {
   const tokens = Number(value);
@@ -103,8 +111,8 @@ export function defaultSettings() {
     shareActiveTab: true,
     nativeShell: true,
     cdpInput: true,
-    agentInboxEnabled: false,
-    agentInboxVersion: 1,
+    agentInboxEnabled: true,
+    agentInboxVersion: AGENT_INBOX_VERSION,
     agentPromptEnabled: true,
     ...normalizeBridgeSettings(),
     agentGatewayEnabled: false,
@@ -174,11 +182,11 @@ export function normalizeSettings(raw) {
   merged.uiThemeColors = normalizeThemeColors(raw?.uiThemeColors);
   merged.nativeShell = raw?.nativeShell !== false;
   merged.cdpInput = raw?.cdpInput !== false;
-  // Before v1 the inbox was on by default and that implicit `true` got persisted; only an explicit opt-in counts.
-  merged.agentInboxEnabled = raw?.agentInboxVersion >= 1 && raw?.agentInboxEnabled === true;
-  merged.agentInboxVersion = 1;
+  merged.agentInboxEnabled = isAgentInboxEnabled(raw);
+  merged.agentInboxVersion = AGENT_INBOX_VERSION;
   merged.agentPromptEnabled = raw?.agentPromptEnabled !== false;
   Object.assign(merged, normalizeBridgeSettings(raw));
+  if (raw?.agentInboxVersion === 1) merged.agentBridgeEnabled = true;
   merged.agentGatewayEnabled = raw?.agentGatewayEnabled === true;
   merged.hitlMode = ["strict", "balanced", "autonomous"].includes(raw?.hitlMode) ? raw.hitlMode : "balanced";
   merged.researchWindowEnabled = raw?.researchWindowEnabled !== false;

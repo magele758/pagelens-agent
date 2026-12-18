@@ -10,7 +10,7 @@ import { keyEvents } from "../cdp-input.js";
 import { inject, injectMain, restrictedUrl } from "../chrome.js";
 import { pasteIntoPage } from "./page-fns.js";
 import { cosePublish } from "./companions.js";
-import { loadSettings } from "../storage.js";
+import { isAgentInboxEnabled, loadSettings } from "../storage.js";
 import { createSidepanelFlowRelease, XHS_PILOT_FLOW_ID } from "../flow-release/index.js";
 import { XHS_COLLECT_INBOX_ACTION, runXhsCollectAutomation } from "../../flows/xiaohongshu/automation.js";
 import { allowedDraftUrl, japaneseSourceId, runNativeDraft } from "../../skills/tiktok-mx-draft/tiktok-mx-native.mjs";
@@ -95,19 +95,19 @@ function sleep(ms) {
   return new Promise((r) => setTimeout(r, ms));
 }
 
-async function ensureDirs() {
+async function ensureDirs(opts = {}) {
   if (gate.dirsReady()) return;
   for (const path of [INBOX_ROOT, OUTBOX_ROOT, `${INBOX_ROOT}/${PROCESSED_REL}`]) {
-    const res = await nativeFs({ action: "ensureDir", path });
+    const res = await nativeFs({ action: "ensureDir", path }, { interactive: opts.interactive });
     if (!res?.ok) throw new Error(res?.error || `ensureDir failed: ${path}`);
   }
   gate.markDirsReady();
 }
 
-async function listInboxJobs() {
+async function listInboxJobs(opts = {}) {
   const id = chrome.runtime?.id;
   const inboxId = /^[a-p]{32}$/.test(id || "") ? id : undefined;
-  const res = await nativeFs({ action: "readdir", root: INBOX_ROOT, rel: "", inboxId });
+  const res = await nativeFs({ action: "readdir", root: INBOX_ROOT, rel: "", inboxId }, { interactive: opts.interactive });
   if (!res?.ok) throw new Error(res?.error || "list inbox failed");
   const pending = (items, root) => (items || [])
     .filter(entry => entry.kind === "file" && String(entry.name).toLowerCase().endsWith(".json"))
@@ -1128,15 +1128,25 @@ export async function pollAgentInboxOnce(deps = {}) {
 
   try {
     await expireAgentPrompt();
+    const interactive = deps?.interactive === true;
     const settings = await loadSettings();
     if (settings.agentInboxEnabled !== true) return { skipped: true, reason: "disabled" };
     checkApprovals = true;
+    const nativeDenied = await requireOptionalFeature("nativeMessaging", { interactive });
+    if (nativeDenied) {
+      if (!interactive) return { skipped: true, reason: "permission_required", error: nativeDenied };
+      return {
+        ok: false,
+        error: nativeDenied,
+        hint: "node native/install-native-host.mjs --extension-id <id>",
+      };
+    }
     if (!gate.canPoll()) return { skipped: true, reason: "backoff", retryInMs: gate.retryInMs() };
 
     let names;
     try {
-      await ensureDirs();
-      names = await listInboxJobs();
+      await ensureDirs({ interactive });
+      names = await listInboxJobs({ interactive });
       gate.onSuccess();
     } catch (err) {
       gate.onFailure();
@@ -1265,10 +1275,9 @@ export function wireAgentInboxAlarm() {
   });
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== "local" || !changes.settings) return;
-    // Default-off inbox must not treat a theme write as an opt-out. Other
-    // features share this idle port, so sync only when the opt-in itself flips.
-    const optedIn = (value) => value?.agentInboxVersion >= 1 && value?.agentInboxEnabled === true;
-    if (optedIn(changes.settings.oldValue) === optedIn(changes.settings.newValue)) return;
+    // Unrelated settings writes (e.g. theme) must not disturb the shared idle port;
+    // sync only when the effective inbox enabled state actually flips.
+    if (isAgentInboxEnabled(changes.settings.oldValue) === isAgentInboxEnabled(changes.settings.newValue)) return;
     syncAgentInboxAlarm()
       .then((res) => (res.created ? pollAgentInboxOnce() : null))
       .catch(() => {});

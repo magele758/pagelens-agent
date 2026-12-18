@@ -235,7 +235,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   if (msg?.type === "pl.agentInbox.poll") {
-    pollAgentInboxOnce()
+    pollAgentInboxOnce({ interactive: msg.interactive === true })
       .then(sendResponse)
       .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
     return true;

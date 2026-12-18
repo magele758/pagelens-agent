@@ -603,7 +603,7 @@ export async function nativeFs(payload, extra = {}) {
     : action === "scanSkills"
       ? 15000
       : 12000;
-  return nativeSend({ op: "fs", ...(payload || {}) }, { timeoutMs });
+  return nativeSend({ op: "fs", ...(payload || {}) }, { timeoutMs, interactive: extra.interactive });
 }
 
 export function formatExecResult(res) {

@@ -16,11 +16,15 @@ assert.ok(!originMatches("https://*.example.com", "https://example.com/"));
 assert.ok(!originMatches("garbage", "https://a.com"));
 assert.ok(isUrlAllowed("http://127.0.0.1:3000/", DEFAULT_ALLOWED_ORIGINS));
 assert.ok(!isUrlAllowed("https://bank.example/", DEFAULT_ALLOWED_ORIGINS));
-assert.equal(normalizeBridgeSettings({}).agentBridgeEnabled, false, "default off");
-assert.equal(normalizeBridgeSettings({ agentBridgeEnabled: "true" }).agentBridgeEnabled, false, "only boolean true enables");
+assert.equal(normalizeBridgeSettings({}).agentBridgeEnabled, true, "default on");
+assert.equal(normalizeBridgeSettings({ agentBridgeEnabled: false }).agentBridgeEnabled, false, "explicit false disables");
+assert.equal(normalizeBridgeSettings({ agentBridgeEnabled: "false" }).agentBridgeEnabled, true, "only boolean false disables");
 assert.deepEqual(normalizeBridgeSettings({ agentBridgeOrigins: ["bad", "https://a.com/", "https://a.com"] }).agentBridgeOrigins, ["https://a.com"]);
-assert.equal(defaultSettings().agentBridgeEnabled, false);
-assert.equal(normalizeSettings({}).agentBridgeEnabled, false);
+assert.equal(defaultSettings().agentBridgeEnabled, true);
+assert.equal(normalizeSettings({}).agentBridgeEnabled, true);
+assert.equal(normalizeSettings({ agentBridgeEnabled: false }).agentBridgeEnabled, false);
+assert.equal(normalizeSettings({ agentBridgeEnabled: false, agentInboxVersion: 1 }).agentBridgeEnabled, true, "v1 implicit false upgrades to on");
+assert.equal(normalizeSettings({ agentBridgeEnabled: false, agentInboxVersion: 2 }).agentBridgeEnabled, false, "v2 explicit false persists");
 assert.equal(normalizeSettings({ agentBridgeEnabled: true }).agentBridgeEnabled, true);
 
 // ---- protocol ----

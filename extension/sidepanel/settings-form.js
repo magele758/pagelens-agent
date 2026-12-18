@@ -56,8 +56,8 @@ function renderSettingsForm() {
   applyUiTheme(state.settings.uiTheme, state.settings.uiThemeColors);
   if ($("native-shell")) $("native-shell").checked = state.settings.nativeShell !== false;
   if ($("cdp-input")) $("cdp-input").checked = state.settings.cdpInput !== false;
-  if ($("agent-bridge")) $("agent-bridge").checked = state.settings.agentBridgeEnabled === true;
-  if ($("agent-inbox")) $("agent-inbox").checked = state.settings.agentInboxEnabled === true;
+  if ($("agent-bridge")) $("agent-bridge").checked = state.settings.agentBridgeEnabled !== false;
+  if ($("agent-inbox")) $("agent-inbox").checked = state.settings.agentInboxEnabled !== false;
   if ($("hitl-mode")) $("hitl-mode").value = state.settings.hitlMode || "balanced";
   if ($("research-window-enabled")) $("research-window-enabled").checked = state.settings.researchWindowEnabled !== false;
   if ($("research-window-cleanup")) {
