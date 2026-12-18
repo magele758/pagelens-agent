@@ -2217,3 +2217,35 @@ test("clears previous ledger totals immediately on reopen while live identity ch
   await reopening;
   assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
 });
+
+test("closing and reopening during refreshLedgerStats prevents stale open from overwriting newer report", async t => {
+  const { byId } = mount(t);
+  let loadCount = 0;
+  let releaseFirstStats = null;
+  let statsCalls = 0;
+  const oldReport = { ...report, marketingGoal: "旧报告目标", leads: [] };
+  const newReport = { ...report, marketingGoal: "新报告目标" };
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => (++loadCount === 1 ? oldReport : newReport),
+    getLedgerStats: async () => {
+      statsCalls += 1;
+      if (statsCalls === 1) {
+        return new Promise(resolve => {
+          releaseFirstStats = () => resolve({ total: 1, collected: 1, skipped: 0, failed: 0 });
+        });
+      }
+      return { total: 2, collected: 2, skipped: 0, failed: 0 };
+    },
+  });
+
+  const firstOpen = open();
+  await t.waitFor(() => assert.equal(typeof releaseFirstStats, "function"));
+  byId("close").click();
+  await open();
+  assert.match(byId("report-criteria").textContent, /新报告目标/u);
+
+  releaseFirstStats();
+  await firstOpen;
+  assert.match(byId("report-criteria").textContent, /新报告目标/u);
+});

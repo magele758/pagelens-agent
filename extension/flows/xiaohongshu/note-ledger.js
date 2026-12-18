@@ -574,39 +574,54 @@ function setClearEpochMemory(key, epoch) {
 }
 
 async function readClearEpochsDoc(store) {
-  if (!store) return { seq: 0, floor: 0, epochs: Object.create(null), order: [] };
-  return parseClearEpochs(await readStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY));
+  if (!store || typeof store.get !== "function") {
+    return { ok: false, seq: 0, floor: 0, epochs: Object.create(null), order: [] };
+  }
+  try {
+    const raw = await getStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY);
+    return { ok: true, ...parseClearEpochs(raw) };
+  } catch {
+    return { ok: false, seq: 0, floor: 0, epochs: Object.create(null), order: [] };
+  }
 }
 
-async function readClearEpoch(store, scopeKey) {
+async function readClearEpochState(store, scopeKey) {
   const key = validEpochScopeKey(scopeKey);
-  if (!key) return 0;
+  if (!key) return { ok: true, epoch: 0 };
   const mem = clearEpochMemory();
   const memEpoch = mem.map.has(key)
     ? validEpochNumber(mem.map.get(key))
     : validEpochNumber(mem.floor);
-  const { floor, epochs } = await readClearEpochsDoc(store);
+  if (!store || typeof store.get !== "function") return { ok: true, epoch: memEpoch };
+  const { ok, floor, epochs } = await readClearEpochsDoc(store);
+  if (!ok) return { ok: false, epoch: memEpoch };
   const storedEpoch = Object.hasOwn(epochs, key)
     ? validEpochNumber(epochs[key])
     : validEpochNumber(floor);
-  return Math.max(storedEpoch, memEpoch);
+  return { ok: true, epoch: Math.max(storedEpoch, memEpoch) };
+}
+
+async function readClearEpoch(store, scopeKey) {
+  return (await readClearEpochState(store, scopeKey)).epoch;
 }
 
 async function bumpClearEpoch(store, scopeKey) {
   const key = validEpochScopeKey(scopeKey);
   if (!key) return 0;
   const mem = clearEpochMemory();
-  const { seq, floor, epochs, order } = await readClearEpochsDoc(store);
-  const storedEpoch = Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : validEpochNumber(floor);
+  const { ok, seq, floor, epochs, order } = await readClearEpochsDoc(store);
+  const storedEpoch = ok
+    ? (Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : validEpochNumber(floor))
+    : 0;
   const memEpoch = mem.map.has(key) ? validEpochNumber(mem.map.get(key)) : validEpochNumber(mem.floor);
   const next = Math.max(seq, floor, storedEpoch, mem.seq, mem.floor, memEpoch) + 1;
   setClearEpochMemory(key, next);
-  if (store && typeof store.set === "function") {
+  if (ok && store && typeof store.set === "function") {
     try {
       epochs[key] = next;
       const nextOrder = order.filter(item => item !== key);
       nextOrder.push(key);
-      const payload = serializeClearEpochs(epochs, nextOrder, next, floor);
+      const payload = serializeClearEpochs(epochs, nextOrder, next, Math.max(floor, mem.floor));
       if (payload) await writeStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY, payload);
     } catch { /* in-process fallback map already recorded the bumped epoch */ }
   }
@@ -1370,8 +1385,8 @@ async function safePermission(baseUrl, requestPermission) {
 async function commitHydration(store, scope, now, patch, clearEpoch) {
   return withLock(XHS_NOTE_LEDGER_KEY, async () => {
     if (clearEpoch != null) {
-      const currentEpoch = await readClearEpoch(store, scope.scopeKey);
-      if (currentEpoch !== clearEpoch) {
+      const current = await readClearEpochState(store, scope.scopeKey);
+      if (!current.ok || current.epoch !== clearEpoch) {
         return {
           abortedByClear: true,
           added: 0,
@@ -1572,8 +1587,8 @@ function pushNotes(raw, now) {
 async function rememberTier2Gap(store, scope, now, clearEpoch) {
   await withLock(XHS_NOTE_LEDGER_KEY, async () => {
     if (clearEpoch != null) {
-      const currentEpoch = await readClearEpoch(store, scope.scopeKey);
-      if (currentEpoch !== clearEpoch) return;
+      const current = await readClearEpochState(store, scope.scopeKey);
+      if (!current.ok || current.epoch !== clearEpoch) return;
     }
     const loaded = await readScopeBucket(store, scope.scopeKey, now);
     const bucket = loaded.bucket;

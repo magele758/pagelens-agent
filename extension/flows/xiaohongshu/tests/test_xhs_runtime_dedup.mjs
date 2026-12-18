@@ -1108,4 +1108,60 @@ await test("URL 已带目标 sort 参数但点击仅改无关参数且信息流�
   assert.equal(fallbackReport.summary.effectiveSort, "general");
 });
 
+await test("select-sort 未找到控件但返回已含目标 sort 的 URL 时，空导航不得误判成功", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const makeWorld = (initialSort) => {
+    const base = createHarness({
+      url: XHS_EXPLORE_URL,
+      submitSearchSort: "general",
+      ignoreUpdatesTo: [latestUrl, generalUrl],
+      search: {
+        [keyword]: {
+          general: { notes: [note("noCtrlOld1", "综合笔记")] },
+          latest: { notes: [note("noCtrlOld1", "综合笔记")] },
+        },
+      },
+    });
+    const origExec = base.opts.scripting.executeScript;
+    base.opts.scripting = {
+      async executeScript(req) {
+        const arg = req.args[0] || {};
+        if (arg.action === "select-sort" && arg.sort === "latest") {
+          base.state.tab = { ...base.state.tab, url: latestUrl };
+          base.state.scripts.push({ name: req.func.name, arg });
+          return [{ result: { ok: true, url: latestUrl, urlMatches: true, loggedIn: true, riskSignal: null, notes: [note("noCtrlOld1", "综合笔记")], hotTopics: [], warnings: [], action: "select-sort", sortSelected: false, sortChanged: false } }];
+        }
+        return origExec(req);
+      },
+    };
+    return base;
+  };
+  const initH = makeWorld("latest");
+  const initReport = await runXhsLeadDiscovery({
+    ...initH.opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "latest",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(initH.state.clicks, []);
+  assert.deepEqual(initReport.summary.sortsTried, []);
+  assert.equal(initReport.summary.effectiveSort, null);
+
+  const fbH = makeWorld("general");
+  const fbReport = await runXhsLeadDiscovery({
+    ...fbH.opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "general",
+    excludeNoteIds: ["noCtrlOld1"],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(fbH.state.clicks, []);
+  assert.deepEqual(fbReport.summary.sortsTried, ["general"]);
+  assert.equal(fbReport.summary.effectiveSort, "general");
+});
+
 console.log(`${passed} XHS runtime dedup tests passed`);

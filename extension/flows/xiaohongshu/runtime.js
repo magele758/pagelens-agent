@@ -779,7 +779,7 @@ export async function runXhsLeadDiscovery({
       );
       try {
         const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-        if (sorted?.sortSelected !== true) return { shouldNavigate: true };
+        if (sorted?.sortSelected !== true) return { shouldNavigate: true, observedUrl: sorted?.url || beforeUrl };
         await ctx.sleep(READY_POLL_MS);
         let pageUrl = sorted.url || beforeUrl;
         if (sorted.sortChanged !== true) {
@@ -804,7 +804,7 @@ export async function runXhsLeadDiscovery({
         return { pageUrl };
       } catch (error) {
         if (isSortControlHalt(error, signal)) throw error;
-        return { shouldNavigate: true };
+        return { shouldNavigate: true, observedUrl: beforeUrl };
       }
     };
 
@@ -840,13 +840,16 @@ export async function runXhsLeadDiscovery({
           const pageUrl = page?.url || submitted.url || ctx.tab?.url || "";
           observedUrl = pageUrl || observedUrl;
           if (page && isXiaohongshuUrl(pageUrl) && keywordInSearchUrl(pageUrl, keyword)) {
+            rememberPage(pageUrl);
             if (sortMode === "general") {
-              rememberPage(pageUrl);
               return pageUrl;
             }
             const { pageUrl: sortedUrl, observedUrl: afterSortUrl } = await selectKeywordSort(keyword, sortMode, pageUrl, visibleNoteIds(page.notes));
             if (sortedUrl) return sortedUrl;
-            if (afterSortUrl) observedUrl = afterSortUrl;
+            if (afterSortUrl) {
+              observedUrl = afterSortUrl;
+              if (keywordInSearchUrl(afterSortUrl, keyword)) rememberPage(afterSortUrl);
+            }
           }
         }
       }

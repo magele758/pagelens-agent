@@ -1861,6 +1861,7 @@ test("transitional blank tabs are allowed on update and rejected by executeScrip
         return [{ result: {
           notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true,
           searchSubmitted: true, sortSelected: arg.action === "select-sort",
+          sortChanged: arg.action === "select-sort",
         } }];
       },
     },

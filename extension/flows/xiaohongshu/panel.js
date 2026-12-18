@@ -1685,6 +1685,7 @@ function connectPanel(deps, scoring) {
       p["dedup-enabled"].checked = savedDedupPref.status !== "fulfilled" || savedDedupPref.value?.enabled !== false;
       p["ledger-status"].textContent = "";
       await refreshLedgerStats(current);
+      if (!stillOpen(current)) return true;
       modelPref = savedModelPref.status === "fulfilled" && typeof savedModelPref.value === "string" && savedModelPref.value
         ? savedModelPref.value
         : XHS_AUTO_MODEL;

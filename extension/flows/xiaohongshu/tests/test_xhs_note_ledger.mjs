@@ -1720,5 +1720,21 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(afterSync.ok, true);
     assert.equal(afterSync.added, 1);
     assert.equal((await loadXhsNoteLedger(targetOpts)).skipIds.has("after001"), true);
+
+    // Failed epoch-doc read during an unrelated clear must NEVER lower persisted floor watermark.
+    const floorBefore = evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor;
+    let failEpochGetOnce = true;
+    const flakyStore = {
+      ...evictBag,
+      async get(key) {
+        if (key === XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY && failEpochGetOnce) {
+          failEpochGetOnce = false;
+          throw new Error("transient storage read error");
+        }
+        return evictBag.get(key);
+      },
+    };
+    await clearXhsNoteLedger({ storage: flakyStore, scopeKey: "unrelated-flaky-scope", now: NOW });
+    assert.equal(evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor >= floorBefore, true);
   });
 });

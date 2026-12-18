@@ -2075,16 +2075,21 @@ export function bindFlowReleasePanel(root, {
   }
 
   async function retireBrokenLocalRelay() {
+    const seq = ++relayStatusSeq;
     const fresh = await readFreshRelaySnapshot();
-    const snapshot = fresh || lastRelaySnapshot;
-    if (fresh) renderRelayStatus(fresh);
-    const enabled = snapshot?.enabled === true || (!fresh && relayEnabledInput?.checked === true);
+    if (destroyed) return lastRelaySnapshot;
+    const stale = seq !== relayStatusSeq;
+    if (fresh && !stale) renderRelayStatus(fresh, { seq });
+    const snapshot = stale ? lastRelaySnapshot : (fresh || lastRelaySnapshot);
+    const enabled = snapshot?.enabled === true || (!fresh && !stale && relayEnabledInput?.checked === true);
     if (!enabled || snapshot?.connected === true) return snapshot || null;
+    const disableSeq = ++relayStatusSeq;
     const raw = await sendRelayMessage({
       type: "pl.relay.setEnabled",
       enabled: false,
       ifDisconnected: true,
     });
+    if (destroyed || disableSeq !== relayStatusSeq) return lastRelaySnapshot;
     const unwrapped = unwrapRuntimeMessage(raw);
     const hasSnapshot = unwrapped && (
       Object.hasOwn(unwrapped, "enabled")
@@ -2092,7 +2097,7 @@ export function bindFlowReleasePanel(root, {
       || Object.hasOwn(unwrapped, "connected")
     );
     if (hasSnapshot && unwrapped.connected === true) {
-      renderRelayStatus(unwrapped);
+      renderRelayStatus(unwrapped, { seq: disableSeq });
       return lastRelaySnapshot;
     }
     const next = hasSnapshot
@@ -2109,7 +2114,7 @@ export function bindFlowReleasePanel(root, {
           lastError: "",
         };
     if (relayEnabledInput) relayEnabledInput.checked = false;
-    renderRelayStatus(next);
+    renderRelayStatus(next, { seq: disableSeq });
     return lastRelaySnapshot;
   }
 
