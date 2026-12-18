@@ -1284,6 +1284,7 @@ function bindResponsiveObserver() {
 }
 
 export function initSideChat() {
+  if (!$("sidechat-pane") && !$("btn-sidechat-header")) return;
   if (initialized) {
     renderSideChatPane();
     return;

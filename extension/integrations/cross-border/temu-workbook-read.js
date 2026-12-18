@@ -110,9 +110,9 @@ export async function executeTemuWorkbookRead(input, { approved, signal, reportP
   } catch (error) {
     signal?.throwIfAborted();
     if (error?.message === tencentSheetPermissionError)
-      return needsReview('PageLens 尚未获准访问腾讯文档。请回到工作台允许读取后继续同步。');
+      return needsReview('跨境助手尚未获准访问腾讯文档。请回到工作台允许读取后继续同步。');
     if (error?.message === feishuSheetPermissionError)
-      return needsReview('PageLens 尚未获准访问飞书文档。请重载扩展或允许访问 feishu.cn 后继续同步。');
+      return needsReview('跨境助手尚未获准访问飞书文档。请重载扩展或允许访问 feishu.cn 后继续同步。');
     if (error instanceof TencentWorkbookReadError) return needsReview(error.message);
     if ([tencentSheetLimitError, tencentSheetUnavailableError].includes(error?.message)) return needsReview(error.message);
     return needsReview(`未能读取${isFeishu ? '飞书' : '腾讯'}表格，请在当前 Chrome 中打开该链接并检查查看权限。`);

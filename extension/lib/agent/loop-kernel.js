@@ -93,9 +93,9 @@ async function runKernelLoop(host, userText, options) {
   const agent = {
     ...DEFAULT_EMBED_AGENT,
     id: "pagelens",
-    name: "PageLens",
+    name: "跨境助手",
     role: "assistant",
-    instructions: host.systemPrompt || "You are PageLens, a Chrome side-panel page agent.",
+    instructions: host.systemPrompt || "You are 跨境助手, a Chrome side-panel page agent.",
   };
   const { store, surface } = createDefaultMemoryStore({ agent });
   const session = surface.createSession({

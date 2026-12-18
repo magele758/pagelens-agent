@@ -249,7 +249,7 @@ export function createBridge(env = createDefaultEnv()) {
     const origin = originOf(url);
     return new BridgeError(ERROR_CODES.ORIGIN_NOT_ALLOWED, `${what} 的 origin 不在${auth ? ` token「${auth.record.name}」的范围` : "白名单"}：${origin}`, {
       hint: auth
-        ? "在 PageLens 设置 → 外部 Agent 新建一个 origin 范围包含它的 token。"
+        ? "在跨境助手设置 → 外部 Agent 新建一个 origin 范围包含它的 token。"
         : "在设置里把该 origin 加入 agentBridgeOrigins（仅在专用 profile 中启用）。",
       details: { origin, ...extra },
     });

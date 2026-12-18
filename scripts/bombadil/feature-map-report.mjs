@@ -96,14 +96,14 @@ export const FEATURE_MAP_COVERAGE_INDEX = Object.freeze([
     manualSections: [],
   },
   {
-    entry: '右键「用 PageLens 问选区」或「剪藏到 PageLens 智库」',
+    entry: '右键「用跨境助手问选区」或「剪藏到跨境助手智库」',
     bombadilStates: [],
     mv3E2eScenarios: [],
     manualSections: [2],
   },
   {
-    entry: '旁注分支 `#btn-sidechat-header`',
-    bombadilStates: ['panel:alpha-draft', 'panel:beta-draft', 'panel:alpha-restored'],
+    entry: '旁注分支（入口已关闭，功能保留）',
+    bombadilStates: [],
     mv3E2eScenarios: [],
     manualSections: [],
   },
@@ -120,7 +120,7 @@ export const FEATURE_MAP_COVERAGE_INDEX = Object.freeze([
     manualSections: [],
   },
   {
-    entry: '界面主题 `#block-answer`、重置配色 `#btn-theme-reset`',
+    entry: '界面主题 `#block-answer`',
     bombadilStates: [],
     mv3E2eScenarios: ['sw-lifecycle-routing-and-storage'],
     manualSections: [],
@@ -168,13 +168,13 @@ export const FEATURE_MAP_COVERAGE_INDEX = Object.freeze([
     manualSections: [3],
   },
   {
-    entry: '侧栏输入框、高级配置 → Skill 目录 `#btn-skills-pick`',
+    entry: '侧栏输入框与 Skill 能力（设置入口已隐藏，功能保留）',
     bombadilStates: [],
     mv3E2eScenarios: [],
     manualSections: [3],
   },
   {
-    entry: '高级配置 → Agent 网关 `#agent-gateway`',
+    entry: 'Agent 网关（设置入口已隐藏，功能保留）',
     bombadilStates: [],
     mv3E2eScenarios: [],
     manualSections: [4],

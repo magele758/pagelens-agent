@@ -11,7 +11,7 @@ export const IRREVERSIBLE_ITEMS = Object.freeze([
   { id: "executable_download", label: "下载可执行文件（exe / dmg / pkg / sh 等）" },
   { id: "file_upload", label: "上传本机文件到网页" },
   { id: "shell_write", label: "本机命令写操作（rm / mv / 重定向覆盖 / chmod / git push 等）" },
-  { id: "settings_change", label: "修改 PageLens 设置" },
+  { id: "settings_change", label: "修改跨境助手设置" },
   { id: "checkout_pay", label: "付款 / 结账页面上的操作（checkout、pay、cashier 类网址）" },
   { id: "external_agent", label: "委派外部 Agent 在本机执行任务 / 向运行中的 Agent 发消息 / 授予回调权限" },
 ]);
@@ -111,7 +111,7 @@ export function matchIrreversible(toolName, args = {}, settings = {}, ctx = {}) 
   }
   if (toolName === "upload_file") hits.push(item("file_upload", "把本机文件交给网页"));
   if (toolName === "run_shell" && isShellWrite(args?.command)) hits.push(item("shell_write", "命令会删除、移动或覆盖本机内容"));
-  if (toolName === "update_settings") hits.push(item("settings_change", "修改 PageLens 设置"));
+  if (toolName === "update_settings") hits.push(item("settings_change", "修改跨境助手设置"));
 
   const navUrl = ORIGIN_SCOPED_NAV_TOOLS.has(toolName) ? String(args?.url || ctx.targetUrl || "") : "";
   if (navUrl && isCheckoutUrl(navUrl)) hits.push(item("checkout_pay", "打开付款/结账页面"));

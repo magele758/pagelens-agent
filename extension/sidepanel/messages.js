@@ -52,13 +52,6 @@ function renderSkills() {
     });
     el.appendChild(btn);
   });
-  const add = document.createElement("button");
-  add.type = "button";
-  add.className = "add-shortcut";
-  add.title = "添加快捷问题";
-  add.textContent = "+";
-  add.addEventListener("click", () => openShortcutSettings());
-  el.appendChild(add);
 }
 
 function formatTokenCount(num) {
@@ -333,26 +326,28 @@ function createMessageFooter(msg, { sessionEnded = false } = {}) {
     });
     actions.appendChild(obsidianBtn);
 
-    const forkCount = msg.id
-      ? (state.sideChats || []).filter((sc) => sc.parentMessageId === msg.id).length
-      : 0;
-    const forkBtn = document.createElement("button");
-    forkBtn.type = "button";
-    forkBtn.className = "btn-fork-sidechat" + (forkCount ? " has-forks" : "");
-    forkBtn.title = "从此处裂变一条 SideChat 旁注分支（不影响主线上下文）";
-    forkBtn.setAttribute("aria-label", forkBtn.title);
-    forkBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M6 9v6"/><path d="M18 9a9 9 0 0 1-9 9"/></svg><span>${forkCount ? `裂变 (${forkCount})` : "裂变"}</span>`;
-    forkBtn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      document.dispatchEvent(new CustomEvent("pagelens:sidechat-fork", {
-        detail: {
-          forkType: "message",
-          messageId: msg.id,
-          quoteText: String(msg.text || "").trim().slice(0, 400),
-        },
-      }));
-    });
-    actions.appendChild(forkBtn);
+    if ($("sidechat-pane")) {
+      const forkCount = msg.id
+        ? (state.sideChats || []).filter((sc) => sc.parentMessageId === msg.id).length
+        : 0;
+      const forkBtn = document.createElement("button");
+      forkBtn.type = "button";
+      forkBtn.className = "btn-fork-sidechat" + (forkCount ? " has-forks" : "");
+      forkBtn.title = "从此处裂变一条 SideChat 旁注分支（不影响主线上下文）";
+      forkBtn.setAttribute("aria-label", forkBtn.title);
+      forkBtn.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M6 9v6"/><path d="M18 9a9 9 0 0 1-9 9"/></svg><span>${forkCount ? `裂变 (${forkCount})` : "裂变"}</span>`;
+      forkBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        document.dispatchEvent(new CustomEvent("pagelens:sidechat-fork", {
+          detail: {
+            forkType: "message",
+            messageId: msg.id,
+            quoteText: String(msg.text || "").trim().slice(0, 400),
+          },
+        }));
+      });
+      actions.appendChild(forkBtn);
+    }
   }
 
   if (msg.traceLog || msg.metrics) {
@@ -506,7 +501,7 @@ function renderMessages() {
       if (!continued) {
         const who = document.createElement("div");
         who.className = "who";
-        who.textContent = "PageLens";
+        who.textContent = "跨境助手";
         wrap.appendChild(who);
       }
       const isLast = msg === state.messages[state.messages.length - 1];
@@ -557,7 +552,7 @@ function buildSideChatIndexMap() {
 }
 
 function applyMessageSideChats(wrap, msg, indexMap = buildSideChatIndexMap()) {
-  if (!wrap || !msg?.id) return;
+  if (!wrap || !msg?.id || !$("sidechat-pane")) return;
   const body = wrap.querySelector(":scope > .body");
   const activeId = state.sideChatUi?.activeId || "";
   const attached = (state.sideChats || []).filter((sc) => sc.parentMessageId === msg.id);

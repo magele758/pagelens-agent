@@ -215,7 +215,7 @@ function legacyModeDecision({ toolName, args, hitlMode, privileged, crossOpts, b
 export function formatTrustDenial(decision, { pendingId = "" } = {}) {
   const code = decision?.code || NEEDS_WIDER_AUTHORIZATION;
   const hint = {
-    [CONFIRMATION_REQUIRED]: "已放入待批准队列。请告诉用户在 PageLens 侧栏批准后再重试同一调用（参数保持一致）。",
+    [CONFIRMATION_REQUIRED]: "已放入待批准队列。请告诉用户在跨境助手侧栏批准后再重试同一调用（参数保持一致）。",
     [NEEDS_WIDER_AUTHORIZATION]: "这一步不在委托人的授权范围内。不要换别的工具绕过；请回报委托人，说明需要扩大授权的动作与目标。",
     [DELEGATION_LOOP]: "禁止递归委派外部 Agent（最大委派深度为 1）。请在当前任务内直接完成或回报结果。",
     EGRESS_NOT_ALLOWED: "目的地不在声明范围内。不要换别的方式外发；请回报委托人确认目的地。",

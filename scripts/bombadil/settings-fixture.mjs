@@ -25,7 +25,7 @@ export async function settingsFixture() {
         const settings = defaultSettings();
         const root = document.getElementById('view-settings');
         createSettingsPage({ root, getSettings: () => settings, onModelChange() {} });
-        const draft = root.querySelector('#jev-model');
+        const draft = root.querySelector('#settings-group-geekbi input[name="appKey"]');
         draft.value = 'unsaved-model';
         draft.dispatchEvent(new Event('input', { bubbles: true }));
       `,

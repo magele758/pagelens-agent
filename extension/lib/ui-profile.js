@@ -15,7 +15,7 @@ export function normalizeUiProfile(raw) {
     : FULL_PROFILE;
   const gatewayBaseUrl = String(input.gatewayBaseUrl || "").trim().replace(/\/+$/g, "");
   const workbenchUrl = String(input.workbenchUrl || "").trim();
-  const brandName = String(input.brandName || "").trim() || (profile === MERCHANT_PROFILE ? "跨境助手" : "PageLens");
+  const brandName = String(input.brandName || "").trim() || "跨境助手";
   return {
     profile,
     isMerchant: profile === MERCHANT_PROFILE,

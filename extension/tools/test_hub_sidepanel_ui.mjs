@@ -742,7 +742,7 @@ test("above-composer online local agent bar hides when empty, summarizes counts,
   panel.destroy();
 });
 
-test("settings 外部 Agent mounts 交给本机 Agent outbound block, saves config, shows delegation audit, and keeps 2 settings tabs", async (t) => {
+test("settings hides 外部 Agent entry by default while preserved outbound Hub panel saves config, shows delegation audit, and keeps 2 settings tabs", async (t) => {
   const { document, window, sentMessages, setMessageHandler } = mountDom(t);
   setMessageHandler(async (msg) => {
     if (msg.type === "pl.hub.setConfig") {
@@ -773,6 +773,8 @@ test("settings 外部 Agent mounts 交给本机 Agent outbound block, saves conf
   const settingsRoot = document.getElementById("view-settings");
   assert.equal(settingsRoot.querySelectorAll("[role=tab]").length, 2);
   assert.equal(settingsRoot.querySelectorAll("[role=tabpanel]").length, 2);
+  assert.equal(settingsRoot.querySelector("#settings-group-agents"), null);
+  assert.equal(settingsRoot.querySelector("#hub-outbound-section"), null);
 
   const panel = createHubPanel({
     sendMessage: (msg) => globalThis.chrome.runtime.sendMessage(msg),
@@ -792,8 +794,66 @@ test("settings 外部 Agent mounts 交给本机 Agent outbound block, saves conf
     config: { defaultHub: "opc-os", repoMappings: [{ urlPattern: "https://github.com/org/demo", repoPath: "~/code/demo", hubId: "herdr" }] },
   });
 
+  assert.equal(
+    createAgentGatewayPanel({
+      root: settingsRoot,
+      copyText: async () => {},
+      hub: panel,
+      sendMessage: (msg) => globalThis.chrome.runtime.sendMessage(msg),
+    }),
+    null,
+  );
+
+  // Mount preserved outbound Hub + gateway panel DOM in a test container to verify underlying capability stays intact.
+  const fixtureHost = document.createElement("div");
+  fixtureHost.innerHTML = `
+    <span id="settings-state-agents">未启用</span>
+    <div id="block-agent-gateway">
+      <section id="hub-outbound-section">
+        <button type="button" id="btn-hub-refresh">刷新状态</button>
+        <ul id="hub-outbound-list"></ul>
+        <select id="hub-default-select">
+          <option value="opc-os" selected>OPC OS</option>
+          <option value="agent-home">Agent Home</option>
+          <option value="herdr">Herdr</option>
+          <option value="orca">Orca</option>
+        </select>
+        <textarea id="hub-repo-mappings"></textarea>
+        <button type="button" id="btn-hub-save-mappings">保存映射</button>
+        <span id="hub-outbound-status"></span>
+      </section>
+      <input type="checkbox" id="agent-gateway" />
+      <span id="agent-gateway-status"></span>
+      <button type="button" id="btn-agent-gateway-reconnect">重连</button>
+      <input type="text" id="agent-token-name" />
+      <select id="agent-token-preset"><option value="operate" selected>operate</option></select>
+      <p id="agent-token-scopes"></p>
+      <textarea id="agent-token-origins"></textarea>
+      <textarea id="agent-token-egress"></textarea>
+      <input type="checkbox" id="agent-token-skip-irreversible" />
+      <select id="agent-token-expiry"><option value="30" selected>30</option></select>
+      <button type="button" id="btn-agent-token-create">create</button>
+      <span id="agent-token-status"></span>
+      <div id="agent-token-reveal" hidden>
+        <code id="agent-token-value"></code>
+        <button type="button" id="btn-agent-token-copy">copy</button>
+        <button type="button" id="btn-agent-token-copy-setup">copy-setup</button>
+        <button type="button" id="btn-agent-token-hide">hide</button>
+        <pre id="agent-token-setup"></pre>
+      </div>
+      <ul id="agent-token-list"></ul>
+      <button type="button" id="btn-agent-audit-view">audit</button>
+      <button type="button" id="btn-hub-audit-view">出站委派日志</button>
+      <button type="button" id="btn-agent-audit-export">export</button>
+      <button type="button" id="btn-agent-audit-clear">clear</button>
+      <span id="agent-audit-status"></span>
+      <pre id="agent-audit-view" hidden></pre>
+    </div>
+  `;
+  document.body.append(fixtureHost);
+
   createAgentGatewayPanel({
-    root: settingsRoot,
+    root: fixtureHost,
     copyText: async () => {},
     hub: panel,
     sendMessage: (msg) => globalThis.chrome.runtime.sendMessage(msg),

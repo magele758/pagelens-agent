@@ -134,7 +134,7 @@ const mockReview = {
 };
 
 const notePath = reviewNoteRelPath(mockReview);
-assert(notePath === "PageLens/reviews/weekly/2026-W38-review.md", "note rel path: " + notePath);
+assert(notePath === "跨境助手/reviews/weekly/2026-W38-review.md", "note rel path: " + notePath);
 
 const obsMd = reviewToObsidianMarkdown(mockReview);
 assert(obsMd.includes("---"), "obsidian markdown has frontmatter");

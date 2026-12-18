@@ -380,7 +380,7 @@ export function bindTemuHosted({ getTargetTab, onBack }) {
         access.origins = [...new Set([...access.origins, ...Object.keys(plan).map(key => new URL(dailySources[key].url).origin + "/*")])];
       }
       if (!await chrome.permissions.contains(access) && !await chrome.permissions.request(access)) {
-        throw new Error("请允许 PageLens 访问商品图片、目标店铺和本机商品目录。");
+        throw new Error("请允许跨境助手访问商品图片、目标店铺和本机商品目录。");
       }
       const tab = await getTargetTab?.();
       await call({ type: event.submitter?.value === "schedule" ? "pl.hosted.schedule" : "pl.hosted.run",

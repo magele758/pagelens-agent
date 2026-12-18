@@ -28,6 +28,8 @@ const stateLabel = {
 export function bindCrossBorderWorkerPanel(root, api = chrome) {
   if (!root) return;
   const get = key => root.querySelector('[data-cross-border="' + key + '"]');
+  const summaryState = root.closest?.('#settings-group-cross-border')?.querySelector('[data-cross-border="summary-state"]')
+    || get('summary-state');
   const workbench = get('workbench');
   let savedWorkbench = '';
   const send = async (name, fields) => {
@@ -39,6 +41,15 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     get('status').textContent = data.paired
       ? [data.name, stateLabel[data.status] || stateLabel.paired, data.taskId, data.message].filter(Boolean).join(' · ')
       : '未连接';
+    if (summaryState) {
+      summaryState.textContent = !data.paired
+        ? '未连接'
+        : data.status === 'running'
+          ? '执行中'
+          : data.status === 'connection-error'
+            ? '连接异常'
+            : '已连接';
+    }
     get('login').hidden = data.paired;
     get('controls').hidden = !data.paired;
     const value = data.workbenchUrl || '';

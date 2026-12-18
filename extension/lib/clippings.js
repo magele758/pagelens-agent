@@ -11,7 +11,7 @@ import { readLibraryText, writeLibraryText, deleteLibraryFile, videoIdentity } f
 import { requireOptionalFeature } from "./optional-permissions.js";
 
 export const CLIPPINGS_STORAGE_KEY = "pagelens_clippings";
-export const BOOKMARK_FOLDER_NAME = "PageLens 智库";
+export const BOOKMARK_FOLDER_NAME = "跨境助手智库";
 
 const TRACKING_QUERY_EXACT = new Set([
   "fbclid",
@@ -158,7 +158,7 @@ export function clippingNoteRelPath(clipping) {
   const day = d.toISOString().slice(0, 10);
   const slug = clippingSlug(clipping.title || "clip");
   const shortId = String(clipping.id || crypto.randomUUID()).replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "card";
-  return `PageLens/clippings/${day}-${slug}-${shortId}.md`;
+  return `跨境助手/clippings/${day}-${slug}-${shortId}.md`;
 }
 
 /**
@@ -187,7 +187,7 @@ export function clippingToObsidianMarkdown(clipping) {
     `created_at: ${yamlScalar(dateStr)}`,
     `tags: [${uniqueTags.map((t) => yamlScalar(t)).join(", ")}]`,
     `clipping_id: ${yamlScalar(clipping.id || "")}`,
-    "source: PageLens",
+    "source: 跨境助手",
   ];
 
   if (clipping.note) {

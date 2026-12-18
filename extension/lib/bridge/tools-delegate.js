@@ -91,7 +91,7 @@ export function createDelegateTools(env, { obj, TAB_ID }) {
       name: "run_agent_task",
       scope: "agent:delegate",
       description:
-        "把高层任务交给 PageLens 内部 Agent 在后台执行（例如“总结这个视频并配音”），立即返回 taskId；用 agent_task_status 轮询步骤与结果。授权范围由 capsule（或 prompt 原文）决定：胶囊内动作自动执行，胶囊外的副作用返回 NEEDS_WIDER_AUTHORIZATION，不可逆动作进待批准队列（CONFIRMATION_REQUIRED + pendingId）。",
+        "把高层任务交给跨境助手内部 Agent 在后台执行（例如“总结这个视频并配音”），立即返回 taskId；用 agent_task_status 轮询步骤与结果。授权范围由 capsule（或 prompt 原文）决定：胶囊内动作自动执行，胶囊外的副作用返回 NEEDS_WIDER_AUTHORIZATION，不可逆动作进待批准队列（CONFIRMATION_REQUIRED + pendingId）。",
       parameters: obj(
         {
           prompt: { type: "string", description: "任务描述（委托人原话）" },

@@ -106,7 +106,7 @@ async function submitClipModal() {
     }
     if (saveBookmark) {
       if (res.clipping.bookmarkId) {
-        notices.push("已加入「PageLens 智库」书签");
+        notices.push("已加入「跨境助手智库」书签");
       } else if (res.bookmarkError) {
         notices.push(`书签保存失败：${res.bookmarkError}`);
       }

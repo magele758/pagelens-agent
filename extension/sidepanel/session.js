@@ -88,7 +88,7 @@ function ensureSessionId(session = getActiveSession()) {
 async function resolveWindowId() {
   if (Number.isInteger(state.windowId) && state.windowId >= 0) return state.windowId;
   const win = await chrome.windows.getCurrent();
-  if (!Number.isInteger(win?.id) || win.id < 0) throw new Error("无法确定 PageLens 所属窗口，请重新打开侧栏。");
+  if (!Number.isInteger(win?.id) || win.id < 0) throw new Error("无法确定跨境助手所属窗口，请重新打开侧栏。");
   state.windowId = win.id;
   return state.windowId;
 }

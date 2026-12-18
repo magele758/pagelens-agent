@@ -90,17 +90,17 @@ chrome.runtime.onInstalled.addListener((details) => {
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
       id: "pagelens-ask-selection",
-      title: "用 PageLens 问选区",
+      title: "用跨境助手问选区",
       contexts: ["selection"],
     });
     chrome.contextMenus.create({
       id: "pagelens-clip",
-      title: "剪藏到 PageLens 智库",
+      title: "剪藏到跨境助手智库",
       contexts: ["page", "selection"],
     });
     chrome.contextMenus.create({
       id: OPEN_FULL_TAB_MENU_ID,
-      title: "在独立标签页打开 PageLens",
+      title: "在独立标签页打开跨境助手",
       contexts: ["action"],
     });
   });

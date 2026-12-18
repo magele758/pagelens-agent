@@ -15,6 +15,6 @@ export function readSettingsState({ document }) {
     keyboardAccess: selected.length === 1 && tabs.every(tab => tab.tabIndex === (tab === current ? 0 : -1)) &&
       (!focusedTab || focusedTab === current),
     focusedTab: focusedTab?.dataset.settingsTab ?? null,
-    draft: document.getElementById('jev-model')?.value ?? null,
+    draft: document.querySelector('#settings-group-geekbi input[name="appKey"]')?.value ?? null,
   };
 }

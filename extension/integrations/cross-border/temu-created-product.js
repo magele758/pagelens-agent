@@ -165,7 +165,7 @@ export async function executeTemuVerifyCreatedProduct(params, context = {}, {
     price: sku.price ?? product.price, quantity: sku.quantity ?? product.quantity, minimumCny });
   if (!scope) return miss('task-scope', '当前任务缺少可核实的原草稿或 SKU 数据。');
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
-    return miss('shop-permission', 'PageLens 尚未获得 Temu 卖家页读取权限。');
+    return miss('shop-permission', '跨境助手尚未获得 Temu 卖家页读取权限。');
   let session;
   try {
     signal?.throwIfAborted();

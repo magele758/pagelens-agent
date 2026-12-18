@@ -401,7 +401,7 @@ export async function deleteReviewRecord(id) {
 export function reviewNoteRelPath(review) {
   const type = review.type || "daily";
   const key = review.periodKey || getLocalDateString(review.createdAt || Date.now());
-  return `PageLens/reviews/${type}/${key}-review.md`;
+  return `跨境助手/reviews/${type}/${key}-review.md`;
 }
 
 /**
@@ -429,7 +429,7 @@ export function reviewToObsidianMarkdown(review) {
     `created_at: ${yamlScalar(dateStr)}`,
     `clipping_count: ${count}`,
     `tags: [${tags.map((t) => yamlScalar(t)).join(", ")}]`,
-    "source: PageLens Review",
+    "source: 跨境助手 Review",
     "---",
     "",
   ];

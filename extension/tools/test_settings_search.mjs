@@ -81,32 +81,32 @@ test("searching for relay finds the collapsed multi-browser relay drawer, switch
   assert.equal(document.activeElement, drawerSummary);
 });
 
-test("searching across tabs finds collapsed advanced settings (Langfuse, MCP, CDP) and reveals nested details", (t) => {
+test("searching across tabs finds collapsed advanced settings (跨境 Bot 派单, 极鲸云, CDP) and excludes hidden entries", (t) => {
   const { root, typeQuery } = mountSettings(t);
-  const traceGroup = root.querySelector("#settings-group-trace");
-  const agentsGroup = root.querySelector("#settings-group-agents");
+  const crossBorderGroup = root.querySelector("#settings-group-cross-border");
+  const geekbiGroup = root.querySelector("#settings-group-geekbi");
   const nativeGroup = root.querySelector("#settings-group-native");
-  traceGroup.open = false;
-  agentsGroup.open = false;
+  crossBorderGroup.open = false;
+  geekbiGroup.open = false;
   nativeGroup.open = false;
 
-  // English alias query for Langfuse
-  typeQuery("langfuse");
+  // English alias query for 极鲸云
+  typeQuery("geekbi");
   let results = [...root.querySelectorAll(".settings-search-item")];
   assert.ok(results.length > 0);
-  assert.equal(results[0].dataset.targetId, "settings-group-trace");
+  assert.equal(results[0].dataset.targetId, "settings-group-geekbi");
   assert.equal(results[0].dataset.targetTab, "advanced");
   results[0].click();
   assert.equal(root.querySelector("#settings-advanced").hidden, false);
-  assert.equal(traceGroup.open, true);
+  assert.equal(geekbiGroup.open, true);
 
-  // Multi-token query spanning parent section and child field
-  typeQuery("外部 token");
+  // Multi-token query spanning standalone 跨境 Bot 派单 accordion and child field
+  typeQuery("跨境 配对码");
   results = [...root.querySelectorAll(".settings-search-item")];
-  assert.ok(results.length > 0, "expected multi-token match under external agents");
+  assert.ok(results.length > 0, "expected multi-token match under cross-border worker");
   assert.equal(results.every((item) => item.dataset.targetTab === "advanced"), true);
   results[0].click();
-  assert.equal(agentsGroup.open, true);
+  assert.equal(crossBorderGroup.open, true);
 
   // Nested control inside collapsed native group
   typeQuery("调试器");
@@ -114,6 +114,12 @@ test("searching across tabs finds collapsed advanced settings (Langfuse, MCP, CD
   assert.ok(results.length > 0);
   results[0].click();
   assert.equal(nativeGroup.open, true);
+
+  // Hidden configuration entries must not appear in search results
+  for (const hiddenQuery of ["Langfuse", "JEV 决策模型", "Skill 扩展", "自定义外观", "快捷问题"]) {
+    typeQuery(hiddenQuery);
+    assert.equal(root.querySelectorAll(".settings-search-item").length, 0, `hidden setting query "${hiddenQuery}" must return no matches`);
+  }
 });
 
 test("searching matches non-secret live values like http://localhost:8811 while never indexing secrets or PII", (t) => {
@@ -121,12 +127,12 @@ test("searching matches non-secret live values like http://localhost:8811 while 
     setup({ root: r }) {
       r.querySelector("#flow-release-dev-form").hidden = false;
       r.querySelector("#flow-release-base-url").value = "http://localhost:8811";
-      r.querySelector("#jev-api-key").value = "sk-topsecret-jev-991122";
-      r.querySelector("#langfuse-sk").value = "sk-lf-secret-773344";
+      r.querySelector('#settings-group-geekbi input[name="appKey"]').value = "geekbi-key-991122";
+      r.querySelector('#settings-group-geekbi input[name="appSecret"]').value = "geekbi-secret-773344";
       r.querySelector("#flow-release-relay-pair-input").value = "AbCd1234";
+      r.querySelector('[data-cross-border="code"]').value = "cb_pair_secret_556677";
       r.querySelector('[data-cross-border="temu-login-phone"]').value = "13800138000";
-      const tokenVal = r.querySelector("#agent-token-value");
-      tokenVal.textContent = "pl_live_secret_556677";
+      r.querySelector('[data-cross-border="temu-login-password"]').value = "temu-pass-448899";
     },
   });
 
@@ -142,7 +148,7 @@ test("searching matches non-secret live values like http://localhost:8811 while 
   // Secrets, pairing codes, and phone numbers must never appear in the search index or results
   const index = collectSettingsIndex(root);
   const blob = index.map((e) => `${e.title} ${e.description} ${e.liveValues.join(" ")} ${e.fullNorm}`).join("\n");
-  for (const secret of ["991122", "773344", "556677", "abcd1234", "13800138000"]) {
+  for (const secret of ["991122", "773344", "556677", "448899", "abcd1234", "13800138000"]) {
     assert.equal(blob.includes(secret), false, `secret/PII ${secret} must never be indexed`);
     assert.equal(searchSettingsEntries(index, secret).length, 0);
   }
@@ -223,9 +229,9 @@ test("merchant-locked profile excludes hidden developer/advanced settings from s
   assert.equal(index.some((e) => e.target?.id === "block-merchant-status"), true, "merchant status card should be indexed");
   assert.equal(index.some((e) => e.target?.id === "flow-release-relay-drawer"), true, "relay drawer stays visible and searchable");
 
-  typeQuery("Langfuse");
+  typeQuery("跨境 Bot 派单");
   assert.equal(root.querySelectorAll(".settings-search-item").length, 0);
-  assert.equal(root.querySelector('[data-search-suggestion="Langfuse"]'), null);
+  assert.equal(root.querySelector('[data-search-suggestion="跨境 Bot 派单"]'), null);
   assert.ok(root.querySelector('[data-search-suggestion="多浏览器中继"]'));
 });
 

@@ -15,7 +15,7 @@ test("normalizeUiProfile defaults to full and recognizes merchant", () => {
   const def = normalizeUiProfile(null);
   assert.equal(def.profile, "full");
   assert.equal(def.isMerchant, false);
-  assert.equal(def.brandName, "PageLens");
+  assert.equal(def.brandName, "跨境助手");
 
   const merchant = normalizeUiProfile({
     profile: "merchant",

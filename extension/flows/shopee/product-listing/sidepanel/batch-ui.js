@@ -227,7 +227,7 @@ export function bindPtcBatch({
         importIssues.hidden = !importIssues.textContent;
       }
       if (!products.length) {
-        setStatus("needs-review", "没有可读取的商品。请选择 PageLens 导出的商品目录。");
+        setStatus("needs-review", "没有可读取的商品。请选择跨境助手导出的商品目录。");
         return;
       }
       selectedRoot = loaded.root;

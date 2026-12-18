@@ -325,8 +325,8 @@ test('package.json, MV3 E2E workflow, and native acceptance doc satisfy repo con
     '#btn-library-pick',
     '#btn-skills-pick',
     'com.pagelens.agent.host',
-    '用 PageLens 问选区',
-    '剪藏到 PageLens 智库',
+    '用跨境助手问选区',
+    '剪藏到跨境助手智库',
   ]) {
     assert.ok(doc.includes(requiredRef), `docs/mv3-native-acceptance.md must cover ${requiredRef}`);
   }

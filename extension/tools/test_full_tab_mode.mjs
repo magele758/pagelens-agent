@@ -64,7 +64,7 @@ function storageFixture() {
 }
 
 function withDom(markup, run, chromeApi) {
-  const dom = new JSDOM(`<!doctype html><html><head><title>PageLens</title></head><body>${markup}</body></html>`, {
+  const dom = new JSDOM(`<!doctype html><html><head><title>跨境助手</title></head><body>${markup}</body></html>`, {
     url: "https://fixture.invalid/sidepanel/index.html",
   });
   const globals = {
@@ -145,7 +145,7 @@ test("surface attributes, title and persisted focus rail preference round-trip",
   applySurfaceAttributes({ mode: "tab", railOpen: readFocusRailPref(storage) }, doc);
   assert.equal(dataset.surface, "tab");
   assert.equal(dataset.focusRail, "open");
-  assert.equal(doc.title, "PageLens · 专注工作区");
+  assert.equal(doc.title, "跨境助手 · 专注工作区");
 
   writeFocusRailPref(false, storage);
   assert.equal(readFocusRailPref(storage), false);
@@ -161,7 +161,7 @@ test("surface attributes, title and persisted focus rail preference round-trip",
   applySurfaceAttributes({ mode: "sidepanel" }, doc);
   assert.equal(dataset.surface, "sidepanel");
   assert.equal(dataset.focusRail, undefined);
-  assert.equal(doc.title, "PageLens");
+  assert.equal(doc.title, "跨境助手");
 }));
 
 test("sidepanel gets both prompt routes in its own window and a tab takes over after disposal", async () => {

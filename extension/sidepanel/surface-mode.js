@@ -16,7 +16,7 @@ export const FOCUS_RAIL_PREF_KEY = "pagelens.focusRailOpen";
 const INSTANCE_TTL_MS = 7_200_000;
 const HEARTBEAT_INTERVAL_MS = 1_800_000;
 const HANDOFF_TTL_MS = 60_000;
-const FOCUS_TITLE = "PageLens · 专注工作区";
+const FOCUS_TITLE = "跨境助手 · 专注工作区";
 
 let pendingStorageWrite = Promise.resolve();
 
@@ -63,10 +63,10 @@ export function applySurfaceAttributes({ mode = SURFACE_MODES.SIDEPANEL, railOpe
   dataset.surface = mode;
   if (mode === SURFACE_MODES.TAB) {
     dataset.focusRail = railOpen ? "open" : "closed";
-    if (!doc.title || doc.title === "PageLens") doc.title = FOCUS_TITLE;
+    if (!doc.title || doc.title === "跨境助手" || doc.title === "PageLens") doc.title = FOCUS_TITLE;
   } else {
     delete dataset.focusRail;
-    if (doc.title === FOCUS_TITLE) doc.title = "PageLens";
+    if (doc.title === FOCUS_TITLE) doc.title = "跨境助手";
   }
 }
 

@@ -808,8 +808,8 @@ export function createHubTaskCard(task, options = {}) {
     stopBtn.type = "button";
     stopBtn.dataset.action = isUnmanaged ? "detach" : "cancel";
     stopBtn.title = isUnmanaged
-      ? "仅从 PageLens 断开视图，不会终止本机原有会话"
-      : "取消此 PageLens 派发的外部任务";
+      ? "仅从跨境助手断开视图，不会终止本机原有会话"
+      : "取消此跨境助手派发的外部任务";
     stopBtn.addEventListener("click", async () => {
       stopBtn.disabled = true;
       feedback.classList.remove("is-error");

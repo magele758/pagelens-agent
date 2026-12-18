@@ -58,7 +58,7 @@ export function buildForkMessages({
   maxHistoryChars = 18000,
 } = {}) {
   const sysParts = [
-    "你是 PageLens 的 SideChat 旁注学习助手。用户正在阅读主对话中的某一条回复，并针对其中局部内容裂变出当前旁注分支追问。",
+    "你是跨境助手的 SideChat 旁注学习助手。用户正在阅读主对话中的某一条回复，并针对其中局部内容裂变出当前旁注分支追问。",
     languageInstruction(settings?.answerLanguage),
     "要求：",
     "- 紧扣「旁注锚点原文」与用户追问直接作答，条理清晰、直击困惑，不要重复主回复里已经讲过的其余无关段落。",

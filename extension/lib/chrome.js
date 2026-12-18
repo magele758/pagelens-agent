@@ -437,9 +437,9 @@ export async function ensureTaskGroup(tabIds, { groupId, title, windowId, signal
       createProperties: targetWindowId != null ? { windowId: targetWindowId } : undefined,
     });
     if (chrome.tabGroups?.update) {
-      const label = String(title || "PageLens").replace(/\s+/g, " ").trim().slice(0, 40);
+      const label = String(title || "跨境助手").replace(/\s+/g, " ").trim().slice(0, 40);
       await chrome.tabGroups.update(created, {
-        title: label || "PageLens",
+        title: label || "跨境助手",
         color: GROUP_COLORS[created % GROUP_COLORS.length] || "orange",
       }).catch(() => {});
     }
@@ -547,7 +547,7 @@ function withNotificationDefaults(method, params) {
       ...options,
       type: options.type || "basic",
       iconUrl: options.iconUrl || extensionUrl("icons/icon48.png"),
-      title: options.title || "PageLens",
+      title: options.title || "跨境助手",
       message: options.message || options.contextMessage || "",
     };
   };

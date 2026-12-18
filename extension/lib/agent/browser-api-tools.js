@@ -183,7 +183,7 @@ export function createBrowserApiTools(ctx, { resolveTabId, api = globalThis.chro
         const objectUrl = URL.createObjectURL(blob);
         try {
           const name = safeRelativeFilename(tab.title || "page") || "page";
-          return toToolText(await startDownload({ url: objectUrl, filename: `PageLens/${name}.mhtml` }, 30000));
+          return toToolText(await startDownload({ url: objectUrl, filename: `跨境助手/${name}.mhtml` }, 30000));
         } finally {
           setTimeout(() => URL.revokeObjectURL(objectUrl), 60000).unref?.();
         }

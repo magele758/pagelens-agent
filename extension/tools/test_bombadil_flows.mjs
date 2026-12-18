@@ -95,7 +95,6 @@ for (const width of [400, 900]) {
     check('recent history');
     document.querySelector('.hist-main').click();
     await until(() => state().owner === name && state().view === 'chat', 'open ' + name);
-    if (!state().open) click('btn-sidechat-header');
     check('session ' + name);
   }
   try {
@@ -142,11 +141,13 @@ for (const width of [400, 900]) {
     click('workflow-catalog-close');
 
     click('btn-settings');
-    const skills = document.getElementById('skills-enabled');
-    skills.checked = true;
-    skills.dispatchEvent(new dom.window.Event('change', { bubbles: true }));
+    assert.equal(document.getElementById('skills-enabled'), null, 'Skill 扩展 config entry must remain hidden in settings');
     click('btn-back');
-    await until(() => state().view === 'chat', 'return with Skills enabled');
+    await until(() => state().view === 'chat', 'return from settings');
+    const storedBeforeSkills = await dom.window.chrome.storage.local.get('settings');
+    await dom.window.chrome.storage.local.set({
+      settings: { ...(storedBeforeSkills.settings || {}), skillsEnabled: true },
+    });
     field(document, 'input', 'https://shop.example/item');
     const messagesBefore = document.getElementById('msgs').textContent;
     click('btn-ptc-flow');
@@ -161,23 +162,10 @@ for (const width of [400, 900]) {
     await until(() => state().view === 'review', 'open review');
     assert.equal(check('review').view, 'review');
     click('btn-review-back');
-    if (!state().open) click('btn-sidechat-header');
-    if (!state().thread) click('btn-sc-list');
-    assert.ok(check('thread opened').thread);
-    assert.equal(document.getElementById('sidechat-pane').classList.contains('is-split'), width === 900);
-    click('btn-sc-list');
-    assert.equal(check('branch list').thread, false);
-    click('btn-sc-list');
-    click('btn-sc-resolve');
-    assert.ok(check('mark resolved').resolved);
-    field(document, 'sc-input', 'draft-Alpha');
+    assert.equal(document.getElementById('btn-sidechat-header'), null, 'SideChat header entry must be closed');
+    assert.equal(document.getElementById('sidechat-pane'), null, 'SideChat pane must be closed');
     await openSession('Beta');
-    assert.equal(check('Beta is independent').resolved, false);
-    assert.equal(state().draft, '');
-    field(document, 'sc-input', 'draft-Beta');
     await openSession('Alpha');
-    assert.ok(check('Alpha resolution restored').resolved);
-    assert.equal(state().draft, 'draft-Alpha');
     click('btn-clear-ref');
     assert.equal(document.getElementById('compose-chip-label').textContent, '未带网页');
     for (const [id, title] of [[18, 'Fixture article'], [17, 'Fixture video']]) {

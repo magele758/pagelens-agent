@@ -236,7 +236,7 @@ function historyRow(item, mode = DEFAULT_HISTORY_SORT) {
     runningBadge.textContent = "运行中";
     title.appendChild(runningBadge);
   }
-  if (item.sideChatCount > 0) {
+  if (item.sideChatCount > 0 && $("sidechat-pane")) {
     const scBadge = document.createElement("span");
     scBadge.className = "hist-sidechat-badge";
     scBadge.textContent = `💬 ${item.sideChatCount} 旁注`;
@@ -565,7 +565,7 @@ async function importAllToLibrary() {
   try {
     await ensureLibraryForWrite();
     const saved = await writeSessionNotes(all, { request: true });
-    histStatus(`已写入 ${saved.count} 条到 PageLens/sessions/`, true);
+    histStatus(`已写入 ${saved.count} 条到 跨境助手/sessions/`, true);
   } catch (err) {
     if (err?.name === "AbortError") return;
     histStatus(err.message || String(err), false);

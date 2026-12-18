@@ -246,7 +246,7 @@ test('feature-map-report.mjs parses real docs/feature-map.md and passes zero-dri
   });
   assert.equal(validation.ok, true, `Index drift errors:\n${validation.errors.join('\n')}`);
   assert.equal(validation.stats.mappedBombadilStates, allRequiredVisitKeys(requiredVisits).length);
-  assert.equal(validation.stats.totalRequiredBombadilStates, 47);
+  assert.equal(validation.stats.totalRequiredBombadilStates, 44);
 
   // Negative drift checks: unmapped state, unknown state, missing doc row, unknown E2E id
   const unmappedCheck = validateCoverageIndex({
@@ -324,16 +324,16 @@ test('feature-map-report.mjs computes actual visited/missing states, multi-viewp
   assert.equal(report.e2eReportLoaded, true);
   assert.equal(report.summary.bombadilCases.total, 6);
   assert.equal(report.summary.bombadilCases.passed, 6);
-  assert.equal(report.summary.bombadilRequiredStates.visited, 47);
+  assert.equal(report.summary.bombadilRequiredStates.visited, 44);
   assert.equal(report.summary.bombadilRequiredStates.missing, 0);
-  assert.equal(report.summary.byCoverageLevel.covered, 19);
+  assert.equal(report.summary.byCoverageLevel.covered, 18);
   assert.equal(report.summary.byCoverageLevel.partial, 0);
   assert.equal(report.summary.byCoverageLevel.missing, 0);
   assert.equal(report.summary.byCoverageLevel['e2e-covered'], 5);
   assert.equal(report.summary.byCoverageLevel['manual-only'], 8);
   assert.ok(report.summary.byCoverageLevel.unmapped > 0);
-  assert.match(markdown, /47\/47/);
-  assert.match(await readFile(jsonPath, 'utf8'), /"covered": 19/);
+  assert.match(markdown, /44\/44/);
+  assert.match(await readFile(jsonPath, 'utf8'), /"covered": 18/);
   assert.match(await readFile(markdownPath, 'utf8'), /PageLens 功能地图 UI 自动化覆盖报告/);
   assert.match(await readFile(stepSummary, 'utf8'), /e2e-covered` \(verified\)/);
 

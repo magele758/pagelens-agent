@@ -265,6 +265,60 @@ import { installMemoryIndexedDB } from "./idb_mem.mjs";
 
   const html = readFileSync(resolve("extension/sidepanel/index.html"), "utf8");
   const dom = new JSDOM(html, { url: "https://pagelens.local/sidepanel/index.html", runScripts: "outside-only" });
+  // Production sidepanel HTML closes SideChat UI entry points by default.
+  assert.equal(dom.window.document.getElementById("btn-sidechat-header"), null);
+  assert.equal(dom.window.document.getElementById("sidechat-pane"), null);
+  assert.equal(dom.window.document.getElementById("sc-selection-bar"), null);
+  assert.equal(dom.window.document.querySelector('.review-tab[data-type="sidechats"]'), null);
+  // Mount SideChat fixture nodes to keep testing the preserved underlying SideChat implementation.
+  dom.window.document.querySelector(".header").insertAdjacentHTML("beforeend", `
+    <button type="button" id="btn-sidechat-header" class="sc-header-btn" aria-expanded="false">
+      <span id="sc-header-count" class="sc-header-count hidden"></span>
+    </button>
+  `);
+  dom.window.document.querySelector(".messages-area").insertAdjacentHTML("beforeend", `
+    <div id="sc-margin-rail" class="sc-margin-rail hidden"></div>
+    <div id="sc-selection-bar" class="sc-selection-bar hidden">
+      <button type="button" id="btn-sc-sel-ask"></button>
+      <button type="button" id="btn-sc-sel-explain"></button>
+      <button type="button" id="btn-sc-sel-existing" class="hidden"></button>
+      <button type="button" id="btn-sc-sel-delete" class="hidden"></button>
+      <button type="button" id="btn-sc-sel-copy"></button>
+    </div>
+  `);
+  dom.window.document.getElementById("view-chat").insertAdjacentHTML("beforeend", `
+    <div id="sc-drawer-backdrop" class="sc-drawer-backdrop hidden"></div>
+    <aside id="sidechat-pane" class="sc-pane hidden">
+      <div id="sc-resizer" class="sc-resizer"></div>
+      <button type="button" id="btn-sc-list"><span id="sc-total-count">0</span></button>
+      <button type="button" id="sc-thread-title" class="hidden"></button>
+      <button type="button" id="btn-sc-new"></button>
+      <button type="button" id="btn-sc-close"></button>
+      <div id="sc-quick-strip" class="hidden"></div>
+      <div id="sc-list-view"><input id="sc-search" /><button type="button" id="btn-sc-sort"></button><div id="sc-list-items"></div></div>
+      <div id="sc-thread-view" class="hidden">
+        <span id="sc-detail-badge"></span><span id="sc-detail-meta"></span>
+        <button type="button" id="btn-sc-jump"></button>
+        <button type="button" id="btn-sc-resolve"></button>
+        <button type="button" id="btn-sc-delete"></button>
+        <div id="sc-detail-quote"></div>
+        <div id="sc-pinned-box" class="hidden"><span id="sc-pinned-text"></span><button type="button" id="btn-sc-pinned-edit"></button><button type="button" id="btn-sc-pinned-clear"></button></div>
+        <div id="sc-messages"></div>
+        <button type="button" id="btn-sc-distill"></button>
+        <textarea id="sc-input"></textarea>
+        <button type="button" id="btn-sc-send"></button>
+      </div>
+    </aside>
+  `);
+  dom.window.document.querySelector(".review-tabs").insertAdjacentHTML("beforeend", `
+    <button type="button" class="review-tab" data-type="sidechats">💬 旁注笔记</button>
+  `);
+  dom.window.document.getElementById("view-review").insertAdjacentHTML("beforeend", `
+    <div class="review-sidechats-container hidden" id="review-sidechats-container">
+      <input id="review-sc-search" />
+      <div id="review-sc-list" class="review-sc-list"></div>
+    </div>
+  `);
   for (const file of ["marked.min.js", "purify.min.js"]) {
     dom.window.eval(readFileSync(new URL("../vendor/" + file, import.meta.url), "utf8"));
   }

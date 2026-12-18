@@ -95,7 +95,7 @@ const pointerLayout = extract(({ document, window }) => {
     expectOccluded('hitl-blocks-input', 'input');
   } else if (viewChat) {
     for (const id of [
-      'btn-sidechat-header', 'btn-new', 'btn-history', 'btn-debug-export',
+      'btn-new', 'btn-history', 'btn-debug-export',
       'btn-review', 'btn-obsidian', 'btn-ptc-flow', 'btn-open-tab', 'btn-settings',
     ]) {
       expectHit('header:' + id, id);
@@ -179,7 +179,6 @@ const controls = extract(({ document, window }) => {
     '#btn-history', '#btn-hist-back', '#btn-hist-sort-recent', '#btn-hist-sort-domain', '.hist-main', '.lab-toggle',
     '#btn-review', '#btn-review-back',
     '#btn-settings', '#btn-back', '#settings-tab-basic', '#settings-tab-advanced', '#settings-group-native > summary',
-    '#btn-sidechat-header', '#btn-sc-list', '#btn-sc-close', '#btn-sc-resolve',
     '#btn-clear-ref', '#btn-send', '.session-tab-main',
     '#btn-hitl-approve', '#btn-hitl-reject',
     '#btn-ptc-flow', '#workflow-catalog-close',
@@ -245,27 +244,14 @@ export const navigatePanel = actions(() => {
   const list = controls.current;
   const seen = visited.current;
 
-  // Phase 1: Cross-session SideChat draft round-trip (also opens Alpha & Beta in #session-bar)
-  if (!seen.includes('alpha-restored')) {
-    const nextOwner = !seen.includes('alpha-draft') ? 'Alpha' : !seen.includes('beta-draft') ? 'Beta' : 'Alpha';
+  // Phase 1: Open Beta from History so both Alpha & Beta exist in #session-bar and reach history coverage
+  if (!seen.includes('history') || !current.tabs.Beta) {
     if (current.view === 'history') {
-      const act = pickControl(list, c => c.selector === '.hist-main' && c.text.includes('Question ' + nextOwner));
+      const act = pickControl(list, c => c.selector === '.hist-main' && c.text.includes('Question Beta'));
       return act ? [act] : ['Wait'];
     }
-    if (current.owner !== nextOwner) {
-      const act = pickControl(list, c => c.selector === '#btn-history');
-      return act ? [act] : ['Wait'];
-    }
-    if (!current.open) {
-      const act = pickControl(list, c => c.selector === '#btn-sidechat-header');
-      return act ? [act] : ['Wait'];
-    }
-    if (!current.thread) {
-      const act = pickControl(list, c => c.selector === '#btn-sc-list');
-      return act ? [act] : ['Wait'];
-    }
-    if (nextOwner === 'Beta' || !seen.includes('alpha-draft')) return [enter('sc-input', 'draft-' + nextOwner)];
-    return ['Wait']; // Restoration must come from the application.
+    const act = pickControl(list, c => c.selector === '#btn-history');
+    return act ? [act] : ['Wait'];
   }
 
   // Phase 2: Page context removal and tab switch to article

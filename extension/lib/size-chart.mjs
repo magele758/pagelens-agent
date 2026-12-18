@@ -159,7 +159,7 @@ export function resolveSizeChartModel(settings = {}) {
 async function requestSizeChart({ settings, content, signal }) {
   signal?.throwIfAborted();
   const model = resolveSizeChartModel(settings);
-  if (!isModelReady(model)) throw sizeError("请先在 PageLens 设置中配置支持图片的多模态模型");
+  if (!isModelReady(model)) throw sizeError("请先在跨境助手设置中配置支持图片的多模态模型");
   const skill = await ensureSkillBody({ id: SIZE_CHART_SKILL, source: "bundled" });
   if (!skill?.body) throw sizeError("未能加载内置的服装尺码图解析 Skill");
   signal?.throwIfAborted();

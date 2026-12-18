@@ -5,7 +5,7 @@ const getClient = () => client ||= createGeekbiClient({ storage: chrome.storage.
 
 export async function handleGeekbiMessage(message, sender) {
   if (sender.id !== chrome.runtime.id || sender.url?.split(/[?#]/u)[0] !== chrome.runtime.getURL("sidepanel/index.html")) {
-    throw new Error("极鲸云仅供 PageLens 侧栏使用。");
+    throw new Error("极鲸云仅供跨境助手侧栏使用。");
   }
   if (message.action === "clear") return getClient().clearCache();
   const settings = (await chrome.storage.local.get(geekbiSettingsKey))[geekbiSettingsKey];

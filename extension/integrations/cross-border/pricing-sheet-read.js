@@ -44,7 +44,7 @@ export async function executePricingSheetRead({ platform, url } = {}, { approved
     signal?.throwIfAborted();
     if (timeout.aborted) return issue('腾讯核价表加载超时，请稍后重试。');
     if (error.message === tencentSheetPermissionError) {
-      return issue('请在 PageLens「设置 → 高级配置 → 跨境 Bot 派单 → 腾讯文档」授权后，再重试同步。');
+      return issue('请在跨境助手「设置 → 高级配置 → 跨境 Bot 派单 → 腾讯文档」授权后，再重试同步。');
     }
     if (error.message === '工作簿中没有同时包含站点、发品价和申报价的有效行。') return issue(error.message);
     return issue('未能读取腾讯核价表的全部工作表，请在当前 Chrome 中打开链接并检查查看权限。');

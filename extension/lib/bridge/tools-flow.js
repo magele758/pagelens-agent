@@ -41,7 +41,7 @@ export function createFlowTools(env, { obj, TAB_ID }) {
       name: "list_flows",
       sessionOnly: true,
       scope: "page:read",
-      description: "列出 PageLens 内置的确定性流程、目标网站和页面。",
+      description: "列出跨境助手内置的确定性流程、目标网站和页面。",
       parameters: obj({}),
       execute: (_args, ctx) => ({
         flows: listFlows().filter(({ origin, path }) => {
