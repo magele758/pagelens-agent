@@ -551,6 +551,12 @@
                   <button class="compact secondary" type="button" id="btn-flow-release-sync">检查更新并同步</button>
                 </div>
               </div>
+              <div class="flow-release-quick-connect" data-flow-release="quick-connect">
+                <div class="flow-release-quick-row">
+                  <button class="compact" type="button" id="btn-flow-release-quick-connect">一键连接并开启 Bot 接单</button>
+                </div>
+                <p class="hint flow-release-quick-hint" data-flow-release="quick-status" role="status">点击即可直接连接网关并接收 Bot 任务，无需执行命令行或填写配对码。</p>
+              </div>
               <div class="flow-release-update" data-flow-release="update" role="status" hidden>
                 <div class="flow-release-update-copy">
                   <strong data-flow-release="update-title"></strong>
@@ -597,6 +603,8 @@
               <div class="flow-release-dev-actions">
                 <button class="compact secondary" type="button" id="btn-flow-release-poll-now">立即检查任务</button>
               </div>
+              <details class="flow-release-relay-drawer" id="flow-release-relay-drawer" data-flow-relay="drawer">
+                <summary id="flow-release-relay-drawer-summary">高级：多浏览器本机中继（仅多开指纹浏览器/开发者需要，单浏览器无需开启）</summary>
               <div class="flow-release-relay" id="flow-release-relay" data-flow-relay="section" style="border-top:1px solid var(--line);margin-top:12px;padding-top:12px">
                 <div class="row flow-release-top" style="align-items:center">
                   <div class="flow-release-summary">
@@ -625,7 +633,7 @@
                     <button class="compact secondary" type="button" id="btn-flow-relay-refresh-auth" hidden>我已登录，刷新身份</button>
                   </div>
                   <details class="flow-release-relay-install" data-flow-relay="install-guide">
-                    <summary>本机中继安装 / 更新命令（主浏览器首次需要）</summary>
+                    <summary>本机中继安装 / 更新命令（仅多浏览器中继需要，单浏览器直连无需执行）</summary>
                     <div class="flow-release-relay-install-row">
                       <code data-flow-relay="install-cmd">node native/install-native-host.mjs</code>
                       <button class="compact secondary" type="button" id="btn-flow-relay-copy-install-cmd">复制命令</button>
@@ -669,6 +677,7 @@
                   <p class="hint" style="margin-bottom:0">无需登录公司网关，配对后即可通过本机中继上线接收 Bot 任务。</p>
                 </div>
               </div>
+              </details>
               <p class="hint" data-flow-release="local-guide" hidden>当前加载的是本地开发版；加载企业版 ZIP 包后会自动连接 ai-agent-node 同步工作流并检查新版本。</p>
               <form id="flow-release-dev-form" class="flow-release-dev-form" hidden>
                 <label class="field" for="flow-release-base-url">公司网关地址

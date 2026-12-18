@@ -387,6 +387,7 @@ export function createFlowTaskPoller(deps = {}) {
   let timer = null;
   let busy = false;
   let inPoll = false;
+  let activePollPromise = null;
   let resumeDirectAfterBusy = false;
   let failureStreak = 0;
   let memoryInstanceId = "";
@@ -604,6 +605,7 @@ export function createFlowTaskPoller(deps = {}) {
     generation += 1;
     inPoll = false;
     busy = false;
+    activePollPromise = null;
     resumeDirectAfterBusy = false;
     failureStreak = 0;
     memoryInstanceId = "";
@@ -1265,6 +1267,19 @@ export function createFlowTaskPoller(deps = {}) {
           return Boolean(fresh?.allowed && fresh.mode === "remote" && !fresh.degradedOffline &&
             fresh.verifiedIdentity?.scope && fresh.verifiedIdentity.scope === identity.scope);
         };
+      } else if (task.flowId === XHS_PILOT_FLOW_ID && (reportViaRelay || activeRelay) && prepared.verifiedIdentity) {
+        // Relay stays read-only: no gateway model client and no CRM write confirmation.
+        // The verified identity still isolates the local dedup ledger per account.
+        const { baseUrl, deviceId, accountSlot, industryCode } = config;
+        execOpts.dedupScopeStatus = {
+          enabled: true,
+          baseUrl,
+          deviceId,
+          accountSlot,
+          industryCode,
+          identity: prepared.verifiedIdentity,
+          readOnlyRelay: true,
+        };
       }
       const result = await executor(task.params, execOpts);
       return finish({ status: "succeeded", result });
@@ -1453,12 +1468,7 @@ export function createFlowTaskPoller(deps = {}) {
     return { ok: true, task: task.taskId };
   }
 
-  async function poll() {
-    const terminal = await getRevokedStatus();
-    if (terminal) return terminal;
-    if (inPoll || busy) return { ok: true, busy: true, skipped: true };
-    inPoll = true;
-    const operation = beginOperation();
+  async function runPollOperation(operation) {
     try {
       const result = await doPoll(operation);
       return await operationStatus(operation) ?? result;
@@ -1479,10 +1489,75 @@ export function createFlowTaskPoller(deps = {}) {
     }
   }
 
-  async function pollNow() {
+  function claimPollCycle() {
+    if (inPoll || busy || activePollPromise) return null;
+    const operation = beginOperation();
+    let settle;
+    const lifecycle = new Promise(resolve => { settle = resolve; });
+    inPoll = true;
+    activePollPromise = lifecycle;
+    return { operation, lifecycle, settle };
+  }
+
+  function releasePollCycle(operation, lifecycle) {
+    const ownsCycle = activePollPromise === lifecycle;
+    if (ownsCycle && operation.epoch === generation && inPoll) inPoll = false;
+    if (ownsCycle) activePollPromise = null;
+    activeControllers.delete(operation.controller);
+  }
+
+  async function poll() {
+    const claimed = claimPollCycle();
+    if (!claimed) return { ok: true, busy: true, skipped: true };
+    const { operation, lifecycle, settle } = claimed;
+    try {
+      const terminal = await getRevokedStatus();
+      if (terminal) {
+        settle(terminal);
+        return terminal;
+      }
+      const result = await runPollOperation(operation);
+      settle(result);
+      return result;
+    } catch (error) {
+      const failed = { ok: false, code: "poll_failed", error: error?.message || "poll_failed" };
+      settle(failed);
+      return failed;
+    } finally {
+      releasePollCycle(operation, lifecycle);
+    }
+  }
+
+  async function joinPollNow() {
+    for (;;) {
+      const inflight = activePollPromise;
+      if (inflight) {
+        const settled = await inflight.catch(() => {});
+        if (activePollPromise && activePollPromise !== inflight) continue;
+        if (settled && typeof settled === "object") return settled;
+        return getStatus();
+      }
+      if (inPoll) {
+        await Promise.resolve();
+        if (activePollPromise) continue;
+        if (inPoll) return { ok: true, busy: true, skipped: true };
+      }
+      const terminal = await getRevokedStatus();
+      if (terminal) return terminal;
+      if (activePollPromise || inPoll) continue;
+      if (busy) return { ok: true, busy: true, skipped: true };
+      clearArmedTimer();
+      const result = await poll();
+      if (result?.busy === true && result?.skipped === true && (activePollPromise || inPoll)) continue;
+      return result;
+    }
+  }
+
+  async function pollNow(options = {}) {
+    if (options?.waitForInFlight === true) return joinPollNow();
     const terminal = await getRevokedStatus();
     if (terminal) return terminal;
-    if (inPoll || busy) return { ok: true, busy: true, skipped: true };
+    if (inPoll || busy || activePollPromise) return { ok: true, busy: true, skipped: true };
     clearArmedTimer();
     return poll();
   }
@@ -1677,7 +1752,9 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function handleMessage(msg) {
     if (msg?.type === "pl.flowTasks.status") return getStatus();
-    if (msg?.type === "pl.flowTasks.pollNow") return pollNow();
+    if (msg?.type === "pl.flowTasks.pollNow") {
+      return pollNow({ waitForInFlight: msg?.waitForInFlight === true });
+    }
     if (msg?.type === "pl.flowTasks.configChanged") return onConfigChanged();
     if (msg?.type === FLOW_RELEASE_MESSAGES.REMOVE_DEVICE) return removeDevice(msg);
     if (msg?.type === FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE) return reconnectDevice(msg);

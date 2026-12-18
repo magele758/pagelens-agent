@@ -18,6 +18,13 @@ import {
   readXhsNoteDetailAndComments,
   readXhsSearchAndTopics,
 } from "../page-extractors.js";
+import {
+  XHS_SEARCH_SORT_OPTIONS,
+  XHS_SEARCH_SORT_ROTATION,
+  XHS_SEARCH_SORTS,
+  buildSearchUrl,
+  isValidXhsSort,
+} from "../routes.js";
 
 const ORIGIN = "https://www.xiaohongshu.com";
 
@@ -541,6 +548,241 @@ test("readXhsSearchAndTopics keeps xsec tokens and can scroll or switch sort", (
     assert.equal(sorted.sortLabel, "热度");
   } finally {
     dataSort.close();
+  }
+});
+
+test("XHS search sort accepts auto without emitting sort=auto", () => {
+  assert.deepEqual(Object.keys(XHS_SEARCH_SORTS), ["general", "hot", "latest"]);
+  assert.deepEqual(XHS_SEARCH_SORTS, {
+    general: "general",
+    hot: "popularity_descending",
+    latest: "time_descending",
+  });
+  assert.deepEqual(XHS_SEARCH_SORT_OPTIONS, {
+    auto: "auto",
+    general: "general",
+    hot: "popularity_descending",
+    latest: "time_descending",
+  });
+  assert.deepEqual([...XHS_SEARCH_SORT_ROTATION], ["general", "latest", "hot"]);
+  assert.equal(Object.isFrozen(XHS_SEARCH_SORT_ROTATION), true);
+  assert.throws(() => XHS_SEARCH_SORT_ROTATION.push("new"));
+  for (const value of ["auto", "general", "hot", "latest"]) assert.equal(isValidXhsSort(value), true);
+  for (const value of ["", "AUTO", "popularity_descending", "time_descending", null, undefined]) {
+    assert.equal(isValidXhsSort(value), false);
+  }
+  const autoUrl = buildSearchUrl("防晒", { sort: "auto" });
+  assert.equal(autoUrl, buildSearchUrl("防晒"));
+  assert.equal(autoUrl, buildSearchUrl("防晒", { sort: "general" }));
+  assert.equal(new URL(autoUrl).searchParams.has("sort"), false);
+  assert.equal(new URL(buildSearchUrl("防晒", { sort: "hot" })).searchParams.get("sort"), "popularity_descending");
+  assert.equal(new URL(buildSearchUrl("防晒", { sort: "latest" })).searchParams.get("sort"), "time_descending");
+});
+
+test("readXhsSearchAndTopics select-sort matches Xiaohongshu web filter labels", () => {
+  const page = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="filter">
+      <button type="button" id="general-sort">综合推荐</button>
+      <button type="button" id="hot-sort">最多点赞</button>
+      <button type="button" id="latest-sort">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    page.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" }).sortLabel, "最新发布");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "time_descending" }).sortLabel, "最新发布");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "hot" }).sortLabel, "最多点赞");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "popularity_descending" }).sortLabel, "最多点赞");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "general" }).sortLabel, "综合推荐");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "auto" }).sortLabel, "综合推荐");
+    assert.deepEqual(clicks, ["latest-sort", "latest-sort", "hot-sort", "hot-sort", "general-sort", "general-sort"]);
+  } finally {
+    page.close();
+  }
+
+  const hidden = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="search-filter">
+      <button type="button" id="filter-trigger">筛选</button>
+      <div hidden style="display:none">
+        <button type="button" id="hidden-latest">最新</button>
+        <button type="button" id="hidden-hot">最热</button>
+        <button type="button" id="hidden-general">综合</button>
+      </div>
+    </div>
+    <div role="tablist">
+      <button type="button" role="tab" id="visible-latest">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    hidden.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    const sorted = hidden.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortLabel, "最新发布");
+    assert.deepEqual(clicks, ["visible-latest"]);
+  } finally {
+    hidden.close();
+  }
+
+  const missing = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `<button type="button">筛选</button>`);
+  try {
+    const sorted = missing.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, false);
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(sorted.sortLabel, "");
+    assert.ok(sorted.warnings.some(item => item.includes("未找到排序控件")));
+  } finally {
+    missing.close();
+  }
+});
+
+test("readXhsSearchAndTopics select-sort skips disabled controls and reports sortChanged", () => {
+  const disabledOnly = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="filter">
+      <button type="button" id="disabled-latest" disabled>最新</button>
+      <button type="button" id="aria-disabled-latest" aria-disabled="true">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    disabledOnly.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    const sorted = disabledOnly.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, false);
+    assert.equal(sorted.sortChanged, false);
+    assert.deepEqual(clicks, []);
+    assert.ok(sorted.warnings.some(item => item.includes("未找到排序控件")));
+  } finally {
+    disabledOnly.close();
+  }
+
+  const skipDisabled = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="filter">
+      <button type="button" id="disabled-latest" disabled>最新</button>
+      <button type="button" id="enabled-latest">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    skipDisabled.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    const sorted = skipDisabled.run(readXhsSearchAndTopics, { action: "select-sort", sort: "time_descending" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortLabel, "最新发布");
+    assert.deepEqual(clicks, ["enabled-latest"]);
+  } finally {
+    skipDisabled.close();
+  }
+
+  const inertUrl = `${ORIGIN}/search_result?keyword=${encodeURIComponent("防晒")}&type=51`;
+  const inert = mount(inertUrl, `<div class="sort-bar"><button type="button" id="inert-latest">最新</button></div>`);
+  try {
+    const clicks = [];
+    inert.document.querySelector("#inert-latest").addEventListener("click", () => clicks.push("inert-latest"));
+    const sorted = inert.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, false);
+    assert.deepEqual(clicks, ["inert-latest"]);
+    assert.equal(sorted.url, inertUrl);
+  } finally {
+    inert.close();
+  }
+
+  const activated = mount(inertUrl, `<div class="sort-bar"><button type="button" id="live-latest">最新发布</button></div>`);
+  try {
+    const button = activated.document.querySelector("#live-latest");
+    button.addEventListener("click", () => {
+      button.classList.add("active");
+      button.setAttribute("aria-selected", "true");
+    });
+    const sorted = activated.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, true);
+  } finally {
+    activated.close();
+  }
+
+  const pressed = mount(inertUrl, `<div class="filter"><button type="button" id="pressed-hot">最多点赞</button></div>`);
+  try {
+    const button = pressed.document.querySelector("#pressed-hot");
+    button.addEventListener("click", () => button.setAttribute("aria-pressed", "true"));
+    const sorted = pressed.run(readXhsSearchAndTopics, { action: "select-sort", sort: "hot" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, true);
+  } finally {
+    pressed.close();
+  }
+
+  const moved = mount(inertUrl, `<div class="filter"><button type="button" id="url-latest">最新</button></div>`);
+  try {
+    const nextUrl = `${inertUrl}&sort=time_descending`;
+    moved.document.querySelector("#url-latest").addEventListener("click", () => {
+      moved.window.history.pushState({}, "", nextUrl);
+    });
+    const sorted = moved.run(readXhsSearchAndTopics, { action: "select-sort", sort: "time_descending" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, true);
+    assert.equal(new URL(sorted.url).searchParams.get("sort"), "time_descending");
+  } finally {
+    moved.close();
+  }
+});
+
+test("readXhsSearchAndTopics ignores unrelated query changes as sort confirmation", () => {
+  const base = `${ORIGIN}/search_result?keyword=${encodeURIComponent("护肤")}`;
+  const general = mount(base, `<div class="sort-bar"><button type="button" id="inert-general">综合</button></div>`);
+  try {
+    general.document.querySelector("#inert-general").addEventListener("click", () => {
+      general.window.history.pushState({}, "", `${base}&x=1`);
+    });
+    const sorted = general.run(readXhsSearchAndTopics, { action: "select-sort", sort: "general" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(new URL(sorted.url).searchParams.get("x"), "1");
+    assert.equal(new URL(sorted.url).searchParams.has("sort"), false);
+  } finally {
+    general.close();
+  }
+
+  const latest = mount(base, `<div class="sort-bar"><button type="button" id="inert-latest">最新</button></div>`);
+  try {
+    latest.document.querySelector("#inert-latest").addEventListener("click", () => {
+      latest.window.history.pushState({}, "", `${base}&x=1`);
+    });
+    const sorted = latest.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(new URL(sorted.url).searchParams.get("x"), "1");
+    assert.equal(new URL(sorted.url).searchParams.has("sort"), false);
+  } finally {
+    latest.close();
+  }
+});
+
+test("readXhsSearchAndTopics does not report a general sort change while latest stays active", () => {
+  const url = buildSearchUrl("防晒", { sort: "general" });
+  const page = mount(url, `
+    <div class="sort-bar">
+      <button type="button" aria-selected="true">最新</button>
+      <button type="button" aria-selected="false">综合</button>
+    </div>
+  `);
+  try {
+    const sorted = page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "general" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortLabel, "综合");
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(sorted.url, url);
+    assert.equal(page.document.querySelector('[aria-selected="true"]').textContent, "最新");
+  } finally {
+    page.close();
   }
 });
 

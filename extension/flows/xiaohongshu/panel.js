@@ -1,6 +1,10 @@
+import { fetchGatewayIdentity } from "../../lib/flow-release/client.js";
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
 import { emitXhsRunReport } from "./telemetry.js";
+import {
+  clearXhsNoteLedger, getXhsNoteLedgerStats, loadXhsDedupPref, saveXhsDedupPref,
+} from "./note-ledger.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
 const PACING_LABELS = {
@@ -98,6 +102,7 @@ function panelMarkup(scoring, pacingProfiles) {
         <div class="xhs-grid">
           <label class="xhs-field">排序
             <select id="xhs-sort" aria-label="排序">
+              <option value="auto">智能防重（自动轮换）</option>
               <option value="general">综合推荐</option>
               <option value="hot">最热</option>
               <option value="latest">最新</option>
@@ -116,6 +121,14 @@ function panelMarkup(scoring, pacingProfiles) {
         <label class="xhs-check">
           <input id="xhs-include-authors" type="checkbox" aria-label="包含笔记作者">包含笔记作者
         </label>
+        <label class="xhs-check">
+          <input id="xhs-dedup-enabled" type="checkbox" aria-label="跳过已采集帖子（跨轮去重 + 同步 CRM）">跳过已采集帖子（跨轮去重 + 同步 CRM）
+        </label>
+        <div class="xhs-row" role="group" aria-label="已采集笔记管理">
+          <p id="xhs-dedup-stats" class="xhs-muted" aria-live="polite">暂无历史去重记录</p>
+          <button id="xhs-clear-dedup" type="button" aria-label="清空已采集记录">清空已采集记录</button>
+        </div>
+        <p id="xhs-ledger-status" role="status" aria-live="polite"></p>
         <label class="xhs-field">意向关键词
           <textarea id="xhs-intent-keywords" rows="2" aria-label="意向关键词"></textarea>
         </label>
@@ -192,6 +205,8 @@ function panelMarkup(scoring, pacingProfiles) {
   panel["min-comments"].value = defaults.minComments;
   panel["max-notes"].value = defaults.maxNotes;
   panel["include-authors"].checked = defaults.includeAuthors;
+  panel.sort.value = "auto";
+  panel["dedup-enabled"].checked = true;
   panel["use-model"].checked = true;
   panel["auto-tag-keywords"].checked = true;
   panel["auto-upload-crm"].checked = false;
@@ -276,6 +291,8 @@ function connectPanel(deps, scoring) {
     suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
     loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm,
+    loadDedupPref = loadXhsDedupPref, saveDedupPref = saveXhsDedupPref,
+    getLedgerStats = getXhsNoteLedgerStats, clearLedger = clearXhsNoteLedger,
     loadModelPref, saveModelPref, onOpenModelSettings = null, analyzer } = deps;
   const { listXhsModelChoices, XHS_AUTO_MODEL, XHS_GATEWAY_DEFAULT_MODEL } = analyzer;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
@@ -301,6 +318,8 @@ function connectPanel(deps, scoring) {
   let remoteRuleLabel = "";
   let lastRemoteRelease = null;
   let gatewayStatus = null;
+  let crmRefresh = 0;
+  let ledgerStatsRefresh = 0;
   let botGateway = null;
   let botSettings = null;
   let savingBot = false;
@@ -312,6 +331,24 @@ function connectPanel(deps, scoring) {
   let crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
   let modelPref = XHS_AUTO_MODEL;
   const missingCrmUrlMessage = "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811 或公司网关地址。";
+
+  function ledgerOptions() {
+    return { storage, flowReleaseStatus: gatewayStatus, baseUrl: crmResolved.baseUrl };
+  }
+
+  async function refreshLedgerStats(current = generation) {
+    const revision = ++ledgerStatsRefresh;
+    try {
+      const stats = await getLedgerStats(ledgerOptions());
+      if (!stillOpen(current) || revision !== ledgerStatsRefresh) return;
+      const total = nonNegative(stats?.total);
+      p["dedup-stats"].textContent = total > 0
+        ? `历史记录 ${total} 篇 · 已采集 ${nonNegative(stats?.collected)} · 跳过 ${nonNegative(stats?.skipped)} · 失败 ${nonNegative(stats?.failed)}`
+        : "暂无历史去重记录";
+    } catch {
+      if (stillOpen(current) && revision === ledgerStatsRefresh) p["dedup-stats"].textContent = "暂时无法读取历史去重记录。";
+    }
+  }
 
   function status(message, failed = false) {
     const text = remoteRuleLabel
@@ -573,43 +610,52 @@ function connectPanel(deps, scoring) {
     return bits.join("，");
   }
 
-  async function refreshCrmTarget(current) {
+  async function refreshCrmTarget(current, { verifyIdentity = false, failClosed = true, fallbackIdentity = null } = {}) {
+    const revision = ++crmRefresh;
+    const currentRefresh = () => stillOpen(current) && revision === crmRefresh;
     try {
-      const [savedBaseUrl, gatewayOutcome] = await Promise.all([
+      const [savedBaseUrl, flowReleaseStatus] = await Promise.all([
         Promise.resolve().then(() => loadCrmBaseUrl?.(storage)).catch(() => ""),
-        typeof getCrmGatewayStatus === "function"
-          ? Promise.resolve().then(() => getCrmGatewayStatus()).then(
-              value => ({ ok: true, value }),
-              error => ({ ok: false, error }),
-            )
-          : Promise.resolve({ ok: true, value: null }),
+        typeof getCrmGatewayStatus === "function" ? getCrmGatewayStatus() : null,
       ]);
-      if (!stillOpen(current)) return;
-      if (!gatewayOutcome.ok) {
-        gatewayStatus = null;
-        crmResolved = { baseUrl: "", source: "gateway-error", locked: true, crmUrl: "" };
-        paintCrmChrome();
-        renderModelState();
-        return;
+      if (!currentRefresh()) return;
+      let refreshedStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
+      // Gateway status caches the previous cookie account next to host permission.
+      // A live identity replaces that cache; a miss must not keep the stale account.
+      if (verifyIdentity && refreshedStatus?.enabled === true && refreshedStatus.baseUrl
+        && typeof refreshedStatus.hasHostPermission === "boolean") {
+        let identity = null;
+        if (refreshedStatus.hasHostPermission && !refreshedStatus.revokedState) {
+          try {
+            identity = await fetchGatewayIdentity(refreshedStatus.baseUrl, globalThis.fetch, refreshedStatus.industryCode);
+          } catch {
+            identity = null;
+          }
+        }
+        if (identity) refreshedStatus = { ...refreshedStatus, identity };
+        else if (failClosed) throw new Error("无法确认当前网关账号。");
+        else refreshedStatus = { ...refreshedStatus, identity: null };
+      } else if (typeof refreshedStatus?.hasHostPermission !== "boolean"
+        && fallbackIdentity && refreshedStatus?.enabled === true && !refreshedStatus.revokedState) {
+        refreshedStatus = { ...refreshedStatus, identity: fallbackIdentity };
       }
-      const flowReleaseStatus = gatewayOutcome.value;
-      gatewayStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
       const resolved = await resolveCrmBaseUrl({
-        flowReleaseStatus: gatewayStatus,
+        flowReleaseStatus: refreshedStatus,
         savedBaseUrl,
         settings: currentSettings(),
       });
-      if (!stillOpen(current)) return;
+      if (!currentRefresh()) return;
+      gatewayStatus = refreshedStatus;
       crmResolved = { ...resolved, crmUrl: crmPageUrl(resolved.baseUrl) };
-      paintCrmChrome();
-      renderModelState();
     } catch {
-      if (!stillOpen(current)) return;
-      const failClosed = typeof getCrmGatewayStatus === "function";
-      crmResolved = { baseUrl: "", source: failClosed ? "gateway-error" : "none", locked: failClosed, crmUrl: "" };
-      paintCrmChrome();
-      renderModelState();
+      if (!currentRefresh()) return;
+      gatewayStatus = null;
+      const lockGateway = typeof getCrmGatewayStatus === "function";
+      crmResolved = { baseUrl: "", source: lockGateway ? "gateway-error" : "none", locked: lockGateway, crmUrl: "" };
     }
+    paintCrmChrome();
+    renderModelState();
+    return crmResolved.source !== "gateway-error";
   }
 
   function rememberCrmResult(result) {
@@ -759,6 +805,7 @@ function connectPanel(deps, scoring) {
     p["upload-crm"].setAttribute("aria-label", crmLabel);
     p["upload-crm"].disabled = unavailable || crmCount === 0;
     p["model-select"].disabled = p["open-model-settings"].disabled = p["status-config-model"].disabled = unavailable;
+    p["dedup-enabled"].disabled = p["clear-dedup"].disabled = unavailable;
   }
 
   function renderSummary() {
@@ -1038,6 +1085,14 @@ function connectPanel(deps, scoring) {
     try {
       const decision = await prepareRemoteFlow({ requireWrite: requireWrite === true });
       if (!stillOpen(current)) return { proceed: false };
+      const identity = decision?.verifiedIdentity || decision?.identity;
+      // A configured gateway can change while the panel is open. Grafting the new
+      // admission identity onto the previous status pairs that account with the old URL.
+      if (identity && typeof getCrmGatewayStatus !== "function") {
+        crmRefresh += 1;
+        gatewayStatus = { ...(gatewayStatus || {}), identity };
+        void refreshLedgerStats(current);
+      }
       if (!decision || decision.allowed !== true) {
         remoteRuleLabel = "";
         status(decision?.message || "远程规则未允许本次操作。", true);
@@ -1046,13 +1101,13 @@ function connectPanel(deps, scoring) {
       if (decision.mode === "local") {
         lastRemoteRelease = null;
         remoteRuleLabel = "";
-        return { proceed: true, applied: null, decision };
+        return { proceed: true, applied: null, decision, identity };
       }
       lastRemoteRelease = decision;
       const applied = applyXhsRemotePayload(readLocalConfig(), decision.payload ?? null, decision.paramsCap ?? null);
       paintRemoteApplied(applied);
       remoteRuleLabel = formatXhsRemoteRuleLabel(decision.release?.version || applied.appliedVersion);
-      return { proceed: true, applied, decision };
+      return { proceed: true, applied, decision, identity };
     } catch (error) {
       if (!stillOpen(current)) return { proceed: false };
       remoteRuleLabel = "";
@@ -1283,11 +1338,12 @@ function connectPanel(deps, scoring) {
     const prefs = readCrmPrefs();
     const { categoryTags, autoTagKeywords, autoUploadCrm } = prefs;
     void (async () => {
-      if (autoUploadCrm && crmResolved.baseUrl) {
+      const precheckedBaseUrl = autoUploadCrm && crmResolved.baseUrl ? crmResolved.baseUrl : "";
+      if (precheckedBaseUrl) {
         prechecking = true;
         renderControls();
         try {
-          await precheckCrmPermission(crmResolved.baseUrl);
+          await precheckCrmPermission(precheckedBaseUrl);
         } finally {
           prechecking = false;
           if (dialog.open && !working && !remoteGate) renderControls();
@@ -1296,11 +1352,38 @@ function connectPanel(deps, scoring) {
       }
       const gate = await consultRemote({ requireWrite: false });
       if (!gate.proceed || !stillOpen(current)) return;
+      if (typeof getCrmGatewayStatus === "function") {
+        prechecking = true;
+        renderControls();
+        let refreshed;
+        try {
+          refreshed = await refreshCrmTarget(current, {
+            verifyIdentity: true,
+            failClosed: true,
+            fallbackIdentity: gate.identity || null,
+          });
+          if (stillOpen(current) && refreshed !== undefined && autoUploadCrm && crmResolved.baseUrl
+            && crmResolved.baseUrl !== precheckedBaseUrl) {
+            await precheckCrmPermission(crmResolved.baseUrl);
+          }
+        } finally {
+          prechecking = false;
+          if (dialog.open) renderControls();
+        }
+        if (!stillOpen(current)) return;
+        if (refreshed === undefined) {
+          status("CRM 网关配置正在更新，请重试采集。", true);
+          return;
+        }
+        void refreshLedgerStats(current);
+      }
       const crmUploadFn = crmResolved.source === "gateway-error"
         ? async () => ({ ok: false, code: "gateway_error", message: "暂时无法读取网关配置，未能自动上传 CRM。" })
         : uploadToCrm;
       const request = {
         storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
+        dedup: p["dedup-enabled"].checked,
+        allowBackendDedupWrite: Boolean(autoUploadCrm),
         marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
         ...modelCallOptions(),
         categoryTags, autoTagKeywords, autoUploadCrm,
@@ -1380,14 +1463,17 @@ function connectPanel(deps, scoring) {
         },
         onResult(result) {
           if (result && (result.ok !== false || result.riskSignal || result.leads?.length)) showReport(result);
+          void refreshLedgerStats(current);
           if (result?.crmUpload) rememberCrmResult(result.crmUpload);
           const matched = leads().filter(lead => lead.tier !== "irrelevant").length;
+          const skippedPreviously = nonNegative(result?.summary?.skippedPreviouslyCollected);
+          const skippedSummary = skippedPreviously ? `已跳过 ${skippedPreviously} 篇历史重复帖子。` : "";
+          const base = [`采集完成，识别 ${matched} 位潜在用户。`, skippedSummary].filter(Boolean).join(" ");
           if (!result || result.ok === false || !result.crmUpload) {
-            const message = result?.error || [`采集完成，识别 ${matched} 位潜在用户。`, ...(result?.warnings || [])].join(" ");
+            const message = [result?.error, base, ...(result?.warnings || [])].filter(Boolean).join(" ");
             status(message, result?.ok === false);
             return;
           }
-          const base = `采集完成，识别 ${matched} 位潜在用户。`;
           const crmResult = result.crmUpload;
           if (crmResult.ok === true) {
             status([base, crmSummary(crmResult), ...(result.warnings || [])].filter(Boolean).join(" "), false);
@@ -1422,6 +1508,43 @@ function connectPanel(deps, scoring) {
       });
     })();
   });
+  p["dedup-enabled"].addEventListener("change", () => {
+    void (async () => {
+      try {
+        const pref = await saveDedupPref({ enabled: p["dedup-enabled"].checked }, storage);
+        p["dedup-enabled"].checked = pref?.enabled !== false;
+        p["ledger-status"].textContent = p["dedup-enabled"].checked ? "已开启跨轮去重与 CRM 同步。" : "已关闭跨轮去重与 CRM 同步。";
+      } catch {
+        p["ledger-status"].textContent = "去重偏好保存失败。";
+      }
+    })();
+  });
+  p["clear-dedup"].addEventListener("click", () => {
+    if (working || restoring || remoteGate || prechecking || !dialog.open) return;
+    const current = generation;
+    prechecking = true;
+    renderControls();
+    p["ledger-status"].textContent = "正在清空已采集帖子记录…";
+    void (async () => {
+      try {
+        if (typeof getCrmGatewayStatus === "function") {
+          const refreshed = await refreshCrmTarget(current, { verifyIdentity: true });
+          if (!stillOpen(current)) return;
+          if (!refreshed) throw new Error("无法确认当前网关账号，未清空已采集笔记记录。");
+        }
+        await clearLedger(ledgerOptions());
+        if (!stillOpen(current)) return;
+        await refreshLedgerStats(current);
+        if (stillOpen(current)) p["ledger-status"].textContent = "已清空本机已采集帖子记录。";
+      } catch (error) {
+        if (stillOpen(current)) p["ledger-status"].textContent = error?.message || "清空已采集笔记记录失败。";
+      } finally {
+        prechecking = false;
+        if (dialog.open) renderControls();
+      }
+    })();
+  });
+
   filter.addEventListener("change", renderLeads);
   for (const [button, invert] of [[p["select-all"], false], [p["invert-selection"], true]]) {
     button.addEventListener("click", () => {
@@ -1511,15 +1634,18 @@ function connectPanel(deps, scoring) {
     p["category-tags"].value = "";
     p["auto-tag-keywords"].checked = true;
     p["auto-upload-crm"].checked = false;
+    p["dedup-stats"].textContent = "正在读取去重记录…";
+    p["ledger-status"].textContent = "";
     renderTopics();
     showReport(null);
     dialog.showModal();
-    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref] = await Promise.allSettled([
+    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref, savedDedupPref] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
-      refreshCrmTarget(current).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
+      refreshCrmTarget(current, { verifyIdentity: true, failClosed: false }).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
       Promise.resolve().then(() => loadModelPref?.(storage)),
+      Promise.resolve().then(() => loadDedupPref(storage)),
     ]);
     if (stillOpen(current)) {
       restoring = false;
@@ -1556,6 +1682,10 @@ function connectPanel(deps, scoring) {
       p["category-tags"].value = effectiveTags.join(", ");
       p["auto-tag-keywords"].checked = prefs ? prefs.autoTagKeywords !== false : (savedReport?.autoTagKeywords !== false);
       p["auto-upload-crm"].checked = prefs?.autoUploadCrm === true;
+      p["dedup-enabled"].checked = savedDedupPref.status !== "fulfilled" || savedDedupPref.value?.enabled !== false;
+      p["ledger-status"].textContent = "";
+      await refreshLedgerStats(current);
+      if (!stillOpen(current)) return true;
       modelPref = savedModelPref.status === "fulfilled" && typeof savedModelPref.value === "string" && savedModelPref.value
         ? savedModelPref.value
         : XHS_AUTO_MODEL;
@@ -1578,7 +1708,7 @@ export function bindXiaohongshuLeadPanel({
   saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
   prepareRemoteFlow = null,
   reportRemoteEvent = null,
-  getCrmGatewayStatus = async () => null,
+  getCrmGatewayStatus = null,
   uploadToCrm = request => import("./crm-upload.js").then(module => module.uploadXhsLeadsToCrm(request)),
   syncCrmOutcome = request => import("./crm-outcomes.js").then(module => module.syncXhsCrmOutcome(request)),
   confirmContact = name => globalThis.confirm(`确认「${name}」已主动提供联系方式？将向 CRM 添加“已留资”标签，不上传联系方式。`),
@@ -1591,6 +1721,10 @@ export function bindXiaohongshuLeadPanel({
   onOpenModelSettings = null,
   loadModelPref = storage => import("./ai-analyzer.js").then(module => module.loadXhsModelPref(storage)),
   saveModelPref = (pref, storage) => import("./ai-analyzer.js").then(module => module.saveXhsModelPref(pref, storage)),
+  loadDedupPref = loadXhsDedupPref,
+  saveDedupPref = saveXhsDedupPref,
+  getLedgerStats = getXhsNoteLedgerStats,
+  clearLedger = clearXhsNoteLedger,
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
@@ -1600,10 +1734,12 @@ export function bindXiaohongshuLeadPanel({
         import("./ai-analyzer.js"),
       ]);
       open ??= connectPanel({
-        getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads,
+        getTargetTab, isAgentBusy, downloadText, onBack, storage: storage ?? globalThis.chrome?.storage,
+        getSettings, collectTopics, discoverLeads,
         loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
+        loadDedupPref, saveDedupPref, getLedgerStats, clearLedger,
         loadModelPref, saveModelPref, onOpenModelSettings, analyzer,
       }, scoring);
     }

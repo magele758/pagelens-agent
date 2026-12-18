@@ -5,6 +5,7 @@ import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 import { XHS_MODEL_PREF_KEY } from "../ai-analyzer.js";
+import { recordXhsNotesToLedger, XHS_DEDUP_PREF_KEY } from "../note-ledger.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -973,6 +974,7 @@ test("auto-upload toggle prechecks permission, persists state, runs end-to-end c
   assert.deepEqual(discoveryRequests[0].categoryTags, ["AI工具", "热点选题"]);
   assert.equal(discoveryRequests[0].autoTagKeywords, true);
   assert.equal(discoveryRequests[0].autoUploadCrm, true);
+  assert.equal(discoveryRequests[0].allowBackendDedupWrite, true);
   assert.equal(discoveryRequests[0].crm.baseUrl, "http://127.0.0.1:8811");
   assert.equal(discoveryRequests[0].crm.resolveIdentity, true);
   assert.equal(typeof discoveryRequests[0].crm.uploadFn, "function");
@@ -1882,4 +1884,368 @@ test("points to sidebar model settings when no settings opener is provided", asy
   byId("open-model-settings").click();
   assert.equal(document.getElementById("xhs-lead-dialog").open, true);
   assert.equal(byId("status").textContent, "请前往侧栏「设置 → 基础配置 → 模型连接」配置文本模型。");
+});
+
+test("restores and persists the cross-run dedup preference, forwarding it into collection", async t => {
+  const { byId, change } = mount(t);
+  const preferenceWrites = [];
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadDedupPref: async () => ({ enabled: false }),
+    saveDedupPref: async pref => { preferenceWrites.push(pref); return pref; },
+    getLedgerStats: async () => ({ total: 0, collected: 0, skipped: 0, failed: 0 }),
+    discoverLeads: async request => {
+      requests.push(request);
+      return { ...report, summary: { skippedPreviouslyCollected: 2 } };
+    },
+  });
+
+  await open();
+  assert.equal(byId("dedup-enabled").checked, false);
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+
+  change("dedup-enabled", true);
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已开启跨轮去重与 CRM 同步。"));
+  assert.deepEqual(preferenceWrites, [{ enabled: true }]);
+  change("dedup-enabled", false);
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已关闭跨轮去重与 CRM 同步。"));
+  assert.deepEqual(preferenceWrites, [{ enabled: true }, { enabled: false }]);
+
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  assert.equal(requests[0].dedup, false);
+  assert.equal(requests[0].sort, "auto");
+  await t.waitFor(() => assert.match(byId("status").textContent, /已跳过 2 篇历史重复帖子/u));
+});
+
+test("refreshes ledger stats on open and clear, passing the active storage and CRM scope", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const scope = { accountId: "account-1", baseUrl: "https://crm.example.test/node", enabled: true };
+  const statsCalls = [];
+  const clearCalls = [];
+  let stats = { total: 4, collected: 2, skipped: 1, failed: 1 };
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => scope,
+    loadDedupPref: async () => ({ enabled: true }),
+    getLedgerStats: async options => { statsCalls.push(options); return stats; },
+    clearLedger: async options => {
+      clearCalls.push(options);
+      stats = { total: 0, collected: 0, skipped: 0, failed: 0 };
+      return { cleared: 4 };
+    },
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 4 篇 · 已采集 2 · 跳过 1 · 失败 1/u);
+  assert.equal(statsCalls.length, 1);
+  assert.equal(statsCalls[0].storage, storage);
+  assert.equal(statsCalls[0].flowReleaseStatus, scope);
+  assert.equal(statsCalls[0].baseUrl, "https://crm.example.test/node");
+
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
+  assert.equal(clearCalls.length, 1);
+  assert.deepEqual(clearCalls[0], statsCalls[0]);
+  assert.equal(statsCalls.length, 2, "successful clearing reloads the displayed ledger totals");
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+});
+
+test("uses a freshly verified same-tenant user and edition for collection, stats, and clearing", async t => {
+  const { byId } = mount(t);
+  const openedGateway = { ...botGateway, hasHostPermission: true };
+  const switchedIdentity = { ...botGateway.identity, userId: "9990002", edition: "0-7" };
+  let liveIdentity = botGateway.identity;
+  const fetchIdentity = t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(url, `${openedGateway.baseUrl}/api/identity`);
+    assert.equal(request.credentials, "include");
+    if (!liveIdentity) return new Response(null, { status: 401 });
+    return new Response(JSON.stringify(liveIdentity), { status: 200 });
+  });
+  const gatewayStatus = t.mock.fn(async () => openedGateway);
+  let finishDiscovery;
+  const discoverLeads = t.mock.fn(() => new Promise(resolve => { finishDiscovery = resolve; }));
+  const getLedgerStats = t.mock.fn(async ({ flowReleaseStatus }) => ({
+    total: flowReleaseStatus.identity.userId === switchedIdentity.userId ? 2 : 5,
+  }));
+  const clearLedger = t.mock.fn(async () => ({ cleared: 2 }));
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: gatewayStatus,
+    prepareRemoteFlow: async () => ({ ...panelRelease, verifiedIdentity: switchedIdentity }),
+    getLedgerStats,
+    clearLedger,
+    discoverLeads,
+  });
+
+  const verifiedIdentity = { ...switchedIdentity, scope: "shop:9990002:1:0-7" };
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 5 篇/u);
+  liveIdentity = switchedIdentity;
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(discoverLeads.mock.callCount(), 1));
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.deepEqual(request.flowReleaseStatus, { ...openedGateway, identity: verifiedIdentity });
+  assert.equal(request.crm.flowReleaseStatus, request.flowReleaseStatus);
+  assert.equal(gatewayStatus.mock.callCount(), 2, "open and collect each read the fresh gateway status");
+  assert.equal(fetchIdentity.mock.callCount(), 2, "open and collect each verify the live gateway account");
+  await t.waitFor(() => assert.match(byId("dedup-stats").textContent, /历史记录 2 篇/u));
+  assert.deepEqual(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus.identity, verifiedIdentity);
+
+  finishDiscovery(report);
+  await t.waitFor(() => assert.equal(byId("clear-dedup").disabled, false));
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
+  assert.equal(gatewayStatus.mock.callCount(), 3);
+  assert.equal(fetchIdentity.mock.callCount(), 3);
+  assert.equal(clearLedger.mock.callCount(), 1);
+  const [cleared] = clearLedger.mock.calls[0].arguments;
+  assert.deepEqual(cleared.flowReleaseStatus.identity, verifiedIdentity);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus, cleared.flowReleaseStatus);
+
+  liveIdentity = null;
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.match(byId("ledger-status").textContent, /无法确认当前网关账号/u));
+  assert.equal(fetchIdentity.mock.callCount(), 4);
+  assert.equal(clearLedger.mock.callCount(), 1, "an unverified account must not clear the ledger");
+});
+
+test("refreshes the current gateway scope before discovery without a verified decision and before clear", async t => {
+  const { byId } = mount(t);
+  let gateway = botGateway;
+  const discoverLeads = t.mock.fn(async () => report);
+  const getLedgerStats = t.mock.fn(async () => ({ total: 0 }));
+  const clearLedger = t.mock.fn(async () => ({ cleared: 0 }));
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => gateway,
+    getLedgerStats,
+    clearLedger,
+    discoverLeads,
+  });
+
+  await open();
+  gateway = { ...botGateway, identity: { ...botGateway.identity, userId: "9990002", edition: "0-7" } };
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成/u));
+  assert.equal(discoverLeads.mock.callCount(), 1);
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.equal(request.flowReleaseStatus, gateway);
+  assert.equal(request.crm.flowReleaseStatus, gateway);
+
+  gateway = { ...botGateway, identity: { ...botGateway.identity, userId: "9990003", edition: "0-8" } };
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
+  assert.equal(clearLedger.mock.callCount(), 1);
+  assert.equal(clearLedger.mock.calls[0].arguments[0].flowReleaseStatus, gateway);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus, gateway);
+});
+
+test("shows the live account totals on open and hides the cached account after an identity 401", async t => {
+  const { byId } = mount(t);
+  const userA = { tenantId: "shop", userId: "1110001", identify: "1", edition: "0-6" };
+  const userB = { tenantId: "shop", userId: "2220002", identify: "1", edition: "0-6" };
+  const cached = {
+    baseUrl: "https://gw.example/node", enabled: true, industryCode: "6", deviceId: "device-1",
+    hasHostPermission: true, identity: userA,
+  };
+  let live = userB;
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(url, `${cached.baseUrl}/api/identity`);
+    assert.equal(request.credentials, "include");
+    if (!live) return new Response(null, { status: 401 });
+    return new Response(JSON.stringify(live), { status: 200 });
+  });
+  const getLedgerStats = t.mock.fn(async ({ flowReleaseStatus }) => {
+    const userId = flowReleaseStatus?.identity?.userId;
+    if (userId === userA.userId) return { total: 9, collected: 9, skipped: 0, failed: 0 };
+    if (userId === userB.userId) return { total: 3, collected: 1, skipped: 1, failed: 1 };
+    return { total: 0, collected: 0, skipped: 0, failed: 0 };
+  });
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => cached,
+    getLedgerStats,
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 3 篇 · 已采集 1 · 跳过 1 · 失败 1/u);
+  assert.doesNotMatch(byId("dedup-stats").textContent, /历史记录 9/u);
+  assert.equal(getLedgerStats.mock.calls.some(call => call.arguments[0].flowReleaseStatus?.identity?.userId === userA.userId), false);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus.identity.userId, userB.userId);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].baseUrl, cached.baseUrl);
+  assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm?industry=6");
+
+  byId("close").click();
+  live = null;
+  await open();
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+  assert.doesNotMatch(byId("dedup-stats").textContent, /历史记录 9/u);
+  const hidden = getLedgerStats.mock.calls.at(-1).arguments[0];
+  assert.equal(hidden.flowReleaseStatus.identity, null);
+  assert.equal(hidden.flowReleaseStatus.baseUrl, cached.baseUrl);
+  assert.equal(hidden.baseUrl, cached.baseUrl);
+  assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm?industry=6");
+});
+
+async function collectAfterGatewaySwitch(t, prepareRemoteFlow) {
+  const identityA = { tenantId: "shop", userId: "1110001", identify: "1", edition: "0-6" };
+  const identityB = { tenantId: "shop", userId: "2220002", identify: "1", edition: "0-6" };
+  const gatewayA = {
+    baseUrl: "https://gw-a.example/node", enabled: true, industryCode: "6", deviceId: "device-a",
+    hasHostPermission: true, identity: identityA,
+  };
+  const gatewayB = {
+    baseUrl: "https://gw-b.example/node", enabled: true, industryCode: "6", deviceId: "device-b",
+    hasHostPermission: true, identity: identityA,
+  };
+  const { byId, change } = mount(t);
+  let current = gatewayA;
+  const permissions = [];
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(request.credentials, "include");
+    const href = String(url);
+    assert.match(href, /\/api\/identity$/u);
+    const live = href.startsWith(gatewayB.baseUrl) ? identityB : identityA;
+    return new Response(JSON.stringify(live), { status: 200 });
+  });
+  const discoverLeads = t.mock.fn(async () => report);
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => current,
+    ensureCrmPermission: async baseUrl => { permissions.push(baseUrl); return { ok: true }; },
+    getLedgerStats: async () => ({ total: 0 }),
+    ...(prepareRemoteFlow ? { prepareRemoteFlow } : {}),
+    discoverLeads,
+  });
+  await open();
+  change("auto-upload-crm", true);
+  await t.waitFor(() => assert.deepEqual(permissions, [gatewayA.baseUrl]));
+  current = gatewayB;
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(discoverLeads.mock.callCount(), 1));
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.equal(request.crm.baseUrl, gatewayB.baseUrl);
+  assert.equal(request.flowReleaseStatus.baseUrl, gatewayB.baseUrl);
+  assert.equal(request.crm.flowReleaseStatus, request.flowReleaseStatus);
+  assert.equal(request.flowReleaseStatus.identity.userId, identityB.userId);
+  assert.equal(request.flowReleaseStatus.identity.scope, "shop:2220002:1:0-6");
+  assert.notEqual(request.flowReleaseStatus.baseUrl, gatewayA.baseUrl);
+  assert.deepEqual(permissions, [gatewayA.baseUrl, gatewayA.baseUrl, gatewayB.baseUrl]);
+}
+
+test("pairs a verified admission with the gateway configured while the panel is open", async t => {
+  await collectAfterGatewaySwitch(t, async () => ({
+    ...panelRelease,
+    verifiedIdentity: { tenantId: "shop", userId: "2220002", identify: "1", edition: "0-6", source: "admission" },
+  }));
+});
+
+test("pairs collection without a remote admission to the gateway configured while the panel is open", async t => {
+  await collectAfterGatewaySwitch(t);
+});
+
+test("uses Chrome storage and keeps dedup writes read-only without auto-upload", async t => {
+  const { byId, change } = mount(t);
+  const local = memoryStorage({ [XHS_DEDUP_PREF_KEY]: { enabled: false } });
+  globalThis.chrome = { storage: { local } };
+  await recordXhsNotesToLedger([{ noteId: "note1234", status: "collected" }]);
+  const discoverLeads = t.mock.fn(async () => report);
+  const open = bindXiaohongshuLeadPanel({ getTargetTab: async () => tab, discoverLeads });
+
+  await open();
+  assert.equal(byId("dedup-enabled").checked, false);
+  assert.match(byId("dedup-stats").textContent, /历史记录 1 篇 · 已采集 1/u);
+  assert.equal(byId("auto-upload-crm").checked, false);
+
+  change("dedup-enabled", true);
+  await t.waitFor(() => assert.deepEqual(local.data[XHS_DEDUP_PREF_KEY], { enabled: true }));
+
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成/u));
+  assert.equal(discoverLeads.mock.callCount(), 1);
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.equal(request.storage, globalThis.chrome.storage);
+  assert.equal(request.dedup, true);
+  assert.equal(request.allowBackendDedupWrite, false);
+});
+
+test("clears previous ledger totals immediately on reopen while live identity check is pending", async t => {
+  const { byId } = mount(t);
+  const openedGateway = { ...botGateway, hasHostPermission: true };
+  let releaseReopenIdentity = null;
+  let callCount = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, `${openedGateway.baseUrl}/api/identity`);
+    callCount += 1;
+    if (callCount === 1) return new Response(JSON.stringify(botGateway.identity), { status: 200 });
+    return new Promise(resolve => {
+      releaseReopenIdentity = () => resolve(new Response(null, { status: 401 }));
+    });
+  });
+  const getLedgerStats = t.mock.fn(async ({ flowReleaseStatus }) => ({
+    total: flowReleaseStatus?.identity?.userId === botGateway.identity.userId ? 7 : 0,
+    collected: flowReleaseStatus?.identity?.userId === botGateway.identity.userId ? 7 : 0,
+    skipped: 0,
+    failed: 0,
+  }));
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => openedGateway,
+    getLedgerStats,
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 7 篇/u);
+
+  byId("close").click();
+  const reopening = open();
+  await t.waitFor(() => assert.equal(typeof releaseReopenIdentity, "function"));
+  assert.doesNotMatch(byId("dedup-stats").textContent, /历史记录 7 篇/u);
+  assert.equal(byId("dedup-stats").textContent, "正在读取去重记录…");
+
+  releaseReopenIdentity();
+  await reopening;
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+});
+
+test("closing and reopening during refreshLedgerStats prevents stale open from overwriting newer report", async t => {
+  const { byId } = mount(t);
+  let loadCount = 0;
+  let releaseFirstStats = null;
+  let statsCalls = 0;
+  const oldReport = { ...report, marketingGoal: "旧报告目标", leads: [] };
+  const newReport = { ...report, marketingGoal: "新报告目标" };
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => (++loadCount === 1 ? oldReport : newReport),
+    getLedgerStats: async () => {
+      statsCalls += 1;
+      if (statsCalls === 1) {
+        return new Promise(resolve => {
+          releaseFirstStats = () => resolve({ total: 1, collected: 1, skipped: 0, failed: 0 });
+        });
+      }
+      return { total: 2, collected: 2, skipped: 0, failed: 0 };
+    },
+  });
+
+  const firstOpen = open();
+  await t.waitFor(() => assert.equal(typeof releaseFirstStats, "function"));
+  byId("close").click();
+  await open();
+  assert.match(byId("report-criteria").textContent, /新报告目标/u);
+
+  releaseFirstStats();
+  await firstOpen;
+  assert.match(byId("report-criteria").textContent, /新报告目标/u);
 });

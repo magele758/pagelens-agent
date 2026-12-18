@@ -178,7 +178,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     return Math.min(1.2, Math.max(0.25, ratio));
   })();
   if (typeof document === "undefined" || !document.querySelector) {
-    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
+    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortChanged: false, sortLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
   }
   const view = document.defaultView;
   const isVisible = (el) => {
@@ -340,6 +340,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   const riskSignal = detectRisk();
   let scrolled = false;
   let sortSelected = false;
+  let sortChanged = false;
   let sortLabel = "";
   let searchSubmitted = false;
   let searchInputFound = false;
@@ -362,30 +363,64 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     scrolled = true;
   }
   if (!riskSignal && action === "select-sort") {
+    const generalAliases = ["general", "综合", "综合排序", "综合推荐"];
+    const hotAliases = ["hot", "popularity_descending", "最热", "最多点赞", "最热门"];
+    const latestAliases = ["latest", "time_descending", "最新", "最新发布"];
     const groups = {
-      general: ["general", "综合"],
-      hot: ["hot", "popularity_descending", "最热"],
-      latest: ["latest", "time_descending", "最新"],
-      popularity_descending: ["popularity_descending", "hot", "最热"],
-      time_descending: ["time_descending", "latest", "最新"],
+      auto: generalAliases,
+      general: generalAliases,
+      hot: hotAliases,
+      latest: latestAliases,
+      popularity_descending: hotAliases,
+      time_descending: latestAliases,
     };
     const aliases = groups[sort] || [String(sort || "")];
     const wanted = new Set(aliases.filter(Boolean));
+    const compact = (value) => String(value || "").replace(/\s+/g, "");
+    const isFilterTrigger = (el) => compact(textOf(el)) === "筛选" || compact(el.getAttribute?.("aria-label")) === "筛选";
+    const matchesWanted = (el) => {
+      const data = el.getAttribute("data-sort") || "";
+      const label = compact(textOf(el));
+      return (data && wanted.has(data)) || wanted.has(label);
+    };
+    const isDisabledSort = (el) => el?.disabled === true || el?.getAttribute?.("aria-disabled") === "true";
+    const isActiveSortEl = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-pressed") === "true") return true;
+      const current = el.getAttribute("aria-current");
+      if (current && current !== "false") return true;
+      if (el.getAttribute("data-active") === "true") return true;
+      const classes = typeof el.className === "string" ? el.className.split(/\s+/u) : [...(el.classList || [])];
+      return classes.includes("active") || classes.includes("selected") || classes.includes("current");
+    };
+    const urlSortOf = (href) => {
+      try { return new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || "general"; }
+      catch { return "general"; }
+    };
+    const urlMatchesSort = (href) => {
+      const sortParam = urlSortOf(href);
+      if (wanted.has("time_descending")) return sortParam === "time_descending";
+      if (wanted.has("popularity_descending")) return sortParam === "popularity_descending";
+      if (wanted.has("general")) return sortParam === "general";
+      return sortParam !== "general" && wanted.has(sortParam);
+    };
     const nodes = [...document.querySelectorAll("[data-sort], .filter button, .filter a, .filter li, .filter span, .filters button, .filters li, .sort-bar button, .sort-bar li, button, [role='tab']")];
     const inFilter = nodes.filter(el => el.closest(".filter, .filters, .sort-bar, .search-filter, [class*='filter'], [class*='sort']"));
-    const pool = inFilter.length ? inFilter : nodes.filter(el => el.matches?.("[data-sort], button, [role='tab']"));
-    const target = pool.find(el => {
-      if (!isVisible(el)) return false;
-      const data = el.getAttribute("data-sort") || "";
-      const label = textOf(el).replace(/\s+/g, "");
-      return (data && wanted.has(data)) || wanted.has(label);
-    });
+    const visibleWanted = (el) => isVisible(el) && !isDisabledSort(el) && !isFilterTrigger(el) && matchesWanted(el);
+    const visiblePills = nodes.filter(el => el.matches?.("[data-sort], button, [role='tab']"));
+    const target = inFilter.find(visibleWanted) || visiblePills.find(visibleWanted);
     if (target) {
+      const beforeUrl = pageUrl();
+      const wasActive = isActiveSortEl(target);
       target.click();
+      const afterUrl = pageUrl();
+      const nowActive = isActiveSortEl(target);
       sortSelected = true;
+      sortChanged = Boolean((urlMatchesSort(afterUrl) && urlSortOf(afterUrl) !== urlSortOf(beforeUrl)) || (!wasActive && nowActive));
       sortLabel = textOf(target) || target.getAttribute("data-sort") || "";
     } else {
-      warnings.push(`未找到排序控件「${aliases[aliases.length - 1] || sort}」`);
+      const hint = aliases.find(item => /[\u4e00-\u9fff]/u.test(item)) || aliases[aliases.length - 1] || sort;
+      warnings.push(`未找到排序控件「${hint}」`);
     }
   }
   if (!riskSignal && action === "submit-search") {
@@ -576,6 +611,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     scrollRatio: appliedScrollRatio,
     scrollY: Number(view?.scrollY || document.scrollingElement?.scrollTop || document.documentElement?.scrollTop || 0),
     sortSelected,
+    sortChanged,
     sortLabel,
     searchSubmitted,
     searchInputFound,

@@ -1194,3 +1194,58 @@
 #flow-release-relay .flow-release-relay-install .hint code {
   overflow-wrap: anywhere;
 }
+
+#block-flow-release .flow-release-quick-connect {
+  margin-top: 10px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface, #fff);
+}
+
+#block-flow-release .flow-release-quick-row {
+  display: flex;
+}
+
+#block-flow-release .flow-release-quick-row .compact {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 36px;
+  font-weight: 600;
+  color: var(--on-solid, #fff);
+  background: var(--ink);
+  border-color: var(--ink);
+}
+
+#block-flow-release .flow-release-quick-row .compact:hover {
+  background: color-mix(in srgb, var(--ink) 86%, var(--accent));
+  border-color: color-mix(in srgb, var(--ink) 86%, var(--accent));
+}
+
+#block-flow-release .flow-release-quick-hint {
+  margin: 6px 0 0;
+  line-height: 1.45;
+}
+
+#block-flow-release .flow-release-quick-connect[data-connected="true"] {
+  border-color: var(--success-line, color-mix(in srgb, var(--ok, #3f7d4e) 42%, var(--line)));
+  background: var(--success-bg, color-mix(in srgb, var(--ok, #3f7d4e) 12%, var(--surface, #fff)));
+}
+
+#block-flow-release .flow-release-relay-drawer {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+#block-flow-release .flow-release-relay-drawer > summary {
+  cursor: pointer;
+  list-style: none;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+#block-flow-release .flow-release-relay-drawer > summary::-webkit-details-marker {
+  display: none;
+}

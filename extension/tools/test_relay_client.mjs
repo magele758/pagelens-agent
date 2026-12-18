@@ -8498,3 +8498,127 @@ test("R3r7 P1/P2: setEnabled(false) survives rolled-back tentative revocation an
     }
   }
 });
+
+test("P1: setEnabled(false, { ifDisconnected: true }) preserves a connected relay and disables a disconnected one", async () => {
+  const relayId = "plr_host_if_disconnected";
+  const deviceId = "pl-if-disconnected-01";
+  const token = "secret-if-disconnected-token";
+  const storage = createMemoryStorage();
+  const timers = createFakeTimerHarness();
+  const sockets = [];
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId,
+    deviceName: "IfDisconnected",
+  });
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId,
+    browserToken: token,
+    authSeq: 5,
+  }, storage);
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    setTimer: timers.setTimer,
+    clearTimer: timers.clearTimer,
+    alarms: { async create() {}, async clear() {} },
+    fetchImpl: async (url) => {
+      if (String(url).endsWith("/v1/health")) {
+        return jsonResponse({ ok: true, protocolVersion: 1, relayId });
+      }
+      throw new Error("ECONNREFUSED");
+    },
+    createWebSocket: () => {
+      const ws = createMockWebSocket();
+      sockets.push(ws);
+      return ws;
+    },
+  });
+
+  try {
+    await client.connect();
+    const ws = sockets[0];
+    ws.serverOpen();
+    ws.serverSend({ type: RELAY_MESSAGE_TYPES.AUTH_CHALLENGE, nonce: "srv-nonce-ifdisc" });
+    await flushMicrotasks();
+    const auth = ws.sent.find((message) => message.type === RELAY_MESSAGE_TYPES.AUTH_RESPONSE);
+    ws.serverSend({
+      type: RELAY_MESSAGE_TYPES.WELCOME,
+      deviceId,
+      authSeq: 6,
+      relayId,
+      serverHmac: await signWelcomeHmac(token, "srv-nonce-ifdisc", auth.clientNonce, relayId, deviceId),
+    });
+    await flushMicrotasks();
+    assert.equal((await client.getStatus()).connected, true);
+
+    const kept = await client.setEnabled(false, { ifDisconnected: true });
+    assert.equal(kept.enabled, true);
+    assert.equal(kept.connected, true);
+    assert.equal(ws.readyState, 1);
+    assert.equal((await loadRelayConfig(storage)).enabled, true);
+
+    const keptViaMessage = await client.handleMessage({
+      type: "pl.relay.setEnabled",
+      enabled: false,
+      ifDisconnected: true,
+    });
+    assert.equal(keptViaMessage.enabled, true);
+    assert.equal(keptViaMessage.connected, true);
+    assert.equal(ws.readyState, 1);
+    assert.equal((await loadRelayConfig(storage)).enabled, true);
+
+    const disabled = await client.handleMessage({ type: "pl.relay.setEnabled", enabled: false });
+    assert.equal(disabled.enabled, false);
+    assert.equal(disabled.connected, false);
+    assert.equal((await loadRelayConfig(storage)).enabled, false);
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+
+  const offlineStorage = createMemoryStorage();
+  await saveRelayConfig({
+    enabled: true,
+    port: 47821,
+    relayId: "plr_host_offline",
+    browserToken: "offline-token",
+    authSeq: 1,
+  }, offlineStorage);
+  const offline = createRelayClient({
+    storage: offlineStorage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    alarms: { async create() {}, async clear() {} },
+    fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+    createWebSocket: () => createMockWebSocket(),
+  });
+  try {
+    const direct = await offline.setEnabled(false, { ifDisconnected: true });
+    assert.equal(direct.enabled, false);
+    assert.equal(direct.connected, false);
+    assert.equal((await loadRelayConfig(offlineStorage)).enabled, false);
+
+    await saveRelayConfig({
+      enabled: true,
+      port: 47821,
+      relayId: "plr_host_offline",
+      browserToken: "offline-token",
+      authSeq: 1,
+    }, offlineStorage);
+    const viaMessage = await offline.handleMessage({
+      type: "pl.relay.setEnabled",
+      enabled: false,
+      ifDisconnected: true,
+    });
+    assert.equal(viaMessage.enabled, false);
+    assert.equal(viaMessage.connected, false);
+    assert.equal((await loadRelayConfig(offlineStorage)).enabled, false);
+  } finally {
+    await offline.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});

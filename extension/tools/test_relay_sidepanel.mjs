@@ -64,10 +64,14 @@ function mountPanel(t, {
   onMessage,
   pollerStatus = { state: "idle", browserVendor: "chrome", nextPollAt: 0, lastTask: null },
   storedValues = {},
+  pollNowResult = { ok: true },
   clock = createFakeClock(),
   ensureOptionalAccess,
   permissions,
   runtimeId = "",
+  flowRelease: flowReleaseOverrides = {},
+  onCatalogRefresh,
+  tabs,
 } = {}) {
   const jsdomErrors = [];
   const virtualConsole = new VirtualConsole().on("jsdomError", err => jsdomErrors.push(err));
@@ -95,7 +99,8 @@ function mountPanel(t, {
           return { ok: true, value: pollerStatus };
         }
         if (message?.type === "pl.flowTasks.pollNow") {
-          return { ok: true, value: { ok: true } };
+          const value = typeof pollNowResult === "function" ? await pollNowResult(message) : pollNowResult;
+          return { ok: true, value };
         }
         if (typeof onMessage === "function") {
           return await onMessage(message);
@@ -117,6 +122,7 @@ function mountPanel(t, {
     },
   };
   if (permissions) window.chrome.permissions = permissions;
+  if (tabs) window.chrome.tabs = tabs;
 
   Object.defineProperty(window.navigator, "clipboard", {
     configurable: true,
@@ -141,12 +147,14 @@ function mountPanel(t, {
       ...flowStatus,
     }),
     saveConfig: async () => ({ ok: true }),
+    ...flowReleaseOverrides,
   };
 
   const root = document.getElementById("block-flow-release");
   const handle = bindFlowReleasePanel(root, {
     flowRelease,
     clock,
+    ...(typeof onCatalogRefresh === "function" ? { onCatalogRefresh } : {}),
     ...(typeof ensureOptionalAccess === "function" ? { ensureOptionalAccess } : {}),
   });
 
@@ -2051,4 +2059,1057 @@ test("background leader promotion clears stale auth_required and waiting feedbac
   assert.equal(feedback.dataset.tone, "ok");
   assert.equal(feedback.className, "status ok");
   assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+const QUICK_CONNECTED_TEXT = "已一键连接，可直接接收 Bot 任务（无需安装命令行或配对码）。";
+const QUICK_LOGIN_TEXT = "尚未登录公司工作台，已为你打开登录页；登录完成后回来再点一次「一键连接」即可，无需命令行或配对码。";
+const QUICK_NEED_URL_TEXT = "请先在下方填写公司网关地址后再点「一键连接」。";
+
+function connectedGatewayStatus(extra = {}) {
+  return {
+    enabled: true,
+    lockedByPackagedDefaults: false,
+    baseUrl: "https://gw.example.com/ai-agent-node",
+    deviceId: "pl-device-001",
+    deviceName: "办公室 Mac",
+    accountSlot: "主号",
+    taskPollingEnabled: true,
+    opsUrl: "https://gw.example.com/ai-agent-node/ai-agent-web/ops",
+    revoked: false,
+    revokedState: null,
+    ...extra,
+  };
+}
+
+test("quick connect is visible for dev and locked packages while the relay drawer hides CLI", async (t) => {
+  for (const locked of [true, false]) {
+    const ctx = mountPanel(t, {
+      flowStatus: {
+        lockedByPackagedDefaults: locked,
+        enabled: false,
+        taskPollingEnabled: false,
+        baseUrl: locked ? "https://gw.example.com/ai-agent-node" : "",
+      },
+    });
+    await flushMicrotasks();
+    const button = ctx.q("#btn-flow-release-quick-connect");
+    const drawer = ctx.q("#flow-release-relay-drawer");
+    const install = ctx.q("[data-flow-relay=install-guide]");
+    const command = ctx.q("[data-flow-relay=install-cmd]");
+    assert.equal(button.hidden, false);
+    assert.equal(button.closest("#flow-release-dev-form"), null);
+    assert.equal(button.textContent, "一键连接并开启 Bot 接单");
+    assert.equal(ctx.q("#flow-release-dev-form").hidden, locked);
+    assert.equal(drawer.open, false);
+    assert.equal(install.open, false);
+    assert.equal(command.closest("#flow-release-relay-drawer").open, false);
+    assert.equal(command.closest("[data-flow-relay=install-guide]").open, false);
+    assert.doesNotMatch(ctx.q("[data-flow-release=quick-status]").textContent, /install-native-host/);
+    assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /install-native-host/);
+    assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  }
+});
+
+test("quick connect asks for a gateway address and focuses the unlocked field", async (t) => {
+  let connects = 0;
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      lockedByPackagedDefaults: false,
+      enabled: false,
+      taskPollingEnabled: false,
+      baseUrl: "",
+    },
+    flowRelease: {
+      connectGateway: async () => {
+        connects += 1;
+        return { ok: false, message: "不应被调用" };
+      },
+    },
+  });
+  await flushMicrotasks();
+  ctx.q("#flow-release-base-url").value = "   ";
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks();
+  assert.equal(connects, 0);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_NEED_URL_TEXT);
+  assert.equal(ctx.q("[data-flow-release=status]").textContent, QUICK_NEED_URL_TEXT);
+  assert.equal(ctx.q("#flow-release-dev-form").hidden, false);
+  assert.equal(ctx.document.activeElement, ctx.q("#flow-release-base-url"));
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").disabled, false);
+});
+
+test("locked package without a saved gateway does not reveal the dev form", async (t) => {
+  let connects = 0;
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      lockedByPackagedDefaults: true,
+      enabled: false,
+      taskPollingEnabled: false,
+      baseUrl: "",
+    },
+    flowRelease: {
+      connectGateway: async () => {
+        connects += 1;
+        return { ok: true };
+      },
+    },
+  });
+  await flushMicrotasks();
+  ctx.q("#flow-release-base-url").value = "";
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks();
+  assert.equal(connects, 0);
+  assert.equal(ctx.q("#flow-release-dev-form").hidden, true);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_NEED_URL_TEXT);
+});
+
+test("quick connect chains gateway, catalog, polling and pollNow without Native Host or pairing", async (t) => {
+  const order = [];
+  let releaseConnect;
+  const gate = new Promise(resolve => { releaseConnect = resolve; });
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      lockedByPackagedDefaults: false,
+      enabled: false,
+      taskPollingEnabled: false,
+      baseUrl: "",
+    },
+    flowRelease: {
+      connectGateway: async ({ baseUrl }) => {
+        order.push(["connect", baseUrl]);
+        await gate;
+        return {
+          ok: true,
+          status: connectedGatewayStatus({ lockedByPackagedDefaults: false, taskPollingEnabled: false }),
+        };
+      },
+      fetchCatalog: async () => {
+        order.push("catalog");
+        return { ok: true, mode: "remote", flows: [], identity: { tenantId: "acme", userId: "9" } };
+      },
+      listIndustries: async () => {
+        order.push("industries");
+        throw new Error("industries unavailable");
+      },
+      saveConfig: async (patch) => {
+        order.push(["save", patch]);
+        return {
+          ok: true,
+          enabled: true,
+          baseUrl: "https://gw.example.com/ai-agent-node",
+          taskPollingEnabled: true,
+        };
+      },
+    },
+  });
+  await flushMicrotasks();
+  const button = ctx.q("#btn-flow-release-quick-connect");
+  ctx.q("#flow-release-base-url").value = "  https://gw.example.com/ai-agent-node  ";
+  button.click();
+  button.click();
+  await flushMicrotasks(4);
+  assert.deepEqual(order, [["connect", "https://gw.example.com/ai-agent-node"]]);
+  assert.equal(button.disabled, true);
+  assert.equal(button.textContent, "连接中…");
+  releaseConnect();
+  await flushMicrotasks(24);
+  assert.deepEqual(order, [
+    ["connect", "https://gw.example.com/ai-agent-node"],
+    "catalog",
+    "industries",
+    ["save", { taskPollingEnabled: true }],
+  ]);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.connect"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_CONNECTED_TEXT);
+  assert.equal(button.disabled, false);
+  assert.equal(button.textContent, "重新检查连接");
+  assert.equal(ctx.q("#flow-release-task-polling").checked, true);
+  assert.equal(ctx.q("#flow-release-relay-drawer").open, false);
+  assert.equal(ctx.q("[data-flow-relay=install-guide]").open, false);
+  assert.equal(ctx.q("[data-flow-release=account]").textContent, "当前账号：acme:9");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("quick connect guides an unsigned-in gateway to the login page without CLI commands", async (t) => {
+  const opened = [];
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      lockedByPackagedDefaults: true,
+      enabled: true,
+      baseUrl: "https://gw.example.com/ai-agent-node",
+      taskPollingEnabled: false,
+      opsUrl: "https://gw.example.com/ai-agent-node/ai-agent-web/ops",
+    },
+    tabs: {
+      create: async (options) => {
+        opened.push(options);
+        return { id: 1 };
+      },
+    },
+    flowRelease: {
+      connectGateway: async () => ({ ok: false, code: "auth_required", message: "未登录公司网关" }),
+      fetchCatalog: async () => {
+        throw new Error("catalog should not run before login");
+      },
+    },
+  });
+  await flushMicrotasks();
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_LOGIN_TEXT);
+  assert.equal(ctx.q("[data-flow-release=status]").textContent, QUICK_LOGIN_TEXT);
+  assert.equal(ctx.q("#flow-release-ops-link").hidden, false);
+  assert.equal(ctx.q("#flow-release-ops-link").getAttribute("href"), "https://gw.example.com/ai-agent-node/ai-agent-web/ops");
+  assert.deepEqual(opened, [{ url: "https://gw.example.com/ai-agent-node/ai-agent-web/ops" }]);
+  assert.equal(ctx.q("#flow-release-relay-drawer").open, false);
+  assert.equal(ctx.q("[data-flow-relay=install-guide]").open, false);
+  assert.doesNotMatch(ctx.q("[data-flow-release=quick-status]").textContent, /install-native-host/);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").disabled, false);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("quick connect treats HTTP 401 as login guidance and uses an injected window.open", async (t) => {
+  const opened = [];
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      enabled: false,
+      lockedByPackagedDefaults: false,
+      baseUrl: "https://gw.example.com/ai-agent-node",
+      taskPollingEnabled: false,
+    },
+    flowRelease: {
+      connectGateway: async () => ({ ok: false, status: 401, message: "HTTP 401" }),
+    },
+  });
+  await flushMicrotasks();
+  ctx.window.open = (url) => {
+    opened.push(url);
+    return null;
+  };
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(8);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_LOGIN_TEXT);
+  assert.equal(ctx.q("#flow-release-ops-link").hidden, false);
+  assert.equal(ctx.q("#flow-release-ops-link").getAttribute("href"), "https://gw.example.com/ai-agent-node/ai-agent-web/ops");
+  assert.deepEqual(opened, ["https://gw.example.com/ai-agent-node/ai-agent-web/ops"]);
+  assert.equal(ctx.q("#flow-release-relay-drawer").open, false);
+  assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /install-native-host/);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("quick connect disables a broken local relay and succeeds by direct polling", async (t) => {
+  let relay = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "native_host_missing",
+    lastError: "",
+  };
+  const seenBases = [];
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      enabled: true,
+      lockedByPackagedDefaults: true,
+      baseUrl: "https://gw.example.com/ai-agent-node",
+      taskPollingEnabled: false,
+    },
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled") {
+        relay = {
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
+          bootstrapError: "",
+          lastError: "",
+        };
+        return { ok: true, value: relay };
+      }
+      return { ok: true, value: relay };
+    },
+    flowRelease: {
+      connectGateway: async ({ baseUrl }) => {
+        seenBases.push(baseUrl);
+        return { ok: true, status: connectedGatewayStatus({ lockedByPackagedDefaults: true, taskPollingEnabled: false }) };
+      },
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus({ lockedByPackagedDefaults: true }), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(16);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  const types = ctx.sentMessages.map(message => message?.type);
+  const disabledAt = types.lastIndexOf("pl.relay.setEnabled");
+  const pollAt = types.lastIndexOf("pl.flowTasks.pollNow");
+  assert.deepEqual(seenBases, ["https://gw.example.com/ai-agent-node"]);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.connect"), false);
+  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled"), {
+    type: "pl.relay.setEnabled",
+    enabled: false,
+    ifDisconnected: true,
+  });
+  assert.ok(disabledAt >= 0 && pollAt > disabledAt);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_CONNECTED_TEXT);
+  assert.equal(ctx.q("#flow-release-relay-drawer").open, false);
+  assert.equal(ctx.q("[data-flow-relay=install-guide]").open, false);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
+});
+
+test("quick connect keeps an already connected local relay intact", async (t) => {
+  const relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    onMessage: async () => ({ ok: true, value: relay }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch }),
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(16);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+});
+
+test("quick connect turns green when a healthy relay is already online and direct poll is skipped", async (t) => {
+  const relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollNowResult: { ok: true, mode: "relay", skipped: true, reason: "relay_connected" },
+    pollerStatus: {
+      state: "relay_connected",
+      mode: "relay",
+      browserVendor: "chrome",
+      nextPollAt: 0,
+      lastTask: null,
+      lastError: "",
+    },
+    onMessage: async () => ({ ok: true, value: relay }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  const status = ctx.q("[data-flow-release=status]");
+  assert.equal(quick.textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
+  assert.equal(status.textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
+  assert.doesNotMatch(quick.textContent, /正在等待轮询确认登录状态/);
+  assert.doesNotMatch(status.textContent, /正在等待轮询确认登录状态/);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+});
+
+test("quick connect does not paint success when pollNow returns 401 or 403", async (t) => {
+  for (const pollNowResult of [
+    { ok: false, code: "auth_required", status: 401, state: "auth_required", lastError: "auth_required" },
+    { ok: false, status: 403, error: "HTTP 403 auth" },
+  ]) {
+    const opened = [];
+    const ctx = mountPanel(t, {
+      pollNowResult,
+      flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+      tabs: {
+        create: async (options) => {
+          opened.push(options);
+          return { id: 7 };
+        },
+      },
+      flowRelease: {
+        connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: false }) }),
+        fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+        saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+      },
+    });
+    await flushMicrotasks(8);
+    ctx.q("#btn-flow-release-quick-connect").click();
+    await flushMicrotasks(20);
+    assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_LOGIN_TEXT);
+    assert.equal(ctx.q("[data-flow-release=status]").textContent, QUICK_LOGIN_TEXT);
+    assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+    assert.equal(ctx.q("#flow-release-ops-link").hidden, false);
+    assert.equal(ctx.q("#flow-release-ops-link").getAttribute("href"), "https://gw.example.com/ai-agent-node/ai-agent-web/ops");
+    assert.deepEqual(opened, [{ url: "https://gw.example.com/ai-agent-node/ai-agent-web/ops" }]);
+    assert.equal(ctx.q("#btn-flow-release-quick-connect").disabled, false);
+    assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
+    assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+    assert.doesNotMatch(ctx.q("[data-flow-release=quick-status]").textContent, /已一键连接/);
+  }
+});
+
+test("saved config does not show quick connect as online while the poller is auth_required", async (t) => {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: { state: "auth_required", lastError: "HTTP 401", status: 401, code: "auth_required" },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.notEqual(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_CONNECTED_TEXT);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
+});
+
+test("quick connect keeps a relay that connects before setEnabled is applied", async (t) => {
+  let relay = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "native_host_missing",
+    lastError: "",
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled") {
+        assert.equal(message.enabled, false);
+        assert.equal(message.ifDisconnected, true);
+        relay = {
+          enabled: true,
+          connected: true,
+          state: "connected",
+          role: "leader",
+          isAuthLeader: true,
+          mode: "relay_token",
+          browserCount: 1,
+        };
+        return { ok: true, value: relay };
+      }
+      return { ok: true, value: relay };
+    },
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: false }) }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  const disable = ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled");
+  assert.deepEqual(disable, { type: "pl.relay.setEnabled", enabled: false, ifDisconnected: true });
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  assert.equal(ctx.q("[data-flow-relay=state]").textContent, "本机中继在线");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+});
+
+test("quick connect recovers a revoked device and reconnects without a pairing code", async (t) => {
+  const calls = [];
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      revoked: true,
+      enabled: false,
+      lockedByPackagedDefaults: true,
+      baseUrl: "https://gw.example.com/ai-agent-node",
+      deviceId: "",
+      taskPollingEnabled: false,
+      revokedState: {
+        revoked: true,
+        reason: "device_revoked",
+        gatewayBase: "https://gw.example.com/ai-agent-node",
+      },
+    },
+    flowRelease: {
+      reconnectDevice: async (options) => {
+        calls.push(["reconnect", options]);
+        return {
+          ok: true,
+          deviceId: "pl-device-fresh",
+          status: connectedGatewayStatus({
+            lockedByPackagedDefaults: true,
+            enabled: true,
+            deviceId: "pl-device-fresh",
+            revoked: false,
+            revokedState: null,
+            taskPollingEnabled: false,
+          }),
+        };
+      },
+      connectGateway: async ({ baseUrl }) => {
+        calls.push(["connect", baseUrl]);
+        return {
+          ok: true,
+          status: connectedGatewayStatus({
+            lockedByPackagedDefaults: true,
+            deviceId: "pl-device-fresh",
+            revoked: false,
+            revokedState: null,
+            taskPollingEnabled: false,
+          }),
+        };
+      },
+      fetchCatalog: async () => {
+        calls.push("catalog");
+        return { ok: true, mode: "remote", flows: [] };
+      },
+      saveConfig: async (patch) => {
+        calls.push(["save", patch]);
+        return {
+          ...connectedGatewayStatus({
+            lockedByPackagedDefaults: true,
+            deviceId: "pl-device-fresh",
+            revoked: false,
+            revokedState: null,
+          }),
+          ...patch,
+          taskPollingEnabled: true,
+        };
+      },
+    },
+  });
+  await flushMicrotasks();
+  assert.equal(ctx.q("[data-flow-release=revoked-banner]").hidden, false);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  assert.equal(calls[0][0], "reconnect");
+  assert.equal(calls[0][1].userGesture, true);
+  assert.deepEqual(calls[1], ["connect", "https://gw.example.com/ai-agent-node"]);
+  assert.equal(calls[2], "catalog");
+  assert.deepEqual(calls[3], ["save", { taskPollingEnabled: true }]);
+  assert.equal(ctx.q("[data-flow-release=revoked-banner]").hidden, true);
+  assert.match(ctx.q("[data-flow-release=device]").textContent, /pl-device-fresh/);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_CONNECTED_TEXT);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
+});
+
+test("turning relay on opens the drawer, and a closed drawer hides the install guide once relay is off", async (t) => {
+  let relay = {
+    enabled: false,
+    connected: false,
+    state: "disabled",
+    role: "direct",
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "",
+    lastError: "",
+  };
+  const ctx = mountPanel(t, {
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled") {
+        relay = message.enabled
+          ? {
+              enabled: true,
+              connected: false,
+              state: "error",
+              role: "direct",
+              mode: "direct",
+              browserCount: 0,
+              bootstrapError: "native_host_missing",
+              lastError: "",
+            }
+          : {
+              enabled: false,
+              connected: false,
+              state: "disabled",
+              role: "direct",
+              mode: "direct",
+              browserCount: 0,
+              bootstrapError: "",
+              lastError: "",
+            };
+        return { ok: true, value: relay };
+      }
+      return { ok: true, value: relay };
+    },
+  });
+  await flushMicrotasks();
+  const drawer = ctx.q("#flow-release-relay-drawer");
+  const install = ctx.q("[data-flow-relay=install-guide]");
+  const toggle = ctx.q("#flow-release-relay-enabled");
+  assert.equal(drawer.open, false);
+  assert.equal(install.open, false);
+  toggle.checked = true;
+  toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+  await flushMicrotasks(16);
+  assert.equal(drawer.open, true);
+  assert.equal(install.open, true);
+  toggle.checked = false;
+  toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+  await flushMicrotasks(16);
+  drawer.open = false;
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: relay } });
+  await flushMicrotasks();
+  assert.equal(drawer.open, false);
+  assert.equal(install.open, false);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
+});
+
+test("quick connect waits for a saveConfig poll overlap that returns 401", async (t) => {
+  let releasePoll;
+  const pollGate = new Promise(resolve => { releasePoll = resolve; });
+  const liveStatus = { state: "idle", browserVendor: "chrome", nextPollAt: 0, lastTask: null, lastError: "", lastPollAt: 0 };
+  const opened = [];
+  const seenText = [];
+  const ctx = mountPanel(t, {
+    pollerStatus: liveStatus,
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    tabs: {
+      create: async (options) => {
+        opened.push(options);
+        return { id: 9 };
+      },
+    },
+    pollNowResult: async (message) => {
+      if (message?.waitForInFlight !== true) return { ok: true, busy: true, skipped: true };
+      await pollGate;
+      Object.assign(liveStatus, {
+        state: "auth_required",
+        lastError: "auth_required",
+        status: 401,
+        code: "auth_required",
+      });
+      return { ok: false, code: "auth_required", status: 401, state: "auth_required", lastError: "auth_required" };
+    },
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: false }) }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(8);
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  const status = ctx.q("[data-flow-release=status]");
+  const observer = new ctx.window.MutationObserver(() => {
+    seenText.push(quick.textContent, status.textContent);
+  });
+  observer.observe(ctx.root, { subtree: true, childList: true, characterData: true });
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(24);
+  const pollMessage = ctx.sentMessages.find(message => message?.type === "pl.flowTasks.pollNow");
+  assert.equal(pollMessage?.waitForInFlight, true);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").disabled, true);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.notEqual(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  releasePoll();
+  await flushMicrotasks(24);
+  assert.equal(quick.textContent, QUICK_LOGIN_TEXT);
+  assert.equal(status.textContent, QUICK_LOGIN_TEXT);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(ctx.q("#flow-release-ops-link").hidden, false);
+  assert.equal(ctx.q("#flow-release-ops-link").getAttribute("href"), "https://gw.example.com/ai-agent-node/ai-agent-web/ops");
+  assert.deepEqual(opened, [{ url: "https://gw.example.com/ai-agent-node/ai-agent-web/ops" }]);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").disabled, false);
+  assert.equal(seenText.some(text => /已一键连接/.test(text)), false);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.doesNotMatch(status.textContent, /已一键连接/);
+  observer.disconnect();
+});
+
+test("quick connect does not keep a stale success when a skipped poll later reports 401", async (t) => {
+  const opened = [];
+  const ctx = mountPanel(t, {
+    pollNowResult: { ok: true, busy: true, skipped: true },
+    pollerStatus: { state: "idle", browserVendor: "chrome", nextPollAt: 0, lastTask: null, lastError: "", lastPollAt: 0 },
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    tabs: {
+      create: async (options) => {
+        opened.push(options);
+        return { id: 10 };
+      },
+    },
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: false }) }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(8);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(24);
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  const status = ctx.q("[data-flow-release=status]");
+  assert.equal(quick.textContent, "连接配置已保存，正在等待轮询确认登录状态…");
+  assert.equal(status.textContent, "连接配置已保存，正在等待轮询确认登录状态…");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "false");
+  assert.equal(opened.length, 0);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow" && message.waitForInFlight === true), true);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: {
+      newValue: { state: "auth_required", lastError: "auth_required", status: 401, code: "auth_required" },
+    },
+  });
+  await flushMicrotasks(4);
+  assert.equal(quick.textContent, QUICK_LOGIN_TEXT);
+  assert.equal(status.textContent, QUICK_LOGIN_TEXT);
+  assert.notEqual(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("#flow-release-ops-link").hidden, false);
+  assert.equal(ctx.q("#flow-release-ops-link").getAttribute("href"), "https://gw.example.com/ai-agent-node/ai-agent-web/ops");
+  assert.deepEqual(opened, [{ url: "https://gw.example.com/ai-agent-node/ai-agent-web/ops" }]);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.doesNotMatch(status.textContent, /已一键连接/);
+});
+
+const QUICK_RELAY_TEXT = "已通过本机中继连接，可直接接收 Bot 任务。";
+const QUICK_ACTION_TEXT = "一键连接并开启 Bot 接单";
+
+function healthyTaskRelay(extra = {}) {
+  return {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+    ...extra,
+  };
+}
+
+function assertQuickConnectDropped(ctx) {
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  const status = ctx.q("[data-flow-release=status]");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(quick.dataset.tone, undefined);
+  assert.doesNotMatch(quick.textContent, /已通过本机中继连接/);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.doesNotMatch(status.textContent, /已通过本机中继连接/);
+  assert.doesNotMatch(status.textContent, /已一键连接/);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, QUICK_ACTION_TEXT);
+}
+
+async function connectThroughHealthyRelay(t, { poller, onMessage }) {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: poller,
+    pollNowResult: { ok: true, mode: "relay", skipped: true, reason: "relay_connected" },
+    onMessage,
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_RELAY_TEXT);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").dataset.tone, "ok");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
+  return ctx;
+}
+
+test("quick connect drops green relay status when relay disconnects during direct poll backoff", async (t) => {
+  let relay = healthyTaskRelay();
+  const poller = {
+    state: "relay_connected",
+    mode: "relay",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "",
+  };
+  const ctx = await connectThroughHealthyRelay(t, {
+    poller,
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+        relay = {
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
+        };
+      }
+      return { ok: true, value: relay };
+    },
+  });
+  Object.assign(poller, { state: "backoff", mode: "direct", lastError: "network_error" });
+  const toggle = ctx.q("#flow-release-relay-enabled");
+  toggle.checked = false;
+  toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
+  await flushMicrotasks(24);
+  assertQuickConnectDropped(ctx);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
+  assert.equal(ctx.q("[data-flow-relay=state]").dataset.state, "disabled");
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled" && message.enabled === false), true);
+});
+
+test("quick connect drops green relay status when relay enters waiting during direct poll backoff", async (t) => {
+  const relay = healthyTaskRelay();
+  const poller = {
+    state: "relay_connected",
+    mode: "relay",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "",
+  };
+  const ctx = await connectThroughHealthyRelay(t, {
+    poller,
+    onMessage: async () => ({ ok: true, value: relay }),
+  });
+  const waiting = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    browserCount: 1,
+  };
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: {
+      newValue: { state: "backoff", lastError: "network_error" },
+    },
+    "pagelens.relay.status.v1": { newValue: waiting },
+  });
+  await flushMicrotasks(4);
+  assertQuickConnectDropped(ctx);
+  assert.equal(ctx.q("[data-flow-relay=upstream]").textContent, "当前上行模式：等待主浏览器登录");
+});
+
+test("quick connect does not publish green relay status if relay enters waiting during confirmation poll", async (t) => {
+  let relay = healthyTaskRelay();
+  const poller = {
+    state: "relay_connected",
+    mode: "relay",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "",
+  };
+  let releasePoll = null;
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: poller,
+    pollNowResult: async () => new Promise((resolve) => {
+      releasePoll = () => resolve({ ok: true, mode: "relay", skipped: true, reason: "relay_connected" });
+    }),
+    onMessage: async () => ({ ok: true, value: relay }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(16);
+  assert.equal(typeof releasePoll, "function");
+
+  relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    browserCount: 1,
+  };
+  Object.assign(poller, {
+    state: "backoff",
+    mode: "direct",
+    lastError: "network_error",
+  });
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { ...poller } },
+    "pagelens.relay.status.v1": { newValue: relay },
+  });
+  releasePoll();
+  await flushMicrotasks(24);
+
+  assertQuickConnectDropped(ctx);
+  assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /已通过本机中继连接|已一键连接/);
+  assert.notEqual(ctx.q("[data-flow-release=status]").dataset.tone, "ok");
+});
+
+test("quick connect ignores delayed healthy relay status reply after newer waiting event during backoff", async (t) => {
+  let releaseRelayStatus = null;
+  let relayReplyCount = 0;
+  const poller = {
+    state: "backoff",
+    mode: "direct",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "network_error",
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: poller,
+    pollNowResult: { ok: false, state: "backoff", lastError: "network_error" },
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.status") {
+        relayReplyCount += 1;
+        if (relayReplyCount >= 2 && !releaseRelayStatus) {
+          return new Promise((resolve) => {
+            releaseRelayStatus = () => resolve({ ok: true, value: healthyTaskRelay() });
+          });
+        }
+        return { ok: true, value: healthyTaskRelay() };
+      }
+      return { ok: true, value: healthyTaskRelay() };
+    },
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(16);
+  assert.equal(typeof releaseRelayStatus, "function");
+
+  const waiting = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    browserCount: 1,
+  };
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { ...poller } },
+    "pagelens.relay.status.v1": { newValue: waiting },
+  });
+  releaseRelayStatus();
+  await flushMicrotasks(24);
+
+  assert.equal(ctx.q("[data-flow-relay=upstream]").textContent, "当前上行模式：等待主浏览器登录");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /已通过本机中继连接|已一键连接/);
+  assert.notEqual(ctx.q("[data-flow-release=status]").dataset.tone, "ok");
+});
+
+test("quick connect alerts instead of showing green when background task poller is unreachable", async (t) => {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  ctx.window.chrome.runtime.sendMessage = async (message) => {
+    ctx.sentMessages.push(message);
+    if (message?.type === "pl.flowTasks.pollNow" || message?.type === "pl.flowTasks.status") {
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    }
+    return { ok: true, value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 } };
+  };
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(24);
+
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(quick.dataset.tone, "alert");
+  assert.doesNotMatch(quick.textContent, /已一键连接|已通过本机中继连接/);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
+  assert.equal(ctx.q("[data-flow-release=status]").dataset.tone, "alert");
+});
+
+test("quick connect never stays green on cached relay or direct polling/catalog refresh when background rejects", async (t) => {
+  // Case A: cached connected relay snapshot, then all fresh relay and poller requests reject.
+  let failRuntime = false;
+  const ctxA = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: true }),
+    onMessage: async () => ({ ok: true, value: healthyTaskRelay() }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: true }) }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctxA.q("#flow-release-relay-enabled").checked, true);
+  failRuntime = true;
+  ctxA.window.chrome.runtime.sendMessage = async (message) => {
+    ctxA.sentMessages.push(message);
+    if (failRuntime) throw new Error("Extension context invalidated.");
+    return { ok: true };
+  };
+  ctxA.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(24);
+  assert.equal(ctxA.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(ctxA.q("[data-flow-release=quick-status]").dataset.tone, "alert");
+  assert.doesNotMatch(ctxA.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
+
+  // Case B: direct mode reopening with polling enabled + codeless SW error + catalog refresh after background loss.
+  let releaseStatus = null;
+  let statusReply = () => new Promise((resolve) => {
+    releaseStatus = () => resolve({ ok: false, error: "service worker unavailable" });
+  });
+  const ctxB = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: true }),
+    flowRelease: {
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+    },
+  });
+  ctxB.window.chrome.runtime.sendMessage = async (message) => {
+    if (message?.type === "pl.flowTasks.status") return statusReply();
+    throw new Error("Receiving end does not exist.");
+  };
+  await flushMicrotasks(8);
+  assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.notEqual(ctxB.q("[data-flow-release=quick-status]").dataset.tone, "ok");
+  releaseStatus?.();
+  await flushMicrotasks(12);
+  assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  statusReply = async () => ({ ok: false, error: "background gone" });
+  ctxB.document.dispatchEvent(new ctxB.window.CustomEvent("pagelens-flow-catalog", {
+    detail: { ok: true, mode: "remote", flows: [] },
+  }));
+  await flushMicrotasks(12);
+  assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.notEqual(ctxB.q("[data-flow-release=quick-status]").dataset.tone, "ok");
+  assert.doesNotMatch(ctxB.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
 });

@@ -30,6 +30,18 @@ import {
 } from "./page-extractors.js";
 import { createBrowsingRhythm, XHS_PACING_PROFILES } from "./human-pacing.js";
 import {
+  loadXhsKeywordRotationState,
+  loadXhsNoteLedger,
+  normalizeExcludeNoteIds,
+  pickNextKeywordSort,
+  pushXhsNotesToBackend,
+  recordXhsNotesToLedger,
+  resolveXhsDedupScope,
+  rotateKeywordsForRun,
+  saveXhsKeywordRotationState,
+  syncXhsNoteLedgerFromBackend,
+} from "./note-ledger.js";
+import {
   XHS_AUTO_MODEL,
   XHS_GATEWAY_DEFAULT_MODEL,
   XHS_GATEWAY_MODEL_LABEL,
@@ -64,7 +76,8 @@ const READY_POLL_MS = 500;
 const READY_MAX_POLLS = 12;
 const COMMENT_SETTLE_POLLS = 4;
 const MAX_AUTO_KEYWORDS = 3;
-const MAX_SCROLL_ROUNDS = 10;
+const MAX_SCROLL_ROUNDS = 16;
+const SORT_LABELS = Object.freeze({ general: "综合", latest: "最新", hot: "最热" });
 
 /* ---------- 存储 ---------- */
 
@@ -120,6 +133,24 @@ function withXhsLock(signal, fn) {
   });
   lockTail = run.then(() => {}, () => {});
   return run;
+}
+
+function visibleNoteIds(notes) {
+  const ids = [];
+  const seen = new Set();
+  for (const item of notes || []) {
+    const id = String(item?.noteId || "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+function sameVisibleNoteIds(left, right) {
+  if (left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every(id => rightSet.has(id));
 }
 
 class XhsHalt extends Error {
@@ -220,16 +251,46 @@ async function runInTab(ctx, func, args) {
   return result;
 }
 
-async function navigate(ctx, href) {
-  const next = await guarded(ctx, () => openXhsWorkflowTab({
-    tab: ctx.tab,
-    href,
-    signal: ctx.signal,
-    tabs: ctx.tabs,
-    navigateIfMatched: true,
-    allowInactive: ctx.allowInactive,
-  }));
-  ctx.tab = next;
+async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {}) {
+  const next = await guarded(ctx, async () => {
+    const tab = ctx.tab;
+    const api = ctx.tabs || globalThis.chrome?.tabs;
+    let live = null;
+    let liveUrl = currentUrl || tab?.url || "";
+    if (forceSameUrl && Number.isInteger(tab?.id) && typeof api?.get === "function") {
+      try {
+        live = await api.get(tab.id);
+      } catch {
+        return null;
+      }
+      if (!live || live.id !== tab.id) return null;
+      if (live.url) liveUrl = live.url;
+    }
+    if (forceSameUrl && (tab?.url === href || liveUrl === href || live?.pendingUrl === href) && (tab?.active === true || ctx.allowInactive)) {
+      // Page controls can change the sort without changing the URL.
+      if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
+      const alreadyPendingHref = live?.pendingUrl === href;
+      const updated = await api.update(tab.id, { url: href, active: tab.active === true });
+      const acceptedReload = (live?.status === "loading" || alreadyPendingHref)
+        ? (!alreadyPendingHref && updated?.pendingUrl === href)
+        : (updated?.pendingUrl === href || updated?.status === "loading");
+      if (!acceptedReload) return null;
+    }
+    const result = await openXhsWorkflowTab({
+      tab,
+      href,
+      signal: ctx.signal,
+      tabs: ctx.tabs,
+      navigateIfMatched: true,
+      allowInactive: ctx.allowInactive,
+    });
+    if (forceSameUrl && result) {
+      if (liveUrl && liveUrl !== href && result.url === liveUrl) return null;
+      if (live?.pendingUrl && live.pendingUrl !== href && result.url === live.pendingUrl) return null;
+    }
+    return result;
+  });
+  if (next) ctx.tab = next;
   return next;
 }
 
@@ -298,6 +359,13 @@ function clampInt(value, min, max, fallback) {
 
 function errorMessage(error) {
   return String(error?.message || error || "未知错误");
+}
+
+function isSortControlHalt(error, signal) {
+  return error instanceof XhsHalt
+    || error?.name === "AbortError"
+    || signal?.aborted
+    || error?.code === "xhs_tab_changed";
 }
 
 /* ---------- 热点话题 ---------- */
@@ -377,6 +445,14 @@ function keywordInSearchUrl(url, keyword) {
   } catch {
     return false;
   }
+}
+
+function sortLabel(sortMode) {
+  return SORT_LABELS[sortMode] || String(sortMode || "综合");
+}
+
+function isAdaptiveSort(raw) {
+  return raw === "auto" || raw === "general" || raw === "hot" || raw === "latest";
 }
 
 function noteLimitOf(rules) {
@@ -550,15 +626,26 @@ export async function runXhsLeadDiscovery({
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
   modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
   categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null, background = false,
+  dedup = true, excludeNoteIds = [], syncBackendDedup = true,
+  dedupScopeStatus = null, allowBackendDedupWrite = false, confirmBackendDedupWrite = null,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
   if (background && !tab) ctx.allowInactive = true;
   return withXhsLock(signal, async () => {
+    const effectiveStorage = storage ?? globalThis.chrome?.storage ?? null;
+    const hasStorage = Boolean(storageStore(effectiveStorage));
     const effectiveAutoTag = autoTagKeywords !== false;
     const parsedCategoryTags = parseCategoryTags(categoryTags);
     const shouldAutoUpload = autoUploadCrm === true;
-    const rules = { ...DEFAULT_COLLECTION_CRITERIA, ...(criteria && typeof criteria === "object" ? criteria : {}) };
-    const maxScrollRounds = clampInt(rules.maxScrollRounds, 0, MAX_SCROLL_ROUNDS, DEFAULT_COLLECTION_CRITERIA.maxScrollRounds);
+    const criteriaObject = criteria && typeof criteria === "object" ? criteria : {};
+    const rules = { ...DEFAULT_COLLECTION_CRITERIA, ...criteriaObject };
+    const scrollExplicit = Object.prototype.hasOwnProperty.call(criteriaObject, "maxScrollRounds");
+    const explicitScrollZero = scrollExplicit && Number(criteriaObject.maxScrollRounds) === 0;
+    const baseScrollRounds = explicitScrollZero
+      ? 0
+      : clampInt(rules.maxScrollRounds, 0, MAX_SCROLL_ROUNDS, DEFAULT_COLLECTION_CRITERIA.maxScrollRounds);
+    const usingDefaultScroll = !scrollExplicit
+      || Number(criteriaObject.maxScrollRounds) === DEFAULT_COLLECTION_CRITERIA.maxScrollRounds;
     const noteLimit = noteLimitOf(rules);
     const maxComments = commentCapOf(rules);
     let keywordList = parseKeywordList(keywords);
@@ -569,11 +656,19 @@ export async function runXhsLeadDiscovery({
     const topicLists = [];
     const details = [];
     const visitedNoteIds = new Set();
+    const previouslyCollectedIds = new Set();
+    const skippedPreviouslyCollectedSet = new Set();
+    const ledgerWrites = [];
+    const sortsTriedSet = new Set();
     const qualifiedSeen = new Set();
     let leadsCount = 0;
     let qualifiedCount = 0;
     let screenedSkippedCount = 0;
     let openedPage = false;
+    let passOpens = 0;
+    let lastUsedSort = "";
+    let lastVisibleNoteIds = null;
+    let backendDedupResult = null;
     const rhythm = createBrowsingRhythm({ profile: pacing, random: ctx.random });
     const goal = String(marketingGoal || "").trim();
     const effectiveFlowReleaseStatus = flowReleaseStatus ?? crm?.flowReleaseStatus ?? null;
@@ -586,6 +681,66 @@ export async function runXhsLeadDiscovery({
       crmBaseUrl,
       fetchImpl: effectiveFetchImpl,
       signal,
+    };
+    const readOnlyRelay = dedupScopeStatus?.readOnlyRelay === true;
+    const effectiveSyncBackendDedup = !readOnlyRelay && syncBackendDedup !== false;
+    const effectiveAllowBackendWrite = !readOnlyRelay && allowBackendDedupWrite === true;
+    const dedupScopeOptions = {
+      flowReleaseStatus: dedupScopeStatus || effectiveFlowReleaseStatus,
+      baseUrl: readOnlyRelay ? dedupScopeStatus.baseUrl : (effectiveGatewayBaseUrl || crmBaseUrl),
+      settings: readOnlyRelay ? null : settings,
+    };
+    const dedupScope = resolveXhsDedupScope(dedupScopeOptions);
+    const ledgerOptions = { scope: dedupScope, storage: effectiveStorage };
+    const backendDedupOptions = {
+      ...dedupScopeOptions,
+      ...ledgerOptions,
+      fetchImpl: effectiveFetchImpl,
+      signal,
+      requestPermission: crm?.requestPermission,
+    };
+    let rotationState = { keywords: {}, setOffsets: {} };
+    if (hasStorage) {
+      try {
+        const loadedRotation = await loadXhsKeywordRotationState(ledgerOptions);
+        if (loadedRotation && typeof loadedRotation === "object") {
+          rotationState = {
+            keywords: { ...(loadedRotation.keywords || {}) },
+            setOffsets: { ...(loadedRotation.setOffsets || {}) },
+          };
+        }
+      } catch { /* 轮换状态读取失败时从综合排序开始 */ }
+    }
+    if (dedup !== false) {
+      const shouldSyncBackend = effectiveSyncBackendDedup
+        && noteLimit > 0
+        && (hasStorage || (typeof effectiveFetchImpl === "function" && Boolean(dedupScope.baseUrl)));
+      if (shouldSyncBackend) {
+        try {
+          backendDedupResult = await syncXhsNoteLedgerFromBackend(backendDedupOptions);
+        } catch {
+          backendDedupResult = { ok: false, source: "error", added: 0 };
+        }
+      }
+      let ledger = { skipIds: new Set() };
+      if (hasStorage) {
+        try {
+          ledger = await loadXhsNoteLedger(ledgerOptions);
+        } catch {
+          ledger = { skipIds: new Set() };
+        }
+      }
+      for (const id of ledger?.skipIds || []) {
+        if (id) previouslyCollectedIds.add(String(id));
+      }
+      for (const id of normalizeExcludeNoteIds(excludeNoteIds)) previouslyCollectedIds.add(id);
+    }
+    const scrollBudget = () => {
+      if (explicitScrollZero) return 0;
+      if (usingDefaultScroll && skippedPreviouslyCollectedSet.size > 0) {
+        return Math.min(MAX_SCROLL_ROUNDS, baseScrollRounds + 6);
+      }
+      return baseScrollRounds;
     };
 
     const emit = (stage, message, extra = {}) => {
@@ -631,46 +786,146 @@ export async function runXhsLeadDiscovery({
       return added;
     };
 
-    const openKeyword = async (keyword) => {
-      const href = buildSearchUrl(keyword, { sort });
-      if (!isXiaohongshuUrl(ctx.tab?.url)) {
-        await navigate(ctx, href);
-        return href;
-      }
-      const submitted = await readSearch(ctx, { action: "submit-search", keyword, sort });
-      await ctx.sleep(READY_POLL_MS);
-      let pageUrl = submitted.url || ctx.tab?.url || "";
-      let matched = keywordInSearchUrl(pageUrl, keyword);
-      if (submitted.searchSubmitted && !matched) {
-        const check = await readSearch(ctx, { action: "read", keyword, sort });
-        pageUrl = check.url || pageUrl;
-        matched = keywordInSearchUrl(pageUrl, keyword);
-      }
-      if (submitted.searchSubmitted && sort !== "general") {
-        const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort });
+    const selectKeywordSort = async (keyword, sortMode, beforeUrl, beforeNoteIds) => {
+      const urlSortParam = (href) => {
+        try { return new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || "general"; }
+        catch { return ""; }
+      };
+      const expectedSortParam = (mode) => (
+        mode === "latest" ? "time_descending"
+          : mode === "hot" ? "popularity_descending"
+            : "general"
+      );
+      let latestObservedUrl = beforeUrl;
+      try {
+        const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
+        if (sorted?.url) latestObservedUrl = sorted.url;
+        if (sorted?.sortSelected !== true) return { shouldNavigate: true, observedUrl: latestObservedUrl };
         await ctx.sleep(READY_POLL_MS);
-        if (sorted?.url) pageUrl = sorted.url;
-        matched = matched || keywordInSearchUrl(pageUrl, keyword);
-      }
-      if (submitted.searchSubmitted && matched) {
+        let pageUrl = sorted.url || beforeUrl;
+        if (sorted.sortChanged !== true) {
+          const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
+          pageUrl = check.url || pageUrl;
+          latestObservedUrl = pageUrl || latestObservedUrl;
+          const targetSort = expectedSortParam(sortMode);
+          const beforeSort = urlSortParam(beforeUrl);
+          const afterSort = urlSortParam(pageUrl);
+          const sortChangedInUrl = afterSort === targetSort && afterSort !== beforeSort;
+          const alreadyAtTargetSortUrl = sorted.sortChanged === undefined
+            && pageUrl === beforeUrl
+            && targetSort !== "general"
+            && afterSort === targetSort;
+          const sortConfirmedByUrl = sortChangedInUrl || alreadyAtTargetSortUrl;
+          const feedChanged = Array.isArray(check.notes) && !sameVisibleNoteIds(beforeNoteIds, visibleNoteIds(check.notes));
+          if (!sortConfirmedByUrl && !feedChanged) {
+            return { shouldNavigate: sorted.sortChanged === false || pageUrl !== beforeUrl, observedUrl: latestObservedUrl };
+          }
+        }
+        if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true, observedUrl: latestObservedUrl };
         rememberPage(pageUrl);
-        return pageUrl;
+        return { pageUrl };
+      } catch (error) {
+        if (isSortControlHalt(error, signal)) throw error;
+        return { shouldNavigate: true, observedUrl: latestObservedUrl };
       }
-      await navigate(ctx, href);
-      return href;
     };
 
-    const openCard = async (card, keyword) => {
+    const navigateKeywordSort = async (keyword, sortMode, forceSameUrl, prevUrl = "") => {
+      const href = buildSearchUrl(keyword, { sort: sortMode });
+      const currentUrl = prevUrl || ctx.tab?.url || "";
+      const tab = await navigate(ctx, href, { forceSameUrl, currentUrl });
+      if (!keywordInSearchUrl(tab?.url, keyword)) return null;
+      if (forceSameUrl && currentUrl && currentUrl !== href && tab.url === currentUrl) return null;
+      const expected = new URL(href);
+      const landing = new URL(tab.url);
+      const landingSort = landing.searchParams.get("sort") || "general";
+      const expectedSort = expected.searchParams.get("sort") || "general";
+      if (landing.pathname !== expected.pathname || landingSort !== expectedSort) return null;
+      return tab.url;
+    };
+
+    const openKeyword = async (keyword, sortMode) => {
+      let observedUrl = ctx.tab?.url || "";
+      if (isXiaohongshuUrl(ctx.tab?.url)) {
+        const submitted = await readSearch(ctx, { action: "submit-search", keyword, sort: sortMode });
+        await ctx.sleep(READY_POLL_MS);
+        if (submitted.searchSubmitted) {
+          let page = submitted;
+          if (sortMode !== "general" || !keywordInSearchUrl(page.url, keyword)) {
+            try {
+              page = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
+            } catch (error) {
+              if (isSortControlHalt(error, signal)) throw error;
+              page = null;
+            }
+          }
+          const pageUrl = page?.url || submitted.url || ctx.tab?.url || "";
+          observedUrl = pageUrl || observedUrl;
+          if (page && isXiaohongshuUrl(pageUrl) && keywordInSearchUrl(pageUrl, keyword)) {
+            rememberPage(pageUrl);
+            if (sortMode === "general") {
+              return pageUrl;
+            }
+            const { pageUrl: sortedUrl, observedUrl: afterSortUrl } = await selectKeywordSort(keyword, sortMode, pageUrl, visibleNoteIds(page.notes));
+            if (sortedUrl) return sortedUrl;
+            if (afterSortUrl) {
+              observedUrl = afterSortUrl;
+              if (keywordInSearchUrl(afterSortUrl, keyword)) rememberPage(afterSortUrl);
+            }
+          }
+        }
+      }
+      const pageUrl = await navigateKeywordSort(keyword, sortMode, sortMode !== "general", observedUrl);
+      if (!pageUrl) {
+        if (!keywordInSearchUrl(ctx.tab?.url, keyword)) {
+          const error = new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
+          error.code = "xhs_tab_changed";
+          throw error;
+        }
+        pushWarning(warnings, `未能打开「${keyword}」的「${sortLabel(sortMode)}」排序。`);
+      }
+      return pageUrl;
+    };
+
+    const switchKeywordSort = async (keyword, sortMode) => {
+      emit("search", `当前排序多为已采集帖子，自动切换「${sortLabel(sortMode)}」继续发现新帖…`, {
+        current: Math.max(1, keywordList.indexOf(keyword) + 1),
+        total: keywordList.length,
+      });
+      let observedUrl = ctx.tab?.url || "";
+      if (lastVisibleNoteIds && keywordInSearchUrl(ctx.tab?.url, keyword)) {
+        const { pageUrl, shouldNavigate, observedUrl: afterSortUrl } = await selectKeywordSort(keyword, sortMode, ctx.tab.url, lastVisibleNoteIds);
+        if (!shouldNavigate) return pageUrl || null;
+        if (afterSortUrl) observedUrl = afterSortUrl;
+      }
+      try {
+        const pageUrl = await navigateKeywordSort(keyword, sortMode, true, observedUrl);
+        if (pageUrl) return pageUrl;
+      } catch (error) {
+        if (isSortControlHalt(error, signal)) throw error;
+      }
+      pushWarning(warnings, `未能切换「${keyword}」的「${sortLabel(sortMode)}」排序。`);
+      return null;
+    };
+
+    const openCard = async (card, keyword, target, sortMode) => {
       const noteId = String(card?.noteId || "");
-      if (!noteId || details.length >= noteLimit) return;
+      if (!noteId || details.length >= target) return;
+      if (previouslyCollectedIds.has(noteId)) {
+        skippedPreviouslyCollectedSet.add(noteId);
+        return;
+      }
+      if (visitedNoteIds.has(noteId)) return;
       visitedNoteIds.add(noteId);
+      passOpens += 1;
       await ctx.sleep(rhythm.nextCardSkimMs());
       emit("detail", `读取笔记 ${details.length + 1}/${noteLimit}：${card.title || noteId}`, {
         current: details.length + 1,
         total: noteLimit,
       });
-      const clicked = await readSearch(ctx, { action: "click-note", noteId, keyword, sort });
+      const clicked = await readSearch(ctx, { action: "click-note", noteId, keyword, sort: sortMode });
       if (!clicked?.clicked) {
+        ledgerWrites.push({ noteId, status: "failed", at: Date.now() });
         pushWarning(warnings, `未能在页面内打开笔记，已跳过：${card.title || noteId}`);
         return;
       }
@@ -685,6 +940,7 @@ export async function runXhsLeadDiscovery({
             if (error instanceof XhsHalt || error?.name === "AbortError") throw error;
           }
         }
+        ledgerWrites.push({ noteId, status: "failed", at: Date.now() });
         pushWarning(warnings, `笔记详情未能读取，已跳过：${card.title || noteId}`);
         return;
       }
@@ -743,6 +999,7 @@ export async function runXhsLeadDiscovery({
           ? detail.note.comments : card.commentCount ?? card.comments),
         comments: detail.comments || [],
       });
+      ledgerWrites.push({ noteId, status: "collected", at: Date.now() });
       topicLists.push(detail.hotTopics);
       syncQualified();
       leadsCount = liveLeads();
@@ -760,27 +1017,46 @@ export async function runXhsLeadDiscovery({
       }
     };
 
-    const openCandidates = async (cards, keyword) => {
+    const openCandidates = async (cards, keyword, target, sortMode) => {
       for (const card of cards) {
-        if (details.length >= noteLimit) break;
-        await openCard(card, keyword);
+        if (details.length >= target) break;
+        await openCard(card, keyword, target, sortMode);
       }
     };
 
-    const browseFeed = async ({ keyword, expectedUrl }) => {
+    const freshCards = (notes) => {
+      const fresh = [];
+      for (const card of notes || []) {
+        const id = String(card?.noteId || "");
+        if (!id) continue;
+        if (previouslyCollectedIds.has(id)) {
+          skippedPreviouslyCollectedSet.add(id);
+          continue;
+        }
+        if (visitedNoteIds.has(id)) continue;
+        fresh.push(card);
+      }
+      return fresh;
+    };
+
+    const browseFeed = async ({ keyword, expectedUrl, sortMode, target }) => {
       let latestVisibleNotes = [];
-      for (let round = 0; round <= maxScrollRounds && details.length < noteLimit; round += 1) {
-        const pageArgs = { expectedUrl, keyword, sort };
+      let consecutiveNoNew = 0;
+      for (let round = 0; details.length < target; round += 1) {
+        const budget = scrollBudget();
+        if (round > budget) break;
+        const pageArgs = { expectedUrl, keyword, sort: sortMode };
         const result = round === 0
           ? await pollSearchReady(ctx, pageArgs)
           : await readSearch(ctx, { ...pageArgs, action: "read" });
         if (result?.urlMatches === false) pushWarning(warnings, `页面与预期地址不一致，已跳过：${keyword || expectedUrl}`);
         const added = absorb(result, keyword);
         latestVisibleNotes = Array.isArray(result?.notes) ? result.notes : [];
-        const visible = latestVisibleNotes.filter(card => {
-          const id = String(card?.noteId || "");
-          return id && !visitedNoteIds.has(id);
-        });
+        if (keyword && keywordInSearchUrl(result?.url, keyword) && isXiaohongshuUrl(result.url)) {
+          rememberPage(result.url);
+          lastVisibleNoteIds = visibleNoteIds(latestVisibleNotes);
+        }
+        const visible = freshCards(latestVisibleNotes);
         const qualifying = visible
           .map(card => ({ ...card, ...scoreNote(card, scoreCriteriaFor(rules, keywordList)) }))
           .filter(card => card.qualified)
@@ -793,54 +1069,74 @@ export async function runXhsLeadDiscovery({
             notes: qualifying,
             marketingGoal: goal,
             keywords: keywordList,
-            maxSelect: Math.max(0, noteLimit - details.length),
+            maxSelect: Math.max(0, target - details.length),
             ...modelArgs,
           });
           screenedSkippedCount += (screenRes.skippedNotes || []).length;
           pushWarning(warnings, screenRes.warning);
           for (const skipped of screenRes.skippedNotes || []) {
             const id = String(skipped?.noteId || "");
-            if (id) visitedNoteIds.add(id);
+            if (!id) continue;
+            visitedNoteIds.add(id);
+            ledgerWrites.push({ noteId: id, status: "skipped", at: Date.now() });
           }
           toOpen = screenRes.selectedNotes || [];
         }
         if (toOpen.length) {
-          emit("filter", `本页 ${qualifying.length} 篇通过初筛，准备打开 ${Math.min(toOpen.length, noteLimit - details.length)} 篇`, {
+          emit("filter", `本页 ${qualifying.length} 篇通过初筛，准备打开 ${Math.min(toOpen.length, target - details.length)} 篇`, {
             current: details.length,
             total: noteLimit,
           });
         }
-        await openCandidates(toOpen, keyword);
-        if (details.length >= noteLimit) break;
-        if (round >= maxScrollRounds) break;
-        if (round > 0 && added === 0) break;
+        await openCandidates(toOpen, keyword, target, sortMode);
+        if (details.length >= target) break;
+        if (round >= budget) break;
+        if (added > 0) consecutiveNoNew = 0;
+        else consecutiveNoNew += 1;
+        if (round > 0 && consecutiveNoNew >= 2) break;
         const motion = rhythm.nextFeedScroll();
         await ctx.sleep(motion.pauseMs);
-        await readSearch(ctx, { action: "scroll", scrollRatio: motion.scrollRatio, keyword, sort, expectedUrl });
+        await readSearch(ctx, { action: "scroll", scrollRatio: motion.scrollRatio, keyword, sort: sortMode, expectedUrl });
         await ctx.sleep(READY_POLL_MS);
-        emit("search", `「${keyword || "发现页"}」滚动加载第 ${round + 1}/${maxScrollRounds} 轮`, {
+        emit("search", `「${keyword || "发现页"}」滚动加载第 ${round + 1}/${budget} 轮`, {
           current: keywordList.indexOf(keyword) + 1,
           total: keywordList.length,
         });
       }
       if (details.length === 0) {
-        const unvisited = latestVisibleNotes.filter(card => {
-          const id = String(card?.noteId || "");
-          return id && !visitedNoteIds.has(id);
-        });
+        const unvisited = freshCards(latestVisibleNotes);
         const ranked = filterAndRankNotes(unvisited, scoreCriteriaFor(rules, keywordList));
         if (ranked.fallbackNotes.length) {
           report.summary.fallback = true;
           report.summary.relaxed = true;
           pushWarning(warnings, `${ranked.stats.fallbackReason}，已降级采用 ${ranked.fallbackNotes.length} 篇高赞笔记。`);
           syncQualified();
-          await openCandidates(ranked.fallbackNotes, keyword);
+          await openCandidates(ranked.fallbackNotes, keyword, target, sortMode);
           syncQualified();
         }
       }
     };
 
+    const persistLedger = async () => {
+      if (!hasStorage || !ledgerWrites.length) return;
+      try {
+        await recordXhsNotesToLedger(ledgerWrites, ledgerOptions);
+        if (dedup === false || !effectiveSyncBackendDedup || !effectiveAllowBackendWrite) return;
+        if (typeof confirmBackendDedupWrite === "function" && await confirmBackendDedupWrite() !== true) return;
+        await pushXhsNotesToBackend(ledgerWrites, backendDedupOptions);
+      } catch { /* 去重记录失败不中断采集 */ }
+    };
+
+    const persistRotation = async () => {
+      if (!hasStorage) return;
+      try {
+        await saveXhsKeywordRotationState(rotationState, ledgerOptions);
+      } catch { /* 轮换状态写入失败不中断采集 */ }
+    };
+
     const finalize = async (extra = {}, { persist = true, runAi = true } = {}) => {
+      await persistLedger();
+      await persistRotation();
       const extraSummary = extra.summary;
       const rest = { ...extra };
       delete rest.summary;
@@ -873,6 +1169,11 @@ export async function runXhsLeadDiscovery({
         ...ranked.summary,
         detailedNotes: details.length,
         ...(extraSummary || {}),
+        skippedPreviouslyCollected: skippedPreviouslyCollectedSet.size,
+        backendDedupSynced: Boolean(backendDedupResult?.ok),
+        backendDedupSource: backendDedupResult?.source || "none",
+        sortsTried: [...sortsTriedSet],
+        effectiveSort: lastUsedSort || null,
       };
       if (runAi && useModel !== false && (details.length > 0 || ranked.leads.length > 0)) {
         emit("analyze", "正在用模型按市场获客目标分析笔记与潜在客户…");
@@ -895,7 +1196,13 @@ export async function runXhsLeadDiscovery({
       report.pacing = rhythm.profile.id;
       report.marketingGoal = goal;
       applyDiscoveryTags(report, parsedCategoryTags, effectiveAutoTag);
-      if (!details.length && !report.summary.fallback && !report.summary.halted) pushWarning(warnings, "没有符合条件的笔记。");
+      if (!details.length && !report.summary.fallback && !report.summary.halted) {
+        if (skippedPreviouslyCollectedSet.size > 0) {
+          pushWarning(warnings, `本轮跳过了 ${skippedPreviouslyCollectedSet.size} 篇已采集帖子，未发现更多新帖；可换关键词或清空本地去重记录后重试。`);
+        } else {
+          pushWarning(warnings, "没有符合条件的笔记。");
+        }
+      }
       if (persist) {
         try {
           await saveLastXhsReport(report, storage);
@@ -942,17 +1249,73 @@ export async function runXhsLeadDiscovery({
           pushWarning(warnings, `未指定关键词，已采用发现页热点话题：${auto.join("、")}`);
         } else {
           pushWarning(warnings, "未指定关键词且未读取到热点话题，已直接采集当前发现页笔记。");
-          await browseFeed({ keyword: "", expectedUrl: exploreUrl });
+          const exploreSort = isAdaptiveSort(String(sort || "general").trim().toLowerCase()) && String(sort || "").trim().toLowerCase() !== "auto"
+            ? String(sort).trim().toLowerCase()
+            : "general";
+          sortsTriedSet.add(exploreSort);
+          lastUsedSort = exploreSort;
+          await browseFeed({ keyword: "", expectedUrl: exploreUrl, sortMode: exploreSort, target: noteLimit });
+        }
+      }
+      const requestedRaw = String(sort || "general").trim().toLowerCase();
+      const adaptiveSort = isAdaptiveSort(requestedRaw);
+      if (keywordList.length > 1 && dedup !== false && hasStorage) {
+        const rotated = rotateKeywordsForRun(keywordList, { rotationState });
+        if (Array.isArray(rotated?.keywords) && rotated.keywords.length) keywordList = rotated.keywords;
+        if (rotated?.setKey) {
+          rotationState.setOffsets = { ...(rotationState.setOffsets || {}), [rotated.setKey]: rotated.nextOffset };
         }
       }
       for (let i = 0; i < keywordList.length; i += 1) {
         const keyword = keywordList[i];
+        if (details.length >= noteLimit) break;
         if (openedPage) await ctx.sleep(rhythm.nextKeywordSwitchMs());
         openedPage = true;
+        const remainingNotes = Math.max(0, noteLimit - details.length);
+        const remainingKeywords = Math.max(1, keywordList.length - i);
+        const keywordQuota = keywordList.length > 1 ? Math.ceil(remainingNotes / remainingKeywords) : remainingNotes;
+        const keywordTarget = Math.min(noteLimit, details.length + keywordQuota);
         emit("search", `搜索关键词「${keyword}」`, { current: i + 1, total: keywordList.length });
-        const expectedUrl = await openKeyword(keyword);
-        await browseFeed({ keyword, expectedUrl });
-        if (details.length >= noteLimit) break;
+        const primarySort = adaptiveSort
+          ? (pickNextKeywordSort(keyword, { requestedSort: requestedRaw, rotationState, triedSorts: [] }) || "general")
+          : (requestedRaw || "general");
+        const triedSorts = [];
+        lastVisibleNoteIds = null;
+        const runSortedPass = async (sortMode, initial) => {
+          if (!sortMode || triedSorts.includes(sortMode)) return 0;
+          const expectedUrl = initial
+            ? await openKeyword(keyword, sortMode)
+            : await switchKeywordSort(keyword, sortMode);
+          if (!expectedUrl) return 0;
+          triedSorts.push(sortMode);
+          sortsTriedSet.add(sortMode);
+          lastUsedSort = sortMode;
+          passOpens = 0;
+          await browseFeed({ keyword, expectedUrl, sortMode, target: keywordTarget });
+          return passOpens;
+        };
+        const openedCount = await runSortedPass(primarySort, true);
+        if (
+          adaptiveSort
+          && details.length < keywordTarget
+          && triedSorts.length < 2
+          && (skippedPreviouslyCollectedSet.size > 0 || openedCount === 0)
+        ) {
+          const fallbackSort = pickNextKeywordSort(keyword, {
+            requestedSort: requestedRaw,
+            rotationState,
+            triedSorts: [primarySort],
+          });
+          if (fallbackSort) await runSortedPass(fallbackSort, false);
+        }
+        if (triedSorts.length) {
+          const previousRuns = Number(rotationState.keywords?.[keyword]?.runs) || 0;
+          rotationState.keywords[keyword] = {
+            lastSort: triedSorts[0],
+            at: Date.now(),
+            runs: previousRuns + 1,
+          };
+        }
       }
       report.keywords = keywordList;
       await finalize({}, { runAi: true });
@@ -1024,6 +1387,7 @@ export async function runXhsLeadDiscovery({
         return report;
       }
       if (error && typeof error === "object" && (error.name === "AbortError" || signal?.aborted)) {
+        if (!finalized && ledgerWrites.length) await persistLedger();
         if (!error.partialReport) {
           error.partialReport = finalized
             ? report

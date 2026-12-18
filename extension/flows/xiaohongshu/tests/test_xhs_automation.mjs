@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { XHS_COLLECT_INBOX_ACTION, normalizeXhsCollectJob, runXhsCollectAutomation } from "../automation.js";
+import { saveXhsBotSettings } from "../bot-settings.js";
+import { runXhsRemoteTask } from "../remote-task.js";
 import { XHS_CRM_PREFS_KEY, ensureCrmHostPermission } from "../crm-upload.js";
 import { XHS_EXPLORE_URL, XHS_ORIGIN } from "../routes.js";
 import { XHS_MARKETING_GOAL_KEY } from "../runtime.js";
@@ -66,6 +68,8 @@ await test("builds an allowlisted telemetry payload with bounded tags and CRM di
       useModel: true,
       scannedNotes: 5,
       qualifiedNotes: 2,
+      skippedPreviouslyCollected: 0,
+      backendDedupSynced: false,
       leadsCount: 1,
       warningCount: 1,
       riskSignal: null,
@@ -171,6 +175,8 @@ await test("normalizes request overrides and excludes outreach parameters", () =
     autoUploadCrm: true,
     crmBaseUrl: "https://crm.example.test/team",
     sort: "hot",
+    dedup: true,
+    excludeNoteIds: [],
     pacing: "relaxed",
     useModel: false,
     criteria: {
@@ -297,7 +303,7 @@ await test("forwards collection and CRM options and returns a compact receipt", 
     autoUploadCrm: true,
     scannedNotes: 4,
     qualifiedNotes: 2,
-    summary: { leads: 1 },
+    summary: { leads: 1, skippedPreviouslyCollected: 0 },
     crmUpload: { ok: true, imported: 1 },
     riskSignal: null,
     warnings: [],
@@ -489,7 +495,7 @@ await test("preserves the discovery halt, risk signal, and warnings in the recei
   assert.equal(receipt.ok, false);
   assert.deepEqual(receipt.riskSignal, riskSignal);
   assert.deepEqual(receipt.warnings, warnings);
-  assert.deepEqual(receipt.summary, { halted: true });
+  assert.deepEqual(receipt.summary, { halted: true, skippedPreviouslyCollected: 0 });
   assert.equal(receipt.error, warnings[0]);
   assert.equal(receipt.scannedNotes, 0);
   assert.equal(receipt.qualifiedNotes, 0);
@@ -719,6 +725,334 @@ await test("uses the connected gateway default model when settings have no text 
   assert.ok(calls.some(call => !call.screening));
   assert.ok(calls.every(call => call.url === endpoint && call.model === "auto" && call.industry === "6"));
   assert.equal(Object.hasOwn(receipt, "settings"), false);
+});
+
+await test("accepts auto sort, dedup toggle, and sanitized excludeNoteIds", () => {
+  const job = normalizeXhsCollectJob({
+    sort: "auto",
+    dedup: "false",
+    excludeNoteIds: [
+      "abcd1234",
+      "https://www.xiaohongshu.com/explore/efgh5678?xsec_token=SECRET",
+      "no",
+      "abcd1234",
+      { noteId: "ijkl9012", title: "私密标题" },
+    ],
+  });
+  assert.equal(job.sort, "auto");
+  assert.equal(job.dedup, false);
+  assert.deepEqual(job.excludeNoteIds, ["abcd1234", "efgh5678", "ijkl9012"]);
+  assert.equal(normalizeXhsCollectJob({}).sort, "general");
+  assert.equal(normalizeXhsCollectJob({}).dedup, true);
+  assert.deepEqual(normalizeXhsCollectJob({}).excludeNoteIds, []);
+  assert.equal(normalizeXhsCollectJob({ sort: "latest", dedup: true }).dedup, true);
+  assert.equal(normalizeXhsCollectJob({ sort: "unsupported" }).sort, "general");
+});
+
+await test("Bot task forwards dedup inputs and returns zero-PII dedup metrics", async () => {
+  const flowReleaseStatus = { baseUrl: "https://gw.example/node", identity: { tenantId: "42" } };
+  const seen = [];
+  const secretNote = "abcd1234";
+  const secretTitle = "私密标题SECRET";
+  const secretUrl = "https://www.xiaohongshu.com/explore/abcd1234?xsec_token=SECRETTOKEN";
+  const receipt = await runXhsRemoteTask({
+    keywords: ["防晒"],
+    useModel: false,
+    excludeNoteIds: [
+      secretNote,
+      "bad",
+      secretUrl,
+      secretNote,
+      { noteId: "efgh5678", url: secretUrl, title: secretTitle },
+    ],
+  }, {
+    flowReleaseStatus,
+    permissions: { async contains() { return true; } },
+    tabs: { async get() { throw new Error("no tab"); }, async remove() {} },
+    async discoverLeads(request) {
+      seen.push(request);
+      return {
+        ok: true,
+        collectedAt: "2026-12-18T00:00:00.000Z",
+        keywords: ["防晒"],
+        scannedNotes: 4,
+        qualifiedNotes: 1,
+        summary: {
+          skippedPreviouslyCollected: 3,
+          backendDedupSynced: true,
+          sortsTried: ["general", "latest", "hot"],
+          totalLeads: 1,
+          detailedNotes: 0,
+          highIntent: 0,
+          mediumIntent: 0,
+          noteIds: [secretNote],
+          title: secretTitle,
+          url: secretUrl,
+        },
+        leads: [{ nickname: "不应泄露昵称", profileUrl: secretUrl, noteId: secretNote }],
+        notes: [{ noteId: secretNote, title: secretTitle, url: secretUrl }],
+      };
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].sort, "auto");
+  assert.equal(seen[0].dedup, true);
+  assert.equal(seen[0].background, true);
+  assert.equal(seen[0].flowReleaseStatus, flowReleaseStatus);
+  assert.deepEqual(seen[0].excludeNoteIds, ["abcd1234", "efgh5678"]);
+  assert.equal(receipt.skippedPreviouslyCollected, 3);
+  assert.equal(receipt.backendDedupSynced, true);
+  assert.equal(receipt.sortsTriedCount, 3);
+  assert.equal(Object.hasOwn(receipt, "sortsTried"), false);
+  assert.equal(Object.hasOwn(receipt, "excludeNoteIds"), false);
+  assert.equal(Object.hasOwn(receipt, "noteIds"), false);
+  const serialized = JSON.stringify(receipt);
+  for (const privateValue of [secretNote, "efgh5678", secretTitle, "SECRETTOKEN", "不应泄露昵称", secretUrl, "general", "latest"]) {
+    assert.equal(serialized.includes(privateValue), false, `Bot receipt must omit ${privateValue}`);
+  }
+  const optedOut = [];
+  await runXhsRemoteTask({
+    keywords: ["防晒"],
+    useModel: false,
+    sort: "hot",
+    dedup: false,
+  }, {
+    flowReleaseStatus,
+    permissions: { async contains() { return true; } },
+    tabs: { async get() { throw new Error("no tab"); }, async remove() {} },
+    async discoverLeads(request) {
+      optedOut.push(request);
+      return { ok: true, collectedAt: "2026-12-18T00:00:00.000Z", summary: { sortsTried: "general" } };
+    },
+  });
+  assert.equal(optedOut[0].sort, "hot");
+  assert.equal(optedOut[0].dedup, false);
+  assert.deepEqual(optedOut[0].excludeNoteIds, []);
+
+  const telemetry = buildXhsRunReportEvent({
+    result: {
+      summary: {
+        skippedPreviouslyCollected: 4,
+        backendDedupSynced: true,
+        noteId: secretNote,
+        title: secretTitle,
+        url: secretUrl,
+      },
+    },
+  });
+  assert.equal(telemetry.detail.skippedPreviouslyCollected, 4);
+  assert.equal(telemetry.detail.backendDedupSynced, true);
+  const telemetryText = JSON.stringify(telemetry.detail);
+  assert.equal(telemetryText.includes(secretNote), false);
+  assert.equal(telemetryText.includes(secretTitle), false);
+  assert.equal(telemetryText.includes("SECRETTOKEN"), false);
+});
+
+const botStatus = {
+  baseUrl: "https://test.example/node",
+  deviceId: "desktop",
+  enabled: true,
+  industryCode: "6",
+  identity: { tenantId: "org", userId: "9001", identify: "1", edition: "0-6" },
+};
+const botGoal = "找防晒购买意向";
+
+function botTabs() {
+  return { async get() { throw new Error("no tab"); }, async remove() {} };
+}
+
+await test("collect automation forwards the dedup write gate and keeps inbox runs read-only", async () => {
+  const dedupScopeStatus = { enabled: true, readOnlyRelay: false, identity: { userId: "9001" } };
+  const confirmBackendDedupWrite = async () => true;
+  let forwarded;
+  await runXhsCollectAutomation({
+    keywords: ["防晒"],
+    marketingGoal: botGoal,
+    categoryTags: [],
+    autoTagKeywords: false,
+    autoUploadCrm: false,
+    useModel: false,
+  }, {
+    settings: {},
+    storage: { async get() { return {}; } },
+    dedupScopeStatus,
+    syncBackendDedup: false,
+    allowBackendDedupWrite: true,
+    confirmBackendDedupWrite,
+    async getTab() { return undefined; },
+    async discoverLeads(options) {
+      forwarded = options;
+      return { ok: true };
+    },
+  });
+  assert.equal(forwarded.dedupScopeStatus, dedupScopeStatus);
+  assert.equal(forwarded.syncBackendDedup, false);
+  assert.equal(forwarded.allowBackendDedupWrite, true);
+  assert.equal(forwarded.confirmBackendDedupWrite, confirmBackendDedupWrite);
+
+  let inbox;
+  await runXhsCollectAutomation({
+    keywords: ["防晒"],
+    marketingGoal: botGoal,
+    categoryTags: [],
+    autoTagKeywords: false,
+    autoUploadCrm: false,
+    useModel: false,
+  }, {
+    settings: {},
+    storage: { async get() { return {}; } },
+    async getTab() { return undefined; },
+    async discoverLeads(options) {
+      inbox = options;
+      return { ok: true };
+    },
+  });
+  assert.equal(inbox.allowBackendDedupWrite, false);
+  assert.equal(inbox.confirmBackendDedupWrite, null);
+  assert.equal(inbox.dedupScopeStatus, null);
+});
+
+await test("read-only Bot task never confirms or writes Tier 2 CRM note ids", async () => {
+  const storage = new Map();
+  await saveXhsBotSettings(botStatus, {
+    marketingGoal: botGoal,
+    keywords: ["防晒"],
+    useModel: true,
+    autoUploadCrm: false,
+    autoUploadTier: "high",
+  }, storage);
+  let confirmCalls = 0;
+  const crmPosts = [];
+  const seen = [];
+  const receipt = await runXhsRemoteTask({
+    keywords: ["防晒"],
+    useModel: true,
+    autoUploadCrm: false,
+  }, {
+    flowReleaseStatus: botStatus,
+    storage,
+    confirmCrmWrite: async () => {
+      confirmCalls += 1;
+      return true;
+    },
+    permissions: { async contains() { return true; } },
+    tabs: botTabs(),
+    async fetchImpl(url) {
+      const text = String(url);
+      if (text.includes("/api/crm/xhs/collected-notes/record")) crmPosts.push(text);
+      throw new Error(`unexpected fetch ${text}`);
+    },
+    async discoverLeads(request) {
+      seen.push(request);
+      if (typeof request.confirmBackendDedupWrite === "function") await request.confirmBackendDedupWrite();
+      if (typeof request.crm?.uploadFn === "function" && request.allowBackendDedupWrite === true) {
+        await request.crm.uploadFn({});
+      }
+      return { ok: true, collectedAt: "2026-12-18T00:00:00.000Z", summary: {} };
+    },
+  });
+  assert.equal(receipt.ok, undefined);
+  assert.equal(receipt.autoUploadCrm, false);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].allowBackendDedupWrite, false);
+  assert.equal(seen[0].confirmBackendDedupWrite, null);
+  assert.equal(seen[0].dedupScopeStatus, null);
+  assert.equal(confirmCalls, 0);
+  assert.equal(crmPosts.length, 0);
+});
+
+await test("authorized Bot re-checks saved CRM settings before a Tier 2 dedup write", async () => {
+  const storage = new Map();
+  const saved = {
+    marketingGoal: botGoal,
+    keywords: ["防晒"],
+    useModel: true,
+    autoUploadCrm: true,
+    autoUploadTier: "high",
+  };
+  await saveXhsBotSettings(botStatus, saved, storage);
+  let confirmCalls = 0;
+  let confirmResult = true;
+  const crmPosts = [];
+  const seen = [];
+  await runXhsRemoteTask({ keywords: ["防晒"], useModel: true }, {
+    flowReleaseStatus: botStatus,
+    storage,
+    confirmCrmWrite: async () => {
+      confirmCalls += 1;
+      return confirmResult;
+    },
+    permissions: { async contains() { return true; } },
+    tabs: botTabs(),
+    async fetchImpl(url) {
+      const text = String(url);
+      if (text.includes("/api/crm/xhs/collected-notes/record")) {
+        crmPosts.push(text);
+        return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      throw new Error(`unexpected fetch ${text}`);
+    },
+    async discoverLeads(request) {
+      seen.push(request);
+      return { ok: true, collectedAt: "2026-12-18T00:00:00.000Z", summary: {} };
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].allowBackendDedupWrite, true);
+  assert.equal(typeof seen[0].confirmBackendDedupWrite, "function");
+  assert.equal(confirmCalls, 0);
+  assert.equal(await seen[0].confirmBackendDedupWrite(), true);
+  assert.equal(confirmCalls, 1);
+
+  confirmResult = false;
+  assert.equal(await seen[0].confirmBackendDedupWrite(), false);
+  assert.equal(confirmCalls, 2);
+
+  confirmResult = true;
+  await saveXhsBotSettings(botStatus, { ...saved, autoUploadCrm: false }, storage);
+  assert.equal(await seen[0].confirmBackendDedupWrite(), false);
+  await saveXhsBotSettings(botStatus, { ...saved, marketingGoal: "另一个目标" }, storage);
+  assert.equal(await seen[0].confirmBackendDedupWrite(), false);
+  await saveXhsBotSettings(botStatus, { ...saved, autoUploadTier: "high_medium" }, storage);
+  assert.equal(await seen[0].confirmBackendDedupWrite(), false);
+  await saveXhsBotSettings(botStatus, saved, storage);
+  assert.equal(await seen[0].confirmBackendDedupWrite(), true);
+  assert.equal(crmPosts.length, 0);
+});
+
+await test("read-only relay Bot isolates dedup scope without backend CRM sync", async () => {
+  const identity = { tenantId: "tenant-a", userId: "user-a", identify: "0", edition: "0" };
+  const dedupScopeStatus = {
+    enabled: true,
+    baseUrl: "https://gateway.example",
+    deviceId: "pl-device",
+    accountSlot: "slot-a",
+    industryCode: "88",
+    identity,
+    readOnlyRelay: true,
+  };
+  let confirmCalls = 0;
+  const seen = [];
+  await runXhsRemoteTask({ keywords: ["防晒"], useModel: false }, {
+    dedupScopeStatus,
+    confirmCrmWrite: async () => {
+      confirmCalls += 1;
+      return true;
+    },
+    permissions: { async contains() { return true; } },
+    tabs: botTabs(),
+    async discoverLeads(request) {
+      seen.push(request);
+      return { ok: true, collectedAt: "2026-12-18T00:00:00.000Z", summary: {} };
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].dedupScopeStatus, dedupScopeStatus);
+  assert.equal(seen[0].syncBackendDedup, false);
+  assert.equal(seen[0].allowBackendDedupWrite, false);
+  assert.equal(seen[0].confirmBackendDedupWrite, null);
+  assert.equal(seen[0].flowReleaseStatus, null);
+  assert.equal(confirmCalls, 0);
 });
 
 console.log(`${passed} XHS automation tests passed`);

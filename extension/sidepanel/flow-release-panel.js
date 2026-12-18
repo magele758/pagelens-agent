@@ -152,6 +152,15 @@ const RELAY_ERROR_MESSAGES = {
 const RELAY_PAIR_CODE_RE = /^[A-Za-z0-9_-]{8}$/;
 const RELAY_PAIR_TICKET_RE = /^[A-Za-z0-9_-]{43}$/;
 const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
+const QUICK_CONNECT_IDLE = "点击即可直接连接网关并接收 Bot 任务，无需执行命令行或填写配对码。";
+const QUICK_CONNECT_OK = "已一键连接，可直接接收 Bot 任务（无需安装命令行或配对码）。";
+const QUICK_CONNECT_RELAY = "已通过本机中继连接，可直接接收 Bot 任务。";
+const QUICK_CONNECT_NEED_URL = "请先在下方填写公司网关地址后再点「一键连接」。";
+const QUICK_CONNECT_LOGIN = "尚未登录公司工作台，已为你打开登录页；登录完成后回来再点一次「一键连接」即可，无需命令行或配对码。";
+const QUICK_CONNECT_BUSY = "连接中…";
+const QUICK_CONNECT_PENDING = "连接配置已保存，正在等待轮询确认登录状态…";
+const QUICK_CONNECT_ACTION = "一键连接并开启 Bot 接单";
+const QUICK_CONNECT_RECHECK = "重新检查连接";
 
 function clampText(raw, maxLen = 160) {
   const value = String(raw || "").trim();
@@ -397,6 +406,92 @@ function formatDaemonCleanupMessage(cleanup) {
   return "本机中继设备已登记待注销队列，将在守护进程下次启动时自动清理。";
 }
 
+function pollErrorText(value) {
+  if (value == null) return "";
+  if (typeof value === "string" || typeof value === "number") return String(value);
+  if (typeof value === "object") {
+    return [value.message, value.error, value.code, value.status, value.httpStatus]
+      .filter(part => part != null && part !== "")
+      .join(" ");
+  }
+  return "";
+}
+
+function isPollAuthFailure(result, allowNested = true) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const status = Number(result.status ?? result.httpStatus);
+  if (status === 401 || status === 403) return true;
+  const code = String(result.code || result.errorCode || "");
+  if (code === "auth_required") return true;
+  if (String(result.state || "") === "auth_required") return true;
+  if (result.lastError && typeof result.lastError === "object") {
+    const nestedStatus = Number(result.lastError.status ?? result.lastError.httpStatus);
+    if (nestedStatus === 401 || nestedStatus === 403) return true;
+    if (String(result.lastError.code || "") === "auth_required") return true;
+  }
+  const blob = [result.lastError, result.error, result.message].map(pollErrorText).join(" ");
+  if (/登录|401|auth/i.test(blob)) return true;
+  if (!allowNested) return false;
+  return isPollAuthFailure(result.pollerSnapshot, false) || isPollAuthFailure(result.lastPollerStatus, false);
+}
+
+function isPollRevoked(result) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  if (result.revoked === true || result.revokedState?.revoked === true || result.state === "revoked") return true;
+  const status = Number(result.status ?? result.httpStatus);
+  const code = String(result.code || result.errorCode || "");
+  const blob = [code, result.error, result.lastError, result.message].map(pollErrorText).join(" ");
+  if (code === "device_revoked" || /device_revoked/i.test(blob)) return true;
+  return status === 410 && /device_revoked/i.test(blob);
+}
+
+function isGeneralPollFailure(result, previous) {
+  if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  if (result.ok === false) return true;
+  const state = String(result.state || "");
+  if (state === "error") return true;
+  if ((state === "error" || state === "backoff") && isPollAuthFailure(result)) return true;
+  const errorText = pollErrorText(result.lastError);
+  if (!errorText) return false;
+  const previousSuccess = Number(previous?.lastSuccessAt) || 0;
+  const nextSuccess = Number(result.lastSuccessAt) || 0;
+  return nextSuccess <= previousSuccess;
+}
+
+function isRelayReadyForTasks(snapshot) {
+  return snapshot?.connected === true
+    && snapshot?.enabled !== false
+    && snapshot?.state === "connected"
+    && snapshot?.mode !== "waiting";
+}
+
+function pollerBlocksQuickConnect(poller) {
+  if (!poller || typeof poller !== "object") return false;
+  if (isPollAuthFailure(poller) || isPollRevoked(poller)) return true;
+  const state = String(poller.state || "");
+  return state === "error" || state === "backoff";
+}
+
+function pollHasSettledSuccess(result, poller) {
+  if (isPollAuthFailure(result) || isPollAuthFailure(poller)) return false;
+  if (isPollRevoked(result) || isPollRevoked(poller)) return false;
+  if (pollErrorText(poller?.lastError).trim() || pollErrorText(result?.lastError).trim()) return false;
+  if (Number(poller?.lastSuccessAt) > 0 || Number(result?.lastSuccessAt) > 0) return true;
+  if (!result || result.ok !== true || result.skipped === true) return false;
+  if (String(result.code || "")) return false;
+  if (isGeneralPollFailure(result)) return false;
+  return true;
+}
+
+function pollOverlapPlaceholder(result) {
+  return result?.skipped === true || result?.busy === true;
+}
+
+function normalizePollResult(raw) {
+  const unwrapped = unwrapRuntimeMessage(raw);
+  return unwrapped && typeof unwrapped === "object" ? unwrapped : null;
+}
+
 function formatRemoveDeviceMessage(result) {
   const outcome = removalOutcome(result);
   const daemonNotice = formatDaemonCleanupMessage(result?.daemonCleanup);
@@ -499,6 +594,10 @@ export function bindFlowReleasePanel(root, {
   const installGuideSummary = installGuide?.querySelector("summary");
   const installCmdNode = root.querySelector("[data-flow-relay=install-cmd]");
   const copyInstallCmdButton = root.querySelector("#btn-flow-relay-copy-install-cmd");
+  const relayDrawer = root.querySelector("#flow-release-relay-drawer");
+  const quickConnect = root.querySelector("[data-flow-release=quick-connect]");
+  const quickConnectButton = root.querySelector("#btn-flow-release-quick-connect");
+  const quickStatus = root.querySelector("[data-flow-release=quick-status]");
 
   let busy = false;
   let knownVersion = "";
@@ -511,6 +610,7 @@ export function bindFlowReleasePanel(root, {
   let fallbackAccountSlot = "";
   let lastRelaySnapshot = null;
   let relayStatusSeq = 0;
+  let relaySnapshotSeq = 0;
   let activePairCode = "";
   let pairCodeExpiresAt = 0;
   let pairCodeTimer = null;
@@ -526,7 +626,13 @@ export function bindFlowReleasePanel(root, {
   let destroyed = false;
   let lastConfig = null;
   let lastPollerStatus = null;
+  let pollerChecked = false;
   let storedRevokedState = null;
+  let quickConnectInFlight = false;
+  let quickStatusLocked = false;
+  let quickConnectAwaitingConfirmation = false;
+  let quickConnectViaRelay = false;
+  let quickConnectPendingBaseline = 0;
 
   function activeRevokedState(current) {
     return asRevokedState(current?.revokedState) || asRevokedState(storedRevokedState);
@@ -777,6 +883,19 @@ export function bindFlowReleasePanel(root, {
 
   function syncInstallGuide(snapshot) {
     if (!installGuide) return;
+    const relayEnabled = snapshot?.enabled === true;
+    const drawerClosed = Boolean(relayDrawer) && relayDrawer.open !== true;
+    // A closed drawer with relay off must not surface the CLI install guide.
+    if (!relayEnabled && drawerClosed) {
+      installGuideAutoKey = "";
+      installGuideUserCollapsed = false;
+      if (installGuide.open) {
+        installGuideSyncing = true;
+        installGuide.open = false;
+        installGuideSyncing = false;
+      }
+      return;
+    }
     if (!snapshot || snapshot.connected === true || snapshot.enabled === false) {
       installGuideAutoKey = "";
       installGuideUserCollapsed = false;
@@ -1008,11 +1127,30 @@ export function bindFlowReleasePanel(root, {
     }
   }
 
+  function clearStaleQuickConnectRelayStatus() {
+    if (quickConnectInFlight || quickStatusLocked || quickConnectViaRelay) return;
+    if (status?.textContent !== QUICK_CONNECT_RELAY) return;
+    const quickText = String(quickStatus?.textContent || "");
+    const replacement = quickText && quickText !== QUICK_CONNECT_RELAY ? quickText : QUICK_CONNECT_IDLE;
+    setStatus(replacement, quickStatus?.dataset.tone || "");
+  }
+
+  function dropQuickConnectRelayIfUnready(snapshot) {
+    const relayReady = Boolean(snapshot && isRelayReadyForTasks(snapshot));
+    if (!relayReady) quickConnectViaRelay = false;
+    if (quickConnectInFlight) return;
+    applyQuickConnectChrome(lastConfig);
+    if (!relayReady) clearStaleQuickConnectRelayStatus();
+  }
+
   function renderRelayStatus(rawSnapshot, { seq = null } = {}) {
     if (seq !== null && seq !== relayStatusSeq) return;
     const snapshot = sanitizeRelaySnapshot(rawSnapshot);
     if (!snapshot) {
-      if (lastRelaySnapshot) return;
+      if (lastRelaySnapshot) {
+        dropQuickConnectRelayIfUnready(null);
+        return;
+      }
       applyRelayBadgeTone("disabled");
       text(relayStateBadge, "未启用");
       text(relayMetaLine, "当前角色：直连模式 · 上行模式：直连 · 已聚合浏览器：0");
@@ -1025,6 +1163,7 @@ export function bindFlowReleasePanel(root, {
       if (relayLeaderPanel) relayLeaderPanel.hidden = true;
       if (relayFollowerPanel) relayFollowerPanel.hidden = false;
       syncRelayChrome(null);
+      dropQuickConnectRelayIfUnready(null);
       return;
     }
     if (lastRelaySnapshot?.state === "revoked" && snapshot.state !== "revoked" && activeRevokedState(lastConfig)) {
@@ -1035,6 +1174,7 @@ export function bindFlowReleasePanel(root, {
     }
 
     lastRelaySnapshot = snapshot;
+    relaySnapshotSeq += 1;
     const stateLabel = formatRelayStateLabel(snapshot.state);
     const roleLabel = formatRelayRoleLabel(snapshot);
     const upstreamLabel = formatRelayUpstreamModeLabel(snapshot);
@@ -1066,6 +1206,7 @@ export function bindFlowReleasePanel(root, {
     }
     if (relayFollowerPanel) relayFollowerPanel.hidden = snapshot.connected === true;
     syncRelayChrome(snapshot);
+    dropQuickConnectRelayIfUnready(snapshot);
   }
 
   async function sendRelayMessage(message) {
@@ -1111,6 +1252,7 @@ export function bindFlowReleasePanel(root, {
     setStatus(catalogMessage(result, knownVersion, { unlocked }), alert ? "alert" : "");
     if (opsLink && result?.code === "auth_required") opsLink.hidden = !opsLink.getAttribute("href");
     renderUpdateBox(result?.shellUpdate, result?.shellVersion || knownVersion);
+    syncQuickConnectFromCatalog(result);
   }
 
   function showIndustryOptions(selected) {
@@ -1188,29 +1330,48 @@ export function bindFlowReleasePanel(root, {
     }
   }
 
-  async function sendFlowTask(type) {
+  async function sendFlowTask(type, extra) {
+    const message = extra && typeof extra === "object" ? { type, ...extra } : { type };
     try {
-      if (type === "pl.flowTasks.pollNow" && typeof flowTasks?.pollNow === "function") return await flowTasks.pollNow();
+      // app.js 的 flowTasks.pollNow 不转发参数；带 waitForInFlight 时必须把完整消息交给 runtime。
+      const passThroughPoll = type === "pl.flowTasks.pollNow"
+        && typeof flowTasks?.pollNow === "function"
+        && !(extra && typeof extra === "object");
+      if (passThroughPoll) return await flowTasks.pollNow();
       if (type === "pl.flowTasks.status" && typeof flowTasks?.status === "function") return await flowTasks.status();
       const send = getChrome()?.runtime?.sendMessage;
-      if (typeof send !== "function") return null;
-      return await send({ type });
-    } catch {
-      return null;
+      if (typeof send !== "function") {
+        return { ok: false, code: "runtime_unavailable", error: "无法联系扩展后台任务通道，请重新加载扩展后再试。" };
+      }
+      return await send(message);
+    } catch (error) {
+      return {
+        ok: false,
+        code: "runtime_error",
+        error: clampText(error?.message || String(error || ""), 160) || "无法联系扩展后台任务通道，请重新加载扩展后再试。",
+      };
     }
   }
 
   async function refreshPoller() {
     const raw = await sendFlowTask("pl.flowTasks.status");
+    pollerChecked = true;
     const parsed = unwrapRuntimeMessage(raw);
-    if (parsed && typeof parsed === "object") lastPollerStatus = parsed;
+    if (parsed && typeof parsed === "object" && parsed.ok !== false && parsed.state) {
+      lastPollerStatus = parsed;
+    } else if (raw?.ok === false || raw == null) {
+      const errCode = clampText(raw?.code || raw?.error || "", 120) || "runtime_error";
+      lastPollerStatus = { state: "error", code: errCode, lastError: errCode };
+    }
     if (isDeviceRevoked(lastConfig, lastPollerStatus)) {
       text(pollerLine, REVOKED_POLLER_TEXT);
       applyDeviceLifecycle(lastConfig);
+      if (!quickConnectInFlight) applyQuickConnectChrome(lastConfig);
       return;
     }
     text(pollerLine, formatPollerStatus(raw));
     applyDeviceLifecycle(lastConfig);
+    if (!quickConnectInFlight) applyQuickConnectChrome(lastConfig);
   }
 
   function renderConnection(current) {
@@ -1246,6 +1407,7 @@ export function bindFlowReleasePanel(root, {
       }
     }
     applyDeviceLifecycle(current);
+    applyQuickConnectChrome(current);
   }
 
   async function showStatus({ keepStatus = false } = {}) {
@@ -1301,6 +1463,7 @@ export function bindFlowReleasePanel(root, {
       if (parsed && typeof parsed === "object") lastPollerStatus = parsed;
       text(pollerLine, isDeviceRevoked(lastConfig, lastPollerStatus) ? REVOKED_POLLER_TEXT : formatPollerStatus(next));
       applyDeviceLifecycle(lastConfig);
+      if (!quickConnectInFlight) applyQuickConnectChrome(lastConfig);
     }
     if (changes && Object.hasOwn(changes, FLOW_RELEASE_STORAGE_KEYS.revokedState)) {
       storedRevokedState = asRevokedState(changes[FLOW_RELEASE_STORAGE_KEYS.revokedState]?.newValue);
@@ -1351,6 +1514,7 @@ export function bindFlowReleasePanel(root, {
   relayEnabledInput?.addEventListener("change", async () => {
     if (relayEnabledInput.disabled) return;
     const nextEnabled = relayEnabledInput.checked === true;
+    if (nextEnabled && relayDrawer) relayDrawer.open = true;
     relayToggleInFlight = true;
     relayEnabledInput.disabled = true;
     setRelayFeedback(nextEnabled ? "正在启用本机多浏览器中继…" : "正在关闭本机多浏览器中继…");
@@ -1644,6 +1808,517 @@ export function bindFlowReleasePanel(root, {
     );
   });
 
+  function isDirectPollingReady(current = lastConfig) {
+    if (!current?.enabled) return false;
+    if (current.revoked === true || current.revokedState?.revoked === true) return false;
+    if (isDeviceRevoked(current)) return false;
+    if (!pollerChecked && !lastPollerStatus) return false;
+    if (pollerBlocksQuickConnect(lastPollerStatus)) return false;
+    if (current.taskPollingEnabled === true) return true;
+    return isRelayReadyForTasks(lastRelaySnapshot);
+  }
+
+  function deviceNeedsRecovery(current = lastConfig) {
+    if (current?.revoked === true) return true;
+    if (current?.revokedState?.revoked === true) return true;
+    return isDeviceRevoked(current);
+  }
+
+  function isLoginFailure(result) {
+    if (!result || typeof result !== "object" || result.ok === true) return false;
+    const code = String(result.code || "");
+    const status = Number(result.status ?? result.httpStatus);
+    const message = String(result.message || result.error || "");
+    if (code === "auth_required" || status === 401) return true;
+    return /未登录|尚未登录|请先登录|请登录|需要登录|login/i.test(message);
+  }
+
+  function quickConnectBaseUrl() {
+    const saved = String(lastConfig?.baseUrl || "").trim();
+    if (saved) return saved;
+    return String(baseInput?.value || "").trim();
+  }
+
+  function revealOpsLink(baseUrl) {
+    const opsUrl = String(lastConfig?.opsUrl || "").trim()
+      || draftOpsUrl(baseUrl)
+      || draftOpsUrl(lastConfig?.baseUrl)
+      || draftOpsUrl(baseInput?.value);
+    if (opsLink && opsUrl) {
+      opsLink.href = opsUrl;
+      opsLink.hidden = false;
+    }
+    return opsUrl;
+  }
+
+  function quickConnectSuccessText(node) {
+    return /已一键连接|已通过本机中继连接/.test(String(node?.textContent || ""));
+  }
+
+  function pollerAdvancedClean(poller, baseline) {
+    if (!poller || typeof poller !== "object") return false;
+    if (isPollAuthFailure(poller) || isPollRevoked(poller) || pollerBlocksQuickConnect(poller)) return false;
+    if (pollErrorText(poller.lastError).trim()) return false;
+    if (Number(poller.lastSuccessAt) > 0 && Number(poller.lastSuccessAt) !== baseline) return true;
+    const state = String(poller.state || "");
+    if (state !== "idle" && state !== "running" && state !== "relay_connected") return false;
+    return (Number(poller.lastPollAt) || 0) > baseline;
+  }
+
+  function reconcilePollerQuickConnect(poller = lastPollerStatus) {
+    if (isPollAuthFailure(poller)) {
+      const statusStale = quickConnectSuccessText(status);
+      const quickStale = quickConnectSuccessText(quickStatus) || quickStatus?.dataset.tone === "ok";
+      const connected = quickConnect?.dataset.connected === "true";
+      const waiting = quickConnectAwaitingConfirmation
+        || /正在等待轮询确认登录状态/.test(String(quickStatus?.textContent || ""))
+        || /正在等待轮询确认登录状态/.test(String(status?.textContent || ""));
+      if (statusStale || quickStale || connected || waiting) {
+        quickConnectAwaitingConfirmation = false;
+        presentQuickConnectAlert(QUICK_CONNECT_LOGIN);
+        void openLoginTab(revealOpsLink());
+        return;
+      }
+      revealOpsLink();
+      return;
+    }
+    if (quickConnectAwaitingConfirmation && pollerAdvancedClean(poller, quickConnectPendingBaseline)) {
+      quickConnectAwaitingConfirmation = false;
+      quickStatusLocked = false;
+    }
+  }
+
+  function applyQuickConnectChrome(current = lastConfig) {
+    if (!quickConnectInFlight) reconcilePollerQuickConnect(lastPollerStatus);
+    const relayHealthy = isRelayReadyForTasks(lastRelaySnapshot);
+    if (!relayHealthy) quickConnectViaRelay = false;
+    if (quickStatusLocked || quickConnectInFlight) {
+      if (quickConnect) {
+        if (quickConnectAwaitingConfirmation) quickConnect.dataset.connected = "false";
+        else delete quickConnect.dataset.connected;
+      }
+      if (quickConnectButton && !quickConnectInFlight && quickStatusLocked) text(quickConnectButton, QUICK_CONNECT_ACTION);
+      return;
+    }
+    const relayReady = quickConnectViaRelay
+      && relayHealthy
+      && !isPollAuthFailure(lastPollerStatus)
+      && !isPollRevoked(lastPollerStatus)
+      && String(lastPollerStatus?.state || "") !== "error";
+    const connected = relayReady || isDirectPollingReady(current);
+    if (quickConnect) {
+      if (connected) quickConnect.dataset.connected = "true";
+      else delete quickConnect.dataset.connected;
+    }
+    if (quickConnectButton && !quickConnectInFlight) {
+      text(quickConnectButton, connected ? QUICK_CONNECT_RECHECK : QUICK_CONNECT_ACTION);
+    }
+    if (!quickStatus) return;
+    if (!connected && quickStatus.dataset.tone === "alert") return;
+    text(quickStatus, connected ? (relayReady ? QUICK_CONNECT_RELAY : QUICK_CONNECT_OK) : QUICK_CONNECT_IDLE);
+    if (connected) quickStatus.dataset.tone = "ok";
+    else delete quickStatus.dataset.tone;
+    if (!relayReady) clearStaleQuickConnectRelayStatus();
+  }
+
+  function syncQuickConnectFromCatalog(result) {
+    if (quickConnectInFlight) return;
+    if (result?.code === "auth_required" || result?.code === "permission_required") {
+      if (quickStatus?.dataset.tone === "alert") return;
+      quickStatusLocked = true;
+      if (quickConnect) delete quickConnect.dataset.connected;
+      if (quickConnectButton) text(quickConnectButton, QUICK_CONNECT_ACTION);
+      if (quickStatus) {
+        text(quickStatus, QUICK_CONNECT_IDLE);
+        delete quickStatus.dataset.tone;
+      }
+      return;
+    }
+    if (result && result.ok !== false && result.mode === "remote") {
+      quickStatusLocked = false;
+      void refreshPoller();
+    }
+    if (!quickStatusLocked) applyQuickConnectChrome(lastConfig);
+  }
+
+  function presentQuickConnectAlert(message) {
+    quickConnectAwaitingConfirmation = false;
+    quickConnectViaRelay = false;
+    quickStatusLocked = true;
+    setStatus(message, "alert");
+    if (quickStatus) {
+      text(quickStatus, message);
+      quickStatus.dataset.tone = "alert";
+    }
+    if (quickConnect) delete quickConnect.dataset.connected;
+    if (quickConnectButton && !quickConnectInFlight) text(quickConnectButton, QUICK_CONNECT_ACTION);
+  }
+
+  function presentMissingGateway() {
+    presentQuickConnectAlert(QUICK_CONNECT_NEED_URL);
+    if (!unlocked) return;
+    if (devForm) devForm.hidden = false;
+    if (!baseInput) return;
+    baseInput.hidden = false;
+    try { baseInput.focus(); } catch { /* focus is optional in fixtures */ }
+  }
+
+  async function openLoginTab(url) {
+    const target = String(url || "").trim();
+    if (!target) return;
+    const chromeApi = getChrome();
+    const createTab = chromeApi?.tabs?.create;
+    if (typeof createTab === "function") {
+      try {
+        await createTab.call(chromeApi.tabs, { url: target });
+      } catch { /* a missing or rejecting tab API must not break the click */ }
+      return;
+    }
+    const view = getView();
+    const opener = view?.open;
+    if (typeof opener !== "function") return;
+    const proto = Object.getPrototypeOf(view);
+    if (proto && opener === proto.open) return;
+    try {
+      opener.call(view, target, "_blank", "noopener,noreferrer");
+    } catch { /* tests without chrome.tabs must not throw */ }
+  }
+
+  function relayConfirmsQuickConnect(pollResult) {
+    if (isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus)) return false;
+    if (isPollRevoked(pollResult) || isPollRevoked(lastPollerStatus)) return false;
+    if (lastRelaySnapshot && !isRelayReadyForTasks(lastRelaySnapshot)) return false;
+    return pollResult?.mode === "relay"
+      || pollResult?.reason === "relay_connected"
+      || lastPollerStatus?.mode === "relay"
+      || isRelayReadyForTasks(lastRelaySnapshot);
+  }
+
+  function presentQuickConnectRelay() {
+    quickConnectAwaitingConfirmation = false;
+    quickConnectViaRelay = true;
+    quickStatusLocked = false;
+    setStatus(QUICK_CONNECT_RELAY, "ok");
+    if (quickStatus) {
+      text(quickStatus, QUICK_CONNECT_RELAY);
+      quickStatus.dataset.tone = "ok";
+    }
+    if (quickConnect) quickConnect.dataset.connected = "true";
+    if (quickConnectButton && !quickConnectInFlight) text(quickConnectButton, QUICK_CONNECT_RECHECK);
+  }
+
+  function presentQuickConnectPending() {
+    quickConnectPendingBaseline = Number(lastPollerStatus?.lastSuccessAt) || Number(lastPollerStatus?.lastPollAt) || 0;
+    quickConnectAwaitingConfirmation = true;
+    quickConnectViaRelay = false;
+    quickStatusLocked = true;
+    setStatus(QUICK_CONNECT_PENDING);
+    if (quickStatus) {
+      text(quickStatus, QUICK_CONNECT_PENDING);
+      delete quickStatus.dataset.tone;
+    }
+    if (quickConnect) quickConnect.dataset.connected = "false";
+    if (quickConnectButton && !quickConnectInFlight) text(quickConnectButton, QUICK_CONNECT_ACTION);
+  }
+
+  async function presentLoginRequired(baseUrl) {
+    presentQuickConnectAlert(QUICK_CONNECT_LOGIN);
+    const opsUrl = revealOpsLink(baseUrl);
+    await openLoginTab(opsUrl);
+  }
+
+  async function loadIndustriesBestEffort() {
+    if (typeof flowRelease.listIndustries !== "function" || !industrySelect) return;
+    try {
+      const rows = await flowRelease.listIndustries();
+      if (destroyed) return;
+      const choices = new Map();
+      for (const item of Array.isArray(rows) ? rows : []) {
+        const code = String(item?.code ?? "").trim();
+        if (code) choices.set(code, String(item.label || code));
+      }
+      industryLabels = choices;
+      showIndustryOptions(industrySelect.value);
+    } catch { /* an unavailable industries endpoint must not fail quick connect */ }
+  }
+
+  async function readFreshRelaySnapshot() {
+    if (typeof relay?.getStatus === "function") {
+      try {
+        const direct = sanitizeRelaySnapshot(await relay.getStatus());
+        if (direct) return direct;
+      } catch { /* the runtime message channel is the fallback */ }
+    }
+    const viaAlias = sanitizeRelaySnapshot(await sendRelayMessage({ type: "pl.relay.getStatus" }));
+    if (viaAlias) return viaAlias;
+    return sanitizeRelaySnapshot(await sendRelayMessage({ type: "pl.relay.status" }));
+  }
+
+  function rememberPollResult(result, { relayHealthy = false, prior = null } = {}) {
+    if (!result || typeof result !== "object") return;
+    const auth = isPollAuthFailure(result);
+    const revoked = isPollRevoked(result);
+    if (relayHealthy && isGeneralPollFailure(result, prior) && !auth && !revoked) return;
+    if (result.ok === true && !auth && !revoked) {
+      if (result.skipped === true) return;
+      const nested = result.pollerSnapshot || result.lastPollerStatus;
+      if (nested && typeof nested === "object" && !pollerBlocksQuickConnect(nested)) {
+        lastPollerStatus = { ...nested };
+        return;
+      }
+      if (pollerBlocksQuickConnect(lastPollerStatus) && !pollerBlocksQuickConnect(result)) {
+        lastPollerStatus = {
+          ...(lastPollerStatus || {}),
+          state: "idle",
+          lastError: "",
+          code: "",
+          status: 0,
+          ok: true,
+        };
+      }
+      return;
+    }
+    const nested = result.pollerSnapshot || result.lastPollerStatus;
+    lastPollerStatus = {
+      ...(lastPollerStatus || {}),
+      ...(nested && typeof nested === "object" ? nested : {}),
+      ...(result.state ? { state: result.state } : {}),
+      ...(result.code ? { code: result.code } : {}),
+      ...(result.status != null ? { status: result.status } : {}),
+      ...(result.httpStatus != null ? { httpStatus: result.httpStatus } : {}),
+      ...(result.lastError != null ? { lastError: result.lastError } : {}),
+      ...(result.error != null ? { error: result.error } : {}),
+      ...(result.revoked != null ? { revoked: result.revoked } : {}),
+      ok: result.ok,
+    };
+  }
+
+  async function retireBrokenLocalRelay() {
+    const seq = ++relayStatusSeq;
+    const snapBefore = relaySnapshotSeq;
+    const fresh = await readFreshRelaySnapshot();
+    if (destroyed) return lastRelaySnapshot;
+    const stale = seq !== relayStatusSeq;
+    if (fresh && !stale) renderRelayStatus(fresh, { seq });
+    if (!fresh) {
+      if (relaySnapshotSeq !== snapBefore) return lastRelaySnapshot;
+      if (lastRelaySnapshot?.connected === true) return null;
+      const enabled = lastRelaySnapshot?.enabled === true || relayEnabledInput?.checked === true;
+      if (!enabled) return null;
+    }
+    const snapshot = fresh && !stale ? fresh : lastRelaySnapshot;
+    const enabled = snapshot?.enabled === true || (!fresh && relayEnabledInput?.checked === true);
+    if (!enabled || snapshot?.connected === true) return snapshot || null;
+    const disableSeq = ++relayStatusSeq;
+    const raw = await sendRelayMessage({
+      type: "pl.relay.setEnabled",
+      enabled: false,
+      ifDisconnected: true,
+    });
+    if (destroyed || disableSeq !== relayStatusSeq) return lastRelaySnapshot;
+    const unwrapped = unwrapRuntimeMessage(raw);
+    const hasSnapshot = unwrapped && (
+      Object.hasOwn(unwrapped, "enabled")
+      || Object.hasOwn(unwrapped, "state")
+      || Object.hasOwn(unwrapped, "connected")
+    );
+    if (hasSnapshot && unwrapped.connected === true) {
+      renderRelayStatus(unwrapped, { seq: disableSeq });
+      return lastRelaySnapshot;
+    }
+    const next = hasSnapshot
+      ? { ...unwrapped, enabled: false, connected: false }
+      : {
+          ...(snapshot || {}),
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: snapshot?.browserCount || 0,
+          bootstrapError: "",
+          lastError: "",
+        };
+    if (relayEnabledInput) relayEnabledInput.checked = false;
+    renderRelayStatus(next, { seq: disableSeq });
+    return lastRelaySnapshot;
+  }
+
+  async function runQuickConnect() {
+    if (busy || quickConnectInFlight) return;
+    const baseUrl = quickConnectBaseUrl();
+    if (!baseUrl) {
+      presentMissingGateway();
+      return;
+    }
+    if (typeof flowRelease.connectGateway !== "function") {
+      presentQuickConnectAlert("公司网关连接尚未就绪，请稍后重试。");
+      return;
+    }
+    busy = true;
+    quickConnectInFlight = true;
+    quickStatusLocked = true;
+    quickConnectAwaitingConfirmation = false;
+    quickConnectViaRelay = false;
+    if (quickConnect) delete quickConnect.dataset.connected;
+    if (quickConnectButton) {
+      quickConnectButton.disabled = true;
+      text(quickConnectButton, QUICK_CONNECT_BUSY);
+    }
+    if (quickStatus && (quickConnectSuccessText(quickStatus) || quickStatus.dataset.tone === "ok")) {
+      text(quickStatus, QUICK_CONNECT_BUSY);
+      delete quickStatus.dataset.tone;
+    }
+    if (status && quickConnectSuccessText(status)) setStatus(QUICK_CONNECT_BUSY);
+    try {
+      if (deviceNeedsRecovery()) {
+        if (typeof flowRelease.reconnectDevice !== "function") {
+          presentQuickConnectAlert("设备已撤销，重新连接尚未就绪。");
+          return;
+        }
+        const recovered = await flowRelease.reconnectDevice({ userGesture: true });
+        if (!recovered || recovered.ok === false) {
+          presentQuickConnectAlert(recovered?.message || recovered?.error || "重新连接失败");
+          return;
+        }
+        storedRevokedState = recovered.revokedState?.revoked === true ? recovered.revokedState : null;
+        if (recovered.status) {
+          renderConnection({
+            ...recovered.status,
+            revoked: false,
+            revokedState: recovered.status.revokedState?.revoked === true ? recovered.status.revokedState : null,
+          });
+        } else if (lastConfig) {
+          renderConnection({
+            ...lastConfig,
+            revoked: false,
+            revokedState: null,
+            deviceId: recovered.deviceId || lastConfig.deviceId,
+          });
+        }
+      }
+      const result = await flowRelease.connectGateway({ baseUrl });
+      if (!result?.ok) {
+        if (isLoginFailure(result)) {
+          await presentLoginRequired(baseUrl);
+          return;
+        }
+        presentQuickConnectAlert(result?.message || result?.error || "连接失败");
+        return;
+      }
+      if (result.status) renderConnection(result.status);
+      let catalog = null;
+      try {
+        if (typeof onCatalogRefresh === "function") catalog = await onCatalogRefresh();
+        else if (typeof flowRelease.fetchCatalog === "function") catalog = await flowRelease.fetchCatalog();
+      } catch (error) {
+        if (isLoginFailure(error)) {
+          await presentLoginRequired(baseUrl);
+          return;
+        }
+        setStatus(error?.message || "同步工作流失败", "alert");
+      }
+      if (catalog && (catalog.code === "auth_required" || (catalog.ok === false && isLoginFailure(catalog)))) {
+        await presentLoginRequired(baseUrl);
+        return;
+      }
+      if (catalog) showCatalog(catalog);
+      await loadIndustriesBestEffort();
+      if (typeof flowRelease.saveConfig === "function") {
+        const saved = await flowRelease.saveConfig({ taskPollingEnabled: true });
+        const savedConfig = saved && typeof saved === "object" ? saved : {};
+        lastConfig = {
+          ...(lastConfig || {}),
+          ...savedConfig,
+          enabled: savedConfig.enabled !== false,
+          baseUrl: savedConfig.baseUrl || lastConfig?.baseUrl || baseUrl,
+          taskPollingEnabled: true,
+        };
+        if (pollingInput) pollingInput.checked = true;
+      } else if (lastConfig) {
+        lastConfig = { ...lastConfig, enabled: true, baseUrl: lastConfig.baseUrl || baseUrl, taskPollingEnabled: true };
+        if (pollingInput) pollingInput.checked = true;
+      }
+      const relaySnapshot = await retireBrokenLocalRelay();
+      const relaySnapAfterRetire = relaySnapshotSeq;
+      const liveRelayHealthy = () => {
+        if (String(lastPollerStatus?.state || "") === "error") return false;
+        if (!relaySnapshot && relaySnapshotSeq === relaySnapAfterRetire) return false;
+        return lastRelaySnapshot
+          ? isRelayReadyForTasks(lastRelaySnapshot)
+          : isRelayReadyForTasks(relaySnapshot);
+      };
+      const priorPoller = lastPollerStatus;
+      const pollResult = normalizePollResult(await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true }));
+      rememberPollResult(pollResult, { relayHealthy: liveRelayHealthy(), prior: priorPoller });
+      try { await refreshPoller(); } catch { /* status refresh is best-effort */ }
+      const authFailed = isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus);
+      if (authFailed) {
+        await presentLoginRequired(baseUrl);
+        return;
+      }
+      const revoked = isPollRevoked(pollResult) || isPollRevoked(lastPollerStatus);
+      if (revoked) {
+        presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
+        return;
+      }
+      if ((!pollResult || isGeneralPollFailure(pollResult, priorPoller)) && !liveRelayHealthy()) {
+        const detail = clampText(
+          pollResult?.message || pollErrorText(pollResult?.error) || pollErrorText(pollResult?.lastError),
+          160,
+        );
+        presentQuickConnectAlert(detail || "无法联系扩展后台任务通道，请确认已登录公司网关并重新加载扩展后再试。");
+        return;
+      }
+      if (liveRelayHealthy() || relayConfirmsQuickConnect(pollResult)) {
+        try { await refreshPoller(); } catch { /* poller readout is best-effort after the relay is online */ }
+        if (isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus)) {
+          await presentLoginRequired(baseUrl);
+          return;
+        }
+        if (isPollRevoked(pollResult) || isPollRevoked(lastPollerStatus)) {
+          presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
+          return;
+        }
+        if (liveRelayHealthy()) {
+          presentQuickConnectRelay();
+          return;
+        }
+      }
+      if (pollOverlapPlaceholder(pollResult) && !pollHasSettledSuccess(pollResult, lastPollerStatus)) {
+        if (pollerBlocksQuickConnect(lastPollerStatus)) {
+          quickConnectAwaitingConfirmation = false;
+          quickConnectViaRelay = false;
+          quickStatusLocked = false;
+          if (quickStatus?.dataset.tone === "alert") delete quickStatus.dataset.tone;
+          applyQuickConnectChrome(lastConfig);
+          clearStaleQuickConnectRelayStatus();
+          return;
+        }
+        presentQuickConnectPending();
+        return;
+      }
+      quickConnectAwaitingConfirmation = false;
+      quickStatusLocked = false;
+      if (quickStatus?.dataset.tone === "alert") delete quickStatus.dataset.tone;
+      applyQuickConnectChrome(lastConfig);
+      if (!catalog && isDirectPollingReady(lastConfig)) setStatus("已一键连接，可直接接收 Bot 任务。", "ok");
+      try { await refreshPoller(); } catch { /* poller readout is best-effort after the device is online */ }
+    } catch (error) {
+      if (isLoginFailure(error)) await presentLoginRequired(baseUrl);
+      else presentQuickConnectAlert(error?.message || "连接失败");
+    } finally {
+      busy = false;
+      quickConnectInFlight = false;
+      if (quickConnectButton) quickConnectButton.disabled = false;
+      applyQuickConnectChrome(lastConfig);
+    }
+  }
+
+  quickConnectButton?.addEventListener("click", () => {
+    void runQuickConnect();
+  });
+
   button?.addEventListener("click", async () => {
     if (busy) return;
     busy = true;
@@ -1834,6 +2509,9 @@ export function bindFlowReleasePanel(root, {
         await showStatus({ keepStatus: true });
         return;
       }
+      quickConnectViaRelay = false;
+      quickConnectAwaitingConfirmation = false;
+      quickStatusLocked = false;
       if (result.status) renderConnection(result.status);
       await refreshAfterChange();
     } catch (error) {

@@ -1,6 +1,7 @@
 import { runXhsCollectAutomation } from "./automation.js";
+import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
-import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
+import { isValidXhsSort, isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
 import { runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
 import { cleanBotKeywords, loadXhsBotSettings } from "./bot-settings.js";
 import { BOT_MODEL_ERROR_CODES, createXhsBotCompletion } from "./bot-model.js";
@@ -220,7 +221,9 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     const { config } = applyXhsRemotePayload(source, remotePayload, paramsCap);
     const job = {
       keywords: plan.keywords,
-      sort: params.sort,
+      sort: isValidXhsSort(params.sort) ? params.sort : "auto",
+      dedup: params.dedup !== false,
+      excludeNoteIds: normalizeExcludeNoteIds(params.excludeNoteIds),
       criteria: {
         minLikes: source.minLikes,
         minComments: source.minComments,
@@ -238,11 +241,32 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
         ? params.pacing
         : "fast",
     };
+    const discover = typeof opts.discoverLeads === "function" ? opts.discoverLeads : runXhsLeadDiscovery;
+    const readOnlyRelay = opts.dedupScopeStatus?.readOnlyRelay === true && !opts.flowReleaseStatus;
+    const allowBackendDedupWrite = readOnlyRelay
+      ? false
+      : plan.autoUploadCrm === true && typeof opts.confirmCrmWrite === "function";
+    const confirmBackendDedupWrite = allowBackendDedupWrite
+      ? async () => {
+          if (plan.autoUploadCrm !== true || typeof opts.confirmCrmWrite !== "function") return false;
+          if (!await opts.confirmCrmWrite()) return false;
+          const current = await loadXhsBotSettings(opts.flowReleaseStatus, opts.storage);
+          return current.autoUploadCrm === true
+            && current.marketingGoal === plan.marketingGoal
+            && current.autoUploadTier === plan.autoUploadTier;
+        }
+      : null;
     const result = await runXhsCollectAutomation(job, {
       signal,
       settings: {},
       storage: opts.storage,
       fetchImpl: opts.fetchImpl,
+      flowReleaseStatus: opts.flowReleaseStatus,
+      dedupScopeStatus: opts.dedupScopeStatus ?? null,
+      syncBackendDedup: readOnlyRelay ? false : undefined,
+      allowBackendDedupWrite,
+      confirmBackendDedupWrite,
+      requestCrmPermission: async pattern => (await permissions?.contains?.({ origins: [pattern] })) === true,
       uploadToCrm: input => uploadXhsBotLeads(input, plan, opts),
       getTab: async () => undefined,
       tabs: {
@@ -263,7 +287,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
           return (opts.scripting ?? globalThis.chrome.scripting).executeScript(options);
         },
       },
-      discoverLeads: request => runXhsLeadDiscovery({ ...request, complete: plan.complete, background: true }),
+      discoverLeads: request => discover({ ...request, complete: plan.complete, background: true }),
     });
     const { detail } = buildXhsRunReportEvent({ result, durationMs: result.durationMs, useModel: plan.useModel, autoUploadCrm: plan.autoUploadCrm });
     if (!result.ok || detail.riskSignal) {
@@ -297,6 +321,9 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       aiWarning: aiWarningFor(aiErrorCode, { crmUploaded: crmSynced }),
       autoUploadCrm: plan.autoUploadCrm,
       crmUpload,
+      skippedPreviouslyCollected: boundedCount(result.summary?.skippedPreviouslyCollected),
+      backendDedupSynced: result.summary?.backendDedupSynced === true,
+      sortsTriedCount: boundedCount(Array.isArray(result.summary?.sortsTried) ? result.summary.sortsTried.length : 0),
     };
   } catch (error) {
     if (signal?.aborted) throw error;

@@ -14,6 +14,11 @@ import {
 } from "../lib/flow-release/index.js";
 import { createFlowTaskPoller, installFlowTaskPoller } from "../lib/flow-release/task-poller.js";
 import {
+  loadXhsNoteLedger,
+  recordXhsNotesToLedger,
+  resolveXhsDedupScope,
+} from "../flows/xiaohongshu/note-ledger.js";
+import {
   computeJitteredDelay,
   detectBrowserProfileHint,
   detectBrowserVendor,
@@ -761,6 +766,98 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(report.body.browserVendor, "chrome");
   assert.equal((await h.poller.getStatus()).lastTask.status, "succeeded");
   assert.equal(h.armed()[0].ms, 15_000);
+});
+
+test("pollNow waits for an overlapping poll that returns 401 when waitForInFlight is set", async () => {
+  let releasePoll;
+  const gate = new Promise(resolve => { releasePoll = resolve; });
+  let markEntered;
+  const entered = new Promise(resolve => { markEntered = resolve; });
+  const h = await createHarness({
+    onFetch: async (call) => {
+      if (String(call.url).endsWith("/tasks/poll")) {
+        markEntered();
+        await gate;
+        return jsonResponse({ code: -702 }, 401);
+      }
+      return jsonResponse({ nextPollAfterMs: 60_000 });
+    },
+  });
+  await seed(h);
+  const background = h.poller.pollNow();
+  await entered;
+  assert.deepEqual(await h.poller.pollNow(), { ok: true, busy: true, skipped: true });
+  assert.deepEqual(await h.poller.pollNow({ waitForInFlight: false }), { ok: true, busy: true, skipped: true });
+  assert.deepEqual(
+    await h.poller.handleMessage({ type: "pl.flowTasks.pollNow" }),
+    { ok: true, busy: true, skipped: true },
+  );
+  let waitingDone = false;
+  let messageDone = false;
+  const waiting = h.poller.pollNow({ waitForInFlight: true }).then(result => {
+    waitingDone = true;
+    return result;
+  });
+  const messaged = h.poller.handleMessage({ type: "pl.flowTasks.pollNow", waitForInFlight: true }).then(result => {
+    messageDone = true;
+    return result;
+  });
+  await flushTasks();
+  assert.equal(waitingDone, false);
+  assert.equal(messageDone, false);
+  releasePoll();
+  const waited = await waiting;
+  const viaMessage = await messaged;
+  assert.equal(waitingDone, true);
+  assert.equal(messageDone, true);
+  assert.deepEqual(waited, { ok: false, code: "auth_required" });
+  assert.deepEqual(viaMessage, { ok: false, code: "auth_required" });
+  assert.equal(waited.skipped, undefined);
+  assert.equal(viaMessage.busy, undefined);
+  assert.deepEqual(await background, { ok: false, code: "auth_required" });
+  const status = await h.poller.getStatus();
+  assert.equal(status.state, "auth_required");
+  assert.equal(status.lastError, "auth_required");
+  assert.equal(h.polls().length, 1);
+});
+
+test("pollNow waitForInFlight joins a simultaneous onConfigChanged poll and returns its 401", async () => {
+  let releasePoll;
+  const gate = new Promise(resolve => { releasePoll = resolve; });
+  let markEntered;
+  const entered = new Promise(resolve => { markEntered = resolve; });
+  const h = await createHarness({
+    onFetch: async (call) => {
+      if (String(call.url).endsWith("/tasks/poll")) {
+        markEntered();
+        await gate;
+        return jsonResponse({ code: -702 }, 401);
+      }
+      return jsonResponse({ nextPollAfterMs: 60_000 });
+    },
+  });
+  await seed(h);
+  let waitingSettled = false;
+  const configChanged = h.poller.onConfigChanged();
+  const waiting = h.poller.pollNow({ waitForInFlight: true }).then(result => {
+    waitingSettled = true;
+    return result;
+  });
+  await entered;
+  await flushTasks();
+  assert.equal(waitingSettled, false);
+  releasePoll();
+  const waited = await waiting;
+  await configChanged;
+  assert.equal(waitingSettled, true);
+  assert.deepEqual(waited, { ok: false, code: "auth_required" });
+  assert.equal(waited.busy, undefined);
+  assert.equal(waited.skipped, undefined);
+  assert.notEqual(waited.ok, true);
+  assert.equal(h.polls().length, 1);
+  const status = await h.poller.getStatus();
+  assert.equal(status.state, "auth_required");
+  assert.equal(status.lastError, "auth_required");
 });
 
 test("a rejected or lost report never records success or repeats the execution", async () => {
@@ -1866,7 +1963,11 @@ test("XHS direct and relay dispatch share a verified, capped, read-only backgrou
     },
     storage: { local: {
       async get() { return {}; },
-      async set(values) { reports.push(values["pagelens.xhs.lastReport.v1"]); },
+      async set(values) {
+        if (Object.prototype.hasOwnProperty.call(values, "pagelens.xhs.lastReport.v1")) {
+          reports.push(values["pagelens.xhs.lastReport.v1"]);
+        }
+      },
     } },
   };
   let release = { allowed: true, mode: "remote", payload: { limits: { maxNotes: 2 } }, paramsCap: { maxNotes: 1 } };
@@ -2243,8 +2344,170 @@ test("relay dispatch never injects flowReleaseStatus or confirmCrmWrite for XHS 
       headless: true,
       paramsCap: prepared.paramsCap,
       remotePayload: prepared.payload,
+      dedupScopeStatus: {
+        enabled: true,
+        baseUrl: GATEWAY,
+        deviceId: SAVED.deviceId,
+        accountSlot: SAVED.accountSlot,
+        industryCode: "88",
+        identity: verifiedIdentity,
+        readOnlyRelay: true,
+      },
     });
   }
+});
+
+test("relay XHS tasks isolate verified accounts and stay read-only", async () => {
+  const flowId = "xhs-lead-discovery";
+  const accounts = [
+    {
+      label: "account-a",
+      noteId: "relayNoteA1",
+      identity: {
+        tenantId: "tenant-a",
+        userId: "user-a",
+        identify: "0",
+        edition: "0",
+        scope: "tenant-a:user-a:0:0",
+      },
+    },
+    {
+      label: "account-b",
+      noteId: "relayNoteB2",
+      identity: {
+        tenantId: "tenant-b",
+        userId: "user-b",
+        identify: "0",
+        edition: "0",
+        scope: "tenant-b:user-b:0:0",
+      },
+    },
+    {
+      label: "enterprise-user-1",
+      noteId: "relayNoteEnt1",
+      identity: {
+        tenantId: "enterprise-co",
+        userId: "user-100",
+        identify: "1",
+        edition: "0",
+        scope: "enterprise-co:user-100:1:0",
+      },
+    },
+    {
+      label: "enterprise-user-2",
+      noteId: "relayNoteEnt2",
+      identity: {
+        tenantId: "enterprise-co",
+        userId: "user-200",
+        identify: "1",
+        edition: "2",
+        scope: "enterprise-co:user-200:1:2",
+      },
+    },
+  ];
+  const seen = [];
+  const crmOrModel = [];
+  const h = await createHarness({
+    flowReleaseClient: {
+      async prepareFlowExecution(_id, _options) {
+        const account = accounts[seen.length];
+        return {
+          allowed: true,
+          mode: "remote",
+          payload: { limits: { maxNotes: 2 } },
+          paramsCap: { maxNotes: 1 },
+          verifiedIdentity: account.identity,
+          degradedOffline: false,
+        };
+      },
+    },
+    executors: {
+      [flowId]: async (_params, execOpts) => {
+        seen.push(execOpts);
+        return { ok: true };
+      },
+    },
+    onFetch: (call) => {
+      const url = String(call.url);
+      if (url.includes("/api/crm") || url.includes("/chat/completions") || url.includes("collected-notes")) {
+        crmOrModel.push(url);
+      }
+      assert.fail(`relay dispatch must not call the network: ${url}`);
+    },
+  });
+  await seed(h, { industryCode: "88" });
+
+  for (const account of accounts) {
+    const outcome = await h.poller.executeDispatchedTask({
+      taskId: `xhs-relay-${account.label}`,
+      flowId,
+      capabilityKind: "flow",
+      leaseToken: `lease-${account.label}`,
+      params: { keywords: ["AI 工具"] },
+    }, {
+      reportViaRelay: true,
+      relayScope: account.identity,
+      relayBaseUrl: GATEWAY,
+      getRelayScope: () => account.identity,
+    });
+    assert.equal(outcome.status, "succeeded", account.label);
+  }
+
+  assert.equal(seen.length, accounts.length);
+  assert.equal(crmOrModel.length, 0);
+  const enterprise = accounts.filter(account => account.identity.identify === "1");
+  assert.equal(enterprise.length, 2);
+  assert.equal(enterprise[0].identity.tenantId, enterprise[1].identity.tenantId);
+  assert.notEqual(enterprise[0].identity.userId, enterprise[1].identity.userId);
+  assert.notEqual(enterprise[0].identity.edition, enterprise[1].identity.edition);
+  for (const account of enterprise) {
+    const identity = seen[accounts.indexOf(account)].dedupScopeStatus.identity;
+    assert.equal(identity.identify, "1", account.label);
+    assert.equal(identity.tenantId, account.identity.tenantId, account.label);
+    assert.equal(identity.userId, account.identity.userId, account.label);
+    assert.equal(identity.edition, account.identity.edition, account.label);
+  }
+  assert.notDeepEqual(
+    seen[accounts.indexOf(enterprise[0])].dedupScopeStatus.identity,
+    seen[accounts.indexOf(enterprise[1])].dedupScopeStatus.identity,
+  );
+  assert.equal(h.calls.length, 0);
+  const ledger = new Map();
+  const scopes = [];
+  for (const [index, account] of accounts.entries()) {
+    const execOpts = seen[index];
+    assert.equal(execOpts.flowReleaseStatus, undefined, account.label);
+    assert.equal(execOpts.confirmCrmWrite, undefined, account.label);
+    assert.equal(Object.hasOwn(execOpts, "flowReleaseStatus"), false, account.label);
+    assert.equal(Object.hasOwn(execOpts, "confirmCrmWrite"), false, account.label);
+    assert.equal(execOpts.dedupScopeStatus.readOnlyRelay, true, account.label);
+    assert.deepEqual(execOpts.dedupScopeStatus.identity, account.identity, account.label);
+    assert.equal(execOpts.dedupScopeStatus.enabled, true, account.label);
+    assert.equal(execOpts.dedupScopeStatus.baseUrl, GATEWAY, account.label);
+    const scope = resolveXhsDedupScope({ flowReleaseStatus: execOpts.dedupScopeStatus });
+    scopes.push(scope);
+    assert.notEqual(scope.scopeKey, "local:default", account.label);
+    assert.equal(scope.scopeKey.startsWith("local:"), false, account.label);
+    await recordXhsNotesToLedger(
+      [{ noteId: account.noteId, status: "collected", at: 1_700_000_000_000 }],
+      { storage: ledger, flowReleaseStatus: execOpts.dedupScopeStatus, now: 1_700_000_000_000 },
+    );
+  }
+  assert.notEqual(scopes[0].scopeKey, scopes[1].scopeKey);
+  const loadedA = await loadXhsNoteLedger({
+    storage: ledger,
+    flowReleaseStatus: seen[0].dedupScopeStatus,
+    now: 1_700_000_000_000,
+  });
+  const loadedB = await loadXhsNoteLedger({
+    storage: ledger,
+    flowReleaseStatus: seen[1].dedupScopeStatus,
+    now: 1_700_000_000_000,
+  });
+  assert.equal(loadedA.skipIds.has(accounts[0].noteId), true);
+  assert.equal(loadedA.skipIds.has(accounts[1].noteId), false);
+  assert.equal(loadedB.skipIds.has(accounts[1].noteId), true);
+  assert.equal(loadedB.skipIds.has(accounts[0].noteId), false);
 });
 
 test("XHS Bot synthetic AbortError with active poller signal never leaks secret code or message", async (t) => {
