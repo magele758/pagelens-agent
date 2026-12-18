@@ -1075,3 +1075,130 @@ test("quick connect recovers a revoked device and reconnects", async t => {
   const stored = await view.chrome.storage.local.get(FLOW_RELEASE_STORAGE_KEYS.config);
   assert.equal(stored[FLOW_RELEASE_STORAGE_KEYS.config].taskPollingEnabled, true);
 });
+
+test("quick connect guides login when pollNow returns 401 instead of a green success", async t => {
+  const opened = [];
+  const messages = [];
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    permissions: grantHostPermissionOnRequest,
+    request(route) {
+      if (route === "keys") {
+        return Response.json({
+          keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
+        });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "poll 401 quick connect boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "poll 401 remote");
+  view.chrome.tabs.create = async (options) => {
+    opened.push(String(options?.url || ""));
+    return { id: 11 };
+  };
+  view.chrome.runtime.sendMessage = async (message) => {
+    messages.push(message);
+    if (message?.type === "pl.flowTasks.pollNow") {
+      return { ok: false, code: "auth_required", status: 401, state: "auth_required", lastError: "auth_required" };
+    }
+    if (message?.type === "pl.flowTasks.status") {
+      return { state: "auth_required", lastError: "auth_required", status: 401, code: "auth_required" };
+    }
+    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.setEnabled") {
+      return { ok: true, value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 } };
+    }
+    return { ok: true };
+  };
+  byId("btn-flow-release-quick-connect").click();
+  await until(() => block.querySelector("[data-flow-release=quick-status]").textContent.includes("尚未登录公司工作台"), "poll 401 login guidance");
+  assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(byId("flow-release-ops-link").hidden, false);
+  assert.equal(byId("flow-release-ops-link").getAttribute("href"), `${GATEWAY}/ai-agent-web/ops`);
+  assert.deepEqual(opened, [`${GATEWAY}/ai-agent-web/ops`]);
+  assert.equal(byId("btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
+  assert.equal(byId("btn-flow-release-quick-connect").disabled, false);
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+  assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /已一键连接/);
+  assert.equal(byId("flow-release-relay-drawer").open, false);
+});
+
+test("quick connect does not disconnect a relay that connects before setEnabled", async t => {
+  const messages = [];
+  let relay = {
+    enabled: true,
+    connected: false,
+    state: "error",
+    role: "direct",
+    mode: "direct",
+    browserCount: 0,
+    bootstrapError: "native_host_missing",
+    lastError: "",
+  };
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    permissions: grantHostPermissionOnRequest,
+    request(route) {
+      if (route === "keys") {
+        return Response.json({
+          keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
+        });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "relay race quick connect boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "relay race remote");
+  await view.chrome.storage.local.set({ "pagelens.relay.status.v1": relay });
+  await until(() => byId("flow-release-relay-enabled").checked === true, "stale broken relay switch");
+  view.chrome.runtime.sendMessage = async (message) => {
+    messages.push(message);
+    if (message?.type === "pl.relay.setEnabled") {
+      relay = {
+        enabled: true,
+        connected: true,
+        state: "connected",
+        role: "leader",
+        isAuthLeader: true,
+        mode: "relay_token",
+        browserCount: 1,
+      };
+      return { ok: true, value: relay };
+    }
+    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus") {
+      return { ok: true, value: relay };
+    }
+    if (message?.type === "pl.flowTasks.status") return { state: "idle", browserVendor: "chrome", nextPollAt: 0, lastTask: null };
+    if (message?.type === "pl.flowTasks.pollNow") return { ok: true };
+    return { ok: true };
+  };
+  byId("btn-flow-release-quick-connect").click();
+  await until(() => messages.some(message => message?.type === "pl.relay.setEnabled")
+    && byId("flow-release-relay-enabled").checked === true
+    && block.querySelector("[data-flow-relay=state]")?.textContent === "本机中继在线", "healthy relay preserved");
+  const disable = messages.find(message => message?.type === "pl.relay.setEnabled");
+  assert.equal(disable?.type, "pl.relay.setEnabled");
+  assert.equal(disable?.enabled, false);
+  assert.equal(disable?.ifDisconnected, true);
+  assert.equal(byId("flow-release-relay-enabled").checked, true);
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+  assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "true");
+});

@@ -2449,6 +2449,11 @@ export function createRelayClient(deps = {}) {
           await stopPromise.catch(() => {});
           continue;
         }
+        // Quick Connect may disable a relay that looked down on a stale snapshot.
+        // If it connected before this call, keep the live session.
+        if (options.ifDisconnected === true && isActiveAndConnected()) {
+          return buildStatusSnapshot();
+        }
         // Synchronously advance socketGeneration / mark intentionallyStopped before any
         // storage await so a pending pair() waiting on bootstrap cancels immediately, and
         // persist configPatch atomically before publishing the status snapshot.
@@ -2547,6 +2552,7 @@ export function createRelayClient(deps = {}) {
       case "pl.relay.setEnabled":
         return setEnabled(msg.enabled === true, {
           ...(Object.hasOwn(msg, "preferredLeader") ? { preferredLeader: msg.preferredLeader === true } : {}),
+          ifDisconnected: msg.ifDisconnected === true,
         });
       case "pl.relay.connect":
         return connect({
