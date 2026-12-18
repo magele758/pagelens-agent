@@ -1866,7 +1866,11 @@ test("XHS direct and relay dispatch share a verified, capped, read-only backgrou
     },
     storage: { local: {
       async get() { return {}; },
-      async set(values) { reports.push(values["pagelens.xhs.lastReport.v1"]); },
+      async set(values) {
+        if (Object.prototype.hasOwnProperty.call(values, "pagelens.xhs.lastReport.v1")) {
+          reports.push(values["pagelens.xhs.lastReport.v1"]);
+        }
+      },
     } },
   };
   let release = { allowed: true, mode: "remote", payload: { limits: { maxNotes: 2 } }, paramsCap: { maxNotes: 1 } };

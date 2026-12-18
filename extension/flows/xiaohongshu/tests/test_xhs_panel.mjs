@@ -1883,3 +1883,72 @@ test("points to sidebar model settings when no settings opener is provided", asy
   assert.equal(document.getElementById("xhs-lead-dialog").open, true);
   assert.equal(byId("status").textContent, "请前往侧栏「设置 → 基础配置 → 模型连接」配置文本模型。");
 });
+
+test("restores and persists the cross-run dedup preference, forwarding it into collection", async t => {
+  const { byId, change } = mount(t);
+  const preferenceWrites = [];
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    loadDedupPref: async () => ({ enabled: false }),
+    saveDedupPref: async pref => { preferenceWrites.push(pref); return pref; },
+    getLedgerStats: async () => ({ total: 0, collected: 0, skipped: 0, failed: 0 }),
+    discoverLeads: async request => {
+      requests.push(request);
+      return { ...report, summary: { skippedPreviouslyCollected: 2 } };
+    },
+  });
+
+  await open();
+  assert.equal(byId("dedup-enabled").checked, false);
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+
+  change("dedup-enabled", true);
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已开启跨轮去重与 CRM 同步。"));
+  assert.deepEqual(preferenceWrites, [{ enabled: true }]);
+  change("dedup-enabled", false);
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已关闭跨轮去重与 CRM 同步。"));
+  assert.deepEqual(preferenceWrites, [{ enabled: true }, { enabled: false }]);
+
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  assert.equal(requests[0].dedup, false);
+  assert.equal(requests[0].sort, "auto");
+  await t.waitFor(() => assert.match(byId("status").textContent, /已跳过 2 篇历史重复帖子/u));
+});
+
+test("refreshes ledger stats on open and clear, passing the active storage and CRM scope", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage();
+  const scope = { accountId: "account-1", baseUrl: "https://crm.example.test/node", enabled: true };
+  const statsCalls = [];
+  const clearCalls = [];
+  let stats = { total: 4, collected: 2, skipped: 1, failed: 1 };
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => scope,
+    loadDedupPref: async () => ({ enabled: true }),
+    getLedgerStats: async options => { statsCalls.push(options); return stats; },
+    clearLedger: async options => {
+      clearCalls.push(options);
+      stats = { total: 0, collected: 0, skipped: 0, failed: 0 };
+      return { cleared: 4 };
+    },
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 4 篇 · 已采集 2 · 跳过 1 · 失败 1/u);
+  assert.equal(statsCalls.length, 1);
+  assert.equal(statsCalls[0].storage, storage);
+  assert.equal(statsCalls[0].flowReleaseStatus, scope);
+  assert.equal(statsCalls[0].baseUrl, "https://crm.example.test/node");
+
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
+  assert.equal(clearCalls.length, 1);
+  assert.deepEqual(clearCalls[0], statsCalls[0]);
+  assert.equal(statsCalls.length, 2, "successful clearing reloads the displayed ledger totals");
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+});

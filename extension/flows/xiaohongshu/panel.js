@@ -1,6 +1,9 @@
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
 import { emitXhsRunReport } from "./telemetry.js";
+import {
+  clearXhsNoteLedger, getXhsNoteLedgerStats, loadXhsDedupPref, saveXhsDedupPref,
+} from "./note-ledger.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
 const PACING_LABELS = {
@@ -98,6 +101,7 @@ function panelMarkup(scoring, pacingProfiles) {
         <div class="xhs-grid">
           <label class="xhs-field">排序
             <select id="xhs-sort" aria-label="排序">
+              <option value="auto">智能防重（自动轮换）</option>
               <option value="general">综合推荐</option>
               <option value="hot">最热</option>
               <option value="latest">最新</option>
@@ -116,6 +120,14 @@ function panelMarkup(scoring, pacingProfiles) {
         <label class="xhs-check">
           <input id="xhs-include-authors" type="checkbox" aria-label="包含笔记作者">包含笔记作者
         </label>
+        <label class="xhs-check">
+          <input id="xhs-dedup-enabled" type="checkbox" aria-label="跳过已采集帖子（跨轮去重 + 同步 CRM）">跳过已采集帖子（跨轮去重 + 同步 CRM）
+        </label>
+        <div class="xhs-row" role="group" aria-label="已采集笔记管理">
+          <p id="xhs-dedup-stats" class="xhs-muted" aria-live="polite">暂无历史去重记录</p>
+          <button id="xhs-clear-dedup" type="button" aria-label="清空已采集记录">清空已采集记录</button>
+        </div>
+        <p id="xhs-ledger-status" role="status" aria-live="polite"></p>
         <label class="xhs-field">意向关键词
           <textarea id="xhs-intent-keywords" rows="2" aria-label="意向关键词"></textarea>
         </label>
@@ -192,6 +204,8 @@ function panelMarkup(scoring, pacingProfiles) {
   panel["min-comments"].value = defaults.minComments;
   panel["max-notes"].value = defaults.maxNotes;
   panel["include-authors"].checked = defaults.includeAuthors;
+  panel.sort.value = "auto";
+  panel["dedup-enabled"].checked = true;
   panel["use-model"].checked = true;
   panel["auto-tag-keywords"].checked = true;
   panel["auto-upload-crm"].checked = false;
@@ -276,6 +290,8 @@ function connectPanel(deps, scoring) {
     suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
     loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm,
+    loadDedupPref = loadXhsDedupPref, saveDedupPref = saveXhsDedupPref,
+    getLedgerStats = getXhsNoteLedgerStats, clearLedger = clearXhsNoteLedger,
     loadModelPref, saveModelPref, onOpenModelSettings = null, analyzer } = deps;
   const { listXhsModelChoices, XHS_AUTO_MODEL, XHS_GATEWAY_DEFAULT_MODEL } = analyzer;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
@@ -312,6 +328,23 @@ function connectPanel(deps, scoring) {
   let crmResolved = { baseUrl: "", source: "none", locked: false, crmUrl: "" };
   let modelPref = XHS_AUTO_MODEL;
   const missingCrmUrlMessage = "请先填写 ai-agent-node 地址，例如 http://127.0.0.1:8811 或公司网关地址。";
+
+  function ledgerOptions() {
+    return { storage, flowReleaseStatus: gatewayStatus, baseUrl: crmResolved.baseUrl };
+  }
+
+  async function refreshLedgerStats(current = generation) {
+    try {
+      const stats = await getLedgerStats(ledgerOptions());
+      if (!stillOpen(current)) return;
+      const total = nonNegative(stats?.total);
+      p["dedup-stats"].textContent = total > 0
+        ? `历史记录 ${total} 篇 · 已采集 ${nonNegative(stats?.collected)} · 跳过 ${nonNegative(stats?.skipped)} · 失败 ${nonNegative(stats?.failed)}`
+        : "暂无历史去重记录";
+    } catch {
+      if (stillOpen(current)) p["dedup-stats"].textContent = "暂时无法读取历史去重记录。";
+    }
+  }
 
   function status(message, failed = false) {
     const text = remoteRuleLabel
@@ -759,6 +792,7 @@ function connectPanel(deps, scoring) {
     p["upload-crm"].setAttribute("aria-label", crmLabel);
     p["upload-crm"].disabled = unavailable || crmCount === 0;
     p["model-select"].disabled = p["open-model-settings"].disabled = p["status-config-model"].disabled = unavailable;
+    p["dedup-enabled"].disabled = p["clear-dedup"].disabled = unavailable;
   }
 
   function renderSummary() {
@@ -1301,6 +1335,7 @@ function connectPanel(deps, scoring) {
         : uploadToCrm;
       const request = {
         storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
+        dedup: p["dedup-enabled"].checked,
         marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
         ...modelCallOptions(),
         categoryTags, autoTagKeywords, autoUploadCrm,
@@ -1380,14 +1415,17 @@ function connectPanel(deps, scoring) {
         },
         onResult(result) {
           if (result && (result.ok !== false || result.riskSignal || result.leads?.length)) showReport(result);
+          void refreshLedgerStats(current);
           if (result?.crmUpload) rememberCrmResult(result.crmUpload);
           const matched = leads().filter(lead => lead.tier !== "irrelevant").length;
+          const skippedPreviously = nonNegative(result?.summary?.skippedPreviouslyCollected);
+          const skippedSummary = skippedPreviously ? `已跳过 ${skippedPreviously} 篇历史重复帖子。` : "";
+          const base = [`采集完成，识别 ${matched} 位潜在用户。`, skippedSummary].filter(Boolean).join(" ");
           if (!result || result.ok === false || !result.crmUpload) {
-            const message = result?.error || [`采集完成，识别 ${matched} 位潜在用户。`, ...(result?.warnings || [])].join(" ");
+            const message = [result?.error, base, ...(result?.warnings || [])].filter(Boolean).join(" ");
             status(message, result?.ok === false);
             return;
           }
-          const base = `采集完成，识别 ${matched} 位潜在用户。`;
           const crmResult = result.crmUpload;
           if (crmResult.ok === true) {
             status([base, crmSummary(crmResult), ...(result.warnings || [])].filter(Boolean).join(" "), false);
@@ -1422,6 +1460,36 @@ function connectPanel(deps, scoring) {
       });
     })();
   });
+  p["dedup-enabled"].addEventListener("change", () => {
+    void (async () => {
+      try {
+        const pref = await saveDedupPref({ enabled: p["dedup-enabled"].checked }, storage);
+        p["dedup-enabled"].checked = pref?.enabled !== false;
+        p["ledger-status"].textContent = p["dedup-enabled"].checked ? "已开启跨轮去重与 CRM 同步。" : "已关闭跨轮去重与 CRM 同步。";
+      } catch {
+        p["ledger-status"].textContent = "去重偏好保存失败。";
+      }
+    })();
+  });
+  p["clear-dedup"].addEventListener("click", () => {
+    if (working || restoring || !dialog.open) return;
+    const current = generation;
+    p["clear-dedup"].disabled = true;
+    p["ledger-status"].textContent = "正在清空已采集帖子记录…";
+    void (async () => {
+      try {
+        const result = await clearLedger(ledgerOptions());
+        if (!stillOpen(current)) return;
+        await refreshLedgerStats(current);
+        p["ledger-status"].textContent = "已清空本机已采集帖子记录。";
+      } catch (error) {
+        if (stillOpen(current)) p["ledger-status"].textContent = error?.message || "清空已采集笔记记录失败。";
+      } finally {
+        if (stillOpen(current)) renderControls();
+      }
+    })();
+  });
+
   filter.addEventListener("change", renderLeads);
   for (const [button, invert] of [[p["select-all"], false], [p["invert-selection"], true]]) {
     button.addEventListener("click", () => {
@@ -1514,12 +1582,13 @@ function connectPanel(deps, scoring) {
     renderTopics();
     showReport(null);
     dialog.showModal();
-    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref] = await Promise.allSettled([
+    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref, savedDedupPref] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
       refreshCrmTarget(current).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
       Promise.resolve().then(() => loadModelPref?.(storage)),
+      Promise.resolve().then(() => loadDedupPref(storage)),
     ]);
     if (stillOpen(current)) {
       restoring = false;
@@ -1556,6 +1625,9 @@ function connectPanel(deps, scoring) {
       p["category-tags"].value = effectiveTags.join(", ");
       p["auto-tag-keywords"].checked = prefs ? prefs.autoTagKeywords !== false : (savedReport?.autoTagKeywords !== false);
       p["auto-upload-crm"].checked = prefs?.autoUploadCrm === true;
+      p["dedup-enabled"].checked = savedDedupPref.status !== "fulfilled" || savedDedupPref.value?.enabled !== false;
+      p["ledger-status"].textContent = "";
+      await refreshLedgerStats(current);
       modelPref = savedModelPref.status === "fulfilled" && typeof savedModelPref.value === "string" && savedModelPref.value
         ? savedModelPref.value
         : XHS_AUTO_MODEL;
@@ -1591,6 +1663,10 @@ export function bindXiaohongshuLeadPanel({
   onOpenModelSettings = null,
   loadModelPref = storage => import("./ai-analyzer.js").then(module => module.loadXhsModelPref(storage)),
   saveModelPref = (pref, storage) => import("./ai-analyzer.js").then(module => module.saveXhsModelPref(pref, storage)),
+  loadDedupPref = loadXhsDedupPref,
+  saveDedupPref = saveXhsDedupPref,
+  getLedgerStats = getXhsNoteLedgerStats,
+  clearLedger = clearXhsNoteLedger,
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
@@ -1604,6 +1680,7 @@ export function bindXiaohongshuLeadPanel({
         loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
+        loadDedupPref, saveDedupPref, getLedgerStats, clearLedger,
         loadModelPref, saveModelPref, onOpenModelSettings, analyzer,
       }, scoring);
     }
