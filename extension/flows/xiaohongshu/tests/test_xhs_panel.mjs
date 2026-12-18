@@ -2177,3 +2177,43 @@ test("uses Chrome storage and keeps dedup writes read-only without auto-upload",
   assert.equal(request.dedup, true);
   assert.equal(request.allowBackendDedupWrite, false);
 });
+
+test("clears previous ledger totals immediately on reopen while live identity check is pending", async t => {
+  const { byId } = mount(t);
+  const openedGateway = { ...botGateway, hasHostPermission: true };
+  let releaseReopenIdentity = null;
+  let callCount = 0;
+  t.mock.method(globalThis, "fetch", async (url) => {
+    assert.equal(url, `${openedGateway.baseUrl}/api/identity`);
+    callCount += 1;
+    if (callCount === 1) return new Response(JSON.stringify(botGateway.identity), { status: 200 });
+    return new Promise(resolve => {
+      releaseReopenIdentity = () => resolve(new Response(null, { status: 401 }));
+    });
+  });
+  const getLedgerStats = t.mock.fn(async ({ flowReleaseStatus }) => ({
+    total: flowReleaseStatus?.identity?.userId === botGateway.identity.userId ? 7 : 0,
+    collected: flowReleaseStatus?.identity?.userId === botGateway.identity.userId ? 7 : 0,
+    skipped: 0,
+    failed: 0,
+  }));
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => openedGateway,
+    getLedgerStats,
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 7 篇/u);
+
+  byId("close").click();
+  const reopening = open();
+  await t.waitFor(() => assert.equal(typeof releaseReopenIdentity, "function"));
+  assert.doesNotMatch(byId("dedup-stats").textContent, /历史记录 7 篇/u);
+  assert.equal(byId("dedup-stats").textContent, "正在读取去重记录…");
+
+  releaseReopenIdentity();
+  await reopening;
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+});

@@ -1634,6 +1634,8 @@ function connectPanel(deps, scoring) {
     p["category-tags"].value = "";
     p["auto-tag-keywords"].checked = true;
     p["auto-upload-crm"].checked = false;
+    p["dedup-stats"].textContent = "正在读取去重记录…";
+    p["ledger-status"].textContent = "";
     renderTopics();
     showReport(null);
     dialog.showModal();

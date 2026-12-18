@@ -1660,5 +1660,65 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
       code: "cleared_during_sync",
     });
     assert.equal(sharedBag.bag[`${XHS_NOTE_LEDGER_KEY}:${crossScope.scopeKey}`], undefined);
+
+    // Two-context eviction regression: clearing 64 other scopes evicts scope-0's explicit entry,
+    // but the persisted floor watermark still aborts in-flight hydration and Tier 2 gap writes.
+    const evictBag = chromeArea();
+    const targetAccount = enterprise("42", "707");
+    const targetScope = resolveXhsDedupScope({ flowReleaseStatus: targetAccount });
+    const targetOpts = { storage: evictBag, flowReleaseStatus: targetAccount, now: NOW };
+    await recordXhsNotesToLedger([{ noteId: "evict001", status: "collected", at: NOW }], targetOpts);
+    const evictHydrateStarted = deferred();
+    const releaseEvictHydrate = deferred();
+    const evictPushStarted = deferred();
+    const releaseEvictPush = deferred();
+    const evictHydrateFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(targetAccount));
+      evictHydrateStarted.resolve();
+      await releaseEvictHydrate.promise;
+      return jsonResponse({ ok: true, data: { notes: [{ noteId: "evict001", status: "collected", at: NOW }] } });
+    });
+    const evictPushFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(targetAccount));
+      evictPushStarted.resolve();
+      await releaseEvictPush.promise;
+      return new Response(null, { status: 404 });
+    });
+    const pendingHydrate = syncXhsNoteLedgerFromBackend({ ...targetOpts, fetchImpl: evictHydrateFetch.fetchImpl, force: true });
+    const pendingPush = pushXhsNotesToBackend([{ noteId: "evict002", status: "collected", at: NOW }], { ...targetOpts, fetchImpl: evictPushFetch.fetchImpl });
+    try {
+      await Promise.all([evictHydrateStarted.promise, evictPushStarted.promise]);
+      assert.deepEqual(await clearXhsNoteLedger(targetOpts), { cleared: 1 });
+      for (let i = 1; i <= 65; i += 1) {
+        await clearXhsNoteLedger({ storage: evictBag, scopeKey: `other-evict-scope-${i}`, now: NOW });
+      }
+      // Simulate another JS context that does not share globalThis in-memory clear epochs.
+      delete globalThis[Symbol.for("pagelens.xhs.noteLedger.clearEpochs.v1")];
+    } finally {
+      releaseEvictHydrate.resolve();
+      releaseEvictPush.resolve();
+    }
+    assert.deepEqual(await pendingHydrate, {
+      ok: false,
+      source: "skipped",
+      added: 0,
+      totalActive: 0,
+      code: "cleared_during_sync",
+    });
+    await pendingPush;
+    assert.equal(evictBag.bag[`${XHS_NOTE_LEDGER_KEY}:${targetScope.scopeKey}`], undefined);
+    assert.equal((await loadXhsNoteLedger(targetOpts)).totalActive, 0);
+    assert.equal(evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].order.length, 64);
+    assert.equal(evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor > 0, true);
+
+    // A fresh sync started AFTER the eviction watermark succeeds normally.
+    const freshFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(targetAccount));
+      return jsonResponse({ ok: true, data: { notes: [{ noteId: "after001", status: "collected", at: NOW }] } });
+    });
+    const afterSync = await syncXhsNoteLedgerFromBackend({ ...targetOpts, fetchImpl: freshFetch.fetchImpl, force: true });
+    assert.equal(afterSync.ok, true);
+    assert.equal(afterSync.added, 1);
+    assert.equal((await loadXhsNoteLedger(targetOpts)).skipIds.has("after001"), true);
   });
 });

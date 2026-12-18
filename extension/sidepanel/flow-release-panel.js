@@ -1902,6 +1902,7 @@ export function bindFlowReleasePanel(root, {
     text(quickStatus, connected ? (relayReady ? QUICK_CONNECT_RELAY : QUICK_CONNECT_OK) : QUICK_CONNECT_IDLE);
     if (connected) quickStatus.dataset.tone = "ok";
     else delete quickStatus.dataset.tone;
+    if (!relayReady) clearStaleQuickConnectRelayStatus();
   }
 
   function syncQuickConnectFromCatalog(result) {
@@ -2208,10 +2209,12 @@ export function bindFlowReleasePanel(root, {
         if (pollingInput) pollingInput.checked = true;
       }
       const relaySnapshot = await retireBrokenLocalRelay();
-      const relayHealthy = isRelayReadyForTasks(relaySnapshot);
+      const liveRelayHealthy = () => (lastRelaySnapshot
+        ? isRelayReadyForTasks(lastRelaySnapshot)
+        : isRelayReadyForTasks(relaySnapshot));
       const priorPoller = lastPollerStatus;
       const pollResult = normalizePollResult(await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true }));
-      rememberPollResult(pollResult, { relayHealthy, prior: priorPoller });
+      rememberPollResult(pollResult, { relayHealthy: liveRelayHealthy(), prior: priorPoller });
       try { await refreshPoller(); } catch { /* status refresh is best-effort */ }
       const authFailed = isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus);
       if (authFailed) {
@@ -2223,7 +2226,7 @@ export function bindFlowReleasePanel(root, {
         presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
         return;
       }
-      if (isGeneralPollFailure(pollResult, priorPoller) && !relayHealthy) {
+      if (isGeneralPollFailure(pollResult, priorPoller) && !liveRelayHealthy()) {
         const detail = clampText(
           pollResult?.message || pollErrorText(pollResult?.error) || pollErrorText(pollResult?.lastError),
           160,
@@ -2231,7 +2234,7 @@ export function bindFlowReleasePanel(root, {
         presentQuickConnectAlert(detail || "任务通道尚未就绪，请确认已登录公司网关后再试。");
         return;
       }
-      if (relayHealthy || relayConfirmsQuickConnect(pollResult)) {
+      if (liveRelayHealthy() || relayConfirmsQuickConnect(pollResult)) {
         try { await refreshPoller(); } catch { /* poller readout is best-effort after the relay is online */ }
         if (isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus)) {
           await presentLoginRequired(baseUrl);
@@ -2241,10 +2244,21 @@ export function bindFlowReleasePanel(root, {
           presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
           return;
         }
-        presentQuickConnectRelay();
-        return;
+        if (liveRelayHealthy()) {
+          presentQuickConnectRelay();
+          return;
+        }
       }
       if (pollOverlapPlaceholder(pollResult) && !pollHasSettledSuccess(pollResult, lastPollerStatus)) {
+        if (pollerBlocksQuickConnect(lastPollerStatus)) {
+          quickConnectAwaitingConfirmation = false;
+          quickConnectViaRelay = false;
+          quickStatusLocked = false;
+          if (quickStatus?.dataset.tone === "alert") delete quickStatus.dataset.tone;
+          applyQuickConnectChrome(lastConfig);
+          clearStaleQuickConnectRelayStatus();
+          return;
+        }
         presentQuickConnectPending();
         return;
       }
@@ -2252,7 +2266,7 @@ export function bindFlowReleasePanel(root, {
       quickStatusLocked = false;
       if (quickStatus?.dataset.tone === "alert") delete quickStatus.dataset.tone;
       applyQuickConnectChrome(lastConfig);
-      if (!catalog) setStatus("已一键连接，可直接接收 Bot 任务。", "ok");
+      if (!catalog && isDirectPollingReady(lastConfig)) setStatus("已一键连接，可直接接收 Bot 任务。", "ok");
       try { await refreshPoller(); } catch { /* poller readout is best-effort after the device is online */ }
     } catch (error) {
       if (isLoginFailure(error)) await presentLoginRequired(baseUrl);

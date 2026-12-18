@@ -932,10 +932,10 @@ await test("首次最新排序点击只改无关参数且导航被拒绝时，�
     criteria: baseCriteria({ maxNotes: 1 }),
   });
   assert.deepEqual(state.tabUpdates, [latestUrl, generalUrl]);
-  assert.deepEqual(state.clicks, [generalNote]);
-  assert.deepEqual(report.details.map(item => item.noteId), [generalNote]);
-  assert.deepEqual(report.summary.sortsTried, ["general"]);
-  assert.equal(report.summary.effectiveSort, "general");
+  assert.deepEqual(state.clicks, []);
+  assert.deepEqual(report.details, []);
+  assert.deepEqual(report.summary.sortsTried, []);
+  assert.equal(report.summary.effectiveSort, null);
 });
 
 await test("回退最新排序点击只改无关参数时，仍导航到最新 URL 再采集", async () => {
@@ -1046,6 +1046,66 @@ await test("select-sort 遇到熔断或中止时立即停止", async () => {
   assert.deepEqual(aborted.state.navigations, [buildSearchUrl(keyword)]);
   assert.equal(aborted.state.navigations.some(url => url === buildSearchUrl(keyword, { sort: "latest" })), false);
   assert.deepEqual(aborted.state.clicks, []);
+});
+
+await test("URL 已带目标 sort 参数但点击仅改无关参数且信息流未变时，初始与回退路径均触发导航而非误判成功", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const staleNote = "staleLatest01";
+  const initial = createHarness({
+    url: XHS_EXPLORE_URL,
+    submitSearchSort: "latest",
+    inertSortSelections: ["latest"],
+    inertSortQueryNoise: true,
+    ignoreUpdatesTo: [latestUrl, generalUrl],
+    search: {
+      [keyword]: {
+        latest: { notes: [note(staleNote, "旧最新笔记")] },
+      },
+    },
+  });
+  const initialReport = await runXhsLeadDiscovery({
+    ...initial.opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "latest",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(initial.state.tabUpdates, [latestUrl, generalUrl]);
+  assert.deepEqual(initial.state.clicks, []);
+  assert.deepEqual(initialReport.details, []);
+  assert.deepEqual(initialReport.summary.sortsTried, []);
+  assert.equal(initialReport.summary.effectiveSort, null);
+
+  // Fallback path: page already carries ?sort=time_descending while showing exhausted general notes,
+  // and inert latest click only mutates an unrelated query param without changing feed.
+  const oldNote = "fbSameSortOld1";
+  const fallback = createHarness({
+    url: XHS_EXPLORE_URL,
+    submitSearchSort: "latest",
+    inertSortSelections: ["latest"],
+    inertSortQueryNoise: true,
+    ignoreUpdatesTo: [latestUrl],
+    search: {
+      [keyword]: {
+        general: { notes: [note(oldNote, "旧笔记")] },
+        latest: { notes: [note(oldNote, "旧笔记")] },
+      },
+    },
+  });
+  const fallbackReport = await runXhsLeadDiscovery({
+    ...fallback.opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "general",
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(fallback.state.tabUpdates, [latestUrl]);
+  assert.deepEqual(fallback.state.clicks, []);
+  assert.deepEqual(fallbackReport.summary.sortsTried, ["general"]);
+  assert.equal(fallbackReport.summary.effectiveSort, "general");
 });
 
 console.log(`${passed} XHS runtime dedup tests passed`);

@@ -2913,3 +2913,58 @@ test("quick connect drops green relay status when relay enters waiting during di
   assertQuickConnectDropped(ctx);
   assert.equal(ctx.q("[data-flow-relay=upstream]").textContent, "当前上行模式：等待主浏览器登录");
 });
+
+test("quick connect does not publish green relay status if relay enters waiting during confirmation poll", async (t) => {
+  let relay = healthyTaskRelay();
+  const poller = {
+    state: "relay_connected",
+    mode: "relay",
+    browserVendor: "chrome",
+    nextPollAt: 0,
+    lastTask: null,
+    lastError: "",
+  };
+  let releasePoll = null;
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: poller,
+    pollNowResult: async () => new Promise((resolve) => {
+      releasePoll = () => resolve({ ok: true, mode: "relay", skipped: true, reason: "relay_connected" });
+    }),
+    onMessage: async () => ({ ok: true, value: relay }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(16);
+  assert.equal(typeof releasePoll, "function");
+
+  relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "follower",
+    isAuthLeader: false,
+    mode: "waiting",
+    browserCount: 1,
+  };
+  Object.assign(poller, {
+    state: "backoff",
+    mode: "direct",
+    lastError: "network_error",
+  });
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { ...poller } },
+    "pagelens.relay.status.v1": { newValue: relay },
+  });
+  releasePoll();
+  await flushMicrotasks(24);
+
+  assertQuickConnectDropped(ctx);
+  assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /已通过本机中继连接|已一键连接/);
+  assert.notEqual(ctx.q("[data-flow-release=status]").dataset.tone, "ok");
+});

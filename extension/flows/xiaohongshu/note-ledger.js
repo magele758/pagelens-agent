@@ -52,8 +52,17 @@ function lockState() {
 
 function clearEpochMemory() {
   const existing = globalThis[CLEAR_EPOCHS_SYMBOL];
-  if (existing instanceof Map) return existing;
-  const created = new Map();
+  if (existing && typeof existing === "object" && existing.map instanceof Map) return existing;
+  const created = { map: new Map(), seq: 0, floor: 0 };
+  if (existing instanceof Map) {
+    for (const [k, v] of existing.entries()) {
+      const epoch = validEpochNumber(v);
+      if (epoch > 0) {
+        created.map.set(k, epoch);
+        if (epoch > created.seq) created.seq = epoch;
+      }
+    }
+  }
   globalThis[CLEAR_EPOCHS_SYMBOL] = created;
   return created;
 }
@@ -487,8 +496,10 @@ function parseClearEpochs(raw) {
   const epochs = Object.create(null);
   const order = [];
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { epochs, order };
+    return { seq: 0, floor: 0, epochs, order };
   }
+  const floor = validEpochNumber(parsed.floor);
+  let seq = Math.max(validEpochNumber(parsed.seq), floor);
   const source = parsed.epochs && typeof parsed.epochs === "object" && !Array.isArray(parsed.epochs)
     ? parsed.epochs
     : parsed;
@@ -500,6 +511,7 @@ function parseClearEpochs(raw) {
       const epoch = validEpochNumber(source[rawKey]);
       if (epoch <= 0) continue;
       epochs[rawKey] = epoch;
+      if (epoch > seq) seq = epoch;
       order.push(rawKey);
       seen.add(rawKey);
     }
@@ -507,17 +519,18 @@ function parseClearEpochs(raw) {
   for (const key of Object.keys(source)) {
     if (!key || isDangerousKey(key) || seen.has(key)) continue;
     if (!Object.hasOwn(source, key)) continue;
-    if (source === parsed && (key === "v" || key === "order")) continue;
+    if (source === parsed && (key === "v" || key === "order" || key === "seq" || key === "floor")) continue;
     const epoch = validEpochNumber(source[key]);
     if (epoch <= 0) continue;
     epochs[key] = epoch;
+    if (epoch > seq) seq = epoch;
     order.push(key);
     seen.add(key);
   }
-  return { epochs, order };
+  return { seq, floor, epochs, order };
 }
 
-function serializeClearEpochs(epochs, order) {
+function serializeClearEpochs(epochs, order, seq = 0, floor = 0) {
   const valid = [];
   const seen = new Set();
   for (const key of order) {
@@ -527,53 +540,73 @@ function serializeClearEpochs(epochs, order) {
     seen.add(key);
     valid.push(key);
   }
-  const trimmedOrder = valid.length > MAX_CLEAR_EPOCH_ENTRIES
-    ? valid.slice(valid.length - MAX_CLEAR_EPOCH_ENTRIES)
-    : valid;
+  let nextFloor = validEpochNumber(floor);
+  let trimmedOrder = valid;
+  if (valid.length > MAX_CLEAR_EPOCH_ENTRIES) {
+    const cut = valid.length - MAX_CLEAR_EPOCH_ENTRIES;
+    for (let i = 0; i < cut; i += 1) {
+      nextFloor = Math.max(nextFloor, validEpochNumber(epochs[valid[i]]));
+    }
+    trimmedOrder = valid.slice(cut);
+  }
+  let nextSeq = Math.max(validEpochNumber(seq), nextFloor);
   const outEpochs = Object.create(null);
-  for (const key of trimmedOrder) outEpochs[key] = validEpochNumber(epochs[key]);
-  return cloneData({ v: 1, epochs: outEpochs, order: trimmedOrder });
+  for (const key of trimmedOrder) {
+    const epoch = validEpochNumber(epochs[key]);
+    outEpochs[key] = epoch;
+    if (epoch > nextSeq) nextSeq = epoch;
+  }
+  return cloneData({ v: 1, seq: nextSeq, floor: nextFloor, epochs: outEpochs, order: trimmedOrder });
 }
 
 function setClearEpochMemory(key, epoch) {
   const mem = clearEpochMemory();
-  mem.delete(key);
-  mem.set(key, epoch);
-  while (mem.size > MAX_CLEAR_EPOCH_ENTRIES * 4) {
-    const oldest = mem.keys().next().value;
+  mem.map.delete(key);
+  mem.map.set(key, epoch);
+  if (epoch > mem.seq) mem.seq = epoch;
+  while (mem.map.size > MAX_CLEAR_EPOCH_ENTRIES * 4) {
+    const oldest = mem.map.keys().next().value;
     if (oldest === undefined) break;
-    mem.delete(oldest);
+    const oldestEpoch = validEpochNumber(mem.map.get(oldest));
+    if (oldestEpoch > mem.floor) mem.floor = oldestEpoch;
+    mem.map.delete(oldest);
   }
 }
 
 async function readClearEpochsDoc(store) {
-  if (!store) return { epochs: Object.create(null), order: [] };
+  if (!store) return { seq: 0, floor: 0, epochs: Object.create(null), order: [] };
   return parseClearEpochs(await readStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY));
 }
 
 async function readClearEpoch(store, scopeKey) {
   const key = validEpochScopeKey(scopeKey);
   if (!key) return 0;
-  const memEpoch = validEpochNumber(clearEpochMemory().get(key));
-  const { epochs } = await readClearEpochsDoc(store);
-  const storedEpoch = Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : 0;
+  const mem = clearEpochMemory();
+  const memEpoch = mem.map.has(key)
+    ? validEpochNumber(mem.map.get(key))
+    : validEpochNumber(mem.floor);
+  const { floor, epochs } = await readClearEpochsDoc(store);
+  const storedEpoch = Object.hasOwn(epochs, key)
+    ? validEpochNumber(epochs[key])
+    : validEpochNumber(floor);
   return Math.max(storedEpoch, memEpoch);
 }
 
 async function bumpClearEpoch(store, scopeKey) {
   const key = validEpochScopeKey(scopeKey);
   if (!key) return 0;
-  const memEpoch = validEpochNumber(clearEpochMemory().get(key));
-  const { epochs, order } = await readClearEpochsDoc(store);
-  const storedEpoch = Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : 0;
-  const next = Math.max(storedEpoch, memEpoch) + 1;
+  const mem = clearEpochMemory();
+  const { seq, floor, epochs, order } = await readClearEpochsDoc(store);
+  const storedEpoch = Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : validEpochNumber(floor);
+  const memEpoch = mem.map.has(key) ? validEpochNumber(mem.map.get(key)) : validEpochNumber(mem.floor);
+  const next = Math.max(seq, floor, storedEpoch, mem.seq, mem.floor, memEpoch) + 1;
   setClearEpochMemory(key, next);
   if (store && typeof store.set === "function") {
     try {
       epochs[key] = next;
       const nextOrder = order.filter(item => item !== key);
       nextOrder.push(key);
-      const payload = serializeClearEpochs(epochs, nextOrder);
+      const payload = serializeClearEpochs(epochs, nextOrder, next, floor);
       if (payload) await writeStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY, payload);
     } catch { /* in-process fallback map already recorded the bumped epoch */ }
   }

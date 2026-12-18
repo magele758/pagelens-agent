@@ -251,10 +251,11 @@ async function runInTab(ctx, func, args) {
   return result;
 }
 
-async function navigate(ctx, href, { forceSameUrl = false } = {}) {
+async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {}) {
   const next = await guarded(ctx, async () => {
     const tab = ctx.tab;
-    if (forceSameUrl && tab?.url === href && (tab.active === true || ctx.allowInactive)) {
+    const observedUrl = currentUrl || tab?.url || "";
+    if (forceSameUrl && (tab?.url === href || observedUrl === href) && (tab?.active === true || ctx.allowInactive)) {
       // Page controls can change the sort without changing the URL.
       const api = ctx.tabs || globalThis.chrome?.tabs;
       if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
@@ -787,13 +788,18 @@ export async function runXhsLeadDiscovery({
           const targetSort = expectedSortParam(sortMode);
           const beforeSort = urlSortParam(beforeUrl);
           const afterSort = urlSortParam(pageUrl);
-          const sortConfirmedByUrl = targetSort === "general"
-            ? (afterSort === "general" && beforeSort !== "general")
-            : (afterSort === targetSort);
+          const sortChangedInUrl = afterSort === targetSort && afterSort !== beforeSort;
+          const alreadyAtTargetSortUrl = sorted.sortChanged === undefined
+            && pageUrl === beforeUrl
+            && targetSort !== "general"
+            && afterSort === targetSort;
+          const sortConfirmedByUrl = sortChangedInUrl || alreadyAtTargetSortUrl;
           const feedChanged = Array.isArray(check.notes) && !sameVisibleNoteIds(beforeNoteIds, visibleNoteIds(check.notes));
-          if (!sortConfirmedByUrl && !feedChanged) return { shouldNavigate: sorted.sortChanged === false };
+          if (!sortConfirmedByUrl && !feedChanged) {
+            return { shouldNavigate: sorted.sortChanged === false || pageUrl !== beforeUrl, observedUrl: pageUrl };
+          }
         }
-        if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true };
+        if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true, observedUrl: pageUrl };
         rememberPage(pageUrl);
         return { pageUrl };
       } catch (error) {
@@ -802,10 +808,12 @@ export async function runXhsLeadDiscovery({
       }
     };
 
-    const navigateKeywordSort = async (keyword, sortMode, forceSameUrl) => {
+    const navigateKeywordSort = async (keyword, sortMode, forceSameUrl, prevUrl = "") => {
       const href = buildSearchUrl(keyword, { sort: sortMode });
-      const tab = await navigate(ctx, href, { forceSameUrl });
+      const currentUrl = prevUrl || ctx.tab?.url || "";
+      const tab = await navigate(ctx, href, { forceSameUrl, currentUrl });
       if (!keywordInSearchUrl(tab?.url, keyword)) return null;
+      if (forceSameUrl && currentUrl && currentUrl !== href && tab.url === currentUrl) return null;
       const expected = new URL(href);
       const landing = new URL(tab.url);
       const landingSort = landing.searchParams.get("sort") || "general";
@@ -815,6 +823,7 @@ export async function runXhsLeadDiscovery({
     };
 
     const openKeyword = async (keyword, sortMode) => {
+      let observedUrl = ctx.tab?.url || "";
       if (isXiaohongshuUrl(ctx.tab?.url)) {
         const submitted = await readSearch(ctx, { action: "submit-search", keyword, sort: sortMode });
         await ctx.sleep(READY_POLL_MS);
@@ -829,17 +838,19 @@ export async function runXhsLeadDiscovery({
             }
           }
           const pageUrl = page?.url || submitted.url || ctx.tab?.url || "";
+          observedUrl = pageUrl || observedUrl;
           if (page && isXiaohongshuUrl(pageUrl) && keywordInSearchUrl(pageUrl, keyword)) {
             if (sortMode === "general") {
               rememberPage(pageUrl);
               return pageUrl;
             }
-            const { pageUrl: sortedUrl } = await selectKeywordSort(keyword, sortMode, pageUrl, visibleNoteIds(page.notes));
+            const { pageUrl: sortedUrl, observedUrl: afterSortUrl } = await selectKeywordSort(keyword, sortMode, pageUrl, visibleNoteIds(page.notes));
             if (sortedUrl) return sortedUrl;
+            if (afterSortUrl) observedUrl = afterSortUrl;
           }
         }
       }
-      const pageUrl = await navigateKeywordSort(keyword, sortMode, sortMode !== "general");
+      const pageUrl = await navigateKeywordSort(keyword, sortMode, sortMode !== "general", observedUrl);
       if (!pageUrl) {
         if (!keywordInSearchUrl(ctx.tab?.url, keyword)) {
           const error = new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
@@ -856,12 +867,14 @@ export async function runXhsLeadDiscovery({
         current: Math.max(1, keywordList.indexOf(keyword) + 1),
         total: keywordList.length,
       });
+      let observedUrl = ctx.tab?.url || "";
       if (lastVisibleNoteIds && keywordInSearchUrl(ctx.tab?.url, keyword)) {
-        const { pageUrl, shouldNavigate } = await selectKeywordSort(keyword, sortMode, ctx.tab.url, lastVisibleNoteIds);
+        const { pageUrl, shouldNavigate, observedUrl: afterSortUrl } = await selectKeywordSort(keyword, sortMode, ctx.tab.url, lastVisibleNoteIds);
         if (!shouldNavigate) return pageUrl || null;
+        if (afterSortUrl) observedUrl = afterSortUrl;
       }
       try {
-        const pageUrl = await navigateKeywordSort(keyword, sortMode, true);
+        const pageUrl = await navigateKeywordSort(keyword, sortMode, true, observedUrl);
         if (pageUrl) return pageUrl;
       } catch (error) {
         if (isSortControlHalt(error, signal)) throw error;
