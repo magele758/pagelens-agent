@@ -735,6 +735,26 @@ test("readXhsSearchAndTopics select-sort skips disabled controls and reports sor
   }
 });
 
+test("readXhsSearchAndTopics does not report a general sort change while latest stays active", () => {
+  const url = buildSearchUrl("防晒", { sort: "general" });
+  const page = mount(url, `
+    <div class="sort-bar">
+      <button type="button" aria-selected="true">最新</button>
+      <button type="button" aria-selected="false">综合</button>
+    </div>
+  `);
+  try {
+    const sorted = page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "general" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortLabel, "综合");
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(sorted.url, url);
+    assert.equal(page.document.querySelector('[aria-selected="true"]').textContent, "最新");
+  } finally {
+    page.close();
+  }
+});
+
 const detailHtml = `
   <div class="header-container"><a class="user" href="/user/profile/me123456">我的</a></div>
   <div id="noteContainer" class="note-container">

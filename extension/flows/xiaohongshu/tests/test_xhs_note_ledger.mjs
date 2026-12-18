@@ -695,8 +695,9 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
   test("hydrates from tier 2 and pushes note ids without PII", async () => {
     const area = chromeArea();
     const patterns = [];
+    const account = flow({ ...enterprise().identity, edition: "0-7" });
     const { calls, fetchImpl } = recorder((url) => {
-      if (isIdentityUrl(url)) return jsonResponse(identityFor(enterprise()));
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
       if (url.endsWith("/api/crm/xhs/collected-notes/query")) {
         return jsonResponse({
           ok: true,
@@ -720,7 +721,7 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
       storage: area,
       fetchImpl,
       now: NOW,
-      flowReleaseStatus: enterprise(),
+      flowReleaseStatus: account,
       requestPermission: async (pattern) => {
         patterns.push(pattern);
         return true;
@@ -1098,6 +1099,29 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     const blocked = await pushXhsNotesToBackend([{ noteId: "aaaa1111", status: "collected", at: NOW }], common);
     assert.deepEqual(blocked, { ok: false, synced: 0, code: "unauthorized" });
     assert.equal(calls.filter(call => call.url.includes("/collected-notes/record")).length, 0);
+  });
+
+  test("refuses hydration and Tier 2 writes when only the live cookie has an edition", async () => {
+    const account = enterprise();
+    const cookieIdentity = identityFor(flow({ ...account.identity, edition: "0-7" }));
+    const { calls, fetchImpl } = recorder(url => {
+      if (isIdentityUrl(url)) return jsonResponse(cookieIdentity);
+      if (url.endsWith("/collected-notes/query")) {
+        return jsonResponse({ ok: true, data: { notes: ["remote01"] } });
+      }
+      return jsonResponse({ ok: true, data: { synced: 1 } });
+    });
+    const opts = { storage: chromeArea(), flowReleaseStatus: account, now: NOW, fetchImpl };
+
+    const hydration = await syncXhsNoteLedgerFromBackend(opts);
+    const push = await pushXhsNotesToBackend([{ noteId: "local001", status: "collected", at: NOW }], opts);
+    assert.deepEqual(hydration, { ok: false, source: "identity", added: 0, totalActive: 0, code: "identity_mismatch" });
+    assert.deepEqual(push, { ok: false, synced: 0, code: "identity_mismatch" });
+    assert.deepEqual(calls.map(call => [call.init.method, call.url]), [
+      ["GET", `${BASE}/api/identity`],
+      ["GET", `${BASE}/api/identity`],
+    ]);
+    assert.equal((await loadXhsNoteLedger(opts)).totalActive, 0);
   });
 
   test("rejects unsafe identity responses before hydration, before commit, and before Tier 2 push", async t => {
