@@ -3,6 +3,7 @@ import { createOriginPacer } from "../../lib/agent/origin-pacer.js";
 import {
   XHS_ORIGIN,
   XHS_EXPLORE_URL,
+  XHS_SEARCH_SORTS,
   buildSearchUrl,
   isXiaohongshuUrl,
   openXhsWorkflowTab,
@@ -233,16 +234,26 @@ async function runInTab(ctx, func, args) {
   return result;
 }
 
-async function navigate(ctx, href) {
-  const next = await guarded(ctx, () => openXhsWorkflowTab({
-    tab: ctx.tab,
-    href,
-    signal: ctx.signal,
-    tabs: ctx.tabs,
-    navigateIfMatched: true,
-    allowInactive: ctx.allowInactive,
-  }));
-  ctx.tab = next;
+async function navigate(ctx, href, { forceSameUrl = false } = {}) {
+  const next = await guarded(ctx, async () => {
+    const tab = ctx.tab;
+    if (forceSameUrl && tab?.url === href && (tab.active === true || ctx.allowInactive)) {
+      // Page controls can change the sort without changing the URL.
+      const api = ctx.tabs || globalThis.chrome?.tabs;
+      if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
+      const updated = await api.update(tab.id, { url: href, active: tab.active === true });
+      if (updated?.pendingUrl !== href && updated?.status !== "loading") return null;
+    }
+    return openXhsWorkflowTab({
+      tab,
+      href,
+      signal: ctx.signal,
+      tabs: ctx.tabs,
+      navigateIfMatched: true,
+      allowInactive: ctx.allowInactive,
+    });
+  });
+  if (next) ctx.tab = next;
   return next;
 }
 
@@ -572,10 +583,13 @@ export async function runXhsLeadDiscovery({
   modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
   categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null, background = false,
   dedup = true, excludeNoteIds = [], syncBackendDedup = true,
+  dedupScopeStatus = null, allowBackendDedupWrite = false, confirmBackendDedupWrite = null,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
   if (background && !tab) ctx.allowInactive = true;
   return withXhsLock(signal, async () => {
+    const effectiveStorage = storage ?? globalThis.chrome?.storage ?? null;
+    const hasStorage = Boolean(storageStore(effectiveStorage));
     const effectiveAutoTag = autoTagKeywords !== false;
     const parsedCategoryTags = parseCategoryTags(categoryTags);
     const shouldAutoUpload = autoUploadCrm === true;
@@ -623,15 +637,27 @@ export async function runXhsLeadDiscovery({
       fetchImpl: effectiveFetchImpl,
       signal,
     };
-    const dedupScope = resolveXhsDedupScope({
-      flowReleaseStatus: effectiveFlowReleaseStatus,
-      baseUrl: effectiveGatewayBaseUrl || crmBaseUrl,
-      settings,
-    });
+    const readOnlyRelay = dedupScopeStatus?.readOnlyRelay === true;
+    const effectiveSyncBackendDedup = !readOnlyRelay && syncBackendDedup !== false;
+    const effectiveAllowBackendWrite = !readOnlyRelay && allowBackendDedupWrite === true;
+    const dedupScopeOptions = {
+      flowReleaseStatus: dedupScopeStatus || effectiveFlowReleaseStatus,
+      baseUrl: readOnlyRelay ? dedupScopeStatus.baseUrl : (effectiveGatewayBaseUrl || crmBaseUrl),
+      settings: readOnlyRelay ? null : settings,
+    };
+    const dedupScope = resolveXhsDedupScope(dedupScopeOptions);
+    const ledgerOptions = { scope: dedupScope, storage: effectiveStorage };
+    const backendDedupOptions = {
+      ...dedupScopeOptions,
+      ...ledgerOptions,
+      fetchImpl: effectiveFetchImpl,
+      signal,
+      requestPermission: crm?.requestPermission,
+    };
     let rotationState = { keywords: {}, setOffsets: {} };
-    if (storage) {
+    if (hasStorage) {
       try {
-        const loadedRotation = await loadXhsKeywordRotationState({ scope: dedupScope, storage });
+        const loadedRotation = await loadXhsKeywordRotationState(ledgerOptions);
         if (loadedRotation && typeof loadedRotation === "object") {
           rotationState = {
             keywords: { ...(loadedRotation.keywords || {}) },
@@ -641,29 +667,20 @@ export async function runXhsLeadDiscovery({
       } catch { /* 轮换状态读取失败时从综合排序开始 */ }
     }
     if (dedup !== false) {
-      const shouldSyncBackend = syncBackendDedup !== false
+      const shouldSyncBackend = effectiveSyncBackendDedup
         && noteLimit > 0
-        && (Boolean(storage) || (typeof effectiveFetchImpl === "function" && Boolean(dedupScope.baseUrl)));
+        && (hasStorage || (typeof effectiveFetchImpl === "function" && Boolean(dedupScope.baseUrl)));
       if (shouldSyncBackend) {
         try {
-          backendDedupResult = await syncXhsNoteLedgerFromBackend({
-            scope: dedupScope,
-            storage,
-            fetchImpl: effectiveFetchImpl,
-            flowReleaseStatus: effectiveFlowReleaseStatus,
-            baseUrl: effectiveGatewayBaseUrl || crmBaseUrl,
-            settings,
-            signal,
-            requestPermission: crm?.requestPermission,
-          });
+          backendDedupResult = await syncXhsNoteLedgerFromBackend(backendDedupOptions);
         } catch {
           backendDedupResult = { ok: false, source: "error", added: 0 };
         }
       }
       let ledger = { skipIds: new Set() };
-      if (storage) {
+      if (hasStorage) {
         try {
-          ledger = await loadXhsNoteLedger({ scope: dedupScope, storage });
+          ledger = await loadXhsNoteLedger(ledgerOptions);
         } catch {
           ledger = { skipIds: new Set() };
         }
@@ -734,6 +751,7 @@ export async function runXhsLeadDiscovery({
       await ctx.sleep(READY_POLL_MS);
       let pageUrl = submitted.url || ctx.tab?.url || "";
       let matched = keywordInSearchUrl(pageUrl, keyword);
+      let sortSelected = sortMode === "general";
       if (submitted.searchSubmitted && !matched) {
         const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
         pageUrl = check.url || pageUrl;
@@ -742,10 +760,11 @@ export async function runXhsLeadDiscovery({
       if (submitted.searchSubmitted && sortMode !== "general") {
         const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
         await ctx.sleep(READY_POLL_MS);
+        sortSelected = sorted.sortSelected === true;
         if (sorted?.url) pageUrl = sorted.url;
         matched = matched || keywordInSearchUrl(pageUrl, keyword);
       }
-      if (submitted.searchSubmitted && matched) {
+      if (submitted.searchSubmitted && matched && sortSelected) {
         rememberPage(pageUrl);
         return pageUrl;
       }
@@ -758,14 +777,32 @@ export async function runXhsLeadDiscovery({
         current: Math.max(1, keywordList.indexOf(keyword) + 1),
         total: keywordList.length,
       });
+      const fallbackUrl = buildSearchUrl(keyword, { sort: sortMode });
       if (keywordInSearchUrl(ctx.tab?.url || "", keyword)) {
         const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-        await ctx.sleep(READY_POLL_MS);
-        const pageUrl = sorted?.url || ctx.tab?.url || "";
-        if (pageUrl) rememberPage(pageUrl);
-        return pageUrl || buildSearchUrl(keyword, { sort: sortMode });
+        if (sorted.sortSelected === true) {
+          await ctx.sleep(READY_POLL_MS);
+          const pageUrl = sorted.url || ctx.tab?.url || fallbackUrl;
+          rememberPage(pageUrl);
+          return pageUrl;
+        }
       }
-      return openKeyword(keyword, sortMode);
+      try {
+        const tab = await navigate(ctx, fallbackUrl, { forceSameUrl: true });
+        if (keywordInSearchUrl(tab?.url, keyword)) {
+          const landing = new URL(tab.url);
+          if (landing.pathname === new URL(fallbackUrl).pathname
+            && (landing.searchParams.get("sort") || "general") === XHS_SEARCH_SORTS[sortMode]) {
+            return tab.url;
+          }
+        }
+      } catch (error) {
+        if (error instanceof XhsHalt || error?.name === "AbortError" || signal?.aborted || error?.code === "xhs_tab_changed") {
+          throw error;
+        }
+      }
+      pushWarning(warnings, `未能切换「${keyword}」的「${sortLabel(sortMode)}」排序。`);
+      return null;
     };
 
     const openCard = async (card, keyword, target, sortMode) => {
@@ -974,30 +1011,19 @@ export async function runXhsLeadDiscovery({
     };
 
     const persistLedger = async () => {
-      if (!(storage && ledgerWrites.length)) return;
+      if (!hasStorage || !ledgerWrites.length) return;
       try {
-        await recordXhsNotesToLedger(ledgerWrites, { scope: dedupScope, storage });
-        if (dedup !== false && syncBackendDedup !== false) {
-          try {
-            await pushXhsNotesToBackend(ledgerWrites, {
-              scope: dedupScope,
-              storage,
-              fetchImpl: effectiveFetchImpl,
-              flowReleaseStatus: effectiveFlowReleaseStatus,
-              baseUrl: effectiveGatewayBaseUrl || crmBaseUrl,
-              settings,
-              signal,
-              requestPermission: crm?.requestPermission,
-            });
-          } catch { /* 后端回写失败不中断采集 */ }
-        }
-      } catch { /* 账本写入失败不中断采集 */ }
+        await recordXhsNotesToLedger(ledgerWrites, ledgerOptions);
+        if (dedup === false || !effectiveSyncBackendDedup || !effectiveAllowBackendWrite) return;
+        if (typeof confirmBackendDedupWrite === "function" && await confirmBackendDedupWrite() !== true) return;
+        await pushXhsNotesToBackend(ledgerWrites, backendDedupOptions);
+      } catch { /* 去重记录失败不中断采集 */ }
     };
 
     const persistRotation = async () => {
-      if (!storage) return;
+      if (!hasStorage) return;
       try {
-        await saveXhsKeywordRotationState(rotationState, { scope: dedupScope, storage });
+        await saveXhsKeywordRotationState(rotationState, ledgerOptions);
       } catch { /* 轮换状态写入失败不中断采集 */ }
     };
 
@@ -1126,7 +1152,7 @@ export async function runXhsLeadDiscovery({
       }
       const requestedRaw = String(sort || "general").trim().toLowerCase();
       const adaptiveSort = isAdaptiveSort(requestedRaw);
-      if (keywordList.length > 1 && dedup !== false && storage) {
+      if (keywordList.length > 1 && dedup !== false && hasStorage) {
         const rotated = rotateKeywordsForRun(keywordList, { rotationState });
         if (Array.isArray(rotated?.keywords) && rotated.keywords.length) keywordList = rotated.keywords;
         if (rotated?.setKey) {
@@ -1143,25 +1169,24 @@ export async function runXhsLeadDiscovery({
         const keywordQuota = keywordList.length > 1 ? Math.ceil(remainingNotes / remainingKeywords) : remainingNotes;
         const keywordTarget = Math.min(noteLimit, details.length + keywordQuota);
         emit("search", `搜索关键词「${keyword}」`, { current: i + 1, total: keywordList.length });
-        let currentSort = adaptiveSort
+        const primarySort = adaptiveSort
           ? (pickNextKeywordSort(keyword, { requestedSort: requestedRaw, rotationState, triedSorts: [] }) || "general")
           : (requestedRaw || "general");
         const triedSorts = [];
-        let lastSortForKeyword = currentSort;
         const runSortedPass = async (sortMode, initial) => {
           if (!sortMode || triedSorts.includes(sortMode)) return 0;
-          triedSorts.push(sortMode);
-          sortsTriedSet.add(sortMode);
-          lastSortForKeyword = sortMode;
-          lastUsedSort = sortMode;
           const expectedUrl = initial
             ? await openKeyword(keyword, sortMode)
             : await switchKeywordSort(keyword, sortMode);
+          if (!expectedUrl) return 0;
+          triedSorts.push(sortMode);
+          sortsTriedSet.add(sortMode);
+          lastUsedSort = sortMode;
           passOpens = 0;
           await browseFeed({ keyword, expectedUrl, sortMode, target: keywordTarget });
           return passOpens;
         };
-        const openedCount = await runSortedPass(currentSort, true);
+        const openedCount = await runSortedPass(primarySort, true);
         if (
           adaptiveSort
           && details.length < keywordTarget
@@ -1177,7 +1202,7 @@ export async function runXhsLeadDiscovery({
         }
         const previousRuns = Number(rotationState.keywords?.[keyword]?.runs) || 0;
         rotationState.keywords[keyword] = {
-          lastSort: lastSortForKeyword,
+          lastSort: primarySort,
           at: Date.now(),
           runs: previousRuns + 1,
         };

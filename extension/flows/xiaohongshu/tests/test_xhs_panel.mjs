@@ -5,6 +5,7 @@ import { bindXiaohongshuLeadPanel } from "../panel.js";
 import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 import { XHS_MODEL_PREF_KEY } from "../ai-analyzer.js";
+import { recordXhsNotesToLedger, XHS_DEDUP_PREF_KEY } from "../note-ledger.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -973,6 +974,7 @@ test("auto-upload toggle prechecks permission, persists state, runs end-to-end c
   assert.deepEqual(discoveryRequests[0].categoryTags, ["AI工具", "热点选题"]);
   assert.equal(discoveryRequests[0].autoTagKeywords, true);
   assert.equal(discoveryRequests[0].autoUploadCrm, true);
+  assert.equal(discoveryRequests[0].allowBackendDedupWrite, true);
   assert.equal(discoveryRequests[0].crm.baseUrl, "http://127.0.0.1:8811");
   assert.equal(discoveryRequests[0].crm.resolveIdentity, true);
   assert.equal(typeof discoveryRequests[0].crm.uploadFn, "function");
@@ -1951,4 +1953,29 @@ test("refreshes ledger stats on open and clear, passing the active storage and C
   assert.deepEqual(clearCalls[0], statsCalls[0]);
   assert.equal(statsCalls.length, 2, "successful clearing reloads the displayed ledger totals");
   assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+});
+
+test("uses Chrome storage and keeps dedup writes read-only without auto-upload", async t => {
+  const { byId, change } = mount(t);
+  const local = memoryStorage({ [XHS_DEDUP_PREF_KEY]: { enabled: false } });
+  globalThis.chrome = { storage: { local } };
+  await recordXhsNotesToLedger([{ noteId: "note1234", status: "collected" }]);
+  const discoverLeads = t.mock.fn(async () => report);
+  const open = bindXiaohongshuLeadPanel({ getTargetTab: async () => tab, discoverLeads });
+
+  await open();
+  assert.equal(byId("dedup-enabled").checked, false);
+  assert.match(byId("dedup-stats").textContent, /历史记录 1 篇 · 已采集 1/u);
+  assert.equal(byId("auto-upload-crm").checked, false);
+
+  change("dedup-enabled", true);
+  await t.waitFor(() => assert.deepEqual(local.data[XHS_DEDUP_PREF_KEY], { enabled: true }));
+
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成/u));
+  assert.equal(discoverLeads.mock.callCount(), 1);
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.equal(request.storage, globalThis.chrome.storage);
+  assert.equal(request.dedup, true);
+  assert.equal(request.allowBackendDedupWrite, false);
 });
