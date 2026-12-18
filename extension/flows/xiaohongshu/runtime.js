@@ -266,12 +266,13 @@ async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {
       if (!live || live.id !== tab.id) return null;
       if (live.url) liveUrl = live.url;
     }
-    if (forceSameUrl && (tab?.url === href || liveUrl === href) && (tab?.active === true || ctx.allowInactive)) {
+    if (forceSameUrl && (tab?.url === href || liveUrl === href || live?.pendingUrl === href) && (tab?.active === true || ctx.allowInactive)) {
       // Page controls can change the sort without changing the URL.
       if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
+      const alreadyPendingHref = live?.pendingUrl === href;
       const updated = await api.update(tab.id, { url: href, active: tab.active === true });
-      const acceptedReload = live?.status === "loading"
-        ? (updated?.pendingUrl === href && live?.pendingUrl !== href)
+      const acceptedReload = (live?.status === "loading" || alreadyPendingHref)
+        ? (!alreadyPendingHref && updated?.pendingUrl === href)
         : (updated?.pendingUrl === href || updated?.status === "loading");
       if (!acceptedReload) return null;
     }

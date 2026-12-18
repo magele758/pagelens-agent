@@ -1234,7 +1234,7 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
   const keyword = "护肤";
   const generalUrl = buildSearchUrl(keyword);
   const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
-  for (const mode of ["already-loading", "first-get-rejects"]) {
+  for (const mode of ["already-loading", "first-get-rejects", "pending-target-url"]) {
     const makeHarness = () => {
       const base = createHarness({
         url: XHS_EXPLORE_URL,
@@ -1251,6 +1251,7 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
       const origGet = base.opts.tabs.get;
       let movedToLatest = false;
       let rejectNextGet = false;
+      let pendingCompleted = false;
       base.opts.scripting = {
         async executeScript(req) {
           const arg = req.args[0] || {};
@@ -1259,8 +1260,9 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
             rejectNextGet = mode === "first-get-rejects";
             base.state.tab = {
               ...base.state.tab,
-              url: latestUrl,
-              status: mode === "already-loading" ? "loading" : "complete",
+              url: mode === "pending-target-url" ? generalUrl : latestUrl,
+              ...(mode === "pending-target-url" ? { pendingUrl: latestUrl } : {}),
+              status: mode === "already-loading" || mode === "pending-target-url" ? "loading" : "complete",
             };
             base.state.scripts.push({ name: req.func.name, arg });
             throw new Error("The frame was removed.");
@@ -1278,6 +1280,13 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
           const current = await origGet(id);
           if (movedToLatest && mode === "already-loading" && current) {
             return { ...current, status: "loading" };
+          }
+          if (movedToLatest && mode === "pending-target-url" && current) {
+            if (!pendingCompleted) {
+              pendingCompleted = true;
+              return { ...current, url: generalUrl, pendingUrl: latestUrl, status: "loading" };
+            }
+            return { ...current, url: latestUrl, pendingUrl: undefined, status: "complete" };
           }
           return current;
         },

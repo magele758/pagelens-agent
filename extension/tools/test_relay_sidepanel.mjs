@@ -3056,3 +3056,49 @@ test("quick connect alerts instead of showing green when background task poller 
   assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
   assert.equal(ctx.q("[data-flow-release=status]").dataset.tone, "alert");
 });
+
+test("quick connect never stays green on cached relay or direct polling/catalog refresh when background rejects", async (t) => {
+  // Case A: cached connected relay snapshot, then all fresh relay and poller requests reject.
+  let failRuntime = false;
+  const ctxA = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: true }),
+    onMessage: async () => ({ ok: true, value: healthyTaskRelay() }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: true }) }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctxA.q("#flow-release-relay-enabled").checked, true);
+  failRuntime = true;
+  ctxA.window.chrome.runtime.sendMessage = async (message) => {
+    ctxA.sentMessages.push(message);
+    if (failRuntime) throw new Error("Extension context invalidated.");
+    return { ok: true };
+  };
+  ctxA.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(24);
+  assert.equal(ctxA.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(ctxA.q("[data-flow-release=quick-status]").dataset.tone, "alert");
+  assert.doesNotMatch(ctxA.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
+
+  // Case B: direct mode reopening with polling enabled + catalog refresh while background rejects.
+  const ctxB = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: true }),
+    flowRelease: {
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+    },
+  });
+  ctxB.window.chrome.runtime.sendMessage = async () => {
+    throw new Error("Receiving end does not exist.");
+  };
+  await flushMicrotasks(16);
+  ctxB.document.dispatchEvent(new ctxB.window.CustomEvent("pagelens-flow-catalog", {
+    detail: { ok: true, mode: "remote", flows: [] },
+  }));
+  await flushMicrotasks(8);
+  assert.equal(ctxB.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.notEqual(ctxB.q("[data-flow-release=quick-status]").dataset.tone, "ok");
+  assert.doesNotMatch(ctxB.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
+});

@@ -1353,7 +1353,11 @@ export function bindFlowReleasePanel(root, {
   async function refreshPoller() {
     const raw = await sendFlowTask("pl.flowTasks.status");
     const parsed = unwrapRuntimeMessage(raw);
-    if (parsed && typeof parsed === "object" && parsed.ok !== false && parsed.state) lastPollerStatus = parsed;
+    if (parsed && typeof parsed === "object" && parsed.ok !== false && parsed.state) {
+      lastPollerStatus = parsed;
+    } else if (raw?.ok === false && (raw?.code === "runtime_error" || raw?.code === "runtime_unavailable")) {
+      lastPollerStatus = { state: "error", code: raw.code, lastError: raw.code };
+    }
     if (isDeviceRevoked(lastConfig, lastPollerStatus)) {
       text(pollerLine, REVOKED_POLLER_TEXT);
       applyDeviceLifecycle(lastConfig);
@@ -2086,8 +2090,9 @@ export function bindFlowReleasePanel(root, {
     if (destroyed) return lastRelaySnapshot;
     const stale = seq !== relayStatusSeq;
     if (fresh && !stale) renderRelayStatus(fresh, { seq });
-    const snapshot = stale ? lastRelaySnapshot : (fresh || lastRelaySnapshot);
-    const enabled = snapshot?.enabled === true || (!fresh && !stale && relayEnabledInput?.checked === true);
+    if (!fresh && !stale) return null;
+    const snapshot = stale ? lastRelaySnapshot : fresh;
+    const enabled = snapshot?.enabled === true;
     if (!enabled || snapshot?.connected === true) return snapshot || null;
     const disableSeq = ++relayStatusSeq;
     const raw = await sendRelayMessage({
@@ -2220,9 +2225,14 @@ export function bindFlowReleasePanel(root, {
         if (pollingInput) pollingInput.checked = true;
       }
       const relaySnapshot = await retireBrokenLocalRelay();
-      const liveRelayHealthy = () => (lastRelaySnapshot
-        ? isRelayReadyForTasks(lastRelaySnapshot)
-        : isRelayReadyForTasks(relaySnapshot));
+      const relaySeqAfterRetire = relayStatusSeq;
+      const liveRelayHealthy = () => {
+        if (String(lastPollerStatus?.state || "") === "error") return false;
+        if (!relaySnapshot && relayStatusSeq === relaySeqAfterRetire) return false;
+        return lastRelaySnapshot
+          ? isRelayReadyForTasks(lastRelaySnapshot)
+          : isRelayReadyForTasks(relaySnapshot);
+      };
       const priorPoller = lastPollerStatus;
       const pollResult = normalizePollResult(await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true }));
       rememberPollResult(pollResult, { relayHealthy: liveRelayHealthy(), prior: priorPoller });
