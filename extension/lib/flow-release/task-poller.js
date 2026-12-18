@@ -387,6 +387,7 @@ export function createFlowTaskPoller(deps = {}) {
   let timer = null;
   let busy = false;
   let inPoll = false;
+  let activePollPromise = null;
   let resumeDirectAfterBusy = false;
   let failureStreak = 0;
   let memoryInstanceId = "";
@@ -604,6 +605,7 @@ export function createFlowTaskPoller(deps = {}) {
     generation += 1;
     inPoll = false;
     busy = false;
+    activePollPromise = null;
     resumeDirectAfterBusy = false;
     failureStreak = 0;
     memoryInstanceId = "";
@@ -1466,12 +1468,7 @@ export function createFlowTaskPoller(deps = {}) {
     return { ok: true, task: task.taskId };
   }
 
-  async function poll() {
-    const terminal = await getRevokedStatus();
-    if (terminal) return terminal;
-    if (inPoll || busy) return { ok: true, busy: true, skipped: true };
-    inPoll = true;
-    const operation = beginOperation();
+  async function runPollOperation(operation) {
     try {
       const result = await doPoll(operation);
       return await operationStatus(operation) ?? result;
@@ -1492,9 +1489,29 @@ export function createFlowTaskPoller(deps = {}) {
     }
   }
 
-  async function pollNow() {
+  async function poll() {
     const terminal = await getRevokedStatus();
     if (terminal) return terminal;
+    if (inPoll || busy) return { ok: true, busy: true, skipped: true };
+    inPoll = true;
+    const operation = beginOperation();
+    const promise = runPollOperation(operation);
+    activePollPromise = promise;
+    try {
+      return await promise;
+    } finally {
+      if (activePollPromise === promise) activePollPromise = null;
+    }
+  }
+
+  async function pollNow(options = {}) {
+    const terminal = await getRevokedStatus();
+    if (terminal) return terminal;
+    if (options?.waitForInFlight === true && inPoll && activePollPromise) {
+      const settled = await activePollPromise.catch(() => {});
+      if (settled && typeof settled === "object") return settled;
+      return getStatus();
+    }
     if (inPoll || busy) return { ok: true, busy: true, skipped: true };
     clearArmedTimer();
     return poll();
@@ -1690,7 +1707,9 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function handleMessage(msg) {
     if (msg?.type === "pl.flowTasks.status") return getStatus();
-    if (msg?.type === "pl.flowTasks.pollNow") return pollNow();
+    if (msg?.type === "pl.flowTasks.pollNow") {
+      return pollNow({ waitForInFlight: msg?.waitForInFlight === true });
+    }
     if (msg?.type === "pl.flowTasks.configChanged") return onConfigChanged();
     if (msg?.type === FLOW_RELEASE_MESSAGES.REMOVE_DEVICE) return removeDevice(msg);
     if (msg?.type === FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE) return reconnectDevice(msg);

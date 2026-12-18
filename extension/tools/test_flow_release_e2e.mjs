@@ -1202,3 +1202,145 @@ test("quick connect does not disconnect a relay that connects before setEnabled"
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "true");
 });
+
+test("quick connect waits for the saveConfig poll overlap and never paints green on 401", async t => {
+  const opened = [];
+  const messages = [];
+  const quickTexts = [];
+  let releasePoll;
+  const pollGate = new Promise(resolve => { releasePoll = resolve; });
+  let settled = false;
+  const authPoll = {
+    ok: false,
+    code: "auth_required",
+    status: 401,
+    state: "auth_required",
+    lastError: "auth_required",
+  };
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    permissions: grantHostPermissionOnRequest,
+    request(route) {
+      if (route === "keys") {
+        return Response.json({
+          keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
+        });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "overlap quick connect boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "overlap remote");
+  const quick = block.querySelector("[data-flow-release=quick-status]");
+  const status = block.querySelector("[data-flow-release=status]");
+  const observer = new view.MutationObserver(() => {
+    quickTexts.push(quick.textContent, status.textContent);
+  });
+  observer.observe(block, { subtree: true, characterData: true, childList: true });
+  view.chrome.tabs.create = async (options) => {
+    opened.push(String(options?.url || ""));
+    return { id: 21 };
+  };
+  view.chrome.runtime.sendMessage = async (message) => {
+    messages.push(message);
+    if (message?.type === "pl.flowTasks.configChanged") return { ok: true };
+    if (message?.type === "pl.flowTasks.pollNow") {
+      if (message.waitForInFlight === true) {
+        await pollGate;
+        settled = true;
+        return authPoll;
+      }
+      return { ok: true, busy: true, skipped: true };
+    }
+    if (message?.type === "pl.flowTasks.status") {
+      if (!settled) return { state: "polling", lastError: "", lastPollAt: 0, lastTask: null };
+      return { state: "auth_required", lastError: "auth_required", status: 401, code: "auth_required" };
+    }
+    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.setEnabled") {
+      return { ok: true, value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 } };
+    }
+    return { ok: true };
+  };
+  byId("btn-flow-release-quick-connect").click();
+  await until(() => messages.some(message => message?.type === "pl.flowTasks.pollNow"), "overlap poll requested");
+  const pollMessage = messages.find(message => message?.type === "pl.flowTasks.pollNow");
+  assert.equal(pollMessage.waitForInFlight, true);
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.configChanged"), true);
+  assert.ok(messages.findIndex(message => message?.type === "pl.flowTasks.configChanged")
+    < messages.findIndex(message => message?.type === "pl.flowTasks.pollNow"));
+  assert.equal(byId("btn-flow-release-quick-connect").disabled, true);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.notEqual(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "true");
+  releasePoll();
+  await until(() => quick.textContent.includes("尚未登录公司工作台"), "overlap 401 login");
+  assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(byId("flow-release-ops-link").hidden, false);
+  assert.equal(byId("flow-release-ops-link").getAttribute("href"), `${GATEWAY}/ai-agent-web/ops`);
+  assert.deepEqual(opened, [`${GATEWAY}/ai-agent-web/ops`]);
+  assert.equal(byId("btn-flow-release-quick-connect").disabled, false);
+  assert.doesNotMatch(quick.textContent, /已一键连接/);
+  assert.doesNotMatch(status.textContent, /已一键连接/);
+  assert.equal(quickTexts.some(text => /已一键连接/.test(text)), false);
+  observer.disconnect();
+});
+
+test("quick connect stays neutral when an older pollNow is still skipped and has no settled success", async t => {
+  const opened = [];
+  const messages = [];
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    permissions: grantHostPermissionOnRequest,
+    request(route) {
+      if (route === "keys") {
+        return Response.json({
+          keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
+        });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "skipped quick connect boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "skipped remote");
+  view.chrome.tabs.create = async (options) => {
+    opened.push(String(options?.url || ""));
+    return { id: 22 };
+  };
+  view.chrome.runtime.sendMessage = async (message) => {
+    messages.push(message);
+    if (message?.type === "pl.flowTasks.pollNow") return { ok: true, busy: true, skipped: true };
+    if (message?.type === "pl.flowTasks.status") {
+      return { state: "idle", lastError: "", lastPollAt: 0, lastTask: null };
+    }
+    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.setEnabled") {
+      return { ok: true, value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 } };
+    }
+    return { ok: true };
+  };
+  byId("btn-flow-release-quick-connect").click();
+  await until(() => block.querySelector("[data-flow-release=quick-status]").textContent
+    === "连接配置已保存，正在等待轮询确认登录状态…", "skipped poll stays neutral");
+  assert.equal(block.querySelector("[data-flow-release=status]").textContent, "连接配置已保存，正在等待轮询确认登录状态…");
+  assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "false");
+  assert.equal(opened.length, 0);
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow" && message.waitForInFlight === true), true);
+  assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /已一键连接/);
+  assert.doesNotMatch(block.querySelector("[data-flow-release=status]").textContent, /已一键连接/);
+});
