@@ -821,6 +821,45 @@ test("pollNow waits for an overlapping poll that returns 401 when waitForInFligh
   assert.equal(h.polls().length, 1);
 });
 
+test("pollNow waitForInFlight joins a simultaneous onConfigChanged poll and returns its 401", async () => {
+  let releasePoll;
+  const gate = new Promise(resolve => { releasePoll = resolve; });
+  let markEntered;
+  const entered = new Promise(resolve => { markEntered = resolve; });
+  const h = await createHarness({
+    onFetch: async (call) => {
+      if (String(call.url).endsWith("/tasks/poll")) {
+        markEntered();
+        await gate;
+        return jsonResponse({ code: -702 }, 401);
+      }
+      return jsonResponse({ nextPollAfterMs: 60_000 });
+    },
+  });
+  await seed(h);
+  let waitingSettled = false;
+  const configChanged = h.poller.onConfigChanged();
+  const waiting = h.poller.pollNow({ waitForInFlight: true }).then(result => {
+    waitingSettled = true;
+    return result;
+  });
+  await entered;
+  await flushTasks();
+  assert.equal(waitingSettled, false);
+  releasePoll();
+  const waited = await waiting;
+  await configChanged;
+  assert.equal(waitingSettled, true);
+  assert.deepEqual(waited, { ok: false, code: "auth_required" });
+  assert.equal(waited.busy, undefined);
+  assert.equal(waited.skipped, undefined);
+  assert.notEqual(waited.ok, true);
+  assert.equal(h.polls().length, 1);
+  const status = await h.poller.getStatus();
+  assert.equal(status.state, "auth_required");
+  assert.equal(status.lastError, "auth_required");
+});
+
 test("a rejected or lost report never records success or repeats the execution", async () => {
   for (const [respond, error] of [
     [() => jsonResponse({ ok: false, code: "lease_mismatch" }, 409), "http_409 lease_mismatch"],

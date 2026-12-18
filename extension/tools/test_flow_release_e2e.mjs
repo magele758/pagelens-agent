@@ -1344,3 +1344,65 @@ test("quick connect stays neutral when an older pollNow is still skipped and has
   assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /已一键连接/);
   assert.doesNotMatch(block.querySelector("[data-flow-release=status]").textContent, /已一键连接/);
 });
+
+test("quick connect turns green when a healthy relay is already online and direct poll is skipped", async t => {
+  const messages = [];
+  const relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+  };
+  const { byId, ready } = mount(t, {
+    defaults: {
+      enabled: true,
+      locked: true,
+      baseUrl: GATEWAY,
+      trustedPublicKeys: { "fixture-key": "abc" },
+    },
+    permissions: grantHostPermissionOnRequest,
+    request(route) {
+      if (route === "keys") {
+        return Response.json({
+          keys: [{ keyId: "fixture-key", publicKey: "fixture-public-key", status: "active" }],
+        });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "healthy relay quick connect boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "远程受控", "healthy relay remote");
+  await view.chrome.storage.local.set({ "pagelens.relay.status.v1": relay });
+  await until(() => byId("flow-release-relay-enabled").checked === true, "healthy relay switch is on");
+  view.chrome.runtime.sendMessage = async (message) => {
+    messages.push(message);
+    if (message?.type === "pl.flowTasks.pollNow") {
+      return { ok: true, mode: "relay", skipped: true, reason: "relay_connected" };
+    }
+    if (message?.type === "pl.flowTasks.status") {
+      return { state: "relay_connected", mode: "relay", lastError: "", lastPollAt: 0, lastTask: null };
+    }
+    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.setEnabled") {
+      return { ok: true, value: relay };
+    }
+    return { ok: true };
+  };
+  byId("btn-flow-release-quick-connect").click();
+  await until(() => block.querySelector("[data-flow-release=quick-status]").textContent
+    === "已通过本机中继连接，可直接接收 Bot 任务。", "healthy relay quick connect");
+  assert.equal(block.querySelector("[data-flow-release=status]").textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
+  assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(byId("btn-flow-release-quick-connect").textContent, "重新检查连接");
+  assert.equal(byId("flow-release-relay-enabled").checked, true);
+  assert.equal(messages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+  assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /正在等待轮询确认登录状态/);
+  assert.doesNotMatch(block.querySelector("[data-flow-release=status]").textContent, /正在等待轮询确认登录状态/);
+});

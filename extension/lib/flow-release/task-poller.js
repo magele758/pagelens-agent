@@ -1489,30 +1489,75 @@ export function createFlowTaskPoller(deps = {}) {
     }
   }
 
-  async function poll() {
-    const terminal = await getRevokedStatus();
-    if (terminal) return terminal;
-    if (inPoll || busy) return { ok: true, busy: true, skipped: true };
-    inPoll = true;
+  function claimPollCycle() {
+    if (inPoll || busy || activePollPromise) return null;
     const operation = beginOperation();
-    const promise = runPollOperation(operation);
-    activePollPromise = promise;
+    let settle;
+    const lifecycle = new Promise(resolve => { settle = resolve; });
+    inPoll = true;
+    activePollPromise = lifecycle;
+    return { operation, lifecycle, settle };
+  }
+
+  function releasePollCycle(operation, lifecycle) {
+    const ownsCycle = activePollPromise === lifecycle;
+    if (ownsCycle && operation.epoch === generation && inPoll) inPoll = false;
+    if (ownsCycle) activePollPromise = null;
+    activeControllers.delete(operation.controller);
+  }
+
+  async function poll() {
+    const claimed = claimPollCycle();
+    if (!claimed) return { ok: true, busy: true, skipped: true };
+    const { operation, lifecycle, settle } = claimed;
     try {
-      return await promise;
+      const terminal = await getRevokedStatus();
+      if (terminal) {
+        settle(terminal);
+        return terminal;
+      }
+      const result = await runPollOperation(operation);
+      settle(result);
+      return result;
+    } catch (error) {
+      const failed = { ok: false, code: "poll_failed", error: error?.message || "poll_failed" };
+      settle(failed);
+      return failed;
     } finally {
-      if (activePollPromise === promise) activePollPromise = null;
+      releasePollCycle(operation, lifecycle);
+    }
+  }
+
+  async function joinPollNow() {
+    for (;;) {
+      const inflight = activePollPromise;
+      if (inflight) {
+        const settled = await inflight.catch(() => {});
+        if (activePollPromise && activePollPromise !== inflight) continue;
+        if (settled && typeof settled === "object") return settled;
+        return getStatus();
+      }
+      if (inPoll) {
+        await Promise.resolve();
+        if (activePollPromise) continue;
+        if (inPoll) return { ok: true, busy: true, skipped: true };
+      }
+      const terminal = await getRevokedStatus();
+      if (terminal) return terminal;
+      if (activePollPromise || inPoll) continue;
+      if (busy) return { ok: true, busy: true, skipped: true };
+      clearArmedTimer();
+      const result = await poll();
+      if (result?.busy === true && result?.skipped === true && (activePollPromise || inPoll)) continue;
+      return result;
     }
   }
 
   async function pollNow(options = {}) {
+    if (options?.waitForInFlight === true) return joinPollNow();
     const terminal = await getRevokedStatus();
     if (terminal) return terminal;
-    if (options?.waitForInFlight === true && inPoll && activePollPromise) {
-      const settled = await activePollPromise.catch(() => {});
-      if (settled && typeof settled === "object") return settled;
-      return getStatus();
-    }
-    if (inPoll || busy) return { ok: true, busy: true, skipped: true };
+    if (inPoll || busy || activePollPromise) return { ok: true, busy: true, skipped: true };
     clearArmedTimer();
     return poll();
   }
