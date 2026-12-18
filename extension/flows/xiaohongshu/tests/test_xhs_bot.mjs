@@ -89,8 +89,13 @@ function installFakeTimers(t) {
 
 function installBotHarness(t) {
   const previous = globalThis.chrome;
-  t.after(() => { globalThis.chrome = previous; });
+  const previousFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.chrome = previous;
+    globalThis.fetch = previousFetch;
+  });
   globalThis.chrome = { permissions: { contains: async () => true } };
+  globalThis.fetch = async () => Response.json({ ok: false }, { status: 404 });
   return installFakeTimers(t);
 }
 

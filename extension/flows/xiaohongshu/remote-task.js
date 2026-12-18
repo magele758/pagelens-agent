@@ -248,6 +248,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       storage: opts.storage,
       fetchImpl: opts.fetchImpl,
       flowReleaseStatus: opts.flowReleaseStatus,
+      requestCrmPermission: async pattern => (await permissions?.contains?.({ origins: [pattern] })) === true,
       uploadToCrm: input => uploadXhsBotLeads(input, plan, opts),
       getTab: async () => undefined,
       tabs: {

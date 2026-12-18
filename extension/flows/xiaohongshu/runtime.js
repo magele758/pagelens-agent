@@ -642,6 +642,7 @@ export async function runXhsLeadDiscovery({
     }
     if (dedup !== false) {
       const shouldSyncBackend = syncBackendDedup !== false
+        && noteLimit > 0
         && (Boolean(storage) || (typeof effectiveFetchImpl === "function" && Boolean(dedupScope.baseUrl)));
       if (shouldSyncBackend) {
         try {
