@@ -267,10 +267,13 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const tab = { id: 42, windowId: 7 };
   const names = ['One', 'Two', 'Three'];
   let current = '', clicks = 0;
+  const steps = [];
   const manager = createTemuLoginAccounts(api, {
     session: async () => {
       if (!current) throw Object.assign(Error(), { code: 'login-required' });
-      return { tab, name: current };
+      const name = current;
+      steps.push('read:' + name);
+      return { tab, name, release: async () => steps.push('release:' + name) };
     },
     recover: async (_, options) => {
       options.onCredentialLogin();
@@ -319,6 +322,7 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const input = { id, platformId, fromShopName: 'One', shopName: 'Two' };
   assert.throws(() => platformAccountRequest({ ...input, action: 'switch-shop', url: 'bad' }));
   const switched = await call('switch-shop', platformAccountRequest({ ...input, action: 'switch-shop' }).payload);
+  assert.deepEqual(steps.slice(-4), ['read:One', 'read:Two', 'release:Two', 'release:One']);
   assert.equal(switched.current.accountId, id);
   assert.equal(switched.current.shopName, 'Two');
   assert.equal(switched.current.managementType, 'semi');

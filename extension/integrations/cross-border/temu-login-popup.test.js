@@ -94,6 +94,7 @@ test('background recovery pins authorization and submission to the same official
   const popup = { id: 2, windowId: 5, openerTabId: 1, url: origin + path };
   const documentId = 'official-popup-document';
   const actions = [];
+  const closed = [];
   let observed;
   let agreed = false;
   const api = {
@@ -104,6 +105,7 @@ test('background recovery pins authorization and submission to the same official
       removeListener: listener => { assert.equal(listener, observed); },
     } },
     tabs: {
+      async remove(id) { closed.push(id); },
       async create({ active }) { assert.equal(active, false); return source; },
       async get(id) { return id === source.id ? { ...source } : popup; },
       async update() { assert.fail('Background login requested tab focus'); },
@@ -142,6 +144,7 @@ test('background recovery pins authorization and submission to the same official
     api, signal: AbortSignal.timeout(3000), onOfficialApproval: () => { approvedCallback++; },
   });
   assert.equal(result.url, source.url);
+  assert.deepEqual(closed, [popup.id]);
   assert.deepEqual(actions, ['fill', 'approve', 'submit']);
   assert.equal(approvedCallback, 1);
 });

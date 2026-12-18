@@ -663,7 +663,7 @@ export function createTemuLoginAccounts(api, {
           target === shopName || input.fromShopName !== shopName || current.verifiedShop !== shopName) throw fail();
       await readSellerRights();
       const signal = AbortSignal.timeout(160_000);
-      const options = { chromeApi: browser, keep: true, region: 'global', signal };
+      const options = { chromeApi: browser, keep: true, accountOnly: true, region: 'global', signal };
       const seller = await session('temu', options);
       const tabId = seller?.tab?.id;
       try {
@@ -674,24 +674,24 @@ export function createTemuLoginAccounts(api, {
         await save({ ...current, currentView: { status: 'unknown' } });
         const clicked = await readShopMenu(browser, seller, signal, target, menuNames).catch(() => undefined);
         if (clicked === null) throw fail();
+        while (!signal.aborted) {
+          await waitForTemu(signal, 400);
+          const next = await session('temu', { ...options, create: false, preferredTabId: tabId }).catch(() => null);
+          if (!next) continue;
+          try {
+            if (next.tab?.id !== tabId) throw fail();
+            if (shopKey(next.name) === shopName) continue;
+            if (shopKey(next.name) !== target) throw fail();
+            const active = await sellerCurrent(current, next, signal);
+            const nextNames = menuNamesOf(active);
+            if (active.accountId !== entry.id || nextNames?.length !== menuNames.length ||
+                !menuNames.every(n => nextNames.includes(n))) throw fail();
+            await rememberActive(current, active);
+            return result();
+          } finally { await next.release?.().catch(() => {}); }
+        }
+        throw fail();
       } finally { await seller?.release?.().catch(() => {}); }
-      while (!signal.aborted) {
-        await waitForTemu(signal, 400);
-        const next = await session('temu', { ...options, create: false, preferredTabId: tabId }).catch(() => null);
-        if (!next) continue;
-        try {
-          if (next.tab?.id !== tabId) throw fail();
-          if (shopKey(next.name) === shopName) continue;
-          if (shopKey(next.name) !== target) throw fail();
-          const active = await sellerCurrent(current, next, signal);
-          const nextNames = menuNamesOf(active);
-          if (active.accountId !== entry.id || nextNames?.length !== menuNames.length ||
-              !menuNames.every(n => nextNames.includes(n))) throw fail();
-          await rememberActive(current, active);
-          return result();
-        } finally { await next.release?.().catch(() => {}); }
-      }
-      throw fail();
     }
     if (action === 'save') {
       if (!boundedLabel(input.label) || input.label.length > 64) throw invalid();
@@ -827,7 +827,7 @@ export function createTemuLoginAccounts(api, {
       switching = withTaskIndicator(api, '登录 Temu', async loginApi => {
         let seller;
         let sourceTabId, sourceOwned;
-        try { seller = await session('temu', { signal, chromeApi: loginApi, keep: true }); }
+        try { seller = await session('temu', { signal, chromeApi: loginApi, keep: true, closeAfterSignOut: true }); }
         catch (error) {
           if (!usableLogin.has(error.code)) throw error;
           sourceTabId = error.login?.tabId;
