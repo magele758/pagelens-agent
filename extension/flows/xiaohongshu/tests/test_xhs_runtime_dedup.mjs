@@ -144,6 +144,11 @@ function createHarness(world = {}) {
           const sortSelected = !world.failSortSelections?.includes(arg.sort);
           const beforeSort = activeSort;
           if (sortSelected && !inert) activeSort = arg.sort || "general";
+          if (sortSelected && inert && world.inertSortQueryNoise) {
+            const noisy = new URL(state.tab.url);
+            noisy.searchParams.set("x", "1");
+            state.tab.url = noisy.href;
+          }
           const result = { ...searchView(arg), action: "select-sort", sortSelected, sortChanged: activeSort !== beforeSort, sortLabel: activeSort };
           return [{ result }];
         }
@@ -866,6 +871,119 @@ await test("select-sort 脚本注入被拒绝时回退到排序 URL 并继续采
   assert.deepEqual(report.details.map(item => item.noteId), [fresh]);
   assert.deepEqual(report.summary.sortsTried, ["general", "latest"]);
   assert.equal(report.summary.halted, undefined);
+});
+
+await test("首次最新排序点击只改无关参数时，仍导航到最新 URL 再采集", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const oldNote = "noiseOld01";
+  const fresh = "noiseNew01";
+  const { opts, state } = createHarness({
+    url: XHS_EXPLORE_URL,
+    submitSearchSort: "general",
+    inertSortSelections: ["latest"],
+    inertSortQueryNoise: true,
+    search: {
+      [keyword]: {
+        general: { notes: [note(oldNote, "综合旧笔记")] },
+        latest: { notes: [note(fresh, "最新新笔记")] },
+      },
+    },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "latest",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.navigations, [generalUrl, latestUrl]);
+  assert.deepEqual(state.tabUpdates, [latestUrl]);
+  assert.deepEqual(state.clicks, [fresh]);
+  assert.deepEqual(report.details.map(item => item.noteId), [fresh]);
+  assert.deepEqual(report.summary.sortsTried, ["latest"]);
+  assert.equal(report.summary.effectiveSort, "latest");
+});
+
+await test("首次最新排序点击只改无关参数且导航被拒绝时，不把综合结果记成最新", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const generalNote = "noiseStale1";
+  const { opts, state } = createHarness({
+    url: XHS_EXPLORE_URL,
+    submitSearchSort: "general",
+    inertSortSelections: ["latest"],
+    inertSortQueryNoise: true,
+    ignoreUpdatesTo: [latestUrl, generalUrl],
+    search: {
+      [keyword]: {
+        general: { notes: [note(generalNote, "综合旧笔记")] },
+        latest: { notes: [note("noiseFresh1", "最新新笔记")] },
+      },
+    },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "latest",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.tabUpdates, [latestUrl, generalUrl]);
+  assert.deepEqual(state.clicks, [generalNote]);
+  assert.deepEqual(report.details.map(item => item.noteId), [generalNote]);
+  assert.deepEqual(report.summary.sortsTried, ["general"]);
+  assert.equal(report.summary.effectiveSort, "general");
+});
+
+await test("回退最新排序点击只改无关参数时，仍导航到最新 URL 再采集", async () => {
+  const keyword = "护肤";
+  const oldNote = "noiseFbOld1";
+  const fresh = "noiseFbNew1";
+  const { opts, state } = createHarness({
+    ...fallbackSortWorld(keyword, oldNote, fresh),
+    inertSortSelections: ["latest"],
+    inertSortQueryNoise: true,
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.navigations, [buildSearchUrl(keyword), buildSearchUrl(keyword, { sort: "latest" })]);
+  assert.deepEqual(state.clicks, [fresh]);
+  assert.deepEqual(report.details.map(item => item.noteId), [fresh]);
+  assert.deepEqual(report.summary.sortsTried, ["general", "latest"]);
+  assert.equal(report.summary.effectiveSort, "latest");
+});
+
+await test("回退最新排序点击只改无关参数且导航被拒绝时，不把综合结果记成最新", async () => {
+  const keyword = "护肤";
+  const oldNote = "noiseFbStale";
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const { opts, state } = createHarness({
+    search: { [keyword]: { notes: [note(oldNote, "综合旧笔记")] } },
+    inertSortSelections: ["latest"],
+    inertSortQueryNoise: true,
+    ignoreUpdatesTo: [latestUrl],
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.tabUpdates, [latestUrl]);
+  assert.deepEqual(state.navigations, [buildSearchUrl(keyword)]);
+  assert.deepEqual(state.clicks, []);
+  assert.equal(report.details.some(item => item.noteId === oldNote), false);
+  assert.deepEqual(report.summary.sortsTried, ["general"]);
+  assert.equal(report.summary.effectiveSort, "general");
 });
 
 await test("select-sort 未改变排序且信息流未变时回退到排序 URL", async () => {
