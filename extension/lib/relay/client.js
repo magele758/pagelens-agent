@@ -31,6 +31,7 @@ import {
   isValidDeviceId,
   loadRelayConfig,
   readProfileMarker,
+  RELAY_DEFAULT_DIRECT_MIGRATION_KEY,
   RELAY_LEASES_STORAGE_KEY,
   RELAY_STATUS_STORAGE_KEY,
   saveRelayConfig,
@@ -377,6 +378,9 @@ export function createRelayClient(deps = {}) {
   let lastDaemonReachable = false;
   let pairingInFlight = false;
   let activeBootstrapPromise = null;
+  let explicitRelayOptIn = false;
+  let defaultDirectMigrated = false;
+  let defaultDirectMigrationPromise = null;
   let memoryMachineId = "";
   let activeConfig = { enabled: false, port: 0, relayId: "", browserToken: "", authSeq: 0, preferredLeader: false };
   let daemonStatus = defaultDaemonStatus();
@@ -2297,6 +2301,7 @@ export function createRelayClient(deps = {}) {
         ? Number(json.authSeq)
         : 1;
       const isCurrentPair = () => gen === socketGeneration && !unregisterPromise;
+      explicitRelayOptIn = true;
       const savedConfig = await saveRelayConfig({
         enabled: true,
         port: nextPort,
@@ -2305,6 +2310,7 @@ export function createRelayClient(deps = {}) {
         authSeq: nextAuthSeq,
       }, storage, { isCurrent: isCurrentPair });
       if (!savedConfig || !isCurrentPair()) return { ok: false, code: "cancelled" };
+      await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
       activeConfig = savedConfig;
       await syncDeviceIdToStorage(json.deviceId, gen, { allowStopped: true });
       if (gen !== socketGeneration || unregisterPromise) return { ok: false, code: "cancelled" };
@@ -2460,6 +2466,7 @@ export function createRelayClient(deps = {}) {
         return disconnect({ keepEnabled: false, configPatch: patch });
       }
     }
+    explicitRelayOptIn = true;
     const gen = socketGeneration;
     const isCurrent = () => gen === socketGeneration && !unregisterPromise && !stopPromise;
     if (await readRelayRevocation() || await readSharedRevocation()) {
@@ -2479,12 +2486,55 @@ export function createRelayClient(deps = {}) {
       }
       return buildStatusSnapshot();
     }
+    await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
     activeConfig = config;
     const conn = await connect();
     if (conn?.code === "device_revoked") {
       return buildRevokedEnableResponse();
     }
     return buildStatusSnapshot();
+  }
+
+  function migrateDefaultDirect() {
+    if (defaultDirectMigrated) return Promise.resolve({ migrated: false, disabledRelay: false });
+    if (defaultDirectMigrationPromise) return defaultDirectMigrationPromise;
+    const run = (async () => {
+      if (explicitRelayOptIn) {
+        await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
+        defaultDirectMigrated = true;
+        return { migrated: false, disabledRelay: false };
+      }
+      const already = await storage.get(RELAY_DEFAULT_DIRECT_MIGRATION_KEY);
+      if (already === true) {
+        defaultDirectMigrated = true;
+        return { migrated: false, disabledRelay: false };
+      }
+      if (explicitRelayOptIn) {
+        await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
+        defaultDirectMigrated = true;
+        return { migrated: false, disabledRelay: false };
+      }
+      const config = await loadRelayConfig(storage);
+      if (explicitRelayOptIn) {
+        await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
+        defaultDirectMigrated = true;
+        return { migrated: false, disabledRelay: false };
+      }
+      if (config.enabled) {
+        await setEnabled(false, { preferredLeader: false });
+        await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
+        defaultDirectMigrated = true;
+        return { migrated: true, disabledRelay: true };
+      }
+      await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
+      defaultDirectMigrated = true;
+      return { migrated: true, disabledRelay: false };
+    })();
+    defaultDirectMigrationPromise = run;
+    void run.finally(() => {
+      if (defaultDirectMigrationPromise === run) defaultDirectMigrationPromise = null;
+    }).catch(() => {});
+    return run;
   }
 
   async function kick() {
@@ -2583,6 +2633,7 @@ export function createRelayClient(deps = {}) {
 
   const api = {
     kick,
+    migrateDefaultDirect,
     connect,
     disconnect,
     unregisterAndDisconnect,

@@ -1552,6 +1552,9 @@ export function bindFlowReleasePanel(root, {
       relayToggleInFlight = false;
       renderRelayStatus(unwrapped);
       await Promise.all([refreshRelayStatus(), refreshPoller()]);
+      if (nextEnabled && isRelayReadyForTasks(lastRelaySnapshot) && !pollerBlocksQuickConnect(lastPollerStatus)) {
+        presentQuickConnectRelay();
+      }
       paintRelayToggleResult(nextEnabled);
     } catch (error) {
       relayToggleInFlight = false;
@@ -2093,7 +2096,7 @@ export function bindFlowReleasePanel(root, {
     };
   }
 
-  async function retireBrokenLocalRelay() {
+  async function disableLocalRelayForDirect() {
     const seq = ++relayStatusSeq;
     const snapBefore = relaySnapshotSeq;
     const fresh = await readFreshRelaySnapshot();
@@ -2102,30 +2105,30 @@ export function bindFlowReleasePanel(root, {
     if (fresh && !stale) renderRelayStatus(fresh, { seq });
     if (!fresh) {
       if (relaySnapshotSeq !== snapBefore) return lastRelaySnapshot;
-      if (lastRelaySnapshot?.connected === true) return null;
-      const enabled = lastRelaySnapshot?.enabled === true || relayEnabledInput?.checked === true;
+      const enabled = lastRelaySnapshot?.enabled === true
+        || lastRelaySnapshot?.connected === true
+        || relayEnabledInput?.checked === true;
       if (!enabled) return null;
     }
     const snapshot = fresh && !stale ? fresh : lastRelaySnapshot;
-    const enabled = snapshot?.enabled === true || (!fresh && relayEnabledInput?.checked === true);
-    if (!enabled || snapshot?.connected === true) return snapshot || null;
+    const enabled = snapshot?.enabled === true
+      || snapshot?.connected === true
+      || (!fresh && relayEnabledInput?.checked === true);
+    if (!enabled) return snapshot || null;
     const disableSeq = ++relayStatusSeq;
     const raw = await sendRelayMessage({
       type: "pl.relay.setEnabled",
       enabled: false,
-      ifDisconnected: true,
     });
     if (destroyed || disableSeq !== relayStatusSeq) return lastRelaySnapshot;
+    if (raw == null) return null;
     const unwrapped = unwrapRuntimeMessage(raw);
     const hasSnapshot = unwrapped && (
       Object.hasOwn(unwrapped, "enabled")
       || Object.hasOwn(unwrapped, "state")
       || Object.hasOwn(unwrapped, "connected")
     );
-    if (hasSnapshot && unwrapped.connected === true) {
-      renderRelayStatus(unwrapped, { seq: disableSeq });
-      return lastRelaySnapshot;
-    }
+    if (!unwrapped || (unwrapped.ok === false && !hasSnapshot)) return null;
     const next = hasSnapshot
       ? { ...unwrapped, enabled: false, connected: false }
       : {
@@ -2239,7 +2242,7 @@ export function bindFlowReleasePanel(root, {
         lastConfig = { ...lastConfig, enabled: true, baseUrl: lastConfig.baseUrl || baseUrl, taskPollingEnabled: true };
         if (pollingInput) pollingInput.checked = true;
       }
-      const relaySnapshot = await retireBrokenLocalRelay();
+      const relaySnapshot = await disableLocalRelayForDirect();
       const relaySnapAfterRetire = relaySnapshotSeq;
       const liveRelayHealthy = () => {
         if (String(lastPollerStatus?.state || "") === "error") return false;
@@ -2359,6 +2362,23 @@ export function bindFlowReleasePanel(root, {
         return;
       }
       if (result.status) renderConnection(result.status);
+      if (typeof flowRelease.saveConfig === "function") {
+        const saved = await flowRelease.saveConfig({ taskPollingEnabled: true });
+        const savedConfig = saved && typeof saved === "object" ? saved : {};
+        lastConfig = {
+          ...(lastConfig || {}),
+          ...savedConfig,
+          enabled: savedConfig.enabled !== false,
+          baseUrl: savedConfig.baseUrl || lastConfig?.baseUrl || (baseInput?.value || "").trim(),
+          taskPollingEnabled: true,
+        };
+        if (pollingInput) pollingInput.checked = true;
+      } else if (lastConfig) {
+        lastConfig = { ...lastConfig, enabled: true, taskPollingEnabled: true };
+        if (pollingInput) pollingInput.checked = true;
+      }
+      await disableLocalRelayForDirect();
+      await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true });
       await refreshAfterChange("已连接公司网关，正在同步工作流…");
     } catch (error) {
       setStatus(error?.message || "连接失败", "alert");

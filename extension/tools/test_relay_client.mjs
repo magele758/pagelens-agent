@@ -32,6 +32,7 @@ import {
   loadRelayConfig,
   PROFILE_MARKER_STORAGE_KEY,
   RELAY_CONFIG_STORAGE_KEY,
+  RELAY_DEFAULT_DIRECT_MIGRATION_KEY,
   RELAY_LEASES_STORAGE_KEY,
   RELAY_STATUS_STORAGE_KEY,
   saveRelayConfig,
@@ -8620,5 +8621,67 @@ test("P1: setEnabled(false, { ifDisconnected: true }) preserves a connected rela
     assert.equal((await loadRelayConfig(offlineStorage)).enabled, false);
   } finally {
     await offline.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
+
+test("migrateDefaultDirect disables legacy relay once, wakes direct polling, and preserves later opt-in", async () => {
+  const storage = createMemoryStorage();
+  const pollerEvents = [];
+  await saveRelayConfig({
+    enabled: true,
+    preferredLeader: true,
+    port: 47821,
+    relayId: "plr_host_legacy",
+    browserToken: "legacy-token",
+    authSeq: 2,
+  }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    alarms: { async create() {}, async clear() {} },
+    fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+    createWebSocket: () => createMockWebSocket(),
+    flowTasks: {
+      onRelayStateChanged(event) {
+        pollerEvents.push(event);
+      },
+    },
+  });
+
+  try {
+    const first = await client.migrateDefaultDirect();
+    assert.deepEqual(first, { migrated: true, disabledRelay: true });
+    assert.equal(await storage.get(RELAY_DEFAULT_DIRECT_MIGRATION_KEY), true);
+    const afterFirst = await loadRelayConfig(storage);
+    assert.equal(afterFirst.enabled, false);
+    assert.equal(afterFirst.preferredLeader, false);
+    assert.equal(pollerEvents.some((ev) => ev?.aggregating === false), true);
+
+    const second = await client.migrateDefaultDirect();
+    assert.deepEqual(second, { migrated: false, disabledRelay: false });
+
+    // User explicitly opts back into local relay later; a fresh client (SW restart) must keep it enabled.
+    await client.setEnabled(true);
+    assert.equal((await loadRelayConfig(storage)).enabled, true);
+
+    const restarted = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+      createWebSocket: () => createMockWebSocket(),
+    });
+    try {
+      const third = await restarted.migrateDefaultDirect();
+      assert.deepEqual(third, { migrated: false, disabledRelay: false });
+      assert.equal((await loadRelayConfig(storage)).enabled, true);
+    } finally {
+      await restarted.disconnect({ keepEnabled: true }).catch(() => {});
+    }
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
   }
 });

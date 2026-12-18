@@ -21,6 +21,7 @@ import {
 export const RELAY_CONFIG_STORAGE_KEY = "pagelens.relay.config.v1";
 export const RELAY_STATUS_STORAGE_KEY = "pagelens.relay.status.v1";
 export const RELAY_LEASES_STORAGE_KEY = "pagelens.relay.leases.v1";
+export const RELAY_DEFAULT_DIRECT_MIGRATION_KEY = "pagelens.relay.defaultDirectMigrated.v1";
 export const PROFILE_MARKER_STORAGE_KEY = "savedTabGroupsProfileMarker";
 
 export const DEFAULT_RELAY_CONFIG = Object.freeze({
