@@ -519,7 +519,7 @@ export function createTemuLoginAccounts(api, {
   const readSellerRights = async (login = false) => {
     const access = login ? TEMU_LOGIN_ACCESS : { origins: TEMU_LOGIN_ACCESS.origins.slice(0, 1) };
     if (!await api.permissions.contains(access))
-      throw accountError(login ? 'seller-permission' : 'unavailable', '请在登录时允许 PageLens 访问 Temu 卖家中心。');
+      throw accountError(login ? 'seller-permission' : 'unavailable', '请在登录时允许跨境助手访问 Temu 卖家中心。');
   };
   function withoutAccount(current, input) {
     const entry = current.accounts.find(row => row.id === input.id && platformIdOf(row) === input.platformId);

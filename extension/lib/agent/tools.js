@@ -840,7 +840,7 @@ export function createAgentTools(ctx) {
     },
     {
       name: "create_window",
-      description: "新开独立的普通 Chrome 窗口。可指定网页，省略网址时打开新标签页。当前任务继续使用原窗口。可在新窗口打开 PageLens 侧栏开始另一项任务。",
+      description: "新开独立的普通 Chrome 窗口。可指定网页，省略网址时打开新标签页。当前任务继续使用原窗口。可在新窗口打开跨境助手侧栏开始另一项任务。",
       parameters: obj({
         url: { type: "string", description: "可选的 http(s) URL" },
         focused: { type: "boolean", description: "是否切换到新窗口，默认 false" },
@@ -972,7 +972,7 @@ export function createAgentTools(ctx) {
     },
     {
       name: "close_task_group",
-      description: "关闭 PageLens 任务分组里的标签页。仅在用户明确要求关闭这批标签时用。",
+      description: "关闭跨境助手任务分组里的标签页。仅在用户明确要求关闭这批标签时用。",
       parameters: obj({}),
       async execute() {
         const windowId = requireBoundWindowId(ctx, "关闭任务分组");
@@ -1178,7 +1178,7 @@ export function createAgentTools(ctx) {
     },
     {
       name: "remember",
-      description: "保存短笔记，同一 Chrome 配置中的其他 PageLens 任务可用 recall 按键读取。不要存密钥。",
+      description: "保存短笔记，同一 Chrome 配置中的其他跨境助手任务可用 recall 按键读取。不要存密钥。",
       parameters: obj(
         {
           key: { type: "string", description: "笔记键" },
@@ -1363,7 +1363,7 @@ export function createAgentTools(ctx) {
         const id = await chrome.notifications.create({
           type: "basic",
           iconUrl: extensionUrl("icons/icon48.png"),
-          title: String(args.title || "PageLens"),
+          title: String(args.title || "跨境助手"),
           message: String(args.message || ""),
         });
         return `已通知（${id || "ok"}）。`;
@@ -1385,7 +1385,7 @@ export function createAgentTools(ctx) {
         return toToolText({
           automa: { installedOnPage: Boolean(probe.automa), tools: ["automa_execute"] },
           cose: { installedOnPage: Boolean(probe.cose), tools: ["cose_accounts", "cose_publish"] },
-          note: "未列出的已装扩展没有对外接口，PageLens 调不到。",
+          note: "未列出的已装扩展没有对外接口，跨境助手调不到。",
         });
       },
     },
@@ -1474,7 +1474,7 @@ export function createAgentTools(ctx) {
     },
     {
       name: "read_library",
-      description: "读取文稿文件夹内的笔记文本（如 PageLens/sessions/、剪藏）。",
+      description: "读取文稿文件夹内的笔记文本（如 跨境助手/sessions/、剪藏）。",
       parameters: obj({ path: { type: "string", description: "相对路径" } }, ["path"]),
       async execute(args) {
         try {
@@ -1492,7 +1492,7 @@ export function createAgentTools(ctx) {
         "向文稿文件夹写入笔记文本（md / txt / json）。只在用户明确要求保存笔记时用。导入当前对话请用 save_session_note。不要写密钥。",
       parameters: obj(
         {
-          path: { type: "string", description: "相对路径，如 PageLens/sessions/note.md" },
+          path: { type: "string", description: "相对路径，如 跨境助手/sessions/note.md" },
           text: { type: "string", description: "文件全文" },
         },
         ["path", "text"],
@@ -1508,7 +1508,7 @@ export function createAgentTools(ctx) {
     {
       name: "save_session_note",
       description:
-        "把一场对话写成带 YAML frontmatter 的 Markdown，写入文稿文件夹 PageLens/sessions/。用户说导入 Obsidian、保存笔记、入库时用。需已选择文件夹。省略 sessionId 则写当前对话。",
+        "把一场对话写成带 YAML frontmatter 的 Markdown，写入文稿文件夹 跨境助手/sessions/。用户说导入 Obsidian、保存笔记、入库时用。需已选择文件夹。省略 sessionId 则写当前对话。",
       parameters: obj({
         sessionId: { type: "string", description: "对话 id；省略则用当前侧栏这场" },
       }),
@@ -1679,7 +1679,7 @@ export function createAgentTools(ctx) {
     {
       name: "request_toolsets",
       description:
-        "当当前任务需要更多专业能力时申请挂载工具集。可选工具集：'dom_interact'（页面点击与填写）、'browser_mgmt'（标签管理与书签）、'system_ops'（本地文件/Shell/技能）、'media_player'（视频跳转与页面高亮）、'settings'（读取和修改 PageLens 自身设置）。",
+        "当当前任务需要更多专业能力时申请挂载工具集。可选工具集：'dom_interact'（页面点击与填写）、'browser_mgmt'（标签管理与书签）、'system_ops'（本地文件/Shell/技能）、'media_player'（视频跳转与页面高亮）、'settings'（读取和修改跨境助手自身设置）。",
       parameters: obj(
         {
           toolsets: {

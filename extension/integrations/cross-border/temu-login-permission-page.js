@@ -7,11 +7,11 @@ const status = document.getElementById('status');
 const send = action => chrome.runtime.sendMessage({ type: 'pl.crossBorder.temu-login-permission', nonce, action });
 const messages = {
   expired: '这个授权窗口已失效，请回到跨境工作台重新点击登录。',
-  'platform-account-busy': 'PageLens 正在处理其他任务，请稍后回到跨境工作台重试。',
+  'platform-account-busy': '跨境助手正在处理其他任务，请稍后回到跨境工作台重试。',
   'platform-account-credentials': '请回到跨境工作台，在原 Temu 账号上重新登录。',
   'platform-account-identity': '工作台账号已切换，请确认账号后重新登录 Temu。',
   'platform-account-missing': '找不到原先选中的 Temu 账号，请回到跨境工作台重新选择。',
-  'platform-account-pairing': 'PageLens 连接已变更，请回到跨境工作台重新连接。',
+  'platform-account-pairing': '跨境助手连接已变更，请回到跨境工作台重新连接。',
   'platform-account-workbench': '暂时无法核验工作台登录，请回到跨境工作台刷新后重试。',
 };
 const showError = code => { status.textContent = messages[code] || '暂时无法继续 Temu 登录，请回到跨境工作台重试。'; };

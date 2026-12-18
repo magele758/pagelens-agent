@@ -580,7 +580,7 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
       scope: "cookies",
       async execute(args, ctx) {
         ctx.authorizeUrl(args.url);
-        if (!env.cookies) throw new BridgeError(ERROR_CODES.TOOL_FAILED, "cookies 是可选权限，尚未授予：请先在 PageLens 侧栏里用一次 cookie 工具完成授权。");
+        if (!env.cookies) throw new BridgeError(ERROR_CODES.TOOL_FAILED, "cookies 是可选权限，尚未授予：请先在跨境助手侧栏里用一次 cookie 工具完成授权。");
         return parseToolText(await inner.execute(args));
       },
     });
@@ -609,7 +609,7 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
 
   add({
     name: "get_settings",
-    description: "读取 PageLens 可调设置（非敏感项）。密钥、地址、安全开关等敏感项不返回，只在 protected 列出键名。",
+    description: "读取跨境助手可调设置（非敏感项）。密钥、地址、安全开关等敏感项不返回，只在 protected 列出键名。",
     parameters: obj({}),
     scope: "settings:read",
     async execute() {
@@ -639,7 +639,7 @@ export function createBrowserTools(env, { obj, TAB_ID, refs, trusted, wrapCdpToo
       if (protectedKeys.length) {
         throw new BridgeError(ERROR_CODES.SETTING_PROTECTED, `受保护的设置不能由外部 Agent 修改：${protectedKeys.join(", ")}`, {
           details: { keys: protectedKeys },
-          hint: "请用户在 PageLens 设置页手动修改。",
+          hint: "请用户在跨境助手设置页手动修改。",
         });
       }
       let plan;

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>PageLens</title>
+  <title>跨境助手</title>
   <link rel="stylesheet" href="styles.css" />
   <link rel="stylesheet" href="merchant-mode.css" />
   <link rel="stylesheet" href="focus-mode.css" />
@@ -63,15 +63,11 @@
         <svg class="ico"><use href="#i-log"/></svg>
       </button>
       <div class="brand">
-        <span class="mark" aria-hidden="true"></span><span class="brand-name">PageLens</span>
+        <span class="mark" aria-hidden="true"></span><span class="brand-name">跨境助手</span>
         <a id="merchant-conn-badge" class="merchant-conn-badge" data-state="offline" target="_blank" rel="noopener noreferrer" title="打开跨境工作台">待连接工作台</a>
         <span class="focus-mode-badge" id="focus-mode-badge">专注</span>
         <span class="hitl-badge hidden" id="hitl-badge" title="当前处于全自动模式">⚡️全自动</span>
       </div>
-      <button type="button" id="btn-sidechat-header" class="sc-header-btn" aria-expanded="false" aria-label="SideChat 旁注分支" data-tooltip="SideChat 旁注分支">
-        <span aria-hidden="true">⑂</span><span class="sc-header-label">旁注</span>
-        <span id="sc-header-count" class="sc-header-count hidden"></span>
-      </button>
       <nav class="icon-btns" aria-label="全局功能">
         <button type="button" id="btn-new" class="icon-btn" aria-label="新对话" data-tooltip="新对话（可并行）">
           <svg class="ico"><use href="#i-pen"/></svg>
@@ -197,7 +193,7 @@
               <div class="clip-options">
                 <label class="check">
                   <input type="checkbox" id="clip-check-obsidian" checked />
-                  写入 Obsidian 独立卡片 (<code>PageLens/clippings/</code>)
+                  写入 Obsidian 独立卡片 (<code>跨境助手/clippings/</code>)
                 </label>
                 <label class="check">
                   <input type="checkbox" id="clip-check-daily" checked />
@@ -205,7 +201,7 @@
                 </label>
                 <label class="check">
                   <input type="checkbox" id="clip-check-bookmark" checked />
-                  同步到 Chrome 书签 (<code>PageLens 智库</code> 文件夹)
+                  同步到 Chrome 书签 (<code>跨境助手智库</code> 文件夹)
                 </label>
               </div>
             </div>
@@ -241,14 +237,6 @@
         <div id="surface-conflict-bar" class="surface-conflict-bar hidden" hidden role="status" aria-live="polite"></div>
         <div class="messages-area">
           <div class="msgs" id="msgs" tabindex="0" aria-label="会话消息"></div>
-          <div id="sc-margin-rail" class="sc-margin-rail hidden" aria-label="旁注定位轨"></div>
-          <div id="sc-selection-bar" class="sc-selection-bar hidden" role="toolbar" aria-label="划词旁注操作">
-            <button type="button" id="btn-sc-sel-ask" class="sc-sel-btn primary">💬 旁注追问</button>
-            <button type="button" id="btn-sc-sel-explain" class="sc-sel-btn soft">✨ 通俗解释</button>
-            <button type="button" id="btn-sc-sel-existing" class="sc-sel-btn teal hidden">↗ 已有旁注</button>
-            <button type="button" id="btn-sc-sel-delete" class="sc-sel-btn danger hidden">🗑 删除</button>
-            <button type="button" id="btn-sc-sel-copy" class="sc-sel-btn">复制</button>
-          </div>
           <button type="button" class="messages-bottom hidden" id="btn-messages-bottom" aria-controls="msgs" title="回到底部" aria-label="回到底部">
             <svg class="messages-bottom-icon" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M8 2.5v10M3.5 8.5L8 13l4.5-4.5"/>
@@ -343,80 +331,6 @@
           </div>
         </div>
         </div>
-
-        <div id="sc-drawer-backdrop" class="sc-drawer-backdrop hidden"></div>
-        <aside id="sidechat-pane" class="sc-pane hidden" aria-label="SideChat 旁注分支">
-          <div id="sc-resizer" class="sc-resizer" role="separator" aria-orientation="vertical" aria-label="拖拽调整主对话框与旁注面板宽度" tabindex="0" title="左右拖拽调整面板宽度（双击恢复默认）"></div>
-          <div class="sc-pane-header">
-            <div class="sc-pane-left">
-              <button type="button" id="btn-sc-list" class="sc-nav-btn" title="切换旁注管理列表">
-                ☰ 全部 (<span id="sc-total-count">0</span>)
-              </button>
-              <button type="button" id="sc-thread-title" class="sc-thread-title hidden" title="点击重命名旁注标题"></button>
-            </div>
-            <div class="sc-pane-right">
-              <button type="button" id="btn-sc-new" class="sc-new-btn" title="基于当前最新回复裂变新分支">+ 新建</button>
-              <button type="button" id="btn-sc-close" class="sc-close-btn" title="收起 SideChat" aria-label="收起 SideChat">×</button>
-            </div>
-          </div>
-
-          <div id="sc-quick-strip" class="sc-quick-strip hidden" aria-label="旁注快速切换"></div>
-
-          <div id="sc-list-view" class="sc-list-view">
-            <div class="sc-list-toolbar">
-              <input id="sc-search" class="sc-search" type="search" placeholder="搜索批注原句、标题或笔记…" />
-              <div class="sc-filter-row">
-                <div class="sc-filter-group">
-                  <button type="button" class="sc-filter-btn is-active" data-sc-filter="all">全部</button>
-                  <button type="button" class="sc-filter-btn" data-sc-filter="active">思考中</button>
-                  <button type="button" class="sc-filter-btn" data-sc-filter="resolved">已掌握</button>
-                  <button type="button" class="sc-filter-btn" data-sc-filter="pinned">📌 已凝练</button>
-                </div>
-                <button type="button" id="btn-sc-sort" class="sc-sort-btn" title="切换排序方式">按原文顺序</button>
-              </div>
-            </div>
-            <div id="sc-list-items" class="sc-list-items"></div>
-          </div>
-
-          <div id="sc-thread-view" class="sc-thread-view hidden">
-            <div class="sc-anchor-card">
-              <div class="sc-anchor-top">
-                <div class="sc-anchor-meta-row">
-                  <span id="sc-detail-badge" class="sc-type-badge">划词批注</span>
-                  <span id="sc-detail-meta" class="sc-origin-meta"></span>
-                </div>
-                <div class="sc-anchor-ops">
-                  <button type="button" id="btn-sc-jump" class="sc-op-btn" title="滚动主对话并高亮原句">↗ 定位原文</button>
-                  <button type="button" id="btn-sc-resolve" class="sc-op-btn" title="标记是否已掌握">✓ 标记掌握</button>
-                  <button type="button" id="btn-sc-delete" class="sc-op-btn is-danger" title="删除此旁注及原文高亮">🗑 删除</button>
-                </div>
-              </div>
-              <div id="sc-detail-quote" class="sc-anchor-quote"></div>
-              <div id="sc-pinned-box" class="sc-pinned-box hidden">
-                <div><strong>📌 一句话批注：</strong><span id="sc-pinned-text"></span></div>
-                <div class="sc-pinned-ops">
-                  <button type="button" id="btn-sc-pinned-edit" class="sc-mini-btn" title="编辑">✎</button>
-                  <button type="button" id="btn-sc-pinned-clear" class="sc-mini-btn is-danger" title="清除一句话批注">×</button>
-                </div>
-              </div>
-            </div>
-
-            <div id="sc-messages" class="sc-messages"></div>
-
-            <div class="sc-composer">
-              <div class="sc-micro-row">
-                <button type="button" class="sc-micro-btn" data-sc-micro="analogy">💡 通俗类比</button>
-                <button type="button" class="sc-micro-btn" data-sc-micro="example">🧩 举个例子</button>
-                <button type="button" class="sc-micro-btn" data-sc-micro="deep">🔍 深挖原理</button>
-                <button type="button" id="btn-sc-distill" class="sc-micro-btn is-teal">📌 凝练一句话批注</button>
-              </div>
-              <div class="sc-input-wrap">
-                <textarea id="sc-input" rows="2" placeholder="针对这段内容继续追问（仅保存在此旁注分支）…"></textarea>
-                <button type="button" id="btn-sc-send" class="sc-send-btn">发送</button>
-              </div>
-            </div>
-          </div>
-        </aside>
       </section>
 
       <section id="view-settings" class="settings hidden">
@@ -506,9 +420,6 @@
                   <button type="button" class="theme theme-option" data-ui-theme="warm" style="--swatch:linear-gradient(90deg,#f4ecdf 60%,#9b5638 60%)" aria-pressed="false"><span class="theme-colors" aria-hidden="true"><i></i></span><strong>暖纸</strong><small>米杏纸色 · 宋体正文</small></button>
                   <button type="button" class="theme theme-option" data-ui-theme="mint" style="--swatch:linear-gradient(90deg,#f5f7df 60%,#687e24 60%)" aria-pressed="false"><span class="theme-colors" aria-hidden="true"><i></i></span><strong>青柠</strong><small>奶油黄绿 · 清新圆角</small></button>
                 </div>
-              </div>
-              <div class="theme-actions">
-                <button type="button" class="settings-text-button" data-settings-link="settings-group-colors">自定义配色 →</button>
               </div>
               <p class="status" id="theme-status" role="status" aria-live="polite"></p>
             </div>
@@ -697,67 +608,9 @@
                 </div>
               </form>
             </section>
-
-            <details class="card shortcut-card accordion" id="settings-group-shortcuts">
-              <summary>
-                <span class="chev" aria-hidden="true"></span>
-                <span class="group-text"><strong>快捷问题</strong></span>
-                <span class="muted" id="settings-state-shortcuts">0 条</span>
-              </summary>
-              <div class="inner" style="border:0;padding:12px 0 2px">
-                <p class="hint" style="margin-top:0">出现在输入框上方。点一下就把这段话发给模型。</p>
-                <div id="shortcut-list"></div>
-                <button class="compact secondary" type="button" id="btn-add-shortcut" style="margin-top:8px">＋ 添加问题</button>
-              </div>
-            </details>
           </div>
 
           <div id="settings-advanced" role="tabpanel" aria-labelledby="settings-tab-advanced" hidden>
-            <div class="group-label">Agent 决策</div>
-            <section class="jev-card" id="block-jev" aria-label="JEV 决策模型">
-              <div class="row">
-                <div class="jev-heading">
-                  <span class="group-icon">
-                    <svg class="ico"><use href="#i-sliders"/></svg>
-                  </span>
-                  <span class="group-text">
-                    <strong>JEV 决策模型</strong>
-                    <small>新 agent-loop 的结构化决策能力</small>
-                  </span>
-                </div>
-                <label class="jev-switch settings-switch">
-                  <span class="switch-state" id="jev-toggle-label">已关闭</span>
-                  <input class="jev-enabled" id="jev-enabled" type="checkbox" role="switch" aria-label="启用 JEV 决策模型" />
-                </label>
-              </div>
-              <p class="hint">为 Agent 提供结构化判断。关闭后保留连接配置。</p>
-              <details class="plain-detail jev-config" id="jev-connection">
-                <summary>连接配置 <span class="connection-state settings-state" id="settings-state-jev">· 待配置</span></summary>
-                <label class="field">模型名称<input id="jev-model" type="text" spellcheck="false" placeholder="jev-latest" /></label>
-                <label class="field">TypeSafe API Key<input id="jev-api-key" type="password" autocomplete="off" placeholder="输入 TypeSafe API Key" /></label>
-                <label class="field">服务地址<input id="jev-url" type="url" spellcheck="false" placeholder="https://api.typesafe.ai/v1/systemone" /></label>
-                <p class="hint">启用后，参与判断的上下文会发送至配置的服务。</p>
-                <div class="row" style="margin-top:8px">
-                  <button class="compact secondary" type="button" id="btn-jev-test">检查连接</button>
-                  <span class="status" id="jev-test-status" role="status"></span>
-                </div>
-              </details>
-            </section>
-
-            <details class="accordion settings-group" id="settings-group-geekbi">
-              <summary><span class="group-text"><strong>极鲸云</strong><small>Temu 男装选品与图搜</small></span>
-                <span class="state settings-state" data-state>未启用</span></summary>
-              <div class="pod-settings">
-                <label class="settings-switch"><span>启用数据源</span><input name="enabled" type="checkbox" role="switch" /></label>
-                <label class="field">调用标识<input name="appKey" type="text" autocomplete="off" spellcheck="false" /></label>
-                <label class="field">应用密钥<input name="appSecret" type="password" autocomplete="off" /></label>
-                <p class="hint">查询结果缓存 12 小时。商品搜索、图搜、详情各最多发起 2 次请求。</p>
-                <div class="pod-actions"><button class="secondary" type="button" data-clear>清除缓存</button>
-                  <button class="primary" type="button" data-save>保存极鲸云配置</button></div>
-                <p role="status" class="hint"></p>
-              </div>
-            </details>
-
             <div class="group-label">模型</div>
             <details class="accordion settings-group" id="settings-group-parameters">
               <summary>
@@ -781,43 +634,7 @@
               </div>
             </details>
 
-            <div class="group-label">扩展与本机能力</div>
-            <details class="accordion settings-group" id="settings-group-skills">
-              <summary>
-                <span class="group-icon">
-                  <svg class="ico"><use href="#i-puzzle"/></svg>
-                </span>
-                <span class="group-text">
-                  <strong>Skill 扩展</strong>
-                  <small>启用开关 · Skill 目录</small>
-                </span>
-                <span class="state settings-state" id="settings-state-skills">未启用</span>
-                <span class="chev">›</span>
-              </summary>
-              <div class="inner">
-                <div id="block-skill-folder">
-                  <label class="check">
-                    <input type="checkbox" id="skills-enabled" />
-                    启用 Skill
-                  </label>
-                  <p class="hint">输入 / 或点名 Skill 时读取。关闭后保留目录。</p>
-                  <div id="skill-body" style="margin-top:8px">
-                    <label class="field">Skill 目录
-                      <input id="skill-path" type="text" spellcheck="false" placeholder="~/.cursor/skills 或 /Users/…/skills" />
-                    </label>
-                    <div class="row-btns" style="margin-top:6px">
-                      <button class="compact secondary" type="button" id="btn-skills-pick">选择目录</button>
-                      <button class="compact secondary" type="button" id="btn-skills-path">使用路径</button>
-                      <button class="compact secondary hidden" type="button" id="btn-skills-reauth">重新授权</button>
-                      <button class="compact secondary hidden" type="button" id="btn-skills-refresh">重新扫描</button>
-                      <button class="compact secondary" type="button" id="btn-skills-clear">清除</button>
-                      <span class="status" id="skill-folder-status"></span>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </details>
-
+            <div class="group-label">本机能力与授权</div>
             <details class="accordion settings-group" id="settings-group-native">
               <summary>
                 <span class="group-icon">
@@ -897,81 +714,21 @@
               </div>
             </details>
 
-            <details class="accordion settings-group" id="settings-group-mx-approval">
+            <div class="group-label">跨境与业务集成</div>
+            <details class="accordion settings-group" id="settings-group-cross-border">
               <summary>
-                <span class="group-icon"><svg class="ico"><use href="#i-history"/></svg></span>
-                <span class="group-text"><strong>TikTok Shop 审核跟踪</strong></span>
-                <span class="state settings-state" id="mx-approval-summary">读取中…</span>
+                <span class="group-icon">
+                  <svg class="ico"><use href="#i-link"/></svg>
+                </span>
+                <span class="group-text">
+                  <strong>跨境 Bot 派单</strong>
+                  <small>工作台配对 · 站点授权 · Temu 账号</small>
+                </span>
+                <span class="state settings-state" id="settings-state-cross-border" data-cross-border="summary-state">未连接</span>
                 <span class="chev">›</span>
               </summary>
               <div class="inner">
-                <label class="check">
-                  <input type="checkbox" id="mx-approval-enabled" aria-describedby="mx-approval-hint" disabled />
-                  跟踪新提交的商品和标题审核
-                </label>
-                <p class="hint" id="mx-approval-hint">启用文件 Inbox 和外部 Agent 控制，并打开已获授权的「墨西哥商品管理 → 全部」列表，即可检查审核结果。每条最多跟踪 24 小时，关闭开关会结束当前跟踪。</p>
-                <p class="status bad" id="mx-approval-error" role="status"></p>
-                <p id="mx-approval-empty" hidden>暂无待跟踪商品</p>
-                <ul class="mx-approval-list" id="mx-approval-pending" aria-label="正在跟踪的审核"></ul>
-                <details class="plain-detail" id="mx-approval-history" hidden>
-                  <summary id="mx-approval-history-label">已结束的跟踪</summary>
-                  <ul class="mx-approval-list" id="mx-approval-finished" aria-labelledby="mx-approval-history-label"></ul>
-                </details>
-              </div>
-            </details>
-
-            <details class="accordion settings-group" id="settings-group-agents">
-              <summary>
-                <span class="group-icon">
-                  <svg class="ico"><use href="#i-terminal"/></svg>
-                </span>
-                <span class="group-text">
-                  <strong>外部 Agent</strong>
-                  <small>交给本机 Agent · MCP 网关 · token · 审计</small>
-                </span>
-                <span class="state settings-state" id="settings-state-agents">未启用</span>
-                <span class="chev">›</span>
-              </summary>
-              <div class="inner" id="block-agent-gateway">
-                <section class="hub-outbound-section" id="hub-outbound-section" aria-label="交给本机 Agent">
-                  <div class="hub-outbound-head">
-                    <h4>交给本机 Agent</h4>
-                    <button class="compact secondary" type="button" id="btn-hub-refresh">刷新状态</button>
-                  </div>
-                  <p class="hint">从输入框输入 <code>/</code> 选在线 Hub，或由 PageLens 提出委派建议并经你确认后异步执行，不阻塞当前对话。</p>
-                  <ul id="hub-outbound-list" class="hub-outbound-list" aria-label="本机外部 Hub 在线状态"></ul>
-                  <label class="field">默认外部 Hub
-                    <select id="hub-default-select" aria-label="默认外部 Hub">
-                      <option value="opc-os" selected>OPC OS</option>
-                      <option value="agent-home">Agent Home</option>
-                      <option value="herdr">Herdr</option>
-                      <option value="orca">Orca</option>
-                    </select>
-                  </label>
-                  <label class="field">URL → 本地仓库目录映射（每行一条，如 <code>https://github.com/org/repo -&gt; ~/code/repo</code>）
-                    <textarea id="hub-repo-mappings" rows="2" spellcheck="false" placeholder="https://github.com/org/repo -> ~/code/repo"></textarea>
-                  </label>
-                  <div class="row-btns">
-                    <button class="compact secondary" type="button" id="btn-hub-save-mappings">保存映射</button>
-                    <span class="status" id="hub-outbound-status" role="status"></span>
-                  </div>
-                </section>
-
-                <div class="divider"></div>
-                <h4>他们调用 PageLens</h4>
-                <p class="hint">让 Cursor / Claude Code / Codex / 脚本通过 MCP 或本机 socket（~/.pagelens/agent-bridge.sock）操作这个 Chrome。每个 Agent 用自己的 token，按 scope 与 origin 范围放行，调用不弹窗、全部记审计。需要先安装 Native Host。</p>
-                <label class="check">
-                  <input type="checkbox" id="agent-gateway" />
-                  启用外部 Agent 网关（至少需要一个有效 token）
-                </label>
-                <div class="row-btns">
-                  <span class="status" id="agent-gateway-status" role="status"></span>
-                  <button class="compact secondary" type="button" id="btn-agent-gateway-reconnect">重连</button>
-                </div>
-
-                <div class="divider"></div>
                 <section id="block-cross-border-worker">
-                  <h4>跨境 Bot 派单</h4>
                   <p class="status" role="status" data-cross-border="status">未连接</p>
                   <label class="field">工作台地址（可选）
                     <input type="url" data-cross-border="workbench" spellcheck="false" />
@@ -1000,7 +757,7 @@
                     <button class="compact secondary" type="button" data-cross-border-access="native">本机素材处理</button>
                   </div>
                   <p class="status" role="status" data-cross-border="access-status"></p>
-                  <details>
+                  <details class="plain-detail">
                     <summary>Temu 登录与账号切换</summary>
                     <p class="status" role="status" data-cross-border="temu-login-message"></p>
                     <label class="field">Temu 账号<select data-cross-border="temu-login-account"></select></label>
@@ -1023,145 +780,50 @@
                     </form>
                   </details>
                 </section>
-                <div class="divider"></div>
+              </div>
+            </details>
 
-                <h4>新建 token</h4>
-                <label class="field">名称（如 cursor、claude-code）
-                  <input type="text" id="agent-token-name" maxlength="40" placeholder="cursor" spellcheck="false" />
-                </label>
-                <label class="field">权限
-                  <select id="agent-token-preset">
-                    <option value="read-only">只读：列标签、读页面、截图</option>
-                    <option value="operate" selected>操作：只读 + 开/切标签、点击输入粘贴、写剪贴板</option>
-                    <option value="full">完全：操作 + 页面 JS、下载、上传、cookie、非安全设置、本机命令与文件</option>
-                  </select>
-                </label>
-                <p class="hint" id="agent-token-scopes"></p>
-                <label class="field">允许的网站（每行一个；<code>*</code> = 所有 http/https 网站；仅用于新建 token，修改已有 token 请点下方「编辑网站」）
-                  <textarea id="agent-token-origins" rows="3" spellcheck="false"></textarea>
-                </label>
-                <label class="field">出站白名单（可选，每行一个；数据可以额外发往的网站，例如 API 域名。网站范围本身已允许）
-                  <textarea id="agent-token-egress" rows="2" spellcheck="false" placeholder="https://api.example.com"></textarea>
-                </label>
+            <details class="accordion settings-group" id="settings-group-mx-approval">
+              <summary>
+                <span class="group-icon"><svg class="ico"><use href="#i-history"/></svg></span>
+                <span class="group-text">
+                  <strong>TikTok Shop 审核跟踪</strong>
+                  <small>商品与标题提审状态</small>
+                </span>
+                <span class="state settings-state" id="mx-approval-summary">读取中…</span>
+                <span class="chev">›</span>
+              </summary>
+              <div class="inner">
                 <label class="check">
-                  <input type="checkbox" id="agent-token-skip-irreversible" />
-                  此 Agent 免「不可逆动作清单」确认（发布/删除/上传/改设置等将直接执行；每次命中都记入审计）
+                  <input type="checkbox" id="mx-approval-enabled" aria-describedby="mx-approval-hint" disabled />
+                  跟踪新提交的商品和标题审核
                 </label>
-                <label class="field">有效期
-                  <select id="agent-token-expiry">
-                    <option value="0">永不过期</option>
-                    <option value="7">7 天</option>
-                    <option value="30" selected>30 天</option>
-                    <option value="90">90 天</option>
-                  </select>
-                </label>
-                <div class="row-btns">
-                  <button class="compact" type="button" id="btn-agent-token-create">创建 token</button>
-                  <span class="status" id="agent-token-status" role="status"></span>
-                </div>
-                <div id="agent-token-reveal" hidden>
-                  <p class="hint"><strong>只显示这一次</strong>，扩展只保存哈希。复制后用下面的命令存到 ~/.pagelens/agent-tokens/（0600）并生成 MCP 配置。</p>
-                  <code id="agent-token-value" class="agent-token-value"></code>
-                  <div class="row-btns">
-                    <button class="compact secondary" type="button" id="btn-agent-token-copy">复制 token</button>
-                    <button class="compact secondary" type="button" id="btn-agent-token-copy-setup">复制配置命令</button>
-                    <button class="compact secondary" type="button" id="btn-agent-token-hide">我已保存</button>
-                  </div>
-                  <pre id="agent-token-setup" class="agent-pre"></pre>
-                </div>
-
-                <div class="divider"></div>
-                <h4>已有 token</h4>
-                <ul id="agent-token-list" class="agent-token-list"></ul>
-
-                <div class="divider"></div>
-                <h4>审计</h4>
-                <div class="row-btns">
-                  <button class="compact secondary" type="button" id="btn-agent-audit-view">查看最近 50 条</button>
-                  <button class="compact secondary" type="button" id="btn-hub-audit-view">出站委派日志</button>
-                  <button class="compact secondary" type="button" id="btn-agent-audit-export">导出 JSON</button>
-                  <button class="compact secondary" type="button" id="btn-agent-audit-clear">清空</button>
-                  <span class="status" id="agent-audit-status" role="status"></span>
-                </div>
-                <pre id="agent-audit-view" class="agent-pre" hidden></pre>
+                <p class="hint" id="mx-approval-hint">启用文件 Inbox 和外部 Agent 控制，并打开已获授权的「墨西哥商品管理 → 全部」列表，即可检查审核结果。每条最多跟踪 24 小时，关闭开关会结束当前跟踪。</p>
+                <p class="status bad" id="mx-approval-error" role="status"></p>
+                <p id="mx-approval-empty" hidden>暂无待跟踪商品</p>
+                <ul class="mx-approval-list" id="mx-approval-pending" aria-label="正在跟踪的审核"></ul>
+                <details class="plain-detail" id="mx-approval-history" hidden>
+                  <summary id="mx-approval-history-label">已结束的跟踪</summary>
+                  <ul class="mx-approval-list" id="mx-approval-finished" aria-labelledby="mx-approval-history-label"></ul>
+                </details>
               </div>
             </details>
 
-            <div class="group-label">个性化与诊断</div>
-            <details class="accordion settings-group" id="settings-group-colors">
+            <details class="accordion settings-group" id="settings-group-geekbi">
               <summary>
-                <span class="group-icon">
-                  <svg class="ico"><use href="#i-palette"/></svg>
-                </span>
-                <span class="group-text">
-                  <strong>自定义外观</strong>
-                  <small>基础配色 · 错误提示配色</small>
-                </span>
-                <span class="state settings-state" id="settings-state-colors">默认</span>
+                <span class="group-icon"><svg class="ico"><use href="#i-spark"/></svg></span>
+                <span class="group-text"><strong>极鲸云</strong><small>Temu 男装选品与图搜</small></span>
+                <span class="state settings-state" data-state>未启用</span>
                 <span class="chev">›</span>
               </summary>
-              <div class="inner">
-                <div class="theme-editor" id="block-custom-appearance">
-                  <h4>当前主题的配色</h4>
-                  <p class="hint">4 个基础色，其他层次自动搭配。每套主题单独保留配色。</p>
-                  <div class="theme-color-grid">
-                    <div class="theme-color-field"><label for="theme-color-surface">背景色</label><div><input id="theme-color-surface" type="color" data-theme-color="surface" aria-label="背景色" /><input type="text" data-theme-color="surface" aria-label="背景色十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                    <div class="theme-color-field"><label for="theme-color-ink">正文色</label><div><input id="theme-color-ink" type="color" data-theme-color="ink" aria-label="正文色" /><input type="text" data-theme-color="ink" aria-label="正文色十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                    <div class="theme-color-field"><label for="theme-color-accent">主题主色</label><div><input id="theme-color-accent" type="color" data-theme-color="accent" aria-label="主题主色" /><input type="text" data-theme-color="accent" aria-label="主题主色十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                    <div class="theme-color-field"><label for="theme-color-teal">辅助色</label><div><input id="theme-color-teal" type="color" data-theme-color="teal" aria-label="辅助色" /><input type="text" data-theme-color="teal" aria-label="辅助色十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                  </div>
-                  <div class="divider"></div>
-                  <h4>错误框配色</h4>
-                  <p class="hint">用于失败的工具调用和对话错误提示。</p>
-                  <div class="theme-color-grid">
-                    <div class="theme-color-field"><label for="theme-color-danger-bg">错误背景</label><div><input id="theme-color-danger-bg" type="color" data-theme-color="danger-bg" aria-label="错误背景" /><input type="text" data-theme-color="danger-bg" aria-label="错误背景十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                    <div class="theme-color-field"><label for="theme-color-danger">错误文字</label><div><input id="theme-color-danger" type="color" data-theme-color="danger" aria-label="错误文字" /><input type="text" data-theme-color="danger" aria-label="错误文字十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                    <div class="theme-color-field"><label for="theme-color-danger-line">错误边框</label><div><input id="theme-color-danger-line" type="color" data-theme-color="danger-line" aria-label="错误边框" /><input type="text" data-theme-color="danger-line" aria-label="错误边框十六进制值" spellcheck="false" maxlength="7" pattern="#[0-9a-fA-F]{6}" /></div></div>
-                  </div>
-                  <p id="theme-editor-status" class="status" role="status"></p><p id="theme-contrast" class="lead" role="status"></p>
-                  <button id="btn-theme-reset" class="compact secondary" type="button" style="margin-top:8px">重置当前主题配色</button>
-                </div>
-              </div>
-            </details>
-
-            <details class="accordion settings-group" id="settings-group-trace">
-              <summary>
-                <span class="group-icon">
-                  <svg class="ico"><use href="#i-activity"/></svg>
-                </span>
-                <span class="group-text">
-                  <strong>运行追踪</strong>
-                  <small>Langfuse · 调用、耗时与用量</small>
-                </span>
-                <span class="state settings-state" id="settings-state-trace">未启用</span>
-                <span class="chev">›</span>
-              </summary>
-              <div class="inner">
-                <div id="block-langfuse">
-                  <label class="check">
-                    <input type="checkbox" id="langfuse-enabled" />
-                    启用 Langfuse 追踪
-                  </label>
-                  <p class="hint">启用后，对话和工具调用会发送至你配置的服务。</p>
-                  <div id="langfuse-fields" style="margin-top:8px">
-                    <label class="field">Host 地址
-                      <input id="langfuse-url" type="text" spellcheck="false" placeholder="http://localhost:3000" />
-                    </label>
-                    <label class="field">Public Key
-                      <input id="langfuse-pk" type="text" spellcheck="false" placeholder="pk-lf-…" />
-                    </label>
-                    <label class="field">Secret Key
-                      <input id="langfuse-sk" type="password" spellcheck="false" placeholder="sk-lf-…" />
-                    </label>
-                    <label class="field">环境标识
-                      <input id="langfuse-env" type="text" spellcheck="false" placeholder="development" />
-                    </label>
-                    <div class="row" style="margin-top:8px">
-                      <button type="button" class="compact secondary" id="btn-langfuse-test">检查连接</button>
-                      <span class="status" id="langfuse-status" role="status"></span>
-                    </div>
-                  </div>
-                </div>
+              <div class="pod-settings">
+                <label class="settings-switch"><span>启用数据源</span><input name="enabled" type="checkbox" role="switch" /></label>
+                <label class="field">调用标识<input name="appKey" type="text" autocomplete="off" spellcheck="false" /></label>
+                <label class="field">应用密钥<input name="appSecret" type="password" autocomplete="off" /></label>
+                <p class="hint">查询结果缓存 12 小时。商品搜索、图搜、详情各最多发起 2 次请求。</p>
+                <div class="pod-actions"><button class="secondary" type="button" data-clear>清除缓存</button>
+                  <button class="primary" type="button" data-save>保存极鲸云配置</button></div>
+                <p role="status" class="hint"></p>
               </div>
             </details>
           </div>
@@ -1215,7 +877,6 @@
           <button type="button" class="review-tab" data-type="weekly">📆 每周复盘</button>
           <button type="button" class="review-tab" data-type="monthly">🗓️ 每月复盘</button>
           <button type="button" class="review-tab" data-type="history">📚 历史复盘</button>
-          <button type="button" class="review-tab" data-type="sidechats">💬 旁注笔记</button>
         </div>
 
         <div class="review-period-bar" id="review-period-bar">
@@ -1265,19 +926,6 @@
 
         <div class="review-history-container hidden" id="review-history-container">
           <div id="review-history-list"></div>
-        </div>
-
-        <div class="review-sidechats-container hidden" id="review-sidechats-container">
-          <div class="review-sidechats-toolbar">
-            <input id="review-sc-search" class="sc-search" type="search" placeholder="跨会话搜索旁注原句、标题或一句话批注…" />
-            <div class="sc-filter-group">
-              <button type="button" class="sc-filter-btn is-active" data-review-sc-filter="all">全部</button>
-              <button type="button" class="sc-filter-btn" data-review-sc-filter="active">思考中</button>
-              <button type="button" class="sc-filter-btn" data-review-sc-filter="resolved">已掌握</button>
-              <button type="button" class="sc-filter-btn" data-review-sc-filter="pinned">📌 已凝练</button>
-            </div>
-          </div>
-          <div id="review-sc-list" class="review-sc-list"></div>
         </div>
       </section>
       </div>

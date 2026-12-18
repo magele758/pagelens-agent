@@ -2,7 +2,16 @@ import assert from 'node:assert/strict';
 import { access, readFile } from 'node:fs/promises';
 import { JSDOM } from 'jsdom';
 
-const REMOVED_CONTROLS = ['#btn-summarize-video', '#btn-transcribe', '#btn-interpret', '#btn-download-audio', '#dub-queue'];
+const REMOVED_CONTROLS = [
+  '#btn-summarize-video', '#btn-transcribe', '#btn-interpret', '#btn-download-audio', '#dub-queue',
+  '#block-jev', '#jev-enabled', '#btn-jev-test',
+  '#settings-group-skills', '#skills-enabled', '#btn-skills-pick',
+  '#settings-group-agents', '#agent-gateway', '#agent-token-list', '#hub-outbound-section',
+  '#settings-group-colors', '#btn-theme-reset',
+  '#settings-group-trace', '#langfuse-enabled', '#btn-langfuse-test',
+  '#settings-group-shortcuts', '#btn-add-shortcut',
+  '#btn-sidechat-header', '#sidechat-pane', '#sc-selection-bar', '#sc-margin-rail',
+];
 
 const map = new URL('../../docs/feature-map.md', import.meta.url);
 const markdown = await readFile(map, 'utf8');

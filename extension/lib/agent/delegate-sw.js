@@ -59,7 +59,7 @@ export function delegateSystemPrompt(settings, task) {
 export async function createSwRun({ task, settings, signal }) {
   const base = resolveModel(settings, "text");
   const model = task.model ? { ...base, model: task.model } : base;
-  if (!isModelReady(model)) throw new DelegateError("MODEL_NOT_READY", "PageLens 未配置可用的文本模型（设置 → 模型）。");
+  if (!isModelReady(model)) throw new DelegateError("MODEL_NOT_READY", "跨境助手未配置可用的文本模型（设置 → 模型）。");
 
   let windowId = task.windowId;
   let currentTabId = task.tabId;

@@ -258,7 +258,7 @@ export function bindTemuPod({ getSettings, onBack }) {
 
   function showVisionModel(model) {
     find("visionModel").textContent = model?.model ? `图案识别模型 · ${model.model}`
-      : "图案识别模型未配置，请在 PageLens 设置中选择支持看图的模型。";
+      : "图案识别模型未配置，请在跨境助手设置中选择支持看图的模型。";
   }
 
   function activeModel(settings = displayedSettings) {

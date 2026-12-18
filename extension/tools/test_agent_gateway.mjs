@@ -439,9 +439,43 @@ const asWriter = { session: { token: writer.token, sessionId: "s-w", agentName: 
   assert.match(line, /ERR cursor · run_js @ https:\/\/a\.com \[SCOPE_DENIED\]/);
 }
 
-// ---- sidepanel inline edit of existing token origins persists across reopen ----
+// ---- sidepanel hides external agent entry by default; preserved panel module still edits token origins inline ----
 {
   const html = readFileSync(new URL("../sidepanel/index.html", import.meta.url), "utf8");
+  const GATEWAY_FIXTURE_HTML = `<!DOCTYPE html><html><body>
+    <span id="settings-state-agents">未启用</span>
+    <div id="block-agent-gateway">
+      <input type="checkbox" id="agent-gateway" />
+      <span id="agent-gateway-status"></span>
+      <button type="button" id="btn-agent-gateway-reconnect">重连</button>
+      <input type="text" id="agent-token-name" />
+      <select id="agent-token-preset">
+        <option value="read-only">read-only</option>
+        <option value="operate" selected>operate</option>
+        <option value="full">full</option>
+      </select>
+      <p id="agent-token-scopes"></p>
+      <textarea id="agent-token-origins"></textarea>
+      <textarea id="agent-token-egress"></textarea>
+      <input type="checkbox" id="agent-token-skip-irreversible" />
+      <select id="agent-token-expiry"><option value="30" selected>30</option></select>
+      <button type="button" id="btn-agent-token-create">create</button>
+      <span id="agent-token-status"></span>
+      <div id="agent-token-reveal" hidden>
+        <code id="agent-token-value"></code>
+        <button type="button" id="btn-agent-token-copy">copy</button>
+        <button type="button" id="btn-agent-token-copy-setup">copy-setup</button>
+        <button type="button" id="btn-agent-token-hide">hide</button>
+        <pre id="agent-token-setup"></pre>
+      </div>
+      <ul id="agent-token-list"></ul>
+      <button type="button" id="btn-agent-audit-view">audit</button>
+      <button type="button" id="btn-agent-audit-export">export</button>
+      <button type="button" id="btn-agent-audit-clear">clear</button>
+      <span id="agent-audit-status"></span>
+      <pre id="agent-audit-view" hidden></pre>
+    </div>
+  </body></html>`;
   const prevWindow = globalThis.window;
   const prevDocument = globalThis.document;
   const prevChrome = globalThis.chrome;
@@ -466,13 +500,27 @@ const asWriter = { session: { token: writer.token, sessionId: "s-w", agentName: 
   const localArea = makeArea(localData, "local");
   const sessionArea = makeArea(sessionData, "session");
   try {
+    // Production sidepanel HTML no longer exposes the 外部 Agent settings block, so createAgentGatewayPanel safely returns null.
+    const prodDom = new JSDOM(html, { url: "chrome-extension://dbmbpbmgfbgbmobeoelhhgmnoekmffkp/sidepanel/index.html" });
+    assert.equal(prodDom.window.document.getElementById("block-agent-gateway"), null);
+    assert.equal(
+      createAgentGatewayPanel({
+        root: prodDom.window.document,
+        copyText: async () => {},
+        hub: { getSnapshot: () => ({ hubs: [] }), onStatus: () => {} },
+        sendMessage: async () => ({ ok: true }),
+      }),
+      null,
+    );
+    prodDom.window.close();
+
     const added = await addAgentToken(
       { name: "xhs-mcp", scopes: SCOPE_PRESETS.operate, origins: ["https://creator.douyin.com"] },
       { storage: localArea },
     );
 
     const mount = () => {
-      const dom = new JSDOM(html, { url: "chrome-extension://dbmbpbmgfbgbmobeoelhhgmnoekmffkp/sidepanel/index.html" });
+      const dom = new JSDOM(GATEWAY_FIXTURE_HTML, { url: "chrome-extension://dbmbpbmgfbgbmobeoelhhgmnoekmffkp/sidepanel/index.html" });
       globalThis.window = dom.window;
       globalThis.document = dom.window.document;
       globalThis.chrome = {

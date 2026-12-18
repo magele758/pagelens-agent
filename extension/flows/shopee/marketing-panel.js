@@ -367,7 +367,7 @@ export function bindShopeeMarketingPanel({ getTargetTab, getSettings, isAgentBus
     const pageTitle = typeof tab?.title === "string" ? tab.title.trim() : "";
     const hint = feature?.hint || "请打开 Shopee 活动中心或优惠券页面。";
     target.textContent = targetUrl ? pageTitle || "Shopee 卖家中心 · 营销" : tab?.id && !tab.url
-      ? "请在 Chrome 工具栏允许 PageLens 读取当前站点。" + hint
+      ? "请在 Chrome 工具栏允许跨境助手读取当前站点。" + hint
       : hint;
     refreshControls();
     return Boolean(targetUrl);

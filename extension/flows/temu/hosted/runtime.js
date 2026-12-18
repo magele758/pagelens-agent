@@ -93,7 +93,7 @@ async function execute(config, { forceDaily, resetDemo, windowId, previousLogin,
       cursorWrites = written.catch(() => {});
       return written;
     };
-    if (config.dataSource !== "demo" && !geekbiConfigured(stored[geekbiSettingsKey])) throw new Error("请先在 PageLens 设置中启用极鲸云。");
+    if (config.dataSource !== "demo" && !geekbiConfigured(stored[geekbiSettingsKey])) throw new Error("请先在跨境助手设置中启用极鲸云。");
     let choice;
     try { choice = JSON.parse(stored[podImagePreference] || "null"); } catch { /* Use the configured default below. */ }
     choice = imageChoices(settings).find(row => row.providerId === choice?.providerId && row.modelId === choice?.modelId) ||

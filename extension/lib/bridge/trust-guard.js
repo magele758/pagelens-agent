@@ -95,7 +95,7 @@ export async function enforceTokenGuards(toolName, args = {}, { record, settings
   if (verdict.code === ERROR_CODES.EGRESS_NOT_ALLOWED) {
     const { destination, origin, channel, reason } = verdict.egress;
     throw new BridgeError(ERROR_CODES.EGRESS_NOT_ALLOWED, `出站拦截：${reason}`, {
-      hint: "目的地不在 token 的网站范围或出站白名单里。不要换别的方式外发；请用户在 PageLens 设置 → 外部 Agent 新建一个出站白名单包含它的 token。",
+      hint: "目的地不在 token 的网站范围或出站白名单里。不要换别的方式外发；请用户在跨境助手设置 → 外部 Agent 新建一个出站白名单包含它的 token。",
       details: { channel, destination: destination || null, origin: origin || null },
     });
   }
@@ -124,7 +124,7 @@ export async function enforceTokenGuards(toolName, args = {}, { record, settings
     sessionId: sessionId || "",
   });
   throw new BridgeError(ERROR_CODES.CONFIRMATION_REQUIRED, `不可逆操作需用户批准：${item.reason}`, {
-    hint: "已放入待批准队列。请用户在 PageLens 侧栏「待批准」里批准，然后用完全相同的参数重试（每次批准只放行一次）。",
+    hint: "已放入待批准队列。请用户在跨境助手侧栏「待批准」里批准，然后用完全相同的参数重试（每次批准只放行一次）。",
     details: { pendingId: entry.id, item: { id: item.id, label: item.label } },
   });
 }

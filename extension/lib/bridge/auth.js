@@ -343,7 +343,7 @@ export async function verifyToken(records, token, now = Date.now()) {
   const plain = String(token || "");
   if (!plain) {
     throw new BridgeError(ERROR_CODES.UNAUTHORIZED, "缺少 token。", {
-      hint: "在 PageLens 设置 → 外部 Agent 创建 token，并通过 PAGELENS_TOKEN 或 --token-file 传给 MCP 垫片。",
+      hint: "在跨境助手设置 → 外部 Agent 创建 token，并通过 PAGELENS_TOKEN 或 --token-file 传给 MCP 垫片。",
     });
   }
   if (!looksLikeToken(plain)) throw new BridgeError(ERROR_CODES.UNAUTHORIZED, "token 无效。");
@@ -364,7 +364,7 @@ export function scopeAllows(record, scope) {
 export function requireScope(record, scope, tool) {
   if (scopeAllows(record, scope)) return;
   throw new BridgeError(ERROR_CODES.SCOPE_DENIED, `token「${record?.name || "?"}」没有 ${scope || "(未声明)"} 权限，不能调用 ${tool}。`, {
-    hint: "在 PageLens 设置 → 外部 Agent 新建一个 scope 更大的 token。",
+    hint: "在跨境助手设置 → 外部 Agent 新建一个 scope 更大的 token。",
     details: { scope: scope || null, tool },
   });
 }

@@ -90,7 +90,7 @@ export async function runArticleSummary({ request, pack, language, history = [],
     throw new Error("文章总结的模型上下文预算无效。");
   }
   const system = [
-    "你是 PageLens。根据用户的要求和提供的原文作答，保留重要事实、论据、结论与适用范围。",
+    "你是跨境助手。根据用户的要求和提供的原文作答，保留重要事实、论据、结论与适用范围。",
     languageInstruction(language),
     UNTRUSTED_RULE,
   ].join("\n");

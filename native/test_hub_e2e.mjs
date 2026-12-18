@@ -1060,22 +1060,72 @@ try {
       assert.ok(input.value.includes("42 passed, 0 failed"));
       assert.equal(mockServer.receivedDispatches.length, dispatchesBeforeUi + 1, "cite-back NEVER auto-sends");
 
-      // 5f. Settings panel displays real agentDelegationLog audit entries
+      // 5f. Production settings hides 外部 Agent entry by default; preserved panel module displays real agentDelegationLog audit entries
+      assert.equal(
+        createAgentGatewayPanel({
+          root: document.getElementById("view-settings"),
+          copyText: async () => {},
+          hub: panel,
+          sendMessage: (msg) => runtime.sendMessage(msg),
+        }),
+        null,
+      );
+      const gatewayFixture = document.createElement("div");
+      gatewayFixture.innerHTML = `
+        <span id="settings-state-agents">未启用</span>
+        <div id="block-agent-gateway">
+          <section id="hub-outbound-section">
+            <button type="button" id="btn-hub-refresh">刷新状态</button>
+            <ul id="hub-outbound-list"></ul>
+            <select id="hub-default-select"><option value="opc-os" selected>OPC OS</option><option value="agent-home">Agent Home</option><option value="herdr">Herdr</option><option value="orca">Orca</option></select>
+            <textarea id="hub-repo-mappings"></textarea>
+            <button type="button" id="btn-hub-save-mappings">保存映射</button>
+            <span id="hub-outbound-status"></span>
+          </section>
+          <input type="checkbox" id="agent-gateway" />
+          <span id="agent-gateway-status"></span>
+          <button type="button" id="btn-agent-gateway-reconnect">重连</button>
+          <input type="text" id="agent-token-name" />
+          <select id="agent-token-preset"><option value="operate" selected>operate</option></select>
+          <p id="agent-token-scopes"></p>
+          <textarea id="agent-token-origins"></textarea>
+          <textarea id="agent-token-egress"></textarea>
+          <input type="checkbox" id="agent-token-skip-irreversible" />
+          <select id="agent-token-expiry"><option value="30" selected>30</option></select>
+          <button type="button" id="btn-agent-token-create">create</button>
+          <span id="agent-token-status"></span>
+          <div id="agent-token-reveal" hidden>
+            <code id="agent-token-value"></code>
+            <button type="button" id="btn-agent-token-copy">copy</button>
+            <button type="button" id="btn-agent-token-copy-setup">copy-setup</button>
+            <button type="button" id="btn-agent-token-hide">hide</button>
+            <pre id="agent-token-setup"></pre>
+          </div>
+          <ul id="agent-token-list"></ul>
+          <button type="button" id="btn-agent-audit-view">audit</button>
+          <button type="button" id="btn-hub-audit-view">出站委派日志</button>
+          <button type="button" id="btn-agent-audit-export">export</button>
+          <button type="button" id="btn-agent-audit-clear">clear</button>
+          <span id="agent-audit-status"></span>
+          <pre id="agent-audit-view" hidden></pre>
+        </div>
+      `;
+      document.body.append(gatewayFixture);
       createAgentGatewayPanel({
-        root: document.getElementById("view-settings"),
+        root: gatewayFixture,
         copyText: async () => {},
         hub: panel,
         sendMessage: (msg) => runtime.sendMessage(msg),
       });
-      document.getElementById("btn-hub-audit-view").click();
+      gatewayFixture.querySelector("#btn-hub-audit-view").click();
       await waitFor(
         () => {
-          const v = document.getElementById("agent-audit-view");
+          const v = gatewayFixture.querySelector("#agent-audit-view");
           return v && !v.hidden && v.textContent.includes("Agent Home");
         },
         "settings delegation audit view renders real agentDelegationLog",
       );
-      const auditText = document.getElementById("agent-audit-view").textContent;
+      const auditText = gatewayFixture.querySelector("#agent-audit-view").textContent;
       assert.ok(auditText.includes("Run regression tests on PR #99"), "audit view shows dispatched task");
       assert.ok(auditText.includes("Yes, run the full integration suite"), "audit view shows inline reply");
 

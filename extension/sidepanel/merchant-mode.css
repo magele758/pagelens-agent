@@ -56,7 +56,6 @@ html[data-ui-profile="merchant"] .merchant-conn-badge {
 
 html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
   /* Header: keep brand, connection pill, New Chat, History, Flows, Settings */
-  #btn-sidechat-header,
   #btn-debug-export,
   #btn-review,
   #btn-obsidian,
@@ -68,15 +67,12 @@ html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
     display: none !important;
   }
 
-  /* Chat view: hide internal developer/agent-hub/sidechat chrome (keep workflow shortcuts visible) */
+  /* Chat view: hide internal developer/agent-hub chrome (keep workflow shortcuts visible) */
   #trust-bar,
   #recall-banner,
   #hub-online-bar,
   #hub-followup-strip,
   #delegate-tasks,
-  #sc-margin-rail,
-  #sc-selection-bar,
-  #sidechat-pane,
   #text-model-pick {
     display: none !important;
   }
@@ -88,7 +84,6 @@ html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
   #settings-heading-model,
   #block-library,
   #settings-heading-library,
-  #settings-group-shortcuts,
   #flow-release-dev-form,
   #flow-release-ops-link,
   [data-flow-release="base"],

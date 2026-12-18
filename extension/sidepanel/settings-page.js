@@ -57,7 +57,10 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
   let customMultimodal = false;
   let activeHitNode = null;
   let activeHitTimer = null;
-  const setText = (id, text) => { find(id).textContent = text; };
+  const setText = (id, text) => {
+    const el = find(id);
+    if (el) el.textContent = text;
+  };
 
   function clearHitHighlight() {
     if (activeHitTimer) {
@@ -226,11 +229,12 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
     const settings = getSettings();
     customMultimodal = !settings.multimodalRef && !isImageGenerationOnlyModel(settings.multimodal?.model) && hasCustomMultimodal(settings.multimodal);
     const jev = normalizeJevSettings(settings.jev);
-    find("jev-enabled").checked = jev.enabled;
-    find("jev-model").value = jev.model;
-    find("jev-api-key").value = jev.apiKey;
-    find("jev-url").value = jev.baseUrl;
-    root.querySelector('[data-k="text.summaryInputTokens"]').value = settings.text?.summaryInputTokens || 200000;
+    if (find("jev-enabled")) find("jev-enabled").checked = jev.enabled;
+    if (find("jev-model")) find("jev-model").value = jev.model;
+    if (find("jev-api-key")) find("jev-api-key").value = jev.apiKey;
+    if (find("jev-url")) find("jev-url").value = jev.baseUrl;
+    const summaryInput = root.querySelector('[data-k="text.summaryInputTokens"]');
+    if (summaryInput) summaryInput.value = settings.text?.summaryInputTokens || 200000;
     refreshModels();
   }
 
@@ -252,27 +256,34 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
   });
 
   function writeJev() {
+    const jevEnabled = find("jev-enabled");
+    const jevModel = find("jev-model");
+    const jevApiKey = find("jev-api-key");
+    const jevUrl = find("jev-url");
+    if (!jevEnabled || !jevModel || !jevApiKey || !jevUrl) return;
     const settings = getSettings();
     settings.jev = {
       ...normalizeJevSettings(settings.jev),
-      enabled: find("jev-enabled").checked,
-      model: find("jev-model").value.trim(),
-      apiKey: find("jev-api-key").value.trim(),
-      baseUrl: find("jev-url").value.trim(),
+      enabled: jevEnabled.checked,
+      model: jevModel.value.trim(),
+      apiKey: jevApiKey.value.trim(),
+      baseUrl: jevUrl.value.trim(),
     };
     setText("jev-test-status", "");
     refreshSummary();
   }
-  find("jev-enabled").addEventListener("change", () => {
+  find("jev-enabled")?.addEventListener("change", () => {
     writeJev();
-    if (find("jev-enabled").checked) find("jev-connection").open = true;
+    const connection = find("jev-connection");
+    if (find("jev-enabled")?.checked && connection) connection.open = true;
   });
-  for (const id of ["jev-model", "jev-api-key", "jev-url"]) find(id).addEventListener("input", writeJev);
-  find("btn-jev-test").addEventListener("click", async () => {
+  for (const id of ["jev-model", "jev-api-key", "jev-url"]) find(id)?.addEventListener("input", writeJev);
+  find("btn-jev-test")?.addEventListener("click", async () => {
     writeJev();
     const config = { ...getSettings().jev };
     const button = find("btn-jev-test");
     const status = find("jev-test-status");
+    if (!button || !status) return;
     button.disabled = true;
     status.textContent = "正在检查连接…";
     status.className = "status";
@@ -296,7 +307,8 @@ export function createSettingsPage({ root, getSettings, onModelChange, onMultimo
       && target.matches?.("input, select, textarea");
     if (!relayField && !target.matches("[data-theme-color], #mx-approval-enabled")) {
       setText("save-status", "有未保存的更改");
-      find("save-status").className = "status";
+      const saveStatus = find("save-status");
+      if (saveStatus) saveStatus.className = "status";
     }
     queueMicrotask(refreshSummary);
   });

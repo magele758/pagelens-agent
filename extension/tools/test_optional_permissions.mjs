@@ -1059,7 +1059,7 @@ function fakeApi(contains) {
   resetPermissionPrompter();
 }
 
-const TOOLBAR_SITE_GUIDANCE = "无法读取当前标签地址。请在 Chrome 工具栏允许 PageLens 访问当前网站后重试。";
+const TOOLBAR_SITE_GUIDANCE = "无法读取当前标签地址。请在 Chrome 工具栏允许跨境助手访问当前网站后重试。";
 const ZHIHU_URL = "https://www.zhihu.com/question/123";
 const ZHIHU_ORIGIN = "https://www.zhihu.com/*";
 const PREAUTHORIZED_PAGES = [

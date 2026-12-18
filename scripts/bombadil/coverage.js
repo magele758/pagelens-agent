@@ -284,10 +284,7 @@ export function observeCoverage(scenario) {
 export const requiredVisits = {
   settings: ['basic', 'advanced'],
   panel: [
-    'alpha-draft',
     'history',
-    'beta-draft',
-    'alpha-restored',
     'context-off',
     'article-context',
     'settings-consent',

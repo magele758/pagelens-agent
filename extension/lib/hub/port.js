@@ -651,7 +651,7 @@ export function createHubPort({
           reject(
             new HubPortError("HUB_UNAVAILABLE", "等待 Native Host 外部 Agent 通道就绪超时。", {
               retryable: true,
-              hint: "请确认已安装并更新 PageLens Native Host。",
+              hint: "请确认已安装并更新跨境助手 Native Host。",
             }),
           );
         }, timeoutMs);

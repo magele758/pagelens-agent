@@ -165,7 +165,7 @@ export function resolvePodVisionModel(settings = {}) {
   return acceptsPodPhotos(text) ? text : null;
 }
 
-export const podVisionSetupMessage = "请在 PageLens 设置中选择支持看图对话的图片理解模型。Seedream 用于生成图片。";
+export const podVisionSetupMessage = "请在跨境助手设置中选择支持看图对话的图片理解模型。Seedream 用于生成图片。";
 
 export async function reviewPod(settings, { prompt, photos, signal, candidateOnly = false, kitCheck = false }, invoke = streamTurn) {
   const model = resolvePodVisionModel(settings);

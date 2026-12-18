@@ -132,7 +132,7 @@ assert(!md.includes("data:image/jpeg"), "md no image bytes");
 
 const json = sessionsToJSON([session]);
 const parsed = JSON.parse(json);
-assert(parsed.app === "PageLens" && parsed.sessions[0].id === "s1", "json envelope");
+assert(parsed.app === "跨境助手" && parsed.sessions[0].id === "s1", "json envelope");
 assert(parsed.sessions[0].messages[0].hasImage === true, "json hasImage");
 assert(parsed.sessions[0].messages[0].image === undefined, "json no bytes");
 
@@ -140,7 +140,7 @@ assert(sessionFilename(session, "md").endsWith(".md"), "filename ext");
 assert(!sessionFilename({ title: "a/b:c", createdAt: Date.now() }, "md").includes("/"), "filename sanitize");
 
 const notePath = sessionNoteRelPath(session);
-assert(notePath.startsWith("PageLens/sessions/2026-09-09-总结此页-"), "obsidian path " + notePath);
+assert(notePath.startsWith("跨境助手/sessions/2026-09-09-总结此页-"), "obsidian path " + notePath);
 assert(notePath.endsWith("-s1.md"), "obsidian id suffix " + notePath);
 const note = sessionToObsidianMarkdown(session);
 assert(note.startsWith("---\n"), "obsidian frontmatter");

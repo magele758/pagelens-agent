@@ -435,7 +435,7 @@ export function sessionNoteRelPath(session) {
   const s = normalizeSession(session || {});
   const day = new Date(s.createdAt || Date.now()).toISOString().slice(0, 10);
   const short = String(s.id || "note").replace(/[^a-zA-Z0-9]/g, "").slice(0, 8) || "note";
-  return `PageLens/sessions/${day}-${sessionSlug(s)}-${short}.md`;
+  return `跨境助手/sessions/${day}-${sessionSlug(s)}-${short}.md`;
 }
 
 function sideChatToCallout(sc) {
@@ -471,7 +471,7 @@ export function sessionToMarkdown(session) {
     byParent.get(pid).push(sc);
   }
   const turns = s.messages.map((m) => {
-    const who = m.role === "user" ? "用户" : "PageLens";
+    const who = m.role === "user" ? "用户" : "跨境助手";
     const bits = [`## ${who}`, "", m.text || "（空）"];
     if (m.hasImage) bits.push("", "（含截图，导出时未内嵌图片数据）");
     if (m.trace?.length) {
@@ -525,7 +525,7 @@ export function sessionToObsidianMarkdown(session) {
     `updated: ${updated}`,
     "tags: [pagelens, session]",
     `session_id: ${yamlScalar(s.id)}`,
-    "source: PageLens",
+    "source: 跨境助手",
   ];
   if (urls.length) {
     fm.push("urls:");
@@ -536,15 +536,15 @@ export function sessionToObsidianMarkdown(session) {
 }
 
 export function sessionsToMarkdown(sessions) {
-  if (!sessions?.length) return "# PageLens 对话导出\n\n（没有会话）\n";
+  if (!sessions?.length) return "# 跨境助手 对话导出\n\n（没有会话）\n";
   const parts = sessions.map(sessionToMarkdown);
-  return `# PageLens 对话导出\n\n共 ${sessions.length} 条\n\n---\n\n${parts.join("\n---\n\n")}`;
+  return `# 跨境助手 对话导出\n\n共 ${sessions.length} 条\n\n---\n\n${parts.join("\n---\n\n")}`;
 }
 
 export function sessionsToJSON(sessions) {
   return JSON.stringify(
     {
-      app: "PageLens",
+      app: "跨境助手",
       exportedAt: new Date().toISOString(),
       sessions: (sessions || []).map((s) => {
         const n = normalizeSession(s);

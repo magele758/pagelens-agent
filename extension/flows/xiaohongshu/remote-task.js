@@ -58,7 +58,7 @@ const RISK_SAFE_MESSAGES = {
   cooldown: "小红书访问仍在冷却中，未发起新的请求。请稍后再试。",
 };
 const REMOTE_TASK_SAFE_MESSAGES = {
-  missing_permission: "请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。",
+  missing_permission: "请先在 Chrome 中允许跨境助手访问 www.xiaohongshu.com。",
   xhs_target_required: "请提供获客目标、客户画像和搜索关键词，或先在插件保存 Bot 采集配置。",
   xhs_tab_changed: "小红书任务标签页已跳转，已停止采集。",
   xhs_page_timeout: "小红书页面加载超时，请稍后重试。",
@@ -214,7 +214,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     signal?.throwIfAborted();
     const granted = await permissions?.contains?.({ origins: [`${XHS_ORIGIN}/*`] });
     if (!granted) {
-      throw remoteTaskError("请先在 Chrome 中允许 PageLens 访问 www.xiaohongshu.com。", "missing_permission");
+      throw remoteTaskError("请先在 Chrome 中允许跨境助手访问 www.xiaohongshu.com。", "missing_permission");
     }
     const plan = await resolveXhsBotJob(params, opts);
     const source = { ...params.criteria, ...params };

@@ -21,7 +21,7 @@ export function readPanel({ document }) {
     if (!controlEl || !panelEl) return true;
     return controlEl.getAttribute('aria-expanded') === String(!panelEl.classList.contains('hidden'));
   });
-  const draft = get('sc-input').value;
+  const draft = get('sc-input')?.value ?? '';
   const composerDraft = get('input')?.value || '';
   const composerDraftMatch = composerDraft.match(/^chat-draft-(Alpha|Beta)$/);
   const composerDraftIsolated = !ready || !composerDraftMatch || composerDraftMatch[1] === owner;
@@ -126,19 +126,20 @@ export function readPanel({ document }) {
       shortcutWorkflows.length === 1 && shortcutWorkflows[0] === 'product-capture';
   }
 
+  const sidechatEnabled = Boolean(pane && get('btn-sidechat-header'));
   return {
     ready, owner, view: views[0], open, wide, thread, draft, composerDraft,
-    resolved: get('btn-sc-resolve').classList.contains('is-resolved'),
+    resolved: Boolean(get('btn-sc-resolve')?.classList.contains('is-resolved')),
     viewAgrees: views.length === 1 && activeNav,
-    threadAgrees: !ready || (mark?.textContent === owner && get('sc-header-count').textContent === '1' &&
-      (!thread || (get('sc-thread-title').textContent === 'Note ' + owner &&
-        get('sc-detail-quote').textContent.includes(owner) &&
-        mark.classList.contains('is-resolved') === get('btn-sc-resolve').classList.contains('is-resolved')))),
-    paneAgrees: views[0] !== 'chat' || (open === (get('btn-sidechat-header').getAttribute('aria-expanded') === 'true') &&
+    threadAgrees: !sidechatEnabled || !ready || (mark?.textContent === owner && get('sc-header-count')?.textContent === '1' &&
+      (!thread || (get('sc-thread-title')?.textContent === 'Note ' + owner &&
+        get('sc-detail-quote')?.textContent.includes(owner) &&
+        mark.classList.contains('is-resolved') === get('btn-sc-resolve')?.classList.contains('is-resolved')))),
+    paneAgrees: !sidechatEnabled || views[0] !== 'chat' || (open === (get('btn-sidechat-header')?.getAttribute('aria-expanded') === 'true') &&
       (!open || (thread !== visible(get('sc-list-view')) &&
         pane.classList.contains('is-split') === wide && pane.classList.contains('is-drawer') === !wide &&
         visible(get('sc-drawer-backdrop')) === !wide))),
-    draftIsLocal: !thread || !draft || draft === 'draft-' + owner,
+    draftIsLocal: !sidechatEnabled || !thread || !draft || draft === 'draft-' + owner,
     composerDraftIsolated,
     mediaAgrees, historyMatches,
     mediaOpen: !!get('media-body') && !get('media-body').classList.contains('hidden'),

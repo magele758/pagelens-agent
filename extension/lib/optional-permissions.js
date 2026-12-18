@@ -175,7 +175,7 @@ export async function requestTabHostAccess(tabId, { interactive = true } = {}) {
       // 用户也可直接在扩展菜单修改当前站点的访问范围。
     }
   }
-  return "无法读取当前标签地址。请在 Chrome 工具栏允许 PageLens 访问当前网站后重试。";
+  return "无法读取当前标签地址。请在 Chrome 工具栏允许跨境助手访问当前网站后重试。";
 }
 
 export async function ensureToolPermissions(permissions, deps = {}) {
@@ -475,7 +475,7 @@ async function runAccess(prepared, opts) {
       await api.addHostAccessRequest({ tabId: opts.tabId, pattern });
       return {
         granted: false, requestPending: true, reason: prepared.reason,
-        message: `${prepared.reason}请在 Chrome 工具栏允许 PageLens 访问此网站，然后重试。`,
+        message: `${prepared.reason}请在 Chrome 工具栏允许跨境助手访问此网站，然后重试。`,
       };
     } catch {
       // Older or restricted browser configurations use the existing side panel prompt.

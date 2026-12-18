@@ -38,6 +38,7 @@ const SECTION_ALIASES = Object.freeze({
   "settings-group-mx-approval": "tiktok shop mx 墨西哥 审核 跟踪 商品 标题",
   "settings-group-agents": "agent hub mcp gateway socket token cursor claude codex opc herdr orca 跨境 bot 派单 白名单 审计 外部",
   "hub-outbound-section": "hub outbound opc-os agent-home herdr orca 交给本机 Agent 委派 仓库映射",
+  "settings-group-cross-border": "cross border worker temu shopee fangguo 跨境 bot 派单 工作台 配对码 账号切换 按需授权",
   "block-cross-border-worker": "cross border worker temu shopee fangguo 跨境 bot 派单 工作台 配对码 账号切换",
   "settings-group-colors": "color theme palette custom 自定义外观 配色 颜色 背景色 正文色 主题主色 辅助色 错误框 重置",
   "settings-group-trace": "langfuse trace observability 追踪 监控 耗时 用量 host public secret key",
@@ -49,8 +50,8 @@ const DEFAULT_SUGGESTIONS = Object.freeze([
   "模型连接",
   "界面主题",
   "本机命令",
-  "外部 Agent",
-  "Langfuse",
+  "跨境 Bot 派单",
+  "极鲸云",
 ]);
 
 const MERCHANT_SUGGESTIONS = Object.freeze([
@@ -774,7 +775,7 @@ export function createSettingsSearch({ root, onSelect }) {
 
     const hint = doc.createElement("p");
     hint.className = "hint";
-    hint.textContent = "可以尝试功能名称、英文关键词（如 relay、MCP、Langfuse）或当前配置值。";
+    hint.textContent = "可以尝试功能名称、英文关键词（如 relay、CDP、Temu）或当前配置值。";
 
     const chips = doc.createElement("div");
     chips.className = "settings-search-chips";

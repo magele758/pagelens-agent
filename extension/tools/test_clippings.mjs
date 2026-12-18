@@ -58,7 +58,7 @@ const clipSample = {
   createdAt: 1726108800000, // 2024-09-12T02:40:00.000Z
 };
 const rel = clippingNoteRelPath(clipSample);
-assert(rel.startsWith("PageLens/clippings/"), "rel prefix");
+assert(rel.startsWith("跨境助手/clippings/"), "rel prefix");
 assert(rel.endsWith(".md"), "rel extension");
 assert(rel.includes("Agent-路由架构"), "rel contains title slug: " + rel);
 assert(rel.includes("abc12345"), "rel contains short id: " + rel);

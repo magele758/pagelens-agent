@@ -5,7 +5,7 @@ export const NATIVE_HOST_NAME = "com.pagelens.agent.host";
 export function installHint(extensionId) {
   const id = String(extensionId || "").trim();
   const flag = id ? ` --extension-id ${id}` : "";
-  return `在仓库根目录执行：node native/install-native-host.mjs${flag}，然后到 chrome://extensions 重新加载 PageLens。`;
+  return `在仓库根目录执行：node native/install-native-host.mjs${flag}，然后到 chrome://extensions 重新加载跨境助手。`;
 }
 
 export function describeNativeError(err, extensionId) {

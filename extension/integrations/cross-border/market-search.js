@@ -3,7 +3,7 @@ import { nativeMarketOutputDirectory } from '../../lib/native-host.js';
 import { temuMarketPage } from './market-page.js';
 
 const storefront = 'https://www.temu.com/';
-const storefrontPermissionMessage = '请在 PageLens 设置的「跨境 Bot 派单」中点击「允许 Temu 选品访问」。';
+const storefrontPermissionMessage = '请在跨境助手设置的「跨境 Bot 派单」中点击「允许 Temu 选品访问」。';
 const maxFileBytes = 8 * 1024 * 1024;
 const maxCatalogImageBytes = 160 * 1024 * 1024;
 const maxProducts = 90;

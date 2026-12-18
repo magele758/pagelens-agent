@@ -436,7 +436,7 @@ export async function writeSessionNotes(sessions, { request = false } = {}) {
   for (const session of sessions || []) {
     files.push(await writeSessionNote(session, { request }));
   }
-  return { ok: true, count: files.length, folder: "PageLens/sessions", files };
+  return { ok: true, count: files.length, folder: "跨境助手/sessions", files };
 }
 
 function requireLibraryRoot(root) {

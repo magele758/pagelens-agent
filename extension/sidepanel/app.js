@@ -718,7 +718,7 @@ function wire(flowRelease) {
     renderMessages();
     setView("chat");
   });
-  on("btn-add-shortcut", "click", () => {
+  $("btn-add-shortcut")?.addEventListener("click", () => {
     if (!Array.isArray(state.settings.shortcuts)) state.settings.shortcuts = [];
     state.settings.shortcuts.push({ id: crypto.randomUUID(), label: "", prompt: "" });
     renderShortcutList();
@@ -745,7 +745,7 @@ function wire(flowRelease) {
         await chrome.sidePanel.open({ windowId: win.id });
         status.textContent = "已打开新任务窗口。";
       } catch {
-        status.textContent = "新窗口已打开。点击新窗口的 PageLens 图标即可开始任务。";
+        status.textContent = "新窗口已打开。点击新窗口的跨境助手图标即可开始任务。";
       }
       await hint;
     } catch (err) {
