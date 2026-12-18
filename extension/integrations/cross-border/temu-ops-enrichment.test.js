@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  createOperationsNavigator,
   waitForFluxTableReady,
   parseActivityTableRows,
   parseFluxPerformanceRows,
@@ -182,4 +183,49 @@ test('shop-specific choices follow verified mall IDs and cannot move to another 
   assert.equal(await resolveShopOrderRegion(api, 'Renamed'), 'us');
   assert.equal(await resolveShopOrderRegion(api, 'Old'), 'eu');
   assert.equal(await resolveShopOrderRegion(api, 'Renamed', 'global'), 'global');
+});
+
+test('regional authentication matches only an official origin and exact path, independent of query', async () => {
+  const { isTemuAuthentication } = await import('./temu-login-popup.js');
+  for (const [region, host] of [['us', 'agentseller-us'], ['eu','agentseller-eu'], ['global','agentseller']]) {
+    const base = 'https://' + host + '.temu.com/auth/authentication';
+    assert.ok(isTemuAuthentication(base + '?redirectUrl=different#x', region));
+    assert.ok(isTemuAuthentication(base, region));
+    assert.ok(!isTemuAuthentication(base + '-fake', region));
+    assert.ok(!isTemuAuthentication(base.replace('.com/', '.com.example/'), region));
+    assert.ok(!isTemuAuthentication(base.replace('https:', 'http:'), region));
+  }
+});
+
+test('resume US orders on the same tab only after login and shop verification; no retry loop', async () => {
+  const origin = 'https://agentseller-us.temu.com';
+  const target = origin + '/mmsos/orders.html?queryType=0';
+  const tab = { id: 42, windowId: 2, status: 'complete' };
+  const redirects = origin + '/auth/authentication?redirectUrl=https://example.test/';
+  for (const scenario of ['success', 'wrong-shop', 'repeated']) {
+    let logins = 0;
+    const destinations = [];
+    const api = {
+      tabs: {
+        get: async () => tab,
+        async update(id, { url }) {
+          assert.equal(id, 42);
+          destinations.push(url);
+          tab.url = !logins || scenario === 'repeated' ? redirects : url;
+        },
+      },
+      scripting: { executeScript: async () => [{ result: { status: 'ready', name: scenario === 'wrong-shop' ? 'Other' : 'Test Shop' } }] },
+    };
+    const navigate = createOperationsNavigator({ api, tab, shopName: 'Test Shop',
+      async recoverAuthorizedTemuLogin({ operationRegion, sourceTabId, shopName }) {
+        assert.deepEqual([operationRegion, sourceTabId, shopName], ['us', 42, 'Test Shop']);
+        logins++;
+        tab.url = origin + '/';
+        return tab;
+      } });
+    if (scenario === 'success') await navigate(target);
+    else await assert.rejects(navigate(target), scenario === 'wrong-shop' ? /店铺未核实/ : /登录未恢复/);
+    assert.deepEqual(destinations, scenario === 'wrong-shop' ? [target] : [target, target]);
+    assert.equal(logins, 1);
+  }
 });

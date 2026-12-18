@@ -2,7 +2,7 @@ import { withTaskIndicator } from './task-indicator.js';
 import { shopKey, validRegions, normalizeRegion, shopRegion, withShopRegion, bindShopRegions } from './temu-shop-region.js';
 import { hostedSession, isHostedLoginUrl } from '../../flows/temu/hosted/sessions.js';
 import { waitForTemu } from '../../flows/temu/workflow-tab.js';
-import { loginTemuFromSource, recoverTemuSession } from './temu-login-popup.js';
+import { isTemuAuthentication, loginTemuFromSource, recoverTemuSession } from './temu-login-popup.js';
 import { createTemuCredentialVault } from './temu-credential-vault.js';
 import { listTemuPlatformAccounts, readTemuPlatformLogin } from './temu-platform-login.js';
 import { readCurrentSellerSite } from './temu-current-site.js';
@@ -307,10 +307,12 @@ export function createTemuLoginAccounts(api, {
       throw Error('请重新关联当前工作台的 Temu 账号。');
     return readPlatform(api, config.workbenchUrl, entry.selection, signal);
   };
-  async function openLogin(value, { signal, reportProgress, sourceTabId, onCreated, region = 'global', approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
+  async function openLogin(value, { signal, reportProgress, sourceTabId, onCreated, region = 'global', regional = false, approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
     return withTaskIndicator(api, '登录 Temu', async loginApi => {
       const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
-      const response = { api: loginApi, region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
+      if (regional && (!source || source.pendingUrl || !isTemuAuthentication(source.url, region)))
+        throw loginError('Temu 区域认证页已切换，已停止登录。');
+      const response = { api: loginApi, ...(regional && { targetPath: '/' }), region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
       if (source) return recoverFromSource(source, value, response);
       const tab = await recover(value, response);
       onCreated?.(tab.id);
@@ -890,11 +892,16 @@ export function createTemuLoginAccounts(api, {
         throw loginError('当前 Chrome 登录的店铺与选择的 Temu 账号不一致。');
       }
     },
-    async recoverForBot(config, { signal, reportProgress, sourceTabId, savedAccountOnly = false } = {}) {
+    async recoverForBot(config, { signal, reportProgress, sourceTabId, savedAccountOnly = false, operationRegion, shopName } = {}) {
       const current = await state(config);
       if (current.native?.seen && !current.native.available) throw storageError();
       if (current.pendingId || switching) throw loginError('Temu 账号切换尚未完成，请先核对官方登录窗口。');
       const entry = current.accounts.find(row => row.id === current.selectedId);
+      if (operationRegion !== undefined && (!validRegions.has(operationRegion) || !shopName ||
+          !entry || entry.id !== current.verifiedId || shopKey(current.verifiedShop) !== shopKey(shopName) ||
+          platformIdOf(entry) !== 'temu' || (operationRegion !== 'global' &&
+            shopRegion(entry, shopName, current.currentView?.shopId).orderRegion !== operationRegion)))
+        throw loginError('当前账号与任务店铺或区域不匹配，已停止登录。');
       if (!entry) return savedAccountOnly ? null : openLogin(null, { signal, reportProgress, sourceTabId });
       let credential;
       try { credential = localCredential(await credentials(entry, config, signal)); }
@@ -903,6 +910,13 @@ export function createTemuLoginAccounts(api, {
         if (savedAccountOnly) return null;
         // A manual login can restore the browser session without proving the saved account's identity.
         return openLogin(null, { signal, reportProgress, sourceTabId });
+      }
+      if (operationRegion !== undefined) {
+        const latest = await state(config);
+        if (switching || latest.pendingId || latest.selectedId !== entry.id || latest.verifiedId !== entry.id ||
+            shopKey(latest.verifiedShop) !== shopKey(shopName)) throw loginError('店铺已切换，已停止登录。');
+        return openLogin(credential, { signal, reportProgress, sourceTabId, region: operationRegion,
+          regional: true, approvedOfficialLogin: knownOfficialApproval(entry) });
       }
       const expectedShop = current.verifiedId === entry.id ? current.verifiedShop : '';
       return finishLogin(current, entry, config, { signal, reportProgress, sourceTabId, credential, expectedShop });

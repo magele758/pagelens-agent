@@ -42,15 +42,15 @@ export function paintTaskIndicator(id, label, foreground) {
         .edge, .edge i::before { animation:none; opacity:.86 }
       }
       .notice { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%);
-        display:flex; align-items:center; gap:9px; width:max-content; max-width:94%;
+        display:flex; align-items:center; gap:12px; width:max-content; max-width:94%;
         border:1px solid #a8ccff88; border-radius:28px; background:#112045ed; color:white;
-        padding:10px 18px 10px 12px; box-shadow:0 6px 24px #13255338; font:600 14px/1.5 system-ui,sans-serif }
-      svg { flex:none }
-      small { font:500 13px/1.5 system-ui,sans-serif; color:#cbe0ff; border-left:1px solid #bdd7ff55; padding-left:9px }
-      @media (max-width:520px) {
+        padding:12px 16px; box-shadow:0 6px 24px #13255338; font:600 16px/1.5 system-ui,sans-serif }
+      svg { flex:none; width:28px; height:28px }
+      small { font:650 15px/1.5 system-ui,sans-serif; color:#b42318; background:#fff1f0; padding:4px 11px; border-radius:18px }
+      @media (max-width:610px) {
         .notice { display:grid; grid-template-columns:auto 1fr; gap:2px 10px; border-radius:18px }
         svg { grid-row:span 2 }
-        small { border:0; padding:0 }
+        small { padding:2px 8px; border-radius:9px; font-size:14px }
       }
     </style><div class="edge" aria-hidden="true"><i></i><i></i><i></i><i></i></div><div class="notice" role="status">
       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" xmlns="http://www.w3.org/2000/svg">

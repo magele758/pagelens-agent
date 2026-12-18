@@ -244,6 +244,7 @@ export async function executeTemuInventory(params, context = {}, {
         : undefined;
       opsSummary = orderRegion === null ? { error: '未核实账号经营区域，未同步经营数据' } : await enrichTemuShopOperations({
         orderRegion,
+        recoverAuthorizedTemuLogin: context.recoverAuthorizedTemuLogin,
         ...(singleTab && { inventoryTab: workerTab }),
         api,
         windowId: seller?.tab?.windowId,

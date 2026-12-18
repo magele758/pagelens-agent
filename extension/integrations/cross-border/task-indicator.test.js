@@ -46,6 +46,9 @@ test('the centered notice uses the extension logo and leaves seller content unto
     assert.match(root.querySelector('.notice').textContent, /请保持前台/);
     paint('one', '同步商品与订单', false);
     assert.match(root.querySelector('.notice').textContent, /可切换标签页/);
+    const css = root.querySelector('style').textContent;
+    assert.match(css, /small \{[^}]*color:#b42318; background:#fff1f0/);
+    assert.match(css, /font:600 16px/);
     paint('one', null);
     assert.equal(root.host.isConnected, false);
   } finally {

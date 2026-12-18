@@ -148,3 +148,31 @@ test('background recovery pins authorization and submission to the same official
   assert.deepEqual(actions, ['fill', 'approve', 'submit']);
   assert.equal(approvedCallback, 1);
 });
+
+test('US authentication selects the China merchant link and accepts a verified home without reopening the catalog', async () => {
+  const { loginTemuFromSource } = await import('./temu-login-popup.js');
+  const base = 'https://agentseller-us.temu.com';
+  const tab = { id: 42, status: 'complete', url: base + '/auth/authentication?redirectUrl=random' };
+  const dom = new JSDOM('<h2>商家中心</h2><div><span>中国地区</span><div><button>商家中心 ›</button></div></div>',
+    { url: tab.url, runScripts: 'outside-only' });
+  const { document } = dom.window;
+  dom.window.Element.prototype.getClientRects = () => [{}];
+  document.querySelector('button').onclick = () => {
+    tab.url = base + '/';
+    dom.reconfigure({ url: tab.url });
+    document.body.innerHTML = '<header><span class="account-info_mallInfo__sample">Test Shop</span></header>';
+  };
+  try {
+    const api = {
+      tabs: { get: async () => tab },
+      webNavigation: { onCreatedNavigationTarget: { addListener() {}, removeListener() {} } },
+      scripting: { executeScript: async ({ func, args }) =>
+        [{ frameId: 0, result: dom.window.eval(`(${func})`)(...args) }] },
+    };
+    const ready = await loginTemuFromSource(tab, { ssoOnly: true }, {
+      api, region: 'us', targetPath: '/', signal: AbortSignal.timeout(2800),
+    });
+    assert.equal(ready.id, tab.id);
+    assert.equal(ready.url, base + '/');
+  } finally { dom.window.close(); }
+});
