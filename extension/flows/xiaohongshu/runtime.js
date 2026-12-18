@@ -136,6 +136,24 @@ function withXhsLock(signal, fn) {
   return run;
 }
 
+function visibleNoteIds(notes) {
+  const ids = [];
+  const seen = new Set();
+  for (const item of notes || []) {
+    const id = String(item?.noteId || "");
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    ids.push(id);
+  }
+  return ids;
+}
+
+function sameVisibleNoteIds(left, right) {
+  if (left.length !== right.length) return false;
+  const rightSet = new Set(right);
+  return left.every(id => rightSet.has(id));
+}
+
 class XhsHalt extends Error {
   constructor(riskSignal) {
     super(riskMessage(riskSignal));
@@ -322,6 +340,13 @@ function clampInt(value, min, max, fallback) {
 
 function errorMessage(error) {
   return String(error?.message || error || "未知错误");
+}
+
+function isSortControlHalt(error, signal) {
+  return error instanceof XhsHalt
+    || error?.name === "AbortError"
+    || signal?.aborted
+    || error?.code === "xhs_tab_changed";
 }
 
 /* ---------- 热点话题 ---------- */
@@ -623,6 +648,7 @@ export async function runXhsLeadDiscovery({
     let openedPage = false;
     let passOpens = 0;
     let lastUsedSort = "";
+    let lastVisibleNoteIds = [];
     let backendDedupResult = null;
     const rhythm = createBrowsingRhythm({ profile: pacing, random: ctx.random });
     const goal = String(marketingGoal || "").trim();
@@ -758,11 +784,16 @@ export async function runXhsLeadDiscovery({
         matched = keywordInSearchUrl(pageUrl, keyword);
       }
       if (submitted.searchSubmitted && sortMode !== "general") {
-        const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-        await ctx.sleep(READY_POLL_MS);
-        sortSelected = sorted.sortSelected === true;
-        if (sorted?.url) pageUrl = sorted.url;
-        matched = matched || keywordInSearchUrl(pageUrl, keyword);
+        try {
+          const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
+          await ctx.sleep(READY_POLL_MS);
+          sortSelected = sorted.sortSelected === true;
+          if (sorted?.url) pageUrl = sorted.url;
+          matched = matched || keywordInSearchUrl(pageUrl, keyword);
+        } catch (error) {
+          if (isSortControlHalt(error, signal)) throw error;
+          sortSelected = false;
+        }
       }
       if (submitted.searchSubmitted && matched && sortSelected) {
         rememberPage(pageUrl);
@@ -779,12 +810,36 @@ export async function runXhsLeadDiscovery({
       });
       const fallbackUrl = buildSearchUrl(keyword, { sort: sortMode });
       if (keywordInSearchUrl(ctx.tab?.url || "", keyword)) {
-        const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-        if (sorted.sortSelected === true) {
+        const beforeUrl = ctx.tab?.url || fallbackUrl;
+        const beforeNoteIds = lastVisibleNoteIds.slice();
+        let sorted = null;
+        let selectFailed = false;
+        try {
+          sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
+        } catch (error) {
+          if (isSortControlHalt(error, signal)) throw error;
+          selectFailed = true;
+        }
+        if (!selectFailed && sorted?.sortSelected === true && sorted?.sortChanged !== false) {
           await ctx.sleep(READY_POLL_MS);
           const pageUrl = sorted.url || ctx.tab?.url || fallbackUrl;
           rememberPage(pageUrl);
           return pageUrl;
+        }
+        if (!selectFailed && sorted?.sortSelected === true && sorted?.sortChanged === false) {
+          await ctx.sleep(READY_POLL_MS);
+          try {
+            const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
+            const afterUrl = check?.url || ctx.tab?.url || "";
+            const afterIds = visibleNoteIds(check?.notes);
+            if (afterUrl !== beforeUrl || !sameVisibleNoteIds(beforeNoteIds, afterIds)) {
+              const pageUrl = afterUrl || sorted?.url || ctx.tab?.url || fallbackUrl;
+              rememberPage(pageUrl);
+              return pageUrl;
+            }
+          } catch (error) {
+            if (isSortControlHalt(error, signal)) throw error;
+          }
         }
       }
       try {
@@ -949,6 +1004,7 @@ export async function runXhsLeadDiscovery({
         if (result?.urlMatches === false) pushWarning(warnings, `页面与预期地址不一致，已跳过：${keyword || expectedUrl}`);
         const added = absorb(result, keyword);
         latestVisibleNotes = Array.isArray(result?.notes) ? result.notes : [];
+        lastVisibleNoteIds = visibleNoteIds(latestVisibleNotes);
         const visible = freshCards(latestVisibleNotes);
         const qualifying = visible
           .map(card => ({ ...card, ...scoreNote(card, scoreCriteriaFor(rules, keywordList)) }))
