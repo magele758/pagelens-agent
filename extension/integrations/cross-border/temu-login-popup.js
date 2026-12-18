@@ -1,3 +1,4 @@
+import { cdpAvailable, getCdp } from '../../lib/cdp.js';
 import {
   TEMU_REGION_LABELS,
   TEMU_REGION_ORIGINS,
@@ -37,7 +38,7 @@ export function isTemuAuthentication(value, region) {
 const isPopupUrl = url => routeOf(url, popupOrigin) === popupPath;
 
 // Recheck the address in the top frame where each action executes.
-function openSellerCenter(origin, path, expectedRegionLabel) {
+function openSellerCenter(origin, path, expectedRegionLabel, locate = false) {
   if (location.origin !== origin || location.pathname !== path) return false;
   const visible = node => Boolean(node?.isConnected && node.getClientRects().length &&
     !node.closest('[hidden],[inert],[aria-hidden="true"],[aria-disabled="true"]'));
@@ -64,25 +65,29 @@ function openSellerCenter(origin, path, expectedRegionLabel) {
     }
   }
 
+  const activate = node => {
+    if (!locate) {
+      node.click();
+      return true;
+    }
+    node.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+    const rect = node.getBoundingClientRect();
+    const x = rect.left + rect.width / 2;
+    const y = rect.top + rect.height / 2;
+    if (!rect.width || !rect.height || !node.contains(document.elementFromPoint(x, y))) return false;
+    return { x, y };
+  };
   const exactGoto = [...document.querySelectorAll('div[class*="authentication_goto__"]')]
     .filter(button => visible(button) && /^商家中心\s*>?$/u.test(compact(button)));
-  if (exactGoto.length === 1) {
-    exactGoto[0].click();
-    return true;
-  }
+  if (exactGoto.length === 1) return activate(exactGoto[0]);
   const suffixButtons = [...document.querySelectorAll('div[class*="authentication_regionSuffix__"] :is(a, button, div)')]
     .filter(button => visible(button) && /^商家中心\s*>?$/u.test(compact(button)));
-  if (suffixButtons.length === 1) {
-    suffixButtons[0].click();
-    return true;
-  }
+  if (suffixButtons.length === 1) return activate(suffixButtons[0]);
   // Temu also ships a layout without the CSS module names. Never click the page heading.
   const links = [...document.querySelectorAll('a,button,[role="button"]')]
     .filter(el => visible(el) && /^商家中心\s*[>›〉]?$/u.test(compact(el)) &&
       /中国地区/u.test(compact(el.parentElement?.parentElement)));
-  if (links.length !== 1) return false;
-  links[0].click();
-  return true;
+  return links.length === 1 && activate(links[0]);
 }
 
 export async function operateSellerLogin(origin, path, action, countryCode, fields, automaticApprovalDeadline) {
@@ -252,6 +257,7 @@ export async function recoverTemuSession(credential, {
 
 export async function loginTemuFromSource(source, credential, {
   api = globalThis.chrome, region = 'global', targetPath = '/goods/list',
+  cdp = cdpAvailable(api?.debugger) ? getCdp() : null,
   signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin,
 } = {}) {
   const manual = credential == null;
@@ -302,12 +308,43 @@ export async function loginTemuFromSource(source, credential, {
     await focus(tab, true);
     await progress(step, tab.id);
   };
+  // Let Temu open its own named window and keep the original opener. DOM
+  // click() cannot supply transient user activation for a background task.
+  const triggerSellerCenter = async (tab, origin) => {
+    const args = [origin, authPath, regionLabel];
+    if (!cdp) return execute(tab.id, openSellerCenter, args);
+    const locate = [...args, true];
+    const first = await executeInDocument(tab.id, openSellerCenter, locate);
+    if (!first?.result || typeof first.result !== 'object') return first?.result;
+    if (!first.documentId || popupIds.size) return false;
+    const lease = await cdp.acquire(tab.id, cdp.isAttached(tab.id) ? {} : { idleMs: 0 }).catch(() => null);
+    // DevTools or browser policy may disallow attachment. Some sessions can
+    // still resume directly, or the user may already allow this site's popups.
+    if (!lease) return popupIds.size ? false : execute(tab.id, openSellerCenter, args, first.documentId);
+    try {
+      // Attaching can resize the viewport. Recheck the hit in the same document.
+      const point = await execute(tab.id, openSellerCenter, locate, first.documentId);
+      if (typeof point === 'string') return point;
+      if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return false;
+      const live = await get(tab.id);
+      signal?.throwIfAborted();
+      if (!live || live.windowId !== tab.windowId || live.url !== tab.url || live.pendingUrl || popupIds.size)
+        return false;
+      const input = { x: point.x, y: point.y, button: 'left', clickCount: 1 };
+      await cdp.send(tab.id, 'Input.dispatchMouseEvent', { ...input, type: 'mousePressed', buttons: 1 });
+      await cdp.send(tab.id, 'Input.dispatchMouseEvent', { ...input, type: 'mouseReleased', buttons: 0 });
+      return true;
+    } finally {
+      lease.release();
+    }
+  };
   const sellerDeadline = Date.now() + 30_000;
   const deadline = Date.now() + 5 * 60_000;
   let opened = false;
   let popupReady = false;
   let loginPopup;
   let openDeadline = 0;
+  let promptAt = 0;
   let returnedAt = 0;
   let movedFromHome = false;
   let formDocument;
@@ -371,18 +408,18 @@ export async function loginTemuFromSource(source, credential, {
             }
             return live;
           }
-        } else if (route === authPath && !opened) {
+        } else if (anyRoute?.pathname === authPath && !opened) {
           watching = true;
-          const openRes = await execute(original.id, openSellerCenter, [sellerOrigin, authPath, regionLabel]);
-          if (openRes === true) {
+          const result = await triggerSellerCenter(original, anyRoute.origin);
+          if (result === true) {
             opened = true;
+            promptAt = Date.now() + 3_000;
             openDeadline = Date.now() + 20_000;
-          }
-        } else if (anyRoute && anyRoute.origin !== sellerOrigin && anyRoute.pathname === authPath && !opened) {
-          // Switch region via top-left dropdown or direct URL
-          const sw = await execute(original.id, openSellerCenter, [anyRoute.origin, authPath, regionLabel]);
-          if (sw !== 'region-opening' && sw !== 'region-switched') {
-            await api.tabs.update(original.id, { url: listUrl });
+          } else if (anyRoute.origin !== sellerOrigin && !result) {
+            const live = await get(original.id);
+            signal?.throwIfAborted();
+            if (live?.url === original.url && !live.pendingUrl && !popupIds.size)
+              await api.tabs.update(original.id, { url: listUrl });
           }
         } else if (sellerHomes.has(route) && !movedFromHome) {
           signal?.throwIfAborted();
@@ -401,6 +438,12 @@ export async function loginTemuFromSource(source, credential, {
       if (candidates.length > 1) throw loginError('popup', '无法唯一核对 Temu 官方登录窗口。');
       const [popup] = candidates;
       if (!popup) {
+        if (promptAt && Date.now() >= promptAt && !popupIds.size && !original.pendingUrl &&
+            anySellerRouteOf(original.url)?.pathname === authPath) {
+          promptAt = 0;
+          openDeadline = Date.now() + 60_000;
+          await assist('登录窗口未打开，请点击页面中的「商家中心」继续登录', original);
+        }
         if (!popupReady && Date.now() >= openDeadline) throw loginError('popup', '未找到来自 Temu 卖家中心的官方登录窗口。');
         if (popupReady) {
           returnedAt ||= Date.now();
