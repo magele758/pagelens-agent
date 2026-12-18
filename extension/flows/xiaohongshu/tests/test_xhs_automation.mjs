@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { XHS_COLLECT_INBOX_ACTION, normalizeXhsCollectJob, runXhsCollectAutomation } from "../automation.js";
+import { runXhsRemoteTask } from "../remote-task.js";
 import { XHS_CRM_PREFS_KEY, ensureCrmHostPermission } from "../crm-upload.js";
 import { XHS_EXPLORE_URL, XHS_ORIGIN } from "../routes.js";
 import { XHS_MARKETING_GOAL_KEY } from "../runtime.js";
@@ -66,6 +67,8 @@ await test("builds an allowlisted telemetry payload with bounded tags and CRM di
       useModel: true,
       scannedNotes: 5,
       qualifiedNotes: 2,
+      skippedPreviouslyCollected: 0,
+      backendDedupSynced: false,
       leadsCount: 1,
       warningCount: 1,
       riskSignal: null,
@@ -171,6 +174,8 @@ await test("normalizes request overrides and excludes outreach parameters", () =
     autoUploadCrm: true,
     crmBaseUrl: "https://crm.example.test/team",
     sort: "hot",
+    dedup: true,
+    excludeNoteIds: [],
     pacing: "relaxed",
     useModel: false,
     criteria: {
@@ -297,7 +302,7 @@ await test("forwards collection and CRM options and returns a compact receipt", 
     autoUploadCrm: true,
     scannedNotes: 4,
     qualifiedNotes: 2,
-    summary: { leads: 1 },
+    summary: { leads: 1, skippedPreviouslyCollected: 0 },
     crmUpload: { ok: true, imported: 1 },
     riskSignal: null,
     warnings: [],
@@ -489,7 +494,7 @@ await test("preserves the discovery halt, risk signal, and warnings in the recei
   assert.equal(receipt.ok, false);
   assert.deepEqual(receipt.riskSignal, riskSignal);
   assert.deepEqual(receipt.warnings, warnings);
-  assert.deepEqual(receipt.summary, { halted: true });
+  assert.deepEqual(receipt.summary, { halted: true, skippedPreviouslyCollected: 0 });
   assert.equal(receipt.error, warnings[0]);
   assert.equal(receipt.scannedNotes, 0);
   assert.equal(receipt.qualifiedNotes, 0);
@@ -719,6 +724,127 @@ await test("uses the connected gateway default model when settings have no text 
   assert.ok(calls.some(call => !call.screening));
   assert.ok(calls.every(call => call.url === endpoint && call.model === "auto" && call.industry === "6"));
   assert.equal(Object.hasOwn(receipt, "settings"), false);
+});
+
+await test("accepts auto sort, dedup toggle, and sanitized excludeNoteIds", () => {
+  const job = normalizeXhsCollectJob({
+    sort: "auto",
+    dedup: "false",
+    excludeNoteIds: [
+      "abcd1234",
+      "https://www.xiaohongshu.com/explore/efgh5678?xsec_token=SECRET",
+      "no",
+      "abcd1234",
+      { noteId: "ijkl9012", title: "私密标题" },
+    ],
+  });
+  assert.equal(job.sort, "auto");
+  assert.equal(job.dedup, false);
+  assert.deepEqual(job.excludeNoteIds, ["abcd1234", "efgh5678", "ijkl9012"]);
+  assert.equal(normalizeXhsCollectJob({}).sort, "general");
+  assert.equal(normalizeXhsCollectJob({}).dedup, true);
+  assert.deepEqual(normalizeXhsCollectJob({}).excludeNoteIds, []);
+  assert.equal(normalizeXhsCollectJob({ sort: "latest", dedup: true }).dedup, true);
+  assert.equal(normalizeXhsCollectJob({ sort: "unsupported" }).sort, "general");
+});
+
+await test("Bot task forwards dedup inputs and returns zero-PII dedup metrics", async () => {
+  const flowReleaseStatus = { baseUrl: "https://gw.example/node", identity: { tenantId: "42" } };
+  const seen = [];
+  const secretNote = "abcd1234";
+  const secretTitle = "私密标题SECRET";
+  const secretUrl = "https://www.xiaohongshu.com/explore/abcd1234?xsec_token=SECRETTOKEN";
+  const receipt = await runXhsRemoteTask({
+    keywords: ["防晒"],
+    useModel: false,
+    excludeNoteIds: [
+      secretNote,
+      "bad",
+      secretUrl,
+      secretNote,
+      { noteId: "efgh5678", url: secretUrl, title: secretTitle },
+    ],
+  }, {
+    flowReleaseStatus,
+    permissions: { async contains() { return true; } },
+    tabs: { async get() { throw new Error("no tab"); }, async remove() {} },
+    async discoverLeads(request) {
+      seen.push(request);
+      return {
+        ok: true,
+        collectedAt: "2026-12-18T00:00:00.000Z",
+        keywords: ["防晒"],
+        scannedNotes: 4,
+        qualifiedNotes: 1,
+        summary: {
+          skippedPreviouslyCollected: 3,
+          backendDedupSynced: true,
+          sortsTried: ["general", "latest", "hot"],
+          totalLeads: 1,
+          detailedNotes: 0,
+          highIntent: 0,
+          mediumIntent: 0,
+          noteIds: [secretNote],
+          title: secretTitle,
+          url: secretUrl,
+        },
+        leads: [{ nickname: "不应泄露昵称", profileUrl: secretUrl, noteId: secretNote }],
+        notes: [{ noteId: secretNote, title: secretTitle, url: secretUrl }],
+      };
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].sort, "auto");
+  assert.equal(seen[0].dedup, true);
+  assert.equal(seen[0].background, true);
+  assert.equal(seen[0].flowReleaseStatus, flowReleaseStatus);
+  assert.deepEqual(seen[0].excludeNoteIds, ["abcd1234", "efgh5678"]);
+  assert.equal(receipt.skippedPreviouslyCollected, 3);
+  assert.equal(receipt.backendDedupSynced, true);
+  assert.equal(receipt.sortsTriedCount, 3);
+  assert.equal(Object.hasOwn(receipt, "sortsTried"), false);
+  assert.equal(Object.hasOwn(receipt, "excludeNoteIds"), false);
+  assert.equal(Object.hasOwn(receipt, "noteIds"), false);
+  const serialized = JSON.stringify(receipt);
+  for (const privateValue of [secretNote, "efgh5678", secretTitle, "SECRETTOKEN", "不应泄露昵称", secretUrl, "general", "latest"]) {
+    assert.equal(serialized.includes(privateValue), false, `Bot receipt must omit ${privateValue}`);
+  }
+  const optedOut = [];
+  await runXhsRemoteTask({
+    keywords: ["防晒"],
+    useModel: false,
+    sort: "hot",
+    dedup: false,
+  }, {
+    flowReleaseStatus,
+    permissions: { async contains() { return true; } },
+    tabs: { async get() { throw new Error("no tab"); }, async remove() {} },
+    async discoverLeads(request) {
+      optedOut.push(request);
+      return { ok: true, collectedAt: "2026-12-18T00:00:00.000Z", summary: { sortsTried: "general" } };
+    },
+  });
+  assert.equal(optedOut[0].sort, "hot");
+  assert.equal(optedOut[0].dedup, false);
+  assert.deepEqual(optedOut[0].excludeNoteIds, []);
+
+  const telemetry = buildXhsRunReportEvent({
+    result: {
+      summary: {
+        skippedPreviouslyCollected: 4,
+        backendDedupSynced: true,
+        noteId: secretNote,
+        title: secretTitle,
+        url: secretUrl,
+      },
+    },
+  });
+  assert.equal(telemetry.detail.skippedPreviouslyCollected, 4);
+  assert.equal(telemetry.detail.backendDedupSynced, true);
+  const telemetryText = JSON.stringify(telemetry.detail);
+  assert.equal(telemetryText.includes(secretNote), false);
+  assert.equal(telemetryText.includes(secretTitle), false);
+  assert.equal(telemetryText.includes("SECRETTOKEN"), false);
 });
 
 console.log(`${passed} XHS automation tests passed`);
