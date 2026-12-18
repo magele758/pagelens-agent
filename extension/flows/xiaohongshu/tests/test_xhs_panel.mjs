@@ -1955,6 +1955,99 @@ test("refreshes ledger stats on open and clear, passing the active storage and C
   assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
 });
 
+test("uses a freshly verified same-tenant user and edition for collection, stats, and clearing", async t => {
+  const { byId } = mount(t);
+  const openedGateway = { ...botGateway, hasHostPermission: true };
+  const switchedIdentity = { ...botGateway.identity, userId: "9990002", edition: "0-7" };
+  let liveIdentity = botGateway.identity;
+  const fetchIdentity = t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(url, `${openedGateway.baseUrl}/api/identity`);
+    assert.equal(request.credentials, "include");
+    if (!liveIdentity) return new Response(null, { status: 401 });
+    return new Response(JSON.stringify(liveIdentity), { status: 200 });
+  });
+  const gatewayStatus = t.mock.fn(async () => openedGateway);
+  let finishDiscovery;
+  const discoverLeads = t.mock.fn(() => new Promise(resolve => { finishDiscovery = resolve; }));
+  const getLedgerStats = t.mock.fn(async ({ flowReleaseStatus }) => ({
+    total: flowReleaseStatus.identity.userId === switchedIdentity.userId ? 2 : 5,
+  }));
+  const clearLedger = t.mock.fn(async () => ({ cleared: 2 }));
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: gatewayStatus,
+    prepareRemoteFlow: async () => ({ ...panelRelease, verifiedIdentity: switchedIdentity }),
+    getLedgerStats,
+    clearLedger,
+    discoverLeads,
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 5 篇/u);
+  liveIdentity = switchedIdentity;
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(discoverLeads.mock.callCount(), 1));
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.deepEqual(request.flowReleaseStatus, { ...openedGateway, identity: switchedIdentity });
+  assert.equal(request.crm.flowReleaseStatus, request.flowReleaseStatus);
+  assert.equal(gatewayStatus.mock.callCount(), 1, "keep the fresh admission identity over the status snapshot");
+  assert.equal(fetchIdentity.mock.callCount(), 0, "reuse the identity already verified for this collection");
+  await t.waitFor(() => assert.match(byId("dedup-stats").textContent, /历史记录 2 篇/u));
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus.identity, switchedIdentity);
+
+  finishDiscovery(report);
+  await t.waitFor(() => assert.equal(byId("clear-dedup").disabled, false));
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
+  assert.equal(gatewayStatus.mock.callCount(), 2);
+  assert.equal(fetchIdentity.mock.callCount(), 1);
+  assert.equal(clearLedger.mock.callCount(), 1);
+  const [cleared] = clearLedger.mock.calls[0].arguments;
+  assert.deepEqual(cleared.flowReleaseStatus.identity, {
+    ...switchedIdentity, scope: "shop:9990002:1:0-7",
+  });
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus, cleared.flowReleaseStatus);
+
+  liveIdentity = null;
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.match(byId("ledger-status").textContent, /无法确认当前网关账号/u));
+  assert.equal(fetchIdentity.mock.callCount(), 2);
+  assert.equal(clearLedger.mock.callCount(), 1, "an unverified account must not clear the ledger");
+});
+
+test("refreshes the current gateway scope before discovery without a verified decision and before clear", async t => {
+  const { byId } = mount(t);
+  let gateway = botGateway;
+  const discoverLeads = t.mock.fn(async () => report);
+  const getLedgerStats = t.mock.fn(async () => ({ total: 0 }));
+  const clearLedger = t.mock.fn(async () => ({ cleared: 0 }));
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => gateway,
+    getLedgerStats,
+    clearLedger,
+    discoverLeads,
+  });
+
+  await open();
+  gateway = { ...botGateway, identity: { ...botGateway.identity, userId: "9990002", edition: "0-7" } };
+  byId("collect").click();
+  await t.waitFor(() => assert.match(byId("status").textContent, /采集完成/u));
+  assert.equal(discoverLeads.mock.callCount(), 1);
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.equal(request.flowReleaseStatus, gateway);
+  assert.equal(request.crm.flowReleaseStatus, gateway);
+
+  gateway = { ...botGateway, identity: { ...botGateway.identity, userId: "9990003", edition: "0-8" } };
+  byId("clear-dedup").click();
+  await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
+  assert.equal(clearLedger.mock.callCount(), 1);
+  assert.equal(clearLedger.mock.calls[0].arguments[0].flowReleaseStatus, gateway);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus, gateway);
+});
+
 test("uses Chrome storage and keeps dedup writes read-only without auto-upload", async t => {
   const { byId, change } = mount(t);
   const local = memoryStorage({ [XHS_DEDUP_PREF_KEY]: { enabled: false } });

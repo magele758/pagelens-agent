@@ -142,9 +142,9 @@ function createHarness(world = {}) {
           }
           const inert = world.inertSortSelections?.includes(arg.sort);
           const sortSelected = !world.failSortSelections?.includes(arg.sort);
+          const beforeSort = activeSort;
           if (sortSelected && !inert) activeSort = arg.sort || "general";
-          const result = { ...searchView(arg), action: "select-sort", sortSelected, sortLabel: activeSort };
-          if (inert) result.sortChanged = false;
+          const result = { ...searchView(arg), action: "select-sort", sortSelected, sortChanged: activeSort !== beforeSort, sortLabel: activeSort };
           return [{ result }];
         }
         if (arg.action === "click-note") {
@@ -553,8 +553,8 @@ await test("回退导航仍停在原页面时，不重读信息流或记录回�
 });
 
 for (const { name, reloaded } of [
-  { name: "回退目标与当前地址相同且页面未重新加载时，不计作切换成功", reloaded: false },
-  { name: "回退目标与当前地址相同但页面重新加载时，读取回退排序", reloaded: true },
+  { name: "无 sort 参数的最新信息流点击综合无效，同址导航失败时不记录切换", reloaded: false },
+  { name: "无 sort 参数的最新信息流点击综合无效，同址导航后采集综合新帖", reloaded: true },
 ]) {
   await test(name, async () => {
     const oldNote = "sortSpaOld01";
@@ -564,7 +564,7 @@ for (const { name, reloaded } of [
     const { opts, state } = createHarness({
       url: XHS_EXPLORE_URL,
       submitSearchSort: "general",
-      failSortSelections: ["general"],
+      inertSortSelections: ["general"],
       ignoreUpdatesTo: reloaded ? [] : [generalUrl],
       loadingUpdatesTo: reloaded ? [generalUrl] : [],
       search: {
@@ -586,13 +586,71 @@ for (const { name, reloaded } of [
     assert.deepEqual(state.navigations, reloaded ? [generalUrl, generalUrl] : [generalUrl]);
     assert.deepEqual(state.tabUpdates, [generalUrl]);
     assert.deepEqual(state.scripts.filter(script => script.arg.action === "select-sort").map(script => script.arg.sort), ["latest", "general"]);
-    const feedReads = state.scripts.filter(script => script.name === "readXhsSearchAndTopics" && script.arg.action === "read");
+    const feedReads = state.scripts.filter(script => script.arg.action === "read" && script.arg.expectedUrl);
     assert.deepEqual(feedReads.map(script => script.arg.sort), expectedSorts);
     assert.deepEqual(state.clicks, reloaded ? [fresh] : []);
     assert.deepEqual(report.summary.sortsTried, expectedSorts);
     assert.equal(report.summary.effectiveSort, expectedSorts.at(-1));
   });
 }
+
+await test("首次搜索的非综合排序点击无效时，导航到排序 URL 再采集", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const oldNote = "initialOld01";
+  const fresh = "initialNew01";
+  const { opts, state } = createHarness({
+    url: XHS_EXPLORE_URL,
+    submitSearchSort: "general",
+    inertSortSelections: ["latest"],
+    search: {
+      [keyword]: {
+        general: { notes: [note(oldNote, "综合旧笔记")] },
+        latest: { notes: [note(fresh, "最新新笔记")] },
+      },
+    },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "latest",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.navigations, [generalUrl, latestUrl]);
+  assert.deepEqual(state.tabUpdates, [latestUrl]);
+  assert.deepEqual(state.clicks, [fresh]);
+  assert.deepEqual(report.details.map(item => item.noteId), [fresh]);
+  assert.deepEqual(report.summary.sortsTried, ["latest"]);
+  assert.equal(report.summary.effectiveSort, "latest");
+});
+
+await test("首次排序与回退导航都未生效时，不记录排序或读取旧信息流", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const storage = memoryStorage();
+  const { opts, state } = createHarness({
+    url: XHS_EXPLORE_URL,
+    submitSearchSort: "general",
+    inertSortSelections: ["latest"],
+    ignoreUpdatesTo: [latestUrl, generalUrl],
+    search: { [keyword]: { notes: [note("initialStale01", "综合旧笔记")] } },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage,
+    keywords: [keyword],
+    sort: "latest",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.tabUpdates, [latestUrl, generalUrl]);
+  assert.deepEqual(state.clicks, []);
+  assert.deepEqual(report.summary.sortsTried, []);
+  assert.equal(report.summary.effectiveSort, null);
+  assert.equal((await loadXhsKeywordRotationState({ storage })).keywords[keyword], undefined);
+});
 
 await test("已采集帖子占满且换排序仍无新帖时给出去重提示", async () => {
   const oldNote = "noteOld99";

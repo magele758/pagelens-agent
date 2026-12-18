@@ -1168,7 +1168,7 @@ function parseLiveIdentity(source) {
 
 function identityMatches(scope, live) {
   if (!live.tenantId && !live.userId) return false;
-  if (scope.edition && live.edition !== scope.edition) return false;
+  if ((scope.edition || live.edition) && live.edition !== scope.edition) return false;
   if (scope.identify === "1" && scope.tenantId && scope.tenantId !== "0") {
     if (live.identify !== "1" || live.tenantId !== scope.tenantId) return false;
     if (scope.userId && live.userId !== scope.userId) return false;

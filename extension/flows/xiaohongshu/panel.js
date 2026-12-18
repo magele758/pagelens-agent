@@ -1,3 +1,4 @@
+import { fetchGatewayIdentity } from "../../lib/flow-release/client.js";
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
 import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
 import { emitXhsRunReport } from "./telemetry.js";
@@ -317,6 +318,8 @@ function connectPanel(deps, scoring) {
   let remoteRuleLabel = "";
   let lastRemoteRelease = null;
   let gatewayStatus = null;
+  let crmRefresh = 0;
+  let ledgerStatsRefresh = 0;
   let botGateway = null;
   let botSettings = null;
   let savingBot = false;
@@ -334,15 +337,16 @@ function connectPanel(deps, scoring) {
   }
 
   async function refreshLedgerStats(current = generation) {
+    const revision = ++ledgerStatsRefresh;
     try {
       const stats = await getLedgerStats(ledgerOptions());
-      if (!stillOpen(current)) return;
+      if (!stillOpen(current) || revision !== ledgerStatsRefresh) return;
       const total = nonNegative(stats?.total);
       p["dedup-stats"].textContent = total > 0
         ? `历史记录 ${total} 篇 · 已采集 ${nonNegative(stats?.collected)} · 跳过 ${nonNegative(stats?.skipped)} · 失败 ${nonNegative(stats?.failed)}`
         : "暂无历史去重记录";
     } catch {
-      if (stillOpen(current)) p["dedup-stats"].textContent = "暂时无法读取历史去重记录。";
+      if (stillOpen(current) && revision === ledgerStatsRefresh) p["dedup-stats"].textContent = "暂时无法读取历史去重记录。";
     }
   }
 
@@ -606,43 +610,42 @@ function connectPanel(deps, scoring) {
     return bits.join("，");
   }
 
-  async function refreshCrmTarget(current) {
+  async function refreshCrmTarget(current, { verifyIdentity = false } = {}) {
+    const revision = ++crmRefresh;
+    const currentRefresh = () => stillOpen(current) && revision === crmRefresh;
     try {
-      const [savedBaseUrl, gatewayOutcome] = await Promise.all([
+      const [savedBaseUrl, flowReleaseStatus] = await Promise.all([
         Promise.resolve().then(() => loadCrmBaseUrl?.(storage)).catch(() => ""),
-        typeof getCrmGatewayStatus === "function"
-          ? Promise.resolve().then(() => getCrmGatewayStatus()).then(
-              value => ({ ok: true, value }),
-              error => ({ ok: false, error }),
-            )
-          : Promise.resolve({ ok: true, value: null }),
+        typeof getCrmGatewayStatus === "function" ? getCrmGatewayStatus() : null,
       ]);
-      if (!stillOpen(current)) return;
-      if (!gatewayOutcome.ok) {
-        gatewayStatus = null;
-        crmResolved = { baseUrl: "", source: "gateway-error", locked: true, crmUrl: "" };
-        paintCrmChrome();
-        renderModelState();
-        return;
+      if (!currentRefresh()) return;
+      let refreshedStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
+      // The side panel's Flow Release status returns a cached identity along with host permission.
+      if (verifyIdentity && refreshedStatus?.enabled === true && refreshedStatus.baseUrl
+        && typeof refreshedStatus.hasHostPermission === "boolean") {
+        const identity = refreshedStatus.hasHostPermission && !refreshedStatus.revokedState
+          ? await fetchGatewayIdentity(refreshedStatus.baseUrl, globalThis.fetch, refreshedStatus.industryCode)
+          : null;
+        if (!identity) throw new Error("无法确认当前网关账号。");
+        refreshedStatus = { ...refreshedStatus, identity };
       }
-      const flowReleaseStatus = gatewayOutcome.value;
-      gatewayStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
       const resolved = await resolveCrmBaseUrl({
-        flowReleaseStatus: gatewayStatus,
+        flowReleaseStatus: refreshedStatus,
         savedBaseUrl,
         settings: currentSettings(),
       });
-      if (!stillOpen(current)) return;
+      if (!currentRefresh()) return;
+      gatewayStatus = refreshedStatus;
       crmResolved = { ...resolved, crmUrl: crmPageUrl(resolved.baseUrl) };
-      paintCrmChrome();
-      renderModelState();
     } catch {
-      if (!stillOpen(current)) return;
+      if (!currentRefresh()) return;
+      gatewayStatus = null;
       const failClosed = typeof getCrmGatewayStatus === "function";
       crmResolved = { baseUrl: "", source: failClosed ? "gateway-error" : "none", locked: failClosed, crmUrl: "" };
-      paintCrmChrome();
-      renderModelState();
     }
+    paintCrmChrome();
+    renderModelState();
+    return crmResolved.source !== "gateway-error";
   }
 
   function rememberCrmResult(result) {
@@ -1072,6 +1075,12 @@ function connectPanel(deps, scoring) {
     try {
       const decision = await prepareRemoteFlow({ requireWrite: requireWrite === true });
       if (!stillOpen(current)) return { proceed: false };
+      const identity = decision?.verifiedIdentity || decision?.identity;
+      if (identity) {
+        crmRefresh += 1;
+        gatewayStatus = { ...(gatewayStatus || {}), identity };
+        void refreshLedgerStats(current);
+      }
       if (!decision || decision.allowed !== true) {
         remoteRuleLabel = "";
         status(decision?.message || "远程规则未允许本次操作。", true);
@@ -1080,13 +1089,13 @@ function connectPanel(deps, scoring) {
       if (decision.mode === "local") {
         lastRemoteRelease = null;
         remoteRuleLabel = "";
-        return { proceed: true, applied: null, decision };
+        return { proceed: true, applied: null, decision, identity };
       }
       lastRemoteRelease = decision;
       const applied = applyXhsRemotePayload(readLocalConfig(), decision.payload ?? null, decision.paramsCap ?? null);
       paintRemoteApplied(applied);
       remoteRuleLabel = formatXhsRemoteRuleLabel(decision.release?.version || applied.appliedVersion);
-      return { proceed: true, applied, decision };
+      return { proceed: true, applied, decision, identity };
     } catch (error) {
       if (!stillOpen(current)) return { proceed: false };
       remoteRuleLabel = "";
@@ -1330,6 +1339,23 @@ function connectPanel(deps, scoring) {
       }
       const gate = await consultRemote({ requireWrite: false });
       if (!gate.proceed || !stillOpen(current)) return;
+      if (!gate.identity && typeof getCrmGatewayStatus === "function") {
+        prechecking = true;
+        renderControls();
+        let refreshed;
+        try {
+          refreshed = await refreshCrmTarget(current, { verifyIdentity: true });
+        } finally {
+          prechecking = false;
+          if (dialog.open) renderControls();
+        }
+        if (!stillOpen(current)) return;
+        if (refreshed === undefined) {
+          status("CRM 网关配置正在更新，请重试采集。", true);
+          return;
+        }
+        void refreshLedgerStats(current);
+      }
       const crmUploadFn = crmResolved.source === "gateway-error"
         ? async () => ({ ok: false, code: "gateway_error", message: "暂时无法读取网关配置，未能自动上传 CRM。" })
         : uploadToCrm;
@@ -1473,20 +1499,27 @@ function connectPanel(deps, scoring) {
     })();
   });
   p["clear-dedup"].addEventListener("click", () => {
-    if (working || restoring || !dialog.open) return;
+    if (working || restoring || remoteGate || prechecking || !dialog.open) return;
     const current = generation;
-    p["clear-dedup"].disabled = true;
+    prechecking = true;
+    renderControls();
     p["ledger-status"].textContent = "正在清空已采集帖子记录…";
     void (async () => {
       try {
-        const result = await clearLedger(ledgerOptions());
+        if (typeof getCrmGatewayStatus === "function") {
+          const refreshed = await refreshCrmTarget(current, { verifyIdentity: true });
+          if (!stillOpen(current)) return;
+          if (!refreshed) throw new Error("无法确认当前网关账号，未清空已采集笔记记录。");
+        }
+        await clearLedger(ledgerOptions());
         if (!stillOpen(current)) return;
         await refreshLedgerStats(current);
-        p["ledger-status"].textContent = "已清空本机已采集帖子记录。";
+        if (stillOpen(current)) p["ledger-status"].textContent = "已清空本机已采集帖子记录。";
       } catch (error) {
         if (stillOpen(current)) p["ledger-status"].textContent = error?.message || "清空已采集笔记记录失败。";
       } finally {
-        if (stillOpen(current)) renderControls();
+        prechecking = false;
+        if (dialog.open) renderControls();
       }
     })();
   });
@@ -1651,7 +1684,7 @@ export function bindXiaohongshuLeadPanel({
   saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
   prepareRemoteFlow = null,
   reportRemoteEvent = null,
-  getCrmGatewayStatus = async () => null,
+  getCrmGatewayStatus = null,
   uploadToCrm = request => import("./crm-upload.js").then(module => module.uploadXhsLeadsToCrm(request)),
   syncCrmOutcome = request => import("./crm-outcomes.js").then(module => module.syncXhsCrmOutcome(request)),
   confirmContact = name => globalThis.confirm(`确认「${name}」已主动提供联系方式？将向 CRM 添加“已留资”标签，不上传联系方式。`),

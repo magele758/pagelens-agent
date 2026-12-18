@@ -393,7 +393,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const classes = typeof el.className === "string" ? el.className.split(/\s+/u) : [...(el.classList || [])];
       return classes.includes("active") || classes.includes("selected") || classes.includes("current");
     };
-    const urlReflectsRequestedSort = (href) => {
+    const urlMatchesSort = (href) => {
       let sortParam = "";
       try { sortParam = new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || ""; }
       catch { sortParam = ""; }
@@ -414,7 +414,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const afterUrl = pageUrl();
       const nowActive = isActiveSortEl(target);
       sortSelected = true;
-      sortChanged = Boolean(afterUrl !== beforeUrl || (!wasActive && nowActive) || urlReflectsRequestedSort(afterUrl));
+      sortChanged = Boolean((afterUrl !== beforeUrl && urlMatchesSort(afterUrl)) || (!wasActive && nowActive));
       sortLabel = textOf(target) || target.getAttribute("data-sort") || "";
     } else {
       const hint = aliases.find(item => /[\u4e00-\u9fff]/u.test(item)) || aliases[aliases.length - 1] || sort;

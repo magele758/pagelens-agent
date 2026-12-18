@@ -3,7 +3,6 @@ import { createOriginPacer } from "../../lib/agent/origin-pacer.js";
 import {
   XHS_ORIGIN,
   XHS_EXPLORE_URL,
-  XHS_SEARCH_SORTS,
   buildSearchUrl,
   isXiaohongshuUrl,
   openXhsWorkflowTab,
@@ -648,7 +647,7 @@ export async function runXhsLeadDiscovery({
     let openedPage = false;
     let passOpens = 0;
     let lastUsedSort = "";
-    let lastVisibleNoteIds = [];
+    let lastVisibleNoteIds = null;
     let backendDedupResult = null;
     const rhythm = createBrowsingRhythm({ profile: pacing, random: ctx.random });
     const goal = String(marketingGoal || "").trim();
@@ -767,40 +766,74 @@ export async function runXhsLeadDiscovery({
       return added;
     };
 
-    const openKeyword = async (keyword, sortMode) => {
+    const selectKeywordSort = async (keyword, sortMode, beforeUrl, beforeNoteIds) => {
+      try {
+        const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
+        if (sorted?.sortSelected !== true) return { shouldNavigate: true };
+        await ctx.sleep(READY_POLL_MS);
+        let pageUrl = sorted.url || beforeUrl;
+        if (sorted.sortChanged !== true) {
+          const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
+          pageUrl = check.url || pageUrl;
+          const feedChanged = Array.isArray(check.notes) && !sameVisibleNoteIds(beforeNoteIds, visibleNoteIds(check.notes));
+          if (pageUrl === beforeUrl && !feedChanged) return { shouldNavigate: sorted.sortChanged === false };
+        }
+        if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true };
+        rememberPage(pageUrl);
+        return { pageUrl };
+      } catch (error) {
+        if (isSortControlHalt(error, signal)) throw error;
+        return { shouldNavigate: true };
+      }
+    };
+
+    const navigateKeywordSort = async (keyword, sortMode, forceSameUrl) => {
       const href = buildSearchUrl(keyword, { sort: sortMode });
-      if (!isXiaohongshuUrl(ctx.tab?.url)) {
-        await navigate(ctx, href);
-        return href;
-      }
-      const submitted = await readSearch(ctx, { action: "submit-search", keyword, sort: sortMode });
-      await ctx.sleep(READY_POLL_MS);
-      let pageUrl = submitted.url || ctx.tab?.url || "";
-      let matched = keywordInSearchUrl(pageUrl, keyword);
-      let sortSelected = sortMode === "general";
-      if (submitted.searchSubmitted && !matched) {
-        const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
-        pageUrl = check.url || pageUrl;
-        matched = keywordInSearchUrl(pageUrl, keyword);
-      }
-      if (submitted.searchSubmitted && sortMode !== "general") {
-        try {
-          const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-          await ctx.sleep(READY_POLL_MS);
-          sortSelected = sorted.sortSelected === true;
-          if (sorted?.url) pageUrl = sorted.url;
-          matched = matched || keywordInSearchUrl(pageUrl, keyword);
-        } catch (error) {
-          if (isSortControlHalt(error, signal)) throw error;
-          sortSelected = false;
+      const tab = await navigate(ctx, href, { forceSameUrl });
+      if (!keywordInSearchUrl(tab?.url, keyword)) return null;
+      const expected = new URL(href);
+      const landing = new URL(tab.url);
+      const landingSort = landing.searchParams.get("sort") || "general";
+      const expectedSort = expected.searchParams.get("sort") || "general";
+      if (landing.pathname !== expected.pathname || landingSort !== expectedSort) return null;
+      return tab.url;
+    };
+
+    const openKeyword = async (keyword, sortMode) => {
+      if (isXiaohongshuUrl(ctx.tab?.url)) {
+        const submitted = await readSearch(ctx, { action: "submit-search", keyword, sort: sortMode });
+        await ctx.sleep(READY_POLL_MS);
+        if (submitted.searchSubmitted) {
+          let page = submitted;
+          if (sortMode !== "general" || !keywordInSearchUrl(page.url, keyword)) {
+            try {
+              page = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
+            } catch (error) {
+              if (isSortControlHalt(error, signal)) throw error;
+              page = null;
+            }
+          }
+          const pageUrl = page?.url || submitted.url || ctx.tab?.url || "";
+          if (page && isXiaohongshuUrl(pageUrl) && keywordInSearchUrl(pageUrl, keyword)) {
+            if (sortMode === "general") {
+              rememberPage(pageUrl);
+              return pageUrl;
+            }
+            const { pageUrl: sortedUrl } = await selectKeywordSort(keyword, sortMode, pageUrl, visibleNoteIds(page.notes));
+            if (sortedUrl) return sortedUrl;
+          }
         }
       }
-      if (submitted.searchSubmitted && matched && sortSelected) {
-        rememberPage(pageUrl);
-        return pageUrl;
+      const pageUrl = await navigateKeywordSort(keyword, sortMode, sortMode !== "general");
+      if (!pageUrl) {
+        if (!keywordInSearchUrl(ctx.tab?.url, keyword)) {
+          const error = new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
+          error.code = "xhs_tab_changed";
+          throw error;
+        }
+        pushWarning(warnings, `未能打开「${keyword}」的「${sortLabel(sortMode)}」排序。`);
       }
-      await navigate(ctx, href);
-      return href;
+      return pageUrl;
     };
 
     const switchKeywordSort = async (keyword, sortMode) => {
@@ -808,53 +841,15 @@ export async function runXhsLeadDiscovery({
         current: Math.max(1, keywordList.indexOf(keyword) + 1),
         total: keywordList.length,
       });
-      const fallbackUrl = buildSearchUrl(keyword, { sort: sortMode });
-      if (keywordInSearchUrl(ctx.tab?.url || "", keyword)) {
-        const beforeUrl = ctx.tab?.url || fallbackUrl;
-        const beforeNoteIds = lastVisibleNoteIds.slice();
-        let sorted = null;
-        let selectFailed = false;
-        try {
-          sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-        } catch (error) {
-          if (isSortControlHalt(error, signal)) throw error;
-          selectFailed = true;
-        }
-        if (!selectFailed && sorted?.sortSelected === true && sorted?.sortChanged !== false) {
-          await ctx.sleep(READY_POLL_MS);
-          const pageUrl = sorted.url || ctx.tab?.url || fallbackUrl;
-          rememberPage(pageUrl);
-          return pageUrl;
-        }
-        if (!selectFailed && sorted?.sortSelected === true && sorted?.sortChanged === false) {
-          await ctx.sleep(READY_POLL_MS);
-          try {
-            const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
-            const afterUrl = check?.url || ctx.tab?.url || "";
-            const afterIds = visibleNoteIds(check?.notes);
-            if (afterUrl !== beforeUrl || !sameVisibleNoteIds(beforeNoteIds, afterIds)) {
-              const pageUrl = afterUrl || sorted?.url || ctx.tab?.url || fallbackUrl;
-              rememberPage(pageUrl);
-              return pageUrl;
-            }
-          } catch (error) {
-            if (isSortControlHalt(error, signal)) throw error;
-          }
-        }
+      if (lastVisibleNoteIds && keywordInSearchUrl(ctx.tab?.url, keyword)) {
+        const { pageUrl, shouldNavigate } = await selectKeywordSort(keyword, sortMode, ctx.tab.url, lastVisibleNoteIds);
+        if (!shouldNavigate) return pageUrl || null;
       }
       try {
-        const tab = await navigate(ctx, fallbackUrl, { forceSameUrl: true });
-        if (keywordInSearchUrl(tab?.url, keyword)) {
-          const landing = new URL(tab.url);
-          if (landing.pathname === new URL(fallbackUrl).pathname
-            && (landing.searchParams.get("sort") || "general") === XHS_SEARCH_SORTS[sortMode]) {
-            return tab.url;
-          }
-        }
+        const pageUrl = await navigateKeywordSort(keyword, sortMode, true);
+        if (pageUrl) return pageUrl;
       } catch (error) {
-        if (error instanceof XhsHalt || error?.name === "AbortError" || signal?.aborted || error?.code === "xhs_tab_changed") {
-          throw error;
-        }
+        if (isSortControlHalt(error, signal)) throw error;
       }
       pushWarning(warnings, `未能切换「${keyword}」的「${sortLabel(sortMode)}」排序。`);
       return null;
@@ -1004,7 +999,10 @@ export async function runXhsLeadDiscovery({
         if (result?.urlMatches === false) pushWarning(warnings, `页面与预期地址不一致，已跳过：${keyword || expectedUrl}`);
         const added = absorb(result, keyword);
         latestVisibleNotes = Array.isArray(result?.notes) ? result.notes : [];
-        lastVisibleNoteIds = visibleNoteIds(latestVisibleNotes);
+        if (keyword && keywordInSearchUrl(result?.url, keyword) && isXiaohongshuUrl(result.url)) {
+          rememberPage(result.url);
+          lastVisibleNoteIds = visibleNoteIds(latestVisibleNotes);
+        }
         const visible = freshCards(latestVisibleNotes);
         const qualifying = visible
           .map(card => ({ ...card, ...scoreNote(card, scoreCriteriaFor(rules, keywordList)) }))
@@ -1122,7 +1120,7 @@ export async function runXhsLeadDiscovery({
         backendDedupSynced: Boolean(backendDedupResult?.ok),
         backendDedupSource: backendDedupResult?.source || "none",
         sortsTried: [...sortsTriedSet],
-        effectiveSort: lastUsedSort || sort,
+        effectiveSort: lastUsedSort || null,
       };
       if (runAi && useModel !== false && (details.length > 0 || ranked.leads.length > 0)) {
         emit("analyze", "正在用模型按市场获客目标分析笔记与潜在客户…");
@@ -1229,6 +1227,7 @@ export async function runXhsLeadDiscovery({
           ? (pickNextKeywordSort(keyword, { requestedSort: requestedRaw, rotationState, triedSorts: [] }) || "general")
           : (requestedRaw || "general");
         const triedSorts = [];
+        lastVisibleNoteIds = null;
         const runSortedPass = async (sortMode, initial) => {
           if (!sortMode || triedSorts.includes(sortMode)) return 0;
           const expectedUrl = initial
@@ -1252,16 +1251,18 @@ export async function runXhsLeadDiscovery({
           const fallbackSort = pickNextKeywordSort(keyword, {
             requestedSort: requestedRaw,
             rotationState,
-            triedSorts,
+            triedSorts: [primarySort],
           });
           if (fallbackSort) await runSortedPass(fallbackSort, false);
         }
-        const previousRuns = Number(rotationState.keywords?.[keyword]?.runs) || 0;
-        rotationState.keywords[keyword] = {
-          lastSort: primarySort,
-          at: Date.now(),
-          runs: previousRuns + 1,
-        };
+        if (triedSorts.length) {
+          const previousRuns = Number(rotationState.keywords?.[keyword]?.runs) || 0;
+          rotationState.keywords[keyword] = {
+            lastSort: triedSorts[0],
+            at: Date.now(),
+            runs: previousRuns + 1,
+          };
+        }
       }
       report.keywords = keywordList;
       await finalize({}, { runAi: true });
