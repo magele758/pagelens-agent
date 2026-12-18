@@ -7,6 +7,7 @@ import { normalizeCrmBaseUrl } from "./crm-upload.js";
 import { extractNoteId, XHS_SEARCH_SORT_ROTATION } from "./routes.js";
 
 export const XHS_NOTE_LEDGER_KEY = "pagelens.xhs.noteLedger.v1";
+export const XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY = "pagelens.xhs.noteLedger.clearEpochs.v1";
 export const XHS_KEYWORD_STATE_KEY = "pagelens.xhs.keywordState.v1";
 export const XHS_DEDUP_PREF_KEY = "pagelens.xhs.dedupPref.v1";
 
@@ -22,6 +23,7 @@ export const NOTE_STATUS_STRENGTH = Object.freeze({
 });
 
 const MAX_SCOPE_BUCKETS = 16;
+const MAX_CLEAR_EPOCH_ENTRIES = 64;
 const KEYWORD_LIMIT = 200;
 const KEYWORD_SET_LIMIT = 50;
 const TIER2_UNSUPPORTED_MS = 60 * 60 * 1000;
@@ -37,6 +39,7 @@ const TIER2_RECORD_PATH = "/api/crm/xhs/collected-notes/record";
 const CAPTURES_PATH = "/api/crm/captures";
 
 const LOCKS_SYMBOL = Symbol.for("pagelens.xhs.noteLedger.locks.v1");
+const CLEAR_EPOCHS_SYMBOL = Symbol.for("pagelens.xhs.noteLedger.clearEpochs.v1");
 const IDENTITY_PATH = "/api/identity";
 
 function lockState() {
@@ -44,6 +47,14 @@ function lockState() {
   if (existing?.tails instanceof Map) return existing;
   const created = { tails: new Map() };
   globalThis[LOCKS_SYMBOL] = created;
+  return created;
+}
+
+function clearEpochMemory() {
+  const existing = globalThis[CLEAR_EPOCHS_SYMBOL];
+  if (existing instanceof Map) return existing;
+  const created = new Map();
+  globalThis[CLEAR_EPOCHS_SYMBOL] = created;
   return created;
 }
 
@@ -461,6 +472,114 @@ async function removeScopeBucket(store, scopeKey) {
   await removeStored(store, ledgerStorageKey(scopeKey));
 }
 
+function validEpochScopeKey(scopeKey) {
+  if (typeof scopeKey !== "string" || !scopeKey || isDangerousKey(scopeKey)) return "";
+  return scopeKey;
+}
+
+function validEpochNumber(value) {
+  if (typeof value !== "number") return 0;
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function parseClearEpochs(raw) {
+  const parsed = parseStored(raw);
+  const epochs = Object.create(null);
+  const order = [];
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { epochs, order };
+  }
+  const source = parsed.epochs && typeof parsed.epochs === "object" && !Array.isArray(parsed.epochs)
+    ? parsed.epochs
+    : parsed;
+  const seen = new Set();
+  if (Array.isArray(parsed.order)) {
+    for (const rawKey of parsed.order) {
+      if (typeof rawKey !== "string" || !rawKey || isDangerousKey(rawKey) || seen.has(rawKey)) continue;
+      if (!Object.hasOwn(source, rawKey)) continue;
+      const epoch = validEpochNumber(source[rawKey]);
+      if (epoch <= 0) continue;
+      epochs[rawKey] = epoch;
+      order.push(rawKey);
+      seen.add(rawKey);
+    }
+  }
+  for (const key of Object.keys(source)) {
+    if (!key || isDangerousKey(key) || seen.has(key)) continue;
+    if (!Object.hasOwn(source, key)) continue;
+    if (source === parsed && (key === "v" || key === "order")) continue;
+    const epoch = validEpochNumber(source[key]);
+    if (epoch <= 0) continue;
+    epochs[key] = epoch;
+    order.push(key);
+    seen.add(key);
+  }
+  return { epochs, order };
+}
+
+function serializeClearEpochs(epochs, order) {
+  const valid = [];
+  const seen = new Set();
+  for (const key of order) {
+    if (typeof key !== "string" || !key || isDangerousKey(key) || seen.has(key)) continue;
+    if (!Object.hasOwn(epochs, key)) continue;
+    if (validEpochNumber(epochs[key]) <= 0) continue;
+    seen.add(key);
+    valid.push(key);
+  }
+  const trimmedOrder = valid.length > MAX_CLEAR_EPOCH_ENTRIES
+    ? valid.slice(valid.length - MAX_CLEAR_EPOCH_ENTRIES)
+    : valid;
+  const outEpochs = Object.create(null);
+  for (const key of trimmedOrder) outEpochs[key] = validEpochNumber(epochs[key]);
+  return cloneData({ v: 1, epochs: outEpochs, order: trimmedOrder });
+}
+
+function setClearEpochMemory(key, epoch) {
+  const mem = clearEpochMemory();
+  mem.delete(key);
+  mem.set(key, epoch);
+  while (mem.size > MAX_CLEAR_EPOCH_ENTRIES * 4) {
+    const oldest = mem.keys().next().value;
+    if (oldest === undefined) break;
+    mem.delete(oldest);
+  }
+}
+
+async function readClearEpochsDoc(store) {
+  if (!store) return { epochs: Object.create(null), order: [] };
+  return parseClearEpochs(await readStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY));
+}
+
+async function readClearEpoch(store, scopeKey) {
+  const key = validEpochScopeKey(scopeKey);
+  if (!key) return 0;
+  const memEpoch = validEpochNumber(clearEpochMemory().get(key));
+  const { epochs } = await readClearEpochsDoc(store);
+  const storedEpoch = Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : 0;
+  return Math.max(storedEpoch, memEpoch);
+}
+
+async function bumpClearEpoch(store, scopeKey) {
+  const key = validEpochScopeKey(scopeKey);
+  if (!key) return 0;
+  const memEpoch = validEpochNumber(clearEpochMemory().get(key));
+  const { epochs, order } = await readClearEpochsDoc(store);
+  const storedEpoch = Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : 0;
+  const next = Math.max(storedEpoch, memEpoch) + 1;
+  setClearEpochMemory(key, next);
+  if (store && typeof store.set === "function") {
+    try {
+      epochs[key] = next;
+      const nextOrder = order.filter(item => item !== key);
+      nextOrder.push(key);
+      const payload = serializeClearEpochs(epochs, nextOrder);
+      if (payload) await writeStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY, payload);
+    } catch { /* in-process fallback map already recorded the bumped epoch */ }
+  }
+  return next;
+}
+
 async function capPrefixedScopes(store, prefix, keepScopeKey) {
   const keys = (await listStoredKeys(store)).filter(key => key.startsWith(prefix));
   if (keys.length <= MAX_SCOPE_BUCKETS) return;
@@ -714,7 +833,8 @@ export async function recordXhsNotesToLedger(records, opts = {}) {
 
 export async function clearXhsNoteLedger(opts = {}) {
   const store = storageStore(opts.storage);
-  return withLock(XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ bucket, existed }) => {
+  return withLock(XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, async ({ scope, bucket, existed }) => {
+    await bumpClearEpoch(store, scope.scopeKey);
     if (!existed) return { write: false, result: { cleared: 0 } };
     return { remove: true, result: { cleared: Object.keys(bucket.entries).length } };
   }));
@@ -1214,8 +1334,18 @@ async function safePermission(baseUrl, requestPermission) {
   }
 }
 
-async function commitHydration(store, scope, now, patch) {
+async function commitHydration(store, scope, now, patch, clearEpoch) {
   return withLock(XHS_NOTE_LEDGER_KEY, async () => {
+    if (clearEpoch != null) {
+      const currentEpoch = await readClearEpoch(store, scope.scopeKey);
+      if (currentEpoch !== clearEpoch) {
+        return {
+          abortedByClear: true,
+          added: 0,
+          totalActive: activeCount((await readScopeBucket(store, scope.scopeKey, now)).bucket),
+        };
+      }
+    }
     const loaded = await readScopeBucket(store, scope.scopeKey, now);
     const bucket = loaded.bucket;
     const applied = applyRecords(bucket.entries, patch.records || [], now, "collected");
@@ -1233,7 +1363,7 @@ async function commitHydration(store, scope, now, patch) {
     merged.touchedAt = now;
     await writeScopeBucket(store, scope.scopeKey, merged);
     await capPrefixedScopes(store, `${XHS_NOTE_LEDGER_KEY}:`, scope.scopeKey);
-    return { added: applied.added, totalActive: activeCount(merged) };
+    return { abortedByClear: false, added: applied.added, totalActive: activeCount(merged) };
   });
 }
 
@@ -1328,7 +1458,11 @@ export async function syncXhsNoteLedgerFromBackend(opts = {}) {
     const store = storageStore(opts.storage);
     const scope = resolveScope(opts);
     const now = timeOf(opts);
-    const snap = await withLock(XHS_NOTE_LEDGER_KEY, () => readScopeBucket(store, scope.scopeKey, now));
+    const { snap, clearEpoch } = await withLock(XHS_NOTE_LEDGER_KEY, async () => {
+      const bucketSnap = await readScopeBucket(store, scope.scopeKey, now);
+      const epoch = await readClearEpoch(store, scope.scopeKey);
+      return { snap: bucketSnap, clearEpoch: epoch };
+    });
     const totalActive = activeCount(snap.bucket);
     if (opts.signal?.aborted) {
       return syncResult({ ok: false, source: "skipped", totalActive, code: "aborted" });
@@ -1369,7 +1503,16 @@ export async function syncXhsNoteLedgerFromBackend(opts = {}) {
         code: again.code,
       });
     }
-    const saved = await commitHydration(store, scope, now, outcome);
+    const saved = await commitHydration(store, scope, now, outcome, clearEpoch);
+    if (saved.abortedByClear) {
+      return syncResult({
+        ok: false,
+        source: "skipped",
+        added: 0,
+        totalActive: saved.totalActive,
+        code: "cleared_during_sync",
+      });
+    }
     return syncResult({
       ok: outcome.ok === true,
       source: outcome.source,
@@ -1393,8 +1536,12 @@ function pushNotes(raw, now) {
   return notes;
 }
 
-async function rememberTier2Gap(store, scope, now) {
+async function rememberTier2Gap(store, scope, now, clearEpoch) {
   await withLock(XHS_NOTE_LEDGER_KEY, async () => {
+    if (clearEpoch != null) {
+      const currentEpoch = await readClearEpoch(store, scope.scopeKey);
+      if (currentEpoch !== clearEpoch) return;
+    }
     const loaded = await readScopeBucket(store, scope.scopeKey, now);
     const bucket = loaded.bucket;
     bucket.tier2UnsupportedAt = now;
@@ -1413,7 +1560,11 @@ export async function pushXhsNotesToBackend(records, opts = {}) {
     const notes = pushNotes(records, now);
     if (!notes.length) return pushResult({ ok: true, synced: 0, code: "empty" });
     const store = storageStore(opts.storage);
-    const snap = await withLock(XHS_NOTE_LEDGER_KEY, () => readScopeBucket(store, scope.scopeKey, now));
+    const { snap, clearEpoch } = await withLock(XHS_NOTE_LEDGER_KEY, async () => {
+      const bucketSnap = await readScopeBucket(store, scope.scopeKey, now);
+      const epoch = await readClearEpoch(store, scope.scopeKey);
+      return { snap: bucketSnap, clearEpoch: epoch };
+    });
     if (!scope.canSyncBackend || !scope.baseUrl) return pushResult({ code: "sync_disabled" });
     if (tier2UnsupportedFresh(snap.bucket, now)) return pushResult({ code: "endpoint_not_available" });
     if (!(await safePermission(scope.baseUrl, opts.requestPermission))) return pushResult({ code: "permission_denied" });
@@ -1434,7 +1585,7 @@ export async function pushXhsNotesToBackend(records, opts = {}) {
     const status = Number(fetched.response?.status) || 0;
     if (status === 404) {
       try {
-        await rememberTier2Gap(store, scope, now);
+        await rememberTier2Gap(store, scope, now, clearEpoch);
       } catch { /* still report the endpoint gap */ }
       return pushResult({ code: "endpoint_not_available" });
     }

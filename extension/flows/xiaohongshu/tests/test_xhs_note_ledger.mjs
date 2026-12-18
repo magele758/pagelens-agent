@@ -9,6 +9,7 @@ import {
   NOTE_STATUS_STRENGTH,
   XHS_DEDUP_PREF_KEY,
   XHS_KEYWORD_STATE_KEY,
+  XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY,
   XHS_NOTE_LEDGER_KEY,
   clearXhsNoteLedger,
   getXhsNoteLedgerStats,
@@ -1353,5 +1354,311 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
         assert.deepEqual([...scopeAView.skipIds].sort(), expected);
       });
     }
+  });
+
+  test("does not restore cleared records when an in-flight backend hydration completes", async t => {
+    for (const mode of ["tier2", "captures"]) {
+      await t.test(mode, async () => {
+        const area = chromeArea();
+        const account = enterprise("42", mode === "tier2" ? "701" : "702");
+        const scope = resolveXhsDedupScope({ flowReleaseStatus: account });
+        const bucketKey = `${XHS_NOTE_LEDGER_KEY}:${scope.scopeKey}`;
+        const opts = { storage: area, flowReleaseStatus: account, now: NOW };
+
+        await recordXhsNotesToLedger([
+          { noteId: "seed0001", status: "collected", at: NOW },
+          { noteId: "seed0002", status: "skipped", at: NOW },
+        ], opts);
+        assert.equal((await loadXhsNoteLedger(opts)).totalActive, 2);
+
+        const fetchStarted = deferred();
+        const releaseFetch = deferred();
+        const { fetchImpl } = recorder(async (url) => {
+          if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
+          if (url.includes("/collected-notes/query")) {
+            if (mode === "tier2") {
+              fetchStarted.resolve();
+              await releaseFetch.promise;
+              return jsonResponse({
+                ok: true,
+                data: {
+                  notes: [
+                    { noteId: "seed0001", status: "collected", at: NOW },
+                    { noteId: "stale001", status: "collected", at: NOW },
+                  ],
+                  nextSince: "stale-cursor",
+                },
+              });
+            }
+            return jsonResponse({ ok: false }, 404);
+          }
+          if (url.includes("/api/crm/captures")) {
+            fetchStarted.resolve();
+            await releaseFetch.promise;
+            return jsonResponse({
+              ok: true,
+              data: { items: [captureItem("seed0001"), captureItem("stale002")] },
+            });
+          }
+          throw new Error(`unexpected ${url}`);
+        });
+
+        const syncing = syncXhsNoteLedgerFromBackend({ ...opts, fetchImpl, force: true });
+        let cleared;
+        let duringClear;
+        try {
+          await fetchStarted.promise;
+          cleared = await clearXhsNoteLedger(opts);
+          duringClear = await loadXhsNoteLedger(opts);
+        } finally {
+          releaseFetch.resolve();
+        }
+        const synced = await syncing;
+
+        assert.deepEqual(cleared, { cleared: 2 });
+        assert.equal(duringClear.totalActive, 0);
+        assert.equal(duringClear.skipIds.size, 0);
+        assert.deepEqual(synced, {
+          ok: false,
+          source: "skipped",
+          added: 0,
+          totalActive: 0,
+          code: "cleared_during_sync",
+        });
+
+        const after = await loadXhsNoteLedger(opts);
+        assert.equal(after.totalActive, 0);
+        assert.equal(after.skipIds.size, 0);
+        assert.equal(after.hydratedAt, 0);
+        assert.equal(after.tier2UnsupportedAt, 0);
+        assert.equal(area.bag[bucketKey], undefined);
+        assert.equal(XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY.startsWith(`${XHS_NOTE_LEDGER_KEY}:`), false);
+        assert.equal(area.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].epochs[scope.scopeKey] > 0, true);
+      });
+    }
+  });
+
+  test("blocks first-ever in-flight hydration when cleared before bucket exists and allows fresh sync after", async () => {
+    const area = chromeArea();
+    const account = enterprise("42", "703");
+    const scope = resolveXhsDedupScope({ flowReleaseStatus: account });
+    const bucketKey = `${XHS_NOTE_LEDGER_KEY}:${scope.scopeKey}`;
+    const opts = { storage: area, flowReleaseStatus: account, now: NOW };
+
+    assert.equal(area.bag[bucketKey], undefined);
+
+    const fetchStarted = deferred();
+    const releaseFetch = deferred();
+    let queryCount = 0;
+    const { fetchImpl } = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
+      if (url.includes("/collected-notes/query")) {
+        queryCount += 1;
+        if (queryCount === 1) {
+          fetchStarted.resolve();
+          await releaseFetch.promise;
+          return jsonResponse({
+            ok: true,
+            data: { notes: [{ noteId: "first001", status: "collected", at: NOW }], nextSince: "stale-first" },
+          });
+        }
+        return jsonResponse({
+          ok: true,
+          data: { notes: [{ noteId: "fresh001", status: "collected", at: NOW + 1000 }], nextSince: "fresh-cursor" },
+        });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+
+    const firstSync = syncXhsNoteLedgerFromBackend({ ...opts, fetchImpl });
+    let cleared;
+    try {
+      await fetchStarted.promise;
+      cleared = await clearXhsNoteLedger(opts);
+    } finally {
+      releaseFetch.resolve();
+    }
+    const staleResult = await firstSync;
+
+    assert.deepEqual(cleared, { cleared: 0 });
+    assert.deepEqual(staleResult, {
+      ok: false,
+      source: "skipped",
+      added: 0,
+      totalActive: 0,
+      code: "cleared_during_sync",
+    });
+    assert.equal((await loadXhsNoteLedger(opts)).totalActive, 0);
+    assert.equal(area.bag[bucketKey], undefined);
+
+    const freshSync = await syncXhsNoteLedgerFromBackend({ ...opts, fetchImpl, now: NOW + 1000 });
+    assert.deepEqual(freshSync, {
+      ok: true,
+      source: "collected_notes",
+      added: 1,
+      totalActive: 1,
+      code: "ok",
+    });
+    const afterFresh = await loadXhsNoteLedger({ ...opts, now: NOW + 1000 });
+    assert.equal(afterFresh.totalActive, 1);
+    assert.equal(afterFresh.skipIds.has("fresh001"), true);
+    assert.equal(afterFresh.skipIds.has("first001"), false);
+    assert.equal(afterFresh.nextSince, "fresh-cursor");
+  });
+
+  test("preserves post-clear writes and prevents stale 404 push from recreating an empty bucket", async () => {
+    const area = chromeArea();
+    const account = enterprise("42", "704");
+    const scope = resolveXhsDedupScope({ flowReleaseStatus: account });
+    const bucketKey = `${XHS_NOTE_LEDGER_KEY}:${scope.scopeKey}`;
+    const opts = { storage: area, flowReleaseStatus: account, now: NOW };
+
+    await recordXhsNotesToLedger([{ noteId: "orig0001", status: "collected", at: NOW }], opts);
+
+    const syncStarted = deferred();
+    const releaseSync = deferred();
+    const syncFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
+      syncStarted.resolve();
+      await releaseSync.promise;
+      return jsonResponse({ ok: true, data: { notes: [{ noteId: "stale999", status: "collected", at: NOW }] } });
+    });
+
+    const staleSync = syncXhsNoteLedgerFromBackend({ ...opts, fetchImpl: syncFetch.fetchImpl, force: true });
+    try {
+      await syncStarted.promise;
+      assert.deepEqual(await clearXhsNoteLedger(opts), { cleared: 1 });
+      await recordXhsNotesToLedger([{ noteId: "kept0001", status: "collected", at: NOW + 50 }], { ...opts, now: NOW + 50 });
+    } finally {
+      releaseSync.resolve();
+    }
+    const staleResult = await staleSync;
+    assert.deepEqual(staleResult, {
+      ok: false,
+      source: "skipped",
+      added: 0,
+      totalActive: 1,
+      code: "cleared_during_sync",
+    });
+    const afterSync = await loadXhsNoteLedger({ ...opts, now: NOW + 50 });
+    assert.deepEqual([...afterSync.skipIds], ["kept0001"]);
+
+    const pushStarted = deferred();
+    const releasePush = deferred();
+    const pushFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
+      pushStarted.resolve();
+      await releasePush.promise;
+      return jsonResponse({ ok: false }, 404);
+    });
+
+    const stalePush = pushXhsNotesToBackend([{ noteId: "kept0001", status: "collected", at: NOW + 50 }], {
+      ...opts,
+      now: NOW + 50,
+      fetchImpl: pushFetch.fetchImpl,
+    });
+    try {
+      await pushStarted.promise;
+      assert.deepEqual(await clearXhsNoteLedger({ ...opts, now: NOW + 60 }), { cleared: 1 });
+    } finally {
+      releasePush.resolve();
+    }
+    const pushOutcome = await stalePush;
+    assert.deepEqual(pushOutcome, { ok: false, synced: 0, code: "endpoint_not_available" });
+    assert.equal(area.bag[bucketKey], undefined);
+    const afterPush = await loadXhsNoteLedger({ ...opts, now: NOW + 60 });
+    assert.equal(afterPush.totalActive, 0);
+    assert.equal(afterPush.tier2UnsupportedAt, 0);
+  });
+
+  test("caps persisted clear epochs to 64, guards dangerous keys, and works on cross-context or read-only stores", async () => {
+    const area = chromeArea();
+    for (let index = 1; index <= 70; index += 1) {
+      await clearXhsNoteLedger({ storage: area, scopeKey: `epoch-cap-${index}`, now: NOW + index });
+    }
+    const stored = area.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY];
+    assert.equal(Object.keys(stored.epochs).length, 64);
+    assert.equal(stored.order.length, 64);
+    assert.equal(stored.epochs["epoch-cap-1"], undefined);
+    assert.equal(stored.epochs["epoch-cap-6"], undefined);
+    assert.equal(stored.epochs["epoch-cap-7"] > 0, true);
+    assert.equal(stored.epochs["epoch-cap-70"] > 0, true);
+
+    area.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY] = JSON.parse(
+      '{"v":1,"epochs":{"__proto__":99,"constructor":88,"prototype":77,"safe-scope":2},"order":["__proto__","safe-scope"]}',
+    );
+    await clearXhsNoteLedger({ storage: area, scopeKey: "__proto__", now: NOW });
+    await clearXhsNoteLedger({ storage: area, scopeKey: "constructor", now: NOW });
+    await clearXhsNoteLedger({ storage: area, scopeKey: "prototype", now: NOW });
+    await clearXhsNoteLedger({ storage: area, scopeKey: "safe-scope", now: NOW });
+    assert.equal(({}).polluted, undefined);
+    const sanitized = area.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY];
+    assert.equal(Object.hasOwn(sanitized.epochs, "__proto__"), false);
+    assert.equal(Object.hasOwn(sanitized.epochs, "constructor"), false);
+    assert.equal(Object.hasOwn(sanitized.epochs, "prototype"), false);
+    assert.equal(sanitized.epochs["safe-scope"] >= 3, true);
+
+    const readOnlyStore = {
+      async get() {
+        return {};
+      },
+    };
+    const account = enterprise("42", "705");
+    const fetchStarted = deferred();
+    const releaseFetch = deferred();
+    const { fetchImpl } = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
+      fetchStarted.resolve();
+      await releaseFetch.promise;
+      return jsonResponse({ ok: true, data: { notes: [{ noteId: "ro000001", status: "collected", at: NOW }] } });
+    });
+    const roOpts = { storage: readOnlyStore, flowReleaseStatus: account, now: NOW };
+    const roSync = syncXhsNoteLedgerFromBackend({ ...roOpts, fetchImpl });
+    try {
+      await fetchStarted.promise;
+      assert.deepEqual(await clearXhsNoteLedger(roOpts), { cleared: 0 });
+    } finally {
+      releaseFetch.resolve();
+    }
+    assert.deepEqual(await roSync, {
+      ok: false,
+      source: "skipped",
+      added: 0,
+      totalActive: 0,
+      code: "cleared_during_sync",
+    });
+
+    const sharedBag = chromeArea();
+    const crossAccount = enterprise("42", "706");
+    const crossScope = resolveXhsDedupScope({ flowReleaseStatus: crossAccount });
+    const crossStarted = deferred();
+    const releaseCross = deferred();
+    const crossFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(crossAccount));
+      crossStarted.resolve();
+      await releaseCross.promise;
+      return jsonResponse({ ok: true, data: { notes: [{ noteId: "cross001", status: "collected", at: NOW }] } });
+    });
+    const crossOpts = { storage: sharedBag, flowReleaseStatus: crossAccount, now: NOW };
+    const crossSync = syncXhsNoteLedgerFromBackend({ ...crossOpts, fetchImpl: crossFetch.fetchImpl });
+    try {
+      await crossStarted.promise;
+      // Simulate a separate extension context persisting a bumped epoch without sharing globalThis memory.
+      sharedBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY] = {
+        v: 1,
+        epochs: { [crossScope.scopeKey]: 1 },
+        order: [crossScope.scopeKey],
+      };
+    } finally {
+      releaseCross.resolve();
+    }
+    assert.deepEqual(await crossSync, {
+      ok: false,
+      source: "skipped",
+      added: 0,
+      totalActive: 0,
+      code: "cleared_during_sync",
+    });
+    assert.equal(sharedBag.bag[`${XHS_NOTE_LEDGER_KEY}:${crossScope.scopeKey}`], undefined);
   });
 });
