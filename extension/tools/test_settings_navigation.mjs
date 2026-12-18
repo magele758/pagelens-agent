@@ -402,6 +402,10 @@ console.log('Passed openModelSettings direct navigation tests.');
       assert.equal(doc.getElementById(hiddenId), null, `SideChat entry #${hiddenId} must be hidden`);
     }
     assert.equal(doc.querySelector('.review-tab[data-type="sidechats"]'), null, 'SideChat review tab must be hidden');
+    assert.match(doc.getElementById('agent-bridge')?.closest('label')?.textContent || '', /默认开启/);
+    assert.match(doc.getElementById('agent-inbox')?.closest('label')?.textContent || '', /默认开启/);
+    assert.equal(doc.getElementById('hitl-mode')?.value, 'balanced');
+    assert.equal(doc.getElementById('hitl-mode')?.selectedOptions?.[0]?.textContent, '智能审查（推荐）');
   } finally {
     pageDom.window.close();
   }

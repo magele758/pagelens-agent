@@ -192,7 +192,7 @@ Agent  → 再调一次相同调用                           ← CONFIRMATION_R
 
 | 约束 | 行为 |
 |---|---|
-| 默认关闭 | `settings.agentBridgeEnabled` 默认 `false`；关闭时 `call` 一律返回 `DISABLED`，`hello()` 不暴露工具 |
+| 默认开启（可关闭） | `settings.agentBridgeEnabled` 默认 `true`；在设置中关闭时 `call` 一律返回 `DISABLED`，`hello()` 不暴露工具 |
 | 仅限专用 profile | 只应在**专用 Chrome profile / 专用 user-data-dir** 里开启。扩展无法自证 profile 身份，靠"显式开关 + 你只在专用 profile 里打开"保证；**不要在日常 Chrome 里开启** |
 | origin 白名单 | `settings.agentBridgeOrigins`，默认 `localhost:*`、`127.0.0.1:*`、`mp.weixin.qq.com`、知乎专栏、B 站创作中心、小红书创作、抖音创作。白名单之外的标签：`list_tabs` 看不到，任何带 `tabId` 的工具返回 `ORIGIN_NOT_ALLOWED`；`open_tab` 也校验 URL。`chrome://` 等受限页返回 `TAB_RESTRICTED` |
 | 每次调用都鉴权 | 每次调用重新读开关与白名单、重新取标签当前 URL（导航后 origin 变了立即失效）；关掉开关即时生效 |

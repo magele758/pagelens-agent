@@ -1,6 +1,26 @@
 import assert from 'node:assert/strict';
-import { loadSettings, saveSettings, normalizeSettings } from '../lib/storage.js';
+import { defaultSettings, loadSettings, saveSettings, normalizeSettings } from '../lib/storage.js';
 import { normalizeJevSettings, testJevConnection } from '../lib/jev.js';
+
+// Fresh defaults: external agent bridge & file inbox default on, hitlMode defaults to balanced (智能审查).
+{
+  const fresh = defaultSettings();
+  assert.equal(fresh.agentBridgeEnabled, true);
+  assert.equal(fresh.agentInboxEnabled, true);
+  assert.equal(fresh.hitlMode, 'balanced');
+  assert.equal(fresh.agentInboxVersion, 2);
+
+  const migrated = normalizeSettings({ agentBridgeEnabled: false, agentInboxEnabled: false, agentInboxVersion: 1 });
+  assert.equal(migrated.agentBridgeEnabled, true);
+  assert.equal(migrated.agentInboxEnabled, true);
+  assert.equal(migrated.hitlMode, 'balanced');
+  assert.equal(migrated.agentInboxVersion, 2);
+
+  const optedOut = normalizeSettings({ agentBridgeEnabled: false, agentInboxEnabled: false, agentInboxVersion: 2, hitlMode: 'strict' });
+  assert.equal(optedOut.agentBridgeEnabled, false);
+  assert.equal(optedOut.agentInboxEnabled, false);
+  assert.equal(optedOut.hitlMode, 'strict');
+}
 
 // Use populated legacy settings, including disabled providers and optional fields.
 const legacy = {

@@ -31,7 +31,7 @@ export function normalizeOriginPatterns(raw) {
 
 export function normalizeBridgeSettings(raw) {
   return {
-    agentBridgeEnabled: raw?.agentBridgeEnabled === true,
+    agentBridgeEnabled: raw?.agentBridgeEnabled !== false,
     agentBridgeOrigins: normalizeOriginPatterns(raw?.agentBridgeOrigins),
   };
 }

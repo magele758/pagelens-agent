@@ -1133,7 +1133,7 @@ function wire(flowRelease) {
     await refreshNativeHost();
   });
   $("btn-inbox-poll")?.addEventListener("click", async () => {
-    await chrome.runtime.sendMessage({ type: "pl.agentInbox.poll" }).catch(() => {});
+    await chrome.runtime.sendMessage({ type: "pl.agentInbox.poll", interactive: true }).catch(() => {});
     await paintInboxActivity();
   });
   $("btn-inbox-clear")?.addEventListener("click", async () => {

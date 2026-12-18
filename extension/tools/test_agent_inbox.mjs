@@ -13,12 +13,13 @@ import {
 import { createConfirmBroker } from "../lib/agent/inbox-confirm.js";
 import { DEFAULT_ALLOWED_ORIGINS } from "../lib/bridge/policy.js";
 
-// --- settings: off by default, legacy implicit `true` does not count ---
-assert.equal(normalizeSettings({}).agentInboxEnabled, false);
-assert.equal(normalizeSettings({ agentInboxEnabled: true }).agentInboxEnabled, false, "pre-v1 persisted default must not keep inbox on");
-assert.equal(normalizeSettings({ agentInboxEnabled: true, agentInboxVersion: 1 }).agentInboxEnabled, true);
-assert.equal(normalizeSettings({ agentInboxEnabled: false, agentInboxVersion: 1 }).agentInboxEnabled, false);
-assert.equal(normalizeSettings({}).agentInboxVersion, 1);
+// --- settings: on by default, v1 implicit `false` upgrades to v2 on, explicit v2 opt-out sticks ---
+assert.equal(normalizeSettings({}).agentInboxEnabled, true);
+assert.equal(normalizeSettings({ agentInboxEnabled: false }).agentInboxEnabled, false);
+assert.equal(normalizeSettings({ agentInboxEnabled: false, agentInboxVersion: 1 }).agentInboxEnabled, true, "v1 persisted default upgrades to on");
+assert.equal(normalizeSettings({ agentInboxEnabled: true, agentInboxVersion: 2 }).agentInboxEnabled, true);
+assert.equal(normalizeSettings({ agentInboxEnabled: false, agentInboxVersion: 2 }).agentInboxEnabled, false);
+assert.equal(normalizeSettings({}).agentInboxVersion, 2);
 
 // --- interval: packaged builds are clamped by Chrome to >= 30s ---
 assert.ok(pollMinutesFor({ packaged: true }) * 60 >= 30);
@@ -197,6 +198,7 @@ globalThis.chrome = {
 const inbox = await import("../lib/agent/inbox.js");
 
 {
+  store.settings = { agentInboxEnabled: false, agentInboxVersion: 2 };
   alarms.set(inbox.ALARM_NAME, { name: inbox.ALARM_NAME, periodInMinutes: 0.1 });
   assert.deepEqual(await inbox.syncAgentInboxAlarm(), { enabled: false });
   assert.equal(alarms.size, 0, "disabled inbox clears its alarm");
@@ -205,7 +207,29 @@ const inbox = await import("../lib/agent/inbox.js");
   assert.equal(native.calls.length, 0, "disabled inbox spawns no Native Host process");
 }
 
-store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: false };
+{
+  store.settings = {};
+  let requested = 0;
+  chrome.permissions = {
+    contains: async () => false,
+    request: async () => {
+      requested += 1;
+      return false;
+    },
+  };
+  native.calls.length = 0;
+  try {
+    const silent = await inbox.pollAgentInboxOnce();
+    assert.equal(silent.skipped, true);
+    assert.equal(silent.reason, "permission_required");
+    assert.equal(requested, 0, "background inbox poll never prompts for nativeMessaging");
+    assert.equal(native.calls.length, 0, "missing permission spawns no Native Host process");
+  } finally {
+    delete chrome.permissions;
+  }
+}
+
+store.settings = { agentInboxEnabled: true, agentInboxVersion: 2, cdpInput: false };
 
 {
   installType = "normal";
@@ -982,9 +1006,9 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
   try {
     native.files = {};
     for (const key of Object.keys(native.directed)) native.directed[key] = {};
-    store.settings = { agentInboxEnabled: false };
+    store.settings = { agentInboxEnabled: false, agentInboxVersion: 2 };
     await inbox.syncAgentInboxAlarm();
-    store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: false };
+    store.settings = { agentInboxEnabled: true, agentInboxVersion: 2, cdpInput: false };
     await inbox.syncAgentInboxAlarm();
 
     native.calls.length = 0;
@@ -1005,13 +1029,13 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
     assert.equal(getNativeTransportStats().connected, true);
     assert.equal(ports[0].disconnected, false);
 
-    store.settings = { ...store.settings, agentInboxEnabled: false };
+    store.settings = { ...store.settings, agentInboxEnabled: false, agentInboxVersion: 2 };
     await inbox.syncAgentInboxAlarm();
     assert.equal(ports[0].disconnected, true, "disabling inbox releases the idle port immediately");
     assert.equal(getNativeTransportStats().connected, false);
     assert.equal(ports.length, 1);
 
-    store.settings = { ...store.settings, agentInboxEnabled: true, agentInboxVersion: 1 };
+    store.settings = { ...store.settings, agentInboxEnabled: true, agentInboxVersion: 2 };
     assert.equal((await inbox.syncAgentInboxAlarm()).enabled, true);
     native.calls.length = 0;
     assert.equal((await inbox.pollAgentInboxOnce()).ok, true);
@@ -1030,25 +1054,26 @@ store.settings = { agentInboxEnabled: true, agentInboxVersion: 1, cdpInput: fals
       settings: { oldValue: { uiTheme: "light" }, newValue: { uiTheme: "dark" } },
     }, "local");
     await flush();
-    assert.equal(ports[1].disconnected, false, "theme change while inbox is default-off keeps the shared port");
+    assert.equal(ports[1].disconnected, false, "theme change while inbox stays default-on keeps the shared port");
     assert.equal(getNativeTransportStats().connected, true);
     assert.equal(getNativeTransportStats().connectCount, connectsBeforeTheme);
     assert.equal(alarms.has(inbox.ALARM_NAME), true, "unrelated settings do not sync the inbox alarm");
 
     listeners[0]({
       settings: {
-        oldValue: { agentInboxEnabled: true, agentInboxVersion: 1, uiTheme: "dark" },
-        newValue: { agentInboxEnabled: true, agentInboxVersion: 1, uiTheme: "light" },
+        oldValue: { agentInboxEnabled: true, agentInboxVersion: 2, uiTheme: "dark" },
+        newValue: { agentInboxEnabled: true, agentInboxVersion: 2, uiTheme: "light" },
       },
     }, "local");
     await flush();
     assert.equal(ports[1].disconnected, false, "theme change while inbox stays on keeps the shared port");
     assert.equal(alarms.has(inbox.ALARM_NAME), true);
 
+    store.settings = { agentInboxEnabled: false, agentInboxVersion: 2, uiTheme: "light" };
     listeners[0]({
       settings: {
-        oldValue: { agentInboxEnabled: true, agentInboxVersion: 1, uiTheme: "light" },
-        newValue: { agentInboxEnabled: false, agentInboxVersion: 1, uiTheme: "light" },
+        oldValue: { agentInboxEnabled: true, agentInboxVersion: 2, uiTheme: "light" },
+        newValue: { agentInboxEnabled: false, agentInboxVersion: 2, uiTheme: "light" },
       },
     }, "local");
     await flush();
