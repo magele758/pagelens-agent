@@ -108,6 +108,55 @@ function memoryArea() {
   };
 }
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+function pauseStorageOperation() {
+  const started = deferred();
+  const released = deferred();
+  return {
+    started: started.promise,
+    release: released.resolve,
+    async wait() {
+      started.resolve();
+      await released.promise;
+    },
+  };
+}
+
+function mockWebLocks(t) {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  const tails = new Map();
+  const held = new Set();
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: {
+      locks: {
+        request(name, callback) {
+          const run = (tails.get(name) ?? Promise.resolve()).then(async () => {
+            held.add(name);
+            try {
+              return await callback();
+            } finally {
+              held.delete(name);
+            }
+          });
+          tails.set(name, run.catch(() => {}));
+          return run;
+        },
+      },
+    },
+  });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "navigator", previous);
+    else delete globalThis.navigator;
+  });
+  return held;
+}
+
 function jsonResponse(body, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
@@ -134,6 +183,7 @@ function identityFor(flowStatus) {
       tenantId: identity.tenantId,
       userId: identity.userId,
       identify: identity.identify,
+      edition: identity.edition,
     },
   };
 }
@@ -201,17 +251,17 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
       settings: { crmBaseUrl: "https://settings.example/node/" },
       baseUrl: "https://explicit.example",
     });
-    assert.equal(ent.scopeKey, "ent:https://crm.example:42");
+    assert.equal(ent.scopeKey, "ent:https://crm.example:42:7:0");
     assert.equal(ent.gatewayOrigin, "https://crm.example");
     assert.equal(ent.baseUrl, "https://crm.example/ai-agent-node");
     assert.equal(ent.industryCode, "8");
     assert.equal(ent.canSyncBackend, true);
     assert.equal(resolveXhsDedupScope({
       flowReleaseStatus: enterprise("99", "1"),
-    }).scopeKey, "ent:https://crm.example:99");
+    }).scopeKey, "ent:https://crm.example:99:1:0");
 
     const user = resolveXhsDedupScope({ flowReleaseStatus: personal("42", "7") });
-    assert.equal(user.scopeKey, "usr:https://crm.example:42:7:0");
+    assert.equal(user.scopeKey, "usr:https://crm.example:42:7:0:0");
     assert.equal(user.canSyncBackend, true);
     const otherUser = resolveXhsDedupScope({ flowReleaseStatus: personal("42", "8") });
     assert.notEqual(user.scopeKey, otherUser.scopeKey);
@@ -219,7 +269,7 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     const userOnly = resolveXhsDedupScope({
       flowReleaseStatus: flow({ userId: "7", identify: "0" }),
     });
-    assert.equal(userOnly.scopeKey, "usr:https://crm.example:0:7:0");
+    assert.equal(userOnly.scopeKey, "usr:https://crm.example:0:7:0:0");
 
     const local = resolveXhsDedupScope({
       flowReleaseStatus: { baseUrl: "https://crm.example/ai-agent-node/", industryCode: "6" },
@@ -248,7 +298,7 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(localhost.baseUrl, "http://127.0.0.1:8811/root");
     assert.equal(localhost.gatewayOrigin, "http://127.0.0.1:8811");
     assert.equal(localhost.canSyncBackend, true);
-    assert.equal(localhost.scopeKey, "usr:http://127.0.0.1:8811:1:2:0");
+    assert.equal(localhost.scopeKey, "usr:http://127.0.0.1:8811:1:2:0:0");
 
     const otherOrigin = resolveXhsDedupScope({
       flowReleaseStatus: flow({ tenantId: "42", userId: "7", identify: "1" }, { baseUrl: "https://other.example" }),
@@ -258,12 +308,29 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(NOTE_STATUS_STRENGTH.skipped > NOTE_STATUS_STRENGTH.failed, true);
   });
 
-  test("keeps accounts in separate buckets and shares one enterprise pool", async () => {
-    const area = chromeArea();
-    const entA = enterprise("9", "1");
-    const entB = enterprise("9", "2");
+  test("keeps enterprise users and editions in separate dedup buckets", async () => {
+    const area = chromeArea({
+      [XHS_NOTE_LEDGER_KEY]: {
+        v: 1,
+        buckets: {
+          "ent:https://crm.example:9": { entries: { oldEnt01: { status: "collected", at: NOW } } },
+          "usr:https://crm.example:9:1:0": { entries: { oldUsr01: { status: "collected", at: NOW } } },
+        },
+      },
+    });
+    const entA = flow({ ...enterprise("9", "1").identity, edition: "0-6" });
+    const entB = flow({ ...entA.identity, userId: "2" });
+    const entOtherEdition = flow({ ...entA.identity, edition: "0-7" });
     const entC = enterprise("8", "1");
-    const person = personal("9", "1");
+    const person = flow({ ...personal("9", "1").identity, edition: "0-6" });
+    const personOtherEdition = flow({ ...person.identity, edition: "0-7" });
+    const scopes = [entA, entB, entOtherEdition, entC, person, personOtherEdition]
+      .map(flowReleaseStatus => resolveXhsDedupScope({ flowReleaseStatus }));
+    assert.equal(new Set(scopes.map(scope => scope.scopeKey)).size, scopes.length);
+    assert.equal(scopes[0].scopeKey, "ent:https://crm.example:9:1:0-6");
+    assert.equal(scopes[0].edition, "0-6");
+    assert.equal(scopes[5].scopeKey, "usr:https://crm.example:9:1:0:0-7");
+    assert.equal(scopes[5].edition, "0-7");
     await recordXhsNotesToLedger([{ noteId: "entNote1", status: "collected", at: NOW }], {
       storage: area, flowReleaseStatus: entA, now: NOW,
     });
@@ -271,14 +338,14 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
       storage: area, flowReleaseStatus: person, now: NOW,
     });
 
-    const shared = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: entB, now: NOW });
-    assert.equal(shared.skipIds.has("entNote1"), true);
-    assert.equal(shared.skipIds.has("usrNote1"), false);
-    const otherTenant = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: entC, now: NOW });
-    assert.equal(otherTenant.totalActive, 0);
+    const enterpriseLoad = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: entA, now: NOW });
+    assert.deepEqual([...enterpriseLoad.skipIds], ["entNote1"]);
+    for (const flowReleaseStatus of [entB, entOtherEdition, entC, personOtherEdition]) {
+      const isolated = await loadXhsNoteLedger({ storage: area, flowReleaseStatus, now: NOW });
+      assert.equal(isolated.skipIds.size, 0);
+    }
     const personalLoad = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: person, now: NOW });
-    assert.equal(personalLoad.skipIds.has("usrNote1"), true);
-    assert.equal(personalLoad.skipIds.has("entNote1"), false);
+    assert.deepEqual([...personalLoad.skipIds], ["usrNote1"]);
     assert.equal(personalLoad.entries.usrNote1.status, "skipped");
 
     const localA = await recordXhsNotesToLedger(["localNote"], {
@@ -297,7 +364,9 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
   });
 
   test("round-trips chrome, map, callback, and map-style storage", async () => {
-    const samples = [chromeArea(), new Map(), callbackArea(), memoryArea()];
+    const mapLike = memoryArea();
+    mapLike.delete = key => { delete mapLike.bag[key]; };
+    const samples = [chromeArea(), new Map(), callbackArea(), mapLike, memoryArea()];
     for (const storage of samples) {
       const saved = await recordXhsNotesToLedger([noteUrl("stor1234", "SECRET")], {
         storage,
@@ -313,6 +382,78 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
       assert.equal(raw.includes("SECRET"), false);
       assert.equal(raw.includes("xsec_token"), false);
     }
+  });
+
+  test("awaits zero-arity Chromium storage for ledger notes and rotation cursors", { timeout: 2000 }, async t => {
+    const held = mockWebLocks(t);
+    const backing = chromeArea();
+    let callbackCalls = 0;
+    function binding(operation) {
+      return Object.defineProperty(function (argument, callback) {
+        const result = new Promise(resolve => setTimeout(resolve, 0)).then(() => operation(argument));
+        if (typeof callback === "function") {
+          callbackCalls += 1;
+          void result.then(callback);
+          return undefined;
+        }
+        return result;
+      }, "length", { value: 0 });
+    }
+    const ledgerWrite = pauseStorageOperation();
+    const rotationWrite = pauseStorageOperation();
+    const ledgerKey = `${XHS_NOTE_LEDGER_KEY}:local:default`;
+    const rotationKey = `${XHS_KEYWORD_STATE_KEY}:local:default`;
+    backing.bag[XHS_NOTE_LEDGER_KEY] = {
+      v: 1,
+      buckets: { "local:default": { entries: { legacy01: { status: "collected", at: NOW } }, touchedAt: NOW } },
+    };
+    const storage = {
+      local: {
+        get: binding(key => typeof key === "string" && !Object.hasOwn(backing.bag, key) ? {} : backing.get(key)),
+        set: binding(async items => {
+          if (Object.hasOwn(items, ledgerKey) && !Object.hasOwn(backing.bag, ledgerKey)) await ledgerWrite.wait();
+          if (Object.hasOwn(items, rotationKey) && !Object.hasOwn(backing.bag, rotationKey)) await rotationWrite.wait();
+          await backing.set(items);
+        }),
+        remove: binding(backing.remove),
+      },
+    };
+    const opts = { storage, now: NOW };
+    const writing = recordXhsNotesToLedger(["chrome01"], opts);
+    try {
+      await ledgerWrite.started;
+      assert.equal(held.has(XHS_NOTE_LEDGER_KEY), true);
+      assert.equal(backing.bag[ledgerKey], undefined);
+    } finally {
+      ledgerWrite.release();
+      await writing;
+    }
+    const view = await loadXhsNoteLedger(opts);
+    assert.deepEqual([...view.skipIds].sort(), ["chrome01", "legacy01"]);
+    assert.equal(backing.bag[XHS_NOTE_LEDGER_KEY], undefined);
+
+    const first = rotateKeywordsForRun(["防晒", "面膜"]);
+    const saving = saveXhsKeywordRotationState({
+      keywords: { 防晒: { lastSort: "general", at: NOW } },
+      setOffsets: { [first.setKey]: first.nextOffset },
+    }, opts);
+    try {
+      await rotationWrite.started;
+      assert.equal(held.has(XHS_KEYWORD_STATE_KEY), true);
+      assert.equal(backing.bag[rotationKey], undefined);
+    } finally {
+      rotationWrite.release();
+      await saving;
+    }
+    const cursor = await loadXhsKeywordRotationState(opts);
+    assert.equal(cursor.setOffsets[first.setKey], 1);
+    assert.equal(pickNextKeywordSort("防晒", { rotationState: cursor }), "latest");
+    assert.deepEqual(rotateKeywordsForRun(["防晒", "面膜"], { rotationState: cursor }).keywords, ["面膜", "防晒"]);
+
+    assert.deepEqual(await clearXhsNoteLedger(opts), { cleared: 2 });
+    assert.equal(backing.bag[ledgerKey], undefined);
+    assert.equal((await loadXhsNoteLedger(opts)).totalActive, 0);
+    assert.equal(callbackCalls, 0);
   });
 
   test("expires collected and skipped after 30 days and failed after 1 day", async () => {
@@ -436,6 +577,43 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
       now: NOW + 20,
     });
     assert.equal(kept.skipIds.has(nid(16)), true);
+  });
+
+  test("serializes eviction against a cross-context refresh of the oldest scope", { timeout: 2000 }, async t => {
+    mockWebLocks(t);
+    const backing = chromeArea();
+    const prefix = `${XHS_NOTE_LEDGER_KEY}:`;
+    for (let index = 1; index <= 16; index += 1) {
+      backing.bag[`${prefix}scope-${index}`] = {
+        v: 1, entries: { [nid(index)]: { status: "collected", at: NOW } }, touchedAt: NOW + index,
+      };
+    }
+
+    const eviction = pauseStorageOperation();
+    const firstContext = {
+      ...backing,
+      async remove(key) {
+        if (key === `${prefix}scope-1`) await eviction.wait();
+        return backing.remove(key);
+      },
+    };
+    const secondContext = { ...backing };
+    const inserting = recordXhsNotesToLedger(["newscope"], { storage: firstContext, scopeKey: "scope-17", now: NOW + 17 });
+    let refreshing;
+    try {
+      await eviction.started;
+      refreshing = recordXhsNotesToLedger(["fresh001"], { storage: secondContext, scopeKey: "scope-1", now: NOW + 18 });
+      // Let the competing context reach the lock or complete its write before eviction resumes.
+      await new Promise(resolve => setImmediate(resolve));
+    } finally {
+      eviction.release();
+      await Promise.all([inserting, refreshing]);
+    }
+    assert.equal(Object.keys(backing.bag).filter(key => key.startsWith(prefix)).length, 16);
+    const refreshed = await loadXhsNoteLedger({ storage: secondContext, scopeKey: "scope-1", now: NOW + 19 });
+    assert.equal(refreshed.skipIds.has("fresh001"), true);
+    const inserted = await loadXhsNoteLedger({ storage: firstContext, scopeKey: "scope-17", now: NOW + 19 });
+    assert.equal(inserted.skipIds.has("newscope"), true);
   });
 
   test("stores dedup preference, defaulting to enabled", async () => {
@@ -922,6 +1100,65 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(calls.filter(call => call.url.includes("/collected-notes/record")).length, 0);
   });
 
+  test("rejects unsafe identity responses before hydration, before commit, and before Tier 2 push", async t => {
+    const account = flow({ ...enterprise().identity, edition: "0-6" });
+    const matching = identityFor(account);
+    const otherEdition = identityFor(flow({ ...account.identity, edition: "0-7" }));
+    const cases = [
+      ["HTTP 500 with matching identity", () => jsonResponse(matching, 500), "unavailable"],
+      ["HTTP 422 with matching identity", () => jsonResponse(matching, 422), "http_422"],
+      ["HTTP 401", () => jsonResponse(matching, 401), "unauthorized"],
+      ["HTTP 403", () => jsonResponse(matching, 403), "unauthorized"],
+      ["edition mismatch", () => jsonResponse(otherEdition), "identity_mismatch"],
+      ["HTML response", () => new Response(JSON.stringify(matching), {
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }), "rejected"],
+      ["false ok flag", () => jsonResponse({ ...matching, ok: false }), "rejected"],
+      ["false success flag", () => jsonResponse({ ...matching, success: false }), "rejected"],
+      ["gateway error envelope", () => jsonResponse({ ...matching, data: { ...matching.data, error: "denied" } }), "rejected"],
+      ["gateway authorization code", () => jsonResponse({ ...matching, data: { ...matching.data, code: "-702" } }), "unauthorized"],
+    ];
+    for (const [description, invalidIdentity, expected] of cases) {
+      await t.test(description, async () => {
+        const storage = chromeArea();
+        const opts = { storage, now: NOW, flowReleaseStatus: account, force: true };
+        const initialNote = { noteId: "local001", status: "collected", at: NOW };
+        await recordXhsNotesToLedger([initialNote], opts);
+        const blocked = recorder(() => invalidIdentity());
+        const hydration = await syncXhsNoteLedgerFromBackend({ ...opts, fetchImpl: blocked.fetchImpl });
+        assert.equal(hydration.ok, false);
+        assert.equal(hydration.source, "identity");
+        assert.equal(hydration.code, expected);
+        assert.equal(hydration.added, 0);
+        assert.deepEqual(await pushXhsNotesToBackend([initialNote], { ...opts, fetchImpl: blocked.fetchImpl }), {
+          ok: false, synced: 0, code: expected,
+        });
+        assert.deepEqual(blocked.calls.map(call => call.url), [`${BASE}/api/identity`, `${BASE}/api/identity`]);
+
+        const { edition, ...accountFields } = matching.data;
+        const switched = recorder((url, init, calls) => {
+          if (isIdentityUrl(url)) {
+            if (calls.length === 1) return jsonResponse({ ok: true, data: { ...accountFields, clientType: edition } });
+            return invalidIdentity();
+          }
+          return jsonResponse({ ok: true, data: { notes: ["remote01"], nextSince: "remote-cursor" } });
+        });
+        const afterQuery = await syncXhsNoteLedgerFromBackend({ ...opts, fetchImpl: switched.fetchImpl });
+        assert.equal(afterQuery.ok, false);
+        assert.equal(afterQuery.source, "identity");
+        assert.equal(afterQuery.code, expected);
+        assert.equal(afterQuery.added, 0);
+        assert.deepEqual(switched.calls.map(call => call.url), [
+          `${BASE}/api/identity`, `${BASE}/api/crm/xhs/collected-notes/query`, `${BASE}/api/identity`,
+        ]);
+        const ledger = await loadXhsNoteLedger(opts);
+        assert.deepEqual([...ledger.skipIds], [initialNote.noteId]);
+        assert.equal(ledger.hydratedAt, 0);
+        assert.equal(ledger.nextSince, "");
+      });
+    }
+  });
+
   test("keeps both notes when separate contexts write concurrently", async () => {
     const href = new URL("../note-ledger.js", import.meta.url).href;
     const [modA, modB] = await Promise.all([
@@ -1050,5 +1287,47 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(area.bag[`${XHS_NOTE_LEDGER_KEY}:${scope.scopeKey}`], undefined);
     const gone = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: personal(), now: NOW });
     assert.equal(gone.totalActive, 0);
+  });
+
+  test("does not resurrect a cleared legacy scope during a concurrent clear or migration", { timeout: 2000 }, async t => {
+    for (const action of ["clear", "migrate"]) {
+      await t.test(action, async () => {
+        const backing = chromeArea({
+          [XHS_NOTE_LEDGER_KEY]: {
+            v: 1,
+            buckets: {
+              "scope-a": { entries: { legacy01: { status: "collected", at: NOW } }, touchedAt: NOW },
+              "scope-b": { entries: { legacy02: { status: "collected", at: NOW } }, touchedAt: NOW },
+            },
+          },
+        });
+        const legacyRewrite = pauseStorageOperation();
+        const storage = {
+          ...backing,
+          async set(items) {
+            if (items[XHS_NOTE_LEDGER_KEY]?.buckets["scope-b"]) await legacyRewrite.wait();
+            await backing.set(items);
+          },
+        };
+        const scopeA = { storage, scopeKey: "scope-a", now: NOW };
+        const scopeB = { storage, scopeKey: "scope-b", now: NOW };
+        const updating = action === "clear" ? clearXhsNoteLedger(scopeA) : recordXhsNotesToLedger(["added001"], scopeA);
+        let clearing;
+        try {
+          await legacyRewrite.started;
+          clearing = clearXhsNoteLedger(scopeB);
+          await new Promise(resolve => setImmediate(resolve));
+        } finally {
+          legacyRewrite.release();
+          await Promise.all([updating, clearing]);
+        }
+        assert.deepEqual(await clearing, { cleared: 1 });
+        assert.equal(backing.bag[XHS_NOTE_LEDGER_KEY], undefined);
+        assert.equal((await loadXhsNoteLedger(scopeB)).totalActive, 0);
+        const scopeAView = await loadXhsNoteLedger(scopeA);
+        const expected = action === "clear" ? [] : ["added001", "legacy01"];
+        assert.deepEqual([...scopeAView.skipIds].sort(), expected);
+      });
+    }
   });
 });

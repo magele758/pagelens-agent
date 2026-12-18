@@ -41,8 +41,8 @@ const IDENTITY_PATH = "/api/identity";
 
 function lockState() {
   const existing = globalThis[LOCKS_SYMBOL];
-  if (existing?.tails instanceof Map && existing?.ids instanceof WeakMap) return existing;
-  const created = { tails: new Map(), ids: new WeakMap(), seq: 0 };
+  if (existing?.tails instanceof Map) return existing;
+  const created = { tails: new Map() };
   globalThis[LOCKS_SYMBOL] = created;
   return created;
 }
@@ -58,44 +58,47 @@ function storageStore(storage) {
   return null;
 }
 
-function isChromeStorageArea(store) {
-  if (!store || store instanceof Map) return false;
-  if (typeof store.remove === "function" && typeof store.clear === "function") return true;
-  return typeof store.set === "function" && store.set.length < 2;
+function isMapLikeStore(store) {
+  return store instanceof Map || (typeof store.delete === "function"
+    && typeof store.remove !== "function" && store.set?.length >= 2);
 }
 
-function unwrapStored(result, key) {
-  if (result == null) return null;
-  if (typeof result === "object" && Object.prototype.hasOwnProperty.call(result, key)) return result[key];
-  return result;
+function isKeyValueStore(store) {
+  // Some callers supply only get(key) and set(key, value).
+  return isMapLikeStore(store) || (typeof store.remove !== "function" && typeof store.clear !== "function"
+    && store.get.length < 2 && store.set?.length >= 2);
 }
 
-function callStorage(fn, args) {
+function callStorageCallback(store, fn, arg) {
   return new Promise((resolve, reject) => {
-    let settled = false;
-    const finish = (error, value) => {
-      if (settled) return;
-      settled = true;
-      if (error) reject(error);
+    fn.call(store, arg, value => {
+      const reason = globalThis.chrome?.runtime?.lastError;
+      if (reason) reject(new Error(reason.message || String(reason)));
       else resolve(value);
-    };
-    try {
-      const returned = fn(...args, value => {
-        const reason = globalThis.chrome?.runtime?.lastError;
-        finish(reason ? new Error(reason.message || String(reason)) : null, value);
-      });
-      if (returned && typeof returned.then === "function") returned.then(value => finish(null, value), finish);
-      else if (fn.length <= args.length) finish(null, returned);
-    } catch (error) {
-      finish(error);
-    }
+    });
   });
 }
 
-async function readStored(store, key) {
+async function callStorageArea(store, method, arg) {
+  const fn = store[method];
+  if (fn.length >= 2) return callStorageCallback(store, fn, arg);
+  // Chromium's zero-arity bindings return a Promise when the callback is omitted.
+  const result = fn.call(store, arg);
+  if (method === "get" && result === undefined) return callStorageCallback(store, fn, arg);
+  return result;
+}
+
+async function getStored(store, key) {
   if (!store || typeof store.get !== "function") return null;
+  const keyed = isKeyValueStore(store);
+  const items = keyed ? await store.get(key) : await callStorageArea(store, "get", key);
+  if (items && Object.prototype.hasOwnProperty.call(items, key)) return items[key];
+  return keyed ? items : null;
+}
+
+async function readStored(store, key) {
   try {
-    return unwrapStored(await callStorage(store.get.bind(store), [key]), key);
+    return await getStored(store, key);
   } catch {
     return null;
   }
@@ -103,23 +106,11 @@ async function readStored(store, key) {
 
 async function writeStored(store, key, value) {
   if (!store || typeof store.set !== "function") return;
-  if (store instanceof Map || !isChromeStorageArea(store)) {
-    await callStorage(store.set.bind(store), [key, value]);
+  if (isKeyValueStore(store)) {
+    await store.set(key, value);
     return;
   }
-  await callStorage(store.set.bind(store), [{ [key]: value }]);
-}
-
-function storageToken(store) {
-  const state = lockState();
-  if (!store || (typeof store !== "object" && typeof store !== "function")) return "none";
-  let id = state.ids.get(store);
-  if (!id) {
-    state.seq += 1;
-    id = String(state.seq);
-    state.ids.set(store, id);
-  }
-  return id;
+  await callStorageArea(store, "set", { [key]: value });
 }
 
 function ledgerStorageKey(scopeKey) {
@@ -150,12 +141,11 @@ async function withWebLock(storageKey, fn) {
   }
 }
 
-function withLock(store, storageKey, fn) {
-  const state = lockState();
-  const token = `${storageToken(store)}:${storageKey}`;
-  const prev = state.tails.get(token) || Promise.resolve();
-  const run = prev.then(() => withWebLock(storageKey, fn), () => withWebLock(storageKey, fn));
-  state.tails.set(token, run.then(() => {}, () => {}));
+function withLock(namespace, fn) {
+  const { tails } = lockState();
+  const prev = tails.get(namespace) || Promise.resolve();
+  const run = prev.then(() => withWebLock(namespace, fn));
+  tails.set(namespace, run.then(() => {}, () => {}));
   return run;
 }
 
@@ -270,11 +260,12 @@ export function resolveXhsDedupScope(opts = {}) {
   const tenantId = fieldText(source.tenantId);
   const userId = fieldText(source.userId);
   const identify = fieldText(source.identify);
+  const edition = fieldText(source.edition);
   const industryCode = readIndustryCode(opts.flowReleaseStatus);
   const usableBase = gatewayOrigin ? baseUrl : "";
   let scopeKey;
-  if (identify === "1" && tenantId && tenantId !== "0") scopeKey = `ent:${gatewayOrigin}:${tenantId}`;
-  else if (tenantId || userId) scopeKey = `usr:${gatewayOrigin}:${tenantId || "0"}:${userId || "0"}:${identify || "0"}`;
+  if (identify === "1" && tenantId && tenantId !== "0") scopeKey = `ent:${gatewayOrigin}:${tenantId}:${userId || "0"}:${edition || "0"}`;
+  else if (tenantId || userId) scopeKey = `usr:${gatewayOrigin}:${tenantId || "0"}:${userId || "0"}:${identify || "0"}:${edition || "0"}`;
   else scopeKey = `local:${gatewayOrigin || "default"}`;
   const hasAccount = Boolean(tenantId || userId);
   const canSyncBackend = Boolean(usableBase) && (hasAccount || opts.allowCookieSync === true);
@@ -285,6 +276,7 @@ export function resolveXhsDedupScope(opts = {}) {
     tenantId,
     userId,
     identify,
+    edition,
     industryCode,
     canSyncBackend,
   };
@@ -383,12 +375,12 @@ function safeJson(text) {
 
 async function removeStored(store, key) {
   if (!store) return;
-  if (store instanceof Map) {
-    store.delete(key);
+  if (isMapLikeStore(store)) {
+    await store.delete(key);
     return;
   }
   if (typeof store.remove === "function") {
-    await callStorage(store.remove.bind(store), [key]);
+    await callStorageArea(store, "remove", key);
     return;
   }
   await writeStored(store, key, undefined);
@@ -396,10 +388,13 @@ async function removeStored(store, key) {
 
 async function listStoredKeys(store) {
   if (!store) return [];
-  if (store instanceof Map) return [...store.keys()].filter(key => typeof key === "string");
+  if (isMapLikeStore(store) && typeof store.keys === "function") {
+    const keys = await store.keys();
+    return [...keys].filter(key => typeof key === "string");
+  }
   if (typeof store.get !== "function") return [];
   try {
-    const all = await callStorage(store.get.bind(store), [null]);
+    const all = isKeyValueStore(store) ? await store.get(null) : await callStorageArea(store, "get", null);
     if (!all || typeof all !== "object" || Array.isArray(all)) return [];
     return Object.keys(all);
   } catch {
@@ -435,7 +430,7 @@ async function readScopeBucket(store, scopeKey, now) {
 }
 
 async function stripLegacyField(store, docKey, field, scopeKey) {
-  const parsed = parseStored(await readStored(store, docKey));
+  const parsed = parseStored(await getStored(store, docKey));
   const table = parsed?.[field];
   if (!table || typeof table !== "object" || Array.isArray(table)) return;
   if (!Object.prototype.hasOwnProperty.call(table, scopeKey)) return;
@@ -461,8 +456,9 @@ async function writeScopeBucket(store, scopeKey, bucket) {
 
 async function removeScopeBucket(store, scopeKey) {
   if (!store) return;
-  await removeStored(store, ledgerStorageKey(scopeKey));
+  // Remove the fallback before deleting the current bucket.
   await stripLegacyField(store, XHS_NOTE_LEDGER_KEY, "buckets", scopeKey);
+  await removeStored(store, ledgerStorageKey(scopeKey));
 }
 
 async function capPrefixedScopes(store, prefix, keepScopeKey) {
@@ -479,10 +475,10 @@ async function capPrefixedScopes(store, prefix, keepScopeKey) {
   let size = keys.length;
   for (const [key] of ranked) {
     if (size <= MAX_SCOPE_BUCKETS) break;
-    await removeStored(store, key);
     const scopeKey = key.slice(prefix.length);
     if (prefix === `${XHS_NOTE_LEDGER_KEY}:`) await stripLegacyField(store, XHS_NOTE_LEDGER_KEY, "buckets", scopeKey);
     if (prefix === `${XHS_KEYWORD_STATE_KEY}:`) await stripLegacyField(store, XHS_KEYWORD_STATE_KEY, "scopes", scopeKey);
+    await removeStored(store, key);
     size -= 1;
   }
 }
@@ -591,10 +587,6 @@ async function mutateBucket(opts, store, mutator) {
   return outcome?.result;
 }
 
-function withScopeLock(store, scopeKey, fn) {
-  return withLock(store, ledgerStorageKey(scopeKey), fn);
-}
-
 function eachRawRecord(raw, out) {
   if (raw == null) return;
   if (Array.isArray(raw)) {
@@ -692,8 +684,7 @@ function applyRecords(entries, raw, now, defaultStatus) {
 
 export async function loadXhsNoteLedger(opts = {}) {
   const store = storageStore(opts.storage);
-  const scope = resolveScope(opts);
-  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ scope: active, bucket, existed }) => {
+  return withLock(XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ scope: active, bucket, existed }) => {
     if (!existed) return { write: false, result: emptyView(active.scopeKey) };
     return { result: viewOf(bucket, active) };
   }));
@@ -701,8 +692,7 @@ export async function loadXhsNoteLedger(opts = {}) {
 
 export async function recordXhsNotesToLedger(records, opts = {}) {
   const store = storageStore(opts.storage);
-  const scope = resolveScope(opts);
-  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ now, scope: active, bucket, existed }) => {
+  return withLock(XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ now, scope: active, bucket, existed }) => {
     const applied = applyRecords(bucket.entries, records, now, "collected");
     if (!existed && applied.added === 0 && applied.updated === 0) {
       return {
@@ -724,8 +714,7 @@ export async function recordXhsNotesToLedger(records, opts = {}) {
 
 export async function clearXhsNoteLedger(opts = {}) {
   const store = storageStore(opts.storage);
-  const scope = resolveScope(opts);
-  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ bucket, existed }) => {
+  return withLock(XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ bucket, existed }) => {
     if (!existed) return { write: false, result: { cleared: 0 } };
     return { remove: true, result: { cleared: Object.keys(bucket.entries).length } };
   }));
@@ -733,8 +722,7 @@ export async function clearXhsNoteLedger(opts = {}) {
 
 export async function getXhsNoteLedgerStats(opts = {}) {
   const store = storageStore(opts.storage);
-  const scope = resolveScope(opts);
-  return withScopeLock(store, scope.scopeKey, () => mutateBucket(opts, store, ({ scope: active, bucket, existed }) => {
+  return withLock(XHS_NOTE_LEDGER_KEY, () => mutateBucket(opts, store, ({ scope: active, bucket, existed }) => {
     if (!existed) return { write: false, result: statsOf(emptyView(active.scopeKey)) };
     return { write: false, result: statsOf(viewOf(bucket, active)) };
   }));
@@ -837,7 +825,7 @@ async function readKeywordRaw(store, scopeKey) {
 export async function loadXhsKeywordRotationState(opts = {}) {
   const store = storageStore(opts.storage);
   const scope = resolveScope(opts);
-  return withLock(store, keywordStorageKey(scope.scopeKey), async () => {
+  return withLock(XHS_KEYWORD_STATE_KEY, async () => {
     if (!store) return emptyRotation();
     const raw = await readKeywordRaw(store, scope.scopeKey);
     if (!raw || typeof raw !== "object") return emptyRotation();
@@ -852,7 +840,7 @@ export async function saveXhsKeywordRotationState(state, opts = {}) {
   const store = storageStore(opts.storage);
   if (!store) return normalized;
   const scope = resolveScope(opts);
-  return withLock(store, keywordStorageKey(scope.scopeKey), async () => {
+  return withLock(XHS_KEYWORD_STATE_KEY, async () => {
     try {
       await writeStored(store, keywordStorageKey(scope.scopeKey), {
         v: 1,
@@ -1084,7 +1072,7 @@ function readJsonBody(response, deadline) {
   return Promise.race([read, aborted]);
 }
 
-async function fetchJsonTimed(fetchFn, url, init, opts) {
+async function fetchJsonTimed(fetchFn, url, init, opts, responseError) {
   if (opts.signal?.aborted) return { error: "aborted" };
   const deadline = openDeadline(opts.signal, timeoutOf(opts));
   let response = null;
@@ -1104,6 +1092,11 @@ async function fetchJsonTimed(fetchFn, url, init, opts) {
     if (deadline.signal.aborted) {
       cancelBody(response);
       return { error: deadline.timedOut() ? "timeout" : "aborted" };
+    }
+    const rejected = responseError?.(response);
+    if (rejected) {
+      cancelBody(response);
+      return { error: rejected };
     }
     const body = await readJsonBody(response, deadline);
     if (body.error) return { error: body.error, response };
@@ -1157,26 +1150,25 @@ function activeCount(bucket) {
 }
 
 function isUnauthorizedCode(value) {
-  return value === -702 || value === "-702";
+  return fieldText(value) === "-702";
 }
 
-function parseLiveIdentity(status, json) {
-  if (status === 401 || status === 403) return { unauthorized: true };
-  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
-  if (isUnauthorizedCode(json.code) || isUnauthorizedCode(json.data?.code)) return { unauthorized: true };
-  const data = json.data;
-  const nested = data && typeof data === "object" && !Array.isArray(data) ? data : null;
-  const nestedHasAccount = nested && (nested.tenantId != null || nested.userId != null || nested.identify != null);
-  const source = nestedHasAccount ? nested : json;
+function gatewayRejected(body) {
+  return body?.ok === false || body?.success === false || Boolean(body?.error) || /^-\d+$/u.test(fieldText(body?.code));
+}
+
+function parseLiveIdentity(source) {
   return {
     tenantId: fieldText(source.tenantId),
     userId: fieldText(source.userId),
     identify: fieldText(source.identify),
+    edition: fieldText(source.edition ?? source.clientType),
   };
 }
 
 function identityMatches(scope, live) {
-  if (!live || live.unauthorized) return false;
+  if (!live.tenantId && !live.userId) return false;
+  if (scope.edition && live.edition !== scope.edition) return false;
   if (scope.identify === "1" && scope.tenantId && scope.tenantId !== "0") {
     if (live.identify !== "1" || live.tenantId !== scope.tenantId) return false;
     if (scope.userId && live.userId !== scope.userId) return false;
@@ -1185,9 +1177,12 @@ function identityMatches(scope, live) {
   return live.tenantId === scope.tenantId && live.userId === scope.userId && live.identify === scope.identify;
 }
 
-function identityResultCode(result) {
-  if (result?.code === "unauthorized" || result?.code === "identity_mismatch") return result.code;
-  return result?.code || "identity_mismatch";
+function identityResponseError(response) {
+  const status = Number(response?.status) || 0;
+  if (status === 403) return "unauthorized";
+  if (status < 200 || status >= 300) return httpCode(status);
+  const contentType = response?.headers?.get?.("content-type");
+  return /text\/html/iu.test(contentType || "") ? "rejected" : "";
 }
 
 async function verifyLiveGatewayIdentity(fetchFn, scope, opts = {}) {
@@ -1199,10 +1194,14 @@ async function verifyLiveGatewayIdentity(fetchFn, scope, opts = {}) {
     cache: "no-store",
     redirect: "error",
     headers: buildHeaders(scope.industryCode, false),
-  }, opts);
+  }, opts, identityResponseError);
   if (fetched.error) return { ok: false, code: fetched.error };
-  const live = parseLiveIdentity(Number(fetched.response?.status) || 0, fetched.json);
-  if (live?.unauthorized) return { ok: false, code: "unauthorized" };
+  const json = fetched.json;
+  if (!json || typeof json !== "object" || Array.isArray(json)) return { ok: false, code: "identity_mismatch" };
+  const nested = json.data && typeof json.data === "object" && !Array.isArray(json.data) ? json.data : null;
+  if (isUnauthorizedCode(json.code) || isUnauthorizedCode(nested?.code)) return { ok: false, code: "unauthorized" };
+  if (gatewayRejected(json) || gatewayRejected(nested)) return { ok: false, code: "rejected" };
+  const live = parseLiveIdentity({ ...json, ...nested });
   if (!identityMatches(scope, live)) return { ok: false, code: "identity_mismatch" };
   return { ok: true, live };
 }
@@ -1216,7 +1215,7 @@ async function safePermission(baseUrl, requestPermission) {
 }
 
 async function commitHydration(store, scope, now, patch) {
-  return withScopeLock(store, scope.scopeKey, async () => {
+  return withLock(XHS_NOTE_LEDGER_KEY, async () => {
     const loaded = await readScopeBucket(store, scope.scopeKey, now);
     const bucket = loaded.bucket;
     const applied = applyRecords(bucket.entries, patch.records || [], now, "collected");
@@ -1329,7 +1328,7 @@ export async function syncXhsNoteLedgerFromBackend(opts = {}) {
     const store = storageStore(opts.storage);
     const scope = resolveScope(opts);
     const now = timeOf(opts);
-    const snap = await withScopeLock(store, scope.scopeKey, () => readScopeBucket(store, scope.scopeKey, now));
+    const snap = await withLock(XHS_NOTE_LEDGER_KEY, () => readScopeBucket(store, scope.scopeKey, now));
     const totalActive = activeCount(snap.bucket);
     if (opts.signal?.aborted) {
       return syncResult({ ok: false, source: "skipped", totalActive, code: "aborted" });
@@ -1353,24 +1352,22 @@ export async function syncXhsNoteLedgerFromBackend(opts = {}) {
         source: "identity",
         added: 0,
         totalActive,
-        code: identityResultCode(identity),
+        code: identity.code,
       });
     }
     const outcome = await hydrateFromBackend(fetchFn, scope, snap.bucket, opts, now);
     if (!outcome.write) {
       return syncResult({ ok: false, source: outcome.source, added: 0, totalActive, code: outcome.code });
     }
-    if (!opts.signal?.aborted) {
-      const again = await verifyLiveGatewayIdentity(fetchFn, scope, opts);
-      if (!again.ok) {
-        return syncResult({
-          ok: false,
-          source: "identity",
-          added: 0,
-          totalActive,
-          code: identityResultCode(again),
-        });
-      }
+    const again = await verifyLiveGatewayIdentity(fetchFn, scope, opts);
+    if (!again.ok) {
+      return syncResult({
+        ok: false,
+        source: "identity",
+        added: 0,
+        totalActive,
+        code: again.code,
+      });
     }
     const saved = await commitHydration(store, scope, now, outcome);
     return syncResult({
@@ -1397,7 +1394,7 @@ function pushNotes(raw, now) {
 }
 
 async function rememberTier2Gap(store, scope, now) {
-  await withScopeLock(store, scope.scopeKey, async () => {
+  await withLock(XHS_NOTE_LEDGER_KEY, async () => {
     const loaded = await readScopeBucket(store, scope.scopeKey, now);
     const bucket = loaded.bucket;
     bucket.tier2UnsupportedAt = now;
@@ -1416,7 +1413,7 @@ export async function pushXhsNotesToBackend(records, opts = {}) {
     const notes = pushNotes(records, now);
     if (!notes.length) return pushResult({ ok: true, synced: 0, code: "empty" });
     const store = storageStore(opts.storage);
-    const snap = await withScopeLock(store, scope.scopeKey, () => readScopeBucket(store, scope.scopeKey, now));
+    const snap = await withLock(XHS_NOTE_LEDGER_KEY, () => readScopeBucket(store, scope.scopeKey, now));
     if (!scope.canSyncBackend || !scope.baseUrl) return pushResult({ code: "sync_disabled" });
     if (tier2UnsupportedFresh(snap.bucket, now)) return pushResult({ code: "endpoint_not_available" });
     if (!(await safePermission(scope.baseUrl, opts.requestPermission))) return pushResult({ code: "permission_denied" });
@@ -1424,7 +1421,7 @@ export async function pushXhsNotesToBackend(records, opts = {}) {
     if (!fetchFn) return pushResult({ code: "network" });
     if (opts.signal?.aborted) return pushResult({ code: "aborted" });
     const identity = await verifyLiveGatewayIdentity(fetchFn, scope, opts);
-    if (!identity.ok) return pushResult({ code: identityResultCode(identity) });
+    if (!identity.ok) return pushResult({ code: identity.code });
     const fetched = await fetchJsonTimed(fetchFn, joinUrl(scope.baseUrl, TIER2_RECORD_PATH), {
       method: "POST",
       credentials: "include",
