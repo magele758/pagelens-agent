@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { JSDOM } from 'jsdom';
-import { operateSellerLogin, recoverTemuSession, TEMU_LOGIN_AGREEMENT_REVISION } from './temu-login-popup.js';
+import { loginTemuFromSource, operateSellerLogin, recoverTemuSession, TEMU_LOGIN_AGREEMENT_REVISION } from './temu-login-popup.js';
 
 const origin = 'https://seller.kuajingmaihuo.com';
 const path = '/settle/seller-login';
@@ -150,7 +150,6 @@ test('background recovery pins authorization and submission to the same official
 });
 
 test('US authentication selects the China merchant link and accepts a verified home without reopening the catalog', async () => {
-  const { loginTemuFromSource } = await import('./temu-login-popup.js');
   const base = 'https://agentseller-us.temu.com';
   const tab = { id: 42, status: 'complete', url: base + '/auth/authentication?redirectUrl=random' };
   const dom = new JSDOM('<h2>商家中心</h2><div><span>中国地区</span><div><button>商家中心 ›</button></div></div>',
@@ -175,4 +174,69 @@ test('US authentication selects the China merchant link and accepts a verified h
     assert.equal(ready.id, tab.id);
     assert.equal(ready.url, base + '/');
   } finally { dom.window.close(); }
+});
+
+test('opens the official merchant window with one browser click pinned to the original auth document', async t => {
+  for (const scenario of ['normal', 'obscured', 'navigating', 'replaced', 'attach-denied']) {
+    await t.test(scenario, async () => {
+      const base = 'https://agentseller-us.temu.com';
+      const source = { id: 7, windowId: 2, active: false, url: base + '/auth/authentication?redirectUrl=random' };
+      const dom = new JSDOM('<h2>商家中心</h2><div class="authentication_goto__abc"><span>商家中心</span></div>',
+        { url: source.url, runScripts: 'outside-only' });
+      const { document } = dom.window;
+      const link = document.querySelector('div');
+      let leases = 0;
+      let released = 0;
+      let scriptClicks = 0;
+      const events = [];
+      const controller = new AbortController();
+      const complete = () => { source.url = base + '/'; };
+      link.onclick = () => { scriptClicks++; complete(); };
+      link.getClientRects = () => [{}];
+      link.scrollIntoView = () => {};
+      link.getBoundingClientRect = () => ({ left: 100, top: leases ? 80 : 40, width: 60, height: 20 });
+      document.elementFromPoint = () => leases && scenario === 'obscured' ? document.body : link.firstChild;
+      const api = {
+        tabs: { get: async () => ({ ...source }) },
+        webNavigation: { onCreatedNavigationTarget: { addListener() {}, removeListener() {} } },
+        scripting: { executeScript: async ({ target, func, args }) => {
+          if (func.name === 'inspectHostedSellerPage') return [{ frameId: 0, result: { status: 'ready' } }];
+          if (leases) assert.deepEqual(target.documentIds, ['auth']);
+          const documentId = leases && scenario === 'replaced' ? 'other' : 'auth';
+          return [{ frameId: 0, documentId, result: dom.window.eval(`(${func})`)(...args) }];
+        } },
+      };
+      const cdp = {
+        isAttached: () => false,
+        async acquire(id) {
+          assert.equal(id, source.id);
+          leases++;
+          if (scenario === 'attach-denied') throw Error('busy');
+          if (scenario === 'navigating') source.pendingUrl = 'https://unrelated.test/';
+          return { release() {
+            released++;
+            if (scenario !== 'normal') controller.abort();
+          } };
+        },
+        async send(id, method, input) {
+          events.push([id, method, input.type, input.x, input.y, input.buttons]);
+          if (input.type === 'mouseReleased') complete();
+        },
+      };
+      try {
+        const ready = loginTemuFromSource(source, { ssoOnly: true }, {
+          api, cdp, region: 'us', targetPath: '/', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(2500)]),
+        });
+        if (['normal', 'attach-denied'].includes(scenario)) assert.equal((await ready).id, source.id);
+        else await assert.rejects(ready, { name: 'AbortError' });
+        assert.equal(leases, 1);
+        assert.equal(released, scenario === 'attach-denied' ? 0 : 1);
+        assert.equal(scriptClicks, scenario === 'attach-denied' ? 1 : 0);
+        assert.deepEqual(events, scenario === 'normal' ? [
+          [7, 'Input.dispatchMouseEvent', 'mousePressed', 130, 90, 1],
+          [7, 'Input.dispatchMouseEvent', 'mouseReleased', 130, 90, 0],
+        ] : []);
+      } finally { dom.window.close(); }
+    });
+  }
 });
