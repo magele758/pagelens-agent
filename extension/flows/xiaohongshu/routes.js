@@ -11,6 +11,19 @@ export const XHS_SEARCH_SORTS = Object.freeze({
   latest: "time_descending",
 });
 
+export const XHS_SEARCH_SORT_OPTIONS = Object.freeze({
+  auto: "auto",
+  ...XHS_SEARCH_SORTS,
+});
+
+export const XHS_SEARCH_SORT_ROTATION = Object.freeze(["general", "latest", "hot"]);
+
+const XHS_VALID_SORTS = new Set(["auto", "general", "hot", "latest"]);
+
+export function isValidXhsSort(value) {
+  return XHS_VALID_SORTS.has(value);
+}
+
 export const XHS_FEATURES = Object.freeze({
   "xhs-lead-discovery": {
     id: "xhs-lead-discovery",
@@ -75,7 +88,8 @@ export function buildSearchUrl(keyword, { sort = "general" } = {}) {
     source: "web_search_result_notes",
     type: "51",
   });
-  const sortCode = XHS_SEARCH_SORTS[sort] || XHS_SEARCH_SORTS.general;
+  const requested = sort === "auto" ? "general" : sort;
+  const sortCode = XHS_SEARCH_SORTS[requested] || XHS_SEARCH_SORTS.general;
   if (sortCode && sortCode !== "general") params.set("sort", sortCode);
   return `${XHS_ORIGIN}/search_result?${params.toString()}`;
 }

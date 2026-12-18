@@ -362,30 +362,38 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     scrolled = true;
   }
   if (!riskSignal && action === "select-sort") {
+    const generalAliases = ["general", "综合", "综合排序", "综合推荐"];
+    const hotAliases = ["hot", "popularity_descending", "最热", "最多点赞", "最热门"];
+    const latestAliases = ["latest", "time_descending", "最新", "最新发布"];
     const groups = {
-      general: ["general", "综合"],
-      hot: ["hot", "popularity_descending", "最热"],
-      latest: ["latest", "time_descending", "最新"],
-      popularity_descending: ["popularity_descending", "hot", "最热"],
-      time_descending: ["time_descending", "latest", "最新"],
+      auto: generalAliases,
+      general: generalAliases,
+      hot: hotAliases,
+      latest: latestAliases,
+      popularity_descending: hotAliases,
+      time_descending: latestAliases,
     };
     const aliases = groups[sort] || [String(sort || "")];
     const wanted = new Set(aliases.filter(Boolean));
+    const compact = (value) => String(value || "").replace(/\s+/g, "");
+    const isFilterTrigger = (el) => compact(textOf(el)) === "筛选" || compact(el.getAttribute?.("aria-label")) === "筛选";
+    const matchesWanted = (el) => {
+      const data = el.getAttribute("data-sort") || "";
+      const label = compact(textOf(el));
+      return (data && wanted.has(data)) || wanted.has(label);
+    };
     const nodes = [...document.querySelectorAll("[data-sort], .filter button, .filter a, .filter li, .filter span, .filters button, .filters li, .sort-bar button, .sort-bar li, button, [role='tab']")];
     const inFilter = nodes.filter(el => el.closest(".filter, .filters, .sort-bar, .search-filter, [class*='filter'], [class*='sort']"));
-    const pool = inFilter.length ? inFilter : nodes.filter(el => el.matches?.("[data-sort], button, [role='tab']"));
-    const target = pool.find(el => {
-      if (!isVisible(el)) return false;
-      const data = el.getAttribute("data-sort") || "";
-      const label = textOf(el).replace(/\s+/g, "");
-      return (data && wanted.has(data)) || wanted.has(label);
-    });
+    const visibleWanted = (el) => isVisible(el) && !isFilterTrigger(el) && matchesWanted(el);
+    const visiblePills = nodes.filter(el => el.matches?.("[data-sort], button, [role='tab']"));
+    const target = inFilter.find(visibleWanted) || visiblePills.find(visibleWanted);
     if (target) {
       target.click();
       sortSelected = true;
       sortLabel = textOf(target) || target.getAttribute("data-sort") || "";
     } else {
-      warnings.push(`未找到排序控件「${aliases[aliases.length - 1] || sort}」`);
+      const hint = aliases.find(item => /[\u4e00-\u9fff]/u.test(item)) || aliases[aliases.length - 1] || sort;
+      warnings.push(`未找到排序控件「${hint}」`);
     }
   }
   if (!riskSignal && action === "submit-search") {

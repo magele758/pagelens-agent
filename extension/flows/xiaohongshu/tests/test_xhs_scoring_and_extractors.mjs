@@ -18,6 +18,13 @@ import {
   readXhsNoteDetailAndComments,
   readXhsSearchAndTopics,
 } from "../page-extractors.js";
+import {
+  XHS_SEARCH_SORT_OPTIONS,
+  XHS_SEARCH_SORT_ROTATION,
+  XHS_SEARCH_SORTS,
+  buildSearchUrl,
+  isValidXhsSort,
+} from "../routes.js";
 
 const ORIGIN = "https://www.xiaohongshu.com";
 
@@ -541,6 +548,95 @@ test("readXhsSearchAndTopics keeps xsec tokens and can scroll or switch sort", (
     assert.equal(sorted.sortLabel, "热度");
   } finally {
     dataSort.close();
+  }
+});
+
+test("XHS search sort accepts auto without emitting sort=auto", () => {
+  assert.deepEqual(Object.keys(XHS_SEARCH_SORTS), ["general", "hot", "latest"]);
+  assert.deepEqual(XHS_SEARCH_SORTS, {
+    general: "general",
+    hot: "popularity_descending",
+    latest: "time_descending",
+  });
+  assert.deepEqual(XHS_SEARCH_SORT_OPTIONS, {
+    auto: "auto",
+    general: "general",
+    hot: "popularity_descending",
+    latest: "time_descending",
+  });
+  assert.deepEqual([...XHS_SEARCH_SORT_ROTATION], ["general", "latest", "hot"]);
+  assert.equal(Object.isFrozen(XHS_SEARCH_SORT_ROTATION), true);
+  assert.throws(() => XHS_SEARCH_SORT_ROTATION.push("new"));
+  for (const value of ["auto", "general", "hot", "latest"]) assert.equal(isValidXhsSort(value), true);
+  for (const value of ["", "AUTO", "popularity_descending", "time_descending", null, undefined]) {
+    assert.equal(isValidXhsSort(value), false);
+  }
+  const autoUrl = buildSearchUrl("防晒", { sort: "auto" });
+  assert.equal(autoUrl, buildSearchUrl("防晒"));
+  assert.equal(autoUrl, buildSearchUrl("防晒", { sort: "general" }));
+  assert.equal(new URL(autoUrl).searchParams.has("sort"), false);
+  assert.equal(new URL(buildSearchUrl("防晒", { sort: "hot" })).searchParams.get("sort"), "popularity_descending");
+  assert.equal(new URL(buildSearchUrl("防晒", { sort: "latest" })).searchParams.get("sort"), "time_descending");
+});
+
+test("readXhsSearchAndTopics select-sort matches Xiaohongshu web filter labels", () => {
+  const page = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="filter">
+      <button type="button" id="general-sort">综合推荐</button>
+      <button type="button" id="hot-sort">最多点赞</button>
+      <button type="button" id="latest-sort">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    page.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" }).sortLabel, "最新发布");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "time_descending" }).sortLabel, "最新发布");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "hot" }).sortLabel, "最多点赞");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "popularity_descending" }).sortLabel, "最多点赞");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "general" }).sortLabel, "综合推荐");
+    assert.equal(page.run(readXhsSearchAndTopics, { action: "select-sort", sort: "auto" }).sortLabel, "综合推荐");
+    assert.deepEqual(clicks, ["latest-sort", "latest-sort", "hot-sort", "hot-sort", "general-sort", "general-sort"]);
+  } finally {
+    page.close();
+  }
+
+  const hidden = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="search-filter">
+      <button type="button" id="filter-trigger">筛选</button>
+      <div hidden style="display:none">
+        <button type="button" id="hidden-latest">最新</button>
+        <button type="button" id="hidden-hot">最热</button>
+        <button type="button" id="hidden-general">综合</button>
+      </div>
+    </div>
+    <div role="tablist">
+      <button type="button" role="tab" id="visible-latest">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    hidden.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    const sorted = hidden.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortLabel, "最新发布");
+    assert.deepEqual(clicks, ["visible-latest"]);
+  } finally {
+    hidden.close();
+  }
+
+  const missing = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `<button type="button">筛选</button>`);
+  try {
+    const sorted = missing.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, false);
+    assert.equal(sorted.sortLabel, "");
+    assert.ok(sorted.warnings.some(item => item.includes("未找到排序控件")));
+  } finally {
+    missing.close();
   }
 });
 
