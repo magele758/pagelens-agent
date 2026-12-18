@@ -711,6 +711,7 @@ export async function uploadTrafficWindows({ header, traffic1d, traffic7d, uploa
 export async function enrichTemuShopOperations({
   api = globalThis.chrome,
   windowId,
+  inventoryTab,
   shopName,
   sellerUrl,
   orderRegion: explicitOrderRegion,
@@ -743,7 +744,13 @@ export async function enrichTemuShopOperations({
   let tab;
   try {
     signal?.throwIfAborted();
-    tab = await api.tabs.create({
+    if (inventoryTab) {
+      const live = await api.tabs.get(inventoryTab.id);
+      const url = new URL(live.pendingUrl || live.url);
+      if (live.windowId !== windowId || url.origin !== origin || url.pathname !== '/goods/list')
+        return { error: '商品列表页已切换，未同步经营数据' };
+    }
+    tab = inventoryTab || await api.tabs.create({
       url: effectiveOrderOrigin + '/',
       active: true,
       ...(Number.isInteger(windowId) && { windowId }),
@@ -972,6 +979,16 @@ export async function enrichTemuShopOperations({
       error: String(err?.message || err || 'ops-enrichment-failed').slice(0, 160),
     };
   } finally {
-    if (tab?.id != null) await api.tabs.remove(tab.id).catch(() => {});
+    if (inventoryTab && tab) {
+      // The seller lease handles /goods/list. Only close our own follow-up pages here.
+      const live = await api.tabs.get(tab.id).catch(() => null);
+      if (live && live.windowId === windowId) {
+        const url = new URL(live.pendingUrl || live.url);
+        if ([origin, effectiveOrderOrigin].includes(url.origin) &&
+            ['/', '/main', '/home', '/portal', '/portal/', '/activity/marketing-activity/log',
+              '/mmsos/order-list.html', '/mmsos/orders.html', '/main/flux-analysis'].includes(url.pathname))
+          await api.tabs.remove(tab.id).catch(() => {});
+      }
+    } else if (tab?.id != null) await api.tabs.remove(tab.id).catch(() => {});
   }
 }

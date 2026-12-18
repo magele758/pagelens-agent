@@ -127,7 +127,8 @@ test('login waits at the official prompt and rejects edits to the verified selle
   const prompting = new Promise(resolve => { whenPrompt = resolve; });
   const tab = { id: 123, windowId: 1 };
   const manager = createTemuLoginAccounts(api, {
-    session: async () => {
+    session: async (_, options) => {
+      if (seller && options.previousTabId === tab.id) assert.equal(options.previousOwned, true);
       if (seller) return seller;
       throw Object.assign(Error(), { code: 'login-required' });
     },
@@ -266,10 +267,13 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const tab = { id: 42, windowId: 7 };
   const names = ['One', 'Two', 'Three'];
   let current = '', clicks = 0;
+  const steps = [];
   const manager = createTemuLoginAccounts(api, {
     session: async () => {
       if (!current) throw Object.assign(Error(), { code: 'login-required' });
-      return { tab, name: current };
+      const name = current;
+      steps.push('read:' + name);
+      return { tab, name, release: async () => steps.push('release:' + name) };
     },
     recover: async (_, options) => {
       options.onCredentialLogin();
@@ -318,6 +322,7 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const input = { id, platformId, fromShopName: 'One', shopName: 'Two' };
   assert.throws(() => platformAccountRequest({ ...input, action: 'switch-shop', url: 'bad' }));
   const switched = await call('switch-shop', platformAccountRequest({ ...input, action: 'switch-shop' }).payload);
+  assert.deepEqual(steps.slice(-4), ['read:One', 'read:Two', 'release:Two', 'release:One']);
   assert.equal(switched.current.accountId, id);
   assert.equal(switched.current.shopName, 'Two');
   assert.equal(switched.current.managementType, 'semi');
@@ -528,4 +533,33 @@ test('explicitly confirming deletion of the pending account stops only its login
   const value = await call(request.action, request.payload);
   assert.equal(manager.isSwitching(), false);
   assert.equal(value.accounts.length, 0);
+});
+
+test('direct inventory request only admits an exact shop, session and sync mode', () => {
+  const request = { action: 'temu-inventory', sessionId: 'chat-123', shopName: 'Sample shop', cacheMode: 'full' };
+  assert.deepEqual(platformAccountRequest(request).payload, { ...request, action: 'launch-temu-inventory' });
+  for (const changes of [{ deviceId: 'another' }, { shopName: '' }, { cacheMode: 'bad' }, { sessionId: ' ' }])
+    assert.throws(() => platformAccountRequest({ ...request, ...changes }), { code: 'platform-account-invalid' });
+});
+
+test('interactive login only returns ownership to the lease for assistant-created source tabs', async () => {
+  for (const owned of [true, false]) {
+    const tab = { id: 123, windowId: 10 };
+    const api = { ...apiFor(), tabs: { get: async () => tab } };
+    const removed = [];
+    const manager = createTemuLoginAccounts(api, {
+      session: async (_, options) => {
+        if (!options.previousTabId) throw Object.assign(Error(), { code: 'hosted-login', login: { tabId: tab.id, owned } });
+        return { name: 'Shop A', tab, release: async () => { if (options.previousOwned) removed.push(tab.id); } };
+      },
+      recoverFromSource: async source => source,
+      readSite: async () => '英国站',
+    });
+    const call = (action, payload = {}) => manager.managePlatformAccounts(action, payload, config);
+    const [{ id }] = (await call('save', credential)).accounts;
+    await call('login', { platformId, id });
+    while (manager.isSwitching()) await new Promise(setImmediate);
+    assert.equal((await call('list')).current.shopName, 'Shop A');
+    assert.deepEqual(removed, owned ? [tab.id] : []);
+  }
 });

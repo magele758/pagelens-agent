@@ -105,7 +105,7 @@ export function inspectHostedSellerPage(platform, { identityOnly = false, prefer
 
 export async function hostedSession(platform, { shopId = defaultHostedShopId, region, windowId, signal,
   create = true, timeout, chromeApi = chrome, previousTabId, previousOwned = false, keep = false,
-  preferredTabId, accountOnly = false, fresh = false, keepLoginTab = true, waitForSellerRedirect = false } = {}) {
+  preferredTabId, accountOnly = false, fresh = false, keepLoginTab = true, closeAfterSignOut = false, waitForSellerRedirect = false } = {}) {
   const target = new URL(hostedListUrl(platform, shopId, region || "global"));
   const anyTemuRegion = platform === "temu" && !region;
   const identity = platform === "temu" && accountOnly;
@@ -152,7 +152,7 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
     const live = await tabs.get(tab.id).catch(() => null);
     const url = live?.pendingUrl || live?.url;
     if (live && live.windowId === tab.windowId &&
-        (matches(url) || !keepLoginTab && isHostedLoginUrl(url, platform))) await tabs.remove(tab.id).catch(() => {});
+        (matches(url) || (!keepLoginTab || closeAfterSignOut && leased) && isHostedLoginUrl(url, platform))) await tabs.remove(tab.id).catch(() => {});
   };
   try {
     do {

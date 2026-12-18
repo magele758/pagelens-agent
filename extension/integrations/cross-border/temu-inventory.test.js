@@ -13,7 +13,8 @@ function fixture(results, saved = null) {
   const options = [];
   return { options, deps: {
     api: { permissions: { contains: async () => true }, tabs: { create: async () => ({ id: 21 }), remove: async () => {} } },
-    session: async () => ({ name: account, tab: { windowId: 20 } }),
+    session: async (_, { chromeApi }) => ({ name: account, tab: { id: 21, windowId: 20 },
+      release: () => chromeApi.tabs.remove(21) }),
     scan: async request => { options.push(request); return results.shift(); },
     loadInventory: async (name, storage, { scope }) => {
       assert.equal(name, account);
@@ -190,7 +191,7 @@ test('stop after the first inventory page closes owned browser work and skips ca
   const controller = new AbortController();
   const stopped = Error('stopped');
   const released = [];
-  deps.session = async () => ({ name: account, tab: { windowId: 20 }, release: async () => released.push('seller') });
+  deps.session = async () => ({ name: account, tab: { id: 21, windowId: 20 }, release: async () => released.push('seller') });
   deps.api.tabs.remove = async id => { released.push(id); };
   deps.loadInventory = () => assert.fail('A stopped read returned a cached receipt');
   deps.scan = async ({ signal, onProgress }) => {
@@ -205,7 +206,7 @@ test('stop after the first inventory page closes owned browser work and skips ca
     },
     uploadInventory: () => assert.fail('A stopped read tried to stage an inventory snapshot'),
   }, deps), stopped);
-  assert.deepEqual(released, [21, 'seller']);
+  assert.deepEqual(released, ['seller']);
 });
 
 test('heap recycling tolerates transient spikes and caps sustained pressure and small heaps', async () => {
@@ -245,4 +246,21 @@ test('publishes a verified empty active snapshot without sending a page', async 
   assert.equal(receipt.status, 'completed');
   assert.equal(receipt.message, '当前店铺没有在售商品。');
   assert.equal(receipt.data.catalogSnapshotId, 'empty-snapshot');
+});
+
+test('single-worker sync uses the same fresh verified list tab even on retry with legacy windows settings', async () => {
+  const { deps, options } = fixture([incomplete, snapshot]);
+  const events = [];
+  deps.api.tabs.create = async () => assert.fail('unexpected extra tab');
+  deps.api.windows = { create: async () => assert.fail('unexpected window') };
+  deps.session = async (_, config) => {
+    assert.equal(config.fresh, true);
+    assert.equal(config.region, 'global');
+    events.push('verify');
+    return { name: account, tab: { id: 56, windowId: 1 }, release: async () => events.push('release') };
+  };
+  const result = await executeTemuInventory({ ...params, inventoryPageSize: 'auto', inventoryWorkerMode: 'windows' }, {}, deps);
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(options.map(o => [o.tabId, o.workerMode, o.reuseCurrent]), [[56, 'tabs', true], [56, 'tabs', false]]);
+  assert.deepEqual(events, ['verify', 'release']);
 });

@@ -295,6 +295,7 @@ export async function loginTemuFromSource(source, credential, {
   const deadline = Date.now() + 5 * 60_000;
   let opened = false;
   let popupReady = false;
+  let loginPopup;
   let openDeadline = 0;
   let returnedAt = 0;
   let movedFromHome = false;
@@ -344,6 +345,13 @@ export async function loginTemuFromSource(source, credential, {
           if (view?.status === 'ready' && !live?.pendingUrl && live?.url === original.url) {
             await focus(live);
             if (submittedSavedCredentials) onCredentialLogin?.();
+            // Temu normally closes its own popup. Never close a redirected or detached user tab.
+            if (loginPopup) {
+              const remaining = await get(loginPopup.id);
+              if (isSourcePopup(remaining) && remaining.windowId === loginPopup.windowId &&
+                  remaining.url === loginPopup.url && remaining.openerTabId === source.id)
+                await api.tabs.remove(remaining.id).catch(() => {});
+            }
             return live;
           }
         } else if (route === authPath && !opened) {
@@ -386,6 +394,7 @@ export async function loginTemuFromSource(source, credential, {
       }
       returnedAt = 0;
       if (!popupReady) {
+        loginPopup = popup;
         await focus(popup);
         popupReady = true;
         formDeadline = Date.now() + 20_000;

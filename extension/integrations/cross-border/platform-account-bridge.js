@@ -35,6 +35,7 @@ const failures = {
   'platform-account-signout': '暂时无法核实 Temu 已退出，请查看当前浏览器里的 Temu 页面。',
   'platform-account-seller-permission': '请允许 PageLens 访问 Temu 卖家中心。',
   'platform-account-workbook-sources': '工作簿来源操作未完成，请核对工作台登录和店铺设置后重试。',
+  'platform-account-temu-inventory': '未能启动单标签商品同步，请核对跨境助手服务版本及当前店铺。',
   'platform-account-temu-operations-probe': '暂时无法读取本次经营流程的 Temu 店铺，请核对当前对话和浏览器连接。',
   'platform-account-shop-pricing': '本批 Temu 商品操作未受理，请核对店铺、工作簿和原任务。',
   'platform-account-pricing-shop-unverified': '未能核实当前 Temu 店铺信息，请确认卖家中心已登录。',
@@ -275,6 +276,13 @@ function workbookSourcePayload(input) {
   return payload;
 }
 
+function inventoryPayload(input) {
+  exactFields(input, ['action', 'sessionId', 'shopName', 'cacheMode']);
+  if (!['auto', 'full'].includes(input.cacheMode)) throw platformAccountError('platform-account-invalid');
+  return { action: 'launch-temu-inventory', sessionId: sessionField(input, 192),
+    shopName: field(input, 'shopName', 120, true), cacheMode: input.cacheMode };
+}
+
 function operationsProbePayload(input) {
   exactFields(input, ['action', 'sessionId']);
   return { action: 'launch-temu-operations-probe', sessionId: sessionField(input, 192) };
@@ -364,6 +372,7 @@ export function isAllowedShopPricingFrame(body) {
   if (typeof body !== 'string' || body.length > 4096 || !/^[A-Za-z0-9_-]{43}\n/u.test(body)) return false;
   try {
     const input = JSON.parse(body.slice(44));
+    if (input?.action === 'launch-temu-inventory') return Boolean(inventoryPayload(input));
     if (input?.action === 'launch-temu-operations-probe') return Boolean(operationsProbePayload(input));
     if (podPricingActions.includes(input?.action)) return Boolean(podPricingPayload(input, input.action, false));
     if (pricingProfileFields.has(input?.action)) return Boolean(pricingProfilePayload(input, input.action, false));
@@ -434,6 +443,8 @@ export function platformAccountRequest(input) {
       return { action, payload: localInventoryPayload(input) };
     case 'workbook-sources':
       return { action, payload: workbookSourcePayload(input) };
+    case 'temu-inventory':
+      return { action, payload: inventoryPayload(input) };
     case 'temu-operations-probe':
       return { action, payload: operationsProbePayload(input) };
     case 'shop-pricing':
