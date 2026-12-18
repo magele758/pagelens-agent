@@ -458,10 +458,18 @@ function isGeneralPollFailure(result, previous) {
   return nextSuccess <= previousSuccess;
 }
 
+function isRelayReadyForTasks(snapshot) {
+  return snapshot?.connected === true
+    && snapshot?.enabled !== false
+    && snapshot?.state === "connected"
+    && snapshot?.mode !== "waiting";
+}
+
 function pollerBlocksQuickConnect(poller) {
   if (!poller || typeof poller !== "object") return false;
   if (isPollAuthFailure(poller) || isPollRevoked(poller)) return true;
-  return String(poller.state || "") === "error";
+  const state = String(poller.state || "");
+  return state === "error" || state === "backoff";
 }
 
 function pollHasSettledSuccess(result, poller) {
@@ -1117,11 +1125,30 @@ export function bindFlowReleasePanel(root, {
     }
   }
 
+  function clearStaleQuickConnectRelayStatus() {
+    if (quickConnectInFlight || quickStatusLocked || quickConnectViaRelay) return;
+    if (status?.textContent !== QUICK_CONNECT_RELAY) return;
+    const quickText = String(quickStatus?.textContent || "");
+    const replacement = quickText && quickText !== QUICK_CONNECT_RELAY ? quickText : QUICK_CONNECT_IDLE;
+    setStatus(replacement, quickStatus?.dataset.tone || "");
+  }
+
+  function dropQuickConnectRelayIfUnready(snapshot) {
+    const relayReady = Boolean(snapshot && isRelayReadyForTasks(snapshot));
+    if (!relayReady) quickConnectViaRelay = false;
+    if (quickConnectInFlight) return;
+    applyQuickConnectChrome(lastConfig);
+    if (!relayReady) clearStaleQuickConnectRelayStatus();
+  }
+
   function renderRelayStatus(rawSnapshot, { seq = null } = {}) {
     if (seq !== null && seq !== relayStatusSeq) return;
     const snapshot = sanitizeRelaySnapshot(rawSnapshot);
     if (!snapshot) {
-      if (lastRelaySnapshot) return;
+      if (lastRelaySnapshot) {
+        dropQuickConnectRelayIfUnready(null);
+        return;
+      }
       applyRelayBadgeTone("disabled");
       text(relayStateBadge, "未启用");
       text(relayMetaLine, "当前角色：直连模式 · 上行模式：直连 · 已聚合浏览器：0");
@@ -1134,7 +1161,7 @@ export function bindFlowReleasePanel(root, {
       if (relayLeaderPanel) relayLeaderPanel.hidden = true;
       if (relayFollowerPanel) relayFollowerPanel.hidden = false;
       syncRelayChrome(null);
-      if (!quickConnectInFlight) applyQuickConnectChrome(lastConfig);
+      dropQuickConnectRelayIfUnready(null);
       return;
     }
     if (lastRelaySnapshot?.state === "revoked" && snapshot.state !== "revoked" && activeRevokedState(lastConfig)) {
@@ -1176,7 +1203,7 @@ export function bindFlowReleasePanel(root, {
     }
     if (relayFollowerPanel) relayFollowerPanel.hidden = snapshot.connected === true;
     syncRelayChrome(snapshot);
-    if (!quickConnectInFlight) applyQuickConnectChrome(lastConfig);
+    dropQuickConnectRelayIfUnready(snapshot);
   }
 
   async function sendRelayMessage(message) {
@@ -1772,7 +1799,7 @@ export function bindFlowReleasePanel(root, {
     if (isDeviceRevoked(current)) return false;
     if (pollerBlocksQuickConnect(lastPollerStatus)) return false;
     if (current.taskPollingEnabled === true) return true;
-    return lastRelaySnapshot?.connected === true && lastRelaySnapshot?.enabled !== false;
+    return isRelayReadyForTasks(lastRelaySnapshot);
   }
 
   function deviceNeedsRecovery(current = lastConfig) {
@@ -1847,6 +1874,8 @@ export function bindFlowReleasePanel(root, {
 
   function applyQuickConnectChrome(current = lastConfig) {
     if (!quickConnectInFlight) reconcilePollerQuickConnect(lastPollerStatus);
+    const relayHealthy = isRelayReadyForTasks(lastRelaySnapshot);
+    if (!relayHealthy) quickConnectViaRelay = false;
     if (quickStatusLocked || quickConnectInFlight) {
       if (quickConnect) {
         if (quickConnectAwaitingConfirmation) quickConnect.dataset.connected = "false";
@@ -1856,9 +1885,10 @@ export function bindFlowReleasePanel(root, {
       return;
     }
     const relayReady = quickConnectViaRelay
+      && relayHealthy
       && !isPollAuthFailure(lastPollerStatus)
       && !isPollRevoked(lastPollerStatus)
-      && !pollerBlocksQuickConnect(lastPollerStatus);
+      && String(lastPollerStatus?.state || "") !== "error";
     const connected = relayReady || isDirectPollingReady(current);
     if (quickConnect) {
       if (connected) quickConnect.dataset.connected = "true";
@@ -1937,10 +1967,11 @@ export function bindFlowReleasePanel(root, {
   function relayConfirmsQuickConnect(pollResult) {
     if (isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus)) return false;
     if (isPollRevoked(pollResult) || isPollRevoked(lastPollerStatus)) return false;
+    if (lastRelaySnapshot && !isRelayReadyForTasks(lastRelaySnapshot)) return false;
     return pollResult?.mode === "relay"
       || pollResult?.reason === "relay_connected"
       || lastPollerStatus?.mode === "relay"
-      || lastRelaySnapshot?.connected === true;
+      || isRelayReadyForTasks(lastRelaySnapshot);
   }
 
   function presentQuickConnectRelay() {
@@ -2177,7 +2208,7 @@ export function bindFlowReleasePanel(root, {
         if (pollingInput) pollingInput.checked = true;
       }
       const relaySnapshot = await retireBrokenLocalRelay();
-      const relayHealthy = relaySnapshot?.connected === true;
+      const relayHealthy = isRelayReadyForTasks(relaySnapshot);
       const priorPoller = lastPollerStatus;
       const pollResult = normalizePollResult(await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true }));
       rememberPollResult(pollResult, { relayHealthy, prior: priorPoller });
@@ -2428,6 +2459,9 @@ export function bindFlowReleasePanel(root, {
         await showStatus({ keepStatus: true });
         return;
       }
+      quickConnectViaRelay = false;
+      quickConnectAwaitingConfirmation = false;
+      quickStatusLocked = false;
       if (result.status) renderConnection(result.status);
       await refreshAfterChange();
     } catch (error) {
