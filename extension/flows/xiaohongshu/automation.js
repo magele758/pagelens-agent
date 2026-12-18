@@ -7,8 +7,9 @@ import {
   parseCategoryTags,
   uploadXhsLeadsToCrm,
 } from "./crm-upload.js";
+import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
-import { isXiaohongshuUrl, XHS_SEARCH_SORTS } from "./routes.js";
+import { isValidXhsSort, isXiaohongshuUrl } from "./routes.js";
 import { loadMarketingGoal, runXhsLeadDiscovery, XHS_PACING_PROFILES } from "./runtime.js";
 import { parseKeywordList } from "./scoring.js";
 import { emitXhsRunReport } from "./telemetry.js";
@@ -58,7 +59,9 @@ export function normalizeXhsCollectJob(job = {}) {
     autoTagKeywords: optionalBoolean(source.autoTagKeywords),
     autoUploadCrm: optionalBoolean(source.autoUploadCrm),
     crmBaseUrl: normalizeCrmBaseUrl(source.crmBaseUrl),
-    sort: typeof source.sort === "string" && Object.hasOwn(XHS_SEARCH_SORTS, source.sort) ? source.sort : "general",
+    sort: isValidXhsSort(source.sort) ? source.sort : "general",
+    dedup: optionalBoolean(source.dedup) ?? true,
+    excludeNoteIds: normalizeExcludeNoteIds(source.excludeNoteIds),
     pacing: typeof source.pacing === "string" && Object.hasOwn(XHS_PACING_PROFILES, source.pacing)
       ? source.pacing : "standard",
     useModel: optionalBoolean(source.useModel) ?? true,
@@ -97,6 +100,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     discoverLeads = runXhsLeadDiscovery,
     uploadToCrm = uploadXhsLeadsToCrm,
     getFlowReleaseStatus = null,
+    flowReleaseStatus: providedFlowReleaseStatus = null,
     prepareRemoteFlow = null,
     reportRemoteEvent = null,
     requestCrmPermission = hasCrmHostPermission,
@@ -152,7 +156,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
       deps.settings ?? loadSettings(),
       request.marketingGoal ?? loadGoal(storage),
       needsCrmPrefs ? loadCrmPrefs(storage) : null,
-      getFlowReleaseStatus ? getFlowReleaseStatus() : null,
+      getFlowReleaseStatus ? getFlowReleaseStatus() : Promise.resolve(providedFlowReleaseStatus ?? null),
       getTab(request.tabId),
     ]);
     const prefs = normalizeXhsCrmPrefs(savedPrefs);
@@ -162,6 +166,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     signal?.throwIfAborted();
     const result = await discoverLeads({
       tab, keywords: request.keywords, sort: request.sort, marketingGoal, pacing: request.pacing,
+      dedup: request.dedup, excludeNoteIds: request.excludeNoteIds,
       useModel: request.useModel, criteria, categoryTags, autoTagKeywords, autoUploadCrm,
       crm: {
         baseUrl: request.crmBaseUrl, flowReleaseStatus, settings, fetchImpl,
@@ -183,7 +188,10 @@ export async function runXhsCollectAutomation(job, deps = {}) {
       autoUploadCrm,
       scannedNotes: result.scannedNotes ?? 0,
       qualifiedNotes: result.qualifiedNotes ?? 0,
-      summary: result.summary || {},
+      summary: {
+        ...(result.summary || {}),
+        skippedPreviouslyCollected: result.summary?.skippedPreviouslyCollected ?? 0,
+      },
       ...(result.aiAnalysis?.status ? { aiStatus: result.aiAnalysis.status } : {}),
       ...(result.aiAnalysis && typeof result.aiAnalysis === "object" && !Array.isArray(result.aiAnalysis) ? {
         aiErrorCode: result.aiAnalysis.errorCode || null,

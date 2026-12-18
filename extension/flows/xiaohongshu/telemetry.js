@@ -124,6 +124,8 @@ export function buildXhsRunReportEvent({
       useModel: Boolean(useModel),
       scannedNotes: count(result?.scannedNotes),
       qualifiedNotes: count(result?.qualifiedNotes),
+      skippedPreviouslyCollected: count(result?.summary?.skippedPreviouslyCollected),
+      backendDedupSynced: result?.summary?.backendDedupSynced === true,
       leadsCount: Array.isArray(result?.leads) ? result.leads.length : count(result?.summary?.totalLeads),
       warningCount: arrayCount(result?.warnings),
       riskSignal: RISK_KINDS.has(riskKind) ? riskKind : null,
