@@ -24,6 +24,16 @@ const keyword = "海外仓怎么选";
 const optedIn = { marketingGoal, keywords: [keyword], useModel: true, autoUploadCrm: true, autoUploadTier: "high" };
 const opts = storage => ({ flowReleaseStatus: status, storage, confirmCrmWrite: async () => true });
 const modelProxyPath = "/api/model-proxy/v1/chat/completions";
+const collectedNotesRecordPath = "/api/crm/xhs/collected-notes/record";
+
+function mockLedgerResponse(url) {
+  if (url.endsWith("/api/identity")) return Response.json(status.identity);
+  if (url.endsWith("/api/crm/xhs/collected-notes/query")) {
+    return Response.json({ ok: true, data: { notes: [] } });
+  }
+  if (url.endsWith(collectedNotesRecordPath)) return Response.json({ ok: true });
+  return null;
+}
 
 const REQUEST_TIMEOUT_THRESHOLD_MS = 20_000;
 
@@ -762,23 +772,24 @@ test("Bot consent never carries across account, site, device, industry or slot a
   }), { code: "xhs_target_required" });
 });
 
-test("direct Bot uses its scoped goal and model, persists the keyword and sends only qualifying profiles to the verified CRM", async t => {
+test("direct Bot uses its scoped goal and model and rechecks permission for CRM note and lead writes", async t => {
   const timers = installBotHarness(t);
   const storage = new Map();
   await saveXhsBotSettings(status, { ...optedIn, keywords: [] }, storage);
-  const note = { noteId: "note001", title: "海外仓怎么选", likes: 400, comments: 8, commentsKnown: true,
+  let note = { noteId: "note001", title: "海外仓怎么选", likes: 400, comments: 8, commentsKnown: true,
     url: "https://www.xiaohongshu.com/explore/note001", authorId: "author001", authorName: "广告" };
   const uploads = [];
+  const noteWrites = [];
   const models = [];
   const calls = [];
   let tab;
   let authorized = true;
-  let approved = 0;
+  let authorizationChecks = 0;
   const simulate = async () => runXhsRemoteTask({
     maxNotes: 1, minComments: 3, maxScrollRounds: 0, autoUploadTier: "high_medium",
     gatewayBaseUrl: "https://other.example", crmBaseUrl: "https://other.example", modelRef: "other::other-model",
   }, {
-    ...opts(storage), confirmCrmWrite: async () => { ++approved; return authorized; },
+    ...opts(storage), confirmCrmWrite: async () => { authorizationChecks += 1; return authorized; },
     tabs: {
       async create(options) { tab = { ...options, id: 22, status: "complete" }; return tab; },
       async get() { return tab; }, async remove() {},
@@ -793,7 +804,11 @@ test("direct Bot uses its scoped goal and model, persists the keyword and sends 
     } },
     async fetchImpl(url, init) {
       calls.push([url, init.headers["x-industry-code"]]);
-      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      if (url.endsWith(collectedNotesRecordPath)) {
+        noteWrites.push({ method: init.method, noteIds: JSON.parse(init.body).notes.map(record => record.noteId) });
+      }
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
       const body = JSON.parse(init.body);
       if (url.endsWith("/api/crm/leads/import")) {
         uploads.push(body);
@@ -815,7 +830,8 @@ test("direct Bot uses its scoped goal and model, persists the keyword and sends 
   assert.equal(result.aiWarning, null);
   assert.equal(result.keywordSource, "suggested");
   assert.equal(result.crmUpload?.created, 1, JSON.stringify(result));
-  assert.equal(approved, 1);
+  assert.equal(authorizationChecks, 2);
+  assert.deepEqual(noteWrites, [{ method: "POST", noteIds: [note.noteId] }]);
   assert.equal(uploads.length, 1);
   assert.deepEqual(uploads[0].leads.map(lead => lead.userId), ["buyer1"]);
   assert.equal(uploads[0].marketingGoal, marketingGoal);
@@ -823,13 +839,19 @@ test("direct Bot uses its scoped goal and model, persists the keyword and sends 
   assert.ok(models.every(content => content.includes(marketingGoal)));
   assert.ok(calls.every(([url, industry]) => url.startsWith(status.baseUrl + "/api/") && industry === "6"));
   assert.equal(new URL(tab.url).searchParams.get("keyword"), keyword);
-  assert.deepEqual((await loadLastXhsReport(storage)).keywords, [keyword]);
-  assert.equal((await loadLastXhsReport(storage)).marketingGoal, marketingGoal);
+  const savedReport = await loadLastXhsReport(storage);
+  assert.deepEqual(savedReport.keywords, [keyword]);
+  assert.equal(savedReport.marketingGoal, marketingGoal);
+  assert.equal(savedReport.summary.backendDedupSource, "collected_notes");
   assert.doesNotMatch(JSON.stringify(result), /海外仓|buyer1|卖家|crm1/);
   assert.equal(timers.activeRequestTimeouts().length, 0);
   authorized = false;
+  note = { ...note, noteId: "note002", url: "https://www.xiaohongshu.com/explore/note002" };
   const denied = await simulate();
+  assert.equal(denied.detailedNotes, 1);
   assert.equal(denied.crmUpload.code, "identity_mismatch");
+  assert.equal(authorizationChecks, 4);
+  assert.equal(noteWrites.length, 1);
   assert.equal(uploads.length, 1);
   assert.equal(timers.activeRequestTimeouts().length, 0);
 });
@@ -909,7 +931,8 @@ test("Bot E2E regression batches 3 notes / 23 leads across multiple model calls 
       },
     },
     async fetchImpl(url, init) {
-      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
       const body = JSON.parse(init.body);
       if (url.endsWith("/api/crm/leads/import")) {
         uploads.push(body);
@@ -1063,7 +1086,8 @@ test("degraded diagnostics on model_timeout report closed code/warning, skip CRM
       },
     },
     async fetchImpl(url, init) {
-      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
       if (url.endsWith("/api/crm/leads/import")) {
         crmImports.push(JSON.parse(init.body));
         throw new Error("CRM import must not be called when AI analysis degrades");
@@ -1154,7 +1178,8 @@ test("degraded diagnostics on model_truncated report closed code/warning, skip C
       },
     },
     async fetchImpl(url, init) {
-      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
       if (url.endsWith("/api/crm/leads/import")) {
         crmImports.push(JSON.parse(init.body));
         throw new Error("CRM import must not be called when AI analysis degrades");
@@ -1252,7 +1277,8 @@ test("degraded diagnostics sanitize injected non-enum model_* error codes carryi
           },
         },
         async fetchImpl(url, init) {
-          if (url.endsWith("/api/identity")) return Response.json(status.identity);
+          const ledgerResponse = mockLedgerResponse(url);
+          if (ledgerResponse) return ledgerResponse;
           if (url.endsWith("/api/crm/leads/import")) {
             crmImports.push(JSON.parse(init.body));
             throw new Error("CRM import must not be called when AI analysis degrades");
@@ -1350,7 +1376,8 @@ test("partial model_timeout runs strict AI-only CRM upload for analyzed half and
       },
     },
     async fetchImpl(url, init) {
-      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
       const body = JSON.parse(init.body);
       if (url.endsWith("/api/crm/leads/import")) {
         crmImports.push(body);
@@ -1544,7 +1571,8 @@ test("partial model_timeout with >200 AI-qualified leads preserves partial timeo
       },
     },
     async fetchImpl(url, init) {
-      if (url.endsWith("/api/identity")) return Response.json(status.identity);
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
       const body = JSON.parse(init.body);
       if (url.endsWith("/api/crm/leads/import")) {
         crmImports.push(body);
@@ -1830,7 +1858,10 @@ test("transitional blank tabs are allowed on update and rejected by executeScrip
           phase = "transitional";
           return [{ result: { searchSubmitted: false, url: first, urlMatches: false } }];
         }
-        return [{ result: { notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true, searchSubmitted: true } }];
+        return [{ result: {
+          notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true,
+          searchSubmitted: true, sortSelected: arg.action === "select-sort",
+        } }];
       },
     },
   });
@@ -1871,7 +1902,10 @@ test("transitional blank tabs are allowed on update and rejected by executeScrip
             phase = "offhost";
             return [{ result: { searchSubmitted: false, url: first } }];
           }
-          return [{ result: { notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true, searchSubmitted: true } }];
+          return [{ result: {
+            notes: [], loggedIn: true, url: tab?.url || first, urlMatches: true,
+            searchSubmitted: true, sortSelected: arg.action === "select-sort",
+          } }];
         },
       },
     }),

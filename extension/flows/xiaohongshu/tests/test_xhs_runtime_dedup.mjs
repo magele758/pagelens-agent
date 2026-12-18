@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { runXhsLeadDiscovery } from "../runtime.js";
 import { loadXhsKeywordRotationState, loadXhsNoteLedger } from "../note-ledger.js";
-import { XHS_ORIGIN, buildSearchUrl } from "../routes.js";
+import { XHS_EXPLORE_URL, XHS_ORIGIN, XHS_SEARCH_SORTS, buildSearchUrl } from "../routes.js";
 
 let passed = 0;
 async function test(name, fn) {
@@ -64,14 +64,18 @@ function createHarness(world = {}) {
     tab: { id: 7, windowId: 1, active: true, status: "complete", url: world.url || "https://example.com/" },
     scripts: [],
     clicks: [],
+    tabUpdates: [],
     navigations: [],
     scrolls: [],
     progress: [],
   };
   const scrollIndex = {};
+  let activeSort = "general";
   const go = (url) => {
     state.tab = { ...state.tab, url, status: "complete", active: true };
     state.navigations.push(url);
+    const sortCode = new URL(url).searchParams.get("sort");
+    activeSort = Object.keys(XHS_SEARCH_SORTS).find(sort => XHS_SEARCH_SORTS[sort] === sortCode) || "general";
     return { ...state.tab };
   };
   const feedOf = (keyword, sort) => {
@@ -81,7 +85,7 @@ function createHarness(world = {}) {
     return { notes: [] };
   };
   const searchView = (arg) => {
-    const sort = arg.sort || "general";
+    const sort = activeSort;
     const keyword = arg.keyword || "";
     const data = feedOf(keyword, sort);
     const key = `${keyword}:${sort}`;
@@ -108,7 +112,12 @@ function createHarness(world = {}) {
   const tabs = {
     async get(id) { return id === state.tab.id ? { ...state.tab } : null; },
     async create({ url }) { return go(url); },
-    async update(_id, { url }) { return go(url); },
+    async update(_id, { url }) {
+      state.tabUpdates.push(url);
+      if (world.ignoreUpdatesTo?.includes(url)) return { ...state.tab };
+      const tab = go(url);
+      return world.loadingUpdatesTo?.includes(url) ? { ...tab, status: "loading" } : tab;
+    },
   };
   const scripting = {
     async executeScript({ func, args }) {
@@ -116,11 +125,13 @@ function createHarness(world = {}) {
       state.scripts.push({ name: func.name, arg });
       if (func.name === "readXhsSearchAndTopics") {
         if (arg.action === "submit-search") {
-          go(buildSearchUrl(arg.keyword || "", { sort: arg.sort || "general" }));
+          go(buildSearchUrl(arg.keyword || "", { sort: world.submitSearchSort || arg.sort || "general" }));
           return [{ result: { ...searchView({ ...arg, action: "read" }), action: "submit-search", searchSubmitted: true, modalOpen: false } }];
         }
         if (arg.action === "select-sort") {
-          return [{ result: { ...searchView(arg), action: "select-sort", sortSelected: true, sortLabel: String(arg.sort || "") } }];
+          const sortSelected = !world.failSortSelections?.includes(arg.sort);
+          if (sortSelected) activeSort = arg.sort || "general";
+          return [{ result: { ...searchView(arg), action: "select-sort", sortSelected, sortLabel: activeSort } }];
         }
         if (arg.action === "click-note") {
           const id = String(arg.noteId || "");
@@ -166,6 +177,10 @@ const CRM = {
   identity: { tenantId: "42", userId: "7", identify: "0" },
   industryCode: "6",
 };
+
+function crmIdentityResponse() {
+  return Response.json({ ok: true, data: CRM.identity });
+}
 
 await test("跨轮去重：0 线索笔记也会记入账本，下一轮跳过并继续下翻", async () => {
   const noteA = "noteA001";
@@ -228,6 +243,49 @@ await test("跨轮去重：0 线索笔记也会记入账本，下一轮跳过并
   assert.ok(progress.every(item => item.stage !== "search" || !String(item.message).includes("自动切换")));
 });
 
+await test("省略 storage 时用 Chrome 本地存储记住 0 线索笔记并轮换排序", async () => {
+  const oldNote = "chromeOld01";
+  const fresh = "chromeNew01";
+  const previousChrome = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+  Object.defineProperty(globalThis, "chrome", { configurable: true, value: { storage: { local: memoryStorage() } } });
+  try {
+    const first = createHarness({ search: { 护肤: { notes: [note(oldNote, "没有线索")] } } });
+    const run1 = await runXhsLeadDiscovery({
+      ...first.opts,
+      keywords: ["护肤"],
+      sort: "auto",
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(first.state.clicks, [oldNote]);
+    assert.deepEqual(run1.leads, []);
+    assert.deepEqual(run1.summary.sortsTried, ["general"]);
+    const ledger = await loadXhsNoteLedger();
+    assert.equal(ledger.entries[oldNote].status, "collected");
+
+    const second = createHarness({
+      search: {
+        护肤: {
+          general: { notes: [note(oldNote, "旧笔记", 900)] },
+          latest: { notes: [note(oldNote, "旧笔记", 900), note(fresh, "新笔记", 800)] },
+        },
+      },
+    });
+    const run2 = await runXhsLeadDiscovery({
+      ...second.opts,
+      keywords: ["护肤"],
+      sort: "auto",
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(second.state.navigations, [buildSearchUrl("护肤", { sort: "latest" })]);
+    assert.deepEqual(second.state.clicks, [fresh]);
+    assert.deepEqual(run2.summary.sortsTried, ["latest"]);
+    assert.equal(run2.summary.skippedPreviouslyCollected, 1);
+  } finally {
+    if (previousChrome) Object.defineProperty(globalThis, "chrome", previousChrome);
+    else delete globalThis.chrome;
+  }
+});
+
 await test("后端 CRM captures 注水后，已采集笔记在点击前被跳过", async () => {
   const seen = "noteCap01";
   const fresh = "noteFr001";
@@ -235,11 +293,11 @@ await test("后端 CRM captures 注水后，已采集笔记在点击前被跳过
   const fetchImpl = async (url, init = {}) => {
     const href = String(url);
     calls.push({ href, method: init.method || "GET" });
+    if (href.endsWith("/api/identity")) return crmIdentityResponse();
     if (href.includes("/collected-notes/query")) return new Response("{}", { status: 404 });
     if (href.includes("/api/crm/captures")) {
       return Response.json({ items: [{ sourceNoteId: seen, capturedAt: new Date().toISOString() }] });
     }
-    if (href.includes("/collected-notes/record")) return Response.json({ ok: true, data: { synced: 1 } });
     return new Response("{}", { status: 404 });
   };
   const { opts, state } = createHarness({
@@ -260,6 +318,96 @@ await test("后端 CRM captures 注水后，已采集笔记在点击前被跳过
   assert.equal(report.summary.backendDedupSource, "crm_captures");
   assert.equal(report.summary.skippedPreviouslyCollected, 1);
   assert.ok(calls.some(call => call.href.includes("/api/crm/captures") && call.method === "GET"));
+});
+
+for (const { name, allowWrite, confirmWrite, confirms, records } of [
+  { name: "只读采集可水合 Tier 2，且不写入后端", allowWrite: false, confirmWrite: true, confirms: 0, records: 0 },
+  { name: "未授权时默认不写入后端", confirms: 0, records: 0 },
+  { name: "已授权但实时确认拒绝时不写入后端", allowWrite: true, confirmWrite: false, confirms: 1, records: 0 },
+  { name: "已授权且实时确认通过后写入后端", allowWrite: true, confirmWrite: true, confirms: 1, records: 1 },
+  { name: "手动采集授权后，无实时确认回调也可写入后端", allowWrite: true, confirms: 0, records: 1 },
+]) {
+  await test(name, async () => {
+    const seen = "noteTier2Old";
+    const fresh = "noteTier2New";
+    const calls = [];
+    let confirmCalls = 0;
+    const fetchImpl = async (url, init = {}) => {
+      const path = new URL(url).pathname;
+      calls.push({ path, method: init.method, body: init.body });
+      if (path === "/api/identity") return crmIdentityResponse();
+      if (path.endsWith("/collected-notes/query")) {
+        return Response.json({ ok: true, data: { notes: [{ noteId: seen, status: "collected", at: Date.now() }] } });
+      }
+      if (path.endsWith("/collected-notes/record")) return Response.json({ ok: true, data: { synced: 1 } });
+      throw new Error(`unexpected ${path}`);
+    };
+    const { opts, state } = createHarness({
+      search: { 护肤: { notes: [note(seen, "旧采集", 900), note(fresh, "新笔记", 800)] } },
+    });
+    const storage = memoryStorage();
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      storage,
+      keywords: ["护肤"],
+      fetchImpl,
+      flowReleaseStatus: CRM,
+      crm: { requestPermission: async () => true },
+      criteria: baseCriteria({ maxNotes: 1 }),
+      allowBackendDedupWrite: allowWrite,
+      confirmBackendDedupWrite: confirmWrite === undefined ? undefined : async () => {
+        confirmCalls += 1;
+        return confirmWrite;
+      },
+    });
+    assert.deepEqual(state.clicks, [fresh]);
+    assert.equal(report.summary.backendDedupSynced, true);
+    assert.equal(report.summary.backendDedupSource, "collected_notes");
+    const ledger = await loadXhsNoteLedger({ storage, flowReleaseStatus: CRM });
+    assert.equal(ledger.entries[fresh].status, "collected");
+    assert.equal(confirmCalls, confirms);
+    const writes = calls.filter(call => call.path === "/api/crm/xhs/collected-notes/record");
+    assert.equal(writes.length, records);
+    for (const write of writes) {
+      assert.equal(write.method, "POST");
+      assert.deepEqual(JSON.parse(write.body).notes.map(item => item.noteId), [fresh]);
+    }
+  });
+}
+
+await test("只读 Relay 按已验证账号隔离本地账本，且不调用后端", async () => {
+  const storage = memoryStorage();
+  const firstId = "noteRelayA";
+  const secondId = "noteRelayB";
+  const calls = [];
+  const collect = async (userId, ids) => {
+    const { opts, state } = createHarness({
+      search: { 护肤: { notes: ids.map((id, i) => note(id, id, 900 - i * 100)) } },
+    });
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      storage,
+      keywords: ["护肤"],
+      criteria: baseCriteria({ maxNotes: 1 }),
+      flowReleaseStatus: CRM,
+      dedupScopeStatus: {
+        baseUrl: "https://relay.example.test",
+        identity: { ...CRM.identity, userId },
+        readOnlyRelay: true,
+      },
+      crm: { requestPermission: async pattern => { calls.push(pattern); return true; } },
+      fetchImpl: async url => { calls.push(String(url)); return crmIdentityResponse(); },
+      syncBackendDedup: true,
+      allowBackendDedupWrite: true,
+      confirmBackendDedupWrite: async () => { calls.push("confirm"); return true; },
+    });
+    assert.equal(report.summary.backendDedupSynced, false);
+    return { clicks: state.clicks, skipped: report.summary.skippedPreviouslyCollected };
+  };
+  assert.deepEqual(await collect("71", [firstId]), { clicks: [firstId], skipped: 0 });
+  assert.deepEqual(await collect("72", [secondId]), { clicks: [secondId], skipped: 0 });
+  assert.deepEqual(await collect("71", [firstId, secondId]), { clicks: [secondId], skipped: 1 });
+  assert.deepEqual(calls, []);
 });
 
 await test("后端同步失败不会让本轮采集失败", async () => {
@@ -340,6 +488,98 @@ await test("综合排序被已采集帖子占满时自动回退到最新", async
   assert.equal(report.summary.effectiveSort, "latest");
 });
 
+await test("页面排序未切换时，导航到回退排序并从该页面采集", async () => {
+  const oldNote = "sortOld01";
+  const fresh = "sortNew01";
+  const keyword = "护肤";
+  const { opts, state } = createHarness({
+    failSortSelections: ["latest"],
+    search: {
+      [keyword]: {
+        general: { notes: [note(oldNote, "已采集笔记")] },
+        latest: { notes: [note(fresh, "最新笔记")] },
+      },
+    },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.ok(state.scripts.some(script => script.arg.action === "select-sort" && script.arg.sort === "latest"));
+  assert.deepEqual(state.navigations, [buildSearchUrl(keyword), buildSearchUrl(keyword, { sort: "latest" })]);
+  assert.deepEqual(state.clicks, [fresh]);
+  assert.deepEqual(report.summary.sortsTried, ["general", "latest"]);
+  assert.equal(report.summary.effectiveSort, "latest");
+});
+
+await test("回退导航仍停在原页面时，不重读信息流或记录回退排序", async () => {
+  const oldNote = "sortStale01";
+  const keyword = "护肤";
+  const fallbackUrl = buildSearchUrl(keyword, { sort: "latest" });
+  const { opts, state } = createHarness({
+    failSortSelections: ["latest"],
+    ignoreUpdatesTo: [fallbackUrl],
+    search: { [keyword]: { notes: [note(oldNote, "已采集笔记")] } },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(state.tabUpdates, [fallbackUrl]);
+  assert.deepEqual(state.navigations, [buildSearchUrl(keyword)]);
+  assert.deepEqual(state.scripts.filter(script => script.arg.action === "read").map(script => script.arg.sort), ["general"]);
+  assert.deepEqual(report.summary.sortsTried, ["general"]);
+  assert.equal(report.summary.effectiveSort, "general");
+});
+
+for (const { name, reloaded } of [
+  { name: "回退目标与当前地址相同且页面未重新加载时，不计作切换成功", reloaded: false },
+  { name: "回退目标与当前地址相同但页面重新加载时，读取回退排序", reloaded: true },
+]) {
+  await test(name, async () => {
+    const oldNote = "sortSpaOld01";
+    const fresh = "sortSpaNew01";
+    const keyword = "护肤";
+    const generalUrl = buildSearchUrl(keyword);
+    const { opts, state } = createHarness({
+      url: XHS_EXPLORE_URL,
+      submitSearchSort: "general",
+      failSortSelections: ["general"],
+      ignoreUpdatesTo: reloaded ? [] : [generalUrl],
+      loadingUpdatesTo: reloaded ? [generalUrl] : [],
+      search: {
+        [keyword]: {
+          general: { notes: [note(fresh, "综合新笔记")] },
+          latest: { notes: [note(oldNote, "最新已采集笔记")] },
+        },
+      },
+    });
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      sort: "latest",
+      excludeNoteIds: [oldNote],
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    const expectedSorts = reloaded ? ["latest", "general"] : ["latest"];
+    assert.deepEqual(state.navigations, reloaded ? [generalUrl, generalUrl] : [generalUrl]);
+    assert.deepEqual(state.tabUpdates, [generalUrl]);
+    assert.deepEqual(state.scripts.filter(script => script.arg.action === "select-sort").map(script => script.arg.sort), ["latest", "general"]);
+    const feedReads = state.scripts.filter(script => script.name === "readXhsSearchAndTopics" && script.arg.action === "read");
+    assert.deepEqual(feedReads.map(script => script.arg.sort), expectedSorts);
+    assert.deepEqual(state.clicks, reloaded ? [fresh] : []);
+    assert.deepEqual(report.summary.sortsTried, expectedSorts);
+    assert.equal(report.summary.effectiveSort, expectedSorts.at(-1));
+  });
+}
+
 await test("已采集帖子占满且换排序仍无新帖时给出去重提示", async () => {
   const oldNote = "noteOld99";
   const storage = memoryStorage();
@@ -398,6 +638,37 @@ await test("sort=auto 跨轮轮换 general → latest → hot", async () => {
   assert.deepEqual(sorts, ["general", "latest", "hot"]);
   const rotation = await loadXhsKeywordRotationState({ storage });
   assert.equal(rotation.keywords["轮换"].lastSort, "hot");
+});
+
+await test("连续耗尽并回退时，自动排序按主排序完成一轮并回到综合", async () => {
+  const storage = memoryStorage();
+  const keyword = "耗尽轮换";
+  const oldNote = "sortSeen01";
+  const expectedSorts = [
+    ["general", "latest"],
+    ["latest", "general"],
+    ["hot", "latest"],
+    ["general", "latest"],
+  ];
+  for (const [primary, fallback] of expectedSorts) {
+    const { opts, state } = createHarness({
+      failSortSelections: [fallback],
+      search: { [keyword]: { notes: [note(oldNote, "所有排序均已采集")] } },
+    });
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      storage,
+      keywords: [keyword],
+      sort: "auto",
+      excludeNoteIds: [oldNote],
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(state.navigations, [primary, fallback].map(sort => buildSearchUrl(keyword, { sort })));
+    assert.deepEqual(report.summary.sortsTried, [primary, fallback]);
+    assert.equal(report.details.length, 0);
+    const rotation = await loadXhsKeywordRotationState({ storage });
+    assert.equal(rotation.keywords[keyword].lastSort, primary);
+  }
 });
 
 await test("多关键词按剩余名额平分，并在下一轮轮换起始词", async () => {

@@ -1336,6 +1336,7 @@ function connectPanel(deps, scoring) {
       const request = {
         storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
         dedup: p["dedup-enabled"].checked,
+        allowBackendDedupWrite: Boolean(autoUploadCrm),
         marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
         ...modelCallOptions(),
         categoryTags, autoTagKeywords, autoUploadCrm,
@@ -1676,7 +1677,8 @@ export function bindXiaohongshuLeadPanel({
         import("./ai-analyzer.js"),
       ]);
       open ??= connectPanel({
-        getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings, collectTopics, discoverLeads,
+        getTargetTab, isAgentBusy, downloadText, onBack, storage: storage ?? globalThis.chrome?.storage,
+        getSettings, collectTopics, discoverLeads,
         loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
