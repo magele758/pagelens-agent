@@ -1132,7 +1132,7 @@ test("quick connect guides login when pollNow returns 401 instead of a green suc
   assert.equal(byId("flow-release-relay-drawer").open, false);
 });
 
-test("quick connect does not disconnect a relay that connects before setEnabled", async t => {
+test("quick connect sends unconditional relay disable and switches cleanly to direct polling", async t => {
   const messages = [];
   let relay = {
     enabled: true,
@@ -1173,13 +1173,12 @@ test("quick connect does not disconnect a relay that connects before setEnabled"
     messages.push(message);
     if (message?.type === "pl.relay.setEnabled") {
       relay = {
-        enabled: true,
-        connected: true,
-        state: "connected",
-        role: "leader",
-        isAuthLeader: true,
-        mode: "relay_token",
-        browserCount: 1,
+        enabled: false,
+        connected: false,
+        state: "disabled",
+        role: "direct",
+        mode: "direct",
+        browserCount: 0,
       };
       return { ok: true, value: relay };
     }
@@ -1192,13 +1191,13 @@ test("quick connect does not disconnect a relay that connects before setEnabled"
   };
   byId("btn-flow-release-quick-connect").click();
   await until(() => messages.some(message => message?.type === "pl.relay.setEnabled")
-    && byId("flow-release-relay-enabled").checked === true
-    && block.querySelector("[data-flow-relay=state]")?.textContent === "本机中继在线", "healthy relay preserved");
+    && byId("flow-release-relay-enabled").checked === false
+    && block.querySelector("[data-flow-relay=state]")?.textContent === "未启用", "direct mode restored");
   const disable = messages.find(message => message?.type === "pl.relay.setEnabled");
   assert.equal(disable?.type, "pl.relay.setEnabled");
   assert.equal(disable?.enabled, false);
-  assert.equal(disable?.ifDisconnected, true);
-  assert.equal(byId("flow-release-relay-enabled").checked, true);
+  assert.equal(Object.hasOwn(disable, "ifDisconnected"), false);
+  assert.equal(byId("flow-release-relay-enabled").checked, false);
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "true");
 });
@@ -1345,9 +1344,9 @@ test("quick connect stays neutral when an older pollNow is still skipped and has
   assert.doesNotMatch(block.querySelector("[data-flow-release=status]").textContent, /已一键连接/);
 });
 
-test("quick connect turns green when a healthy relay is already online and direct poll is skipped", async t => {
+test("quick connect disables an online local relay and switches to direct polling", async t => {
   const messages = [];
-  const relay = {
+  let relay = {
     enabled: true,
     connected: true,
     state: "connected",
@@ -1383,26 +1382,38 @@ test("quick connect turns green when a healthy relay is already online and direc
   await until(() => byId("flow-release-relay-enabled").checked === true, "healthy relay switch is on");
   view.chrome.runtime.sendMessage = async (message) => {
     messages.push(message);
+    if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+      relay = {
+        enabled: false,
+        connected: false,
+        state: "disabled",
+        role: "direct",
+        mode: "direct",
+        browserCount: 0,
+      };
+      return { ok: true, value: relay };
+    }
     if (message?.type === "pl.flowTasks.pollNow") {
-      return { ok: true, mode: "relay", skipped: true, reason: "relay_connected" };
+      return { ok: true };
     }
     if (message?.type === "pl.flowTasks.status") {
-      return { state: "relay_connected", mode: "relay", lastError: "", lastPollAt: 0, lastTask: null };
+      return { state: "idle", mode: "direct", lastError: "", lastPollAt: Date.now(), lastTask: null };
     }
-    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.setEnabled") {
+    if (message?.type === "pl.relay.status" || message?.type === "pl.relay.getStatus") {
       return { ok: true, value: relay };
     }
     return { ok: true };
   };
   byId("btn-flow-release-quick-connect").click();
   await until(() => block.querySelector("[data-flow-release=quick-status]").textContent
-    === "已通过本机中继连接，可直接接收 Bot 任务。", "healthy relay quick connect");
-  assert.equal(block.querySelector("[data-flow-release=status]").textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
+    === "已一键连接，可直接接收 Bot 任务（无需安装命令行或配对码）。", "direct quick connect");
   assert.equal(block.querySelector("[data-flow-release=quick-connect]").dataset.connected, "true");
   assert.equal(byId("btn-flow-release-quick-connect").textContent, "重新检查连接");
-  assert.equal(byId("flow-release-relay-enabled").checked, true);
-  assert.equal(messages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(byId("flow-release-relay-enabled").checked, false);
+  const disable = messages.find(message => message?.type === "pl.relay.setEnabled");
+  assert.equal(disable?.type, "pl.relay.setEnabled");
+  assert.equal(disable?.enabled, false);
+  assert.equal(Object.hasOwn(disable, "ifDisconnected"), false);
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /正在等待轮询确认登录状态/);
-  assert.doesNotMatch(block.querySelector("[data-flow-release=status]").textContent, /正在等待轮询确认登录状态/);
 });

@@ -2361,7 +2361,6 @@ test("quick connect disables a broken local relay and succeeds by direct polling
   assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled"), {
     type: "pl.relay.setEnabled",
     enabled: false,
-    ifDisconnected: true,
   });
   assert.ok(disabledAt >= 0 && pollAt > disabledAt);
   assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
@@ -2372,8 +2371,8 @@ test("quick connect disables a broken local relay and succeeds by direct polling
   assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
 });
 
-test("quick connect keeps an already connected local relay intact", async (t) => {
-  const relay = {
+test("quick connect disables an already connected local relay and switches to direct polling", async (t) => {
+  let relay = {
     enabled: true,
     connected: true,
     state: "connected",
@@ -2383,49 +2382,22 @@ test("quick connect keeps an already connected local relay intact", async (t) =>
     browserCount: 1,
   };
   const ctx = mountPanel(t, {
-    flowStatus: connectedGatewayStatus(),
-    onMessage: async () => ({ ok: true, value: relay }),
-    flowRelease: {
-      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
-      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
-      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch }),
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+        relay = {
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
+        };
+      }
+      return { ok: true, value: relay };
     },
-  });
-  await flushMicrotasks(12);
-  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
-  ctx.q("#btn-flow-release-quick-connect").click();
-  await flushMicrotasks(16);
-  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
-  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
-  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
-  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
-  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
-});
-
-test("quick connect turns green when a healthy relay is already online and direct poll is skipped", async (t) => {
-  const relay = {
-    enabled: true,
-    connected: true,
-    state: "connected",
-    role: "leader",
-    isAuthLeader: true,
-    mode: "relay_token",
-    browserCount: 1,
-  };
-  const ctx = mountPanel(t, {
-    flowStatus: connectedGatewayStatus(),
-    pollNowResult: { ok: true, mode: "relay", skipped: true, reason: "relay_connected" },
-    pollerStatus: {
-      state: "relay_connected",
-      mode: "relay",
-      browserVendor: "chrome",
-      nextPollAt: 0,
-      lastTask: null,
-      lastError: "",
-    },
-    onMessage: async () => ({ ok: true, value: relay }),
     flowRelease: {
-      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus({ taskPollingEnabled: false }) }),
       fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
       saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
     },
@@ -2434,16 +2406,73 @@ test("quick connect turns green when a healthy relay is already online and direc
   assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
   ctx.q("#btn-flow-release-quick-connect").click();
   await flushMicrotasks(20);
-  const quick = ctx.q("[data-flow-release=quick-status]");
-  const status = ctx.q("[data-flow-release=status]");
-  assert.equal(quick.textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
-  assert.equal(status.textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
-  assert.doesNotMatch(quick.textContent, /正在等待轮询确认登录状态/);
-  assert.doesNotMatch(status.textContent, /正在等待轮询确认登录状态/);
+  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled"), {
+    type: "pl.relay.setEnabled",
+    enabled: false,
+  });
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.pair"), false);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
   assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
-  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
-  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
-  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_CONNECTED_TEXT);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+});
+
+test("dev form submit (授权并连接) enables direct polling and disables an active local relay", async (t) => {
+  let relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+  };
+  const savedPatches = [];
+  let currentStatus = {
+    enabled: false,
+    lockedByPackagedDefaults: false,
+    baseUrl: "http://localhost:8811",
+    taskPollingEnabled: false,
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: currentStatus,
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+        relay = {
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
+        };
+      }
+      return { ok: true, value: relay };
+    },
+    flowRelease: {
+      getStatus: async () => currentStatus,
+      connectGateway: async ({ baseUrl }) => {
+        currentStatus = connectedGatewayStatus({ lockedByPackagedDefaults: false, baseUrl, taskPollingEnabled: false });
+        return { ok: true, status: currentStatus };
+      },
+      saveConfig: async (patch) => {
+        savedPatches.push(patch);
+        currentStatus = { ...currentStatus, ...patch };
+        return currentStatus;
+      },
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#flow-release-base-url").value = "http://localhost:8811";
+  ctx.q("#flow-release-dev-form").dispatchEvent(new ctx.window.Event("submit", { bubbles: true, cancelable: true }));
+  await flushMicrotasks(20);
+  assert.deepEqual(savedPatches, [{ taskPollingEnabled: true }]);
+  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled"), {
+    type: "pl.relay.setEnabled",
+    enabled: false,
+  });
+  assert.equal(ctx.q("#flow-release-task-polling").checked, true);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
   assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
 });
 
@@ -2495,7 +2524,7 @@ test("saved config does not show quick connect as online while the poller is aut
   assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
 });
 
-test("quick connect keeps a relay that connects before setEnabled is applied", async (t) => {
+test("quick connect sends unconditional relay disable and switches to direct mode", async (t) => {
   let relay = {
     enabled: true,
     connected: false,
@@ -2511,15 +2540,14 @@ test("quick connect keeps a relay that connects before setEnabled is applied", a
     onMessage: async (message) => {
       if (message?.type === "pl.relay.setEnabled") {
         assert.equal(message.enabled, false);
-        assert.equal(message.ifDisconnected, true);
+        assert.equal(Object.hasOwn(message, "ifDisconnected"), false);
         relay = {
-          enabled: true,
-          connected: true,
-          state: "connected",
-          role: "leader",
-          isAuthLeader: true,
-          mode: "relay_token",
-          browserCount: 1,
+          enabled: false,
+          connected: false,
+          state: "disabled",
+          role: "direct",
+          mode: "direct",
+          browserCount: 0,
         };
         return { ok: true, value: relay };
       }
@@ -2536,10 +2564,11 @@ test("quick connect keeps a relay that connects before setEnabled is applied", a
   ctx.q("#btn-flow-release-quick-connect").click();
   await flushMicrotasks(20);
   const disable = ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled");
-  assert.deepEqual(disable, { type: "pl.relay.setEnabled", enabled: false, ifDisconnected: true });
-  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
-  assert.equal(ctx.q("[data-flow-relay=state]").textContent, "本机中继在线");
+  assert.deepEqual(disable, { type: "pl.relay.setEnabled", enabled: false });
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
+  assert.equal(ctx.q("[data-flow-relay=state]").textContent, "未启用");
   assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_CONNECTED_TEXT);
   assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
 });
 
@@ -2822,11 +2851,23 @@ function assertQuickConnectDropped(ctx) {
 }
 
 async function connectThroughHealthyRelay(t, { poller, onMessage }) {
+  let enabled = false;
   const ctx = mountPanel(t, {
     flowStatus: connectedGatewayStatus(),
     pollerStatus: poller,
     pollNowResult: { ok: true, mode: "relay", skipped: true, reason: "relay_connected" },
-    onMessage,
+    onMessage: async (message) => {
+      if (message?.type === "pl.relay.setEnabled") {
+        enabled = message.enabled === true;
+      }
+      if (!enabled && (message?.type === "pl.relay.getStatus" || message?.type === "pl.relay.status")) {
+        return {
+          ok: true,
+          value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 },
+        };
+      }
+      return onMessage(message);
+    },
     flowRelease: {
       connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
       fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
@@ -2834,7 +2875,9 @@ async function connectThroughHealthyRelay(t, { poller, onMessage }) {
     },
   });
   await flushMicrotasks(12);
-  ctx.q("#btn-flow-release-quick-connect").click();
+  const toggle = ctx.q("#flow-release-relay-enabled");
+  toggle.checked = true;
+  toggle.dispatchEvent(new ctx.window.Event("change", { bubbles: true }));
   await flushMicrotasks(20);
   assert.equal(ctx.q("[data-flow-release=quick-status]").textContent, QUICK_RELAY_TEXT);
   assert.equal(ctx.q("[data-flow-release=quick-status]").dataset.tone, "ok");
@@ -2972,6 +3015,7 @@ test("quick connect does not publish green relay status if relay enters waiting 
 test("quick connect ignores delayed healthy relay status reply after newer waiting event during backoff", async (t) => {
   let releaseRelayStatus = null;
   let relayReplyCount = 0;
+  let relayState = healthyTaskRelay();
   const poller = {
     state: "backoff",
     mode: "direct",
@@ -2992,9 +3036,13 @@ test("quick connect ignores delayed healthy relay status reply after newer waiti
             releaseRelayStatus = () => resolve({ ok: true, value: healthyTaskRelay() });
           });
         }
-        return { ok: true, value: healthyTaskRelay() };
+        return { ok: true, value: relayState };
       }
-      return { ok: true, value: healthyTaskRelay() };
+      if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+        relayState = { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 };
+        return { ok: true, value: relayState };
+      }
+      return { ok: true, value: relayState };
     },
     flowRelease: {
       connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
@@ -3023,7 +3071,7 @@ test("quick connect ignores delayed healthy relay status reply after newer waiti
   releaseRelayStatus();
   await flushMicrotasks(24);
 
-  assert.equal(ctx.q("[data-flow-relay=upstream]").textContent, "当前上行模式：等待主浏览器登录");
+  assert.equal(ctx.q("[data-flow-relay=state]").textContent, "未启用");
   assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
   assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /已通过本机中继连接|已一键连接/);
   assert.notEqual(ctx.q("[data-flow-release=status]").dataset.tone, "ok");
@@ -3082,6 +3130,7 @@ test("quick connect never stays green on cached relay or direct polling/catalog 
   assert.equal(ctxA.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
   assert.equal(ctxA.q("[data-flow-release=quick-status]").dataset.tone, "alert");
   assert.doesNotMatch(ctxA.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
+  assert.equal(ctxA.q("#flow-release-relay-enabled").checked, true);
 
   // Case B: direct mode reopening with polling enabled + codeless SW error + catalog refresh after background loss.
   let releaseStatus = null;

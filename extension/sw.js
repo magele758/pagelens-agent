@@ -70,8 +70,12 @@ chrome.tabs.onUpdated.addListener(onHostedTabUpdated);
 restoreDailyOperations().catch(() => {});
 restoreHosted().catch(() => {});
 syncAgentInboxAlarm().catch(() => {});
-relayClient.kick().catch(() => {});
-flowTasks.restoreAlarmOnWake().catch(() => {});
+const defaultDirectReady = relayClient.migrateDefaultDirect()
+  .catch(() => ({ migrated: false, disabledRelay: false }));
+defaultDirectReady.then(async () => {
+  await relayClient.kick();
+  await flowTasks.restoreAlarmOnWake();
+}).catch(() => {});
 // Kick once shortly after SW starts so agents do not wait a full alarm period (no-op when disabled).
 setTimeout(() => {
   pollAgentInboxOnce().catch(() => {});
@@ -84,8 +88,10 @@ chrome.runtime.onInstalled.addListener((details) => {
   syncAgentInboxAlarm().catch(() => {});
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
-  flowTasks.kick().catch(() => {});
-  relayClient.kick().catch(() => {});
+  defaultDirectReady.then(async () => {
+    await relayClient.kick();
+    await flowTasks.kick();
+  }).catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   chrome.contextMenus.removeAll(() => {
     chrome.contextMenus.create({
@@ -111,8 +117,10 @@ chrome.runtime.onStartup.addListener(() => {
   syncAgentInboxAlarm().catch(() => {});
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
-  flowTasks.kick().catch(() => {});
-  relayClient.kick().catch(() => {});
+  defaultDirectReady.then(async () => {
+    await relayClient.kick();
+    await flowTasks.kick();
+  }).catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
 });
 
