@@ -30,6 +30,10 @@ function anySellerRouteOf(value) {
   } catch { return null; }
 }
 
+export function isTemuAuthentication(value, region) {
+  return Object.hasOwn(TEMU_REGION_ORIGINS, region) && routeOf(value, temuRegionOrigin(region)) === authPath;
+}
+
 const isPopupUrl = url => routeOf(url, popupOrigin) === popupPath;
 
 // Recheck the address in the top frame where each action executes.
@@ -72,7 +76,13 @@ function openSellerCenter(origin, path, expectedRegionLabel) {
     suffixButtons[0].click();
     return true;
   }
-  return false;
+  // Temu also ships a layout without the CSS module names. Never click the page heading.
+  const links = [...document.querySelectorAll('a,button,[role="button"]')]
+    .filter(el => visible(el) && /^商家中心\s*[>›〉]?$/u.test(compact(el)) &&
+      /中国地区/u.test(compact(el.parentElement?.parentElement)));
+  if (links.length !== 1) return false;
+  links[0].click();
+  return true;
 }
 
 export async function operateSellerLogin(origin, path, action, countryCode, fields, automaticApprovalDeadline) {
@@ -245,6 +255,7 @@ export async function loginTemuFromSource(source, credential, {
   signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin,
 } = {}) {
   const manual = credential == null;
+  const regional = targetPath === '/';
   const ssoSwitch = credential?.ssoOnly === true;
   const { countryCode = '+86', phone, password } = credential || {};
   if (!manual && !ssoSwitch && (!['+86', '+852'].includes(countryCode) || typeof phone !== 'string' || !/^\d{1,20}$/u.test(phone) ||
@@ -320,6 +331,8 @@ export async function loginTemuFromSource(source, credential, {
       const path = anyRoute.pathname;
       return path !== authPath && !listPaths.has(path) && !sellerHomes.has(path);
     });
+    if (regional && !isTemuAuthentication(opening.url, region))
+      throw loginError('route', 'Temu 区域认证页已切换。');
     if (unexpected) throw loginError('route', 'Temu 登录原页离开了官方卖家中心。');
     // If the reused tab is on a different region's origin, navigate straight to the target region first.
     const openingSeller = anySellerRouteOf(opening.pendingUrl || opening.url);
@@ -339,8 +352,12 @@ export async function loginTemuFromSource(source, credential, {
       if (!original.pendingUrl && original.status !== 'loading') {
         const route = routeOf(original.url, sellerOrigin);
         const anyRoute = anySellerRouteOf(original.url);
-        if (listPaths.has(route)) {
-          const view = await execute(original.id, inspectHostedSellerPage, ['temu']);
+        // Regional authentication can return directly to the homepage, orders or traffic.
+        // The caller verifies the shop and resumes its own allowlisted URL, never redirectUrl.
+        if (listPaths.has(route) || regional && (sellerHomes.has(route) ||
+            ['/main/flux-analysis', '/activity/marketing-activity/log'].includes(route))) {
+          const view = await execute(original.id, inspectHostedSellerPage, regional
+            ? ['temu', { identityOnly: true, preferSellerHeader: true, expectedUrl: original.url }] : ['temu']);
           const live = await get(original.id);
           if (view?.status === 'ready' && !live?.pendingUrl && live?.url === original.url) {
             await focus(live);
@@ -418,6 +435,9 @@ export async function loginTemuFromSource(source, credential, {
         await assist('请在 Temu 官方登录窗口完成验证', popup);
       } else if (manual) {
         await progress('请在 Temu 官方窗口完成登录', popup.id);
+      } else if (ssoSwitch && view?.state === 'form' && !view.ssoOnly) {
+        human = true;
+        await assist('请在 Temu 官方窗口完成登录', popup);
       } else if (view?.state === 'form' && view.documentId) {
         if (formDocument !== view.documentId && !submitted) {
           formDocument = view.documentId;

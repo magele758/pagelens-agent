@@ -1,6 +1,6 @@
 import { shopRegion } from './temu-shop-region.js';
 import { inspectHostedSellerPage, TEMU_REGION_ORIGINS, temuRegionOrigin } from '../../flows/temu/hosted/sessions.js';
-import { loginTemuFromSource } from './temu-login-popup.js';
+import { isTemuAuthentication, loginTemuFromSource } from './temu-login-popup.js';
 
 const WATERMARK_PREFIX = 'pagelens.temuOps.watermark.v2.';
 const TEMU_ACCOUNTS_KEY = 'pl.temuLogin.accounts';
@@ -318,7 +318,7 @@ function clickNextOrderPage() {
 
 async function readPageRows(api, tabId, url, signal, maxWaitMs = 12_000, { selectAllOrderTabs = false } = {}) {
   signal?.throwIfAborted();
-  await api.tabs.update(tabId, { url });
+  const target = new URL(url);
   const deadline = Date.now() + maxWaitMs;
   let last = { rows: [], metrics: [] };
   let tabsSelected = false;
@@ -327,7 +327,9 @@ async function readPageRows(api, tabId, url, signal, maxWaitMs = 12_000, { selec
     await wait(900);
     const tab = await api.tabs.get(tabId).catch(() => null);
     if (!tab || tab.status !== 'complete') continue;
-    if (/\/auth\/|login/iu.test(tab.url || '')) return { rows: [], metrics: [], skipped: 'login' };
+    if (tab.pendingUrl) continue;
+    const actual = new URL(tab.url);
+    if (actual.origin !== target.origin || actual.pathname !== target.pathname) throw Error('经营数据页面已切换，请重新核对。');
     if (selectAllOrderTabs && !tabsSelected) {
       tabsSelected = true;
       // Step 1: click top fulfillment scope tab "全部订单" and wait for sub-tabs to re-render
@@ -708,10 +710,51 @@ export async function uploadTrafficWindows({ header, traffic1d, traffic7d, uploa
   return saved;
 }
 
+// Only retry read-only navigation. Never use the redirectUrl as the next destination.
+export function createOperationsNavigator({ api, tab, shopName, signal, reportProgress, recoverAuthorizedTemuLogin }) {
+  const attempted = new Set();
+  return async targetUrl => {
+    const target = new URL(targetUrl);
+    const region = Object.keys(TEMU_REGION_ORIGINS).find(key => temuRegionOrigin(key) === target.origin);
+    if (!region) throw Error('未核实经营页面区域');
+    signal?.throwIfAborted();
+    await api.tabs.update(tab.id, { url: targetUrl });
+    let deadline = Date.now() + 15_000;
+    while (Date.now() < deadline) {
+      // tabs.update can resolve before Chrome starts the seller redirect.
+      await wait(500);
+      signal?.throwIfAborted();
+      const live = await api.tabs.get(tab.id);
+      if (live.windowId !== tab.windowId) throw Error('经营数据标签页已切换');
+      if (live.status === 'complete' && !live.pendingUrl) {
+        if (isTemuAuthentication(live.url, region)) {
+          if (attempted.has(region)) throw Error('Temu 区域登录未恢复，请在官方页面核对登录状态。');
+          attempted.add(region);
+          await reportProgress?.({ step: '正在恢复 Temu 区域登录', tabId: tab.id });
+          const ready = await recoverAuthorizedTemuLogin?.({ sourceTabId: tab.id, operationRegion: region,
+            shopName, signal, reportProgress }) ?? await loginTemuFromSource(live, { ssoOnly: true },
+            { api, region, targetPath: '/', signal, reportProgress });
+          signal?.throwIfAborted();
+          if (ready?.id !== tab.id) throw Error('Temu 登录标签页已切换');
+          await verifyOperationsShop(api, tab.id, target.origin, shopName, signal);
+          await api.tabs.update(tab.id, { url: targetUrl });
+          deadline = Date.now() + 15_000;
+        } else {
+          const actual = new URL(live.url);
+          if (actual.origin === target.origin && (actual.pathname === target.pathname ||
+              target.pathname === '/' && ['/main', '/home', '/portal', '/portal/'].includes(actual.pathname))) return;
+        }
+      }
+    }
+    throw Error('店铺区域尚未就绪');
+  };
+}
+
 export async function enrichTemuShopOperations({
   api = globalThis.chrome,
   windowId,
   inventoryTab,
+  recoverAuthorizedTemuLogin,
   shopName,
   sellerUrl,
   orderRegion: explicitOrderRegion,
@@ -758,37 +801,22 @@ export async function enrichTemuShopOperations({
 
     // 1. Regional Home overview metrics (follows configured orderRegion, e.g. EU)
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `读取${regionLabel}首页经营概览`, tabId: tab.id });
-    const ensureRegionalAccess = async (targetUrl, targetPath) => {
-      await api.tabs.update(tab.id, { url: targetUrl });
-      const target = new URL(targetUrl);
-      let attemptedLogin = false;
-      let deadline = Date.now() + 15_000;
-      while (Date.now() < deadline) {
-        signal?.throwIfAborted();
-        await wait(700);
-        const t = await api.tabs.get(tab.id).catch(() => null);
-        if (!t || t.status !== 'complete') continue;
-        if (/\/auth\/|login/iu.test(t.url || '')) {
-          if (attemptedLogin) continue;
-          attemptedLogin = true;
-          await loginTemuFromSource(tab, { ssoOnly: true }, { api, region: orderRegion, targetPath, signal, approvedOfficialLogin: true }).catch(() => null);
-          await api.tabs.update(tab.id, { url: targetUrl });
-          deadline = Date.now() + 15_000;
-          continue;
-        }
-        const actual = new URL(t.url || 'about:blank');
-        if (actual.origin === target.origin && (targetPath === '/' || actual.pathname === target.pathname)) return true;
-      }
-      return false;
+    const navigate = createOperationsNavigator({ api, tab, shopName, signal, reportProgress, recoverAuthorizedTemuLogin });
+    const readRows = async (url, timeout, options) => {
+      await navigate(url);
+      return readPageRows(api, tab.id, url, signal, timeout, options);
     };
-
-    if (!await ensureRegionalAccess(effectiveOrderOrigin + '/', '/')) throw Error('店铺区域尚未就绪');
+    await navigate(effectiveOrderOrigin + '/');
     const verifyRegion = () => verifyOperationsShop(api, tab.id, effectiveOrderOrigin, shopName, signal);
     let homeMetrics = [];
     const homeDeadline = Date.now() + 10_000;
     while (!ordersOnly && Date.now() < homeDeadline) {
       signal?.throwIfAborted();
       await wait(900);
+      if (isTemuAuthentication((await api.tabs.get(tab.id)).url, orderRegion)) {
+        await navigate(effectiveOrderOrigin + '/');
+        continue;
+      }
       const [homeReply] = await api.scripting.executeScript({
         target: { tabId: tab.id, frameIds: [0] },
         func: extractTemuHomeMetrics,
@@ -804,14 +832,9 @@ export async function enrichTemuShopOperations({
     // 2. Regional Orders FIRST (so we know which SKCs/SPUs have recent orders for targeted traffic lookup)
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `${cacheMode === 'full' ? '全量' : '增量'}读取${regionLabel}订单（全部）`, tabId: tab.id });
     const ordersPageUrl = effectiveOrderOrigin + '/mmsos/orders.html?queryType=0&sortType=1';
-    let orderRaw = await readPageRows(api, tab.id, ordersPageUrl, signal, 12_000, { selectAllOrderTabs: true }).catch(() => ({ rows: [] }));
-    if (orderRaw?.skipped === 'login') {
-      await loginTemuFromSource(tab, { ssoOnly: true }, { api, region: orderRegion, targetPath: '/mmsos/orders.html', signal, approvedOfficialLogin: true }).catch(() => null);
-      orderRaw = await readPageRows(api, tab.id, ordersPageUrl, signal, 12_000, { selectAllOrderTabs: true }).catch(() => ({ rows: [] }));
-    }
-    if (!orderRaw.rows?.length) {
-      orderRaw = await readPageRows(api, tab.id, effectiveOrderOrigin + '/mmsos/order-list.html', signal, 9_000, { selectAllOrderTabs: true }).catch(() => ({ rows: [] }));
-    }
+    let orderRaw = await readRows(ordersPageUrl, 12_000, { selectAllOrderTabs: true });
+    if (!orderRaw.rows?.length)
+      orderRaw = await readRows(effectiveOrderOrigin + '/mmsos/order-list.html', 9_000, { selectAllOrderTabs: true });
     const allOrderRows = [...(orderRaw.rows || [])];
     let pageCount = 1;
     while (orderRaw?.hasNext && pageCount < 8) {
@@ -845,7 +868,7 @@ export async function enrichTemuShopOperations({
 
     // 3. Marketing Activity Log (global origin where campaigns live)
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: '读取商品活动报名记录', tabId: tab.id });
-    const actData = await readPageRows(api, tab.id, origin + '/activity/marketing-activity/log', signal, 11_000).catch(() => ({ rows: [] }));
+    const actData = await readRows(origin + '/activity/marketing-activity/log', 11_000);
     if (actData.rows?.length) await verifyOperationsShop(api, tab.id, origin, shopName, signal);
     const activities = parseActivityTableRows(actData.rows);
 
@@ -855,10 +878,9 @@ export async function enrichTemuShopOperations({
     async function readWindow(label, reset) {
       for (let attempt = 0; attempt < 3; attempt++) {
         signal?.throwIfAborted();
+        if (attempt) await wait(4000 * attempt);
+        if (reset || attempt) await navigate(effectiveOrderOrigin + '/main/flux-analysis');
         try {
-          if (attempt) await wait(4000 * attempt);
-          if ((reset || attempt) && !await ensureRegionalAccess(effectiveOrderOrigin + '/main/flux-analysis', '/main/flux-analysis'))
-            throw Error('流量分析区域尚未就绪');
           const rows = await collectFluxWindow(api, tab.id, label, signal, 200, async (page, count) => {
             await verifyRegion();
             await reportProgress?.({ step: '读取商品明细', detail: label + '第' + page + '页，已读取' + count + '条', tabId: tab.id });

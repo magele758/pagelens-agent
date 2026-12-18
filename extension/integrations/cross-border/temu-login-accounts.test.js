@@ -225,6 +225,13 @@ test('saved credentials support both direct login and Bot recovery without addit
   const loginRequests = [];
   const tab = { id: 123, windowId: 1 };
   const manager = createTemuLoginAccounts(api, {
+    recoverFromSource: async (source, value, options) => {
+      assert.equal(source.id, tab.id);
+      assert.equal(value.phone, credential.identifier);
+      assert.equal(options.region, 'global');
+      assert.equal(options.targetPath, '/');
+      return source;
+    },
     session: async () => {
       if (seller) return seller;
       throw Object.assign(Error(), { code: 'login-required' });
@@ -252,6 +259,11 @@ test('saved credentials support both direct login and Bot recovery without addit
   assert.equal(loginRequests.length, 2);
   assert.ok(loginRequests.every(req => req.phone === credential.identifier &&
     req.approvedOfficialLogin === true));
+  api.tabs = { get: async id => ({ id, url: 'https://agentseller.temu.com/auth/authentication?redirectUrl=abc' }) };
+  const regional = { operationRegion: 'global', shopName: 'Sample Shop', sourceTabId: tab.id, savedAccountOnly: true };
+  assert.equal((await manager.recoverForBot(config, regional)).id, tab.id);
+  await assert.rejects(manager.recoverForBot(config, { ...regional, shopName: 'Different' }), /不匹配/);
+  await assert.rejects(manager.recoverForBot(config, { ...regional, operationRegion: 'us' }), /不匹配/);
   await call('login', { id: other.id, platformId });
   while (manager.isSwitching()) await new Promise(setImmediate);
   assert.equal(loginRequests.at(-1).phone, '10000005678');
