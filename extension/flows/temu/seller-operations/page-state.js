@@ -1557,14 +1557,18 @@ export function operateTemuSellerData({
         last.bottom - track.top >= viewport.scrollHeight - 16;
     }
     const emptyMessage = productRows.length ? undefined : readEmptyMessage();
-    // Let the active-only reader switch from a verified empty All tab. It still
-    // has to observe a stable, selected On Sale tab before reporting inventory.
+    // The recommendations below the pager can have their own empty state.
+    // A zero footer alone also appears briefly during initial loading.
     const emptyAll = selectedAll && allScope && allCount === 0;
+    const grid = productBody?.closest('[class*="TB_innerMiddle_"]') || productBody;
+    const emptyInventory = !productRows.length && !productTableRows.length && rowTotal === 0 &&
+      Boolean(grid && [...grid.querySelectorAll('[class*="TB_emptyData_"],td,[role="status"]')]
+        .some(node => rendered(node) && emptyHint.test(text(node))));
     return {
       ok: true, records: productRows, empty: Boolean(emptyMessage), page, total: rowTotal, size,
       more, allScope, selectedAll, allCount, liveCount, liveScope,
       confirmedEmpty: Boolean(emptyMessage && exactTotal && rowTotal === 0 &&
-        (inventoryScope === "active" ? liveScope || (emptyAll && liveCount === 0) : emptyAll)),
+        (inventoryScope === "active" ? emptyInventory && liveCount === 0 && (liveScope || emptyAll) : emptyAll)),
       tableFound: Boolean(productBody), pageKey: inventoryKey, recordsKey, fullyRendered, scroll, warnings,
       expectedSkcs, hiddenVariantRows, expandableGroupCount: expandable.length, variantCoverage, unresolvedVariantDisclosures,
       visibility: document.visibilityState,

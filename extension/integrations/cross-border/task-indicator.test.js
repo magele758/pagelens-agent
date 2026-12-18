@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { withTaskIndicator } from './task-indicator.js';
+import { readFileSync } from 'node:fs';
+import { JSDOM } from 'jsdom';
+import { paintTaskIndicator, withTaskIndicator } from './task-indicator.js';
 
 test('indicators follow owned tabs, navigation and focus changes, then clean up on failure', async () => {
   const listeners = new Set();
@@ -24,4 +26,29 @@ test('indicators follow owned tabs, navigation and focus changes, then clean up 
   assert.deepEqual(calls, [[7,'读取库存',false], [7,'读取库存',false], [7,'读取库存',true],
     [9,'读取库存',true], [7,null,true], [9,null,true]]);
   assert.equal(listeners.size, 0);
+});
+
+test('the centered notice uses the extension logo and leaves seller content untouched', () => {
+  const dom = new JSDOM('<main>商品列表</main>', { url: 'https://agentseller.temu.com/goods/list', runScripts: 'outside-only' });
+  try {
+    const { document, Element } = dom.window;
+    const attach = Element.prototype.attachShadow;
+    let root;
+    Element.prototype.attachShadow = function (options) { return root = attach.call(this, options); };
+    const paint = dom.window.eval(`(${paintTaskIndicator})`);
+    paint('one', '同步商品与订单', true);
+    const logo = readFileSync(new URL('../../icons/logo.svg', import.meta.url), 'utf8');
+    assert.ok(paintTaskIndicator.toString().includes(logo.trim()));
+    assert.ok(root.querySelector('.notice svg'));
+    assert.match(root.querySelector('style').textContent, /top:50%; left:50%; transform:translate\(-50%,-50%\)/);
+    assert.equal(root.host.style.pointerEvents, 'none');
+    assert.equal(document.body.textContent, '商品列表');
+    assert.match(root.querySelector('.notice').textContent, /请保持前台/);
+    paint('one', '同步商品与订单', false);
+    assert.match(root.querySelector('.notice').textContent, /可切换标签页/);
+    paint('one', null);
+    assert.equal(root.host.isConnected, false);
+  } finally {
+    dom.window.close();
+  }
 });
