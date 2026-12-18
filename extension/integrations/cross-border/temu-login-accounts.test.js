@@ -288,7 +288,8 @@ for (const partial of [false, true]) test(`local account follows native shops an
         clicks++;
         current = target;
       }
-      return names.includes(seller.name) ? names : [seller.name];
+      return (names.includes(seller.name) ? names : [seller.name]).map(shopName =>
+        ({ shopName, managementType: shopName === 'Two' ? 'semi' : 'full' }));
     },
   });
   const call = (action, fields = {}) => manager.managePlatformAccounts(action, fields, config);
@@ -298,6 +299,8 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const first = await call('list');
   assert.deepEqual(first.accounts[0].shops.map(row => row.shopName), names);
   assert.equal(first.accounts[0].shops[2].shopId, undefined);
+  assert.equal(first.current.managementType, 'full');
+  assert.deepEqual(first.accounts[0].shops.map(row => row.managementType), ['full', 'semi', 'full']);
   assert.equal(await manager.operationRegion(config, 'One'), 'eu');
   const setRegion = (shopName, region, shopId) => {
     const request = platformAccountRequest({ action: 'set-shop-region', id, platformId, shopName, region,
@@ -317,9 +320,13 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const switched = await call('switch-shop', platformAccountRequest({ ...input, action: 'switch-shop' }).payload);
   assert.equal(switched.current.accountId, id);
   assert.equal(switched.current.shopName, 'Two');
+  assert.equal(switched.current.managementType, 'semi');
+  assert.deepEqual(switched.accounts[0].shops.map(row => row.managementType), ['full', 'semi', 'full']);
   assert.equal(switched.current.orderRegion, 'us');
   assert.equal(await manager.operationRegion(config, 'Two'), 'us');
   const saved = api.storage.local.values['pl.temuLogin.accounts:' + config.deviceId];
+  if (partial) assert.deepEqual(saved.accounts[0].shops.map(row => [row.shopId, row.managementType]),
+    [['101', 'semi'], ['100', 'full']]);
   assert.deepEqual(saved.accounts[0].orderRegions, [{ shopName: 'Two', region: 'us', ...(partial && { shopId: '101' }) }]);
   const restarted = createTemuLoginAccounts({ ...api, storage: { ...api.storage, session: memory() } });
   assert.equal(await restarted.operationRegion(config, 'Two'), 'us');
@@ -417,6 +424,7 @@ test('saving a matching account after direct Temu login binds shop IDs without s
   const manager = createTemuLoginAccounts(apiFor(), {
     session: async () => ({ name: 'One' }),
     recover: async () => assert.fail('Unexpected login'),
+    readShopMenu: async () => [{ shopName: 'One', managementType: 'semi' }, { shopName: 'Two', managementType: 'full' }],
     readAccountShops: async (_, seller, signal, opts) => ({
       sameLogin: opts.matchPhone === '+86' + credential.identifier,
       shopId: '202', shops: [{ shopId: '202', shopName: 'One' }],
@@ -428,6 +436,8 @@ test('saving a matching account after direct Temu login binds shop IDs without s
   const result = await call('save', credential);
   assert.equal(result.current.accountId, result.accounts[0].id);
   assert.equal(result.accounts[0].shops[0].shopId, '202');
+  assert.equal(result.current.managementType, 'semi');
+  assert.deepEqual(result.accounts[0].shops.map(row => row.managementType), ['semi', 'full']);
   assert.equal(JSON.stringify(result).includes(credential.identifier), false);
 });
 

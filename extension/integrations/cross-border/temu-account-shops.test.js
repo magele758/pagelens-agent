@@ -34,7 +34,8 @@ test('serialized shop menu handler confines clicks to one unique native shop, ne
       if (e.target !== doc.body.firstElementChild) clicked.push(e.target.className);
     });
     const inspect = window.eval('(' + inspectShopMenu.toString() + ')');
-    assert.deepEqual(Array.from(await inspect(url, 'One')), names);
+    assert.deepEqual(Array.from(await inspect(url, 'One'), row => [row.shopName, row.managementType]),
+      names.map(name => [name, 'semi']));
     assert.equal(menu.hidden, true);
     assert.equal(await inspect(url, 'One', 'Two', ['One', 'Two']), null);
     assert.equal(await inspect(url, 'Two', 'One', names), null);
@@ -68,7 +69,7 @@ test('verified shop identities combine direct and company rows and reject confli
   } finally { window.close(); }
 });
 
-test('an open semi-managed menu keeps the header identity and strips only the nested badge', async () => {
+test('a mixed menu identifies each row independently, preserving the header and literal shop names', async () => {
   const shops = ['One', 'Two', 'Three 半托管'];
   const { window } = new JSDOM(`
     <div class="account-info_accountInfo__a"><div class="account-info_mallInfo__b"><div>One</div></div></div>
@@ -77,7 +78,7 @@ test('an open semi-managed menu keeps the header identity and strips only the ne
         <div class="account-info_renderMallList__e">
           ${shops.map((name, i) => `<div class="account-info_mallSection__f">
             <div class="account-info_mallInfo__b"><div class="outerWrapper account-info_mallName__g">
-              <span>${name}</span><div class="account-info_semiTag__h">半托管</div>
+              <span>${name}</span>${i === 2 ? '<div class="account-info_semiTag__h">半托管</div>' : ''}
             </div></div>
             ${i === 0 ? '<div class="account-info_currentMallTag__i">当前登录</div>' : ''}
           </div>`).join('')}
@@ -97,7 +98,8 @@ test('an open semi-managed menu keeps the header identity and strips only the ne
     const identity = window.eval('(' + inspectHostedSellerPage.toString() + ')');
     const read = () => identity('temu', { identityOnly: true, preferSellerHeader: true });
     const original = doc.body.innerHTML;
-    assert.deepEqual([...(await inspect(url, 'One') || [])], shops);
+    assert.deepEqual(Array.from(await inspect(url, 'One'), row => [row.shopName, row.managementType]),
+      [['One', 'full'], ['Two', 'full'], ['Three 半托管', 'semi']]);
     assert.equal(read().name, 'One');
     assert.equal(doc.body.innerHTML, original);
     assert.equal(await inspect(url, 'One', 'Two半托管', shops), null);
