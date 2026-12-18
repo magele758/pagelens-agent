@@ -113,6 +113,11 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     fetchImpl,
     sleep,
     getTab = tabId => getXhsTab(tabId, tabs),
+    // Read-only inbox and Bot runs must not POST note ids unless a caller opts in.
+    allowBackendDedupWrite = false,
+    confirmBackendDedupWrite = null,
+    dedupScopeStatus = null,
+    syncBackendDedup,
   } = deps;
   const request = normalizeXhsCollectJob(job);
   const { criteria } = request;
@@ -176,6 +181,10 @@ export async function runXhsCollectAutomation(job, deps = {}) {
       gatewayBaseUrl: request.crmBaseUrl,
       fetchImpl,
       storage, settings, signal, tabs, scripting, requireHost, pacer, selectors, sleep,
+      dedupScopeStatus,
+      syncBackendDedup,
+      allowBackendDedupWrite,
+      confirmBackendDedupWrite,
     });
     return {
       ok: result.ok !== false,
