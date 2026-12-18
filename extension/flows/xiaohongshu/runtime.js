@@ -767,6 +767,15 @@ export async function runXhsLeadDiscovery({
     };
 
     const selectKeywordSort = async (keyword, sortMode, beforeUrl, beforeNoteIds) => {
+      const urlSortParam = (href) => {
+        try { return new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || "general"; }
+        catch { return ""; }
+      };
+      const expectedSortParam = (mode) => (
+        mode === "latest" ? "time_descending"
+          : mode === "hot" ? "popularity_descending"
+            : "general"
+      );
       try {
         const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
         if (sorted?.sortSelected !== true) return { shouldNavigate: true };
@@ -775,8 +784,14 @@ export async function runXhsLeadDiscovery({
         if (sorted.sortChanged !== true) {
           const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
           pageUrl = check.url || pageUrl;
+          const targetSort = expectedSortParam(sortMode);
+          const beforeSort = urlSortParam(beforeUrl);
+          const afterSort = urlSortParam(pageUrl);
+          const sortConfirmedByUrl = targetSort === "general"
+            ? (afterSort === "general" && beforeSort !== "general")
+            : (afterSort === targetSort);
           const feedChanged = Array.isArray(check.notes) && !sameVisibleNoteIds(beforeNoteIds, visibleNoteIds(check.notes));
-          if (pageUrl === beforeUrl && !feedChanged) return { shouldNavigate: sorted.sortChanged === false };
+          if (!sortConfirmedByUrl && !feedChanged) return { shouldNavigate: sorted.sortChanged === false };
         }
         if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true };
         rememberPage(pageUrl);

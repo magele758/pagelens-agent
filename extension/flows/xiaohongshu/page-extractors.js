@@ -393,14 +393,16 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const classes = typeof el.className === "string" ? el.className.split(/\s+/u) : [...(el.classList || [])];
       return classes.includes("active") || classes.includes("selected") || classes.includes("current");
     };
+    const urlSortOf = (href) => {
+      try { return new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || "general"; }
+      catch { return "general"; }
+    };
     const urlMatchesSort = (href) => {
-      let sortParam = "";
-      try { sortParam = new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || ""; }
-      catch { sortParam = ""; }
+      const sortParam = urlSortOf(href);
       if (wanted.has("time_descending")) return sortParam === "time_descending";
       if (wanted.has("popularity_descending")) return sortParam === "popularity_descending";
-      if (wanted.has("general")) return sortParam === "" || sortParam === "general";
-      return Boolean(sortParam) && wanted.has(sortParam);
+      if (wanted.has("general")) return sortParam === "general";
+      return sortParam !== "general" && wanted.has(sortParam);
     };
     const nodes = [...document.querySelectorAll("[data-sort], .filter button, .filter a, .filter li, .filter span, .filters button, .filters li, .sort-bar button, .sort-bar li, button, [role='tab']")];
     const inFilter = nodes.filter(el => el.closest(".filter, .filters, .sort-bar, .search-filter, [class*='filter'], [class*='sort']"));
@@ -414,7 +416,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const afterUrl = pageUrl();
       const nowActive = isActiveSortEl(target);
       sortSelected = true;
-      sortChanged = Boolean((afterUrl !== beforeUrl && urlMatchesSort(afterUrl)) || (!wasActive && nowActive));
+      sortChanged = Boolean((urlMatchesSort(afterUrl) && urlSortOf(afterUrl) !== urlSortOf(beforeUrl)) || (!wasActive && nowActive));
       sortLabel = textOf(target) || target.getAttribute("data-sort") || "";
     } else {
       const hint = aliases.find(item => /[\u4e00-\u9fff]/u.test(item)) || aliases[aliases.length - 1] || sort;

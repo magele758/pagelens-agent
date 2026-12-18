@@ -735,6 +735,37 @@ test("readXhsSearchAndTopics select-sort skips disabled controls and reports sor
   }
 });
 
+test("readXhsSearchAndTopics ignores unrelated query changes as sort confirmation", () => {
+  const base = `${ORIGIN}/search_result?keyword=${encodeURIComponent("护肤")}`;
+  const general = mount(base, `<div class="sort-bar"><button type="button" id="inert-general">综合</button></div>`);
+  try {
+    general.document.querySelector("#inert-general").addEventListener("click", () => {
+      general.window.history.pushState({}, "", `${base}&x=1`);
+    });
+    const sorted = general.run(readXhsSearchAndTopics, { action: "select-sort", sort: "general" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(new URL(sorted.url).searchParams.get("x"), "1");
+    assert.equal(new URL(sorted.url).searchParams.has("sort"), false);
+  } finally {
+    general.close();
+  }
+
+  const latest = mount(base, `<div class="sort-bar"><button type="button" id="inert-latest">最新</button></div>`);
+  try {
+    latest.document.querySelector("#inert-latest").addEventListener("click", () => {
+      latest.window.history.pushState({}, "", `${base}&x=1`);
+    });
+    const sorted = latest.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, false);
+    assert.equal(new URL(sorted.url).searchParams.get("x"), "1");
+    assert.equal(new URL(sorted.url).searchParams.has("sort"), false);
+  } finally {
+    latest.close();
+  }
+});
+
 test("readXhsSearchAndTopics does not report a general sort change while latest stays active", () => {
   const url = buildSearchUrl("防晒", { sort: "general" });
   const page = mount(url, `
