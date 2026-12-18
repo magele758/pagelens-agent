@@ -9,6 +9,13 @@ import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { commercialPlan, sourceVariants } from "./tiktok-mx-commerce.mjs";
+export {
+  gatePtcToolCall,
+  executePtcToolCall,
+  PTC_DENIED_TOOLS,
+  PTC_TOOL_WHITELIST,
+  PTC_SELLER_READ_FUNCTIONS,
+} from "../extension/lib/agent/ptc-tool-gate.js";
 const execute = promisify(execFile);
 
 export function selectDetails(source, sellerLimit = null) {

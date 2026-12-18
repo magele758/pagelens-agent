@@ -1102,3 +1102,111 @@ assert.equal(cold.copy.salesAndShipping.skus[0].priceMXN, 220);
   assert.equal(summary.firstRefreshMatched, true);
   assert.deepEqual(await fs.readdir(queue), [request.id + ".json"]);
 }
+
+{
+  const {
+    executePtcToolCall,
+    PTC_DENIED_TOOLS,
+    PTC_TOOL_WHITELIST,
+    PTC_SELLER_READ_FUNCTIONS,
+  } = await import("./tiktok-mx-ptc.mjs");
+  const { BRIDGE_FORBIDDEN_TOOLS } = await import("../extension/lib/relay/protocol.js");
+  const { createDraftTransport } = await import("../extension/skills/tiktok-mx-draft/tiktok-mx-native.mjs");
+  let nativeCount = 0;
+  const native = () => {
+    nativeCount += 1;
+    return { ok: true };
+  };
+  const denied = (out, label) => {
+    assert.equal(out.allowed, false, label);
+    assert.equal(out.nativeCommands, 0, label);
+    assert.equal(nativeCount, 0, label);
+    assert.equal(typeof out.denial, "string", label);
+    assert.ok(out.denial.includes('"ok":false') || out.denial.includes("code"), label + " " + out.denial);
+  };
+  for (const tool of ["run_shell", "hub_delegate", "solve_risk_control"]) {
+    nativeCount = 0;
+    denied(await executePtcToolCall({ tool, args: { command: "id", ptc: true }, native }), tool);
+    assert.equal(PTC_DENIED_TOOLS.has(tool), true, tool);
+    assert.equal(PTC_TOOL_WHITELIST.includes(tool), false, tool);
+  }
+  assert.equal(PTC_TOOL_WHITELIST.includes("run_js"), false);
+  for (const code of ["document.title", "1+1", "sellerRead()"]) {
+    nativeCount = 0;
+    denied(await executePtcToolCall({ tool: "run_js", args: { code, ptc: true }, native }), code);
+  }
+  nativeCount = 0;
+  denied(
+    await executePtcToolCall({ tool: "seller_page_fn", args: { fn: "sellerRead", code: "sellerRead()" }, native }),
+    "seller read with script",
+  );
+  nativeCount = 0;
+  denied(
+    await executePtcToolCall({ tool: "click", args: { code: "1+1" }, native }),
+    "page write hiding a script",
+  );
+  nativeCount = 0;
+  denied(
+    await executePtcToolCall({ tool: "seller_page_fn", args: { fn: "document.title" }, native }),
+    "unregistered page function",
+  );
+  nativeCount = 0;
+  const blockedWrite = await executePtcToolCall({ tool: "trusted_type", args: { value: "hola" }, native });
+  assert.ok(blockedWrite.decision, "trusted_type consulted trust");
+  if (blockedWrite.decision.decision !== "allow") {
+    assert.equal(blockedWrite.allowed, false);
+    assert.equal(blockedWrite.nativeCommands, 0);
+    assert.equal(nativeCount, 0);
+  }
+  const page = "https://seller.tiktokshopglobalselling.com/product/create?shop_region=MX";
+  nativeCount = 0;
+  const sameOriginWrite = await executePtcToolCall({
+    tool: "trusted_type",
+    args: { value: "hola" },
+    targetUrl: page,
+    userUrl: page,
+    native,
+  });
+  if (sameOriginWrite.decision?.decision === "deny") {
+    assert.equal(sameOriginWrite.nativeCommands, 0);
+    assert.equal(nativeCount, 0);
+  } else {
+    assert.equal(sameOriginWrite.allowed, true);
+    assert.equal(sameOriginWrite.nativeCommands, 1);
+    assert.equal(nativeCount, 1);
+  }
+  nativeCount = 0;
+  const read = await executePtcToolCall({ tool: "seller_page_fn", args: { fn: "sellerRead" }, native });
+  assert.equal(read.allowed, true);
+  assert.equal(read.fn, "sellerRead");
+  assert.equal(read.nativeCommands, 1);
+  assert.equal(nativeCount, 1);
+  assert.equal(PTC_SELLER_READ_FUNCTIONS.has("sellerRead"), true);
+  const unread = await executePtcToolCall({ tool: "seller_page_fn", args: { fn: "formState" } });
+  assert.equal(unread.allowed, true);
+  assert.equal(unread.nativeCommands, 0);
+  assert.ok(BRIDGE_FORBIDDEN_TOOLS.includes("run_js"));
+
+  const sourceId = "1729600000000000001";
+  const draftUrl = "https://seller.tiktokshopglobalselling.com/product/edit-draft/1729600000000000002?shop_region=MX";
+  let hostCalls = 0;
+  const transport = createDraftTransport(sourceId, async (tool) => {
+    hostCalls += 1;
+    assert.notEqual(tool, "run_shell");
+    assert.notEqual(tool, "hub_delegate");
+    assert.notEqual(tool, "solve_risk_control");
+    return { ok: true, result: { tabId: 9 } };
+  }, async () => draftUrl);
+  const job = (tool, args) => transport({ action: "bridge_call", request: { tool, args } });
+  await job("open_tab", { url: draftUrl });
+  assert.equal(hostCalls, 1);
+  await job("run_js", { tabId: 9, code: "return 1" });
+  assert.equal(hostCalls, 2);
+  await assert.rejects(job("run_js", { tabId: 9, code: "document.title", ptc: true }), /"ok":false|code|PTC tool denied/);
+  assert.equal(hostCalls, 2);
+  await assert.rejects(job("run_shell", { tabId: 9 }), /Unexpected draft tool/);
+  assert.equal(hostCalls, 2);
+  await job("trusted_type", { tabId: 9, value: "host" });
+  assert.equal(hostCalls, 3);
+  console.log("PTC tool gate denies shell, delegate, risk control, and arbitrary scripts");
+}

@@ -21,7 +21,12 @@ import {
   toOpenAIMessages,
   toOpenAITools,
 } from "./chrome-loop-codec.js";
-import { createChromeToolGate, executeChromeToolCalls } from "./chrome-loop-tools.js";
+import { applyReadRepeatGuard, createChromeToolGate, executeChromeToolCalls } from "./chrome-loop-tools.js";
+import {
+  createCjkFoldBudgeter,
+  createKernelAutoCompactor,
+  createKernelViewPreparer,
+} from "./view-compactor.js";
 
 export { MAX_TURNS, resolveMaxTurns };
 export const LOOP_ENGINE_ID = "ppeng-agent-loop-mini";
@@ -207,6 +212,26 @@ async function runKernelLoop(host, userText, options) {
     };
   }
   const abortControllers = new Map([[session.id, abortController]]);
+  const getHistoryBudgetTokens = () => {
+    const raw = host.contextLimits?.inputTokens ?? host.maxInputTokens;
+    const input = Number(raw);
+    if (Number.isFinite(input) && input > 0) return Math.max(4096, input - 4096);
+    return 24000;
+  };
+  const compactView = createKernelViewPreparer({
+    sessionId,
+    getHistoryBudgetTokens,
+    config: host.compaction,
+    onMicroCompact(stats) {
+      traceSteps.push({ type: "micro_compacted", turn: turnsUsed, ...stats, timestamp: Date.now() });
+    },
+  });
+  const autoCompact = createKernelAutoCompactor({
+    store,
+    sessionId,
+    getHistoryBudgetTokens,
+    summarizeFn: async () => "",
+  });
   const assembled = createMiniAssembledLoop({
     io: {
       store,
@@ -292,7 +317,23 @@ async function runKernelLoop(host, userText, options) {
           allowExternalAiTools: false,
         };
       },
-      executeToolCalls: (toolCalls) => runTools(toolCalls),
+      prepareMessagesForModel: compactView,
+      autoCompact,
+      applyFoldBudget: createCjkFoldBudgeter({ getHistoryBudgetTokens }),
+      executeToolCalls: async (toolCalls) => {
+        const history = foldedToChromeHistory(store.foldMessages(session.id));
+        const { allowed, blocked } = applyReadRepeatGuard({ gate, calls: toolCalls, history, traceSteps });
+        const ran = allowed.length ? await runTools(allowed) : [];
+        if (!blocked.length) return ran;
+        const byId = new Map(ran.map((result) => [result.toolCallId, result]));
+        for (const result of blocked) byId.set(result.toolCallId, result);
+        return (toolCalls || []).map((call) => byId.get(call.toolCallId) ?? {
+          toolCallId: call.toolCallId,
+          name: call.name,
+          ok: false,
+          content: "missing tool result",
+        });
+      },
       sessionAbortControllers: abortControllers,
     },
     config: {

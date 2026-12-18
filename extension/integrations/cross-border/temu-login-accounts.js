@@ -53,6 +53,16 @@ function safeAccountLabel(label, credential) {
     .replace(/[^\s@]+@[^\s@]+/gu, '••••');
 }
 
+// Older session caches contain names only. Never infer a mode from those
+// names, an account label or a partial userInfo response.
+function menuRows(menu) {
+  return (menu || []).map(row => typeof row === 'string' ? { shopName: row } : row);
+}
+
+function menuNamesOf(view) {
+  return view?.menuShops?.map(row => row.shopName) ?? view?.menuNames;
+}
+
 function safeEntry(entry, availableWorkbench) {
   return {
     id: entry.id, platformId: platformIdOf(entry), kind: entry.kind,
@@ -259,7 +269,7 @@ export function createTemuLoginAccounts(api, {
     const shopMenus = Object.fromEntries(value.accounts.filter(row => row.kind === 'local' && value.shopMenus?.[row.id])
       .map(row => [row.id, value.shopMenus[row.id]]));
     const view = value.currentView;
-    if (view?.accountId && view.menuNames?.length) shopMenus[view.accountId] = view.menuNames;
+    if (view?.accountId && view.menuShops?.length) shopMenus[view.accountId] = view.menuShops;
     value = { ...value, shopMenus };
     if (!rememberAccounts) {
       await storage.set({ [stateKey]: value });
@@ -312,13 +322,15 @@ export function createTemuLoginAccounts(api, {
   async function sellerCurrent(current, seller, signal, entry, observedOnLogin) {
     const site = boundedLabel(await readSite(api, seller, signal, { includeRegion: true }).catch(() => ''));
     signal?.throwIfAborted();
-    const known = current.accounts.find(row => row.id === current.verifiedId);
+    const known = entry ?? current.accounts.find(row => row.id === current.verifiedId);
     const shops = known?.shops || [];
     const membership = observedOnLogin === undefined && known ? await readShopMembership(seller, signal) : observedOnLogin;
     const name = shopKey(seller.name);
     const menu = known?.kind === 'local' ? await readShopMenu(api, seller, signal).catch(() => null) : null;
     signal?.throwIfAborted();
-    const names = menu?.includes(name) ? menu : [];
+    const rows = menuRows(menu);
+    const menuShops = rows.some(row => row.shopName === name) ? rows : [];
+    const names = menuShops.map(row => row.shopName);
     const prior = shopKey(current.verifiedShop);
     const sameIds = shops.length && membership?.shops.length === shops.length &&
       shops.every(shop => membership.shops.some(row => row.shopId === shop.shopId));
@@ -326,7 +338,7 @@ export function createTemuLoginAccounts(api, {
     // native menu can link partial observations, never conflicting identities.
     const idsConsistent = membership && shops.every(old => membership.shops.every(row =>
       (old.shopId === row.shopId) === (shopKey(old.shopName) === shopKey(row.shopName))));
-    const priorMenu = current.currentView?.accountId === known?.id && current.currentView?.menuNames;
+    const priorMenu = current.currentView?.accountId === known?.id && menuNamesOf(current.currentView);
     const followsMenu = names.includes(prior) && (!priorMenu?.length ||
       (priorMenu.length === names.length && priorMenu.every(n => names.includes(n)))) &&
       !current.accounts.some(row => row !== known && row.shops?.some(shop => names.includes(shopKey(shop.shopName))));
@@ -335,12 +347,20 @@ export function createTemuLoginAccounts(api, {
       (priorMenu?.length || shops.some(old => membership.shops.some(row => row.shopId === old.shopId)));
     const knownAccount = shops.length ? sameIds || partialIds : prior === name || followsMenu;
     const accountId = (entry && (observedOnLogin || !shops.length) && entry.id) || (knownAccount && known?.id) || '';
+    const observed = membership && (partialIds
+      ? [...membership.shops, ...shops.filter(old => !membership.shops.some(row => row.shopId === old.shopId))]
+      : membership.shops);
+    const observedShops = observed?.map(shop => {
+      const key = shopKey(shop.shopName);
+      const unique = !observed.some(other => other !== shop && shopKey(other.shopName) === key);
+      const mode = (unique && menuShops.find(row => row.shopName === key)?.managementType) ||
+        shops.find(old => old.shopId === shop.shopId && shopKey(old.shopName) === key)?.managementType;
+      return mode ? { ...shop, managementType: mode } : shop;
+    });
     return {
       status: 'logged-in', accountId, shopId: membership?.shopId || '', shopName: boundedLabel(seller.name), site,
-      ...(accountId && names.length && { menuNames: names }),
-      ...(accountId && membership && { observedShops: partialIds
-        ? [...membership.shops, ...shops.filter(old => !membership.shops.some(row => row.shopId === old.shopId))]
-        : membership.shops }),
+      ...(accountId && names.length && { menuShops }),
+      ...(accountId && observedShops && { observedShops }),
     };
   }
 
@@ -364,14 +384,14 @@ export function createTemuLoginAccounts(api, {
     if (!entry.credential || view?.status !== 'logged-in' || view.accountId || !view.shopId ||
         current.accounts.some(row => row.id !== entry.id && row.shops?.some(shop => shop.shopId === view.shopId))) return;
     const signal = AbortSignal.timeout(12000);
-    const seller = await session('temu', { signal, chromeApi: api, keep: true, keepLoginTab: false, region: 'global' });
+    const seller = await session('temu', { signal, chromeApi: api, keep: true, accountOnly: true, waitForSellerRedirect: true, keepLoginTab: false, region: 'global' });
     if (!seller) return;
     try {
       if (shopKey(seller.name) !== shopKey(view.shopName)) return;
       const { countryCode, phone } = entry.credential;
       const found = await readAccountShops(api, seller, signal, { matchPhone: countryCode + phone });
       if (found?.sameLogin && found.shopId === view.shopId && found.shops.some(shop => shop.shopId === view.shopId))
-        return found.shops;
+        return sellerCurrent(current, seller, signal, entry, found);
     } finally { await seller.release?.().catch(() => {}); }
   }
 
@@ -440,16 +460,18 @@ export function createTemuLoginAccounts(api, {
     for (const [index, row] of accounts.entries()) {
       if (row.platformId !== 'temu') continue;
       const entry = current.accounts[index];
-      const names = row === account ? active.menuNames : current.shopMenus?.[row.id];
+      const menu = menuRows(row === account ? active.menuShops ?? active.menuNames : current.shopMenus?.[row.id]);
       const rows = row.shops;
-      if (row.kind === 'local' && names?.length) {
-        row.shops = names.map(shopName => {
+      if (row.kind === 'local' && menu.length) {
+        row.shops = menu.map(({ shopName, managementType }) => {
           const matches = rows.filter(shop => shopKey(shop.shopName) === shopName);
-          return { ...(matches.length === 1 ? matches[0] : {}), shopName, fromMenu: true };
+          return { ...(matches.length === 1 ? matches[0] : {}), shopName, ...(managementType && { managementType }), fromMenu: true };
         });
       }
       row.shops = row.shops.map(shop => ({ ...shop, ...shopRegion(entry, shop.shopName, shop.shopId) }));
     }
+    const managementType = account?.shops.find(shop => shopKey(shop.shopName) === shopKey(active.shopName) &&
+      (!active.shopId || shop.shopId === active.shopId))?.managementType;
     return {
       platforms: platformsFor(current),
       accounts,
@@ -457,6 +479,7 @@ export function createTemuLoginAccounts(api, {
         platformId: 'temu', status: active.status, accountId: account?.id || '',
         identifierMasked: account?.identifierMasked || '', shopName: safeAccountLabel(active.shopName),
         ...(active.shopId && { shopId: active.shopId }),
+        ...(managementType && { managementType }),
         ...(account && active.shopName && shopRegion(current.accounts.find(row => row.id === account.id), active.shopName, active.shopId)),
         site: safeAccountLabel(active.site), message: boundedLabel(active.message),
         ...(active.popupHelp && { popupHelp: true }),
@@ -560,11 +583,11 @@ export function createTemuLoginAccounts(api, {
       // Opening the panel must never create a seller tab or initiate a login.
       if (!current.verifiedId || current.pendingId || switching) return viewOf(current, config);
       const signal = AbortSignal.timeout(15000);
-      const seller = await session('temu', { signal, chromeApi: browser, keep: true, region: 'global', create: false })
+      const seller = await session('temu', { signal, chromeApi: browser, keep: true, accountOnly: true, region: 'global', create: false })
         .catch(() => null);
       if (!seller) return viewOf(current, config);
       try {
-        if (current.currentView?.menuNames?.length && shopKey(seller.name) === shopKey(current.currentView.shopName))
+        if (current.currentView?.menuShops?.length && shopKey(seller.name) === shopKey(current.currentView.shopName))
           return viewOf(current, config);
         if (boundedLabel(seller.name) && seller.name !== '当前登录的 Temu 店铺')
           await rememberActive(current, await sellerCurrent(current, seller, signal));
@@ -576,8 +599,8 @@ export function createTemuLoginAccounts(api, {
       const signal = AbortSignal.timeout(action === 'refresh' ? 160_000 : 30_000);
       try {
         await readSellerRights();
-        const seller = checking
-          ? await session('temu', { signal, chromeApi: browser, keep: true, keepLoginTab: false, region: 'global' })
+        const seller = action === 'refresh'
+          ? await session('temu', { signal, chromeApi: browser, keep: true, accountOnly: true, waitForSellerRedirect: true, keepLoginTab: false, region: 'global' })
             .catch(error => { if (!usableLogin.has(error.code)) throw error; return null; })
           : await currentSeller(signal, browser);
         let active = signedOut();
@@ -624,7 +647,8 @@ export function createTemuLoginAccounts(api, {
     }
     if (action === 'switch-shop') {
       requireTemu(input.platformId);
-      const { menuNames, accountId, shopName } = current.currentView || {};
+      const { accountId, shopName } = current.currentView || {};
+      const menuNames = menuNamesOf(current.currentView);
       const target = shopKey(input.shopName);
       const fail = () => accountError('shop-switch', '店铺状态已变化，请刷新状态核对当前店铺。');
       if (entry.kind !== 'local' || current.pendingId || switching || entry.id !== current.verifiedId ||
@@ -653,8 +677,9 @@ export function createTemuLoginAccounts(api, {
           if (shopKey(next.name) === shopName) continue;
           if (shopKey(next.name) !== target) throw fail();
           const active = await sellerCurrent(current, next, signal);
-          if (active.accountId !== entry.id || active.menuNames?.length !== menuNames.length ||
-              !menuNames.every(n => active.menuNames.includes(n))) throw fail();
+          const nextNames = menuNamesOf(active);
+          if (active.accountId !== entry.id || nextNames?.length !== menuNames.length ||
+              !menuNames.every(n => nextNames.includes(n))) throw fail();
           await rememberActive(current, active);
           return result();
         } finally { await next.release?.().catch(() => {}); }
@@ -691,14 +716,14 @@ export function createTemuLoginAccounts(api, {
         label: safeAccountLabel(input.label, credential), region,
         ...(credential && { credential, countryCode: credential.countryCode, identifierMasked: maskPhone(credential.phone) }) };
       const linked = await matchManualShop(current, created).catch(() => null);
-      if (linked) created.shops = linked.map(shop => ({ ...shop,
+      if (linked) created.shops = linked.observedShops.map(shop => ({ ...shop,
         site: shop.shopId === current.currentView.shopId ? current.currentView.site :
           existing?.shops?.find(row => row.shopId === shop.shopId)?.site || '' }));
       await save({ ...current, accounts: existing ? current.accounts.map(row => row === existing ? created : row) : [...current.accounts, created],
         ...(credential && !current.selectedId && current.currentView?.status !== 'logged-in' &&
           { selectedId: created.id, selectionCleared: false }),
         ...(linked && { selectedId: created.id, verifiedId: created.id, selectionCleared: false,
-          verifiedShop: current.currentView.shopName, currentView: { ...current.currentView, accountId: created.id } }),
+          verifiedShop: current.currentView.shopName, currentView: linked }),
       }, true);
       return result();
     }

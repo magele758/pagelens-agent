@@ -1,5 +1,6 @@
 import { detectThrottleSignal, getOriginPacer } from '../../../lib/agent/origin-pacer.js';
 import { getTabGate } from '../../../lib/agent/tab-gate.js';
+import { assertSellerSnapshot } from '../../shared/seller-assert.js';
 
 const ORIGIN = 'https://seller.shopee.cn';
 const NEW = '/portal/mtsku/new';
@@ -367,6 +368,7 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
     let globalItemId;
     let clicked = false;
     let repairAttempted = false;
+    let previousHash = null;
     const noteSiteSignal = details => {
       if (!pacer) return;
       const text = typeof details === 'string' ? details : details?.text;
@@ -384,6 +386,48 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
       return {
         ...replayReceipt, ...extra, status, ...(globalItemId && { globalItemId }), ...(details && { details }),
       };
+    };
+    const sellerStop = (state, pageUrl) => {
+      if (!state || typeof state !== 'object') return null;
+      const stage = typeof state.stage === 'string' ? state.stage : '';
+      const explicitCode = typeof state.code === 'string' ? state.code.trim() : '';
+      const anchorMissing = state.anchorPresent === false || stage === 'missing-anchor' || stage === 'anchor-missing'
+        || explicitCode === 'missing-anchor' || explicitCode === 'anchor-missing';
+      const blocking = new Set(['login-required', 'verification-required', 'dialog-open', 'page-changed', 'missing-anchor', 'anchor-missing']);
+      const stageCode = blocking.has(stage) ? stage : '';
+      const businessHash = typeof state.businessHash === 'string' ? state.businessHash.trim() : '';
+      const prior = (typeof state.previousHash === 'string' && state.previousHash.trim()) || previousHash || '';
+      const url = (typeof state.url === 'string' && state.url.trim()) || (typeof pageUrl === 'string' ? pageUrl : '');
+      let urlBlocked = false;
+      if (url) {
+        try { urlBlocked = !target(url, shopId); } catch { urlBlocked = true; }
+      }
+      const code = explicitCode || stageCode || (anchorMissing ? 'missing-anchor' : urlBlocked ? 'page-changed' : '');
+      const stale = Boolean(businessHash && prior && businessHash === prior);
+      if (!code && !urlBlocked && !stale && !anchorMissing) {
+        if (businessHash) previousHash = businessHash;
+        return null;
+      }
+      const snapshot = assertSellerSnapshot({
+        url, code, businessHash, previousHash: prior,
+        ...(typeof state.rowCount === 'number' ? { rowCount: state.rowCount } : {}),
+        ...(url ? { allowedUrl: value => { try { return Boolean(target(value, shopId)); } catch { return false; } } } : {}),
+        ...(anchorMissing ? { anchorPresent: false } : {}),
+        quintuple: {
+          windowId: state.windowId ?? null,
+          businessObject: state.businessObject ?? state.itemId ?? state.draftId ?? sku ?? title ?? null,
+          beforeState: state.beforeState ?? prior ?? null,
+          action: mode,
+          expectedPostcondition: state.expectedPostcondition ?? 'seller-snapshot-changed',
+        },
+      });
+      if (snapshot?.status === 'ok') {
+        if (businessHash) previousHash = businessHash;
+        return null;
+      }
+      return result(snapshot.status, state.error || snapshot.code || snapshot.status, {
+        sellerAssert: snapshot, code: snapshot.code || code, retry: false, submitCount: snapshot.submitCount ?? 0,
+      });
     };
     const readTab = async (requireComplete = false, requireActive = false) => {
       const tab = await tabs.get(tabId);
@@ -465,7 +509,8 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
         signal?.throwIfAborted();
         const current = await readTab(true);
         if (current?.pathname !== NEW || expectedBinding && current.href !== expectedBinding.url) {
-          return { stage: 'page-changed', error: 'Shopee 新增商品页已变化。' };
+          const observed = { stage: 'page-changed', code: 'page-changed', url: current?.href, error: 'Shopee 新增商品页已变化。' };
+          return { stage: 'page-changed', error: observed.error, sellerStop: sellerStop(observed, current?.href) };
         }
         await tabs.update(tabId, { active: true });
         let visibleForm;
@@ -479,7 +524,12 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
           visibleForm = page;
           return page.buttonReady || page.accepted || page.fieldRejection ? page : null;
         }, CREATE_FOCUS_WAIT_MS, 100) ?? visibleForm;
-        if (!preparation) return { stage: 'page-changed', error: '未能确认当前 Shopee 商品表单。' };
+        if (!preparation) {
+          const observed = { stage: 'page-changed', code: 'page-changed', error: '未能确认当前 Shopee 商品表单。' };
+          return { stage: 'page-changed', error: observed.error, sellerStop: sellerStop(observed) };
+        }
+        const preparationStop = sellerStop(preparation, preparation.binding?.url);
+        if (preparationStop) return { ...preparation, sellerStop: preparationStop };
         if (preparation.busy || preparation.accepted) {
           return { stage: 'loading', error: 'Shopee 正在处理该商品，请核对提交结果。' };
         }
@@ -496,7 +546,8 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
         const click = await operate(action, creationRoute, binding, {
           foreground: true, allowCleanRetry, allowReviewSummary: Boolean(ignoredSummary),
         });
-        return { ...click, binding };
+        const clickStop = sellerStop(click, binding?.url);
+        return clickStop ? { ...click, binding, sellerStop: clickStop } : { ...click, binding };
       }, signal);
     const repairRejectedForm = async (outcome, phase) => {
       if (repairAttempted || !recoverForm || !outcome.binding || !outcome.issues?.length) return false;
@@ -512,10 +563,24 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
     };
     const clickWithRecovery = async (action, binding, phase) => {
       let attempt = await clickVerifiedForm(action, binding);
+      if (attempt.sellerStop) return attempt;
       if (await repairRejectedForm(attempt, phase)) {
         attempt = await clickVerifiedForm(action, attempt.binding, phase === 'after-validation');
       }
       return attempt;
+    };
+    const stoppedClick = async state => {
+      if (!state?.sellerStop) return null;
+      if (clicked && state.stage !== 'clicked') {
+        clicked = false;
+        await storage.remove(key);
+      }
+      return state.sellerStop;
+    };
+    const livePageStop = async () => {
+      const live = (await tabs.get(tabId))?.url;
+      if (!live || target(live, shopId)) return null;
+      return sellerStop({ stage: 'page-changed', code: 'page-changed', url: live });
     };
     const reportForm = (status, outcome, fallback) => {
       const detail = outcome?.error || fallback;
@@ -599,6 +664,8 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
         if (!found?.itemId || (!sku && !recoveringPublish)) {
           return result('submission-unknown', '此前提交尚未核实，请先在 Shopee 后台核对。');
         }
+        const recoveredStop = sellerStop(found);
+        if (recoveredStop) return recoveredStop;
         if (!recoveringPublish) globalItemId = found.itemId;
         await persist(recoveringPublish ? 'published' : 'created', recoveringPublish ? { shopItemId: found.itemId } : {});
         return result('skipped', '已在 Shopee 核对到此前提交的记录。', recoveringPublish ? { shopItemId: found.itemId } : {});
@@ -609,6 +676,8 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
       if (preflight) return null;
       if (!globalItemId) {
         const click = await clickWithRecovery(mode, undefined, 'before-create');
+        const clickStopped = await stoppedClick(click);
+        if (clickStopped) return clickStopped;
         if (click.stage !== 'clicked') {
           if (clicked) {
             clicked = false;
@@ -620,6 +689,7 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
           let outcome = await waitForCreateOutcome(click.binding);
           if (outcome?.binding) {
             const retry = await clickWithRecovery('retry-create', outcome.binding, 'after-validation');
+            if (retry.sellerStop) return retry.sellerStop;
             // Always keep the original creating receipt while confirmation is uncertain.
             if (retry.stage === 'clicked') {
               outcome = await waitForCreateOutcome(retry.binding, false);
@@ -632,10 +702,14 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
             const problem = await checkCreateForm(click.binding).catch(() => null);
             if (problem?.issues?.length) outcome = { ...outcome, issues: problem.issues };
           }
+          const outcomeStop = outcome && sellerStop(outcome);
+          if (outcomeStop) return outcomeStop;
           if (outcome?.stage === 'form') return reportForm('submission-unknown', outcome, 'Shopee 表单有必填项待核对。');
           if (outcome?.stage === 'list' && !(await readTab())) await tabs.update(tabId, { url: globalListUrl(shopId) });
           const found = outcome?.stage === 'list' && await lookup('global-item', sku ? { applySearch: false, timeout: 3000 } : undefined);
           if (found?.stage !== 'global-item') return result('submission-unknown', '创建按钮已点击，全球商品列表尚未核对到唯一编号。');
+          const foundStop = sellerStop(found) || await livePageStop();
+          if (foundStop) return foundStop;
           globalItemId = found.itemId;
           await persist('created');
           return result('created');
@@ -654,6 +728,8 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
           return itemId;
         });
         if (!selected) return result('submission-unknown', '创建按钮已点击，尚未获取全球商品编号。');
+        const selectedStop = await livePageStop();
+        if (selectedStop) return selectedStop;
         globalItemId = selected;
         await persist('created');
       } else {
@@ -665,24 +741,42 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
         const state = await operate('read', routeForItem);
         return state.stage === 'select-shop' ? state : null;
       });
-      if (!select?.single || (await operate('next', routeForItem)).stage !== 'clicked') {
+      const selectStop = select && sellerStop(select);
+      if (selectStop) return selectStop;
+      const next = await operate('next', routeForItem);
+      const nextStop = sellerStop(next);
+      if (nextStop) return nextStop;
+      if (!select?.single || next.stage !== 'clicked') {
         return result('needs-review', '商品已创建，请在 Shopee 确认唯一目标店铺。');
       }
       const pricing = await until(async () => {
         const state = await operate('read', routeForItem);
         return state.stage === 'review-prices' && state.ready;
       });
-      if (!pricing || (await operate('review', routeForItem)).stage !== 'clicked') {
+      const pricingStop = pricing && sellerStop(pricing);
+      if (pricingStop) return pricingStop;
+      const review = await operate('review', routeForItem);
+      const reviewStop = sellerStop(review);
+      if (reviewStop) return reviewStop;
+      if (!pricing || review.stage !== 'clicked') {
         return result('needs-review', '商品已创建，Shopee 尚未显示可确认的店铺售价。');
       }
       const confirmation = await until(async () => {
         const state = await operate('read', routeForItem);
         return state.stage === 'confirm-publish' ? state : null;
       });
+      const confirmationStop = confirmation && sellerStop(confirmation);
+      if (confirmationStop) return confirmationStop;
       if (!confirmation?.sameShop) return result('needs-review', '商品已创建，店铺发布确认未匹配。');
       await persist('publishing');
       clicked = true;
-      if ((await operate('confirm', routeForItem)).stage !== 'clicked') {
+      const confirmClick = await operate('confirm', routeForItem);
+      const confirmStop = sellerStop(confirmClick);
+      if (confirmStop) {
+        if (confirmClick.stage !== 'clicked') await persist('created');
+        return confirmStop;
+      }
+      if (confirmClick.stage !== 'clicked') {
         await persist('created');
         return result('needs-review', '商品已创建，发布确认按钮已变化。');
       }
@@ -691,6 +785,8 @@ export async function submitShopeeListing({ tabId, shopId, input, mode, replayRe
       await tabs.update(tabId, { url: `${ORIGIN}${SHOP_LIST}?cnsc_shop_id=${shopId}` });
       const found = await lookup('shop-item');
       if (found?.stage !== 'shop-item') return result('submission-unknown', '已提交上架，店铺商品列表尚未查到该货号。');
+      const foundStop = sellerStop(found) || await livePageStop();
+      if (foundStop) return foundStop;
       await persist('published', { shopItemId: found.itemId });
       return result('published', undefined, { shopItemId: found.itemId });
     } catch (error) {

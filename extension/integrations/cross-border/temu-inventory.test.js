@@ -230,3 +230,19 @@ test('unknown operating region keeps the product snapshot but does not collect g
   assert.match(result.data.issues[0], /未核实账号经营区域/u);
   assert.equal(uploads, 0);
 });
+
+test('publishes a verified empty active snapshot without sending a page', async () => {
+  const empty = { ...snapshot, total: 0, productCount: 0, skcCount: 0, skuCount: 0, products: [], pageSize: null };
+  const { deps } = fixture([empty], snapshot);
+  const phases = [];
+  const receipt = await executeTemuInventory(params, {
+    uploadInventory: async ({ phase }) => {
+      phases.push(phase);
+      return { snapshotId: 'empty-snapshot' };
+    },
+  }, deps);
+  assert.deepEqual(phases, ['begin', 'commit']);
+  assert.equal(receipt.status, 'completed');
+  assert.equal(receipt.message, '当前店铺没有在售商品。');
+  assert.equal(receipt.data.catalogSnapshotId, 'empty-snapshot');
+});

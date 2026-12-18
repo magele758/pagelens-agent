@@ -394,7 +394,7 @@ async function readTemuInventoryTab({
       const oldPageStillVisible = page.size === 500 && previous?.size < Math.min(page.size, page.total) &&
         page.recordsKey === previous.recordsKey && page.scroll?.end === previous.scroll?.end &&
         page.scroll?.height === previous.scroll?.height && page.records.length <= previous.size;
-      return now() - stableSince >= (oldPageStillVisible ? 8000 : fastSweep && !heavyPages ? 350 : 1250);
+      return now() - stableSince >= (oldPageStillVisible ? 8000 : fastSweep && !heavyPages && page.total > 0 ? 350 : 1250);
     }, recoverPages ? readWait : heavyPages ? 60_000 : 12_500, inScope, () => { fingerprint = undefined; });
   }
 
@@ -404,11 +404,24 @@ async function readTemuInventoryTab({
   async function readFirstPage() {
     if (activeOnly) {
       const allowedScope = page => inScope(page) || page.allScope === true && page.selectedAll === true;
-      const ready = page => firstPage(page) && Number.isSafeInteger(page.liveCount) &&
-        (inScope(page) || Number.isSafeInteger(page.size) && page.size > 0 &&
-          (page.allCount == null || page.allCount === page.total));
+      // Empty shops may have neither a page size nor an operable On Sale tab.
+      // Keep polling All while the initial zero counters can still hydrate.
+      let emptySince;
+      const resetEmpty = () => { emptySince = undefined; };
+      const ready = page => {
+        if (firstPage(page) && page.confirmedEmpty && page.total === 0 && page.liveCount === 0 &&
+            page.allCount === 0 && page.selectedAll && !page.records.length) {
+          emptySince ??= now();
+          return now() - emptySince >= 1250;
+        }
+        resetEmpty();
+        return firstPage(page) && Number.isSafeInteger(page.liveCount) &&
+          (inScope(page) || Number.isSafeInteger(page.size) && page.size > 0 &&
+            (page.allCount == null || page.allCount === page.total));
+      };
       const deadline = now() + (recoverPages ? readWait : heavyPages ? 60_000 : 12_500);
-      let initial = await waitFor(ready, deadline - now(), allowedScope);
+      let initial = await waitFor(ready, deadline - now(), allowedScope, resetEmpty);
+      if (emptySince !== undefined) return initial;
       if (!inScope(initial)) {
         await paceNavigation?.();
         for (;;) {
@@ -419,7 +432,8 @@ async function readTemuInventoryTab({
           if (!["loading", "scope-changed"].includes(opened.code) || now() >= deadline)
             throw Error(opened.error || "未能切换到 Temu 在售商品页签。");
           await pause(signal, 150);
-          initial = await waitFor(ready, deadline - now(), allowedScope);
+          initial = await waitFor(ready, deadline - now(), allowedScope, resetEmpty);
+          if (emptySince !== undefined) return initial;
           if (inScope(initial)) break;
         }
       }
@@ -570,6 +584,12 @@ async function readTemuInventoryTab({
     }
     await waitForNavigation();
     current = await readFirstPage();
+    if (!baseline && activeOnly && current.confirmedEmpty && current.total === 0 && current.liveCount === 0 &&
+        !current.records.length && !current.more) {
+      const { ordered, ...counts } = combineInventoryPages(new Map(), 0, 0, true);
+      return { account, startedAt, scannedAt: now(), pages: 1, total: 0, pageSize: current.size,
+        liveCount: 0, ...counts, confirmedEmpty: true, issues };
+    }
     if (preferPageSize === "auto") preferPageSize = current.total > 20 ? 500 : 20;
     if (current.total > 0 && current.size !== preferPageSize) {
       let selected = await choosePageSize(preferPageSize);
@@ -1525,6 +1545,13 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
     if (!initial.complete && !initial.partial && !canResumeSeed)
       return { ...initial, pages: findings.size, concurrency: 1, workerMode,
         visibleWorkers: visibleWorkers.size, elapsedMs: now() - startedAt };
+    // No stream pages to upload. Publish the verified empty snapshot via begin/commit.
+    if (initial.confirmedEmpty && initial.complete) {
+      const result = { ...initial, scope, fresh: true, concurrency: 1, workerMode,
+        visibleWorkers: visibleWorkers.size, elapsedMs: now() - startedAt };
+      if (maxPages === undefined) result.cached = await saveTemuInventory(result, cacheOptions).catch(() => false);
+      return result;
+    }
     if (cacheHit && cached) {
       const current = combineInventoryPages(new Map([[1, { page: 1, rows: cached.products, hiddenVariantRows: 0 }]]),
         initial.total, initial.liveCount, activeOnly);

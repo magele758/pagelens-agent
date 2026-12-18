@@ -1,19 +1,19 @@
 import { inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
 import { normalizeShopName } from './temu-shop.js';
 
-function catalogTab(tab) {
+function accountTab(tab) {
   if (!Number.isInteger(tab?.id) || tab.incognito || tab.discarded || tab.pendingUrl || tab.status !== 'complete') return false;
   try {
     const url = new URL(tab.url);
     return !url.username && !url.password && /^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(url.origin) &&
-      url.pathname.replace(/\/$/u, '') === '/goods/list';
+      ['/', '/main', '/home', '/portal', '/portal/', '/goods/list', '/goods/list/'].includes(url.pathname);
   } catch { return false; }
 }
 
 // Runs only in the verified seller document. Return public shop identities, never seller user data.
 export async function fetchSellerAccountShops(expectedUrl, shopName, match) {
   if (location.href !== expectedUrl || !/^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(location.origin) ||
-      !/^\/goods\/list\/?$/u.test(location.pathname)) return null;
+      !['/', '/main', '/home', '/portal', '/portal/', '/goods/list', '/goods/list/'].includes(location.pathname)) return null;
   const numId = value => (typeof value === 'string' || Number.isSafeInteger(value)) &&
     /^[1-9]\d{0,31}$/u.test(String(value)) ? String(value) : '';
   const name = value => typeof value === 'string' && value.length <= 120 && !/\p{Cc}/u.test(value)
@@ -71,7 +71,7 @@ export async function fetchSellerAccountShops(expectedUrl, shopName, match) {
 }
 
 export async function readTemuAccountShops(api, seller, signal, { reportSignOut = false, matchPhone } = {}) {
-  if (!catalogTab(seller?.tab)) return null;
+  if (!accountTab(seller?.tab)) return null;
   const { id, url, windowId } = seller.tab;
   const name = normalizeShopName(seller.name);
   const execute = async (func, args, documentId) => {
@@ -98,14 +98,15 @@ export async function readTemuAccountShops(api, seller, signal, { reportSignOut 
   const live = await api.tabs.get(id).catch(() => null);
   signal?.throwIfAborted();
   return after?.documentId === before.documentId && matches(after) &&
-    catalogTab(live) && live.url === url && live.windowId === windowId ? data.result : null;
+    accountTab(live) && live.url === url && live.windowId === windowId ? data.result : null;
 }
 
-// Serialized into the top frame. The menu only establishes names. Never use a
+// Serialized into the top frame. The menu establishes names and management modes only. Never use a
 // row index or a display name as a mall ID, or interact with confirmation dialogs.
 export async function inspectShopMenu(expectedUrl, current, target, expectedNames) {
   if (location.href !== expectedUrl || location.origin !== 'https://agentseller.temu.com' ||
-      !/^\/goods\/list\/?$/u.test(location.pathname)) return null;
+      !['/', '/main', '/home', '/portal', '/portal/', '/goods/list', '/goods/list/'].includes(location.pathname)) return null;
+  if (target && !['/goods/list', '/goods/list/'].includes(location.pathname)) return null;
   const visible = el => el?.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
   const unique = (root, part) => {
     const items = [...root.querySelectorAll('[class*="account-info_' + part + '__"]')].filter(visible);
@@ -128,13 +129,22 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
         continue;
       }
       const nodes = rows.map(row => unique(row, 'mallName'));
-      // Temu nests the semi-managed badge inside mallName. Strip only the
-      // badge on a detached copy, never a substring of a real shop name.
-      const names = nodes.map(node => {
+      // In this switcher full management is the unbadged default. Read the
+      // badge separately: a real shop name can itself contain “半托管”.
+      const shops = nodes.map((node, index) => {
         const copy = node?.cloneNode(true);
-        copy?.querySelectorAll('[class*="account-info_semiTag__"]').forEach(tag => tag.remove());
-        return label(copy);
+        const badge = '[class*="account-info_semiTag__"],[class*="account-info_fullTag__"]';
+        copy?.querySelectorAll(badge).forEach(tag => tag.remove());
+        const row = rows[index];
+        const tags = [...row.querySelectorAll(badge)].filter(visible);
+        // Some layouts put the badge beside mallName instead of inside it.
+        const siblings = [...row.children].filter(el => !el.contains(node) && /^(半|全)托管$/u.test(label(el)) && visible(el));
+        const modes = new Set([...tags, ...siblings].map(label));
+        const mode = modes.size ? [...modes][0] : '全托管';
+        const managementType = modes.size > 1 ? '' : mode === '半托管' ? 'semi' : mode === '全托管' ? 'full' : '';
+        return { shopName: label(copy), ...(managementType && { managementType }) };
       });
+      const names = shops.map(shop => shop.shopName);
       const active = rows.filter(row => row.innerText.split(/\n/u).some(line => line.trim() === '当前登录'));
       if (location.href !== expectedUrl || label(unique(button, 'mallInfo')) !== current ||
           active.length !== 1 || names[rows.indexOf(active[0])] !== current ||
@@ -146,7 +156,7 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
         switching = true;
         nodes[names.indexOf(target)].click();
       }
-      return names;
+      return shops;
     }
     return null;
   } finally {
@@ -156,7 +166,7 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
 
 export async function readTemuShopMenu(api, seller, signal, target = '', expectedNames = []) {
   const tab = seller?.tab;
-  if (!catalogTab(tab) || new URL(tab.url).origin !== 'https://agentseller.temu.com') return null;
+  if (!accountTab(tab) || new URL(tab.url).origin !== 'https://agentseller.temu.com') return null;
   signal?.throwIfAborted();
   const [reply] = await api.scripting.executeScript({
     target: { tabId: tab.id, frameIds: [0] }, world: 'ISOLATED', func: inspectShopMenu,
