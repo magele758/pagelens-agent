@@ -2402,6 +2402,51 @@ test("quick connect keeps an already connected local relay intact", async (t) =>
   assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
 });
 
+test("quick connect turns green when a healthy relay is already online and direct poll is skipped", async (t) => {
+  const relay = {
+    enabled: true,
+    connected: true,
+    state: "connected",
+    role: "leader",
+    isAuthLeader: true,
+    mode: "relay_token",
+    browserCount: 1,
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollNowResult: { ok: true, mode: "relay", skipped: true, reason: "relay_connected" },
+    pollerStatus: {
+      state: "relay_connected",
+      mode: "relay",
+      browserVendor: "chrome",
+      nextPollAt: 0,
+      lastTask: null,
+      lastError: "",
+    },
+    onMessage: async () => ({ ok: true, value: relay }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(20);
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  const status = ctx.q("[data-flow-release=status]");
+  assert.equal(quick.textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
+  assert.equal(status.textContent, "已通过本机中继连接，可直接接收 Bot 任务。");
+  assert.doesNotMatch(quick.textContent, /正在等待轮询确认登录状态/);
+  assert.doesNotMatch(status.textContent, /正在等待轮询确认登录状态/);
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, "true");
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
+});
+
 test("quick connect does not paint success when pollNow returns 401 or 403", async (t) => {
   for (const pollNowResult of [
     { ok: false, code: "auth_required", status: 401, state: "auth_required", lastError: "auth_required" },
