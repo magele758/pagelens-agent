@@ -1,0 +1,809 @@
+import assert from "node:assert/strict";
+import { describe, test } from "node:test";
+import { gatewayOriginPattern } from "../../../lib/flow-release/contract.js";
+import {
+  NOTE_LEDGER_DEFAULT_TTL_MS,
+  NOTE_LEDGER_FAILED_TTL_MS,
+  NOTE_LEDGER_HYDRATE_COOLDOWN_MS,
+  NOTE_LEDGER_MAX_ENTRIES,
+  NOTE_STATUS_STRENGTH,
+  XHS_DEDUP_PREF_KEY,
+  XHS_KEYWORD_STATE_KEY,
+  XHS_NOTE_LEDGER_KEY,
+  clearXhsNoteLedger,
+  getXhsNoteLedgerStats,
+  loadXhsDedupPref,
+  loadXhsKeywordRotationState,
+  loadXhsNoteLedger,
+  normalizeExcludeNoteIds,
+  normalizeNoteId,
+  pickNextKeywordSort,
+  pushXhsNotesToBackend,
+  recordXhsNotesToLedger,
+  resolveXhsDedupScope,
+  rotateKeywordsForRun,
+  saveXhsDedupPref,
+  saveXhsKeywordRotationState,
+  syncXhsNoteLedgerFromBackend,
+} from "../note-ledger.js";
+
+const NOW = Date.UTC(2026, 0, 15);
+const BASE = "https://crm.example/ai-agent-node";
+const XHS = "https://www.xiaohongshu.com";
+
+function noteUrl(id, token = "SECRET") {
+  return `${XHS}/explore/${id}?xsec_token=${token}&xsec_source=pc_search`;
+}
+
+function nid(index) {
+  return `n${String(index).padStart(4, "0")}`;
+}
+
+function flow(identity, extra = {}) {
+  return {
+    baseUrl: extra.baseUrl ?? BASE,
+    industryCode: extra.industryCode ?? "6",
+    ...(identity ? { identity } : {}),
+  };
+}
+
+function enterprise(tenantId = "42", userId = "7") {
+  return flow({ tenantId, userId, identify: "1" });
+}
+
+function personal(tenantId = "42", userId = "7") {
+  return flow({ tenantId, userId, identify: "0" });
+}
+
+function chromeArea(initial = {}) {
+  const bag = { ...initial };
+  return {
+    bag,
+    async get(key) {
+      if (typeof key === "string") return { [key]: bag[key] };
+      return { ...bag };
+    },
+    async set(items) {
+      Object.assign(bag, items);
+    },
+    async remove(key) {
+      delete bag[key];
+    },
+    clear() {
+      for (const key of Object.keys(bag)) delete bag[key];
+    },
+  };
+}
+
+function callbackArea() {
+  const bag = {};
+  return {
+    bag,
+    get(key, callback) {
+      callback({ [key]: bag[key] });
+    },
+    set(items, callback) {
+      Object.assign(bag, items);
+      callback?.();
+    },
+    remove(key) {
+      delete bag[key];
+    },
+    clear() {
+      for (const key of Object.keys(bag)) delete bag[key];
+    },
+  };
+}
+
+function memoryArea() {
+  const bag = {};
+  return {
+    bag,
+    async get(key) {
+      return bag[key] ?? null;
+    },
+    async set(key, value) {
+      bag[key] = value;
+    },
+  };
+}
+
+function jsonResponse(body, status = 200) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function recorder(handler) {
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    let body = null;
+    if (typeof init.body === "string" && init.body) body = JSON.parse(init.body);
+    calls.push({ url: String(url), init, body });
+    return handler(String(url), init, calls);
+  };
+  return { calls, fetchImpl };
+}
+
+function captureItem(id, { urlOnly = false } = {}) {
+  return {
+    ...(urlOnly ? {} : { sourceNoteId: id }),
+    sourceNoteUrl: `${XHS}/explore/${id}?xsec_token=LEAK${id}`,
+    title: `title-${id}`,
+    capturedAt: new Date(NOW).toISOString(),
+  };
+}
+
+describe("xhs note ledger", { concurrency: 1 }, () => {
+  test("normalizes plain ids, note URLs, and rejects unsafe strings", () => {
+    assert.equal(normalizeNoteId("  abcd1234  "), "abcd1234");
+    assert.equal(normalizeNoteId("a".repeat(64)), "a".repeat(64));
+    assert.equal(normalizeNoteId(noteUrl("AbC123xy", "TOP")), "AbC123xy");
+    assert.equal(normalizeNoteId(`${XHS}/search_result/efgh5678?xsec_token=T&xsec_source=pc_search`), "efgh5678");
+    assert.equal(normalizeNoteId(`${XHS}/discovery/item/ijkl9012?xsec_token=T`), "ijkl9012");
+    assert.equal(normalizeNoteId("/explore/mnop3456?xsec_token=T"), "mnop3456");
+
+    assert.equal(normalizeNoteId(""), "");
+    assert.equal(normalizeNoteId("abc"), "");
+    assert.equal(normalizeNoteId("a".repeat(65)), "");
+    assert.equal(normalizeNoteId("ab cd1234"), "");
+    assert.equal(normalizeNoteId("abcd.1234"), "");
+    assert.equal(normalizeNoteId("abcd1234?xsec_token=SECRET"), "");
+    assert.equal(normalizeNoteId("https://evil.example/explore/abcd1234"), "");
+    assert.equal(normalizeNoteId("javascript:alert(1)"), "");
+    assert.equal(normalizeNoteId("../abcd1234"), "");
+    assert.equal(normalizeNoteId(null), "");
+    assert.equal(normalizeNoteId({ noteId: "abcd1234" }), "");
+  });
+
+  test("normalizes exclude lists, dedupes, and caps", () => {
+    const listed = normalizeExcludeNoteIds([
+      "abcd1234",
+      noteUrl("abcd1234", "SECRET"),
+      "zzzz9999",
+      "no",
+      `${XHS}/explore/efgh5678?xsec_token=KEEP`,
+      "abcd1234",
+    ]);
+    assert.deepEqual(listed, ["abcd1234", "zzzz9999", "efgh5678"]);
+
+    const text = normalizeExcludeNoteIds("abcd1234,\n  efgh5678，ijkl9012\nbad id, zz");
+    assert.deepEqual(text, ["abcd1234", "efgh5678", "ijkl9012"]);
+    assert.deepEqual(normalizeExcludeNoteIds("abcd1234,efgh5678,ijkl9012", 2), ["abcd1234", "efgh5678"]);
+    assert.deepEqual(normalizeExcludeNoteIds(null), []);
+    assert.deepEqual(normalizeExcludeNoteIds("abcd1234", 0), []);
+  });
+
+  test("isolates enterprise, personal, and local scopes", () => {
+    const ent = resolveXhsDedupScope({
+      flowReleaseStatus: {
+        baseUrl: "https://CRM.Example/ai-agent-node/",
+        industryCode: "6",
+        identity: { tenantId: "42", userId: "7", identify: "1", industryCode: "8" },
+      },
+      settings: { crmBaseUrl: "https://settings.example/node/" },
+      baseUrl: "https://explicit.example",
+    });
+    assert.equal(ent.scopeKey, "ent:https://crm.example:42");
+    assert.equal(ent.gatewayOrigin, "https://crm.example");
+    assert.equal(ent.baseUrl, "https://crm.example/ai-agent-node");
+    assert.equal(ent.industryCode, "8");
+    assert.equal(ent.canSyncBackend, true);
+    assert.equal(resolveXhsDedupScope({
+      flowReleaseStatus: enterprise("99", "1"),
+    }).scopeKey, "ent:https://crm.example:99");
+
+    const user = resolveXhsDedupScope({ flowReleaseStatus: personal("42", "7") });
+    assert.equal(user.scopeKey, "usr:https://crm.example:42:7:0");
+    assert.equal(user.canSyncBackend, true);
+    const otherUser = resolveXhsDedupScope({ flowReleaseStatus: personal("42", "8") });
+    assert.notEqual(user.scopeKey, otherUser.scopeKey);
+
+    const userOnly = resolveXhsDedupScope({
+      flowReleaseStatus: flow({ userId: "7", identify: "0" }),
+    });
+    assert.equal(userOnly.scopeKey, "usr:https://crm.example:0:7:0");
+
+    const local = resolveXhsDedupScope({
+      flowReleaseStatus: { baseUrl: "https://crm.example/ai-agent-node/", industryCode: "6" },
+    });
+    assert.equal(local.scopeKey, "local:https://crm.example");
+    assert.equal(local.canSyncBackend, false);
+    assert.equal(resolveXhsDedupScope({}).scopeKey, "local:default");
+    assert.equal(resolveXhsDedupScope({}).canSyncBackend, false);
+
+    const cookie = resolveXhsDedupScope({ baseUrl: "https://crm.example", allowCookieSync: true });
+    assert.equal(cookie.scopeKey, "local:https://crm.example");
+    assert.equal(cookie.canSyncBackend, true);
+
+    const fromSettings = resolveXhsDedupScope({
+      settings: { crmBaseUrl: "https://settings.example/node/" },
+      baseUrl: "https://explicit.example/root/",
+    });
+    assert.equal(fromSettings.baseUrl, "https://settings.example/node");
+    assert.equal(fromSettings.canSyncBackend, false);
+
+    const localhost = resolveXhsDedupScope({
+      flowReleaseStatus: flow({ tenantId: "1", userId: "2", identify: "0" }, {
+        baseUrl: "http://127.0.0.1:8811/root/?token=1#panel",
+      }),
+    });
+    assert.equal(localhost.baseUrl, "http://127.0.0.1:8811/root");
+    assert.equal(localhost.gatewayOrigin, "http://127.0.0.1:8811");
+    assert.equal(localhost.canSyncBackend, true);
+    assert.equal(localhost.scopeKey, "usr:http://127.0.0.1:8811:1:2:0");
+
+    const otherOrigin = resolveXhsDedupScope({
+      flowReleaseStatus: flow({ tenantId: "42", userId: "7", identify: "1" }, { baseUrl: "https://other.example" }),
+    });
+    assert.notEqual(otherOrigin.scopeKey, ent.scopeKey);
+    assert.equal(NOTE_STATUS_STRENGTH.collected > NOTE_STATUS_STRENGTH.skipped, true);
+    assert.equal(NOTE_STATUS_STRENGTH.skipped > NOTE_STATUS_STRENGTH.failed, true);
+  });
+
+  test("keeps accounts in separate buckets and shares one enterprise pool", async () => {
+    const area = chromeArea();
+    const entA = enterprise("9", "1");
+    const entB = enterprise("9", "2");
+    const entC = enterprise("8", "1");
+    const person = personal("9", "1");
+    await recordXhsNotesToLedger([{ noteId: "entNote1", status: "collected", at: NOW }], {
+      storage: area, flowReleaseStatus: entA, now: NOW,
+    });
+    await recordXhsNotesToLedger([{ noteId: "usrNote1", status: "skipped", at: NOW }], {
+      storage: area, flowReleaseStatus: person, now: NOW,
+    });
+
+    const shared = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: entB, now: NOW });
+    assert.equal(shared.skipIds.has("entNote1"), true);
+    assert.equal(shared.skipIds.has("usrNote1"), false);
+    const otherTenant = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: entC, now: NOW });
+    assert.equal(otherTenant.totalActive, 0);
+    const personalLoad = await loadXhsNoteLedger({ storage: area, flowReleaseStatus: person, now: NOW });
+    assert.equal(personalLoad.skipIds.has("usrNote1"), true);
+    assert.equal(personalLoad.skipIds.has("entNote1"), false);
+    assert.equal(personalLoad.entries.usrNote1.status, "skipped");
+
+    const localA = await recordXhsNotesToLedger(["localNote"], {
+      storage: area,
+      flowReleaseStatus: { baseUrl: "https://a.example" },
+      now: NOW,
+    });
+    assert.equal(localA.added, 1);
+    const localB = await loadXhsNoteLedger({
+      storage: area,
+      flowReleaseStatus: { baseUrl: "https://b.example" },
+      now: NOW,
+    });
+    assert.equal(localB.totalActive, 0);
+    assert.equal(JSON.stringify(area.bag).includes("xsec_token"), false);
+  });
+
+  test("round-trips chrome, map, callback, and map-style storage", async () => {
+    const samples = [chromeArea(), new Map(), callbackArea(), memoryArea()];
+    for (const storage of samples) {
+      const saved = await recordXhsNotesToLedger([noteUrl("stor1234", "SECRET")], {
+        storage,
+        flowReleaseStatus: personal(),
+        now: NOW,
+      });
+      assert.equal(saved.added, 1);
+      assert.equal(saved.entries.stor1234.status, "collected");
+      const loaded = await loadXhsNoteLedger({ storage, flowReleaseStatus: personal(), now: NOW });
+      assert.equal(loaded.skipIds.has("stor1234"), true);
+      assert.equal(loaded.collectedCount, 1);
+      const raw = JSON.stringify(storage instanceof Map ? Object.fromEntries(storage) : storage.bag);
+      assert.equal(raw.includes("SECRET"), false);
+      assert.equal(raw.includes("xsec_token"), false);
+    }
+  });
+
+  test("expires collected and skipped after 30 days and failed after 1 day", async () => {
+    const area = chromeArea();
+    const opts = { storage: area, flowReleaseStatus: personal(), now: NOW };
+    await recordXhsNotesToLedger([
+      { noteId: "col1", status: "collected", at: NOW },
+      { noteId: "skip", status: "skipped", at: NOW },
+      { noteId: "fail", status: "failed", at: NOW },
+    ], opts);
+
+    const early = await loadXhsNoteLedger({ ...opts, now: NOW + NOTE_LEDGER_FAILED_TTL_MS - 1 });
+    assert.equal(early.totalActive, 3);
+    assert.equal(early.skipIds.has("col1"), true);
+    assert.equal(early.skipIds.has("skip"), true);
+    assert.equal(early.skipIds.has("fail"), false);
+    assert.equal(early.failedCount, 1);
+
+    const afterFail = await loadXhsNoteLedger({ ...opts, now: NOW + NOTE_LEDGER_FAILED_TTL_MS });
+    assert.equal(afterFail.entries.fail, undefined);
+    assert.equal(afterFail.entries.col1.status, "collected");
+    assert.equal(afterFail.entries.skip.status, "skipped");
+    assert.equal(JSON.stringify(area.bag).includes("\"fail\""), false);
+
+    const afterDefault = await loadXhsNoteLedger({ ...opts, now: NOW + NOTE_LEDGER_DEFAULT_TTL_MS });
+    assert.equal(afterDefault.totalActive, 0);
+    assert.equal(afterDefault.skipIds.size, 0);
+    const stats = await getXhsNoteLedgerStats({ ...opts, now: NOW + NOTE_LEDGER_DEFAULT_TTL_MS });
+    assert.deepEqual(stats, { total: 0, collected: 0, skipped: 0, failed: 0, hydratedAt: 0 });
+  });
+
+  test("never lets a weaker status downgrade a stronger one", async () => {
+    const area = chromeArea();
+    const opts = { storage: area, flowReleaseStatus: personal() };
+    await recordXhsNotesToLedger([{ noteId: "keep1234", status: "collected", at: 100 }], { ...opts, now: 100 });
+    const weaker = await recordXhsNotesToLedger([{ noteId: "keep1234", status: "failed", at: 999 }], { ...opts, now: 999 });
+    assert.equal(weaker.added, 0);
+    assert.equal(weaker.updated, 0);
+    assert.deepEqual(weaker.entries.keep1234, { status: "collected", at: 100 });
+
+    const skipped = await recordXhsNotesToLedger([{ noteId: "keep1234", status: "skipped", at: 500 }], { ...opts, now: 500 });
+    assert.equal(skipped.updated, 0);
+    assert.equal(skipped.entries.keep1234.status, "collected");
+
+    await recordXhsNotesToLedger([{ noteId: "grow1234", status: "failed", at: 100 }], { ...opts, now: 100 });
+    const upgraded = await recordXhsNotesToLedger([{ noteId: "grow1234", status: "collected", at: 50 }], { ...opts, now: 200 });
+    assert.equal(upgraded.updated, 1);
+    assert.deepEqual(upgraded.entries.grow1234, { status: "collected", at: 100 });
+
+    const newer = await recordXhsNotesToLedger([{ noteId: "grow1234", status: "collected", at: 150 }], { ...opts, now: 150 });
+    assert.equal(newer.updated, 1);
+    assert.equal(newer.entries.grow1234.at, 150);
+    const older = await recordXhsNotesToLedger([{ noteId: "grow1234", status: "collected", at: 120 }], { ...opts, now: 160 });
+    assert.equal(older.updated, 0);
+    assert.equal(older.entries.grow1234.at, 150);
+
+    const failedOnly = await loadXhsNoteLedger({ ...opts, now: 160 });
+    await recordXhsNotesToLedger([{ noteId: "temp1234", status: "failed", at: 160 }], { ...opts, now: 160 });
+    const view = await loadXhsNoteLedger({ ...opts, now: 160 });
+    assert.equal(view.skipIds.has("temp1234"), false);
+    assert.equal(view.skipIds.has("keep1234"), true);
+    assert.equal(failedOnly.scopeKey, view.scopeKey);
+  });
+
+  test("evicts the oldest entries past 5000", async () => {
+    const area = chromeArea();
+    const records = [];
+    for (let index = 0; index < NOTE_LEDGER_MAX_ENTRIES + 1; index += 1) {
+      records.push({ noteId: nid(index), status: "collected", at: NOW + index });
+    }
+    const saved = await recordXhsNotesToLedger(records, {
+      storage: area,
+      flowReleaseStatus: personal(),
+      now: NOW + NOTE_LEDGER_MAX_ENTRIES,
+    });
+    assert.equal(saved.totalActive, NOTE_LEDGER_MAX_ENTRIES);
+    assert.equal(saved.entries[nid(0)], undefined);
+    assert.equal(saved.entries[nid(1)].status, "collected");
+    assert.equal(saved.entries[nid(NOTE_LEDGER_MAX_ENTRIES)].status, "collected");
+    const stats = await getXhsNoteLedgerStats({
+      storage: area,
+      flowReleaseStatus: personal(),
+      now: NOW + NOTE_LEDGER_MAX_ENTRIES,
+    });
+    assert.equal(stats.total, NOTE_LEDGER_MAX_ENTRIES);
+    assert.equal(stats.collected, NOTE_LEDGER_MAX_ENTRIES);
+  });
+
+  test("bounds scope buckets and clears only the active scope", async () => {
+    const area = chromeArea();
+    for (let index = 1; index <= 17; index += 1) {
+      await recordXhsNotesToLedger([{ noteId: nid(index), status: "collected", at: NOW }], {
+        storage: area,
+        flowReleaseStatus: personal("1", String(1000 + index)),
+        now: NOW + index,
+      });
+    }
+    const keys = Object.keys(area.bag[XHS_NOTE_LEDGER_KEY].buckets);
+    assert.equal(keys.length, 16);
+    const oldest = resolveXhsDedupScope({ flowReleaseStatus: personal("1", "1001") }).scopeKey;
+    const newest = resolveXhsDedupScope({ flowReleaseStatus: personal("1", "1017") }).scopeKey;
+    assert.equal(keys.includes(oldest), false);
+    assert.equal(keys.includes(newest), true);
+
+    const cleared = await clearXhsNoteLedger({
+      storage: area,
+      flowReleaseStatus: personal("1", "1017"),
+      now: NOW + 20,
+    });
+    assert.equal(cleared.cleared, 1);
+    const gone = await getXhsNoteLedgerStats({
+      storage: area,
+      flowReleaseStatus: personal("1", "1017"),
+      now: NOW + 20,
+    });
+    assert.equal(gone.total, 0);
+    const kept = await loadXhsNoteLedger({
+      storage: area,
+      flowReleaseStatus: personal("1", "1016"),
+      now: NOW + 20,
+    });
+    assert.equal(kept.skipIds.has(nid(16)), true);
+  });
+
+  test("stores dedup preference, defaulting to enabled", async () => {
+    const area = chromeArea();
+    assert.deepEqual(await loadXhsDedupPref(area), { enabled: true });
+    assert.deepEqual(await saveXhsDedupPref({ enabled: false }, area), { enabled: false });
+    assert.deepEqual(await loadXhsDedupPref(area), { enabled: false });
+    assert.equal(area.bag[XHS_DEDUP_PREF_KEY].enabled, false);
+    assert.deepEqual(await saveXhsDedupPref({}, area), { enabled: true });
+    assert.deepEqual(await loadXhsDedupPref(new Map()), { enabled: true });
+  });
+
+  test("rotates keyword sort and multi-keyword order", async () => {
+    assert.equal(pickNextKeywordSort("防晒"), "general");
+    const stateFor = lastSort => ({ keywords: { "防晒": { lastSort, at: 1 } } });
+    assert.equal(pickNextKeywordSort("防晒", { rotationState: stateFor("general") }), "latest");
+    assert.equal(pickNextKeywordSort("防晒", { rotationState: { keywords: { "防晒": "latest" } } }), "hot");
+    assert.equal(pickNextKeywordSort("防晒", { rotationState: stateFor("hot") }), "general");
+    assert.equal(pickNextKeywordSort("防晒", { requestedSort: "hot" }), "hot");
+    assert.equal(pickNextKeywordSort("防晒", { requestedSort: "general", triedSorts: ["general"] }), "latest");
+    assert.equal(pickNextKeywordSort("防晒", { requestedSort: "auto", triedSorts: ["general"] }), "latest");
+    assert.equal(pickNextKeywordSort("防晒", { triedSorts: ["latest", "general"] }), "hot");
+    assert.equal(pickNextKeywordSort("防晒", { requestedSort: "hot", triedSorts: ["general"] }), "hot");
+    assert.equal(pickNextKeywordSort("防晒", { triedSorts: ["latest", "general", "hot"] }), "");
+    assert.equal(pickNextKeywordSort("#防晒", { rotationState: stateFor("general") }), "latest");
+
+    const first = rotateKeywordsForRun(["防晒", "面膜", "精华"]);
+    assert.deepEqual(first.keywords, ["防晒", "面膜", "精华"]);
+    assert.equal(first.nextOffset, 1);
+    const permuted = rotateKeywordsForRun(["精华", "防晒", "面膜"]);
+    assert.equal(permuted.setKey, first.setKey);
+    const second = rotateKeywordsForRun(["防晒", "面膜", "精华"], {
+      rotationState: { setOffsets: { [first.setKey]: first.nextOffset } },
+    });
+    assert.deepEqual(second.keywords, ["面膜", "精华", "防晒"]);
+    assert.equal(second.nextOffset, 2);
+    assert.deepEqual(rotateKeywordsForRun(["仅有"]), { keywords: ["仅有"], setKey: "", nextOffset: 0 });
+    assert.deepEqual(rotateKeywordsForRun(), { keywords: [], setKey: "", nextOffset: 0 });
+
+    const area = chromeArea();
+    const opts = { storage: area, flowReleaseStatus: personal(), now: NOW };
+    const keywords = {};
+    for (let index = 0; index < 201; index += 1) {
+      keywords[`kw${String(index).padStart(3, "0")}`] = { lastSort: "general", at: index };
+    }
+    const setOffsets = {};
+    for (let index = 0; index < 51; index += 1) setOffsets[`set-${index}`] = index;
+    setOffsets[first.setKey] = first.nextOffset;
+    const saved = await saveXhsKeywordRotationState({ keywords, setOffsets }, opts);
+    assert.equal(Object.keys(saved.keywords).length, 200);
+    assert.equal(saved.keywords.kw000, undefined);
+    assert.equal(saved.keywords.kw200.lastSort, "general");
+    assert.equal(saved.setOffsets["set-0"], undefined);
+    assert.equal(saved.setOffsets[first.setKey], 1);
+    const loaded = await loadXhsKeywordRotationState(opts);
+    assert.equal(loaded.setOffsets[first.setKey], 1);
+    const rotated = rotateKeywordsForRun(["防晒", "面膜", "精华"], { rotationState: loaded });
+    assert.deepEqual(rotated.keywords, ["面膜", "精华", "防晒"]);
+
+    await saveXhsKeywordRotationState({ keywords: { 面膜: { lastSort: "hot", at: 9 } }, setOffsets: {} }, {
+      storage: area,
+      flowReleaseStatus: personal("42", "8"),
+      now: NOW,
+    });
+    const mine = await loadXhsKeywordRotationState(opts);
+    const theirs = await loadXhsKeywordRotationState({
+      storage: area,
+      flowReleaseStatus: personal("42", "8"),
+      now: NOW,
+    });
+    assert.equal(mine.keywords["面膜"], undefined);
+    assert.equal(theirs.keywords["面膜"].lastSort, "hot");
+    assert.equal(area.bag[XHS_KEYWORD_STATE_KEY].v, 1);
+    assert.deepEqual(await loadXhsKeywordRotationState({ storage: area, now: NOW }), { keywords: {}, setOffsets: {} });
+    assert.deepEqual(await saveXhsKeywordRotationState(null, opts), { keywords: {}, setOffsets: {} });
+  });
+
+  test("hydrates from tier 2 and pushes note ids without PII", async () => {
+    const area = chromeArea();
+    const patterns = [];
+    const { calls, fetchImpl } = recorder((url) => {
+      if (url.endsWith("/api/crm/xhs/collected-notes/query")) {
+        return jsonResponse({
+          ok: true,
+          data: {
+            notes: [
+              { noteId: "col1note", status: "collected", at: NOW },
+              { noteId: "skipnote", status: "skipped", at: NOW },
+              { noteId: "failnote", status: "failed", at: NOW },
+              { url: noteUrl("url1note", "TOKENLEAK"), title: "secret title", xsec_token: "TOKENLEAK" },
+            ],
+            nextSince: "cursor-1",
+          },
+        });
+      }
+      if (url.endsWith("/api/crm/xhs/collected-notes/record")) {
+        return jsonResponse({ ok: true, data: { synced: 1 } });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const common = {
+      storage: area,
+      fetchImpl,
+      now: NOW,
+      flowReleaseStatus: enterprise(),
+      requestPermission: async (pattern) => {
+        patterns.push(pattern);
+        return true;
+      },
+    };
+    const synced = await syncXhsNoteLedgerFromBackend(common);
+    assert.equal(synced.ok, true);
+    assert.equal(synced.source, "collected_notes");
+    assert.equal(synced.added, 4);
+    assert.equal(synced.code, "ok");
+    assert.equal(patterns[0], gatewayOriginPattern(BASE));
+    assert.equal(calls[0].init.method, "POST");
+    assert.equal(calls[0].init.credentials, "include");
+    assert.equal(calls[0].init.headers.Accept, "application/json");
+    assert.equal(calls[0].init.headers["Content-Type"], "application/json");
+    assert.equal(calls[0].init.headers["x-industry-code"], "6");
+    assert.deepEqual(calls[0].body, { limit: 1000 });
+    const loaded = await loadXhsNoteLedger(common);
+    assert.equal(loaded.skipIds.has("col1note"), true);
+    assert.equal(loaded.skipIds.has("skipnote"), true);
+    assert.equal(loaded.skipIds.has("failnote"), false);
+    assert.equal(loaded.skipIds.has("url1note"), true);
+    assert.equal(loaded.nextSince, "cursor-1");
+    assert.equal(loaded.hydratedAt, NOW);
+    assert.equal(JSON.stringify(area.bag).includes("TOKENLEAK"), false);
+    assert.equal(JSON.stringify(area.bag).includes("secret title"), false);
+    assert.equal(JSON.stringify(area.bag).includes("xsec_token"), false);
+
+    const cached = await syncXhsNoteLedgerFromBackend({ ...common, now: NOW + 1000 });
+    assert.deepEqual(cached, { ok: true, source: "cached", added: 0, totalActive: 4, code: "cached" });
+    assert.equal(calls.length, 1);
+
+    const forced = await syncXhsNoteLedgerFromBackend({ ...common, now: NOW + 1000, force: true });
+    assert.equal(forced.source, "collected_notes");
+    assert.equal(forced.added, 0);
+    assert.deepEqual(calls[1].body, { limit: 1000, since: "cursor-1" });
+
+    const pushed = await pushXhsNotesToBackend([
+      { noteId: "col1note", status: "collected", at: NOW, url: noteUrl("col1note", "PUSHLEAK"), title: "hidden", xsec_token: "PUSHLEAK" },
+      { noteId: "failnote", status: "failed", at: NOW - 10 },
+    ], { ...common, now: NOW + 1000 });
+    assert.equal(pushed.ok, true);
+    assert.equal(pushed.synced, 1);
+    const payload = calls.at(-1).body;
+    assert.deepEqual(payload.notes.map(item => Object.keys(item).sort()), [
+      ["at", "noteId", "status"],
+      ["at", "noteId", "status"],
+    ]);
+    assert.equal(JSON.stringify(payload).includes("PUSHLEAK"), false);
+    assert.equal(JSON.stringify(payload).includes("hidden"), false);
+    assert.equal(JSON.stringify(payload).includes("xsec_token"), false);
+    const stats = await getXhsNoteLedgerStats(common);
+    assert.equal(stats.collected, 2);
+    assert.equal(stats.skipped, 1);
+    assert.equal(stats.failed, 1);
+    assert.equal(stats.hydratedAt, NOW + 1000);
+  });
+
+  test("falls back to live captures on tier 2 404 and remembers the gap", async () => {
+    const area = chromeArea();
+    const page = (count, offset, shape) => {
+      const items = Array.from({ length: count }, (_, index) => captureItem(nid(offset + index), { urlOnly: index === 0 && shape === "top" }));
+      items.push({ sourceNoteId: "x", title: "too-short" });
+      items.push({ sourceNoteUrl: "https://evil.example/explore/abcd9999", title: "evil" });
+      if (shape === "top") return { items };
+      return { ok: true, data: { items } };
+    };
+    const { calls, fetchImpl } = recorder((url) => {
+      if (url.includes("/collected-notes/query")) return jsonResponse({ ok: false }, 404);
+      if (url.includes("offset=0")) return jsonResponse(page(200, 0, "data"));
+      if (url.includes("offset=200")) return jsonResponse(page(2, 200, "top"));
+      throw new Error(`unexpected ${url}`);
+    });
+    const common = {
+      storage: area,
+      fetchImpl,
+      now: NOW,
+      flowReleaseStatus: enterprise(),
+      maxPages: 3,
+    };
+    const synced = await syncXhsNoteLedgerFromBackend(common);
+    assert.equal(synced.ok, true);
+    assert.equal(synced.source, "crm_captures");
+    assert.equal(synced.added, 202);
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].url, `${BASE}/api/crm/xhs/collected-notes/query`);
+    assert.equal(calls[1].url, `${BASE}/api/crm/captures?platform=xiaohongshu&limit=200&offset=0&sort=capturedAt`);
+    assert.equal(calls[1].init.method, "GET");
+    assert.equal(calls[1].init.headers["Content-Type"], undefined);
+    assert.equal(calls[1].init.headers["x-industry-code"], "6");
+    assert.equal(calls[1].init.credentials, "include");
+    assert.equal(calls[2].url.includes("offset=200"), true);
+    assert.equal(calls.some(call => call.url.includes("offset=400")), false);
+    const loaded = await loadXhsNoteLedger(common);
+    assert.equal(loaded.skipIds.has(nid(0)), true);
+    assert.equal(loaded.skipIds.has(nid(201)), true);
+    assert.equal(loaded.tier2UnsupportedAt, NOW);
+    assert.equal(JSON.stringify(area.bag).includes("LEAK"), false);
+    assert.equal(JSON.stringify(area.bag).includes("evil"), false);
+
+    const again = await syncXhsNoteLedgerFromBackend({
+      ...common,
+      now: NOW + NOTE_LEDGER_HYDRATE_COOLDOWN_MS,
+      force: true,
+    });
+    assert.equal(again.source, "crm_captures");
+    assert.equal(calls.filter(call => call.url.includes("collected-notes/query")).length, 1);
+    assert.equal(again.added, 0);
+
+    const pushed = await pushXhsNotesToBackend([{ noteId: nid(0), status: "collected", at: NOW }], {
+      ...common,
+      now: NOW + NOTE_LEDGER_HYDRATE_COOLDOWN_MS,
+    });
+    assert.deepEqual(pushed, { ok: false, synced: 0, code: "endpoint_not_available" });
+    assert.equal(calls.filter(call => call.url.includes("collected-notes/record")).length, 0);
+  });
+
+  test("stops capture pagination at maxPages when every page is full", async () => {
+    const area = chromeArea();
+    const { calls, fetchImpl } = recorder((url) => {
+      if (url.includes("/collected-notes/query")) return jsonResponse({ message: "missing" }, 404);
+      const offset = Number(new URL(url).searchParams.get("offset"));
+      const items = Array.from({ length: 200 }, (_, index) => ({ sourceNoteId: nid(offset + index) }));
+      return jsonResponse({ items });
+    });
+    const synced = await syncXhsNoteLedgerFromBackend({
+      storage: area,
+      fetchImpl,
+      now: NOW,
+      flowReleaseStatus: personal(),
+      maxPages: 2,
+    });
+    assert.equal(synced.ok, true);
+    assert.equal(synced.added, 400);
+    assert.equal(calls.filter(call => call.url.includes("/captures")).length, 2);
+  });
+
+  test("caches a tier 2 miss even when captures fail", async () => {
+    const area = chromeArea();
+    const { calls, fetchImpl } = recorder((url) => jsonResponse({ ok: false }, url.includes("/captures") ? 404 : 404));
+    const common = { storage: area, fetchImpl, now: NOW, flowReleaseStatus: personal(), force: true };
+    const first = await syncXhsNoteLedgerFromBackend(common);
+    assert.equal(first.ok, false);
+    assert.equal(first.code, "not_found");
+    assert.equal(first.source, "crm_captures");
+    const second = await syncXhsNoteLedgerFromBackend({ ...common, now: NOW + 60_000 });
+    assert.equal(second.code, "not_found");
+    assert.equal(calls.filter(call => call.url.includes("collected-notes/query")).length, 1);
+    assert.equal(calls.filter(call => call.url.includes("/captures")).length, 2);
+  });
+
+  test("does not throw on 401, 503, timeout, abort, or network errors", async () => {
+    const area = chromeArea();
+    const base = { storage: area, now: NOW, flowReleaseStatus: enterprise() };
+
+    const denied = recorder(() => jsonResponse({ ok: false }, 401));
+    const unauthorized = await syncXhsNoteLedgerFromBackend({ ...base, fetchImpl: denied.fetchImpl });
+    assert.equal(unauthorized.ok, false);
+    assert.equal(unauthorized.code, "unauthorized");
+    assert.equal(unauthorized.source, "collected_notes");
+    assert.equal(denied.calls.length, 1);
+
+    const unavailableFetch = recorder(() => jsonResponse({ ok: false }, 503));
+    const unavailable = await syncXhsNoteLedgerFromBackend({ ...base, fetchImpl: unavailableFetch.fetchImpl });
+    assert.equal(unavailable.code, "unavailable");
+    assert.equal(unavailableFetch.calls.length, 1);
+
+    const hanging = recorder((_url, init) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(jsonResponse({ ok: true, data: { notes: [] } })), 10_000);
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(new DOMException("aborted", "AbortError"));
+      };
+      if (init.signal?.aborted) onAbort();
+      else init.signal?.addEventListener("abort", onAbort, { once: true });
+    }));
+    const timed = await syncXhsNoteLedgerFromBackend({ ...base, fetchImpl: hanging.fetchImpl, timeoutMs: 40 });
+    assert.equal(timed.ok, false);
+    assert.equal(timed.code, "timeout");
+
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await syncXhsNoteLedgerFromBackend({
+      ...base,
+      signal: controller.signal,
+      fetchImpl: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(aborted.code, "aborted");
+
+    const inflight = new AbortController();
+    const inflightFetch = async (_url, init) => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => resolve(jsonResponse({ ok: true, data: { notes: [] } })), 5_000);
+      init.signal.addEventListener("abort", () => {
+        clearTimeout(timer);
+        reject(new DOMException("aborted", "AbortError"));
+      });
+      setTimeout(() => inflight.abort(), 15);
+    });
+    const stopped = await syncXhsNoteLedgerFromBackend({
+      ...base,
+      signal: inflight.signal,
+      fetchImpl: inflightFetch,
+      timeoutMs: 4_000,
+    });
+    assert.equal(stopped.code, "aborted");
+
+    const broken = await syncXhsNoteLedgerFromBackend({
+      ...base,
+      fetchImpl: async () => {
+        throw new Error("boom");
+      },
+    });
+    assert.equal(broken.code, "network");
+    const badPush = await pushXhsNotesToBackend([{ noteId: "abcd9999", status: "collected", at: NOW }], {
+      ...base,
+      fetchImpl: async () => jsonResponse({ ok: false }, 401),
+    });
+    assert.equal(badPush.ok, false);
+    assert.equal(badPush.code, "unauthorized");
+    assert.equal(badPush.synced, 0);
+
+    const blocked = await syncXhsNoteLedgerFromBackend({
+      ...base,
+      requestPermission: async () => false,
+      fetchImpl: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(blocked.code, "permission_denied");
+    const threw = await syncXhsNoteLedgerFromBackend({
+      ...base,
+      requestPermission: async () => {
+        throw new Error("denied");
+      },
+      fetchImpl: async () => jsonResponse({ ok: true, data: { notes: [] } }),
+    });
+    assert.equal(threw.code, "permission_denied");
+
+    const previous = globalThis.chrome;
+    globalThis.chrome = {
+      permissions: {
+        async contains() {
+          return false;
+        },
+      },
+    };
+    try {
+      const contained = await syncXhsNoteLedgerFromBackend({
+        ...base,
+        fetchImpl: async () => jsonResponse({ ok: true, data: { notes: [] } }),
+      });
+      assert.equal(contained.code, "permission_denied");
+    } finally {
+      if (previous === undefined) delete globalThis.chrome;
+      else globalThis.chrome = previous;
+    }
+
+    const disabled = await syncXhsNoteLedgerFromBackend({
+      storage: area,
+      now: NOW,
+      baseUrl: BASE,
+      fetchImpl: async () => {
+        throw new Error("should not fetch");
+      },
+    });
+    assert.equal(disabled.code, "sync_disabled");
+    const emptyPush = await pushXhsNotesToBackend([], base);
+    assert.deepEqual(emptyPush, { ok: true, synced: 0, code: "empty" });
+
+    const many = Array.from({ length: 201 }, (_, index) => ({
+      noteId: nid(index), status: "collected", at: NOW, url: noteUrl(nid(index), "NO"),
+    }));
+    const { calls, fetchImpl } = recorder(() => jsonResponse({ ok: true }));
+    const pushed = await pushXhsNotesToBackend(many, { ...base, fetchImpl });
+    assert.equal(pushed.ok, true);
+    assert.equal(pushed.synced, 200);
+    assert.equal(calls[0].body.notes.length, 200);
+    assert.equal(calls[0].url, `${BASE}/api/crm/xhs/collected-notes/record`);
+    assert.equal(JSON.stringify(calls[0].body).includes("xsec_token"), false);
+  });
+});
