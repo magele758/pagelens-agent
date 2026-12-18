@@ -1743,8 +1743,24 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor, floorBefore);
     assert.equal((await loadXhsNoteLedger(targetOpts)).skipIds.has("flaky001"), true);
 
-    // Once storage read recovers, clear persists the bumped epoch and blocks stale second-context writes.
+    // Rejected epoch write must also fail closed, preserve the bucket, and allow retry.
     failEpochGet = false;
+    let failEpochSet = true;
+    const flakyWriteStore = {
+      ...evictBag,
+      async set(items) {
+        if (items && Object.hasOwn(items, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY) && failEpochSet) {
+          throw new Error("transient storage write error");
+        }
+        return evictBag.set(items);
+      },
+    };
+    await assert.rejects(
+      () => clearXhsNoteLedger({ storage: flakyWriteStore, flowReleaseStatus: targetAccount, now: NOW }),
+      /transient storage write error/u,
+    );
+    assert.equal((await loadXhsNoteLedger(targetOpts)).skipIds.has("flaky001"), true);
+    failEpochSet = false;
     const secondCtxHydrateStart = deferred();
     const releaseSecondCtxHydrate = deferred();
     const secondCtxPushStart = deferred();

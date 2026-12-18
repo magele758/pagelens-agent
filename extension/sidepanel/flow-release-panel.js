@@ -1337,17 +1337,23 @@ export function bindFlowReleasePanel(root, {
       if (passThroughPoll) return await flowTasks.pollNow();
       if (type === "pl.flowTasks.status" && typeof flowTasks?.status === "function") return await flowTasks.status();
       const send = getChrome()?.runtime?.sendMessage;
-      if (typeof send !== "function") return null;
+      if (typeof send !== "function") {
+        return { ok: false, code: "runtime_unavailable", error: "无法联系扩展后台任务通道，请重新加载扩展后再试。" };
+      }
       return await send(message);
-    } catch {
-      return null;
+    } catch (error) {
+      return {
+        ok: false,
+        code: "runtime_error",
+        error: clampText(error?.message || String(error || ""), 160) || "无法联系扩展后台任务通道，请重新加载扩展后再试。",
+      };
     }
   }
 
   async function refreshPoller() {
     const raw = await sendFlowTask("pl.flowTasks.status");
     const parsed = unwrapRuntimeMessage(raw);
-    if (parsed && typeof parsed === "object") lastPollerStatus = parsed;
+    if (parsed && typeof parsed === "object" && parsed.ok !== false && parsed.state) lastPollerStatus = parsed;
     if (isDeviceRevoked(lastConfig, lastPollerStatus)) {
       text(pollerLine, REVOKED_POLLER_TEXT);
       applyDeviceLifecycle(lastConfig);
@@ -2231,12 +2237,12 @@ export function bindFlowReleasePanel(root, {
         presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
         return;
       }
-      if (isGeneralPollFailure(pollResult, priorPoller) && !liveRelayHealthy()) {
+      if ((!pollResult || isGeneralPollFailure(pollResult, priorPoller)) && !liveRelayHealthy()) {
         const detail = clampText(
           pollResult?.message || pollErrorText(pollResult?.error) || pollErrorText(pollResult?.lastError),
           160,
         );
-        presentQuickConnectAlert(detail || "任务通道尚未就绪，请确认已登录公司网关后再试。");
+        presentQuickConnectAlert(detail || "无法联系扩展后台任务通道，请确认已登录公司网关并重新加载扩展后再试。");
         return;
       }
       if (liveRelayHealthy() || relayConfirmsQuickConnect(pollResult)) {

@@ -255,18 +255,25 @@ async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {
   const next = await guarded(ctx, async () => {
     const tab = ctx.tab;
     const api = ctx.tabs || globalThis.chrome?.tabs;
+    let live = null;
     let liveUrl = currentUrl || tab?.url || "";
     if (forceSameUrl && Number.isInteger(tab?.id) && typeof api?.get === "function") {
       try {
-        const live = await api.get(tab.id);
-        if (live?.url) liveUrl = live.url;
-      } catch { /* fall back to observed URL */ }
+        live = await api.get(tab.id);
+      } catch {
+        return null;
+      }
+      if (!live || live.id !== tab.id) return null;
+      if (live.url) liveUrl = live.url;
     }
     if (forceSameUrl && (tab?.url === href || liveUrl === href) && (tab?.active === true || ctx.allowInactive)) {
       // Page controls can change the sort without changing the URL.
       if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
       const updated = await api.update(tab.id, { url: href, active: tab.active === true });
-      if (updated?.pendingUrl !== href && updated?.status !== "loading") return null;
+      const acceptedReload = live?.status === "loading"
+        ? (updated?.pendingUrl === href && live?.pendingUrl !== href)
+        : (updated?.pendingUrl === href || updated?.status === "loading");
+      if (!acceptedReload) return null;
     }
     const result = await openXhsWorkflowTab({
       tab,

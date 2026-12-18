@@ -1230,4 +1230,86 @@ await test("select-sort 或校验 read 在页面已跳到目标 URL 后抛错时
   }
 });
 
+await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空导航不得误判为排序成功", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  for (const mode of ["already-loading", "first-get-rejects"]) {
+    const makeHarness = () => {
+      const base = createHarness({
+        url: XHS_EXPLORE_URL,
+        submitSearchSort: "general",
+        ignoreUpdatesTo: [latestUrl, generalUrl],
+        search: {
+          [keyword]: {
+            general: { notes: [note("edgeNavOld1", "综合旧笔记")] },
+            latest: { notes: [note("edgeNavOld1", "综合旧笔记")] },
+          },
+        },
+      });
+      const origExec = base.opts.scripting.executeScript;
+      const origGet = base.opts.tabs.get;
+      let movedToLatest = false;
+      let rejectNextGet = false;
+      base.opts.scripting = {
+        async executeScript(req) {
+          const arg = req.args[0] || {};
+          if (arg.action === "select-sort" && arg.sort === "latest") {
+            movedToLatest = true;
+            rejectNextGet = mode === "first-get-rejects";
+            base.state.tab = {
+              ...base.state.tab,
+              url: latestUrl,
+              status: mode === "already-loading" ? "loading" : "complete",
+            };
+            base.state.scripts.push({ name: req.func.name, arg });
+            throw new Error("The frame was removed.");
+          }
+          return origExec(req);
+        },
+      };
+      base.opts.tabs = {
+        ...base.opts.tabs,
+        async get(id) {
+          if (rejectNextGet) {
+            rejectNextGet = false;
+            throw new Error("tab get failed");
+          }
+          const current = await origGet(id);
+          if (movedToLatest && mode === "already-loading" && current) {
+            return { ...current, status: "loading" };
+          }
+          return current;
+        },
+      };
+      return base;
+    };
+
+    const initH = makeHarness();
+    const initReport = await runXhsLeadDiscovery({
+      ...initH.opts,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      sort: "latest",
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(initH.state.clicks, []);
+    assert.deepEqual(initReport.summary.sortsTried, []);
+    assert.equal(initReport.summary.effectiveSort, null);
+
+    const fbH = makeHarness();
+    const fbReport = await runXhsLeadDiscovery({
+      ...fbH.opts,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      sort: "general",
+      excludeNoteIds: ["edgeNavOld1"],
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(fbH.state.clicks, []);
+    assert.deepEqual(fbReport.summary.sortsTried, ["general"]);
+    assert.equal(fbReport.summary.effectiveSort, "general");
+  }
+});
+
 console.log(`${passed} XHS runtime dedup tests passed`);

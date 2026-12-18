@@ -3028,3 +3028,31 @@ test("quick connect ignores delayed healthy relay status reply after newer waiti
   assert.doesNotMatch(ctx.q("[data-flow-release=status]").textContent, /已通过本机中继连接|已一键连接/);
   assert.notEqual(ctx.q("[data-flow-release=status]").dataset.tone, "ok");
 });
+
+test("quick connect alerts instead of showing green when background task poller is unreachable", async (t) => {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    flowRelease: {
+      connectGateway: async () => ({ ok: true, status: connectedGatewayStatus() }),
+      fetchCatalog: async () => ({ ok: true, mode: "remote", flows: [] }),
+      saveConfig: async (patch) => ({ ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true }),
+    },
+  });
+  ctx.window.chrome.runtime.sendMessage = async (message) => {
+    ctx.sentMessages.push(message);
+    if (message?.type === "pl.flowTasks.pollNow" || message?.type === "pl.flowTasks.status") {
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    }
+    return { ok: true, value: { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 } };
+  };
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(24);
+
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  assert.equal(ctx.q("[data-flow-release=quick-connect]").dataset.connected, undefined);
+  assert.equal(quick.dataset.tone, "alert");
+  assert.doesNotMatch(quick.textContent, /已一键连接|已通过本机中继连接/);
+  assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "一键连接并开启 Bot 接单");
+  assert.equal(ctx.q("[data-flow-release=status]").dataset.tone, "alert");
+});
