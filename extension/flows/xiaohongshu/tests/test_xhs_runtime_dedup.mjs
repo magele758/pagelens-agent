@@ -1164,4 +1164,70 @@ await test("select-sort 未找到控件但返回已含目标 sort 的 URL 时，
   assert.equal(fbReport.summary.effectiveSort, "general");
 });
 
+await test("select-sort 或校验 read 在页面已跳到目标 URL 后抛错时，空导航不得误判成功", async () => {
+  const keyword = "护肤";
+  const generalUrl = buildSearchUrl(keyword);
+  const latestUrl = buildSearchUrl(keyword, { sort: "latest" });
+  for (const mode of ["throw-after-move", "throw-on-verify-read"]) {
+    const makeHarness = () => {
+      const base = createHarness({
+        url: XHS_EXPLORE_URL,
+        submitSearchSort: "general",
+        ignoreUpdatesTo: [latestUrl, generalUrl],
+        search: {
+          [keyword]: {
+            general: { notes: [note("errSortOld1", "综合笔记")] },
+            latest: { notes: [note("errSortOld1", "综合笔记")] },
+          },
+        },
+      });
+      const origExec = base.opts.scripting.executeScript;
+      let sawLatestSelect = false;
+      base.opts.scripting = {
+        async executeScript(req) {
+          const arg = req.args[0] || {};
+          if (arg.action === "select-sort" && arg.sort === "latest") {
+            base.state.tab = { ...base.state.tab, url: latestUrl };
+            base.state.scripts.push({ name: req.func.name, arg });
+            sawLatestSelect = true;
+            if (mode === "throw-after-move") throw new Error("The frame was removed.");
+            return [{ result: { ok: true, url: latestUrl, urlMatches: true, loggedIn: true, riskSignal: null, notes: [note("errSortOld1", "综合笔记")], hotTopics: [], warnings: [], action: "select-sort", sortSelected: true, sortChanged: false } }];
+          }
+          if (mode === "throw-on-verify-read" && sawLatestSelect && arg.action === "read" && arg.sort === "latest") {
+            sawLatestSelect = false;
+            throw new Error("The frame was removed.");
+          }
+          return origExec(req);
+        },
+      };
+      return base;
+    };
+
+    const initH = makeHarness();
+    const initReport = await runXhsLeadDiscovery({
+      ...initH.opts,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      sort: "latest",
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(initH.state.clicks, []);
+    assert.deepEqual(initReport.summary.sortsTried, []);
+    assert.equal(initReport.summary.effectiveSort, null);
+
+    const fbH = makeHarness();
+    const fbReport = await runXhsLeadDiscovery({
+      ...fbH.opts,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      sort: "general",
+      excludeNoteIds: ["errSortOld1"],
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.deepEqual(fbH.state.clicks, []);
+    assert.deepEqual(fbReport.summary.sortsTried, ["general"]);
+    assert.equal(fbReport.summary.effectiveSort, "general");
+  }
+});
+
 console.log(`${passed} XHS runtime dedup tests passed`);

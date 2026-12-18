@@ -609,22 +609,25 @@ async function bumpClearEpoch(store, scopeKey) {
   const key = validEpochScopeKey(scopeKey);
   if (!key) return 0;
   const mem = clearEpochMemory();
+  const writable = Boolean(store && typeof store.set === "function");
+  const readable = Boolean(store && typeof store.get === "function");
   const { ok, seq, floor, epochs, order } = await readClearEpochsDoc(store);
+  if (writable && readable && !ok) {
+    throw new Error("无法读取去重清理标记，已取消清空以防止跨上下文恢复旧记录。");
+  }
   const storedEpoch = ok
     ? (Object.hasOwn(epochs, key) ? validEpochNumber(epochs[key]) : validEpochNumber(floor))
     : 0;
   const memEpoch = mem.map.has(key) ? validEpochNumber(mem.map.get(key)) : validEpochNumber(mem.floor);
   const next = Math.max(seq, floor, storedEpoch, mem.seq, mem.floor, memEpoch) + 1;
-  setClearEpochMemory(key, next);
-  if (ok && store && typeof store.set === "function") {
-    try {
-      epochs[key] = next;
-      const nextOrder = order.filter(item => item !== key);
-      nextOrder.push(key);
-      const payload = serializeClearEpochs(epochs, nextOrder, next, Math.max(floor, mem.floor));
-      if (payload) await writeStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY, payload);
-    } catch { /* in-process fallback map already recorded the bumped epoch */ }
+  if (writable) {
+    epochs[key] = next;
+    const nextOrder = order.filter(item => item !== key);
+    nextOrder.push(key);
+    const payload = serializeClearEpochs(epochs, nextOrder, next, Math.max(floor, mem.floor));
+    if (payload) await writeStored(store, XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY, payload);
   }
+  setClearEpochMemory(key, next);
   return next;
 }
 

@@ -254,15 +254,21 @@ async function runInTab(ctx, func, args) {
 async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {}) {
   const next = await guarded(ctx, async () => {
     const tab = ctx.tab;
-    const observedUrl = currentUrl || tab?.url || "";
-    if (forceSameUrl && (tab?.url === href || observedUrl === href) && (tab?.active === true || ctx.allowInactive)) {
+    const api = ctx.tabs || globalThis.chrome?.tabs;
+    let liveUrl = currentUrl || tab?.url || "";
+    if (forceSameUrl && Number.isInteger(tab?.id) && typeof api?.get === "function") {
+      try {
+        const live = await api.get(tab.id);
+        if (live?.url) liveUrl = live.url;
+      } catch { /* fall back to observed URL */ }
+    }
+    if (forceSameUrl && (tab?.url === href || liveUrl === href) && (tab?.active === true || ctx.allowInactive)) {
       // Page controls can change the sort without changing the URL.
-      const api = ctx.tabs || globalThis.chrome?.tabs;
       if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
       const updated = await api.update(tab.id, { url: href, active: tab.active === true });
       if (updated?.pendingUrl !== href && updated?.status !== "loading") return null;
     }
-    return openXhsWorkflowTab({
+    const result = await openXhsWorkflowTab({
       tab,
       href,
       signal: ctx.signal,
@@ -270,6 +276,8 @@ async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {
       navigateIfMatched: true,
       allowInactive: ctx.allowInactive,
     });
+    if (forceSameUrl && result && liveUrl && liveUrl !== href && result.url === liveUrl) return null;
+    return result;
   });
   if (next) ctx.tab = next;
   return next;
@@ -777,14 +785,17 @@ export async function runXhsLeadDiscovery({
           : mode === "hot" ? "popularity_descending"
             : "general"
       );
+      let latestObservedUrl = beforeUrl;
       try {
         const sorted = await readSearch(ctx, { action: "select-sort", keyword, sort: sortMode });
-        if (sorted?.sortSelected !== true) return { shouldNavigate: true, observedUrl: sorted?.url || beforeUrl };
+        if (sorted?.url) latestObservedUrl = sorted.url;
+        if (sorted?.sortSelected !== true) return { shouldNavigate: true, observedUrl: latestObservedUrl };
         await ctx.sleep(READY_POLL_MS);
         let pageUrl = sorted.url || beforeUrl;
         if (sorted.sortChanged !== true) {
           const check = await readSearch(ctx, { action: "read", keyword, sort: sortMode });
           pageUrl = check.url || pageUrl;
+          latestObservedUrl = pageUrl || latestObservedUrl;
           const targetSort = expectedSortParam(sortMode);
           const beforeSort = urlSortParam(beforeUrl);
           const afterSort = urlSortParam(pageUrl);
@@ -796,15 +807,15 @@ export async function runXhsLeadDiscovery({
           const sortConfirmedByUrl = sortChangedInUrl || alreadyAtTargetSortUrl;
           const feedChanged = Array.isArray(check.notes) && !sameVisibleNoteIds(beforeNoteIds, visibleNoteIds(check.notes));
           if (!sortConfirmedByUrl && !feedChanged) {
-            return { shouldNavigate: sorted.sortChanged === false || pageUrl !== beforeUrl, observedUrl: pageUrl };
+            return { shouldNavigate: sorted.sortChanged === false || pageUrl !== beforeUrl, observedUrl: latestObservedUrl };
           }
         }
-        if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true, observedUrl: pageUrl };
+        if (!isXiaohongshuUrl(pageUrl) || !keywordInSearchUrl(pageUrl, keyword)) return { shouldNavigate: true, observedUrl: latestObservedUrl };
         rememberPage(pageUrl);
         return { pageUrl };
       } catch (error) {
         if (isSortControlHalt(error, signal)) throw error;
-        return { shouldNavigate: true, observedUrl: beforeUrl };
+        return { shouldNavigate: true, observedUrl: latestObservedUrl };
       }
     };
 

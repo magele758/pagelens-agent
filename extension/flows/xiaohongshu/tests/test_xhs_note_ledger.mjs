@@ -1721,20 +1721,65 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     assert.equal(afterSync.added, 1);
     assert.equal((await loadXhsNoteLedger(targetOpts)).skipIds.has("after001"), true);
 
-    // Failed epoch-doc read during an unrelated clear must NEVER lower persisted floor watermark.
+    // Failed epoch-doc read during clear must fail closed: never lower persisted floor,
+    // never delete the bucket without persisting an epoch, and never leave a second context
+    // able to commit stale hydration or Tier 2 gap metadata after a reported clear.
     const floorBefore = evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor;
-    let failEpochGetOnce = true;
+    await recordXhsNotesToLedger([{ noteId: "flaky001", status: "collected", at: NOW }], targetOpts);
+    let failEpochGet = true;
     const flakyStore = {
       ...evictBag,
       async get(key) {
-        if (key === XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY && failEpochGetOnce) {
-          failEpochGetOnce = false;
+        if (key === XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY && failEpochGet) {
           throw new Error("transient storage read error");
         }
         return evictBag.get(key);
       },
     };
-    await clearXhsNoteLedger({ storage: flakyStore, scopeKey: "unrelated-flaky-scope", now: NOW });
-    assert.equal(evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor >= floorBefore, true);
+    await assert.rejects(
+      () => clearXhsNoteLedger({ storage: flakyStore, flowReleaseStatus: targetAccount, now: NOW }),
+      /无法读取去重清理标记/u,
+    );
+    assert.equal(evictBag.bag[XHS_NOTE_LEDGER_CLEAR_EPOCHS_KEY].floor, floorBefore);
+    assert.equal((await loadXhsNoteLedger(targetOpts)).skipIds.has("flaky001"), true);
+
+    // Once storage read recovers, clear persists the bumped epoch and blocks stale second-context writes.
+    failEpochGet = false;
+    const secondCtxHydrateStart = deferred();
+    const releaseSecondCtxHydrate = deferred();
+    const secondCtxPushStart = deferred();
+    const releaseSecondCtxPush = deferred();
+    const secondHydrateFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(targetAccount));
+      secondCtxHydrateStart.resolve();
+      await releaseSecondCtxHydrate.promise;
+      return jsonResponse({ ok: true, data: { notes: [{ noteId: "flaky001", status: "collected", at: NOW }] } });
+    });
+    const secondPushFetch = recorder(async (url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(targetAccount));
+      secondCtxPushStart.resolve();
+      await releaseSecondCtxPush.promise;
+      return new Response(null, { status: 404 });
+    });
+    const secondHydrate = syncXhsNoteLedgerFromBackend({ ...targetOpts, fetchImpl: secondHydrateFetch.fetchImpl, force: true });
+    const secondPush = pushXhsNotesToBackend([{ noteId: "flaky002", status: "collected", at: NOW }], { ...targetOpts, fetchImpl: secondPushFetch.fetchImpl });
+    try {
+      await Promise.all([secondCtxHydrateStart.promise, secondCtxPushStart.promise]);
+      assert.deepEqual(await clearXhsNoteLedger({ storage: flakyStore, flowReleaseStatus: targetAccount, now: NOW }), { cleared: 2 });
+      delete globalThis[Symbol.for("pagelens.xhs.noteLedger.clearEpochs.v1")];
+    } finally {
+      releaseSecondCtxHydrate.resolve();
+      releaseSecondCtxPush.resolve();
+    }
+    assert.deepEqual(await secondHydrate, {
+      ok: false,
+      source: "skipped",
+      added: 0,
+      totalActive: 0,
+      code: "cleared_during_sync",
+    });
+    await secondPush;
+    assert.equal(evictBag.bag[`${XHS_NOTE_LEDGER_KEY}:${targetScope.scopeKey}`], undefined);
+    assert.equal((await loadXhsNoteLedger(targetOpts)).totalActive, 0);
   });
 });
