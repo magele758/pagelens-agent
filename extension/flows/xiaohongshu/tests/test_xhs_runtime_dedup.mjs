@@ -129,9 +129,23 @@ function createHarness(world = {}) {
           return [{ result: { ...searchView({ ...arg, action: "read" }), action: "submit-search", searchSubmitted: true, modalOpen: false } }];
         }
         if (arg.action === "select-sort") {
+          if (world.throwSortSelections?.includes(arg.sort)) {
+            throw new Error("The frame was removed.");
+          }
+          if (world.abortSortSelections?.includes(arg.sort)) {
+            const aborted = new Error("已停止。");
+            aborted.name = "AbortError";
+            throw aborted;
+          }
+          if (world.haltSortSelections?.includes(arg.sort)) {
+            return [{ result: { ...searchView(arg), action: "select-sort", sortSelected: false, sortChanged: false, riskSignal: { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码" } } }];
+          }
+          const inert = world.inertSortSelections?.includes(arg.sort);
           const sortSelected = !world.failSortSelections?.includes(arg.sort);
-          if (sortSelected) activeSort = arg.sort || "general";
-          return [{ result: { ...searchView(arg), action: "select-sort", sortSelected, sortLabel: activeSort } }];
+          if (sortSelected && !inert) activeSort = arg.sort || "general";
+          const result = { ...searchView(arg), action: "select-sort", sortSelected, sortLabel: activeSort };
+          if (inert) result.sortChanged = false;
+          return [{ result }];
         }
         if (arg.action === "click-note") {
           const id = String(arg.noteId || "");
@@ -757,6 +771,105 @@ await test("failed 笔记下一轮可以重试，不会被永久跳过", async (
   assert.equal(run2.details[0].noteId, id);
   const ledger2 = await loadXhsNoteLedger({ storage });
   assert.equal(ledger2.entries[id].status, "collected");
+});
+
+function fallbackSortWorld(keyword, oldNote, fresh) {
+  return {
+    search: {
+      [keyword]: {
+        general: { notes: [note(oldNote, "已采集笔记")] },
+        latest: { notes: [note(fresh, "最新笔记")] },
+      },
+    },
+    details: {
+      [fresh]: detailFor(fresh, { comments: [comment("userFresh1", "多少钱")] }),
+    },
+  };
+}
+
+await test("select-sort 脚本注入被拒绝时回退到排序 URL 并继续采集", async () => {
+  const oldNote = "injectOld1";
+  const fresh = "injectNew1";
+  const keyword = "护肤";
+  const { opts, state } = createHarness({
+    ...fallbackSortWorld(keyword, oldNote, fresh),
+    throwSortSelections: ["latest"],
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.ok(state.scripts.some(script => script.arg.action === "select-sort" && script.arg.sort === "latest"));
+  assert.deepEqual(state.navigations, [buildSearchUrl(keyword), buildSearchUrl(keyword, { sort: "latest" })]);
+  assert.deepEqual(state.clicks, [fresh]);
+  assert.deepEqual(report.details.map(item => item.noteId), [fresh]);
+  assert.deepEqual(report.summary.sortsTried, ["general", "latest"]);
+  assert.equal(report.summary.halted, undefined);
+});
+
+await test("select-sort 未改变排序且信息流未变时回退到排序 URL", async () => {
+  const oldNote = "inertOld01";
+  const fresh = "inertNew01";
+  const keyword = "护肤";
+  const { opts, state } = createHarness({
+    ...fallbackSortWorld(keyword, oldNote, fresh),
+    inertSortSelections: ["latest"],
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  const sortScripts = state.scripts.filter(script => script.arg.action === "select-sort" && script.arg.sort === "latest");
+  assert.equal(sortScripts.length, 1);
+  const verifyRead = state.scripts.find(script => script.arg.action === "read" && script.arg.sort === "latest");
+  assert.ok(verifyRead);
+  assert.deepEqual(state.navigations, [buildSearchUrl(keyword), buildSearchUrl(keyword, { sort: "latest" })]);
+  assert.deepEqual(state.clicks, [fresh]);
+  assert.equal(report.summary.effectiveSort, "latest");
+});
+
+await test("select-sort 遇到熔断或中止时立即停止", async () => {
+  const keyword = "护肤";
+  const halted = createHarness({
+    ...fallbackSortWorld(keyword, "haltOld01", "haltNew01"),
+    haltSortSelections: ["latest"],
+  });
+  const haltedReport = await runXhsLeadDiscovery({
+    ...halted.opts,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    excludeNoteIds: ["haltOld01"],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.equal(haltedReport.ok, false);
+  assert.equal(haltedReport.summary.halted, true);
+  assert.equal(haltedReport.riskSignal.kind, "captcha");
+  assert.deepEqual(halted.state.navigations, [buildSearchUrl(keyword)]);
+  assert.deepEqual(halted.state.clicks, []);
+
+  const aborted = createHarness({
+    ...fallbackSortWorld(keyword, "abortOld1", "abortNew1"),
+    abortSortSelections: ["latest"],
+  });
+  await assert.rejects(
+    () => runXhsLeadDiscovery({
+      ...aborted.opts,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      excludeNoteIds: ["abortOld1"],
+      criteria: baseCriteria({ maxNotes: 1 }),
+    }),
+    (error) => error?.name === "AbortError",
+  );
+  assert.deepEqual(aborted.state.navigations, [buildSearchUrl(keyword)]);
+  assert.equal(aborted.state.navigations.some(url => url === buildSearchUrl(keyword, { sort: "latest" })), false);
+  assert.deepEqual(aborted.state.clicks, []);
 });
 
 console.log(`${passed} XHS runtime dedup tests passed`);

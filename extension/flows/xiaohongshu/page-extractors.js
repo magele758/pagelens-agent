@@ -178,7 +178,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     return Math.min(1.2, Math.max(0.25, ratio));
   })();
   if (typeof document === "undefined" || !document.querySelector) {
-    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
+    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortChanged: false, sortLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
   }
   const view = document.defaultView;
   const isVisible = (el) => {
@@ -340,6 +340,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   const riskSignal = detectRisk();
   let scrolled = false;
   let sortSelected = false;
+  let sortChanged = false;
   let sortLabel = "";
   let searchSubmitted = false;
   let searchInputFound = false;
@@ -382,14 +383,38 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       const label = compact(textOf(el));
       return (data && wanted.has(data)) || wanted.has(label);
     };
+    const isDisabledSort = (el) => el?.disabled === true || el?.getAttribute?.("aria-disabled") === "true";
+    const isActiveSortEl = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (el.getAttribute("aria-selected") === "true" || el.getAttribute("aria-pressed") === "true") return true;
+      const current = el.getAttribute("aria-current");
+      if (current && current !== "false") return true;
+      if (el.getAttribute("data-active") === "true") return true;
+      const classes = typeof el.className === "string" ? el.className.split(/\s+/u) : [...(el.classList || [])];
+      return classes.includes("active") || classes.includes("selected") || classes.includes("current");
+    };
+    const urlReflectsRequestedSort = (href) => {
+      let sortParam = "";
+      try { sortParam = new URL(String(href || ""), "https://www.xiaohongshu.com").searchParams.get("sort") || ""; }
+      catch { sortParam = ""; }
+      if (wanted.has("time_descending")) return sortParam === "time_descending";
+      if (wanted.has("popularity_descending")) return sortParam === "popularity_descending";
+      if (wanted.has("general")) return sortParam === "" || sortParam === "general";
+      return Boolean(sortParam) && wanted.has(sortParam);
+    };
     const nodes = [...document.querySelectorAll("[data-sort], .filter button, .filter a, .filter li, .filter span, .filters button, .filters li, .sort-bar button, .sort-bar li, button, [role='tab']")];
     const inFilter = nodes.filter(el => el.closest(".filter, .filters, .sort-bar, .search-filter, [class*='filter'], [class*='sort']"));
-    const visibleWanted = (el) => isVisible(el) && !isFilterTrigger(el) && matchesWanted(el);
+    const visibleWanted = (el) => isVisible(el) && !isDisabledSort(el) && !isFilterTrigger(el) && matchesWanted(el);
     const visiblePills = nodes.filter(el => el.matches?.("[data-sort], button, [role='tab']"));
     const target = inFilter.find(visibleWanted) || visiblePills.find(visibleWanted);
     if (target) {
+      const beforeUrl = pageUrl();
+      const wasActive = isActiveSortEl(target);
       target.click();
+      const afterUrl = pageUrl();
+      const nowActive = isActiveSortEl(target);
       sortSelected = true;
+      sortChanged = Boolean(afterUrl !== beforeUrl || (!wasActive && nowActive) || urlReflectsRequestedSort(afterUrl));
       sortLabel = textOf(target) || target.getAttribute("data-sort") || "";
     } else {
       const hint = aliases.find(item => /[\u4e00-\u9fff]/u.test(item)) || aliases[aliases.length - 1] || sort;
@@ -584,6 +609,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     scrollRatio: appliedScrollRatio,
     scrollY: Number(view?.scrollY || document.scrollingElement?.scrollTop || document.documentElement?.scrollTop || 0),
     sortSelected,
+    sortChanged,
     sortLabel,
     searchSubmitted,
     searchInputFound,

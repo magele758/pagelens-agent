@@ -633,10 +633,105 @@ test("readXhsSearchAndTopics select-sort matches Xiaohongshu web filter labels",
   try {
     const sorted = missing.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
     assert.equal(sorted.sortSelected, false);
+    assert.equal(sorted.sortChanged, false);
     assert.equal(sorted.sortLabel, "");
     assert.ok(sorted.warnings.some(item => item.includes("未找到排序控件")));
   } finally {
     missing.close();
+  }
+});
+
+test("readXhsSearchAndTopics select-sort skips disabled controls and reports sortChanged", () => {
+  const disabledOnly = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="filter">
+      <button type="button" id="disabled-latest" disabled>最新</button>
+      <button type="button" id="aria-disabled-latest" aria-disabled="true">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    disabledOnly.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    const sorted = disabledOnly.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, false);
+    assert.equal(sorted.sortChanged, false);
+    assert.deepEqual(clicks, []);
+    assert.ok(sorted.warnings.some(item => item.includes("未找到排序控件")));
+  } finally {
+    disabledOnly.close();
+  }
+
+  const skipDisabled = mount(`${ORIGIN}/search_result?keyword=防晒&type=51`, `
+    <div class="filter">
+      <button type="button" id="disabled-latest" disabled>最新</button>
+      <button type="button" id="enabled-latest">最新发布</button>
+    </div>
+  `);
+  try {
+    const clicks = [];
+    skipDisabled.document.querySelectorAll("button").forEach(button => {
+      button.addEventListener("click", () => clicks.push(button.id));
+    });
+    const sorted = skipDisabled.run(readXhsSearchAndTopics, { action: "select-sort", sort: "time_descending" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortLabel, "最新发布");
+    assert.deepEqual(clicks, ["enabled-latest"]);
+  } finally {
+    skipDisabled.close();
+  }
+
+  const inertUrl = `${ORIGIN}/search_result?keyword=${encodeURIComponent("防晒")}&type=51`;
+  const inert = mount(inertUrl, `<div class="sort-bar"><button type="button" id="inert-latest">最新</button></div>`);
+  try {
+    const clicks = [];
+    inert.document.querySelector("#inert-latest").addEventListener("click", () => clicks.push("inert-latest"));
+    const sorted = inert.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, false);
+    assert.deepEqual(clicks, ["inert-latest"]);
+    assert.equal(sorted.url, inertUrl);
+  } finally {
+    inert.close();
+  }
+
+  const activated = mount(inertUrl, `<div class="sort-bar"><button type="button" id="live-latest">最新发布</button></div>`);
+  try {
+    const button = activated.document.querySelector("#live-latest");
+    button.addEventListener("click", () => {
+      button.classList.add("active");
+      button.setAttribute("aria-selected", "true");
+    });
+    const sorted = activated.run(readXhsSearchAndTopics, { action: "select-sort", sort: "latest" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, true);
+  } finally {
+    activated.close();
+  }
+
+  const pressed = mount(inertUrl, `<div class="filter"><button type="button" id="pressed-hot">最多点赞</button></div>`);
+  try {
+    const button = pressed.document.querySelector("#pressed-hot");
+    button.addEventListener("click", () => button.setAttribute("aria-pressed", "true"));
+    const sorted = pressed.run(readXhsSearchAndTopics, { action: "select-sort", sort: "hot" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, true);
+  } finally {
+    pressed.close();
+  }
+
+  const moved = mount(inertUrl, `<div class="filter"><button type="button" id="url-latest">最新</button></div>`);
+  try {
+    const nextUrl = `${inertUrl}&sort=time_descending`;
+    moved.document.querySelector("#url-latest").addEventListener("click", () => {
+      moved.window.history.pushState({}, "", nextUrl);
+    });
+    const sorted = moved.run(readXhsSearchAndTopics, { action: "select-sort", sort: "time_descending" });
+    assert.equal(sorted.sortSelected, true);
+    assert.equal(sorted.sortChanged, true);
+    assert.equal(new URL(sorted.url).searchParams.get("sort"), "time_descending");
+  } finally {
+    moved.close();
   }
 });
 
