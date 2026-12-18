@@ -289,3 +289,30 @@ console.log("PASS original distill loop still available");
   assert.equal(calls, 3, "one call plus two automatic retries");
   console.log("PASS empty-reply recovery reaches the model and ends as empty_assistant");
 }
+
+{
+  let nativeExec = 0;
+  let turns = 0;
+  const guarded = await createKernelAgentLoop({
+    maxTurns: 4,
+    systemPrompt: "test",
+    tools: [{
+      name: "extract_page",
+      execute: async () => {
+        nativeExec += 1;
+        return "PAGE";
+      },
+    }],
+    model: {
+      async runTurn() {
+        turns += 1;
+        if (turns >= 4) return { content: "stopped", toolCalls: [] };
+        return { content: "", toolCalls: [{ id: `g${turns}`, name: "extract_page", arguments: "{}" }] };
+      },
+    },
+  }).run("read the page three times");
+  assert.equal(nativeExec, 2, "third identical extract_page does not execute");
+  assert.ok(guarded.traceSteps.some((step) => step.type === "repeat"));
+  assert.equal(guarded.history.filter((message) => message.role === "tool" && /重复/.test(message.content || "")).length, 1);
+  console.log("PASS kernel read repeat guard trace");
+}

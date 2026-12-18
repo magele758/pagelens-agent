@@ -13,7 +13,7 @@ import { cosePublish } from "./companions.js";
 import { loadSettings } from "../storage.js";
 import { createSidepanelFlowRelease, XHS_PILOT_FLOW_ID } from "../flow-release/index.js";
 import { XHS_COLLECT_INBOX_ACTION, runXhsCollectAutomation } from "../../flows/xiaohongshu/automation.js";
-import { japaneseSourceId, runNativeDraft } from "../../skills/tiktok-mx-draft/tiktok-mx-native.mjs";
+import { allowedDraftUrl, japaneseSourceId, runNativeDraft } from "../../skills/tiktok-mx-draft/tiktok-mx-native.mjs";
 import { inspectDraftJob } from "../../skills/tiktok-mx-draft/tiktok-mx-inspect.mjs";
 import { runMxDraftJob, runMxDraftRead } from "../../skills/tiktok-mx-draft/tiktok-mx-editor.mjs";
 import { getBridge } from "../bridge/index.js";
@@ -38,7 +38,8 @@ import { requireOptionalFeature } from "../optional-permissions.js";
 import { markJobStarted, recordJobFinished } from "./inbox-activity.js";
 import { createMxApprovalWatcher } from "./mx-approval-watch.js";
 import { readOpenMxApprovalStatus } from "./mx-approval-read.js";
-import { mxManageUrl } from "../../skills/tiktok-mx-draft/tiktok-mx-seller-request.mjs";
+import { mxManageUrl, mxSellerUrlAllowed } from "../../skills/tiktok-mx-draft/tiktok-mx-seller-request.mjs";
+import { assertSellerSnapshot } from "../../flows/shared/seller-assert.js";
 import { developmentInboxJob } from "./inbox-development.js";
 import { cancelAgentPrompt, settleHeadless, startAgentPrompt, takeCompletion, takeExpired } from "./inbox-agent.js";
 import { detectThrottleSignal, getOriginPacer } from "./origin-pacer.js";
@@ -680,6 +681,123 @@ async function runPageAction(action, job, tab, content, s) {
   return runCosePublish(job, tab, content.markdown);
 }
 
+const SELLER_WRITE_MODES = new Set(["reprice_draft", "publish_draft", "delist_listing"]);
+
+function sellerField(primary, nested, key) {
+  if (primary && typeof primary === "object" && Object.hasOwn(primary, key)) return primary[key];
+  if (nested && typeof nested === "object" && Object.hasOwn(nested, key)) return nested[key];
+  return undefined;
+}
+
+function sellerText(primary, nested, key) {
+  const value = sellerField(primary, nested, key);
+  return typeof value === "string" ? value.trim() : "";
+}
+
+function readSellerObservation(result) {
+  const primary = result && typeof result === "object" ? result : null;
+  const nested = primary?.result && typeof primary.result === "object" && !Array.isArray(primary.result) ? primary.result : null;
+  const code = sellerText(primary, nested, "code");
+  const url = sellerText(primary, nested, "url");
+  const businessHash = sellerText(primary, nested, "businessHash");
+  const previousHash = sellerText(primary, nested, "previousHash") || sellerText(primary, nested, "priorBusinessHash");
+  const anchorPresent = sellerField(primary, nested, "anchorPresent");
+  const urlAllowed = sellerField(primary, nested, "urlAllowed");
+  const urlOutOfBounds = sellerField(primary, nested, "urlOutOfBounds");
+  const rowCount = sellerField(primary, nested, "rowCount");
+  const stale = Boolean(businessHash && previousHash && businessHash === previousHash);
+  const present = Boolean(code || businessHash || url)
+    || urlAllowed === true || urlAllowed === false
+    || urlOutOfBounds === true || urlOutOfBounds === false
+    || anchorPresent === false
+    || stale;
+  return { primary, nested, code, url, businessHash, previousHash, anchorPresent, urlAllowed, urlOutOfBounds, rowCount, stale, present };
+}
+
+function sellerUrlCheck(action, job) {
+  if (action === "ptc_mx_seller_action") {
+    const parameters = job?.request;
+    if (!parameters || typeof parameters !== "object" || typeof parameters.mode !== "string") return null;
+    return (url) => mxSellerUrlAllowed(parameters, url);
+  }
+  const sourceId = typeof job?.sourceId === "string" ? job.sourceId : "";
+  if (!sourceId) return null;
+  return (url) => allowedDraftUrl(url, sourceId);
+}
+
+function sellerUrlOutOfBounds(action, job, view) {
+  if (view.urlAllowed === false || view.urlOutOfBounds === true) return true;
+  if (view.urlAllowed === true || view.urlOutOfBounds === false || !view.url) return false;
+  const check = sellerUrlCheck(action, job);
+  if (!check) return false;
+  try {
+    return check(view.url) !== true;
+  } catch {
+    return true;
+  }
+}
+
+function sellerAllowedUrl(action, job, view) {
+  if (!view.url && view.urlAllowed !== false && view.urlOutOfBounds !== true) return undefined;
+  if (view.urlAllowed === false || view.urlOutOfBounds === true) return () => false;
+  if (view.urlAllowed === true || view.urlOutOfBounds === false || !view.url) return undefined;
+  const check = sellerUrlCheck(action, job);
+  if (!check) return undefined;
+  return (url) => {
+    try {
+      return check(url) === true;
+    } catch {
+      return false;
+    }
+  };
+}
+
+function sellerObservationGates(action, job, view) {
+  if (!view.present) return false;
+  const write = action === "ptc_create_mx_draft"
+    || action === "ptc_repair_mx_draft"
+    || action === "fill_mx_draft"
+    || (action === "ptc_mx_seller_action" && SELLER_WRITE_MODES.has(job?.request?.mode));
+  if (write) return true;
+  return action === "ptc_inspect_mx_draft" && (
+    Boolean(view.code) || view.anchorPresent === false || sellerUrlOutOfBounds(action, job, view)
+  );
+}
+
+function rejectSellerSnapshot(action, job, result) {
+  const view = readSellerObservation(result);
+  if (!sellerObservationGates(action, job, view)) return null;
+  const allowedUrl = sellerAllowedUrl(action, job, view);
+  const code = view.code || (view.urlAllowed === false || view.urlOutOfBounds === true ? "page-changed" : "");
+  const pick = (key) => sellerField(view.primary, view.nested, key);
+  const snapshot = assertSellerSnapshot({
+    url: view.url,
+    code,
+    businessHash: view.businessHash,
+    ...(typeof view.rowCount === "number" ? { rowCount: view.rowCount } : {}),
+    previousHash: view.previousHash,
+    ...(allowedUrl ? { allowedUrl } : {}),
+    ...(view.anchorPresent === true || view.anchorPresent === false ? { anchorPresent: view.anchorPresent } : {}),
+    quintuple: {
+      windowId: pick("windowId") ?? job?.windowId ?? null,
+      businessObject: pick("businessObject") ?? pick("draftId") ?? pick("productId") ?? job?.sourceId ?? null,
+      beforeState: pick("beforeState") ?? pick("previousHash") ?? pick("priorBusinessHash") ?? null,
+      action: job?.request?.mode || action,
+      expectedPostcondition: pick("expectedPostcondition") ?? "seller-snapshot-changed",
+    },
+  });
+  if (snapshot?.status === "ok") return null;
+  return {
+    ok: false,
+    status: snapshot?.status,
+    code: snapshot?.code || view.code || code,
+    error: snapshot?.status,
+    result,
+    sellerAssert: snapshot,
+    retry: false,
+  };
+}
+
 /**
  * 无 token 的页面动作：agentBridgeOrigins 白名单 + 每次弹窗确认。
  * 带有效 token 且 scope 覆盖的：用 token 的 origin 范围挑标签，不弹窗，写持久审计；
@@ -717,7 +835,8 @@ export async function executeJob(
     const bridge = getBridge();
     if (!bridge) return { ok: false, error: "PageLens bridge unavailable" };
     const run = action === "ptc_inspect_mx_draft" ? inspectDraftJob : runNativeDraft;
-    return { ok: true, result: await run(job, bridge) };
+    const result = await run(job, bridge);
+    return rejectSellerSnapshot(action, job, result) || { ok: true, result };
   }
   if (action === "clipboard_write") return runClipboardWrite(job);
   if (action === XHS_COLLECT_INBOX_ACTION) {
@@ -803,6 +922,8 @@ export async function executeJob(
       }, { session });
       const run = action === "fill_mx_draft" ? runMxDraftJob : runMxDraftRead;
       const result = await run(job, dispatch, async id => (await chrome.tabs.get(id)).url);
+      const rejected = rejectSellerSnapshot(action, job, result);
+      if (rejected) return rejected;
       return { ok: true, result, meta: { tool: action, ms: Date.now() - start } };
     }
     const res = await bridge.call({ id: String(job.id || `inbox-${Date.now()}`), ...(job.request || {}) }, { session });

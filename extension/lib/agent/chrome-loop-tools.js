@@ -4,6 +4,13 @@
 
 import { interceptToolOutput } from "./tool-guardian.js";
 import {
+  assessToolCall,
+  buildRedundancyBlockMessage,
+  createToolRepeatLedger,
+  recordToolOutcome,
+  seedToolRepeatLedger,
+} from "./tool-repeat-guard.js";
+import {
   ARCHIVE_SEARCH_STREAK,
   BLOCKED_SHELL_STREAK,
   DIR_BROWSE_LIMIT,
@@ -16,12 +23,25 @@ import {
   countSimilarSearchRuns,
   isCodeSearchCommand,
   isDirectoryBrowseCommand,
+  isShellCommandWhitelisted,
   shellPolicyBlock,
 } from "./shell-policy.js";
 import { debugLog } from "../debug-log.js";
 import { foldedToChromeHistory } from "./chrome-loop-codec.js";
 
 const TOOL_RESULT_CHARS = 12000;
+const GUARDED_READ_TOOLS = new Set([
+  "extract_page",
+  "extract_pages",
+  "snapshot_controls",
+  "list_controls",
+  "query_dom",
+  "get_page_info",
+  "find_in_page",
+  "get_links",
+  "screenshot",
+  "get_selection",
+]);
 
 function listHostTools(host) {
   return Array.isArray(host.tools) ? host.tools : [];
@@ -49,6 +69,85 @@ function emitToolsDone(onEvent, payload) {
 
 export function createChromeToolGate() {
   return { forceAnswer: false, blockedShell: 0, archivedSearch: 0 };
+}
+
+export function ensureRepeatLedger(gate, history) {
+  if (!gate) {
+    return seedToolRepeatLedger(createToolRepeatLedger(), history, {
+      isReadOnlyShell: isShellCommandWhitelisted,
+    });
+  }
+  if (!gate.repeatLedger) {
+    gate.repeatLedger = createToolRepeatLedger();
+    gate.repeatLedgerSeeded = false;
+  }
+  if (!gate.repeatLedgerSeeded) {
+    seedToolRepeatLedger(gate.repeatLedger, history, {
+      isReadOnlyShell: isShellCommandWhitelisted,
+    });
+    gate.repeatLedgerSeeded = true;
+  }
+  return gate.repeatLedger;
+}
+
+export function assessChromeToolRepeat(gate, { name, rawArgs, history, repeatLimit = REPEAT_TOOL_LIMIT } = {}) {
+  const ledger = seedToolRepeatLedger(createToolRepeatLedger(), history, {
+    isReadOnlyShell: isShellCommandWhitelisted,
+  });
+  if (gate) gate.repeatLedger = ledger;
+  return assessToolCall(ledger, {
+    name,
+    rawArgs,
+    isReadOnlyShell: isShellCommandWhitelisted,
+    repeatLimit,
+    lookupRepeatLimit: 1,
+    blindPaginationCap: 12,
+  });
+}
+
+function rawArgsOf(call) {
+  if (typeof call?.arguments === "string") return call.arguments;
+  if (call?.input !== undefined) return call.input;
+  if (call?.arguments !== undefined) return call.arguments;
+  return "{}";
+}
+
+export function applyReadRepeatGuard({ gate, calls, history, traceSteps }) {
+  const allowed = [];
+  const blocked = [];
+  for (const call of calls || []) {
+    if (!GUARDED_READ_TOOLS.has(call?.name)) {
+      allowed.push(call);
+      continue;
+    }
+    const assessment = assessChromeToolRepeat(gate, {
+      name: call.name,
+      rawArgs: rawArgsOf(call),
+      history,
+    });
+    if (assessment.decision === "allow") {
+      allowed.push(call);
+      continue;
+    }
+    if (Array.isArray(traceSteps)) {
+      traceSteps.push({
+        type: "repeat",
+        name: call.name,
+        decision: assessment.decision,
+        timestamp: Date.now(),
+      });
+    }
+    blocked.push({
+      toolCallId: call.toolCallId,
+      name: call.name,
+      ok: false,
+      content: `已拦截重复工具调用：${buildRedundancyBlockMessage(assessment, gate, {
+        name: call.name,
+        args: call.input ?? call.arguments,
+      })}`,
+    });
+  }
+  return { allowed, blocked };
 }
 
 export async function executeChromeToolCalls({
@@ -112,6 +211,28 @@ export async function executeChromeToolCalls({
               timestamp: Date.now(),
             });
             results.push({ toolCallId: call.toolCallId, name: call.name, ok, content });
+            continue;
+          }
+        }
+        if (GUARDED_READ_TOOLS.has(call.name)) {
+          const assessment = assessChromeToolRepeat(gate, {
+            name: call.name,
+            rawArgs: chromeCall.arguments,
+            history,
+          });
+          if (assessment.decision !== "allow") {
+            ok = false;
+            content = `已拦截重复工具调用：${buildRedundancyBlockMessage(assessment, gate, { name: call.name, args })}`;
+            content = String(content ?? "").slice(0, TOOL_RESULT_CHARS);
+            emitToolsDone(onEvent, { name: call.name, ok, args, content, durationMs: Date.now() - t0 });
+            traceSteps.push({
+              type: "repeat",
+              name: call.name,
+              decision: assessment.decision,
+              timestamp: Date.now(),
+            });
+            results.push({ toolCallId: call.toolCallId, name: call.name, ok, content });
+            history.push({ role: "tool", tool_call_id: call.toolCallId, content });
             continue;
           }
         }
@@ -189,6 +310,16 @@ export async function executeChromeToolCalls({
     }
     const durationMs = Date.now() - t0;
     content = String(content ?? "").slice(0, TOOL_RESULT_CHARS);
+    if (ok && tool && gate) {
+      recordToolOutcome(ensureRepeatLedger(gate, history), {
+        name: call.name,
+        rawArgs: chromeCall.arguments,
+        ok: true,
+        content,
+        isReadOnlyShell: isShellCommandWhitelisted,
+        toolCallId: call.toolCallId,
+      });
+    }
     traceSteps.push({
       type: "tool_exec",
       turn,
