@@ -768,6 +768,59 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(h.armed()[0].ms, 15_000);
 });
 
+test("pollNow waits for an overlapping poll that returns 401 when waitForInFlight is set", async () => {
+  let releasePoll;
+  const gate = new Promise(resolve => { releasePoll = resolve; });
+  let markEntered;
+  const entered = new Promise(resolve => { markEntered = resolve; });
+  const h = await createHarness({
+    onFetch: async (call) => {
+      if (String(call.url).endsWith("/tasks/poll")) {
+        markEntered();
+        await gate;
+        return jsonResponse({ code: -702 }, 401);
+      }
+      return jsonResponse({ nextPollAfterMs: 60_000 });
+    },
+  });
+  await seed(h);
+  const background = h.poller.pollNow();
+  await entered;
+  assert.deepEqual(await h.poller.pollNow(), { ok: true, busy: true, skipped: true });
+  assert.deepEqual(await h.poller.pollNow({ waitForInFlight: false }), { ok: true, busy: true, skipped: true });
+  assert.deepEqual(
+    await h.poller.handleMessage({ type: "pl.flowTasks.pollNow" }),
+    { ok: true, busy: true, skipped: true },
+  );
+  let waitingDone = false;
+  let messageDone = false;
+  const waiting = h.poller.pollNow({ waitForInFlight: true }).then(result => {
+    waitingDone = true;
+    return result;
+  });
+  const messaged = h.poller.handleMessage({ type: "pl.flowTasks.pollNow", waitForInFlight: true }).then(result => {
+    messageDone = true;
+    return result;
+  });
+  await flushTasks();
+  assert.equal(waitingDone, false);
+  assert.equal(messageDone, false);
+  releasePoll();
+  const waited = await waiting;
+  const viaMessage = await messaged;
+  assert.equal(waitingDone, true);
+  assert.equal(messageDone, true);
+  assert.deepEqual(waited, { ok: false, code: "auth_required" });
+  assert.deepEqual(viaMessage, { ok: false, code: "auth_required" });
+  assert.equal(waited.skipped, undefined);
+  assert.equal(viaMessage.busy, undefined);
+  assert.deepEqual(await background, { ok: false, code: "auth_required" });
+  const status = await h.poller.getStatus();
+  assert.equal(status.state, "auth_required");
+  assert.equal(status.lastError, "auth_required");
+  assert.equal(h.polls().length, 1);
+});
+
 test("a rejected or lost report never records success or repeats the execution", async () => {
   for (const [respond, error] of [
     [() => jsonResponse({ ok: false, code: "lease_mismatch" }, 409), "http_409 lease_mismatch"],
@@ -2290,6 +2343,28 @@ test("relay XHS tasks isolate verified accounts and stay read-only", async () =>
         scope: "tenant-b:user-b:0:0",
       },
     },
+    {
+      label: "enterprise-user-1",
+      noteId: "relayNoteEnt1",
+      identity: {
+        tenantId: "enterprise-co",
+        userId: "user-100",
+        identify: "1",
+        edition: "0",
+        scope: "enterprise-co:user-100:1:0",
+      },
+    },
+    {
+      label: "enterprise-user-2",
+      noteId: "relayNoteEnt2",
+      identity: {
+        tenantId: "enterprise-co",
+        userId: "user-200",
+        identify: "1",
+        edition: "2",
+        scope: "enterprise-co:user-200:1:2",
+      },
+    },
   ];
   const seen = [];
   const crmOrModel = [];
@@ -2339,8 +2414,24 @@ test("relay XHS tasks isolate verified accounts and stay read-only", async () =>
     assert.equal(outcome.status, "succeeded", account.label);
   }
 
-  assert.equal(seen.length, 2);
+  assert.equal(seen.length, accounts.length);
   assert.equal(crmOrModel.length, 0);
+  const enterprise = accounts.filter(account => account.identity.identify === "1");
+  assert.equal(enterprise.length, 2);
+  assert.equal(enterprise[0].identity.tenantId, enterprise[1].identity.tenantId);
+  assert.notEqual(enterprise[0].identity.userId, enterprise[1].identity.userId);
+  assert.notEqual(enterprise[0].identity.edition, enterprise[1].identity.edition);
+  for (const account of enterprise) {
+    const identity = seen[accounts.indexOf(account)].dedupScopeStatus.identity;
+    assert.equal(identity.identify, "1", account.label);
+    assert.equal(identity.tenantId, account.identity.tenantId, account.label);
+    assert.equal(identity.userId, account.identity.userId, account.label);
+    assert.equal(identity.edition, account.identity.edition, account.label);
+  }
+  assert.notDeepEqual(
+    seen[accounts.indexOf(enterprise[0])].dedupScopeStatus.identity,
+    seen[accounts.indexOf(enterprise[1])].dedupScopeStatus.identity,
+  );
   assert.equal(h.calls.length, 0);
   const ledger = new Map();
   const scopes = [];

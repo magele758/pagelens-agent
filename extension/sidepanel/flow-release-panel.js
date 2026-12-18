@@ -157,6 +157,7 @@ const QUICK_CONNECT_OK = "已一键连接，可直接接收 Bot 任务（无需�
 const QUICK_CONNECT_NEED_URL = "请先在下方填写公司网关地址后再点「一键连接」。";
 const QUICK_CONNECT_LOGIN = "尚未登录公司工作台，已为你打开登录页；登录完成后回来再点一次「一键连接」即可，无需命令行或配对码。";
 const QUICK_CONNECT_BUSY = "连接中…";
+const QUICK_CONNECT_PENDING = "连接配置已保存，正在等待轮询确认登录状态…";
 const QUICK_CONNECT_ACTION = "一键连接并开启 Bot 接单";
 const QUICK_CONNECT_RECHECK = "重新检查连接";
 
@@ -462,6 +463,21 @@ function pollerBlocksQuickConnect(poller) {
   return String(poller.state || "") === "error";
 }
 
+function pollHasSettledSuccess(result, poller) {
+  if (isPollAuthFailure(result) || isPollAuthFailure(poller)) return false;
+  if (isPollRevoked(result) || isPollRevoked(poller)) return false;
+  if (pollErrorText(poller?.lastError).trim() || pollErrorText(result?.lastError).trim()) return false;
+  if (Number(poller?.lastSuccessAt) > 0 || Number(result?.lastSuccessAt) > 0) return true;
+  if (!result || result.ok !== true || result.skipped === true) return false;
+  if (String(result.code || "")) return false;
+  if (isGeneralPollFailure(result)) return false;
+  return true;
+}
+
+function pollOverlapPlaceholder(result) {
+  return result?.skipped === true || result?.busy === true;
+}
+
 function normalizePollResult(raw) {
   const unwrapped = unwrapRuntimeMessage(raw);
   return unwrapped && typeof unwrapped === "object" ? unwrapped : null;
@@ -603,6 +619,8 @@ export function bindFlowReleasePanel(root, {
   let storedRevokedState = null;
   let quickConnectInFlight = false;
   let quickStatusLocked = false;
+  let quickConnectAwaitingConfirmation = false;
+  let quickConnectPendingBaseline = 0;
 
   function activeRevokedState(current) {
     return asRevokedState(current?.revokedState) || asRevokedState(storedRevokedState);
@@ -1280,13 +1298,18 @@ export function bindFlowReleasePanel(root, {
     }
   }
 
-  async function sendFlowTask(type) {
+  async function sendFlowTask(type, extra) {
+    const message = extra && typeof extra === "object" ? { type, ...extra } : { type };
     try {
-      if (type === "pl.flowTasks.pollNow" && typeof flowTasks?.pollNow === "function") return await flowTasks.pollNow();
+      // app.js 的 flowTasks.pollNow 不转发参数；带 waitForInFlight 时必须把完整消息交给 runtime。
+      const passThroughPoll = type === "pl.flowTasks.pollNow"
+        && typeof flowTasks?.pollNow === "function"
+        && !(extra && typeof extra === "object");
+      if (passThroughPoll) return await flowTasks.pollNow();
       if (type === "pl.flowTasks.status" && typeof flowTasks?.status === "function") return await flowTasks.status();
       const send = getChrome()?.runtime?.sendMessage;
       if (typeof send !== "function") return null;
-      return await send({ type });
+      return await send(message);
     } catch {
       return null;
     }
@@ -1771,10 +1794,63 @@ export function bindFlowReleasePanel(root, {
     return String(baseInput?.value || "").trim();
   }
 
+  function revealOpsLink(baseUrl) {
+    const opsUrl = String(lastConfig?.opsUrl || "").trim()
+      || draftOpsUrl(baseUrl)
+      || draftOpsUrl(lastConfig?.baseUrl)
+      || draftOpsUrl(baseInput?.value);
+    if (opsLink && opsUrl) {
+      opsLink.href = opsUrl;
+      opsLink.hidden = false;
+    }
+    return opsUrl;
+  }
+
+  function quickConnectSuccessText(node) {
+    return /已一键连接/.test(String(node?.textContent || ""));
+  }
+
+  function pollerAdvancedClean(poller, baseline) {
+    if (!poller || typeof poller !== "object") return false;
+    if (isPollAuthFailure(poller) || isPollRevoked(poller) || pollerBlocksQuickConnect(poller)) return false;
+    if (pollErrorText(poller.lastError).trim()) return false;
+    if (Number(poller.lastSuccessAt) > 0 && Number(poller.lastSuccessAt) !== baseline) return true;
+    const state = String(poller.state || "");
+    if (state !== "idle" && state !== "running" && state !== "relay_connected") return false;
+    return (Number(poller.lastPollAt) || 0) > baseline;
+  }
+
+  function reconcilePollerQuickConnect(poller = lastPollerStatus) {
+    if (isPollAuthFailure(poller)) {
+      const statusStale = quickConnectSuccessText(status);
+      const quickStale = quickConnectSuccessText(quickStatus) || quickStatus?.dataset.tone === "ok";
+      const connected = quickConnect?.dataset.connected === "true";
+      const waiting = quickConnectAwaitingConfirmation
+        || /正在等待轮询确认登录状态/.test(String(quickStatus?.textContent || ""))
+        || /正在等待轮询确认登录状态/.test(String(status?.textContent || ""));
+      if (statusStale || quickStale || connected || waiting) {
+        quickConnectAwaitingConfirmation = false;
+        presentQuickConnectAlert(QUICK_CONNECT_LOGIN);
+        void openLoginTab(revealOpsLink());
+        return;
+      }
+      revealOpsLink();
+      return;
+    }
+    if (quickConnectAwaitingConfirmation && pollerAdvancedClean(poller, quickConnectPendingBaseline)) {
+      quickConnectAwaitingConfirmation = false;
+      quickStatusLocked = false;
+    }
+  }
+
   function applyQuickConnectChrome(current = lastConfig) {
-    if (quickStatusLocked) {
-      if (quickConnect) delete quickConnect.dataset.connected;
-      if (quickConnectButton && !quickConnectInFlight) text(quickConnectButton, QUICK_CONNECT_ACTION);
+    if (!quickConnectInFlight) reconcilePollerQuickConnect(lastPollerStatus);
+    if (quickStatusLocked || quickConnectInFlight) {
+      if (quickConnect) {
+        if (quickConnectAwaitingConfirmation) quickConnect.dataset.connected = "false";
+        else delete quickConnect.dataset.connected;
+      }
+      if (quickConnectButton && !quickConnectInFlight && quickStatusLocked) text(quickConnectButton, QUICK_CONNECT_ACTION);
       return;
     }
     const connected = isDirectPollingReady(current);
@@ -1810,6 +1886,7 @@ export function bindFlowReleasePanel(root, {
   }
 
   function presentQuickConnectAlert(message) {
+    quickConnectAwaitingConfirmation = false;
     quickStatusLocked = true;
     setStatus(message, "alert");
     if (quickStatus) {
@@ -1850,15 +1927,22 @@ export function bindFlowReleasePanel(root, {
     } catch { /* tests without chrome.tabs must not throw */ }
   }
 
+  function presentQuickConnectPending() {
+    quickConnectPendingBaseline = Number(lastPollerStatus?.lastSuccessAt) || Number(lastPollerStatus?.lastPollAt) || 0;
+    quickConnectAwaitingConfirmation = true;
+    quickStatusLocked = true;
+    setStatus(QUICK_CONNECT_PENDING);
+    if (quickStatus) {
+      text(quickStatus, QUICK_CONNECT_PENDING);
+      delete quickStatus.dataset.tone;
+    }
+    if (quickConnect) quickConnect.dataset.connected = "false";
+    if (quickConnectButton && !quickConnectInFlight) text(quickConnectButton, QUICK_CONNECT_ACTION);
+  }
+
   async function presentLoginRequired(baseUrl) {
     presentQuickConnectAlert(QUICK_CONNECT_LOGIN);
-    const opsUrl = String(lastConfig?.opsUrl || "").trim()
-      || draftOpsUrl(baseUrl)
-      || draftOpsUrl(baseInput?.value);
-    if (opsLink && opsUrl) {
-      opsLink.href = opsUrl;
-      opsLink.hidden = false;
-    }
+    const opsUrl = revealOpsLink(baseUrl);
     await openLoginTab(opsUrl);
   }
 
@@ -1895,6 +1979,7 @@ export function bindFlowReleasePanel(root, {
     const revoked = isPollRevoked(result);
     if (relayHealthy && isGeneralPollFailure(result, prior) && !auth && !revoked) return;
     if (result.ok === true && !auth && !revoked) {
+      if (result.skipped === true) return;
       const nested = result.pollerSnapshot || result.lastPollerStatus;
       if (nested && typeof nested === "object" && !pollerBlocksQuickConnect(nested)) {
         lastPollerStatus = { ...nested };
@@ -1979,11 +2064,18 @@ export function bindFlowReleasePanel(root, {
     }
     busy = true;
     quickConnectInFlight = true;
-    quickStatusLocked = false;
+    quickStatusLocked = true;
+    quickConnectAwaitingConfirmation = false;
+    if (quickConnect) delete quickConnect.dataset.connected;
     if (quickConnectButton) {
       quickConnectButton.disabled = true;
       text(quickConnectButton, QUICK_CONNECT_BUSY);
     }
+    if (quickStatus && (quickConnectSuccessText(quickStatus) || quickStatus.dataset.tone === "ok")) {
+      text(quickStatus, QUICK_CONNECT_BUSY);
+      delete quickStatus.dataset.tone;
+    }
+    if (status && quickConnectSuccessText(status)) setStatus(QUICK_CONNECT_BUSY);
     try {
       if (deviceNeedsRecovery()) {
         if (typeof flowRelease.reconnectDevice !== "function") {
@@ -2056,27 +2148,15 @@ export function bindFlowReleasePanel(root, {
       const relaySnapshot = await retireBrokenLocalRelay();
       const relayHealthy = relaySnapshot?.connected === true;
       const priorPoller = lastPollerStatus;
-      const pollResult = normalizePollResult(await sendFlowTask("pl.flowTasks.pollNow"));
-      const pollDecisive = Boolean(pollResult && (
-        pollResult.ok != null
-        || pollResult.state
-        || pollResult.code
-        || pollResult.lastError
-        || pollResult.status != null
-        || pollResult.httpStatus != null
-      ));
-      if (!pollDecisive) {
-        try { await refreshPoller(); } catch { /* status refresh is best-effort */ }
-      }
+      const pollResult = normalizePollResult(await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true }));
       rememberPollResult(pollResult, { relayHealthy, prior: priorPoller });
-      const authFailed = isPollAuthFailure(pollResult)
-        || (pollResult?.ok !== true && isPollAuthFailure(lastPollerStatus));
+      try { await refreshPoller(); } catch { /* status refresh is best-effort */ }
+      const authFailed = isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus);
       if (authFailed) {
         await presentLoginRequired(baseUrl);
         return;
       }
-      const revoked = isPollRevoked(pollResult)
-        || (pollResult?.ok !== true && isPollRevoked(lastPollerStatus));
+      const revoked = isPollRevoked(pollResult) || isPollRevoked(lastPollerStatus);
       if (revoked) {
         presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
         return;
@@ -2089,6 +2169,11 @@ export function bindFlowReleasePanel(root, {
         presentQuickConnectAlert(detail || "任务通道尚未就绪，请确认已登录公司网关后再试。");
         return;
       }
+      if (pollOverlapPlaceholder(pollResult) && !pollHasSettledSuccess(pollResult, lastPollerStatus)) {
+        presentQuickConnectPending();
+        return;
+      }
+      quickConnectAwaitingConfirmation = false;
       quickStatusLocked = false;
       if (quickStatus?.dataset.tone === "alert") delete quickStatus.dataset.tone;
       applyQuickConnectChrome(lastConfig);
