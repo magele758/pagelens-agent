@@ -12,6 +12,10 @@ let configuredWorkbenchOrigins = new Set();
 let configuredOriginsPromise = null;
 
 const failures = {
+  'platform-account-grant-shop': '未核实店铺或区域，已停止授权。',
+  'platform-account-grant-form': '未能核对探果授权表单，请检查商家后台。',
+  'platform-account-grant-existing': '已有探果授权，请核对原授权，避免重复签发。',
+  'platform-account-grant-unknown': '未核实签发结果，请查看保留的授权页，勿重复申请。',
   'platform-account-pairing': '请先连接本页面对应的 PageLens 派单服务。',
   'platform-account-device-limit': '该工作台的浏览器连接数已满，请联系管理员清理闲置连接。无需重新安装插件。',
   'platform-account-identity': '当前工作台账号与 PageLens 配对账号不一致，请核对后重新配对。',
@@ -413,6 +417,17 @@ export function platformAccountRequest(input) {
     throw platformAccountError('platform-account-invalid');
   const { action } = input;
   switch (action) {
+    case 'temu-grant-saved':
+      exactFields(input, ['action', 'receipt']);
+      return { action, payload: { receipt: uuidField(input, 'receipt') } };
+    case 'temu-grant': {
+      exactFields(input, ['action', 'shopId', 'shopName', 'accountId', 'region']);
+      const { region, shopId, accountId } = input;
+      if (!['product', 'global', 'us', 'eu'].includes(region) || typeof shopId !== 'string' || !numericIdentity.test(shopId))
+        throw platformAccountError('platform-account-invalid');
+      return { action, payload: { region, shopId, shopName: field(input, 'shopName', 80, true),
+        accountId: accountId === '' ? '' : field(input, 'accountId', 128, true) } };
+    }
     case 'tiktok-shop':
       return { action, payload: tiktokCommand(input) };
     case 'local-inventory-query':

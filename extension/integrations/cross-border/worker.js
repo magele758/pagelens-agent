@@ -1,3 +1,4 @@
+import { grantTemuToken } from './temu-grant.js';
 import { manageTiktokShop } from './tiktok-shop.js';
 import { loopbackMediaWorkerBase, normalizeMediaOrigins } from './media.js';
 import { queryLocalTemuInventory } from '../../flows/temu/hosted/campaigns/inventory-cache.js';
@@ -638,6 +639,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
     return requestRichImageCatalog(payload);
   }
 
+  const grantReceipts = new Map();
   async function managePlatformAccounts(input, sender, expectedConfig) {
     const { action, payload } = platformAccountRequest(input);
     if (!readWorkbenchScope) throw platformAccountError('platform-account-unavailable');
@@ -664,7 +666,29 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
     if (!temuLogin?.managePlatformAccounts) throw platformAccountError('platform-account-unavailable');
     const { config, browserScope } = await requirePairedWorkbench(sender, expectedConfig);
 
+    if (action === 'temu-grant-saved') {
+      const saved = grantReceipts.get(payload.receipt);
+      if (!saved || saved.tab !== sender.tabId || !matchesPlatformAccountScope(saved.scope, browserScope))
+        throw platformAccountError('platform-account-invalid');
+      grantReceipts.delete(payload.receipt);
+      await saved.close().catch(() => {});
+      return { closed: true };
+    }
     const invoke = async (operation = action) => {
+      if (operation === 'temu-grant') {
+        const check = async () => {
+          await requireConnection(config);
+          await requireWorkbenchScope(sender, browserScope);
+          const { current: shop } = await accountOverview(config, sender, browserScope);
+          if (shop?.status !== 'logged-in' || shop.platformId !== 'temu' || (shop.accountId || '') !== payload.accountId ||
+              shop.shopName !== payload.shopName || String(shop.shopId) !== payload.shopId)
+            throw platformAccountError('platform-account-grant-shop');
+        };
+        return grantTemuToken(api, payload, check, (key, close) => {
+          grantReceipts.set(key, { tab: sender.tabId, scope: browserScope, close });
+          setTimeout(() => grantReceipts.delete(key), 120000);
+        });
+      }
       const latest = await requireConnection(config);
       if (operation === 'list') return accountOverview(latest, sender, browserScope);
       if (operation === 'open' && await loginPermissionFlow?.focusFor(sender, config))
