@@ -610,7 +610,7 @@ function connectPanel(deps, scoring) {
     return bits.join("，");
   }
 
-  async function refreshCrmTarget(current, { verifyIdentity = false } = {}) {
+  async function refreshCrmTarget(current, { verifyIdentity = false, failClosed = true, fallbackIdentity = null } = {}) {
     const revision = ++crmRefresh;
     const currentRefresh = () => stillOpen(current) && revision === crmRefresh;
     try {
@@ -620,14 +620,24 @@ function connectPanel(deps, scoring) {
       ]);
       if (!currentRefresh()) return;
       let refreshedStatus = flowReleaseStatus && typeof flowReleaseStatus === "object" ? flowReleaseStatus : null;
-      // The side panel's Flow Release status returns a cached identity along with host permission.
+      // Gateway status caches the previous cookie account next to host permission.
+      // A live identity replaces that cache; a miss must not keep the stale account.
       if (verifyIdentity && refreshedStatus?.enabled === true && refreshedStatus.baseUrl
         && typeof refreshedStatus.hasHostPermission === "boolean") {
-        const identity = refreshedStatus.hasHostPermission && !refreshedStatus.revokedState
-          ? await fetchGatewayIdentity(refreshedStatus.baseUrl, globalThis.fetch, refreshedStatus.industryCode)
-          : null;
-        if (!identity) throw new Error("无法确认当前网关账号。");
-        refreshedStatus = { ...refreshedStatus, identity };
+        let identity = null;
+        if (refreshedStatus.hasHostPermission && !refreshedStatus.revokedState) {
+          try {
+            identity = await fetchGatewayIdentity(refreshedStatus.baseUrl, globalThis.fetch, refreshedStatus.industryCode);
+          } catch {
+            identity = null;
+          }
+        }
+        if (identity) refreshedStatus = { ...refreshedStatus, identity };
+        else if (failClosed) throw new Error("无法确认当前网关账号。");
+        else refreshedStatus = { ...refreshedStatus, identity: null };
+      } else if (typeof refreshedStatus?.hasHostPermission !== "boolean"
+        && fallbackIdentity && refreshedStatus?.enabled === true && !refreshedStatus.revokedState) {
+        refreshedStatus = { ...refreshedStatus, identity: fallbackIdentity };
       }
       const resolved = await resolveCrmBaseUrl({
         flowReleaseStatus: refreshedStatus,
@@ -640,8 +650,8 @@ function connectPanel(deps, scoring) {
     } catch {
       if (!currentRefresh()) return;
       gatewayStatus = null;
-      const failClosed = typeof getCrmGatewayStatus === "function";
-      crmResolved = { baseUrl: "", source: failClosed ? "gateway-error" : "none", locked: failClosed, crmUrl: "" };
+      const lockGateway = typeof getCrmGatewayStatus === "function";
+      crmResolved = { baseUrl: "", source: lockGateway ? "gateway-error" : "none", locked: lockGateway, crmUrl: "" };
     }
     paintCrmChrome();
     renderModelState();
@@ -1076,7 +1086,9 @@ function connectPanel(deps, scoring) {
       const decision = await prepareRemoteFlow({ requireWrite: requireWrite === true });
       if (!stillOpen(current)) return { proceed: false };
       const identity = decision?.verifiedIdentity || decision?.identity;
-      if (identity) {
+      // A configured gateway can change while the panel is open. Grafting the new
+      // admission identity onto the previous status pairs that account with the old URL.
+      if (identity && typeof getCrmGatewayStatus !== "function") {
         crmRefresh += 1;
         gatewayStatus = { ...(gatewayStatus || {}), identity };
         void refreshLedgerStats(current);
@@ -1326,11 +1338,12 @@ function connectPanel(deps, scoring) {
     const prefs = readCrmPrefs();
     const { categoryTags, autoTagKeywords, autoUploadCrm } = prefs;
     void (async () => {
-      if (autoUploadCrm && crmResolved.baseUrl) {
+      const precheckedBaseUrl = autoUploadCrm && crmResolved.baseUrl ? crmResolved.baseUrl : "";
+      if (precheckedBaseUrl) {
         prechecking = true;
         renderControls();
         try {
-          await precheckCrmPermission(crmResolved.baseUrl);
+          await precheckCrmPermission(precheckedBaseUrl);
         } finally {
           prechecking = false;
           if (dialog.open && !working && !remoteGate) renderControls();
@@ -1339,12 +1352,20 @@ function connectPanel(deps, scoring) {
       }
       const gate = await consultRemote({ requireWrite: false });
       if (!gate.proceed || !stillOpen(current)) return;
-      if (!gate.identity && typeof getCrmGatewayStatus === "function") {
+      if (typeof getCrmGatewayStatus === "function") {
         prechecking = true;
         renderControls();
         let refreshed;
         try {
-          refreshed = await refreshCrmTarget(current, { verifyIdentity: true });
+          refreshed = await refreshCrmTarget(current, {
+            verifyIdentity: true,
+            failClosed: true,
+            fallbackIdentity: gate.identity || null,
+          });
+          if (stillOpen(current) && refreshed !== undefined && autoUploadCrm && crmResolved.baseUrl
+            && crmResolved.baseUrl !== precheckedBaseUrl) {
+            await precheckCrmPermission(crmResolved.baseUrl);
+          }
         } finally {
           prechecking = false;
           if (dialog.open) renderControls();
@@ -1620,7 +1641,7 @@ function connectPanel(deps, scoring) {
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
-      refreshCrmTarget(current).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
+      refreshCrmTarget(current, { verifyIdentity: true, failClosed: false }).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
       Promise.resolve().then(() => loadModelPref?.(storage)),
       Promise.resolve().then(() => loadDedupPref(storage)),
     ]);

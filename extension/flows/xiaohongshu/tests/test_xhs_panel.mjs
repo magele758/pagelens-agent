@@ -1983,36 +1983,35 @@ test("uses a freshly verified same-tenant user and edition for collection, stats
     discoverLeads,
   });
 
+  const verifiedIdentity = { ...switchedIdentity, scope: "shop:9990002:1:0-7" };
   await open();
   assert.match(byId("dedup-stats").textContent, /历史记录 5 篇/u);
   liveIdentity = switchedIdentity;
   byId("collect").click();
   await t.waitFor(() => assert.equal(discoverLeads.mock.callCount(), 1));
   const [request] = discoverLeads.mock.calls[0].arguments;
-  assert.deepEqual(request.flowReleaseStatus, { ...openedGateway, identity: switchedIdentity });
+  assert.deepEqual(request.flowReleaseStatus, { ...openedGateway, identity: verifiedIdentity });
   assert.equal(request.crm.flowReleaseStatus, request.flowReleaseStatus);
-  assert.equal(gatewayStatus.mock.callCount(), 1, "keep the fresh admission identity over the status snapshot");
-  assert.equal(fetchIdentity.mock.callCount(), 0, "reuse the identity already verified for this collection");
+  assert.equal(gatewayStatus.mock.callCount(), 2, "open and collect each read the fresh gateway status");
+  assert.equal(fetchIdentity.mock.callCount(), 2, "open and collect each verify the live gateway account");
   await t.waitFor(() => assert.match(byId("dedup-stats").textContent, /历史记录 2 篇/u));
-  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus.identity, switchedIdentity);
+  assert.deepEqual(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus.identity, verifiedIdentity);
 
   finishDiscovery(report);
   await t.waitFor(() => assert.equal(byId("clear-dedup").disabled, false));
   byId("clear-dedup").click();
   await t.waitFor(() => assert.equal(byId("ledger-status").textContent, "已清空本机已采集帖子记录。"));
-  assert.equal(gatewayStatus.mock.callCount(), 2);
-  assert.equal(fetchIdentity.mock.callCount(), 1);
+  assert.equal(gatewayStatus.mock.callCount(), 3);
+  assert.equal(fetchIdentity.mock.callCount(), 3);
   assert.equal(clearLedger.mock.callCount(), 1);
   const [cleared] = clearLedger.mock.calls[0].arguments;
-  assert.deepEqual(cleared.flowReleaseStatus.identity, {
-    ...switchedIdentity, scope: "shop:9990002:1:0-7",
-  });
+  assert.deepEqual(cleared.flowReleaseStatus.identity, verifiedIdentity);
   assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus, cleared.flowReleaseStatus);
 
   liveIdentity = null;
   byId("clear-dedup").click();
   await t.waitFor(() => assert.match(byId("ledger-status").textContent, /无法确认当前网关账号/u));
-  assert.equal(fetchIdentity.mock.callCount(), 2);
+  assert.equal(fetchIdentity.mock.callCount(), 4);
   assert.equal(clearLedger.mock.callCount(), 1, "an unverified account must not clear the ledger");
 });
 
@@ -2046,6 +2045,112 @@ test("refreshes the current gateway scope before discovery without a verified de
   assert.equal(clearLedger.mock.callCount(), 1);
   assert.equal(clearLedger.mock.calls[0].arguments[0].flowReleaseStatus, gateway);
   assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus, gateway);
+});
+
+test("shows the live account totals on open and hides the cached account after an identity 401", async t => {
+  const { byId } = mount(t);
+  const userA = { tenantId: "shop", userId: "1110001", identify: "1", edition: "0-6" };
+  const userB = { tenantId: "shop", userId: "2220002", identify: "1", edition: "0-6" };
+  const cached = {
+    baseUrl: "https://gw.example/node", enabled: true, industryCode: "6", deviceId: "device-1",
+    hasHostPermission: true, identity: userA,
+  };
+  let live = userB;
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(url, `${cached.baseUrl}/api/identity`);
+    assert.equal(request.credentials, "include");
+    if (!live) return new Response(null, { status: 401 });
+    return new Response(JSON.stringify(live), { status: 200 });
+  });
+  const getLedgerStats = t.mock.fn(async ({ flowReleaseStatus }) => {
+    const userId = flowReleaseStatus?.identity?.userId;
+    if (userId === userA.userId) return { total: 9, collected: 9, skipped: 0, failed: 0 };
+    if (userId === userB.userId) return { total: 3, collected: 1, skipped: 1, failed: 1 };
+    return { total: 0, collected: 0, skipped: 0, failed: 0 };
+  });
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => cached,
+    getLedgerStats,
+  });
+
+  await open();
+  assert.match(byId("dedup-stats").textContent, /历史记录 3 篇 · 已采集 1 · 跳过 1 · 失败 1/u);
+  assert.doesNotMatch(byId("dedup-stats").textContent, /历史记录 9/u);
+  assert.equal(getLedgerStats.mock.calls.some(call => call.arguments[0].flowReleaseStatus?.identity?.userId === userA.userId), false);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].flowReleaseStatus.identity.userId, userB.userId);
+  assert.equal(getLedgerStats.mock.calls.at(-1).arguments[0].baseUrl, cached.baseUrl);
+  assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm?industry=6");
+
+  byId("close").click();
+  live = null;
+  await open();
+  assert.equal(byId("dedup-stats").textContent, "暂无历史去重记录");
+  assert.doesNotMatch(byId("dedup-stats").textContent, /历史记录 9/u);
+  const hidden = getLedgerStats.mock.calls.at(-1).arguments[0];
+  assert.equal(hidden.flowReleaseStatus.identity, null);
+  assert.equal(hidden.flowReleaseStatus.baseUrl, cached.baseUrl);
+  assert.equal(hidden.baseUrl, cached.baseUrl);
+  assert.equal(byId("open-crm").href, "https://gw.example/node/ai-agent-web/crm?industry=6");
+});
+
+async function collectAfterGatewaySwitch(t, prepareRemoteFlow) {
+  const identityA = { tenantId: "shop", userId: "1110001", identify: "1", edition: "0-6" };
+  const identityB = { tenantId: "shop", userId: "2220002", identify: "1", edition: "0-6" };
+  const gatewayA = {
+    baseUrl: "https://gw-a.example/node", enabled: true, industryCode: "6", deviceId: "device-a",
+    hasHostPermission: true, identity: identityA,
+  };
+  const gatewayB = {
+    baseUrl: "https://gw-b.example/node", enabled: true, industryCode: "6", deviceId: "device-b",
+    hasHostPermission: true, identity: identityA,
+  };
+  const { byId, change } = mount(t);
+  let current = gatewayA;
+  const permissions = [];
+  t.mock.method(globalThis, "fetch", async (url, request) => {
+    assert.equal(request.credentials, "include");
+    const href = String(url);
+    assert.match(href, /\/api\/identity$/u);
+    const live = href.startsWith(gatewayB.baseUrl) ? identityB : identityA;
+    return new Response(JSON.stringify(live), { status: 200 });
+  });
+  const discoverLeads = t.mock.fn(async () => report);
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => current,
+    ensureCrmPermission: async baseUrl => { permissions.push(baseUrl); return { ok: true }; },
+    getLedgerStats: async () => ({ total: 0 }),
+    ...(prepareRemoteFlow ? { prepareRemoteFlow } : {}),
+    discoverLeads,
+  });
+  await open();
+  change("auto-upload-crm", true);
+  await t.waitFor(() => assert.deepEqual(permissions, [gatewayA.baseUrl]));
+  current = gatewayB;
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(discoverLeads.mock.callCount(), 1));
+  const [request] = discoverLeads.mock.calls[0].arguments;
+  assert.equal(request.crm.baseUrl, gatewayB.baseUrl);
+  assert.equal(request.flowReleaseStatus.baseUrl, gatewayB.baseUrl);
+  assert.equal(request.crm.flowReleaseStatus, request.flowReleaseStatus);
+  assert.equal(request.flowReleaseStatus.identity.userId, identityB.userId);
+  assert.equal(request.flowReleaseStatus.identity.scope, "shop:2220002:1:0-6");
+  assert.notEqual(request.flowReleaseStatus.baseUrl, gatewayA.baseUrl);
+  assert.deepEqual(permissions, [gatewayA.baseUrl, gatewayA.baseUrl, gatewayB.baseUrl]);
+}
+
+test("pairs a verified admission with the gateway configured while the panel is open", async t => {
+  await collectAfterGatewaySwitch(t, async () => ({
+    ...panelRelease,
+    verifiedIdentity: { tenantId: "shop", userId: "2220002", identify: "1", edition: "0-6", source: "admission" },
+  }));
+});
+
+test("pairs collection without a remote admission to the gateway configured while the panel is open", async t => {
+  await collectAfterGatewaySwitch(t);
 });
 
 test("uses Chrome storage and keeps dedup writes read-only without auto-upload", async t => {
