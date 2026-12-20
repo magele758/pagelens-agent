@@ -2249,3 +2249,60 @@ test("closing and reopening during refreshLedgerStats prevents stale open from o
   await firstOpen;
   assert.match(byId("report-criteria").textContent, /新报告目标/u);
 });
+
+test("refreshes an already-open panel and JSON export when a background run updates lastReport in storage", async t => {
+  const { byId, change } = mount(t);
+  const listeners = new Set();
+  const downloads = [];
+  const oldReport = {
+    ...report,
+    collectedAt: "2026-12-18T09:30:38.451Z",
+    keywords: ["跨境电商", "AI自动化", "POD"],
+    marketingGoal: "旧目标",
+    warnings: ["旧警告"],
+  };
+  const freshReport = {
+    ...report,
+    collectedAt: "2026-12-20T04:53:35.443Z",
+    keywords: ["跨境独立站收款"],
+    marketingGoal: "本轮目标",
+    leads: [],
+    warnings: ["本轮测试警告"],
+  };
+  const local = memoryStorage({ [XHS_LAST_REPORT_KEY]: oldReport });
+  const storage = {
+    local,
+    onChanged: {
+      addListener: fn => listeners.add(fn),
+      removeListener: fn => listeners.delete(fn),
+    },
+  };
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    downloadText: (...args) => downloads.push(args),
+    storage,
+  });
+
+  await open();
+  assert.equal(listeners.size, 1);
+  assert.match(byId("report-criteria").textContent, /跨境电商/u);
+  change("marketing-goal", "未保存的草稿目标");
+
+  // Ignore sync area updates
+  for (const fn of listeners) fn({ [XHS_LAST_REPORT_KEY]: { newValue: freshReport } }, "sync");
+  assert.match(byId("report-criteria").textContent, /跨境电商/u);
+
+  // Local area update refreshes report view and JSON export without clobbering unsaved form draft
+  for (const fn of listeners) fn({ [XHS_LAST_REPORT_KEY]: { newValue: freshReport } }, "local");
+  assert.match(byId("report-criteria").textContent, /跨境独立站收款/u);
+  assert.equal(byId("marketing-goal").value, "未保存的草稿目标");
+
+  byId("export-json").click();
+  assert.equal(downloads.length, 1);
+  const exported = JSON.parse(downloads[0][1]);
+  assert.equal(exported.collectedAt, "2026-12-20T04:53:35.443Z");
+  assert.deepEqual(exported.warnings, ["本轮测试警告"]);
+
+  byId("close").click();
+  assert.equal(listeners.size, 0);
+});

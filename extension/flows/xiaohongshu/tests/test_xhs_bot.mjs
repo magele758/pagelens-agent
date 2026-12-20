@@ -1915,3 +1915,112 @@ test("transitional blank tabs are allowed on update and rejected by executeScrip
       && !String(error.message).includes("evil.example"),
   );
 });
+
+test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and still halts on in-page risk", async t => {
+  installBotHarness(t);
+  const keyword = "跨境独立站收款";
+  const withSlash = (href) => {
+    const parsed = new URL(href);
+    if (parsed.pathname === "/search_result") parsed.pathname = "/search_result/";
+    return parsed.href;
+  };
+  let tab = null;
+  let removed = 0;
+  const receipt = await runXhsRemoteTask({
+    keywords: [keyword],
+    marketingGoal: "寻找跨境收款买家",
+    useModel: false,
+    maxNotes: 1,
+    minLikes: 0,
+    minComments: 0,
+    maxScrollRounds: 0,
+  }, {
+    flowReleaseStatus: status,
+    storage: new Map(),
+    permissions: { contains: async () => true },
+    tabs: {
+      async create(options) {
+        tab = { ...options, id: 101, active: false, status: "complete", url: withSlash(options.url) };
+        return tab;
+      },
+      async get(id) { return tab?.id === id ? tab : null; },
+      async update(id, options) {
+        tab = { ...tab, ...options, id, status: "complete", url: withSlash(options.url || tab.url) };
+        return tab;
+      },
+      async remove() { removed += 1; },
+    },
+    scripting: {
+      async executeScript({ func, args: [arg] }) {
+        if (func.name === "readXhsSearchAndTopics") {
+          const notes = [{ noteId: "slashNote01", title: "跨境独立站收款求推荐", likes: 50, comments: 5, url: "https://www.xiaohongshu.com/explore/slashNote01" }];
+          if (arg.action === "click-note") {
+            return [{ result: { ok: true, url: tab.url, urlMatches: true, loggedIn: true, riskSignal: null, notes, clicked: true, clickedNoteId: "slashNote01", modalOpen: true } }];
+          }
+          return [{ result: { ok: true, url: tab.url, urlMatches: true, loggedIn: true, riskSignal: null, notes, hotTopics: [], warnings: [] } }];
+        }
+        if (func.name === "readXhsNoteDetailAndComments") {
+          return [{ result: {
+            ok: true, url: tab.url, urlMatches: true, modalOpen: arg.action !== "close-note", closed: arg.action === "close-note", riskSignal: null,
+            note: { noteId: "slashNote01", title: "跨境独立站收款求推荐", content: "急需收款方案", likes: 50, comments: 1, authorId: "auth01", authorName: "卖家A" },
+            comments: [{ commentId: "c1", userId: "buyer01", nickname: "买家B", text: "求推荐独立站收款通道" }],
+          } }];
+        }
+        return [{ result: { ok: true, url: tab.url, urlMatches: true, loggedIn: true, riskSignal: null } }];
+      },
+    },
+  });
+  assert.equal(receipt.sortsTriedCount, 1);
+  assert.equal(receipt.scannedNotes, 1);
+  assert.equal(receipt.detailedNotes, 1);
+  assert.equal(receipt.warningCount, 0);
+  assert.equal(removed, 1);
+
+  // Verify in-page CAPTCHA/login on rejected navigation landing page halts with product risk code
+  tab = null;
+  await assert.rejects(
+    runXhsRemoteTask({
+      keywords: [keyword],
+      marketingGoal: "寻找跨境收款买家",
+      useModel: false,
+      maxNotes: 1,
+      maxScrollRounds: 0,
+    }, {
+      flowReleaseStatus: status,
+      storage: new Map(),
+      permissions: { contains: async () => true },
+      tabs: {
+        async create(options) {
+          tab = {
+            ...options,
+            id: 102,
+            active: false,
+            status: "complete",
+            url: `https://www.xiaohongshu.com/search_result/?keyword=${encodeURIComponent(keyword)}&sort=unexpected`,
+          };
+          return tab;
+        },
+        async get(id) { return tab?.id === id ? tab : null; },
+        async update(id, options) { return { ...tab, ...options, id }; },
+        async remove() {},
+      },
+      scripting: {
+        async executeScript({ func }) {
+          if (func.name === "inspectXhsPageStatus") {
+            return [{ result: {
+              ok: false,
+              url: tab.url,
+              urlMatches: true,
+              loggedIn: false,
+              riskSignal: { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或安全限制拦截" },
+              hotTopics: [],
+              warnings: ["出现验证码、滑块或安全限制拦截"],
+            } }];
+          }
+          return [{ result: { ok: true, url: tab.url, urlMatches: true, loggedIn: false, riskSignal: null, notes: [] } }];
+        },
+      },
+    }),
+    error => error.code === "XHS_CAPTCHA" && error.message.includes("人工验证"),
+  );
+});

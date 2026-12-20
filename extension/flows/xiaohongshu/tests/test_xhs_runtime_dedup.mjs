@@ -1324,4 +1324,124 @@ await test("目标标签页已处于 loading 或首次 tabs.get 失败时，空�
   }
 });
 
+await test("落地页 /search_result/ 带尾斜杠时，后台初始综合与回退最新排序均可正常采集且拒绝非搜索子路径", async () => {
+  const keyword = "跨境独立站收款";
+  const oldNote = "slashOld01";
+  const freshNote = "slashNew01";
+  const withTrailingSlash = (href) => {
+    const parsed = new URL(href);
+    if (parsed.pathname === "/search_result") parsed.pathname = "/search_result/";
+    return parsed.href;
+  };
+  const makeSlashHarness = ({ redirectToNoteSubpath = false } = {}) => {
+    const base = createHarness({
+      ...fallbackSortWorld(keyword, oldNote, freshNote),
+      failSortSelections: ["latest"],
+    });
+    const origCreate = base.opts.tabs.create;
+    const origUpdate = base.opts.tabs.update;
+    base.opts.tab = undefined;
+    base.opts.tabs = {
+      ...base.opts.tabs,
+      async create(options) {
+        const landed = redirectToNoteSubpath
+          ? `https://www.xiaohongshu.com/search_result/noteSub123?keyword=${encodeURIComponent(keyword)}`
+          : withTrailingSlash(options.url);
+        const created = await origCreate({ ...options, url: landed });
+        base.state.tab = { ...created, active: options.active === true };
+        return { ...base.state.tab };
+      },
+      async update(id, options) {
+        const landed = redirectToNoteSubpath
+          ? `https://www.xiaohongshu.com/search_result/noteSub123?keyword=${encodeURIComponent(keyword)}`
+          : withTrailingSlash(options.url);
+        const updated = await origUpdate(id, { ...options, url: landed });
+        base.state.tab = { ...updated, active: options.active === true };
+        return { ...base.state.tab };
+      },
+    };
+    return base;
+  };
+
+  // 1) 后台首轮 general + 回退 latest（均被小红书重定向为 /search_result/?...）
+  const h = makeSlashHarness();
+  const report = await runXhsLeadDiscovery({
+    ...h.opts,
+    background: true,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "auto",
+    excludeNoteIds: [oldNote],
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.equal(report.ok, true);
+  assert.deepEqual(report.summary.sortsTried, ["general", "latest"]);
+  assert.equal(report.summary.effectiveSort, "latest");
+  assert.deepEqual(h.state.clicks, [freshNote]);
+  assert.equal(report.details.length, 1);
+  assert.equal(report.details[0].noteId, freshNote);
+  assert.equal(report.warnings.some(w => w.includes("未能打开") || w.includes("未能切换")), false);
+  assert.ok(h.state.navigations.every(url => new URL(url).pathname === "/search_result/"));
+
+  // 2) 非搜索子路径（/search_result/noteSub123）仍被严格拒绝，不放宽路径校验
+  const badSubpath = makeSlashHarness({ redirectToNoteSubpath: true });
+  const badReport = await runXhsLeadDiscovery({
+    ...badSubpath.opts,
+    background: true,
+    storage: memoryStorage(),
+    keywords: [keyword],
+    sort: "general",
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.deepEqual(badSubpath.state.clicks, []);
+  assert.deepEqual(badReport.summary.sortsTried, []);
+  assert.ok(badReport.warnings.some(w => w.includes(`未能打开「${keyword}」的「综合」排序`)));
+});
+
+await test("导航落地未通过排序校验但页内存在登录墙或验证码时，立即风控停机而非静默成功", async () => {
+  const keyword = "跨境独立站收款";
+  for (const risk of [
+    { kind: "captcha", code: "XHS_CAPTCHA", reason: "出现验证码、滑块或安全限制拦截" },
+    { kind: "login", code: "XHS_LOGIN_REQUIRED", reason: "出现登录墙或扫码登录拦截" },
+  ]) {
+    const base = createHarness({ search: { [keyword]: { notes: [] } } });
+    const origCreate = base.opts.tabs.create;
+    const origExec = base.opts.scripting.executeScript;
+    base.opts.tab = undefined;
+    base.opts.tabs = {
+      ...base.opts.tabs,
+      async create(options) {
+        // 模拟落地 URL 携带异常 sort 参数导致 navigateKeywordSort 返回 null，但页面实为登录墙/验证码弹层
+        const mismatched = `https://www.xiaohongshu.com/search_result/?keyword=${encodeURIComponent(keyword)}&sort=unexpected`;
+        const created = await origCreate({ ...options, url: mismatched });
+        base.state.tab = { ...created, active: options.active === true };
+        return { ...base.state.tab };
+      },
+    };
+    base.opts.scripting = {
+      async executeScript(req) {
+        if (req.func.name === "inspectXhsPageStatus") {
+          base.state.scripts.push({ name: req.func.name, arg: req.args[0] });
+          return [{ result: { ok: false, url: base.state.tab.url, urlMatches: true, loggedIn: false, riskSignal: risk, hotTopics: [], warnings: [risk.reason] } }];
+        }
+        return origExec(req);
+      },
+    };
+    const report = await runXhsLeadDiscovery({
+      ...base.opts,
+      background: true,
+      storage: memoryStorage(),
+      keywords: [keyword],
+      sort: "auto",
+      criteria: baseCriteria({ maxNotes: 1 }),
+    });
+    assert.equal(report.ok, false);
+    assert.equal(report.summary.halted, true);
+    assert.equal(report.riskSignal?.kind, risk.kind);
+    assert.equal(report.riskSignal?.code, risk.code);
+    assert.deepEqual(base.state.clicks, []);
+    assert.ok(base.state.scripts.some(script => script.name === "inspectXhsPageStatus"));
+  }
+});
+
 console.log(`${passed} XHS runtime dedup tests passed`);

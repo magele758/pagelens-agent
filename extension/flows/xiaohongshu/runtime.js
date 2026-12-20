@@ -266,14 +266,14 @@ async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {
       if (!live || live.id !== tab.id) return null;
       if (live.url) liveUrl = live.url;
     }
-    if (forceSameUrl && (tab?.url === href || liveUrl === href || live?.pendingUrl === href) && (tab?.active === true || ctx.allowInactive)) {
+    if (forceSameUrl && (sameSearchLocation(tab?.url, href) || sameSearchLocation(liveUrl, href) || sameSearchLocation(live?.pendingUrl, href)) && (tab?.active === true || ctx.allowInactive)) {
       // Page controls can change the sort without changing the URL.
       if (!Number.isInteger(tab.id) || typeof api?.update !== "function") return null;
-      const alreadyPendingHref = live?.pendingUrl === href;
+      const alreadyPendingHref = sameSearchLocation(live?.pendingUrl, href);
       const updated = await api.update(tab.id, { url: href, active: tab.active === true });
       const acceptedReload = (live?.status === "loading" || alreadyPendingHref)
-        ? (!alreadyPendingHref && updated?.pendingUrl === href)
-        : (updated?.pendingUrl === href || updated?.status === "loading");
+        ? (!alreadyPendingHref && sameSearchLocation(updated?.pendingUrl, href))
+        : (sameSearchLocation(updated?.pendingUrl, href) || updated?.status === "loading");
       if (!acceptedReload) return null;
     }
     const result = await openXhsWorkflowTab({
@@ -285,8 +285,8 @@ async function navigate(ctx, href, { forceSameUrl = false, currentUrl = "" } = {
       allowInactive: ctx.allowInactive,
     });
     if (forceSameUrl && result) {
-      if (liveUrl && liveUrl !== href && result.url === liveUrl) return null;
-      if (live?.pendingUrl && live.pendingUrl !== href && result.url === live.pendingUrl) return null;
+      if (liveUrl && !sameSearchLocation(liveUrl, href) && sameSearchLocation(result.url, liveUrl)) return null;
+      if (live?.pendingUrl && !sameSearchLocation(live.pendingUrl, href) && sameSearchLocation(result.url, live.pendingUrl)) return null;
     }
     return result;
   });
@@ -434,6 +434,25 @@ function emptyReport({ keywords, sort }) {
 function pushWarning(warnings, text) {
   const message = String(text || "").trim();
   if (message && !warnings.includes(message)) warnings.push(message);
+}
+
+function normalizePathname(pathname) {
+  return String(pathname || "/").replace(/\/+$/u, "") || "/";
+}
+
+function sameSearchLocation(left, right) {
+  if (!left || !right) return false;
+  if (left === right) return true;
+  try {
+    const a = new URL(String(left));
+    const b = new URL(String(right));
+    return a.origin === b.origin
+      && normalizePathname(a.pathname) === normalizePathname(b.pathname)
+      && a.search === b.search
+      && a.hash === b.hash;
+  } catch {
+    return false;
+  }
 }
 
 function keywordInSearchUrl(url, keyword) {
@@ -830,17 +849,29 @@ export async function runXhsLeadDiscovery({
       }
     };
 
+    const probeNavigationRisk = async (previousUrl) => {
+      const currentUrl = ctx.tab?.url || "";
+      if (!isXiaohongshuUrl(currentUrl) || !Number.isInteger(ctx.tab?.id)) return;
+      if (previousUrl && sameSearchLocation(currentUrl, previousUrl)) return;
+      try {
+        const status = await guarded(ctx, () => runInTab(ctx, inspectXhsPageStatus, { expectedUrl: currentUrl }));
+        if (status?.riskSignal) await haltOn(ctx, status.riskSignal);
+      } catch (error) {
+        if (isSortControlHalt(error, signal)) throw error;
+      }
+    };
+
     const navigateKeywordSort = async (keyword, sortMode, forceSameUrl, prevUrl = "") => {
       const href = buildSearchUrl(keyword, { sort: sortMode });
       const currentUrl = prevUrl || ctx.tab?.url || "";
       const tab = await navigate(ctx, href, { forceSameUrl, currentUrl });
       if (!keywordInSearchUrl(tab?.url, keyword)) return null;
-      if (forceSameUrl && currentUrl && currentUrl !== href && tab.url === currentUrl) return null;
+      if (forceSameUrl && currentUrl && !sameSearchLocation(currentUrl, href) && sameSearchLocation(tab.url, currentUrl)) return null;
       const expected = new URL(href);
       const landing = new URL(tab.url);
       const landingSort = landing.searchParams.get("sort") || "general";
       const expectedSort = expected.searchParams.get("sort") || "general";
-      if (landing.pathname !== expected.pathname || landingSort !== expectedSort) return null;
+      if (normalizePathname(landing.pathname) !== normalizePathname(expected.pathname) || landingSort !== expectedSort) return null;
       return tab.url;
     };
 
@@ -877,6 +908,7 @@ export async function runXhsLeadDiscovery({
       }
       const pageUrl = await navigateKeywordSort(keyword, sortMode, sortMode !== "general", observedUrl);
       if (!pageUrl) {
+        await probeNavigationRisk(observedUrl);
         if (!keywordInSearchUrl(ctx.tab?.url, keyword)) {
           const error = new Error("小红书页面已跳转，请检查登录状态或页面访问权限后重试。");
           error.code = "xhs_tab_changed";
@@ -904,6 +936,7 @@ export async function runXhsLeadDiscovery({
       } catch (error) {
         if (isSortControlHalt(error, signal)) throw error;
       }
+      await probeNavigationRisk(observedUrl);
       pushWarning(warnings, `未能切换「${keyword}」的「${sortLabel(sortMode)}」排序。`);
       return null;
     };

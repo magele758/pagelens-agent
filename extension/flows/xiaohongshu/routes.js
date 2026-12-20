@@ -148,9 +148,18 @@ function onXiaohongshuTab(candidate) {
   return matchesPage(candidate, isXiaohongshuUrl);
 }
 
+function normalizeLocationPath(pathname) {
+  return String(pathname || "/").replace(/\/+$/u, "") || "/";
+}
+
 function sameLocation(left, right) {
   try {
-    return new URL(left).href === new URL(right).href;
+    const a = new URL(left);
+    const b = new URL(right);
+    return a.origin === b.origin
+      && normalizeLocationPath(a.pathname) === normalizeLocationPath(b.pathname)
+      && a.search === b.search
+      && a.hash === b.hash;
   } catch {
     return false;
   }
