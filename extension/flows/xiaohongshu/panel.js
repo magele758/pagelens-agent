@@ -7,6 +7,7 @@ import {
 } from "./note-ledger.js";
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
+const XHS_LAST_REPORT_KEY = "pagelens.xhs.lastReport.v1";
 const PACING_LABELS = {
   standard: "标准拟人（推荐）",
   relaxed: "深度慢读（更稳）",
@@ -1056,7 +1057,37 @@ function connectPanel(deps, scoring) {
     renderControls();
   }
 
+  const storageEvents = storage?.onChanged ?? (storage == null ? globalThis.chrome?.storage?.onChanged : null);
+  let watchingStorage = false;
+  function parseStoredReport(raw) {
+    let value = raw;
+    if (typeof value === "string") {
+      try { value = JSON.parse(value); } catch { return null; }
+    }
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value) && Array.isArray(value.leads)
+      ? value
+      : null;
+  }
+  const onStorageChanged = (changes, areaName) => {
+    if (areaName && areaName !== "local") return;
+    if (!changes || !Object.prototype.hasOwnProperty.call(changes, XHS_LAST_REPORT_KEY)) return;
+    if (!dialog.open || working || restoring) return;
+    const next = parseStoredReport(changes[XHS_LAST_REPORT_KEY]?.newValue);
+    if (next) showReport(next);
+  };
+  function stopWatchingStorage() {
+    if (!watchingStorage) return;
+    watchingStorage = false;
+    storageEvents?.removeListener?.(onStorageChanged);
+  }
+  function startWatchingStorage() {
+    if (watchingStorage || typeof storageEvents?.addListener !== "function") return;
+    watchingStorage = true;
+    storageEvents.addListener(onStorageChanged);
+  }
+
   function dismiss() {
+    stopWatchingStorage();
     stop();
     remoteRuleLabel = "";
     generation += 1;
@@ -1122,6 +1153,7 @@ function connectPanel(deps, scoring) {
   p.close.addEventListener("click", () => { dismiss(); dialog.close(); });
   p.back.addEventListener("click", () => { dismiss(); dialog.close(); onBack?.(); });
   dialog.addEventListener("cancel", dismiss);
+  dialog.addEventListener("close", stopWatchingStorage);
   p.stop.addEventListener("click", stop);
   p["fetch-topics"].addEventListener("click", () => void run({
     kind: "topics",
@@ -1639,6 +1671,7 @@ function connectPanel(deps, scoring) {
     renderTopics();
     showReport(null);
     dialog.showModal();
+    startWatchingStorage();
     const [saved, savedGoal, savedPrefs, savedBot, savedModelPref, savedDedupPref] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
