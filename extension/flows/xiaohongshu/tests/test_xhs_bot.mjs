@@ -1976,6 +1976,152 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
   assert.equal(receipt.warningCount, 0);
   assert.equal(removed, 1);
 
+  // Verify full parameter forwarding, snake_case + Chinese sort aliases, maxNotes > 8 (clamped by paramsCap),
+  // safe autoUploadTier narrowing (never widening), active created tab closing, closeTab=false, and zero-PII appliedParams
+  {
+    const storage = new Map();
+    await saveXhsBotSettings(status, {
+      marketingGoal: "寻找跨境收款买家",
+      keywords: ["默认词"],
+      useModel: true,
+      autoUploadCrm: true,
+      autoUploadTier: "high_medium",
+    }, storage);
+
+    const seen = [];
+    let createdTab = null;
+    const removedIds = [];
+    const customReceipt = await runXhsRemoteTask({
+      keywords: ["跨境电商", "POD"],
+      sort: "最新",
+      pacing: "fast",
+      min_likes: 15,
+      min_comments: 2,
+      max_notes: 20,
+      max_comments: 60,
+      max_scroll_rounds: 5,
+      include_authors: false,
+      intent_keywords: ["求推荐", "怎么买"],
+      category_tags: ["跨境", "POD"],
+      auto_tag_keywords: false,
+      dedup: false,
+      exclude_note_ids: ["noteOld1"],
+      auto_upload_tier: "high",
+      use_model: false,
+    }, {
+      flowReleaseStatus: status,
+      storage,
+      paramsCap: { maxNotes: 14 },
+      permissions: { contains: async () => true },
+      tabs: {
+        async create(options) {
+          // Simulate user clicking the tab (active: true) — must still be closed on finish
+          createdTab = { ...options, id: 201, active: true, status: "complete", url: options.url };
+          return createdTab;
+        },
+        async get(id) { return createdTab?.id === id ? createdTab : null; },
+        async update(id, options) {
+          createdTab = { ...createdTab, ...options, id };
+          return createdTab;
+        },
+        async remove(id) {
+          removedIds.push(id);
+          if (createdTab?.id === id) createdTab = null;
+        },
+      },
+      async discoverLeads(req) {
+        seen.push(req);
+        await req.tabs.create({ url: "https://www.xiaohongshu.com/search_result?keyword=POD", active: false });
+        return {
+          ok: true,
+          collectedAt: "2026-12-20T00:00:00.000Z",
+          keywords: req.keywords,
+          scannedNotes: 1,
+          qualifiedNotes: 1,
+          notes: [],
+          leads: [],
+          summary: { totalLeads: 0 },
+          warnings: [],
+        };
+      },
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(seen[0].sort, "latest");
+    assert.equal(seen[0].pacing, "fast");
+    assert.equal(seen[0].dedup, false);
+    assert.deepEqual(seen[0].excludeNoteIds, ["noteOld1"]);
+    assert.deepEqual(seen[0].categoryTags, ["跨境", "POD"]);
+    assert.equal(seen[0].autoTagKeywords, false);
+    assert.equal(seen[0].closeCreatedTab, true);
+    assert.deepEqual(seen[0].criteria, {
+      minLikes: 15,
+      minComments: 2,
+      maxNotes: 14,
+      maxComments: 60,
+      maxScrollRounds: 5,
+      includeAuthors: false,
+      intentKeywords: ["求推荐", "怎么买"],
+    });
+    assert.deepEqual(removedIds, [201]);
+    assert.deepEqual(customReceipt.appliedParams, {
+      sort: "latest",
+      pacing: "fast",
+      dedup: false,
+      maxNotes: 14,
+      minLikes: 15,
+      minComments: 2,
+      maxComments: 60,
+      maxScrollRounds: 5,
+      includeAuthors: false,
+      useModel: false,
+      autoUploadTier: "high",
+      categoryTagsCount: 2,
+      autoTagKeywords: false,
+      closeTab: true,
+    });
+    // Receipt must not leak raw tag or keyword strings in appliedParams
+    assert.equal(JSON.stringify(customReceipt.appliedParams).includes("求推荐"), false);
+    assert.equal(JSON.stringify(customReceipt.appliedParams).includes("跨境"), false);
+
+    // Narrowing high_medium -> high works, while widening high -> high_medium is still blocked
+    await saveXhsBotSettings(status, {
+      marketingGoal: "寻找跨境收款买家",
+      keywords: ["默认词"],
+      useModel: true,
+      autoUploadCrm: true,
+      autoUploadTier: "high",
+    }, storage);
+    const widenedAttempt = await resolveXhsBotJob(
+      { keywords: ["POD"], autoUploadTier: "high_medium" },
+      { flowReleaseStatus: status, storage, confirmCrmWrite: async () => true },
+    );
+    assert.equal(widenedAttempt.autoUploadTier, "high");
+
+    // closeTab: false keeps the created tab open
+    const keptRemoved = [];
+    let keptTab = null;
+    await runXhsRemoteTask({ keywords: ["POD"], useModel: false, closeTab: false }, {
+      flowReleaseStatus: status,
+      storage,
+      permissions: { contains: async () => true },
+      tabs: {
+        async create(options) {
+          keptTab = { ...options, id: 202, active: false, status: "complete", url: options.url };
+          return keptTab;
+        },
+        async get(id) { return keptTab?.id === id ? keptTab : null; },
+        async update(id, options) { return { ...keptTab, ...options, id }; },
+        async remove(id) { keptRemoved.push(id); },
+      },
+      async discoverLeads(req) {
+        assert.equal(req.closeCreatedTab, false);
+        await req.tabs.create({ url: "https://www.xiaohongshu.com/search_result?keyword=POD", active: false });
+        return { ok: true, collectedAt: "2026-12-20T00:00:00.000Z", summary: {} };
+      },
+    });
+    assert.deepEqual(keptRemoved, []);
+  }
+
   // Verify in-page CAPTCHA/login on rejected navigation landing page halts with product risk code
   tab = null;
   await assert.rejects(

@@ -179,6 +179,7 @@ await test("normalizes request overrides and excludes outreach parameters", () =
     excludeNoteIds: [],
     pacing: "relaxed",
     useModel: false,
+    closeCreatedTab: true,
     criteria: {
       minLikes: 0,
       minComments: 2,
@@ -1053,6 +1054,82 @@ await test("read-only relay Bot isolates dedup scope without backend CRM sync", 
   assert.equal(seen[0].confirmBackendDedupWrite, null);
   assert.equal(seen[0].flowReleaseStatus, null);
   assert.equal(confirmCalls, 0);
+});
+
+await test("accepts snake_case, Chinese sort aliases, intentKeywords, and closeCreatedTab in normalizeXhsCollectJob", async () => {
+  const normalized = normalizeXhsCollectJob({
+    topics: "跨境电商, POD",
+    marketing_goal: "寻找跨境 POD 卖家",
+    category_tags: "跨境, POD",
+    auto_tag_keywords: "false",
+    auto_upload_crm: "true",
+    sort: "最新",
+    skip_collected: "false",
+    exclude_note_ids: ["noteA", "noteB"],
+    use_model: "false",
+    close_tab: "false",
+    min_likes: "20",
+    min_comments: "1",
+    max_notes: "15",
+    max_scroll_rounds: "5",
+    max_comments: "80",
+    include_authors: "false",
+    intent_keywords: "怎么买, 价格",
+    tab_id: "33",
+  });
+  assert.deepEqual(normalized, {
+    keywords: ["跨境电商", "POD"],
+    marketingGoal: "寻找跨境 POD 卖家",
+    categoryTags: ["跨境", "POD"],
+    autoTagKeywords: false,
+    autoUploadCrm: true,
+    crmBaseUrl: "",
+    sort: "latest",
+    dedup: false,
+    excludeNoteIds: ["noteA", "noteB"],
+    pacing: "standard",
+    useModel: false,
+    closeCreatedTab: false,
+    criteria: {
+      minLikes: 20,
+      minComments: 1,
+      maxNotes: 15,
+      maxScrollRounds: 5,
+      maxComments: 80,
+      includeAuthors: false,
+      intentKeywords: ["怎么买", "价格"],
+    },
+    tabId: 33,
+  });
+  assert.equal(normalizeXhsCollectJob({ sort: "最热" }).sort, "hot");
+  assert.equal(normalizeXhsCollectJob({ sort: "智能防重" }).sort, "auto");
+
+  const forwarded = [];
+  await runXhsCollectAutomation({
+    keywords: ["POD"],
+    sort: "最热",
+    close_created_tab: false,
+    intent_keywords: ["求推荐"],
+    max_comments: 60,
+    max_scroll_rounds: 4,
+    useModel: false,
+  }, {
+    storage: new Map(),
+    settings: { textProviders: [] },
+    getTab: async () => ({ id: 8, url: "https://www.xiaohongshu.com/explore" }),
+    discoverLeads: async options => {
+      forwarded.push(options);
+      return { ok: true, collectedAt: "2026-12-20T00:00:00.000Z", summary: {} };
+    },
+  });
+  assert.equal(forwarded.length, 1);
+  assert.equal(forwarded[0].sort, "hot");
+  assert.equal(forwarded[0].closeCreatedTab, false);
+  assert.deepEqual(forwarded[0].criteria, {
+    maxScrollRounds: 4,
+    maxComments: 60,
+    intentKeywords: ["求推荐"],
+  });
 });
 
 console.log(`${passed} XHS automation tests passed`);

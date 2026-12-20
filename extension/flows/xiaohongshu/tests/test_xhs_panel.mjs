@@ -78,7 +78,10 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
   assert.equal(byId("min-likes").valueAsNumber, 50);
   assert.equal(byId("min-comments").valueAsNumber, 3);
   assert.equal(byId("max-notes").valueAsNumber, 8);
+  assert.equal(byId("max-scroll-rounds").valueAsNumber, 3);
+  assert.equal(byId("max-comments").valueAsNumber, 40);
   assert.equal(byId("include-authors").checked, true);
+  assert.equal(byId("close-created-tab").checked, true);
 
   change("keywords", "AI工具，效率神器", "input");
   byId("fetch-topics").click();
@@ -90,10 +93,14 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
   change("intent-keywords", "请问, 价格");
   byId("collect").click();
   await t.waitFor(() => assert.match(byId("lead-list").textContent, /小乐.*评论用户.*高意向 · 82 分/u));
-  const [{ keywords, criteria, sort }] = discovery;
+  const [{ keywords, criteria, sort, closeCreatedTab }] = discovery;
   assert.deepEqual(keywords, ["AI工具", "效率神器", "独立开发"]);
   assert.equal(sort, "hot");
-  assert.deepEqual(criteria, { minLikes: 50, minComments: 3, maxNotes: 8, includeAuthors: true, intentKeywords: ["请问", "价格"] });
+  assert.equal(closeCreatedTab, true);
+  assert.deepEqual(criteria, {
+    minLikes: 50, minComments: 3, maxNotes: 8, maxScrollRounds: 3, maxComments: 40,
+    includeAuthors: true, intentKeywords: ["请问", "价格"],
+  });
   assert.match(byId("summary").textContent, /扫描 11 篇 · 入选 2 篇/u);
   assert.match(byId("lead-list").textContent, /阿晨.*作者.*中意向 · 48 分/u);
   assert.match(byId("lead-list").textContent, /请问哪里买.*命中意向词/u);
@@ -247,7 +254,10 @@ test("restores and persists the marketing goal, wires pacing / model toggle / se
   assert.equal(request.useModel, false);
   assert.equal(request.getSettings(), settings);
   assert.equal(request.storage, storage);
-  assert.deepEqual(Object.keys(request.criteria).sort(), ["includeAuthors", "intentKeywords", "maxNotes", "minComments", "minLikes"]);
+  assert.deepEqual(
+    Object.keys(request.criteria).sort(),
+    ["includeAuthors", "intentKeywords", "maxComments", "maxNotes", "maxScrollRounds", "minComments", "minLikes"],
+  );
   await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "最终目标"));
 });
 
@@ -2305,4 +2315,27 @@ test("refreshes an already-open panel and JSON export when a background run upda
 
   byId("close").click();
   assert.equal(listeners.size, 0);
+});
+
+test("panel lets users customize maxScrollRounds, maxComments, and closeCreatedTab toggle", async t => {
+  const { byId, change } = mount(t);
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab,
+    loadReport: async () => null,
+    discoverLeads: async request => {
+      requests.push(request);
+      return report;
+    },
+  });
+  await open();
+  change("keywords", "跨境电商");
+  change("max-scroll-rounds", "6");
+  change("max-comments", "75");
+  change("close-created-tab", false);
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  assert.equal(requests[0].closeCreatedTab, false);
+  assert.equal(requests[0].criteria.maxScrollRounds, 6);
+  assert.equal(requests[0].criteria.maxComments, 75);
 });

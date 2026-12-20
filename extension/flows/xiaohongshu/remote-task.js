@@ -1,16 +1,50 @@
-import { runXhsCollectAutomation } from "./automation.js";
+import { normalizeXhsSort, runXhsCollectAutomation } from "./automation.js";
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
-import { isValidXhsSort, isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
+import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
 import { runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
 import { cleanBotKeywords, loadXhsBotSettings } from "./bot-settings.js";
 import { BOT_MODEL_ERROR_CODES, createXhsBotCompletion } from "./bot-model.js";
-import { uploadXhsLeadsToCrm } from "./crm-upload.js";
-import { DEFAULT_COLLECTION_CRITERIA } from "./scoring.js";
+import { parseCategoryTags, uploadXhsLeadsToCrm } from "./crm-upload.js";
+import { DEFAULT_COLLECTION_CRITERIA, parseKeywordList } from "./scoring.js";
 import { buildXhsRunReportEvent } from "./telemetry.js";
+
+const REMOTE_MAX_NOTES_CAP = 30;
+const DEFAULT_MAX_COMMENTS = 40;
 
 function field(value) {
   return typeof value === "string" ? value.trim().slice(0, 2400) : "";
+}
+
+function pickParam(source, keys) {
+  for (const key of keys) {
+    if (source && source[key] !== undefined) return source[key];
+  }
+  return undefined;
+}
+
+function optionalBool(value) {
+  const normalized = typeof value === "string" ? value.trim().toLowerCase() : value;
+  if (normalized === true || normalized === "true") return true;
+  if (normalized === false || normalized === "false") return false;
+  return undefined;
+}
+
+function optionalFiniteNumber(value) {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim()) {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function resolveAutoUploadTier(savedTier, requestedTier) {
+  const base = savedTier === "high_medium" ? "high_medium" : "high";
+  const req = typeof requestedTier === "string" ? requestedTier.trim().toLowerCase() : "";
+  // Remote callers may narrow high_medium -> high, but never widen high -> high_medium.
+  if (req === "high") return "high";
+  return base;
 }
 
 const REMOTE_TASK_ERROR = Symbol("xhsRemoteTaskError");
@@ -151,15 +185,16 @@ function sanitizeForeignRemoteError(error) {
 export async function resolveXhsBotJob(params, opts) {
   const { flowReleaseStatus: status, storage, signal } = opts;
   const prefs = await loadXhsBotSettings(status, storage);
-  const goalText = field(params.marketingGoal);
-  const portrait = field(params.targetCustomerProfile ?? params.customerProfile);
+  const goalText = field(pickParam(params, ["marketingGoal", "marketing_goal"]));
+  const portrait = field(pickParam(params, ["targetCustomerProfile", "customerProfile", "target_customer_profile", "customer_profile"]));
   const explicitGoal = [goalText, portrait && "目标客户画像：" + portrait].filter(Boolean).join("\n").slice(0, 2400);
   const marketingGoal = explicitGoal || prefs.marketingGoal;
   const differentGoal = Boolean(explicitGoal && explicitGoal !== prefs.marketingGoal);
-  const explicitKeywords = cleanBotKeywords(params.keywords ?? params.keyword ?? params.topics);
+  const explicitKeywords = cleanBotKeywords(pickParam(params, ["keywords", "keyword", "topics"]));
   let keywords = explicitKeywords.length ? explicitKeywords : differentGoal ? [] : prefs.keywords;
   let keywordSource = explicitKeywords.length ? "request" : "saved";
-  const useModel = Boolean(status?.identity && prefs.useModel && params.useModel !== false && marketingGoal);
+  const requestedUseModel = optionalBool(pickParam(params, ["useModel", "use_model"]));
+  const useModel = Boolean(status?.identity && prefs.useModel && requestedUseModel !== false && marketingGoal);
   const complete = useModel ? createXhsBotCompletion(status, { fetchImpl: opts.fetchImpl }) : undefined;
   if (!keywords.length) {
     if (!marketingGoal) requireInput("请提供获客目标、客户画像和搜索关键词，或先在插件保存 Bot 采集配置。");
@@ -169,10 +204,12 @@ export async function resolveXhsBotJob(params, opts) {
     if (!keywords.length) requireInput("未能按获客目标生成搜索词，请补充关键词并检查工作台模型权限。");
     keywordSource = "suggested";
   }
-  const crmRequested = params.autoUploadCrm !== false && (prefs.autoUploadCrm || params.autoUploadCrm === true);
+  const requestedAutoUpload = optionalBool(pickParam(params, ["autoUploadCrm", "auto_upload_crm"]));
+  const crmRequested = requestedAutoUpload !== false && (prefs.autoUploadCrm || requestedAutoUpload === true);
   const autoUploadCrm = Boolean(crmRequested && prefs.autoUploadCrm && !differentGoal && useModel && opts.confirmCrmWrite);
+  const autoUploadTier = resolveAutoUploadTier(prefs.autoUploadTier, pickParam(params, ["autoUploadTier", "auto_upload_tier"]));
   return { marketingGoal, keywords, keywordSource, useModel, complete, autoUploadCrm,
-    autoUploadTier: prefs.autoUploadTier, crmBlocked: crmRequested && !autoUploadCrm };
+    autoUploadTier, savedAutoUploadTier: prefs.autoUploadTier, crmBlocked: crmRequested && !autoUploadCrm };
 }
 
 async function uploadXhsBotLeads(input, plan, opts) {
@@ -183,7 +220,7 @@ async function uploadXhsBotLeads(input, plan, opts) {
   // The local user can revoke consent or change the target while a task runs.
   const current = await loadXhsBotSettings(status, storage);
   if (!current.autoUploadCrm || current.marketingGoal !== plan.marketingGoal ||
-      current.autoUploadTier !== plan.autoUploadTier) {
+      current.autoUploadTier !== (plan.savedAutoUploadTier ?? plan.autoUploadTier)) {
     return { ok: false, code: "settings_changed", message: "本机采集配置已更改，已停止 CRM 上传。" };
   }
   return uploadXhsLeadsToCrm({
@@ -196,7 +233,8 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
   const { signal, remotePayload, paramsCap } = opts;
   const tabs = opts.tabs ?? globalThis.chrome?.tabs;
   const permissions = opts.permissions ?? globalThis.chrome?.permissions;
-  let createdId;
+  const createdIds = new Set();
+  const closeTab = optionalBool(pickParam(params, ["closeTab", "close_tab", "closeCreatedTab", "close_created_tab"])) ?? true;
   async function assertTaskTab(id, { allowTransitionalBlank = false } = {}) {
     const tab = await tabs.get(id);
     signal?.throwIfAborted();
@@ -205,7 +243,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     const transitionalBlank = allowTransitionalBlank === true
       && (tab?.url === "" || tab?.url === "about:blank")
       && isXiaohongshuUrl(tab?.pendingUrl);
-    if (id !== createdId || !pendingOk || (!onHost && !transitionalBlank)) {
+    if (!createdIds.has(id) || !pendingOk || (!onHost && !transitionalBlank)) {
       throw remoteTaskError("小红书任务标签页已跳转，已停止采集。", "xhs_tab_changed");
     }
   }
@@ -217,24 +255,48 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       throw remoteTaskError("请先在 Chrome 中允许跨境助手访问 www.xiaohongshu.com。", "missing_permission");
     }
     const plan = await resolveXhsBotJob(params, opts);
-    const source = { ...params.criteria, ...params };
-    const { config } = applyXhsRemotePayload(source, remotePayload, paramsCap);
+    const source = { ...(params.criteria && typeof params.criteria === "object" ? params.criteria : {}), ...params };
+    const rawMaxNotes = optionalFiniteNumber(pickParam(source, ["maxNotes", "max_notes"]));
+    const { config } = applyXhsRemotePayload(
+      rawMaxNotes !== undefined ? { ...source, maxNotes: rawMaxNotes } : source,
+      remotePayload,
+      paramsCap,
+    );
+    const effectiveMaxNotes = rawMaxNotes === 0 ? 0 : Math.min(config.maxNotes, REMOTE_MAX_NOTES_CAP);
+    const rawIntent = pickParam(source, ["intentKeywords", "intent_keywords"]);
+    const intentKeywords = rawIntent === undefined
+      ? undefined
+      : Array.isArray(rawIntent)
+        ? parseKeywordList(rawIntent.filter(item => typeof item === "string"))
+        : (typeof rawIntent === "string" ? parseKeywordList(rawIntent) : undefined);
+    const rawCategoryTags = pickParam(params, ["categoryTags", "category_tags", "tags"]);
+    const categoryTags = rawCategoryTags === undefined ? [] : parseCategoryTags(rawCategoryTags);
+    const autoTagKeywords = optionalBool(pickParam(params, ["autoTagKeywords", "auto_tag_keywords"])) ?? true;
+    const dedup = optionalBool(pickParam(params, ["dedup", "skipCollected", "skip_collected"])) ?? true;
+    const excludeNoteIds = normalizeExcludeNoteIds(pickParam(params, ["excludeNoteIds", "exclude_note_ids"]));
+    const minLikes = optionalFiniteNumber(pickParam(source, ["minLikes", "min_likes"]));
+    const minComments = optionalFiniteNumber(pickParam(source, ["minComments", "min_comments"]));
+    const maxComments = optionalFiniteNumber(pickParam(source, ["maxComments", "max_comments"]));
+    const maxScrollRounds = optionalFiniteNumber(pickParam(source, ["maxScrollRounds", "max_scroll_rounds"]));
+    const includeAuthors = optionalBool(pickParam(source, ["includeAuthors", "include_authors"]));
     const job = {
       keywords: plan.keywords,
-      sort: isValidXhsSort(params.sort) ? params.sort : "auto",
-      dedup: params.dedup !== false,
-      excludeNoteIds: normalizeExcludeNoteIds(params.excludeNoteIds),
+      sort: normalizeXhsSort(params.sort, "auto"),
+      dedup,
+      excludeNoteIds,
+      closeCreatedTab: closeTab,
       criteria: {
-        minLikes: source.minLikes,
-        minComments: source.minComments,
-        maxNotes: Math.min(config.maxNotes, DEFAULT_COLLECTION_CRITERIA.maxNotes),
-        maxComments: source.maxComments,
-        maxScrollRounds: source.maxScrollRounds,
-        includeAuthors: source.includeAuthors,
+        ...(minLikes !== undefined ? { minLikes } : {}),
+        ...(minComments !== undefined ? { minComments } : {}),
+        maxNotes: effectiveMaxNotes,
+        ...(maxComments !== undefined ? { maxComments } : {}),
+        ...(maxScrollRounds !== undefined ? { maxScrollRounds } : {}),
+        ...(includeAuthors !== undefined ? { includeAuthors } : {}),
+        ...(intentKeywords !== undefined ? { intentKeywords } : {}),
       },
       marketingGoal: plan.marketingGoal,
-      categoryTags: [],
-      autoTagKeywords: true,
+      categoryTags,
+      autoTagKeywords,
       useModel: plan.useModel,
       autoUploadCrm: plan.autoUploadCrm,
       pacing: typeof params.pacing === "string" && Object.hasOwn(XHS_PACING_PROFILES, params.pacing)
@@ -253,7 +315,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
           const current = await loadXhsBotSettings(opts.flowReleaseStatus, opts.storage);
           return current.autoUploadCrm === true
             && current.marketingGoal === plan.marketingGoal
-            && current.autoUploadTier === plan.autoUploadTier;
+            && current.autoUploadTier === (plan.savedAutoUploadTier ?? plan.autoUploadTier);
         }
       : null;
     const result = await runXhsCollectAutomation(job, {
@@ -272,13 +334,17 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       tabs: {
         async create(options) {
           const tab = await tabs.create(options);
-          createdId = tab.id;
+          if (Number.isInteger(tab?.id)) createdIds.add(tab.id);
           return tab;
         },
         get: id => tabs.get(id),
         async update(id, options) {
           await assertTaskTab(id, { allowTransitionalBlank: true });
           return tabs.update(id, options);
+        },
+        async remove(id) {
+          createdIds.delete(id);
+          if (typeof tabs?.remove === "function") return tabs.remove(id);
         },
       },
       scripting: {
@@ -324,17 +390,53 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       skippedPreviouslyCollected: boundedCount(result.summary?.skippedPreviouslyCollected),
       backendDedupSynced: result.summary?.backendDedupSynced === true,
       sortsTriedCount: boundedCount(Array.isArray(result.summary?.sortsTried) ? result.summary.sortsTried.length : 0),
+      appliedParams: {
+        sort: job.sort,
+        pacing: job.pacing,
+        dedup: job.dedup,
+        maxNotes: job.criteria.maxNotes,
+        minLikes: minLikes !== undefined && minLikes >= 0 ? Math.floor(minLikes) : DEFAULT_COLLECTION_CRITERIA.minLikes,
+        minComments: minComments !== undefined && minComments >= 0 ? Math.floor(minComments) : DEFAULT_COLLECTION_CRITERIA.minComments,
+        maxComments: maxComments !== undefined && maxComments >= 1 ? Math.min(200, Math.floor(maxComments)) : DEFAULT_MAX_COMMENTS,
+        maxScrollRounds: maxScrollRounds !== undefined && maxScrollRounds >= 0
+          ? Math.min(16, Math.floor(maxScrollRounds))
+          : DEFAULT_COLLECTION_CRITERIA.maxScrollRounds,
+        includeAuthors: includeAuthors ?? DEFAULT_COLLECTION_CRITERIA.includeAuthors,
+        useModel: plan.useModel,
+        autoUploadTier: plan.autoUploadTier,
+        categoryTagsCount: job.categoryTags.length,
+        autoTagKeywords: job.autoTagKeywords,
+        closeTab,
+      },
     };
   } catch (error) {
     if (signal?.aborted) throw error;
     if (error?.[REMOTE_TASK_ERROR] === true) throw error;
     throw sanitizeForeignRemoteError(error);
   } finally {
-    if (createdId != null) {
-      try {
-        const tab = await tabs.get(createdId);
-        if (!tab.active && isXiaohongshuUrl(tab.url) && !tab.pendingUrl) await tabs.remove(createdId);
-      } catch { /* The user may already have closed the task tab. */ }
+    if (closeTab && createdIds.size > 0 && typeof tabs?.remove === "function") {
+      for (const id of [...createdIds]) {
+        try {
+          if (typeof tabs?.get === "function") {
+            let tab = null;
+            try {
+              tab = await tabs.get(id);
+            } catch {
+              tab = null;
+            }
+            if (!tab) {
+              createdIds.delete(id);
+              continue;
+            }
+            const onXhs = isXiaohongshuUrl(tab.url)
+              || ((tab.url === "" || tab.url === "about:blank") && isXiaohongshuUrl(tab.pendingUrl));
+            const pendingOk = !tab.pendingUrl || isXiaohongshuUrl(tab.pendingUrl);
+            if (!onXhs || !pendingOk) continue;
+          }
+          await tabs.remove(id);
+          createdIds.delete(id);
+        } catch { /* The user may already have closed the task tab. */ }
+      }
     }
   }
 }
