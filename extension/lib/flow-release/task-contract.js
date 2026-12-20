@@ -16,6 +16,7 @@ export const FLOW_TASK_STORAGE_KEYS = Object.freeze({
 
 export const FLOW_TASK_ROUTES = Object.freeze({
   poll: "/api/pagelens/flows/tasks/poll",
+  heartbeat: (taskId) => `/api/pagelens/flows/tasks/${encodeURIComponent(String(taskId || ""))}/heartbeat`,
   report: (taskId) => `/api/pagelens/flows/tasks/${encodeURIComponent(String(taskId || ""))}/report`,
   devices: "/api/pagelens/flows/devices",
   deleteDevice: (deviceId) => `/api/pagelens/devices/${encodeURIComponent(String(deviceId || ""))}`,
@@ -42,10 +43,11 @@ export const RELAY_ROUTES = Object.freeze({
 });
 
 export const FLOW_TASK_DEFAULTS = Object.freeze({
-  activePollMs: 15_000,
-  idlePollMs: 60_000,
-  minPollMs: 5_000,
+  activePollMs: 3_000,
+  idlePollMs: 8_000,
+  minPollMs: 2_000,
   maxPollMs: 600_000,
+  taskHeartbeatMs: 25_000,
   authBackoffMs: 300_000,
   jitterRatio: 0.15,
   maxResultBytes: 256 * 1024,

@@ -25,6 +25,7 @@ import {
   FLOW_RELEASE_MESSAGES,
   FLOW_TASK_DEFAULTS,
   FLOW_TASK_POLL_ALARM,
+  FLOW_TASK_ROUTES,
   FLOW_TASK_STORAGE_KEYS,
 } from "../lib/flow-release/task-contract.js";
 import { RELAY_STATUS_STORAGE_KEY } from "../lib/relay/identity.js";
@@ -3100,5 +3101,166 @@ test("XHS Bot synthetic AbortError with active poller signal never leaks secret 
     const serializedStatus = JSON.stringify(await harness.h.poller.getStatus());
     assert.doesNotMatch(serializedReport, /perm_custom_leak_77|permission_private_diagnostic/);
     assert.doesNotMatch(serializedStatus, /perm_custom_leak_77|permission_private_diagnostic/);
+  });
+});
+
+test("direct task execution sends periodic task heartbeats, cleans up before report, and aborts on revoke or cancel", async (t) => {
+  await t.test("renews lease periodically during direct task execution and stops timer before report", async () => {
+    let releaseTask;
+    const taskGate = new Promise(resolve => { releaseTask = resolve; });
+    const heartbeats = [];
+    const h = await createHarness({
+      taskHeartbeatMs: 25_000,
+      flowReleaseClient: {
+        async prepareFlowExecution() {
+          return { allowed: true, mode: "remote", payload: {}, paramsCap: {} };
+        },
+      },
+      executors: {
+        "web-page-collector": async () => {
+          await taskGate;
+          return { ok: true, count: 3 };
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith(FLOW_TASK_ROUTES.poll)) {
+          return jsonResponse({
+            nextPollAfterMs: 3_000,
+            task: { taskId: "plt_hb_1", flowId: "web-page-collector", leaseToken: "lease-hb-1", params: { url: "https://example.com" } },
+          });
+        }
+        if (call.url.endsWith(FLOW_TASK_ROUTES.heartbeat("plt_hb_1"))) {
+          heartbeats.push(call);
+          return jsonResponse({ ok: true, task: { taskId: "plt_hb_1", status: "claimed", leaseExpiresAt: "2026-12-20T10:05:00.000Z" } });
+        }
+        if (call.url.endsWith(FLOW_TASK_ROUTES.report("plt_hb_1"))) {
+          return jsonResponse({ ok: true });
+        }
+        return jsonResponse({ ok: false }, 404);
+      },
+    });
+    await seed(h);
+    const pollPromise = h.poller.poll();
+    for (let i = 0; i < 20 && h.armed().length === 0; i += 1) await flushTasks();
+    assert.equal(h.armed().length, 1);
+    assert.equal(h.armed()[0].ms, 25_000);
+
+    // First heartbeat fires and re-arms.
+    h.armed()[0].fn();
+    for (let i = 0; i < 20 && heartbeats.length < 1; i += 1) await flushTasks();
+    assert.equal(heartbeats.length, 1);
+    assert.deepEqual(heartbeats[0].body, { deviceId: SAVED.deviceId, leaseToken: "lease-hb-1" });
+    for (let i = 0; i < 20 && h.armed().length === 0; i += 1) await flushTasks();
+    assert.equal(h.armed().length, 1);
+    assert.equal(h.armed()[0].ms, 25_000);
+
+    // Second heartbeat fires too.
+    h.armed()[0].fn();
+    for (let i = 0; i < 20 && heartbeats.length < 2; i += 1) await flushTasks();
+    assert.equal(heartbeats.length, 2);
+
+    // Completing task stops heartbeat timer and schedules fast 3s next poll.
+    releaseTask();
+    const outcome = await pollPromise;
+    assert.deepEqual(outcome, { ok: true, task: "plt_hb_1" });
+    assert.equal(h.reports().length, 1);
+    assert.equal(h.reports()[0].body.status, "succeeded");
+    assert.equal(h.armed().length, 1);
+    assert.equal(h.armed()[0].ms, 3_000, "only the 3s next-poll timer should remain armed after completion");
+  });
+
+  await t.test("410 device_revoked on heartbeat revokes device and aborts running executor without reporting", async () => {
+    let executorSignal = null;
+    const h = await createHarness({
+      taskHeartbeatMs: 25_000,
+      flowReleaseClient: {
+        async prepareFlowExecution() {
+          return { allowed: true, mode: "remote", payload: {}, paramsCap: {} };
+        },
+      },
+      executors: {
+        "web-page-collector": async (_params, opts) => {
+          executorSignal = opts.signal;
+          await new Promise((_, reject) => {
+            opts.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith(FLOW_TASK_ROUTES.poll)) {
+          return jsonResponse({
+            nextPollAfterMs: 3_000,
+            task: { taskId: "plt_hb_rev", flowId: "web-page-collector", leaseToken: "lease-hb-rev", params: {} },
+          });
+        }
+        if (call.url.endsWith(FLOW_TASK_ROUTES.heartbeat("plt_hb_rev"))) {
+          return jsonResponse({ ok: false, error: "device_revoked", code: "DEVICE_REVOKED", deviceId: SAVED.deviceId }, 410);
+        }
+        return jsonResponse({ ok: true });
+      },
+    });
+    await seed(h);
+    const pollPromise = h.poller.poll();
+    for (let i = 0; i < 20 && h.armed().length === 0; i += 1) await flushTasks();
+    h.armed()[0].fn();
+    const outcome = await pollPromise;
+    assert.equal(executorSignal?.aborted, true);
+    assert.equal(h.reports().length, 0);
+    await assertRevoked(h, outcome);
+  });
+
+  await t.test("409 lease_mismatch cancelled on heartbeat aborts running executor", async () => {
+    let executorSignal = null;
+    const h = await createHarness({
+      taskHeartbeatMs: 25_000,
+      flowReleaseClient: {
+        async prepareFlowExecution() {
+          return { allowed: true, mode: "remote", payload: {}, paramsCap: {} };
+        },
+      },
+      executors: {
+        "web-page-collector": async (_params, opts) => {
+          executorSignal = opts.signal;
+          await new Promise((_, reject) => {
+            opts.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        },
+      },
+      onFetch: (call) => {
+        if (call.url.endsWith(FLOW_TASK_ROUTES.poll)) {
+          return jsonResponse({
+            nextPollAfterMs: 3_000,
+            task: { taskId: "plt_hb_cancel", flowId: "web-page-collector", leaseToken: "lease-hb-cancel", params: {} },
+          });
+        }
+        if (call.url.endsWith(FLOW_TASK_ROUTES.heartbeat("plt_hb_cancel"))) {
+          return jsonResponse({ ok: false, code: "lease_mismatch", status: "cancelled", claimedDeviceId: SAVED.deviceId }, 409);
+        }
+        return jsonResponse({ ok: true });
+      },
+    });
+    await seed(h);
+    const pollPromise = h.poller.poll();
+    for (let i = 0; i < 20 && h.armed().length === 0; i += 1) await flushTasks();
+    h.armed()[0].fn();
+    const outcome = await pollPromise;
+    assert.equal(executorSignal?.aborted, true);
+    assert.equal(h.reports().length, 0);
+    assert.equal(outcome.ok, true);
+    assert.equal(outcome.task, "plt_hb_cancel");
+  });
+
+  await t.test("fast server poll hints (3s active / 8s idle) honor short timers below ALARM_ONLY_AFTER_MS", async () => {
+    assert.equal(FLOW_TASK_DEFAULTS.minPollMs, 2_000);
+    assert.equal(FLOW_TASK_DEFAULTS.activePollMs, 3_000);
+    assert.equal(FLOW_TASK_DEFAULTS.idlePollMs, 8_000);
+    const fast = await createHarness({
+      onFetch: () => jsonResponse({ nextPollAfterMs: 3_000 }),
+    });
+    await seed(fast);
+    await fast.poller.poll();
+    assert.equal(fast.armed().length, 1);
+    assert.equal(fast.armed()[0].ms, 3_000);
+    assert.equal(fast.lastAlarm().info.delayInMinutes, 1);
   });
 });

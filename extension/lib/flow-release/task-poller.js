@@ -373,6 +373,11 @@ export function createFlowTaskPoller(deps = {}) {
   const runtime = deps.runtime ?? chromeApi?.runtime ?? { id: "", getManifest: () => ({}), getURL: () => "" };
   const nav = deps.navigator ?? globalThis.navigator;
   const maxResultBytes = deps.maxResultBytes ?? FLOW_TASK_DEFAULTS.maxResultBytes;
+  const taskHeartbeatMs = deps.taskHeartbeatMs === 0
+    ? 0
+    : (Number.isFinite(Number(deps.taskHeartbeatMs)) && Number(deps.taskHeartbeatMs) > 0
+      ? Number(deps.taskHeartbeatMs)
+      : FLOW_TASK_DEFAULTS.taskHeartbeatMs);
   const allowBridgeAct = deps.allowBridgeAct !== false;
 
   const bridgeExecutor = deps.bridgeExecutor ?? createBridgeExecutor({
@@ -1053,6 +1058,70 @@ export function createFlowTaskPoller(deps = {}) {
     });
   }
 
+  async function sendTaskHeartbeat(config, task, operation, heartbeatSignal) {
+    const stopped = await operationStatus(operation);
+    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
+    if (heartbeatSignal?.aborted) return { ok: false, code: "aborted" };
+    const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.heartbeat(task.taskId)}`;
+    const signal = heartbeatSignal ? AbortSignal.any([operation.signal, heartbeatSignal]) : operation.signal;
+    try {
+      const response = await postJson(url, {
+        deviceId: config.deviceId,
+        leaseToken: task.leaseToken || "",
+      }, config.industryCode, signal);
+      const json = await readResponseBody(response);
+      const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
+      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+      if (response?.status === 409 && json?.code === "lease_mismatch") {
+        const remoteStatus = String(json?.status || "").trim();
+        if (["cancelled", "expired", "failed", "succeeded"].includes(remoteStatus)
+            || (json?.claimedDeviceId && json.claimedDeviceId !== config.deviceId)) {
+          operation.controller.abort(new Error(remoteStatus || "lease_mismatch"));
+        }
+      }
+      return { ok: Boolean(response?.ok && (json?.ok === true || json?.data?.ok === true)) };
+    } catch (error) {
+      if (heartbeatSignal?.aborted && !operation.signal.aborted) return { ok: false, code: "aborted" };
+      const terminal = await checkOperationResponse(config, operation, null, null, error);
+      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+      return { ok: false, code: "network" };
+    }
+  }
+
+  function startDirectTaskHeartbeat(config, task, operation, reportViaRelay) {
+    if (reportViaRelay || !task?.taskId || !task?.leaseToken || !taskHeartbeatMs) return () => {};
+    let stopped = false;
+    let hbTimer = null;
+    const hbController = new AbortController();
+    const stop = () => {
+      if (stopped) return;
+      stopped = true;
+      if (hbTimer != null) {
+        clearTimerFn(hbTimer);
+        hbTimer = null;
+      }
+      hbController.abort();
+      operation.signal.removeEventListener("abort", stop);
+    };
+    const arm = () => {
+      if (stopped || operation.signal.aborted || operation.epoch !== generation) return;
+      const id = setTimer(() => {
+        if (hbTimer === id) hbTimer = null;
+        clearTimerFn(id);
+        if (stopped || operation.signal.aborted || operation.epoch !== generation) return;
+        sendTaskHeartbeat(config, task, operation, hbController.signal)
+          .catch(() => {})
+          .finally(() => {
+            if (!stopped && !operation.signal.aborted && operation.epoch === generation) arm();
+          });
+      }, taskHeartbeatMs);
+      hbTimer = id;
+    };
+    operation.signal.addEventListener("abort", stop, { once: true });
+    arm();
+    return stop;
+  }
+
   async function reportTask(config, task, fields, operation) {
     const stopped = await operationStatus(operation);
     if (stopped || operation.signal.aborted) return interruptedTask(stopped);
@@ -1124,7 +1193,12 @@ export function createFlowTaskPoller(deps = {}) {
     const { operation, reportViaRelay } = opts;
     const stopped = await operationStatus(operation);
     if (stopped || operation.signal.aborted) return interruptedTask(stopped);
-    const finish = (fields) => finishTaskReport(config, task, fields, opts);
+    const stopHeartbeat = startDirectTaskHeartbeat(config, task, operation, reportViaRelay);
+    const finish = (fields) => {
+      stopHeartbeat();
+      return finishTaskReport(config, task, fields, opts);
+    };
+    try {
 
     if (task.capabilityKind === "cross_border") {
       const identity = formatRelayScopeIdentity(opts.relayScope);
@@ -1291,6 +1365,9 @@ export function createFlowTaskPoller(deps = {}) {
         errorCode: error?.code || "execution_failed",
         errorMessage: error?.message || "任务执行失败",
       });
+    }
+    } finally {
+      stopHeartbeat();
     }
   }
 
