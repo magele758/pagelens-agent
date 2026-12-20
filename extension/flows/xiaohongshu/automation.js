@@ -24,6 +24,44 @@ const CRITERIA_MINIMUMS = {
   maxComments: 1,
 };
 
+const CRITERIA_ALIASES = {
+  minLikes: ["minLikes", "min_likes"],
+  minComments: ["minComments", "min_comments"],
+  maxNotes: ["maxNotes", "max_notes"],
+  maxScrollRounds: ["maxScrollRounds", "max_scroll_rounds"],
+  maxComments: ["maxComments", "max_comments"],
+};
+
+const SORT_ALIASES = Object.freeze({
+  auto: "auto",
+  自动: "auto",
+  智能: "auto",
+  智能防重: "auto",
+  general: "general",
+  综合: "general",
+  综合推荐: "general",
+  hot: "hot",
+  最热: "hot",
+  热门: "hot",
+  latest: "latest",
+  最新: "latest",
+});
+
+export function normalizeXhsSort(value, fallback = "general") {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  const mapped = SORT_ALIASES[trimmed] ?? SORT_ALIASES[trimmed.toLowerCase()];
+  if (mapped && isValidXhsSort(mapped)) return mapped;
+  return fallback;
+}
+
+function pickField(source, keys) {
+  for (const key of keys) {
+    if (source && source[key] !== undefined) return source[key];
+  }
+  return undefined;
+}
+
 function optionalBoolean(value) {
   const normalized = typeof value === "string" ? value.trim().toLowerCase() : value;
   if (normalized === true || normalized === "true") return true;
@@ -40,32 +78,54 @@ function numericValue(value) {
 function normalizeCriteria(source) {
   const criteria = {};
   for (const [key, minimum] of Object.entries(CRITERIA_MINIMUMS)) {
-    const number = numericValue(source?.[key]);
+    const raw = pickField(source, CRITERIA_ALIASES[key] || [key]);
+    const number = numericValue(raw);
     if (Number.isFinite(number) && number >= minimum) criteria[key] = number;
   }
-  const includeAuthors = optionalBoolean(source?.includeAuthors);
+  const includeAuthors = optionalBoolean(pickField(source, ["includeAuthors", "include_authors"]));
   if (includeAuthors !== undefined) criteria.includeAuthors = includeAuthors;
+  const rawIntent = pickField(source, ["intentKeywords", "intent_keywords"]);
+  if (rawIntent !== undefined) {
+    if (Array.isArray(rawIntent)) {
+      criteria.intentKeywords = parseKeywordList(rawIntent.filter(item => typeof item === "string"));
+    } else if (typeof rawIntent === "string") {
+      criteria.intentKeywords = parseKeywordList(rawIntent);
+    }
+  }
   return criteria;
 }
 
 export function normalizeXhsCollectJob(job = {}) {
   const source = job?.request && typeof job.request === "object" ? { ...job, ...job.request } : job ?? {};
-  const tabId = numericValue(source.tabId);
+  const tabId = numericValue(pickField(source, ["tabId", "tab_id"]));
+  const rawMarketingGoal = pickField(source, ["marketingGoal", "marketing_goal"]);
+  const rawCategoryTags = pickField(source, ["categoryTags", "category_tags", "tags"]);
+  const rawAutoTagKeywords = pickField(source, ["autoTagKeywords", "auto_tag_keywords"]);
+  const rawAutoUploadCrm = pickField(source, ["autoUploadCrm", "auto_upload_crm"]);
+  const rawCrmBaseUrl = pickField(source, ["crmBaseUrl", "crm_base_url"]);
+  const rawDedup = pickField(source, ["dedup", "skipCollected", "skip_collected"]);
+  const rawExcludeNoteIds = pickField(source, ["excludeNoteIds", "exclude_note_ids"]);
+  const rawUseModel = pickField(source, ["useModel", "use_model"]);
+  const rawCloseCreatedTab = pickField(source, ["closeCreatedTab", "close_created_tab", "closeTab", "close_tab"]);
+  const mergedCriteriaSource = source.criteria && typeof source.criteria === "object"
+    ? { ...source, ...source.criteria }
+    : source;
   // Only pass fields used for discovery and CRM import. Outreach fields are ignored.
   return {
-    keywords: parseKeywordList(source.keywords),
-    marketingGoal: typeof source.marketingGoal === "string" ? source.marketingGoal.trim() : undefined,
-    categoryTags: source.categoryTags === undefined ? undefined : parseCategoryTags(source.categoryTags),
-    autoTagKeywords: optionalBoolean(source.autoTagKeywords),
-    autoUploadCrm: optionalBoolean(source.autoUploadCrm),
-    crmBaseUrl: normalizeCrmBaseUrl(source.crmBaseUrl),
-    sort: isValidXhsSort(source.sort) ? source.sort : "general",
-    dedup: optionalBoolean(source.dedup) ?? true,
-    excludeNoteIds: normalizeExcludeNoteIds(source.excludeNoteIds),
+    keywords: parseKeywordList(pickField(source, ["keywords", "keyword", "topics"])),
+    marketingGoal: typeof rawMarketingGoal === "string" ? rawMarketingGoal.trim() : undefined,
+    categoryTags: rawCategoryTags === undefined ? undefined : parseCategoryTags(rawCategoryTags),
+    autoTagKeywords: optionalBoolean(rawAutoTagKeywords),
+    autoUploadCrm: optionalBoolean(rawAutoUploadCrm),
+    crmBaseUrl: normalizeCrmBaseUrl(rawCrmBaseUrl),
+    sort: normalizeXhsSort(source.sort, "general"),
+    dedup: optionalBoolean(rawDedup) ?? true,
+    excludeNoteIds: normalizeExcludeNoteIds(rawExcludeNoteIds),
     pacing: typeof source.pacing === "string" && Object.hasOwn(XHS_PACING_PROFILES, source.pacing)
       ? source.pacing : "standard",
-    useModel: optionalBoolean(source.useModel) ?? true,
-    criteria: normalizeCriteria(source.criteria),
+    useModel: optionalBoolean(rawUseModel) ?? true,
+    closeCreatedTab: optionalBoolean(rawCloseCreatedTab) ?? true,
+    criteria: normalizeCriteria(mergedCriteriaSource),
     tabId: Number.isSafeInteger(tabId) && tabId > 0 ? tabId : undefined,
   };
 }
@@ -172,6 +232,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     const result = await discoverLeads({
       tab, keywords: request.keywords, sort: request.sort, marketingGoal, pacing: request.pacing,
       dedup: request.dedup, excludeNoteIds: request.excludeNoteIds,
+      closeCreatedTab: request.closeCreatedTab,
       useModel: request.useModel, criteria, categoryTags, autoTagKeywords, autoUploadCrm,
       crm: {
         baseUrl: request.crmBaseUrl, flowReleaseStatus, settings, fetchImpl,

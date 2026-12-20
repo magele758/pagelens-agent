@@ -173,14 +173,68 @@ function riskMessage(risk) {
   }
 }
 
+function wrapTabsForTracking(rawTabs, createdTabIds) {
+  const api = rawTabs || globalThis.chrome?.tabs;
+  if (!api || typeof api.create !== "function") return rawTabs;
+  return {
+    get: typeof api.get === "function" ? (...args) => api.get(...args) : undefined,
+    query: typeof api.query === "function" ? (...args) => api.query(...args) : undefined,
+    update: typeof api.update === "function" ? (...args) => api.update(...args) : undefined,
+    async create(...args) {
+      const tab = await api.create(...args);
+      if (Number.isInteger(tab?.id)) createdTabIds.add(tab.id);
+      return tab;
+    },
+    async remove(id, ...rest) {
+      createdTabIds.delete(id);
+      if (typeof api.remove === "function") return api.remove(id, ...rest);
+    },
+  };
+}
+
+async function closeCreatedTabs(ctx, { keepOnRisk = false, riskKind = "" } = {}) {
+  if (!ctx?.createdTabIds?.size) return 0;
+  if (keepOnRisk && (riskKind === "login" || riskKind === "captcha")) return 0;
+  const api = ctx.rawTabs || globalThis.chrome?.tabs;
+  if (!api || typeof api.remove !== "function") return 0;
+  let closed = 0;
+  for (const id of [...ctx.createdTabIds]) {
+    try {
+      if (typeof api.get === "function") {
+        let live = null;
+        try {
+          live = await api.get(id);
+        } catch {
+          live = null;
+        }
+        if (!live) {
+          ctx.createdTabIds.delete(id);
+          continue;
+        }
+        const onXhs = isXiaohongshuUrl(live.url)
+          || ((live.url === "" || live.url === "about:blank") && isXiaohongshuUrl(live.pendingUrl));
+        const pendingOk = !live.pendingUrl || isXiaohongshuUrl(live.pendingUrl);
+        if (!onXhs || !pendingOk) continue;
+      }
+      await api.remove(id);
+      ctx.createdTabIds.delete(id);
+      closed += 1;
+    } catch { /* 标签可能已被用户手动关闭 */ }
+  }
+  return closed;
+}
+
 function makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random } = {}) {
   const sleepFn = typeof sleep === "function" ? sleep : (ms, sig) => waitWithAbort(sig, ms);
   const randomFn = typeof random === "function" ? random : Math.random;
+  const createdTabIds = new Set();
   const ctx = {
     tab: tab || null,
     allowInactive: Boolean(tab && Number.isInteger(tab.id) && tab.active === false),
     signal,
-    tabs,
+    rawTabs: tabs,
+    tabs: wrapTabsForTracking(tabs, createdTabIds),
+    createdTabIds,
     scripting,
     requireHost: typeof requireHost === "function" ? requireHost : requireHostUrl,
     random: randomFn,
@@ -645,12 +699,15 @@ export async function runXhsLeadDiscovery({
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
   modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
   categoryTags, autoTagKeywords = true, autoUploadCrm = false, crm = null, background = false,
+  closeCreatedTab = true,
   dedup = true, excludeNoteIds = [], syncBackendDedup = true,
   dedupScopeStatus = null, allowBackendDedupWrite = false, confirmBackendDedupWrite = null,
 } = {}) {
   const ctx = makeContext({ tab, signal, pacer, tabs, scripting, requireHost, sleep, random });
   if (background && !tab) ctx.allowInactive = true;
   return withXhsLock(signal, async () => {
+    let haltedRiskKind = "";
+    const shouldCloseCreatedTab = closeCreatedTab !== false;
     const effectiveStorage = storage ?? globalThis.chrome?.storage ?? null;
     const hasStorage = Boolean(storageStore(effectiveStorage));
     const effectiveAutoTag = autoTagKeywords !== false;
@@ -1410,6 +1467,7 @@ export async function runXhsLeadDiscovery({
       return report;
     } catch (error) {
       if (error instanceof XhsHalt) {
+        haltedRiskKind = error.riskSignal?.kind || "";
         pushWarning(warnings, error.message);
         const hasProgress = notePool.size > 0 || details.length > 0;
         await finalize(
@@ -1428,6 +1486,16 @@ export async function runXhsLeadDiscovery({
         }
       }
       throw error;
+    } finally {
+      if (shouldCloseCreatedTab) {
+        const closedCount = await closeCreatedTabs(ctx, {
+          keepOnRisk: !background,
+          riskKind: haltedRiskKind,
+        });
+        if (closedCount > 0 && report?.summary && typeof report.summary === "object") {
+          report.summary.closedCreatedTabs = closedCount;
+        }
+      }
     }
   });
 }

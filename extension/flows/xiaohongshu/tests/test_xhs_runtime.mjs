@@ -1262,4 +1262,146 @@ await test("suggestXhsKeywords 透传 flowReleaseStatus 与 modelRef", async () 
   assert.deepEqual(calls, [{ url: GATEWAY_ENDPOINT, model: XHS_AUTO_MODEL, industry: "6" }]);
 });
 
+await test("runXhsLeadDiscovery: 默认自动关闭本轮新建的小红书标签页，不误关已有或跳离站点的标签页", async () => {
+  // 1) 从非小红书页面启动 -> 新建标签页 -> 完成后自动关闭
+  {
+    const removed = [];
+    const { state, opts } = harness({
+      url: "https://example.com/",
+      search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+      details: { n1: detailFor("n1", COMMENTS_A) },
+    });
+    const tabs = {
+      ...opts.tabs,
+      async remove(id) { removed.push(id); },
+    };
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      tabs,
+      pacer: spyPacer(),
+      storage: chromeStorage(),
+      keywords: ["护肤"],
+      useModel: false,
+      criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    });
+    assert.equal(state.created.length, 1);
+    assert.deepEqual(removed, [state.tab.id]);
+    assert.equal(report.summary.closedCreatedTabs, 1);
+  }
+
+  // 2) 原本就停留在小红书标签页 -> 复用已有标签页 -> 完成后不关闭用户原有页面
+  {
+    const removed = [];
+    const { state, opts } = harness({
+      url: `${XHS_ORIGIN}/explore`,
+      search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+      details: { n1: detailFor("n1", COMMENTS_A) },
+    });
+    const tabs = {
+      ...opts.tabs,
+      async create() { throw new Error("should reuse existing XHS tab"); },
+      async remove(id) { removed.push(id); },
+    };
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      tabs,
+      pacer: spyPacer(),
+      storage: chromeStorage(),
+      keywords: ["护肤"],
+      useModel: false,
+      criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    });
+    assert.equal(state.created.length, 0);
+    assert.deepEqual(removed, []);
+    assert.equal(report.summary.closedCreatedTabs, undefined);
+  }
+
+  // 3) closeCreatedTab: false -> 保留新建标签页
+  {
+    const removed = [];
+    const { state, opts } = harness({
+      url: "https://example.com/",
+      search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+      details: { n1: detailFor("n1", COMMENTS_A) },
+    });
+    const tabs = {
+      ...opts.tabs,
+      async remove(id) { removed.push(id); },
+    };
+    await runXhsLeadDiscovery({
+      ...opts,
+      tabs,
+      pacer: spyPacer(),
+      storage: chromeStorage(),
+      keywords: ["护肤"],
+      useModel: false,
+      closeCreatedTab: false,
+      criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    });
+    assert.equal(state.created.length, 1);
+    assert.deepEqual(removed, []);
+  }
+
+  // 4) 新建标签页跳离小红书站点 -> 不误关外部网站
+  {
+    const removed = [];
+    const { state, opts } = harness({
+      url: "https://example.com/",
+      search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+      details: { n1: detailFor("n1", COMMENTS_A) },
+    });
+    let navigatedAway = false;
+    const tabs = {
+      ...opts.tabs,
+      async get(id) {
+        const live = await opts.tabs.get(id);
+        return navigatedAway && live ? { ...live, url: "https://other-site.example/" } : live;
+      },
+      async remove(id) { removed.push(id); },
+    };
+    await runXhsLeadDiscovery({
+      ...opts,
+      tabs,
+      onProgress(event) {
+        if (event?.stage === "done") navigatedAway = true;
+      },
+      pacer: spyPacer(),
+      storage: chromeStorage(),
+      keywords: ["护肤"],
+      useModel: false,
+      criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    });
+    assert.equal(state.created.length, 1);
+    assert.deepEqual(removed, []);
+  }
+
+  // 5) 前台采集命中登录墙/验证码时保留新建页以便人工验证；后台采集则自动关闭
+  for (const background of [false, true]) {
+    const removed = [];
+    const { state, opts } = harness({
+      url: "https://example.com/",
+      search: { 护肤: { notes: [], risk: CAPTCHA } },
+    });
+    const tabs = {
+      ...opts.tabs,
+      async remove(id) { removed.push(id); },
+    };
+    const report = await runXhsLeadDiscovery({
+      ...opts,
+      tab: background ? null : opts.tab,
+      tabs,
+      background,
+      pacer: spyPacer(),
+      storage: chromeStorage(),
+      keywords: ["护肤"],
+      useModel: false,
+      criteria: { minLikes: 100, minComments: 1, maxNotes: 1, maxScrollRounds: 0 },
+    });
+    assert.equal(report.ok, false);
+    assert.equal(report.riskSignal.kind, "captcha");
+    assert.equal(state.created.length, 1);
+    assert.deepEqual(removed, background ? [state.tab.id] : []);
+  }
+});
+
 console.log(`\n${passed} tests passed`);

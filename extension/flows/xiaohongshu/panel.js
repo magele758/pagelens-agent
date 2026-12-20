@@ -118,9 +118,18 @@ function panelMarkup(scoring, pacingProfiles) {
           <label class="xhs-field">采集笔记上限
             <input id="xhs-max-notes" type="number" min="1" step="1" required aria-label="采集笔记上限">
           </label>
+          <label class="xhs-field">滚动翻页轮次
+            <input id="xhs-max-scroll-rounds" type="number" min="0" max="16" step="1" required aria-label="滚动翻页轮次">
+          </label>
+          <label class="xhs-field">单篇评论上限
+            <input id="xhs-max-comments" type="number" min="1" max="200" step="1" required aria-label="单篇评论上限">
+          </label>
         </div>
         <label class="xhs-check">
           <input id="xhs-include-authors" type="checkbox" aria-label="包含笔记作者">包含笔记作者
+        </label>
+        <label class="xhs-check">
+          <input id="xhs-close-created-tab" type="checkbox" aria-label="采集完成后自动关闭新建网页">采集完成后自动关闭新建网页
         </label>
         <label class="xhs-check">
           <input id="xhs-dedup-enabled" type="checkbox" aria-label="跳过已采集帖子（跨轮去重 + 同步 CRM）">跳过已采集帖子（跨轮去重 + 同步 CRM）
@@ -205,7 +214,10 @@ function panelMarkup(scoring, pacingProfiles) {
   panel["min-likes"].value = defaults.minLikes;
   panel["min-comments"].value = defaults.minComments;
   panel["max-notes"].value = defaults.maxNotes;
+  panel["max-scroll-rounds"].value = defaults.maxScrollRounds;
+  panel["max-comments"].value = 40;
   panel["include-authors"].checked = defaults.includeAuthors;
+  panel["close-created-tab"].checked = true;
   panel.sort.value = "auto";
   panel["dedup-enabled"].checked = true;
   panel["use-model"].checked = true;
@@ -298,7 +310,7 @@ function connectPanel(deps, scoring) {
   const { listXhsModelChoices, XHS_AUTO_MODEL, XHS_GATEWAY_DEFAULT_MODEL } = analyzer;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
   const { panel: p, dialog } = panelMarkup(scoring, pacingProfiles);
-  const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"]];
+  const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"], p["max-scroll-rounds"], p["max-comments"]];
   const filter = p["intent-filter"];
   const selected = new Set();
   const leads = () => report?.leads ?? [];
@@ -788,7 +800,7 @@ function connectPanel(deps, scoring) {
     p.stop.hidden = !busy;
     p.stop.disabled = busy && working.controller.signal.aborted;
     for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
-      p["include-authors"], p["intent-keywords"],
+      p["include-authors"], p["close-created-tab"], p["intent-keywords"],
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
       input.disabled = busy || remoteGate || savingBot;
     }
@@ -1415,6 +1427,7 @@ function connectPanel(deps, scoring) {
       const request = {
         storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
         dedup: p["dedup-enabled"].checked,
+        closeCreatedTab: p["close-created-tab"].checked,
         allowBackendDedupWrite: Boolean(autoUploadCrm),
         marketingGoal, pacing: p.pacing.value, useModel: p["use-model"].checked,
         ...modelCallOptions(),
@@ -1428,7 +1441,10 @@ function connectPanel(deps, scoring) {
         },
         criteria: {
           minLikes: p["min-likes"].valueAsNumber, minComments: p["min-comments"].valueAsNumber,
-          maxNotes: p["max-notes"].valueAsNumber, includeAuthors: p["include-authors"].checked,
+          maxNotes: p["max-notes"].valueAsNumber,
+          maxScrollRounds: p["max-scroll-rounds"].valueAsNumber,
+          maxComments: p["max-comments"].valueAsNumber,
+          includeAuthors: p["include-authors"].checked,
           intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
         },
       };
