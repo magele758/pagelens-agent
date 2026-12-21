@@ -12,6 +12,8 @@ let configuredWorkbenchOrigins = new Set();
 let configuredOriginsPromise = null;
 
 const failures = {
+  'platform-account-grant-login': '请先登录对应区域的 Temu 商家后台。',
+  'platform-account-grant-unsupported': '当前区域暂未找到探果，可稍后补齐授权。',
   'platform-account-grant-shop': '未核实店铺或区域，已停止授权。',
   'platform-account-grant-form': '未能核对探果授权表单，请检查商家后台。',
   'platform-account-grant-existing': '已有探果授权，请核对原授权，避免重复签发。',

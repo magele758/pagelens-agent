@@ -26,6 +26,7 @@ export async function grantTemuToken(api, target, check, onSaved) {
         await new Promise(resolve => setTimeout(resolve, 300));
       } while (!signal.aborted);
       const url = new URL(page.url);
+      if (url.origin === origin && url.pathname === '/auth/authentication') throw fail('login');
       if (signal.aborted || url.origin !== origin || url.pathname.replace(/\/$/u, '') !== path ||
           url.username || url.password || page.incognito) throw fail('shop');
       let documentId;
@@ -45,6 +46,7 @@ export async function grantTemuToken(api, target, check, onSaved) {
         return reply.result;
       };
       const prepared = await run('prepare');
+      if (prepared === 'unsupported') throw fail('unsupported');
       if (prepared !== 'ready') throw fail(prepared === 'existing' ? 'existing' : 'form');
       const token = await run('submit');
       if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/=-]{16,2048}$/u.test(token)) throw fail('unknown');
@@ -98,7 +100,7 @@ export async function grantPageStep(step, href, shopId, kind, area) {
   const active = n => {
     for (let el = n, depth = 0; el && depth < 4; el = el.parentElement, depth++) {
       if (el.matches('[aria-selected=false],[aria-checked=false]')) return false;
-      if (el.matches('[aria-selected=true],[aria-checked=true]') ||
+      if (el.matches('[aria-selected=true],[aria-checked=true],[data-state=active],[aria-current=true]') ||
           /(?:^|[-_ ]|tab)(?:active|selected)(?:$|[-_ ])/iu.test(el.className)) return true;
     }
     return false;
@@ -109,6 +111,36 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     const n = exact(root, value);
     return n?.closest('button,[role=button],a') || n;
   };
+  // Recommendations have their own 获取授权 buttons. Only use the toolbar
+  // next to the authorization records, never a card or a positional fallback.
+  const grantEntry = () => {
+    const header = one(shown(document, 'th,[role=columnheader]').filter(n => text(n) === '授权类型')) ||
+      exact(document, '授权类型');
+    if (!header) return null;
+    for (let root = header.parentElement; root; root = root.parentElement) {
+      if (!text(root).includes('应用信息') || !text(root).includes('授权内容')) continue;
+      const buttons = shown(root, 'button,[role=button],a')
+        .filter(n => /^[+＋]?获取授权$/u.test(text(n)) && !n.closest('tr,[role=row],[role=dialog]') &&
+          (n.compareDocumentPosition(header) & Node.DOCUMENT_POSITION_FOLLOWING));
+      if (!buttons.length) continue;
+      const plus = buttons.filter(n => /^[+＋]/u.test(text(n)) ||
+        n.querySelector('[class*="plus" i],[data-icon="plus"],[aria-label="添加"],use[href*="plus" i]'));
+      if (plus.length) return one(plus);
+      // A plus rendered as an unlabelled SVG has no text. The toolbar
+      // must then be unambiguous and outside the recommendation section.
+      if (/应用推荐|服务商推荐/u.test(text(root))) {
+        // Recommendations and the toolbar can share a parent. Require a
+        // separate branch, containing only the toolbar, just before the list.
+        let list = header;
+        while (list.parentElement !== root) list = list.parentElement;
+        const bar = list.previousElementSibling;
+        if (!bar || /应用推荐|服务商推荐/u.test(text(bar))) return null;
+        return one(buttons.filter(n => bar.contains(n) && n.querySelector('svg')));
+      }
+      return one(buttons);
+    }
+    return null;
+  };
   const dialogs = () => shown(document, '[role=dialog],[class*="modal" i],[class*="dialog" i]')
     .filter(n => /获取授权|授权成功|授权码|token/iu.test(text(n)));
   const panel = () => {
@@ -117,6 +149,8 @@ export async function grantPageStep(step, href, shopId, kind, area) {
   };
   const field = (root, label) => {
     let n = exact(root, label);
+    if (!n && label === '请选择对接系统')
+      return one(shown(root, 'input:not([type=checkbox]):not([readonly])'));
     while (n && n !== root) {
       const options = shown(n, 'input:not([type=checkbox]),[role=combobox],[class*="select" i]');
       if (options.length) return options.find(x => x.matches('input,[role=combobox]')) || options[0];
@@ -124,33 +158,57 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     }
     return null;
   };
-  const tab = () => exact(document, '授权管理(' + kind + ')');
-  const agreement = root => one(shown(root, 'label,[role=checkbox]').filter(n => /同意|授权给探果/u.test(text(n)))) ||
-    one(shown(root, 'input[type=checkbox]').filter(n => /同意|授权给探果/u.test(text(n.parentElement?.parentElement))));
+  // The page title, side navigation and tab share the same label, and
+  // the current region appears both in the title and the region switch.
+  // The caller already pinned the regional origin and exact management path.
+  const title = '授权管理(' + kind + ')';
+  const correctView = () => {
+    const expected = title + (area || '全球');
+    return shown(document, 'h1,h2,h3,div,span').some(n =>
+      text(n).replace(/[·•]/gu, '') === expected) || active(exact(document, title)) ||
+      shown(document, '[role=tab]').some(n => text(n) === title && active(n));
+  };
+  const agreement = root => one(shown(root, 'label,[role=checkbox]').filter(n => /同意.*探果/u.test(text(n)))) ||
+    one(shown(root, 'input[type=checkbox]').filter(n => /同意.*探果/u.test(text(n.parentElement?.parentElement))));
   const system = root => {
     const input = field(root, '请选择对接系统');
     return input?.value === '探果' || !!exact(root, '探果');
   };
   try {
     if (step === 'prepare') {
-      if (area) {
-        const region = await wait(() => exact(document, area));
-        if (!active(region)) click(region);
-      }
-      const selected = await wait(tab);
-      if (!active(selected)) click(selected);
-      const get = await wait(() => action(document, '获取授权'));
-      await wait(() => active(tab()));
+      const selected = await wait(() => correctView() ? true :
+        one(shown(document, '[role=tab]').filter(n => text(n) === title)) || exact(document, title));
+      if (selected !== true) click(selected);
+      const get = await wait(() => {
+        if (!correctView()) return null;
+        const entry = grantEntry();
+        return enabled(entry) ? entry : null;
+      });
       if (shown(document, 'tr,[role=row]').some(n => /探果/u.test(text(n)) && !/已过期|已失效|已取消/u.test(text(n)))) return 'existing';
       click(get);
       const root = await wait(panel);
       const select = await wait(() => field(root, '请选择对接系统'));
       click(select);
+      select.focus();
       const search = await wait(() => select.matches('input') ? select :
         one(shown(document, '[role=combobox] input,input[placeholder*="搜索"],input[placeholder*="输入系统"]')));
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(search, '探果');
       search.dispatchEvent(new Event('input', { bubbles: true }));
-      click(await wait(() => exact(document, '探果')));
+      let emptySince;
+      const vendor = await wait(() => {
+        // US order options append a capability notice to the vendor name.
+        const menu = one(shown(document, '[role=listbox]')) || document;
+        const option = exact(menu, '探果') || exact(menu, '探果不支持在线Call面单');
+        if (option) return option;
+        if (!shown(document, '[role=listbox],[class*="dropdown" i]').some(n => text(n) === '无结果')) {
+          emptySince = undefined;
+          return null;
+        }
+        emptySince ??= Date.now();
+        return Date.now() - emptySince >= 2500 && 'unsupported';
+      });
+      if (vendor === 'unsupported') return vendor;
+      click(vendor);
       await wait(() => system(root));
       const special = await wait(() => field(root, '特殊授权'));
       click(special);
@@ -170,7 +228,7 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     delete globalThis.__plTemuGrant;
     if (!prepared || prepared.root !== root || prepared.href !== href || prepared.shopId !== shopId ||
         (prepared.all.isConnected && !prepared.checkAll())) return null;
-    if (step !== 'submit' || !root || !guard() || !active(tab()) || !system(root) ||
+    if (step !== 'submit' || !root || !guard() || !correctView() || !system(root) ||
         !checked(agreement(root)) || !exact(root, '特殊授权')) return null;
     click(action(root, '确认'));
     return await wait(() => {
