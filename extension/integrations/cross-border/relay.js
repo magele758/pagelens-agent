@@ -120,6 +120,12 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
         Object.assign(context, await worker.relayListingContext(scope, baseUrl));
         await check();
       }
+      if (action === 'collect' && input.days != null) {
+        if (![1, 7, 14, 30].includes(input.days) || (input.metrics != null &&
+          (!Array.isArray(input.metrics) || input.metrics.some(metric => !/^traffic:近(1|7|14|30)日$/u.test(metric)))))
+          return failure('invalid_params', '流量仅支持后台可选的近 1、7、14 或 30 日，其他指标请单独查询。');
+        input.metrics = ['traffic:近' + input.days + '日'];
+      }
       const args = { ...(action === 'temu_inventory' && { inventoryWorkerMode: 'tabs', cacheMode: 'full', inventoryPageSize: 50 }), ...input, platform };
       const receipt = await temu({ id: taskId, action, params: args, approved: approval }, context, { api });
       await check();

@@ -219,7 +219,7 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
       ![...node.children].some(child => text(child) === name));
     if (source === "traffic" && action === "section") {
       const heading = unique(labelsFor("汇总分析"));
-      const options = labelsFor(section);
+      const options = [section, section.replace("日", "天"), "最" + section, "最" + section.replace("日", "天")].flatMap(labelsFor);
       let target;
       for (let parent = heading?.parentElement, i = 0; parent && i < 10; parent = parent.parentElement, i++) {
         const local = options.filter(node => parent.contains(node));
@@ -291,8 +291,8 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
             const remainder = content.slice(i).trim();
             const value = remainder.match(measurable)?.[0];
             if (!value) continue;
-            const compare = remainder.match(/较前[17]日|较昨日|较近7日/gu);
-            if (source === "traffic" && !compare?.includes(section.replace("近", "较前"))) continue;
+            const compare = remainder.match(/较(?:前|近)(?:1|7|14|30)[日天]|较昨日/gu);
+            if (source === "traffic" && !compare?.some(label => label.replace(/^较(?:前|近)/u, "近").replace("天", "日") === section)) continue;
             found.push({ value, change: compare ? remainder.slice(value.length).trim().slice(0, 85) : "" });
             if (compare) break;
           }

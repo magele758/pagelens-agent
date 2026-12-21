@@ -380,7 +380,7 @@ export function createTemuLoginAccounts(api, {
     const partialIds = followsMenu && idsConsistent && shops.every(row => names.includes(shopKey(row.shopName))) &&
       membership.shops.every(row => names.includes(shopKey(row.shopName))) &&
       (priorMenu?.length || shops.some(old => membership.shops.some(row => row.shopId === old.shopId)));
-    const knownAccount = shops.length ? sameIds || partialIds : prior === name || followsMenu;
+    const knownAccount = known?.selection?.linked ? membership?.shopId === known.selection.mallId : shops.length ? sameIds || partialIds : prior === name || followsMenu;
     const accountId = (entry && (observedOnLogin || !shops.length) && entry.id) || (knownAccount && known?.id) || '';
     const observed = membership && (partialIds
       ? [...membership.shops, ...shops.filter(old => !membership.shops.some(row => row.shopId === old.shopId))]
@@ -440,7 +440,7 @@ export function createTemuLoginAccounts(api, {
     next.verifiedId = next.selectedId = active.accountId;
     next.selectionCleared = false;
     const entry = current.accounts.find(row => row.id === active.accountId);
-    const shops = active.observedShops?.map(shop => ({ ...shop, site: shop.shopId === active.shopId ? active.site :
+    const shops = active.observedShops?.filter(shop => !entry.selection?.linked || shop.shopId === entry.selection.mallId).map(shop => ({ ...shop, site: shop.shopId === active.shopId ? active.site :
       entry.shops?.find(row => row.shopId === shop.shopId)?.site || '' }));
     const changed = current.verifiedId !== active.accountId || current.selectedId !== active.accountId ||
       current.verifiedShop !== active.shopName ||
@@ -469,7 +469,7 @@ export function createTemuLoginAccounts(api, {
       ...(options.switchingAccount && ownedTabId === tab.id && { previousOwned: true }),
     });
     try {
-      if (entry.kind === 'local' && value && options.expectedShop && shopKey(seller.name) !== shopKey(options.expectedShop)) {
+      if ((entry.kind === 'local' || entry.selection?.linked) && value && options.expectedShop && shopKey(seller.name) !== shopKey(options.expectedShop)) {
         const targets = entry.shops?.filter(row => shopKey(row.shopName) === shopKey(options.expectedShop));
         if (targets?.length === 1 && targets[0].shopId && seller.tab?.id === tab.id) {
           await options.reportProgress?.({ step: '正在恢复上次核实的 Temu 店铺', tabId: tab.id });
@@ -487,7 +487,9 @@ export function createTemuLoginAccounts(api, {
       const membership = credentialLogin && value ? await readShopMembership(seller, signal) : undefined;
       const verifiedEntry = value || options.expectedShop || entry.kind === 'platform' ? entry : null;
       const currentView = await sellerCurrent({ ...current, verifiedId: verifiedEntry?.id || '' }, seller, signal, verifiedEntry, membership);
-      const shops = currentView.observedShops?.map(shop => shop.shopId === currentView.shopId ? { ...shop, site: currentView.site } : shop);
+      if (entry.selection?.linked && currentView.shopId !== entry.selection.mallId)
+        throw loginError('当前登录店铺的编号与平台关联不符。');
+      const shops = entry.selection?.linked ? entry.shops : currentView.observedShops?.map(shop => shop.shopId === currentView.shopId ? { ...shop, site: currentView.site } : shop);
       const update = latest => ({ ...latest, accounts: latest.accounts.map(row => row.id === entry.id
         ? { ...row, approvedOfficialLogin, ...(shops && { shops }), ...(options.saveCredential && { credential: value }) } : row),
         verifiedId: verifiedEntry?.id || '', verifiedShop: verifiedEntry ? seller.name : '', pendingId: '',
@@ -571,6 +573,62 @@ export function createTemuLoginAccounts(api, {
       verifiedShop: entry.id === current.verifiedId ? '' : current.verifiedShop };
   }
 
+  const refreshedAt = new Map();
+  const hiddenKey = owner => localKey(owner) + '.hiddenPlatformMalls';
+  async function hideLinked(current, entry) {
+    if (!entry?.selection?.linked) return;
+    const key = hiddenKey(current.owner);
+    const hidden = (await api.storage.local.get(key))[key] || [];
+    await api.storage.local.set({ [key]: [...new Set([...hidden, entry.selection.mallId])] });
+  }
+  const refreshing = new Map();
+  async function linkPlatform(current, config, scope) {
+    if (!scope || current.owner !== await temuAccountOwner(config, scope)) return current;
+    let pending = refreshing.get(current.owner);
+    if (!pending) {
+      pending = refreshLinks(current, config, scope).finally(() => refreshing.delete(current.owner));
+      refreshing.set(current.owner, pending);
+    }
+    return pending;
+  }
+  async function refreshLinks(current, config, scope) {
+    if (!config.workbenchUrl || current.pendingId || switching || (current.native?.seen && !current.native.available) ||
+        (refreshedAt.get(current.owner) || 0) > Date.now() - 60_000) return current;
+    const rows = await listPlatform(api, config.workbenchUrl, AbortSignal.timeout(5000), scope).catch(() => null);
+    if (!Array.isArray(rows) || switching) return current;
+    const latest = await state(config);
+    if (latest.owner !== current.owner || latest.pendingId) return latest;
+    const managed = entry => entry.kind === 'platform' && entry.selection?.linked &&
+      entry.workbenchUrl === config.workbenchUrl;
+    const accounts = latest.accounts.filter(entry => !managed(entry));
+    // A manual entry wins. Never infer ownership from a name or a phone suffix.
+    const used = new Set(accounts.flatMap(entry => [entry.selection?.mallId,
+      ...(entry.shops || []).map(shop => String(shop.shopId))]));
+    const key = hiddenKey(latest.owner);
+    for (const mallId of (await api.storage.local.get(key))[key] || []) used.add(mallId);
+    for (const row of rows) {
+      if (!row.linked || !row.mallId || used.has(row.mallId) || accounts.length >= 25 ||
+          rows.some(other => other.mallId === row.mallId && other.accountId !== row.accountId)) continue;
+      const old = latest.accounts.find(entry => managed(entry) && entry.selection.mallId === row.mallId &&
+        entry.selection.accountId === row.accountId && entry.selection.identifierId === row.identifierId);
+      const { accountId, identifierId, mallId, label, principal } = row;
+      accounts.push({ ...old, id: old?.id || crypto.randomUUID(), kind: 'platform',
+        label: old?.label || label, workbenchUrl: config.workbenchUrl, region: old?.region || row.region,
+        selection: { accountId, identifierId, mallId, label, principal: old?.selection.principal || principal, linked: true },
+        shops: [{ ...old?.shops?.find(shop => shop.shopId === mallId), shopId: mallId, shopName: label }] });
+      used.add(mallId);
+    }
+    const stillPresent = id => accounts.some(entry => entry.id === id);
+    const next = { ...latest, accounts, selectedId: stillPresent(latest.selectedId) ? latest.selectedId : '',
+      verifiedId: stillPresent(latest.verifiedId) ? latest.verifiedId : '' };
+    if (JSON.stringify(latest.accounts) !== JSON.stringify(accounts)) {
+      if (switching) return latest;
+      await save(next, true);
+    }
+    refreshedAt.set(latest.owner, Date.now());
+    return next;
+  }
+
   async function managePlatformAccounts(action, payload, config, verifiedScope, browser) {
     if (!config?.deviceId) throw accountError('unavailable', '请先连接当前浏览器。');
     const checking = action === 'check-shop';
@@ -579,7 +637,7 @@ export function createTemuLoginAccounts(api, {
     const input = (action === 'refresh' || action === 'observe') && fields.platformId == null ? { ...fields, platformId: 'temu' } : fields;
     const current = await state(config, verifiedScope);
     const result = async () => viewOf(await state(config), config);
-    if (action === 'list') return viewOf(current, config);
+    if (action === 'list') return viewOf(await linkPlatform(current, config, verifiedScope), config);
     if (action === 'open') {
       requireTemu(input.platformId);
       const id = current.currentView?.tabId;
@@ -777,6 +835,7 @@ export function createTemuLoginAccounts(api, {
     }
     if (action === 'delete') {
       await save(withoutAccount(current, input), true);
+      await hideLinked(current, entry);
       return result();
     }
     if (action !== 'login') throw invalid();
@@ -844,6 +903,7 @@ export function createTemuLoginAccounts(api, {
         return result(await state(config));
       }
       if (message.type === 'pl.crossBorder.temu-login-remove') {
+        await hideLinked(current, current.accounts.find(entry => entry.id === message.id));
         const accounts = current.accounts.filter(entry => entry.id !== message.id);
         await save({ ...current, accounts, selectedId: message.id === current.selectedId ? '' : current.selectedId,
           verifiedId: message.id === current.verifiedId ? '' : current.verifiedId, message: '已移除登录选项' }, true);
@@ -861,7 +921,7 @@ export function createTemuLoginAccounts(api, {
         if (!message.useAccountCard || entry.kind !== 'local' || entry.credential) throw error;
         credential = null;
       }
-      const expectedShop = current.verifiedId === entry.id ? current.verifiedShop : '';
+      const expectedShop = entry.selection?.linked ? entry.selection.label : current.verifiedId === entry.id ? current.verifiedShop : '';
       const switchingState = { ...current, selectedId: entry.id, pendingId: entry.id, selectionCleared: false,
         currentView: { status: 'signing-in' }, message: '正在核对 Chrome 中的 Temu 登录状态' };
       await save(switchingState);
@@ -880,6 +940,8 @@ export function createTemuLoginAccounts(api, {
               (!message.useAccountCard && entry.kind === 'platform' ? entry.selection.label : '');
             if (!suppliedCredential && knownShop && shopKey(seller.name) === shopKey(knownShop)) {
               const currentView = await sellerCurrent(current, seller, signal, entry);
+              if (entry.selection?.linked && currentView.shopId !== entry.selection.mallId)
+                throw loginError('当前登录店铺的编号与平台关联不符。');
               await updateLogin(current.owner, latest => ({ ...latest, verifiedId: entry.id, verifiedShop: seller.name, pendingId: '',
                 currentView,
                 message: '已复用当前登录 · ' + seller.name }), true);
@@ -957,7 +1019,7 @@ export function createTemuLoginAccounts(api, {
         return openLogin(credential, { signal, reportProgress, sourceTabId, region: operationRegion,
           regional: true, approvedOfficialLogin: knownOfficialApproval(entry) });
       }
-      const expectedShop = current.verifiedId === entry.id ? current.verifiedShop : '';
+      const expectedShop = entry.selection?.linked ? entry.selection.label : current.verifiedId === entry.id ? current.verifiedShop : '';
       return finishLogin(current, entry, config, { signal, reportProgress, sourceTabId, credential, expectedShop });
     },
   };

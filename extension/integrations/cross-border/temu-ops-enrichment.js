@@ -771,6 +771,15 @@ export function createOperationsNavigator({ api, tab, shopName, signal, reportPr
   };
 }
 
+// Order timestamps in the seller table are parsed in UTC+8. Exclude today's incomplete day.
+export function orderPeriod(days, now = Date.now()) {
+  if (days == null) return null;
+  if (!Number.isInteger(days) || days < 1 || days > 90) throw Error('请指定近 1 至 90 个完整自然日。');
+  const day = 86_400_000;
+  const endExclusive = Math.floor((now + 8 * 3600000) / day) * day - 8 * 3600000;
+  return { days, start: endExclusive - days * day, endExclusive };
+}
+
 export async function enrichTemuShopOperations({
   api = globalThis.chrome,
   windowId,
@@ -783,7 +792,7 @@ export async function enrichTemuShopOperations({
   signal,
   reportProgress,
   uploadOpsData,
-  ordersOnly = false,
+  ordersOnly = false, days,
 }) {
   if (!shopName || (!ordersOnly && !uploadOpsData)) return null;
   const origin = resolveTemuSellerOrigin(sellerUrl);
@@ -801,7 +810,8 @@ export async function enrichTemuShopOperations({
   const storageKey = WATERMARK_PREFIX + orderRegion + '.' + encodeURIComponent(shopName.toLowerCase());
   const storedRaw = await api.storage?.local?.get?.(storageKey).catch(() => ({})) || {};
   const storedState = storedRaw?.[storageKey] || {};
-  const watermarkMs = cacheMode === 'full' ? 0 : Number(storedState.lastOrderMs || 0);
+  const period = ordersOnly && orderPeriod(days);
+  const watermarkMs = period ? period.start - 1 : cacheMode === 'full' ? 0 : Number(storedState.lastOrderMs || 0);
   const previousOrderedSkcs = Array.isArray(storedState.recentOrderedSkcs) ? storedState.recentOrderedSkcs : [];
   const previousOrderedSpus = Array.isArray(storedState.recentOrderedSpus) ? storedState.recentOrderedSpus : [];
 
@@ -882,10 +892,16 @@ export async function enrichTemuShopOperations({
       pageCount += 1;
     }
     await verifyRegion();
-    const { orders, maxOrderMs } = parseOrderTableRows(allOrderRows, watermarkMs);
+    const { orders, maxOrderMs, reachedWatermark } = parseOrderTableRows(allOrderRows, watermarkMs);
     // A read-only relay query must not advance the workbench sync watermark.
     if (ordersOnly) {
       signal?.throwIfAborted();
+      if (period && (orders.some(order => order.orderedAtMs) || reachedWatermark)) {
+        const partial = Boolean((orderRaw.hasNext && !reachedWatermark) || orders.length >= 1500 ||
+          orders.some(order => !order.orderedAtMs));
+        return { shopName, orderRegion, pages: pageCount, period, partial,
+          orders: orders.filter(order => order.orderedAtMs >= period.start && order.orderedAtMs < period.endExclusive) };
+      }
       if (!orders.length) return { error: '未读取到可核实的订单，请核对订单区域和页面状态。' };
       return { shopName, orderRegion, orders, pages: pageCount, hasMore: Boolean(orderRaw.hasNext || orders.length >= 1500) };
     }

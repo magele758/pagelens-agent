@@ -150,6 +150,10 @@ test("the traffic collector verifies the date and each card's selected period", 
   for (const node of doc.querySelectorAll("#summary,#details")) node.onclick = () => clicks.push(node.id);
   assert.equal(run({ action: "section", section: "近7日" }).ok, true);
   assert.deepEqual(clicks, ["summary"]);
+  assert.equal(run({ action: "section", section: "近30日" }).ok, true);
+  assert.equal(run({ section: "近30日" }).code, "loading");
+  for (const node of doc.querySelectorAll("small")) node.textContent = "较前30日 5%";
+  assert.equal(run({ section: "近30日" }).ok, true);
 });
 
 test("Temu home separates the latest overview from dated yesterday traffic", () => {

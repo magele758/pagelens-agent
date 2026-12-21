@@ -272,3 +272,12 @@ test('a regional default mall is restored once by verified catalog ID before rea
     });
   }
 });
+
+test('order periods use complete Beijing days without touching the sync watermark', async () => {
+  const { orderPeriod } = await import('./temu-ops-enrichment.js');
+  const now = Date.parse('2026-12-20T16:01:00Z');
+  assert.deepEqual(orderPeriod(30, now), { days: 30, start: Date.parse('2026-11-20T16:00:00Z'),
+    endExclusive: Date.parse('2026-12-20T16:00:00Z') });
+  assert.throws(() => orderPeriod(0));
+  assert.throws(() => orderPeriod(91));
+});

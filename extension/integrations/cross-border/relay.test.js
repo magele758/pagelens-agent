@@ -91,3 +91,10 @@ test('regional catalog denial falls back only to the same shop on the global sit
   assert.equal((await read('Cup shop')).relayRegion, 'global');
   assert.deepEqual(released, ['eu', 'global', 'eu']);
 });
+
+test('Temu explicit period replaces default traffic windows and rejects unsupported periods', async () => {
+  const { dispatch } = harness({ temu: async task => ({ status: 'completed', data: { metrics: task.params.metrics } }) });
+  const result = await dispatch('temu_collect', { days: 30, metrics: ['traffic:近1日', 'traffic:近7日'] });
+  assert.deepEqual(result.result.data.metrics, ['traffic:近30日']);
+  assert.equal((await dispatch('temu_collect', { days: 9 })).status, 'failed');
+});

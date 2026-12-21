@@ -55,7 +55,10 @@ async function requestTemuAccount({ origin, pathname, requestId, mode, selection
   const profile = async () => {
     const user = await read('/aipaas-cgw/baas-authlink-facade/user/getUserInfo');
     const userId = id(user?.uid) || id(user?.userId) || id(user?.id);
-    const tenantId = id(user?.orgCode);
+    const personal = /(?:^|;\s*)identify=0(?:;|$)/u.test(document.cookie);
+    const tenantId = personal ? '0' : id(user?.orgCode) || id(user?.tenantId);
+    if (selection?.expectedScope && (selection.expectedScope.userId !== userId ||
+        selection.expectedScope.tenantId !== tenantId)) return '';
     return userId && tenantId ? JSON.stringify([userId, tenantId]) : '';
   };
   const accountsPath = '/aipaas-cgw/ai-tools-kj/tools/temu/activity/account/';
@@ -75,11 +78,14 @@ async function requestTemuAccount({ origin, pathname, requestId, mode, selection
         const accountId = id(row?.accountId);
         const identifierId = identifier(row?.id);
         if (!accountId || !identifierId || !temuRow(row) || row.autoLogin !== true || !Array.isArray(row.mallList)) continue;
+        if (selection?.expectedScope && (row.loginType === 2 || !/^\+?\d{6,15}$/u.test(row.maskMobile?.trim?.() || '') ||
+            typeof row.pwd !== 'string' || !row.pwd.trim() || row.pwd.length > 4096)) continue;
         for (const mall of row.mallList) {
           const mallId = id(mall?.mallId);
           const label = typeof mall?.mallName === 'string' ? mall.mallName.trim() : '';
           if (!mallId || !label || label.length > 120 || /[\u0000-\u001f\u007f]/u.test(label)) continue;
-          aliases.set(JSON.stringify([accountId, identifierId, mallId]), { accountId, identifierId, mallId, label, principal });
+          aliases.set(JSON.stringify([accountId, identifierId, mallId]), { accountId, identifierId, mallId, label, principal,
+            ...(selection?.expectedScope && { linked: true, region: ({ EU_MALL: 'eu', US_MALL: 'us' })[row.targetMall] || 'global' }) });
         }
       }
       return isCurrent() ? { value: [...aliases.values()] } : { error: 'workbench' };
@@ -90,6 +96,7 @@ async function requestTemuAccount({ origin, pathname, requestId, mode, selection
         !mallId || id(mallId) !== mallId) return { error: 'selection' };
     const query = new URLSearchParams({ accountId, identifierId });
     const row = await read(accountsPath + 'get-with-malls?' + query);
+    if (row?.loginType === 2) return { error: 'selection' };
     if (await profile() !== identity) return { error: 'identity' };
     if (!temuRow(row) || id(row.accountId) !== accountId || identifier(row.id) !== identifierId ||
         !Array.isArray(row.mallList) || row.mallList.filter(mall => id(mall?.mallId) === mallId).length !== 1)
@@ -168,8 +175,8 @@ async function run(api, workbenchUrl, mode, selection, signal) {
   }
 }
 
-export function listTemuPlatformAccounts(api, workbenchUrl, signal) {
-  return run(api, workbenchUrl, 'list', undefined, signal);
+export function listTemuPlatformAccounts(api, workbenchUrl, signal, expectedScope) {
+  return run(api, workbenchUrl, 'list', expectedScope ? { expectedScope } : undefined, signal);
 }
 
 export function readTemuPlatformLogin(api, workbenchUrl, selection, signal) {

@@ -47,7 +47,7 @@ async function dispatch(task, context, {
       if (!isVerifiedTemuShop(shopName) || task.params.shopName && normalizeShopName(task.params.shopName) !== shopName)
         throw Error('请核对当前 Temu 店铺。');
       const data = await enrichTemuShopOperations({ api: options.api, shopName, sellerUrl: seller.tab.url,
-        windowId: seller.tab.windowId, orderRegion: task.params.orderRegion, signal, cacheMode: 'full', ordersOnly: true });
+        windowId: seller.tab.windowId, orderRegion: task.params.orderRegion, signal, cacheMode: 'full', ordersOnly: true, days: task.params.days });
       if (!data?.orders) throw Error(data?.error || '未能核实 Temu 订单。');
       return { status: 'completed', data };
     } finally {
