@@ -24,6 +24,43 @@ export function isValidXhsSort(value) {
   return XHS_VALID_SORTS.has(value);
 }
 
+export const XHS_SEARCH_TIME_RANGES = Object.freeze({
+  all: "all",
+  day: "day",
+  week: "week",
+  half_year: "half_year",
+});
+
+const XHS_TIME_RANGE_ALIASES = Object.freeze({
+  all: ["all", "any", "不限", ""],
+  day: ["day", "1d", "24h", "一天内", "1天内", "24小时内"],
+  week: ["week", "7d", "一周内", "7天内", "近7天"],
+  half_year: ["half_year", "half-year", "halfYear", "180d", "半年内", "近半年"],
+});
+
+const XHS_TIME_RANGE_LOOKUP = (() => {
+  const map = new Map();
+  for (const [key, aliases] of Object.entries(XHS_TIME_RANGE_ALIASES)) {
+    for (const alias of aliases) map.set(String(alias).trim().toLowerCase(), key);
+  }
+  return map;
+})();
+
+function lookupXhsTimeRange(value) {
+  if (value == null) return null;
+  if (typeof value !== "string" && typeof value !== "number") return null;
+  const key = String(value).trim().toLowerCase();
+  return XHS_TIME_RANGE_LOOKUP.get(key) || null;
+}
+
+export function isValidXhsTimeRange(value) {
+  return lookupXhsTimeRange(value) !== null;
+}
+
+export function normalizeXhsTimeRange(value, fallback = "all") {
+  return lookupXhsTimeRange(value) || lookupXhsTimeRange(fallback) || fallback;
+}
+
 export const XHS_FEATURES = Object.freeze({
   "xhs-lead-discovery": {
     id: "xhs-lead-discovery",

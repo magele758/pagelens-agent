@@ -4,6 +4,10 @@ export const DEFAULT_INTENT_KEYWORDS = Object.freeze([
   "怎么选", "求带", "求指路", "价格",
 ]);
 
+export const DEFAULT_EXCLUDE_KEYWORDS = Object.freeze([
+  "代运营", "招商加盟", "招代理", "刷单", "互赞", "互粉", "引流软件", "兼职日结",
+]);
+
 export const DEFAULT_COLLECTION_CRITERIA = Object.freeze({
   minLikes: 50,
   minComments: 3,
@@ -11,7 +15,11 @@ export const DEFAULT_COLLECTION_CRITERIA = Object.freeze({
   maxScrollRounds: 3,
   includeAuthors: true,
   intentKeywords: DEFAULT_INTENT_KEYWORDS,
+  excludeKeywords: Object.freeze([]),
+  maxLeadAgeDays: 0,
 });
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 const QUESTION_MARKERS = Object.freeze(["?", "？", "吗", "呢", "请问", "求"]);
 const PAIN_PATTERNS = Object.freeze(["怎么办", "太难", "踩坑", "避坑", "纠结", "求助", "不会", "搞不定", "踩雷", "难用", "崩溃", "焦虑", "迷茫"]);
@@ -20,7 +28,7 @@ const COMMERCIAL_BONUS = /多少钱|怎么买|求链接|哪里买|有同款|求�
 
 const CSV_COLUMNS = Object.freeze([
   "用户ID", "昵称", "角色", "意向等级", "意向分", "匹配话题", "命中意向词",
-  "评论/内容摘要", "IP属地", "来源笔记标题", "来源笔记链接", "用户主页链接",
+  "评论/内容摘要", "IP属地", "发布/评论时间", "来源笔记标题", "来源笔记链接", "用户主页链接",
   "评分来源", "需求阶段", "核心痛点", "AI匹配理由", "建议切入点", "分类标签",
 ]);
 
@@ -83,6 +91,8 @@ function criteriaOf(criteria) {
     maxNotes: Math.max(0, Math.floor(finiteNumber(source.maxNotes, DEFAULT_COLLECTION_CRITERIA.maxNotes))),
     includeAuthors: source.includeAuthors !== false,
     intentKeywords: source.intentKeywords === undefined ? DEFAULT_INTENT_KEYWORDS : source.intentKeywords,
+    excludeKeywords: source.excludeKeywords == null ? [] : parseKeywordList(source.excludeKeywords),
+    maxLeadAgeDays: Math.max(0, finiteNumber(source.maxLeadAgeDays, 0)),
     keywords: source.keywords,
     topicKeywords: source.topicKeywords,
     noteKeywords: source.noteKeywords,
@@ -266,6 +276,124 @@ export function parseKeywordList(raw) {
   return uniqueTexts(items);
 }
 
+const RELATIVE_UNIT_MS = Object.freeze({
+  秒: 1000,
+  秒钟: 1000,
+  分: 60 * 1000,
+  分钟: 60 * 1000,
+  小时: 60 * 60 * 1000,
+  个小时: 60 * 60 * 1000,
+  天: DAY_MS,
+  日: DAY_MS,
+  周: 7 * DAY_MS,
+  星期: 7 * DAY_MS,
+  个星期: 7 * DAY_MS,
+  月: 30 * DAY_MS,
+  个月: 30 * DAY_MS,
+  年: 365 * DAY_MS,
+});
+
+function stripTimeDecorations(raw) {
+  let text = cleanText(raw)
+    .replace(/^(?:编辑于|发布于|更新于)\s*/u, "")
+    .replace(/(\d+)\s+(秒钟|秒|分钟|分|个小时|小时|天|日|个星期|星期|周|个月|月|年)\s*前/gu, "$1$2前")
+    .trim();
+  const labeled = text.match(/^(.*?)\s*(?:IP属地|属地)[:：\s]*[\u4e00-\u9fa5A-Za-z]{2,12}$/u);
+  if (labeled && labeled[1]) return labeled[1].trim();
+  const tail = text.match(/^(.+?)\s+([\u4e00-\u9fa5]{2,8})$/u);
+  if (tail && !/^(?:刚刚|今天|昨天|前天)$/u.test(tail[2]) && !/前$/u.test(tail[2])) text = tail[1].trim();
+  return text;
+}
+
+function localTimestamp(year, month, day, hour = 0, minute = 0, second = 0) {
+  if (!(month >= 1 && month <= 12 && day >= 1 && day <= 31 && hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59)) {
+    return null;
+  }
+  const date = new Date(year, month - 1, day, hour, minute, second, 0);
+  if (date.getFullYear() !== year || date.getMonth() !== month - 1 || date.getDate() !== day) return null;
+  const value = date.getTime();
+  return Number.isFinite(value) ? value : null;
+}
+
+function resolveNowMs(nowMs) {
+  if (nowMs == null || nowMs === "" || typeof nowMs === "boolean") return Date.now();
+  const value = Number(nowMs);
+  return Number.isFinite(value) ? value : Date.now();
+}
+
+/**
+ * Parse a Xiaohongshu time label (relative / short date / full date / ISO / epoch) into epoch ms.
+ * Leading 编辑于/发布于 and a trailing IP location ("3天前 广东") are ignored. Returns null when unknown.
+ */
+export function parseXhsTimestamp(raw, nowMs = Date.now()) {
+  const now = resolveNowMs(nowMs);
+  if (raw == null || typeof raw === "boolean") return null;
+  if (raw instanceof Date) {
+    const value = raw.getTime();
+    return Number.isFinite(value) ? value : null;
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || raw <= 0) return null;
+    return raw < 1e11 ? Math.round(raw * 1000) : Math.round(raw);
+  }
+  const text = stripTimeDecorations(raw);
+  if (!text) return null;
+  if (/^\d{10}$/u.test(text)) return Number(text) * 1000;
+  if (/^\d{13}$/u.test(text)) return Number(text);
+  if (text === "刚刚" || text === "刚才") return now;
+  const relative = text.match(/^(\d+(?:\.\d+)?)(秒钟|秒|分钟|分|个小时|小时|天|日|个星期|星期|周|个月|月|年)前$/u);
+  if (relative) {
+    const amount = Number(relative[1]);
+    const unit = RELATIVE_UNIT_MS[relative[2]];
+    return Number.isFinite(amount) && unit ? Math.round(now - amount * unit) : null;
+  }
+  const dayWord = text.match(/^(今天|昨天|前天)(?:\s*(\d{1,2})[:：](\d{2}))?$/u);
+  if (dayWord) {
+    const offset = dayWord[1] === "今天" ? 0 : dayWord[1] === "昨天" ? 1 : 2;
+    const hour = dayWord[2] ? Number(dayWord[2]) : 0;
+    const minute = dayWord[3] ? Number(dayWord[3]) : 0;
+    if (hour > 23 || minute > 59) return null;
+    const base = new Date(now);
+    const value = new Date(base.getFullYear(), base.getMonth(), base.getDate() - offset, hour, minute, 0, 0).getTime();
+    return Number.isFinite(value) ? value : null;
+  }
+  const full = text.match(/^(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?:[\sT]+(\d{1,2})[:：](\d{2})(?:[:：](\d{2}))?)?$/u);
+  if (full) {
+    return localTimestamp(Number(full[1]), Number(full[2]), Number(full[3]),
+      full[4] ? Number(full[4]) : 0, full[5] ? Number(full[5]) : 0, full[6] ? Number(full[6]) : 0);
+  }
+  const short = text.match(/^(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?:\s+(\d{1,2})[:：](\d{2}))?$/u);
+  if (short) {
+    const year = new Date(now).getFullYear();
+    const args = [Number(short[1]), Number(short[2]), short[3] ? Number(short[3]) : 0, short[4] ? Number(short[4]) : 0];
+    let value = localTimestamp(year, ...args);
+    if (value != null && value > now + DAY_MS) value = localTimestamp(year - 1, ...args);
+    return value;
+  }
+  if (/^\d{4}-\d{2}-\d{2}T/u.test(text) || /^[A-Za-z]{3},?\s/u.test(text)) {
+    const value = Date.parse(text);
+    return Number.isFinite(value) ? value : null;
+  }
+  return null;
+}
+
+/** Age in (non-negative, fractional) days of a Xiaohongshu time label relative to nowMs, or null. */
+export function resolveLeadAgeDays(raw, nowMs = Date.now()) {
+  const now = resolveNowMs(nowMs);
+  const timestamp = parseXhsTimestamp(raw, now);
+  if (timestamp == null) return null;
+  return Math.max(0, (now - timestamp) / DAY_MS);
+}
+
+/** Exclusion words (normalized via parseKeywordList) hit by any of the given texts, case-insensitive. */
+export function findExcludeHits(values, excludeKeywords) {
+  const keywords = parseKeywordList(excludeKeywords ?? []);
+  if (!keywords.length) return [];
+  const haystack = (Array.isArray(values) ? values.flat(Infinity) : [values]).map(cleanText).filter(Boolean).join("\n");
+  if (!haystack) return [];
+  return keywords.filter(keyword => includesTerm(haystack, keyword));
+}
+
 export function scoreNote(note, criteria = DEFAULT_COLLECTION_CRITERIA) {
   const source = note && typeof note === "object" ? note : {};
   const rules = criteriaOf(criteria);
@@ -301,9 +429,14 @@ export function scoreNote(note, criteria = DEFAULT_COLLECTION_CRITERIA) {
   if (!keywords.length) reasons.push("未配置话题关键词");
   else if (keywordHits.length) reasons.push(`命中话题关键词：${keywordHits.join("、")}`);
   else reasons.push("未命中话题关键词");
+  const excludeHits = findExcludeHits([haystack, source.authorName, source.author?.nickname], rules.excludeKeywords);
+  const excludedByKeyword = excludeHits.length > 0;
+  if (excludedByKeyword) reasons.push(`命中排除词：${excludeHits.join("、")}`);
   return {
     qualityScore,
-    qualified: likesPass && commentsPass,
+    qualified: likesPass && commentsPass && !excludedByKeyword,
+    excludedByKeyword,
+    excludeHits,
     reasons,
     likes,
     collects,
@@ -354,7 +487,7 @@ export function filterAndRankNotes(notes = [], criteria = DEFAULT_COLLECTION_CRI
     .sort((a, b) => b.qualityScore - a.qualityScore || b.likes - a.likes || String(a.noteId).localeCompare(String(b.noteId), "zh"));
   const selected = qualified.slice(0, rules.maxNotes);
   const liked = scored
-    .filter(note => note.likes > 0)
+    .filter(note => note.likes > 0 && note.excludedByKeyword !== true)
     .sort((a, b) => b.likes - a.likes || b.qualityScore - a.qualityScore || String(a.noteId).localeCompare(String(b.noteId), "zh"));
   const useFallback = qualified.length === 0 && liked.length > 0;
   const fallbackNotes = useFallback ? liked.slice(0, rules.maxNotes).map(note => ({ ...note, relaxed: true })) : [];
@@ -372,6 +505,7 @@ export function filterAndRankNotes(notes = [], criteria = DEFAULT_COLLECTION_CRI
       fallback: useFallback,
       fallbackCount: fallbackNotes.length,
       fallbackReason: useFallback ? "严格阈值下没有合格笔记，已返回有赞降级候选" : "",
+      excludedByKeywords: scored.filter(note => note.excludedByKeyword === true).length,
     },
   };
 }
@@ -412,8 +546,10 @@ export function scoreLeadIntent(text, intentKeywords = DEFAULT_INTENT_KEYWORDS) 
 
 export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_COLLECTION_CRITERIA) {
   const rules = criteriaOf(criteria);
+  const nowMs = Number.isFinite(Number(criteria?.nowMs)) && criteria?.nowMs != null && criteria?.nowMs !== "" ? Number(criteria.nowMs) : Date.now();
   const entries = Array.isArray(notesWithDetails) ? notesWithDetails : [];
   const merged = new Map();
+  const freshness = (lead) => Number(lead?.leadTimestamp) || 0;
   const remember = (partial) => {
     const key = leadKey(partial);
     if (!key) return;
@@ -433,8 +569,15 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
     const intentKeywords = unionTexts(previous.intentKeywords, partial.intentKeywords);
     const matchedTopics = unionTexts(previous.matchedTopics, partial.matchedTopics);
     const preferIncoming = partial.intentScore > previous.intentScore
-      || (partial.intentScore === previous.intentScore && partial.role === "commenter" && previous.role !== "commenter");
+      || (partial.intentScore === previous.intentScore && (
+        freshness(partial) > freshness(previous)
+        || (freshness(partial) === freshness(previous) && partial.role === "commenter" && previous.role !== "commenter")
+      ));
     const base = preferIncoming ? { ...previous, ...partial } : { ...partial, ...previous };
+    const timeSource = cleanText(base.leadTime) ? base
+      : cleanText(partial.leadTime) ? partial
+      : cleanText(previous.leadTime) ? previous
+      : base;
     merged.set(key, {
       ...base,
       userId: canonicalUserId(base.userId || partial.userId || previous.userId, base.profileUrl || partial.profileUrl || previous.profileUrl),
@@ -448,15 +591,38 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
       ipLocation: cleanText(base.ipLocation || partial.ipLocation || previous.ipLocation),
       commentTime: cleanText(base.commentTime || partial.commentTime || previous.commentTime),
       commentExcerpt: cleanText(base.commentExcerpt || partial.commentExcerpt || previous.commentExcerpt),
+      notePublishTime: cleanText(base.notePublishTime),
+      leadTime: cleanText(timeSource.leadTime),
+      leadTimestamp: timeSource.leadTimestamp ?? null,
+      leadAgeDays: timeSource.leadAgeDays ?? null,
     });
+  };
+  const timing = (raw) => {
+    const leadTime = cleanText(raw);
+    const leadTimestamp = leadTime ? parseXhsTimestamp(leadTime, nowMs) : null;
+    const ageDays = leadTimestamp == null ? null : Math.max(0, (nowMs - leadTimestamp) / DAY_MS);
+    return {
+      leadTime,
+      leadTimestamp,
+      ageDays,
+      leadAgeDays: ageDays == null ? null : Math.round(ageDays * 10) / 10,
+      expired: rules.maxLeadAgeDays > 0 && ageDays != null && ageDays > rules.maxLeadAgeDays,
+    };
   };
 
   let excludedBots = 0;
+  let excludedByKeywords = 0;
+  let excludedExpired = 0;
   for (const entry of entries) {
     const note = asDetailNote(entry);
     if (!note) continue;
     const score = scoreNote(note, criteria);
+    if (score.excludedByKeyword) {
+      excludedByKeywords += 1;
+      continue;
+    }
     if (!score.qualified) continue;
+    const notePublishTime = cleanText(note.publishTime || note.notePublishTime || "");
     const searchKeyword = cleanText(note.searchKeyword || "");
     const topics = uniqueTexts([
       searchKeyword,
@@ -473,27 +639,37 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
     const authorName = cleanText(note.authorName || author.nickname || author.name);
     const authorProfile = cleanText(note.authorProfileUrl || author.profileUrl || author.url);
     if (rules.includeAuthors && (authorId || authorProfile || authorName) && !isPlatformBot({ userId: authorId, nickname: authorName })) {
-      const authorText = [note.title, note.content, topics.map(topic => `#${topic}`).join(" ")].filter(Boolean).join("\n");
-      const intent = scoreLeadIntent(authorText, rules.intentKeywords);
-      remember({
-        userId: authorId,
-        nickname: authorName,
-        profileUrl: authorProfile,
-        role: "author",
-        intentScore: intent.intentScore,
-        tier: intent.tier,
-        intentKeywords: intent.hits,
-        matchedTopics: topics,
-        matchedTopic,
-        searchKeyword,
-        sourceNoteTitle: note.title,
-        sourceNoteUrl: note.url,
-        sourceNoteId: note.noteId,
-        commentExcerpt: excerpt(note.content || note.title),
-        ipLocation: "",
-        commentTime: "",
-        reasons: intent.reasons,
-      });
+      const authorExcluded = findExcludeHits([authorName, note.title, note.content, ...topics], rules.excludeKeywords).length > 0;
+      const authorTiming = timing(notePublishTime);
+      if (authorExcluded) excludedByKeywords += 1;
+      else if (authorTiming.expired) excludedExpired += 1;
+      else {
+        const authorText = [note.title, note.content, topics.map(topic => `#${topic}`).join(" ")].filter(Boolean).join("\n");
+        const intent = scoreLeadIntent(authorText, rules.intentKeywords);
+        remember({
+          userId: authorId,
+          nickname: authorName,
+          profileUrl: authorProfile,
+          role: "author",
+          intentScore: intent.intentScore,
+          tier: intent.tier,
+          intentKeywords: intent.hits,
+          matchedTopics: topics,
+          matchedTopic,
+          searchKeyword,
+          sourceNoteTitle: note.title,
+          sourceNoteUrl: note.url,
+          sourceNoteId: note.noteId,
+          commentExcerpt: excerpt(note.content || note.title),
+          ipLocation: cleanText(note.authorIpLocation || ""),
+          commentTime: notePublishTime,
+          notePublishTime,
+          leadTime: authorTiming.leadTime,
+          leadTimestamp: authorTiming.leadTimestamp,
+          leadAgeDays: authorTiming.leadAgeDays,
+          reasons: intent.reasons,
+        });
+      }
     }
     const comments = Array.isArray(note.comments) ? note.comments : [];
     for (const comment of comments) {
@@ -506,6 +682,16 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
       if (!text && !nickname) continue;
       if (isPlatformBot({ userId, nickname })) {
         excludedBots += 1;
+        continue;
+      }
+      if (findExcludeHits([nickname, text], rules.excludeKeywords).length) {
+        excludedByKeywords += 1;
+        continue;
+      }
+      const commentTime = cleanText(comment.time || comment.commentTime);
+      const commentTiming = timing(commentTime);
+      if (commentTiming.expired) {
+        excludedExpired += 1;
         continue;
       }
       const intent = scoreLeadIntent(text, rules.intentKeywords);
@@ -525,7 +711,11 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
         sourceNoteId: note.noteId,
         commentExcerpt: excerpt(text),
         ipLocation: cleanText(comment.ipLocation || comment.location),
-        commentTime: cleanText(comment.time || comment.commentTime),
+        commentTime,
+        notePublishTime,
+        leadTime: commentTiming.leadTime,
+        leadTimestamp: commentTiming.leadTimestamp,
+        leadAgeDays: commentTiming.leadAgeDays,
         reasons: intent.reasons,
       });
     }
@@ -534,6 +724,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
   const roleRank = { commenter: 0, author: 1 };
   const leads = [...merged.values()].sort((a, b) =>
     b.intentScore - a.intentScore
+    || freshness(b) - freshness(a)
     || (roleRank[a.role] ?? 9) - (roleRank[b.role] ?? 9)
     || b.appearances - a.appearances
     || String(a.nickname).localeCompare(String(b.nickname), "zh"));
@@ -547,6 +738,8 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
       commenterLeads: leads.filter(lead => lead.role === "commenter").length,
       authorLeads: leads.filter(lead => lead.role === "author").length,
       ...(excludedBots > 0 ? { excludedBots } : {}),
+      ...(excludedByKeywords > 0 ? { excludedByKeywords } : {}),
+      ...(excludedExpired > 0 ? { excludedExpired } : {}),
     },
   };
 }
@@ -609,6 +802,7 @@ export function xhsLeadsToCsv(report) {
       命中意向词: keywords.join("、"),
       "评论/内容摘要": lead?.commentExcerpt || "",
       IP属地: lead?.ipLocation || "",
+      "发布/评论时间": lead?.leadTime || lead?.commentTime || lead?.notePublishTime || "",
       来源笔记标题: lead?.sourceNoteTitle || "",
       来源笔记链接: lead?.sourceNoteUrl || "",
       用户主页链接: lead?.profileUrl || "",

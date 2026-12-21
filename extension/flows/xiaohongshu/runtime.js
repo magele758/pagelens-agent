@@ -5,9 +5,11 @@ import {
   XHS_EXPLORE_URL,
   buildSearchUrl,
   isXiaohongshuUrl,
+  normalizeXhsTimeRange,
   openXhsWorkflowTab,
   waitWithAbort,
 } from "./routes.js";
+import { clampLeadAgeDays, cleanFilterKeywords } from "./bot-settings.js";
 import {
   DEFAULT_COLLECTION_CRITERIA,
   extractAndRankLeads,
@@ -78,6 +80,8 @@ const COMMENT_SETTLE_POLLS = 4;
 const MAX_AUTO_KEYWORDS = 3;
 const MAX_SCROLL_ROUNDS = 16;
 const SORT_LABELS = Object.freeze({ general: "综合", latest: "最新", hot: "最热" });
+const TIME_RANGE_LABELS = Object.freeze({ all: "不限", day: "一天内", week: "一周内", half_year: "半年内" });
+const TIME_RANGE_SETTLE_MS = 800;
 
 /* ---------- 存储 ---------- */
 
@@ -467,13 +471,14 @@ export async function collectXhsHotTopics({ tab, signal, pacer, tabs, scripting,
 
 /* ---------- 线索发现 ---------- */
 
-function emptyReport({ keywords, sort }) {
+function emptyReport({ keywords, sort, timeRange = "all" }) {
   return {
     ok: true,
     platform: "xiaohongshu",
     collectedAt: new Date().toISOString(),
     keywords,
     sort,
+    timeRange,
     hotTopics: [],
     scannedNotes: 0,
     qualifiedNotes: 0,
@@ -579,6 +584,8 @@ function compactStoredDetail(entry, maxComments) {
     authorName: String(note.authorName || entry?.authorName || ""),
     authorId: String(note.authorId || entry?.authorId || ""),
     authorProfileUrl: String(note.authorProfileUrl || entry?.authorProfileUrl || ""),
+    publishTime: String(note.publishTime || entry?.publishTime || ""),
+    authorIpLocation: String(note.authorIpLocation || entry?.authorIpLocation || ""),
     likes: note.likes ?? entry?.likes ?? 0,
     collects: note.collects ?? entry?.collects ?? 0,
     commentCount: Number.isFinite(commentCount) ? commentCount : comments.length,
@@ -644,6 +651,8 @@ export async function reanalyzeXhsReport({
   report,
   marketingGoal = "",
   keywords,
+  excludeKeywords,
+  maxLeadAgeDays,
   storage,
   settings,
   getSettings,
@@ -666,6 +675,8 @@ export async function reanalyzeXhsReport({
     leads,
     marketingGoal,
     keywords: keywords ?? report.keywords ?? [],
+    excludeKeywords: cleanFilterKeywords(excludeKeywords ?? report.excludeKeywords ?? []),
+    maxLeadAgeDays: clampLeadAgeDays(maxLeadAgeDays ?? report.maxLeadAgeDays, 0),
     settings,
     getSettings,
     complete,
@@ -694,7 +705,7 @@ export async function reanalyzeXhsReport({
 }
 
 export async function runXhsLeadDiscovery({
-  tab, keywords, sort = "general", criteria = {}, signal, onProgress, pacer, storage,
+  tab, keywords, sort = "general", timeRange = "all", criteria = {}, signal, onProgress, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random,
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
   modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
@@ -715,6 +726,9 @@ export async function runXhsLeadDiscovery({
     const shouldAutoUpload = autoUploadCrm === true;
     const criteriaObject = criteria && typeof criteria === "object" ? criteria : {};
     const rules = { ...DEFAULT_COLLECTION_CRITERIA, ...criteriaObject };
+    rules.excludeKeywords = cleanFilterKeywords(rules.excludeKeywords ?? []);
+    rules.maxLeadAgeDays = clampLeadAgeDays(rules.maxLeadAgeDays, 0);
+    const effectiveTimeRange = normalizeXhsTimeRange(timeRange, "all");
     const scrollExplicit = Object.prototype.hasOwnProperty.call(criteriaObject, "maxScrollRounds");
     const explicitScrollZero = scrollExplicit && Number(criteriaObject.maxScrollRounds) === 0;
     const baseScrollRounds = explicitScrollZero
@@ -725,13 +739,17 @@ export async function runXhsLeadDiscovery({
     const noteLimit = noteLimitOf(rules);
     const maxComments = commentCapOf(rules);
     let keywordList = parseKeywordList(keywords);
-    const report = emptyReport({ keywords: keywordList, sort });
+    const report = emptyReport({ keywords: keywordList, sort, timeRange: effectiveTimeRange });
+    report.maxLeadAgeDays = rules.maxLeadAgeDays;
+    report.excludeKeywords = [...rules.excludeKeywords];
     const warnings = report.warnings;
     const notePool = new Map();
     const noteKeyword = new Map();
     const topicLists = [];
     const details = [];
     const visitedNoteIds = new Set();
+    // Note ids rejected by exclusion words before opening (card scoring or AI screening).
+    const keywordExcludedNoteIds = new Set();
     const previouslyCollectedIds = new Set();
     const skippedPreviouslyCollectedSet = new Set();
     const ledgerWrites = [];
@@ -998,6 +1016,35 @@ export async function runXhsLeadDiscovery({
       return null;
     };
 
+    // Publish-time filter lives in the search page's 筛选 panel and is not part of
+    // the search URL, so it is re-applied after every sort pass. Failures only warn.
+    const applyTimeRange = async (keyword, sortMode, expectedUrl) => {
+      if (effectiveTimeRange === "all") return expectedUrl;
+      const label = TIME_RANGE_LABELS[effectiveTimeRange] || effectiveTimeRange;
+      const missWarning = `未能在「${keyword}」搜索页选择「${label}」发布时间筛选，已按不限时间继续采集。`;
+      try {
+        await ctx.sleep(rhythm.nextCardSkimMs());
+        const picked = await readSearch(ctx, {
+          expectedUrl, keyword, sort: sortMode, action: "select-time-range", timeRange: effectiveTimeRange,
+        });
+        if (picked?.timeRangeSelected !== true) {
+          pushWarning(warnings, missWarning);
+          return expectedUrl;
+        }
+        await ctx.sleep(TIME_RANGE_SETTLE_MS);
+        const nextUrl = String(picked.url || "");
+        if (nextUrl && isXiaohongshuUrl(nextUrl) && keywordInSearchUrl(nextUrl, keyword)) {
+          rememberPage(nextUrl);
+          return nextUrl;
+        }
+        return expectedUrl;
+      } catch (error) {
+        if (isSortControlHalt(error, signal)) throw error;
+        pushWarning(warnings, missWarning);
+        return expectedUrl;
+      }
+    };
+
     const openCard = async (card, keyword, target, sortMode) => {
       const noteId = String(card?.noteId || "");
       if (!noteId || details.length >= target) return;
@@ -1147,8 +1194,11 @@ export async function runXhsLeadDiscovery({
           lastVisibleNoteIds = visibleNoteIds(latestVisibleNotes);
         }
         const visible = freshCards(latestVisibleNotes);
-        const qualifying = visible
-          .map(card => ({ ...card, ...scoreNote(card, scoreCriteriaFor(rules, keywordList)) }))
+        const scoredCards = visible.map(card => ({ ...card, ...scoreNote(card, scoreCriteriaFor(rules, keywordList)) }));
+        for (const card of scoredCards) {
+          if (card.excludedByKeyword === true) keywordExcludedNoteIds.add(String(card.noteId));
+        }
+        const qualifying = scoredCards
           .filter(card => card.qualified)
           .sort((a, b) => b.qualityScore - a.qualityScore || b.likes - a.likes || String(a.noteId).localeCompare(String(b.noteId), "zh"));
         for (const card of qualifying) qualifiedSeen.add(String(card.noteId));
@@ -1160,6 +1210,8 @@ export async function runXhsLeadDiscovery({
             marketingGoal: goal,
             keywords: keywordList,
             maxSelect: Math.max(0, target - details.length),
+            excludeKeywords: rules.excludeKeywords,
+            maxLeadAgeDays: rules.maxLeadAgeDays,
             ...modelArgs,
           });
           screenedSkippedCount += (screenRes.skippedNotes || []).length;
@@ -1167,6 +1219,7 @@ export async function runXhsLeadDiscovery({
           for (const skipped of screenRes.skippedNotes || []) {
             const id = String(skipped?.noteId || "");
             if (!id) continue;
+            if (skipped?.aiScreening?.category === "排除词") keywordExcludedNoteIds.add(id);
             visitedNoteIds.add(id);
             ledgerWrites.push({ noteId: id, status: "skipped", at: Date.now() });
           }
@@ -1239,6 +1292,13 @@ export async function runXhsLeadDiscovery({
       report.keywords = keywordList;
       report.collectedAt = new Date().toISOString();
       const ranked = extractAndRankLeads(details, rankCriteriaFor(report, rules));
+      // Lead-level counts include detail notes rejected by exclusion words; a
+      // note already counted before opening must not be counted twice.
+      const openedExcludedOverlap = details
+        .filter(entry => keywordExcludedNoteIds.has(String(entry?.noteId || ""))).length;
+      const excludedByKeywords = keywordExcludedNoteIds.size
+        + Math.max(0, (Number(ranked.summary?.excludedByKeywords) || 0) - openedExcludedOverlap);
+      const excludedExpired = Math.max(0, Number(ranked.summary?.excludedExpired) || 0);
       report.leads = ranked.leads;
       report.details = details.map(entry => compactStoredDetail(entry, maxComments));
       report.notes = details.map(entry => ({
@@ -1264,7 +1324,12 @@ export async function runXhsLeadDiscovery({
         backendDedupSource: backendDedupResult?.source || "none",
         sortsTried: [...sortsTriedSet],
         effectiveSort: lastUsedSort || null,
+        excludedByKeywords,
+        excludedExpired,
       };
+      report.timeRange = effectiveTimeRange;
+      report.maxLeadAgeDays = rules.maxLeadAgeDays;
+      report.excludeKeywords = [...rules.excludeKeywords];
       if (runAi && useModel !== false && (details.length > 0 || ranked.leads.length > 0)) {
         emit("analyze", "正在用模型按市场获客目标分析笔记与潜在客户…");
         const aiRes = await analyzeXhsLeadsWithModel({
@@ -1272,6 +1337,8 @@ export async function runXhsLeadDiscovery({
           leads: ranked.leads,
           marketingGoal: goal,
           keywords: keywordList,
+          excludeKeywords: rules.excludeKeywords,
+          maxLeadAgeDays: rules.maxLeadAgeDays,
           ...modelArgs,
           onProgress: (info) => emit("analyze", `正在分析第 ${info.batch}/${info.batches} 批笔记与线索…`, info),
         });
@@ -1381,7 +1448,8 @@ export async function runXhsLeadDiscovery({
           sortsTriedSet.add(sortMode);
           lastUsedSort = sortMode;
           passOpens = 0;
-          await browseFeed({ keyword, expectedUrl, sortMode, target: keywordTarget });
+          const browseUrl = await applyTimeRange(keyword, sortMode, expectedUrl);
+          await browseFeed({ keyword, expectedUrl: browseUrl, sortMode, target: keywordTarget });
           return passOpens;
         };
         const openedCount = await runSortedPass(primarySort, true);

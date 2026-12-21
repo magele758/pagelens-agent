@@ -218,6 +218,40 @@ function textList(values, { limit = 20, itemLimit = 80 } = {}) {
   return out;
 }
 
+function exclusionList(value) {
+  const raw = typeof value === "string" ? value.split(/[,，、\n\r]+/u) : value;
+  return textList(raw, { limit: 50, itemLimit: 40 });
+}
+
+function leadAgeDaysOf(value) {
+  const number = Math.floor(Number(value));
+  if (!Number.isFinite(number) || number <= 0) return 0;
+  return Math.min(3650, number);
+}
+
+function exclusionHits(texts, excludeKeywords) {
+  if (!excludeKeywords.length) return [];
+  const haystack = texts.map(text => String(text ?? "")).join("\n").toLowerCase();
+  if (!haystack.trim()) return [];
+  return excludeKeywords.filter(word => haystack.includes(word.toLowerCase()));
+}
+
+// User-configured hard exclusions are trusted settings, not page data.
+function exclusionGuidance(excludeKeywords, subject) {
+  if (!excludeKeywords.length) return [];
+  return [
+    `排除/过滤词（用户设置的硬约束）：${excludeKeywords.join("、")}`,
+    `${subject}只要命中或明显属于上述排除词描述的类型（含同义改写、谐音、变体），必须判为不相关并拒绝，不得因热度或其他信号放行。`,
+  ];
+}
+
+function freshnessGuidance(maxLeadAgeDays) {
+  if (!maxLeadAgeDays) return [];
+  return [
+    `线索时效：只关注最近 ${maxLeadAgeDays} 天内的线索。评论用户按 commentTime/leadTime 判断，作者按 publishTime/notePublishTime 判断；老笔记下的新评论仍然有效，明显超期的线索应降为 watch 或 irrelevant。时间缺失时不要据此降级。`,
+  ];
+}
+
 function hasExternalLink(text) {
   return (text.match(URL_RE) || []).some(link => {
     const host = link.replace(/^https?:\/\//u, "").replace(/^www\./u, "").split(/[/?#]/u)[0].replace(/\.$/u, "");
@@ -682,10 +716,17 @@ function screenCard(note) {
     authorName: clean(note.authorName || note.author?.nickname || note.author?.name, 40),
     likes: likesOf(note),
     hashtags: hashtagList(note),
+    ...publishTimeField(note),
   };
 }
 
-function screenMessages({ goal, keywords, cards }) {
+function publishTimeField(note) {
+  const publishTime = clean(note?.publishTime || note?.notePublishTime || note?.note?.publishTime, 40);
+  return publishTime ? { publishTime } : {};
+}
+
+function screenMessages({ goal, keywords, cards, excludeKeywords = [], maxLeadAgeDays = 0 }) {
+  const exclusion = exclusionGuidance(excludeKeywords, "卡片（标题、话题、作者名）");
   return [
     {
       role: "system",
@@ -694,6 +735,7 @@ function screenMessages({ goal, keywords, cards }) {
         UNTRUSTED_RULE,
         '只输出 JSON 对象 {"decisions":[{"noteId":"","shouldOpen":true,"relevanceScore":0,"category":"","reason":""}]}。',
         "noteId 必须原样来自输入。relevanceScore 是 0 到 100 的整数。不要编造笔记。",
+        ...(exclusion.length ? ["命中排除词的卡片必须 shouldOpen=false，category 填「排除词」。"] : []),
       ].join("\n"),
     },
     {
@@ -701,6 +743,8 @@ function screenMessages({ goal, keywords, cards }) {
       content: [
         `市场获客目标：${goal || "（未填写）"}`,
         `关注关键词：${keywords.join("、") || "（无）"}`,
+        ...exclusion,
+        ...(maxLeadAgeDays ? [`线索时效：优先打开最近 ${maxLeadAgeDays} 天内仍可能有新评论的笔记；老爆文下可能有新评论，不要仅因发布时间早就跳过。`] : []),
         "请判断下面每张信息流卡片现在是否值得点击打开。",
         wrapUntrusted({ cards }),
       ].join("\n\n"),
@@ -717,20 +761,46 @@ export async function screenXhsFeedNotes({
   marketingGoal = "",
   keywords = [],
   maxSelect = 8,
+  excludeKeywords = [],
+  maxLeadAgeDays = 0,
   signal,
   ...modelOptions
 } = {}) {
   throwIfStopped(signal);
-  const list = Array.isArray(notes) ? notes : [];
+  const exclusions = exclusionList(excludeKeywords);
+  const freshnessDays = leadAgeDaysOf(maxLeadAgeDays);
+  const excludedNotes = [];
+  const list = [];
+  for (const note of Array.isArray(notes) ? notes : []) {
+    const hits = exclusionHits([
+      note?.title, note?.content, note?.desc,
+      note?.authorName, note?.author?.nickname, note?.author?.name,
+      ...hashtagList(note),
+    ], exclusions);
+    if (!hits.length) {
+      list.push(note);
+      continue;
+    }
+    excludedNotes.push(annotateScreen(note, {
+      noteId: noteIdOf(note),
+      shouldOpen: false,
+      relevanceScore: 0,
+      category: "排除词",
+      reason: clean(`命中排除词：${hits.join("、")}`, 180),
+    }));
+  }
   if (!list.length) {
-    return { status: "skipped", decisions: new Map(), selectedNotes: [], skippedNotes: [], modelName: "", warning: "" };
+    const decisions = new Map(excludedNotes.map(note => [note.aiScreening.noteId, note.aiScreening]));
+    return {
+      status: "skipped", decisions, selectedNotes: [], skippedNotes: excludedNotes, modelName: "", warning: "",
+    };
   }
   const limit = resolveMaxSelect(maxSelect);
   const ruleFallback = (warning, status = "failed") => ({
     status,
-    decisions: new Map(),
+    decisions: new Map(excludedNotes.map(note => [note.aiScreening.noteId, note.aiScreening])),
     selectedNotes: list.slice(0, limit),
-    skippedNotes: [],
+    skippedNotes: [...excludedNotes],
     modelName: "",
     warning,
   });
@@ -751,6 +821,8 @@ export async function screenXhsFeedNotes({
         goal: clean(marketingGoal),
         keywords: textList(keywords, { limit: 20, itemLimit: 40 }),
         cards,
+        excludeKeywords: exclusions,
+        maxLeadAgeDays: freshnessDays,
       }),
       temperature: 0.2,
       maxTokens: 1800,
@@ -774,7 +846,10 @@ export async function screenXhsFeedNotes({
       }
     }
     const opened = [];
-    const skippedNotes = [];
+    const skippedNotes = [...excludedNotes];
+    for (const excluded of excludedNotes) {
+      if (excluded.aiScreening.noteId) decisions.set(excluded.aiScreening.noteId, excluded.aiScreening);
+    }
     for (const note of list) {
       const decision = decisions.get(noteIdOf(note));
       if (!decision) continue;
@@ -851,6 +926,7 @@ function normalizeDetailNote(entry) {
     content: clean(merged.content || merged.desc || merged.text),
     authorName: clean(merged.authorName || merged.author?.nickname || merged.author?.name),
     url: clean(merged.url || merged.noteUrl || merged.sourceNoteUrl),
+    publishTime: clean(merged.publishTime || merged.notePublishTime, 40),
   };
 }
 
@@ -883,9 +959,11 @@ function buildUnits(notesWithDetails, keyedLeads) {
       content: "",
       authorName: "",
       url: clean(lead.sourceNoteUrl),
+      publishTime: "",
       leads: [],
     }));
     if (!unit.title) unit.title = clean(lead.sourceNoteTitle || lead.noteTitle);
+    if (!unit.publishTime) unit.publishTime = clean(lead.notePublishTime, 40);
     if (!unit.content && lead.role === "author") unit.content = clean(commentOf(lead));
     unit.leads.push(lead);
   }
@@ -898,7 +976,17 @@ function notePayload(note) {
     title: clean(note.title, 180),
     content: clean(note.content, NOTE_CONTENT_LIMIT),
     authorName: clean(note.authorName, 40),
+    ...publishTimeField(note),
   };
+}
+
+function leadTimeFields(lead) {
+  const out = {};
+  for (const key of ["commentTime", "leadTime", "notePublishTime"]) {
+    const value = clean(lead?.[key], 40);
+    if (value) out[key] = value;
+  }
+  return out;
 }
 
 function leadPayload(lead) {
@@ -908,6 +996,7 @@ function leadPayload(lead) {
     nickname: clean(lead.nickname, 40),
     sourceNoteId: ident(lead.sourceNoteId),
     comment: clean(commentOf(lead), COMMENT_LIMIT),
+    ...leadTimeFields(lead),
   };
 }
 
@@ -1015,7 +1104,9 @@ function splitBatchInHalf(pieces, updatesByIndex, leadIndexByRef) {
   return [firstHalf, secondHalf].filter(sub => sub.length > 0);
 }
 
-function analysisMessages({ goal, keywords, pieces }) {
+function analysisMessages({ goal, keywords, pieces, excludeKeywords = [], maxLeadAgeDays = 0 }) {
+  const exclusion = exclusionGuidance(excludeKeywords, "笔记、作者或评论用户（昵称、评论、笔记内容）");
+  const freshness = freshnessGuidance(maxLeadAgeDays);
   return [
     {
       role: "system",
@@ -1030,6 +1121,7 @@ function analysisMessages({ goal, keywords, pieces }) {
         "高意向须同时匹配客户画像、出现明确购买或选型信号。中意向须有相关具体需求或痛点。仅点赞、收藏、求资料、蹲后续等信息不足时标 watch。广告、同行引流或不匹配画像的候选标 irrelevant。",
         "仅按用户本人公开表达判断。不要把笔记作者的需求归到评论者身上，不要推测未出现的预算、职业或联系方式。",
         "leadKey 和 noteId 必须原样回传输入中的值，不要编造。",
+        ...(exclusion.length ? ["命中排除词的候选必须 qualified=false、tier=irrelevant，相关笔记 worthReading=false。"] : []),
       ].join("\n"),
     },
     {
@@ -1037,6 +1129,8 @@ function analysisMessages({ goal, keywords, pieces }) {
       content: [
         `市场获客目标：${goal || "（未填写）"}`,
         `关注关键词：${keywords.join("、") || "（无）"}`,
+        ...exclusion,
+        ...freshness,
         "请评估标签内的笔记和候选人，并原样回传 noteId 与 leadKey。",
         wrapUntrusted(untrustedBody(pieces)),
       ].join("\n\n"),
@@ -1115,6 +1209,12 @@ function baselineLead(lead, index, leadKey = leadKeyOf(lead, index)) {
     delete next.matchReason;
     delete next.suggestedAngle;
     delete next.scoreSource;
+  }
+  if (lead?.excludedByKeyword === true) {
+    // Exclusion words can change between reruns; re-derive from the rule tier.
+    next.tier = ruleTier;
+    delete next.excludedByKeyword;
+    delete next.excludeHits;
   }
   return next;
 }
@@ -1265,11 +1365,15 @@ export async function analyzeXhsLeadsWithModel({
   leads = [],
   marketingGoal = "",
   keywords = [],
+  excludeKeywords = [],
+  maxLeadAgeDays = 0,
   signal,
   onProgress,
   ...modelOptions
 } = {}) {
   throwIfStopped(signal);
+  const exclusions = exclusionList(excludeKeywords);
+  const freshnessDays = leadAgeDaysOf(maxLeadAgeDays);
   const rawLeads = (Array.isArray(leads) ? leads : []).filter(lead => lead && typeof lead === "object");
   const usedKeys = new Set();
   const leadIndexByRef = new WeakMap();
@@ -1281,6 +1385,15 @@ export async function analyzeXhsLeadsWithModel({
   const units = buildUnits(notesWithDetails, keyed);
   const goal = clean(marketingGoal);
   const keywordList = textList(keywords, { limit: 20, itemLimit: 40 });
+  // Hard guarantee on top of the prompt: excluded users never stay qualified,
+  // even when the model ignores the constraint or is unavailable.
+  const enforceExclusions = list => (exclusions.length ? list.map(lead => {
+    const hits = exclusionHits([lead?.nickname, commentOf(lead)], exclusions);
+    if (!hits.length) return lead;
+    const next = { ...lead, tier: "irrelevant", excludedByKeyword: true, excludeHits: hits };
+    if (next.aiAnalyzed) next.aiQualified = false;
+    return next;
+  }) : list);
   if (!keyed.length && !units.length) {
     return analysisResult({
       leads: [],
@@ -1298,7 +1411,7 @@ export async function analyzeXhsLeadsWithModel({
   const resolved = await resolveCallModel(modelOptions);
   if (!resolved.ready) {
     return analysisResult({
-      leads: keyed,
+      leads: enforceExclusions(keyed),
       noteInsights: [],
       marketInsights: [],
       status: "model-unavailable",
@@ -1358,7 +1471,9 @@ export async function analyzeXhsLeadsWithModel({
       }
     }
     const text = await runComplete(resolved, {
-      messages: analysisMessages({ goal, keywords: keywordList, pieces }),
+      messages: analysisMessages({
+        goal, keywords: keywordList, pieces, excludeKeywords: exclusions, maxLeadAgeDays: freshnessDays,
+      }),
       temperature: 0.2,
       maxTokens: analysisMaxTokensForBatch(batchLeadCount(pieces)),
       signal: batchAbort.signal,
@@ -1556,9 +1671,9 @@ export async function analyzeXhsLeadsWithModel({
       failures.push(...slot.failures);
       failureCodes.push(...slot.failureCodes);
     }
-    const analyzed = keyed.map((lead, idx) => (
+    const analyzed = enforceExclusions(keyed.map((lead, idx) => (
       updatesByIndex.has(idx) ? applyLeadUpdate(lead, updatesByIndex.get(idx)) : lead
-    ));
+    )));
     const status = succeeded && failedBatches ? "partial" : succeeded ? "complete" : "failed";
     const warning = failedBatches
       ? `${status === "partial" ? "部分批次分析失败，已保留未完成线索的规则评分。" : "线索分析失败，已保留规则评分。"}${failures[0]}`

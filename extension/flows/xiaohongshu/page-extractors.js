@@ -171,14 +171,25 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
   };
 }
 
-export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword = "", sort = "general", noteId = "", scrollRatio = 0.8 } = {}) {
+export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword = "", sort = "general", noteId = "", scrollRatio = 0.8, timeRange = "all" } = {}) {
   const appliedScrollRatio = (() => {
     const value = Number(scrollRatio);
     const ratio = Number.isFinite(value) ? value : 0.8;
     return Math.min(1.2, Math.max(0.25, ratio));
   })();
+  const requestedTimeRange = (() => {
+    const aliases = {
+      all: ["all", "any", "不限", ""],
+      day: ["day", "1d", "24h", "一天内", "1天内", "24小时内"],
+      week: ["week", "7d", "一周内", "7天内", "近7天"],
+      half_year: ["half_year", "half-year", "halfyear", "180d", "半年内", "近半年"],
+    };
+    const key = String(timeRange ?? "").trim().toLowerCase();
+    for (const [range, list] of Object.entries(aliases)) if (list.includes(key)) return range;
+    return "all";
+  })();
   if (typeof document === "undefined" || !document.querySelector) {
-    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortChanged: false, sortLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
+    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortChanged: false, sortLabel: "", timeRange: requestedTimeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
   }
   const view = document.defaultView;
   const isVisible = (el) => {
@@ -342,6 +353,9 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   let sortSelected = false;
   let sortChanged = false;
   let sortLabel = "";
+  let timeRangeSelected = false;
+  let timeRangeChanged = false;
+  let timeRangeLabel = "";
   let searchSubmitted = false;
   let searchInputFound = false;
   let clicked = false;
@@ -421,6 +435,82 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     } else {
       const hint = aliases.find(item => /[\u4e00-\u9fff]/u.test(item)) || aliases[aliases.length - 1] || sort;
       warnings.push(`未找到排序控件「${hint}」`);
+    }
+  }
+  if (!riskSignal && action === "select-time-range") {
+    const labelsByRange = {
+      all: ["不限"],
+      day: ["一天内", "1天内", "24小时内"],
+      week: ["一周内", "7天内", "近7天"],
+      half_year: ["半年内", "近半年"],
+    };
+    const wanted = new Set(labelsByRange[requestedTimeRange] || labelsByRange.all);
+    const rangeAnchors = new Set([...labelsByRange.day, ...labelsByRange.week, ...labelsByRange.half_year]);
+    const compact = (value) => String(value || "").replace(/\s+/g, "");
+    const noise = ".note-item, .comment-item, .parent-comment, .comments-container, #detail-desc, .note-content, header, .header, .side-bar";
+    const isDisabledOption = (el) => el?.disabled === true || el?.getAttribute?.("aria-disabled") === "true";
+    const isActiveOption = (el) => {
+      const label = compact(textOf(el));
+      for (let node = el; node && node.nodeType === 1 && node !== document.body; node = node.parentElement) {
+        if (node !== el && compact(textOf(node)) !== label) break;
+        if (node.getAttribute("aria-selected") === "true" || node.getAttribute("aria-checked") === "true" || node.getAttribute("aria-pressed") === "true") return true;
+        if (node.getAttribute("data-active") === "true") return true;
+        const classes = typeof node.className === "string" ? node.className.split(/\s+/u) : [...(node.classList || [])];
+        if (classes.includes("active") || classes.includes("selected") || classes.includes("checked")) return true;
+      }
+      return false;
+    };
+    const optionNodes = (root, labels, requireVisible) => {
+      const found = [...root.querySelectorAll("button, a, li, span, div, label, [role='option'], [role='radio'], [role='tab']")]
+        .filter(el => labels.has(compact(textOf(el))) && !el.closest(noise) && !el.querySelector(noise) && (!requireVisible || isVisible(el)));
+      return found.filter(el => !found.some(other => other !== el && el.contains(other)));
+    };
+    const timeRow = (requireVisible) => {
+      for (const anchor of optionNodes(document, rangeAnchors, requireVisible)) {
+        let node = anchor.parentElement;
+        for (let depth = 0; node && node !== document.body && depth < 5; node = node.parentElement, depth += 1) {
+          if (optionNodes(node, new Set(labelsByRange.all), requireVisible).length) return node;
+        }
+      }
+      return null;
+    };
+    const findOption = (requireVisible) => {
+      const row = timeRow(requireVisible);
+      if (row) {
+        const inRow = optionNodes(row, wanted, requireVisible).find(el => !isDisabledOption(el));
+        if (inRow) return inRow;
+      }
+      if (requestedTimeRange === "all") return null;
+      return optionNodes(document, wanted, requireVisible).find(el => !isDisabledOption(el)) || null;
+    };
+    let option = findOption(true);
+    if (!option) {
+      const trigger = [...document.querySelectorAll(".filter, .filter-box, .filter-btn, [class*='filter'] button, [class*='filter'] span, [class*='filter'] div, button, [role='button']")]
+        .filter(el => isVisible(el) && !el.closest(noise) && !el.querySelector(noise) && (compact(textOf(el)) === "筛选" || compact(el.getAttribute?.("aria-label")) === "筛选"))
+        .find((el, _index, list) => !list.some(other => other !== el && el.contains(other)));
+      if (trigger) {
+        const fire = (type) => {
+          try {
+            const Ctor = view?.MouseEvent || view?.Event;
+            trigger.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view }));
+          } catch { /* ignore */ }
+        };
+        fire("mouseover");
+        fire("mouseenter");
+        try { trigger.click(); } catch { /* ignore */ }
+        option = findOption(true) || findOption(false);
+      }
+    }
+    if (option) {
+      const wasActive = isActiveOption(option);
+      if (!wasActive) {
+        try { option.click(); } catch { /* ignore */ }
+      }
+      timeRangeSelected = true;
+      timeRangeChanged = !wasActive;
+      timeRangeLabel = compact(textOf(option));
+    } else {
+      warnings.push(`未找到发布时间筛选「${[...wanted][0]}」，已按当前时间范围继续`);
     }
   }
   if (!riskSignal && action === "submit-search") {
@@ -613,6 +703,10 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     sortSelected,
     sortChanged,
     sortLabel,
+    timeRange: requestedTimeRange,
+    timeRangeSelected,
+    timeRangeChanged,
+    timeRangeLabel,
     searchSubmitted,
     searchInputFound,
     clicked,
@@ -920,6 +1014,23 @@ export function readXhsNoteDetailAndComments({ expectedUrl, expectedNoteId = "",
   const likesText = countOutside([".like-wrapper .count", ".like-wrapper"]);
   const collectsText = countOutside([".collect-wrapper .count", ".collect-wrapper", "[class*='collect'] .count"]);
   const commentsText = countOutside([".chat-wrapper .count", ".chat-wrapper", "[class*='chat'] .count"]);
+  const noteDateNode = [...document.querySelectorAll(".bottom-container .date, .note-content .date, .note-container .date, [class*='publish-time'], [class*='note-date']")]
+    .find(el => !el.closest(".comment-item, .parent-comment, .comments-container, .comments-el, .list-container") && textOf(el));
+  let publishTime = textOf(noteDateNode).replace(/^(?:编辑于|发布于)\s*/u, "").trim();
+  let authorIpLocation = "";
+  if (publishTime) {
+    const labeled = publishTime.match(/(?:IP属地|属地)[:：\s]*([\u4e00-\u9fa5A-Za-z]{2,12})/u);
+    if (labeled) {
+      authorIpLocation = labeled[1];
+      publishTime = publishTime.replace(labeled[0], "").trim();
+    } else {
+      const tail = publishTime.match(/^(.*?)(?:\s+)([\u4e00-\u9fa5]{2,8})$/u);
+      if (tail && /\d|昨天|今天|前天|刚刚|分钟|小时|天前|周前/u.test(tail[1]) && !/前$/u.test(tail[2])) {
+        publishTime = tail[1].trim();
+        authorIpLocation = tail[2];
+      }
+    }
+  }
   let commentNodes = [...document.querySelectorAll(".comment-item")];
   if (!commentNodes.length) commentNodes = [...document.querySelectorAll(".parent-comment")];
   const seenComments = new Set();
@@ -1015,6 +1126,8 @@ export function readXhsNoteDetailAndComments({ expectedUrl, expectedNoteId = "",
     comments: commentsText ? parsedCommentCount : visibleComments.length,
     commentsKnown,
     imageCount,
+    publishTime,
+    authorIpLocation,
   };
   if (!urlMatches) warnings.push("当前页面与预期地址不一致");
   if (riskSignal) warnings.push(riskSignal.reason);

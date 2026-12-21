@@ -1,6 +1,6 @@
 import { fetchGatewayIdentity } from "../../lib/flow-release/client.js";
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
-import { isXiaohongshuNoteUrl, XHS_FEATURES } from "./routes.js";
+import { isXiaohongshuNoteUrl, normalizeXhsTimeRange, XHS_FEATURES } from "./routes.js";
 import { emitXhsRunReport } from "./telemetry.js";
 import {
   clearXhsNoteLedger, getXhsNoteLedgerStats, loadXhsDedupPref, saveXhsDedupPref,
@@ -8,6 +8,11 @@ import {
 
 const INTENT_LABELS = { high: "高意向", medium: "中意向", watch: "观察", irrelevant: "无关/排除" };
 const XHS_LAST_REPORT_KEY = "pagelens.xhs.lastReport.v1";
+export const XHS_FILTER_PREFS_KEY = "pagelens.xhs.filterPrefs.v1";
+const XHS_MAX_LEAD_AGE_DAYS = 3650;
+const XHS_FILTER_KEYWORD_LIMIT = 50;
+const XHS_FILTER_KEYWORD_CHARS = 40;
+const TIME_RANGE_LABELS = Object.freeze({ all: "不限", day: "一天内", week: "一周内", half_year: "半年内" });
 const PACING_LABELS = {
   standard: "标准拟人（推荐）",
   relaxed: "深度慢读（更稳）",
@@ -19,6 +24,94 @@ function withPanelRequestId(message, requestId) {
   const id = String(requestId ?? "").trim();
   if (!id || text.includes(id)) return text;
   return `${text}（请求号 ${id}）`;
+}
+
+function clampLeadAge(value) {
+  const number = typeof value === "string" ? (value.trim() ? Number(value) : 0) : Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.min(XHS_MAX_LEAD_AGE_DAYS, Math.max(0, Math.floor(number)));
+}
+
+function cleanFilterWords(value) {
+  if (!Array.isArray(value) && typeof value !== "string") return [];
+  const items = Array.isArray(value) ? value.flat(Infinity) : String(value ?? "").split(/[,，、;；\n\r]+/u);
+  const seen = new Set();
+  const out = [];
+  for (const raw of items) {
+    if (typeof raw !== "string" && typeof raw !== "number") continue;
+    const word = String(raw).trim().slice(0, XHS_FILTER_KEYWORD_CHARS).trim();
+    const key = word.toLowerCase();
+    if (!word || seen.has(key)) continue;
+    seen.add(key);
+    out.push(word);
+    if (out.length >= XHS_FILTER_KEYWORD_LIMIT) break;
+  }
+  return out;
+}
+
+// Normalizes a stored filter preference object. `intentKeywords: null` means
+// "never customized" so the caller keeps the built-in default list.
+export function normalizeXhsFilterPrefs(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const hasIntent = Array.isArray(raw.intentKeywords) || typeof raw.intentKeywords === "string";
+  return {
+    timeRange: normalizeXhsTimeRange(raw.timeRange, "all"),
+    maxLeadAgeDays: clampLeadAge(raw.maxLeadAgeDays),
+    intentKeywords: hasIntent ? cleanFilterWords(raw.intentKeywords) : null,
+    excludeKeywords: cleanFilterWords(raw.excludeKeywords),
+  };
+}
+
+function prefsStore(storage) {
+  if (storage instanceof Map) return storage;
+  if (storage?.local && typeof storage.local.get === "function") return storage.local;
+  if (storage && typeof storage.get === "function") return storage;
+  const chromeStore = globalThis.chrome?.storage?.local;
+  return chromeStore && typeof chromeStore.get === "function" ? chromeStore : null;
+}
+
+function isKeyValueStore(store) {
+  return store instanceof Map || (typeof store.remove !== "function" && typeof store.clear !== "function"
+    && store.get.length < 2 && store.set?.length >= 2);
+}
+
+function storageCall(store, method, arg) {
+  const fn = store[method];
+  const viaCallback = () => new Promise((resolve, reject) => {
+    fn.call(store, arg, value => {
+      const reason = globalThis.chrome?.runtime?.lastError;
+      if (reason) reject(new Error(reason.message || String(reason)));
+      else resolve(value);
+    });
+  });
+  if (fn.length >= 2) return viaCallback();
+  const result = fn.call(store, arg);
+  return method === "get" && result === undefined ? viaCallback() : result;
+}
+
+export async function loadXhsFilterPrefs(storage) {
+  const store = prefsStore(storage);
+  if (!store) return null;
+  try {
+    const keyed = isKeyValueStore(store);
+    const items = keyed ? await store.get(XHS_FILTER_PREFS_KEY) : await storageCall(store, "get", XHS_FILTER_PREFS_KEY);
+    const raw = items && Object.prototype.hasOwnProperty.call(items, XHS_FILTER_PREFS_KEY)
+      ? items[XHS_FILTER_PREFS_KEY]
+      : (store instanceof Map ? items : null);
+    return normalizeXhsFilterPrefs(raw);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveXhsFilterPrefs(prefs, storage) {
+  const next = normalizeXhsFilterPrefs(prefs) ?? normalizeXhsFilterPrefs({});
+  const value = { version: 1, ...next, intentKeywords: next.intentKeywords ?? [] };
+  const store = prefsStore(storage);
+  if (!store || typeof store.set !== "function") return value;
+  if (isKeyValueStore(store)) await store.set(XHS_FILTER_PREFS_KEY, value);
+  else await storageCall(store, "set", { [XHS_FILTER_PREFS_KEY]: value });
+  return value;
 }
 
 function element(tag, text, className) {
@@ -96,7 +189,7 @@ function panelMarkup(scoring, pacingProfiles) {
             </label>
             <button type="button" id="xhs-save-bot-settings">保存 Bot 采集配置</button>
           </div>
-          <p id="xhs-bot-upload-hint" class="xhs-muted">保存上方目标、搜索词、模型开关和 Bot 入库条件。Bot 可使用同一网关的模型，仅自动上传模型确认的匹配用户。</p>
+          <p id="xhs-bot-upload-hint" class="xhs-muted">保存上方目标、搜索词、模型开关和 Bot 入库条件，意向词、排除/过滤词、发布时间筛选与线索时效也会一并保存给 Bot。Bot 可使用同一网关的模型，仅自动上传模型确认的匹配用户。</p>
           <p id="xhs-target-hint" class="xhs-muted"></p>
           <p id="xhs-bot-settings-status" aria-live="polite"></p>
         </div>
@@ -124,7 +217,19 @@ function panelMarkup(scoring, pacingProfiles) {
           <label class="xhs-field">单篇评论上限
             <input id="xhs-max-comments" type="number" min="1" max="200" step="1" required aria-label="单篇评论上限">
           </label>
+          <label class="xhs-field">发布时间筛选
+            <select id="xhs-time-range" aria-label="发布时间筛选" aria-describedby="xhs-freshness-hint">
+              <option value="all">不限</option>
+              <option value="day">一天内</option>
+              <option value="week">一周内</option>
+              <option value="half_year">半年内</option>
+            </select>
+          </label>
+          <label class="xhs-field">线索时效（天）
+            <input id="xhs-max-lead-age-days" type="number" min="0" max="3650" step="1" inputmode="numeric" aria-label="线索时效（天）" aria-describedby="xhs-freshness-hint">
+          </label>
         </div>
+        <p id="xhs-freshness-hint" class="xhs-muted">时效填 0 表示不限；评论按评论时间、作者按发帖时间过滤，老爆文下的新评论会保留。</p>
         <label class="xhs-check">
           <input id="xhs-include-authors" type="checkbox" aria-label="包含笔记作者">包含笔记作者
         </label>
@@ -142,6 +247,14 @@ function panelMarkup(scoring, pacingProfiles) {
         <label class="xhs-field">意向关键词
           <textarea id="xhs-intent-keywords" rows="2" aria-label="意向关键词"></textarea>
         </label>
+        <label class="xhs-field">排除/过滤词
+          <textarea id="xhs-exclude-keywords" rows="2" placeholder="例如：代运营, 招商加盟, 刷单, 广告号（用逗号或换行分隔，命中词的帖子与评论会直接过滤）" aria-label="排除/过滤词"></textarea>
+        </label>
+        <div class="xhs-row xhs-exclude-actions" role="group" aria-label="排除词快捷操作">
+          <button id="xhs-fill-default-excludes" type="button" aria-label="填入常用排除词">填入常用排除词</button>
+          <button id="xhs-clear-excludes" type="button" aria-label="清空排除词">清空排除词</button>
+          <span id="xhs-exclude-count" class="xhs-muted" aria-live="polite"></span>
+        </div>
         <label class="xhs-field">阅读节奏
           <select id="xhs-pacing" aria-label="阅读节奏" aria-describedby="xhs-pacing-hint"></select>
         </label>
@@ -230,6 +343,9 @@ function panelMarkup(scoring, pacingProfiles) {
   }
   panel.pacing.value = "standard";
   panel["intent-keywords"].value = defaults.intentKeywords.join("，");
+  panel["time-range"].value = "all";
+  panel["max-lead-age-days"].value = "0";
+  panel["exclude-keywords"].value = "";
   return { panel, dialog };
 }
 
@@ -267,6 +383,17 @@ function leadRow(index, lead, checked, onSelect) {
   const intent = element("span", `${INTENT_LABELS[lead.tier] ?? "观察"} · ${lead.intentScore ?? 0} 分`, "xhs-badge");
   intent.dataset.intent = lead.tier || "watch";
   identity.append(element("strong", name), element("span", lead.role === "author" ? "作者" : "评论用户", "xhs-badge"), intent);
+  const leadTime = String(lead.leadTime || lead.commentTime || lead.notePublishTime || "").trim();
+  const ipLocation = String(lead.ipLocation || "").trim();
+  if (leadTime) {
+    const prefix = lead.role === "author" ? "发布" : "评论";
+    const time = element("span", `${prefix} ${leadTime}`, "xhs-badge xhs-time-badge");
+    time.title = lead.role === "author" ? "笔记发布时间" : "评论时间";
+    identity.append(time);
+  }
+  if (ipLocation && !leadTime.includes(ipLocation)) {
+    identity.append(element("span", `IP ${ipLocation}`, "xhs-badge xhs-ip-badge"));
+  }
   if (lead.aiAnalyzed) {
     identity.append(element("span", "AI 精准", "xhs-badge xhs-ai-badge"));
     if (lead.buyerStage) identity.append(element("span", lead.buyerStage, "xhs-badge xhs-stage-badge"));
@@ -306,11 +433,14 @@ function connectPanel(deps, scoring) {
     loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm,
     loadDedupPref = loadXhsDedupPref, saveDedupPref = saveXhsDedupPref,
     getLedgerStats = getXhsNoteLedgerStats, clearLedger = clearXhsNoteLedger,
-    loadModelPref, saveModelPref, onOpenModelSettings = null, analyzer } = deps;
+    loadModelPref, saveModelPref, onOpenModelSettings = null, analyzer,
+    loadFilterPrefs = loadXhsFilterPrefs, saveFilterPrefs = saveXhsFilterPrefs } = deps;
   const { listXhsModelChoices, XHS_AUTO_MODEL, XHS_GATEWAY_DEFAULT_MODEL } = analyzer;
   const { selectValuableLeads, resolveCrmBaseUrl, buildCrmPageUrl, normalizeCrmBaseUrl, parseCategoryTags, stampCrmLeads } = crm;
   const { panel: p, dialog } = panelMarkup(scoring, pacingProfiles);
-  const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"], p["max-scroll-rounds"], p["max-comments"]];
+  const numberFields = [p["min-likes"], p["min-comments"], p["max-notes"], p["max-scroll-rounds"], p["max-comments"],
+    p["max-lead-age-days"]];
+  const filterFields = [p["time-range"], p["max-lead-age-days"], p["intent-keywords"], p["exclude-keywords"]];
   const filter = p["intent-filter"];
   const selected = new Set();
   const leads = () => report?.leads ?? [];
@@ -565,6 +695,41 @@ function connectPanel(deps, scoring) {
     return Math.floor(number);
   }
 
+  function readMaxLeadAgeDays() {
+    return clampLeadAge(p["max-lead-age-days"].value);
+  }
+
+  function readExcludeKeywords() {
+    return cleanFilterWords(p["exclude-keywords"].value);
+  }
+
+  function readTimeRange() {
+    return normalizeXhsTimeRange(p["time-range"].value, "all");
+  }
+
+  function readFilterPrefs() {
+    return {
+      timeRange: readTimeRange(),
+      maxLeadAgeDays: readMaxLeadAgeDays(),
+      intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
+      excludeKeywords: readExcludeKeywords(),
+    };
+  }
+
+  function renderExcludeCount() {
+    const count = readExcludeKeywords().length;
+    p["exclude-count"].textContent = count ? `已启用 ${count} 个排除词` : "未启用排除词";
+  }
+
+  let filterWrite = Promise.resolve();
+  function persistFilterPrefs() {
+    // Serialize writes; each write reads the latest form values so the last edit wins.
+    filterWrite = filterWrite.then(() => saveFilterPrefs?.(readFilterPrefs(), storage)).catch(() => {
+      // 筛选偏好保存失败不影响本次运行
+    });
+    return filterWrite;
+  }
+
   function crmIdentityLabel(identity) {
     const tenant = String(identity?.tenantId || "").trim();
     const userId = String(identity?.userId || "").trim();
@@ -800,7 +965,8 @@ function connectPanel(deps, scoring) {
     p.stop.hidden = !busy;
     p.stop.disabled = busy && working.controller.signal.aborted;
     for (const input of [p.keywords, p["marketing-goal"], p.pacing, p["use-model"], p.sort, ...numberFields,
-      p["include-authors"], p["close-created-tab"], p["intent-keywords"],
+      p["include-authors"], p["close-created-tab"], p["intent-keywords"], p["time-range"], p["exclude-keywords"],
+      p["fill-default-excludes"], p["clear-excludes"],
       ...p["hot-topics"].children, ...p["ai-summary"].querySelectorAll("button"), ...p["lead-list"].querySelectorAll("input")]) {
       input.disabled = busy || remoteGate || savingBot;
     }
@@ -828,9 +994,16 @@ function connectPanel(deps, scoring) {
     }
     const count = intent => leads().filter(lead => lead.tier === intent).length;
     const excluded = count("irrelevant");
+    const filteredByWords = nonNegative(report.summary?.excludedByKeywords);
+    const filteredExpired = nonNegative(report.summary?.excludedExpired);
+    const filterBits = [
+      filteredByWords > 0 ? `排除词过滤 ${filteredByWords}` : "",
+      filteredExpired > 0 ? `超期过滤 ${filteredExpired}` : "",
+    ].filter(Boolean);
     p.summary.textContent = `扫描 ${report.scannedNotes ?? 0} 篇 · 入选 ${report.qualifiedNotes ?? 0} 篇 · 潜在用户 ${leads().length - excluded} 位\n` +
       `高意向 ${count("high")} · 中意向 ${count("medium")} · 已选 ${selected.size} 位` +
-      (excluded > 0 ? ` · 已排除无关 ${excluded} 位` : "");
+      (excluded > 0 ? ` · 已排除无关 ${excluded} 位` : "") +
+      (filterBits.length ? `\n${filterBits.join(" · ")}` : "");
   }
 
   function contactPendingOutcomes(lead) {
@@ -994,6 +1167,25 @@ function connectPanel(deps, scoring) {
     box.replaceChildren(...nodes);
   }
 
+  function reportFilterLines(value) {
+    const lines = [];
+    const range = normalizeXhsTimeRange(value?.timeRange ?? value?.criteria?.timeRange, "all");
+    const age = clampLeadAge(value?.maxLeadAgeDays ?? value?.criteria?.maxLeadAgeDays);
+    const words = cleanFilterWords(value?.excludeKeywords ?? value?.criteria?.excludeKeywords ?? []);
+    const byWords = nonNegative(value?.summary?.excludedByKeywords);
+    const expired = nonNegative(value?.summary?.excludedExpired);
+    if (range !== "all") lines.push(`发布时间筛选　${TIME_RANGE_LABELS[range] || range}`);
+    if (age > 0 || expired > 0) {
+      lines.push(`线索时效　${age > 0 ? `最近 ${age} 天` : "不限"}${expired > 0 ? ` · 超期过滤 ${expired}` : ""}`);
+    }
+    if (words.length || byWords > 0) {
+      const head = words.slice(0, 6).join("、");
+      const extra = words.length > 6 ? ` 等 ${words.length} 个` : "";
+      lines.push(`排除词　${head ? `${head}${extra}` : "未记录"}${byWords > 0 ? ` · 排除词过滤 ${byWords}` : ""}`);
+    }
+    return lines;
+  }
+
   function showReport(value) {
     report = value;
     selected.clear();
@@ -1004,7 +1196,9 @@ function connectPanel(deps, scoring) {
       const terms = scoring.parseKeywordList(report.keywords).join("、") || "未指定";
       const receipt = report.crmUpload;
       const crmInfo = receipt?.ok ? crmSummary(receipt) : receipt?.message || "未自动上传 CRM";
-      criteria.textContent = `采集目标与画像　${goal}\n实际搜索词　${terms}\n${crmInfo}`;
+      criteria.textContent = [
+        `采集目标与画像　${goal}`, `实际搜索词　${terms}`, ...reportFilterLines(report), crmInfo,
+      ].join("\n");
     }
     filter.value = leads().some(lead => lead.tier === "irrelevant") ? "qualified" : "all";
     renderAiSummary();
@@ -1219,6 +1413,7 @@ function connectPanel(deps, scoring) {
       useModel: p["use-model"].checked,
       autoUploadCrm: botAuto.checked,
       autoUploadTier: botTier.value,
+      ...readFilterPrefs(),
     };
     if (!revoke && (config.keywords.length > 5 || config.keywords.some(term => term.length > 100))) {
       botMessage("Bot 最多保存 5 个搜索词，每个不超过 100 个字符。", true);
@@ -1274,6 +1469,46 @@ function connectPanel(deps, scoring) {
     void saveModelPref?.(modelPref, storage);
   });
   botTier.addEventListener("change", () => draftChanged(botTier));
+  for (const field of filterFields) {
+    field.addEventListener("change", () => {
+      if (field === p["max-lead-age-days"]) field.value = String(readMaxLeadAgeDays());
+      draftChanged(field);
+      renderExcludeCount();
+      void persistFilterPrefs();
+    });
+    if (field.tagName === "TEXTAREA") {
+      field.addEventListener("input", () => {
+        draftChanged(field);
+        renderExcludeCount();
+        void persistFilterPrefs();
+      });
+    }
+  }
+  function setExcludeKeywords(words) {
+    const field = p["exclude-keywords"];
+    field.value = words.join("，");
+    draftChanged(field);
+    renderExcludeCount();
+    void persistFilterPrefs();
+  }
+  p["fill-default-excludes"].addEventListener("click", () => {
+    if (p["fill-default-excludes"].disabled || working || restoring) return;
+    const defaults = Array.isArray(scoring.DEFAULT_EXCLUDE_KEYWORDS) ? scoring.DEFAULT_EXCLUDE_KEYWORDS : [];
+    const current = readExcludeKeywords();
+    const merged = cleanFilterWords([...current, ...defaults]);
+    const added = merged.length - current.length;
+    setExcludeKeywords(merged);
+    p["exclude-count"].textContent = added > 0
+      ? `已填入 ${added} 个常用排除词，共 ${merged.length} 个。`
+      : `常用排除词已全部在列表中，共 ${merged.length} 个。`;
+    p["exclude-keywords"].focus();
+  });
+  p["clear-excludes"].addEventListener("click", () => {
+    if (p["clear-excludes"].disabled || working || restoring) return;
+    setExcludeKeywords([]);
+    p["exclude-count"].textContent = "已清空排除词。";
+    p["exclude-keywords"].focus();
+  });
   botAuto.addEventListener("change", () => {
     if (!botAuto.checked && botSettings?.autoUploadCrm) void persistBotSettings(true);
     else draftChanged(botAuto);
@@ -1350,6 +1585,8 @@ function connectPanel(deps, scoring) {
     if (!report) return;
     const marketingGoal = p["marketing-goal"].value.trim();
     const keywords = scoring.parseKeywordList(p.keywords.value);
+    const excludeKeywords = readExcludeKeywords();
+    const maxLeadAgeDays = readMaxLeadAgeDays();
     const target = report;
     void run({
       kind: "reanalyze", needsPage: false,
@@ -1358,6 +1595,7 @@ function connectPanel(deps, scoring) {
         await persistGoal(marketingGoal);
         return reanalyzeReport({
           report: target, marketingGoal, keywords, storage, getSettings, signal, ...modelCallOptions(),
+          excludeKeywords, maxLeadAgeDays,
           onProgress: info => onProgress({
             message: info?.message || (info?.batch ? `正在分析第 ${info.batch}/${info.batches} 批笔记与线索…` : ""),
           }),
@@ -1426,6 +1664,7 @@ function connectPanel(deps, scoring) {
         : uploadToCrm;
       const request = {
         storage, getSettings, keywords: scoring.parseKeywordList(p.keywords.value), sort: p.sort.value,
+        timeRange: readTimeRange(),
         dedup: p["dedup-enabled"].checked,
         closeCreatedTab: p["close-created-tab"].checked,
         allowBackendDedupWrite: Boolean(autoUploadCrm),
@@ -1446,6 +1685,8 @@ function connectPanel(deps, scoring) {
           maxComments: p["max-comments"].valueAsNumber,
           includeAuthors: p["include-authors"].checked,
           intentKeywords: scoring.parseKeywordList(p["intent-keywords"].value),
+          maxLeadAgeDays: readMaxLeadAgeDays(),
+          excludeKeywords: readExcludeKeywords(),
         },
       };
       if (gate.applied?.selectorsOverride) request.selectors = gate.applied.selectorsOverride;
@@ -1688,13 +1929,14 @@ function connectPanel(deps, scoring) {
     showReport(null);
     dialog.showModal();
     startWatchingStorage();
-    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref, savedDedupPref] = await Promise.allSettled([
+    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref, savedDedupPref, savedFilterPrefs] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
       refreshCrmTarget(current, { verifyIdentity: true, failClosed: false }).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
       Promise.resolve().then(() => loadModelPref?.(storage)),
       Promise.resolve().then(() => loadDedupPref(storage)),
+      Promise.resolve().then(() => loadFilterPrefs?.(storage)),
     ]);
     if (stillOpen(current)) {
       restoring = false;
@@ -1718,6 +1960,16 @@ function connectPanel(deps, scoring) {
       restore(p["marketing-goal"], configured ? botSettings.marketingGoal : goal || reportGoal);
       restore(p.keywords, scoring.parseKeywordList(source?.keywords).join("\n"));
       restore(p["use-model"], configured ? botSettings.useModel : true);
+      // Local filter prefs win; a fresh browser inherits what was last saved for the Bot.
+      const localFilters = savedFilterPrefs.status === "fulfilled" ? normalizeXhsFilterPrefs(savedFilterPrefs.value) : null;
+      const botFilters = configured ? normalizeXhsFilterPrefs(botSettings) : null;
+      if (botFilters && !botFilters.intentKeywords?.length) botFilters.intentKeywords = null;
+      const filters = localFilters ?? botFilters;
+      restore(p["time-range"], filters?.timeRange ?? "all");
+      restore(p["max-lead-age-days"], String(filters?.maxLeadAgeDays ?? 0));
+      restore(p["intent-keywords"], (filters?.intentKeywords ?? scoring.DEFAULT_COLLECTION_CRITERIA.intentKeywords).join("，"));
+      restore(p["exclude-keywords"], (filters?.excludeKeywords ?? []).join("，"));
+      renderExcludeCount();
       botAuto.checked = configured && botSettings.autoUploadCrm === true;
       botTier.value = configured ? botSettings.autoUploadTier : "high";
       renderTargetHint();
@@ -1774,6 +2026,8 @@ export function bindXiaohongshuLeadPanel({
   saveDedupPref = saveXhsDedupPref,
   getLedgerStats = getXhsNoteLedgerStats,
   clearLedger = clearXhsNoteLedger,
+  loadFilterPrefs = loadXhsFilterPrefs,
+  saveFilterPrefs = saveXhsFilterPrefs,
 } = {}) {
   let open;
   return async function openXiaohongshuLeadDiscovery() {
@@ -1789,7 +2043,7 @@ export function bindXiaohongshuLeadPanel({
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
         loadDedupPref, saveDedupPref, getLedgerStats, clearLedger,
-        loadModelPref, saveModelPref, onOpenModelSettings, analyzer,
+        loadModelPref, saveModelPref, onOpenModelSettings, analyzer, loadFilterPrefs, saveFilterPrefs,
       }, scoring);
     }
     return open();

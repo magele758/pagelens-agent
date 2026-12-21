@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
-import { bindXiaohongshuLeadPanel } from "../panel.js";
+import { bindXiaohongshuLeadPanel, XHS_FILTER_PREFS_KEY } from "../panel.js";
 import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 import { XHS_MODEL_PREF_KEY } from "../ai-analyzer.js";
 import { recordXhsNotesToLedger, XHS_DEDUP_PREF_KEY } from "../note-ledger.js";
+import { DEFAULT_EXCLUDE_KEYWORDS, DEFAULT_INTENT_KEYWORDS } from "../scoring.js";
 
 const tab = { id: 9, active: true, url: "https://www.xiaohongshu.com/explore" };
 const aiNote = "https://www.xiaohongshu.com/explore/note1234?xsec_token=fixture";
@@ -99,7 +100,7 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
   assert.equal(closeCreatedTab, true);
   assert.deepEqual(criteria, {
     minLikes: 50, minComments: 3, maxNotes: 8, maxScrollRounds: 3, maxComments: 40,
-    includeAuthors: true, intentKeywords: ["请问", "价格"],
+    includeAuthors: true, intentKeywords: ["请问", "价格"], maxLeadAgeDays: 0, excludeKeywords: [],
   });
   assert.match(byId("summary").textContent, /扫描 11 篇 · 入选 2 篇/u);
   assert.match(byId("lead-list").textContent, /阿晨.*作者.*中意向 · 48 分/u);
@@ -256,7 +257,8 @@ test("restores and persists the marketing goal, wires pacing / model toggle / se
   assert.equal(request.storage, storage);
   assert.deepEqual(
     Object.keys(request.criteria).sort(),
-    ["includeAuthors", "intentKeywords", "maxComments", "maxNotes", "maxScrollRounds", "minComments", "minLikes"],
+    ["excludeKeywords", "includeAuthors", "intentKeywords", "maxComments", "maxLeadAgeDays", "maxNotes", "maxScrollRounds",
+      "minComments", "minLikes"],
   );
   await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "最终目标"));
 });
@@ -1642,6 +1644,7 @@ test("Bot uploads are opt-in per account, require a goal and model, and can be r
   assert.deepEqual(storage.data[key()], {
     version: 1, marketingGoal: "跨境商家，有选品软件采购意向",
     keywords: [], useModel: true, autoUploadCrm: true, autoUploadTier: "high_medium",
+    intentKeywords: [...DEFAULT_INTENT_KEYWORDS], excludeKeywords: [], timeRange: "all", maxLeadAgeDays: 0,
   });
   byId("close").click();
   await open();
@@ -2338,4 +2341,244 @@ test("panel lets users customize maxScrollRounds, maxComments, and closeCreatedT
   assert.equal(requests[0].closeCreatedTab, false);
   assert.equal(requests[0].criteria.maxScrollRounds, 6);
   assert.equal(requests[0].criteria.maxComments, 75);
+});
+
+const parseWords = value => String(value).split(/[,，、\n]+/u).map(word => word.trim()).filter(Boolean);
+
+test("freshness and exclusion controls render with safe defaults, persist edits, and restore into collection", async t => {
+  const storage = memoryStorage();
+  {
+    const { byId, change } = mount(t);
+    const open = bindXiaohongshuLeadPanel({ storage, loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "" });
+    await open();
+    const range = byId("time-range");
+    assert.equal(range.tagName, "SELECT");
+    assert.deepEqual([...range.options].map(option => [option.value, option.textContent]), [
+      ["all", "不限"], ["day", "一天内"], ["week", "一周内"], ["half_year", "半年内"],
+    ]);
+    assert.equal(range.value, "all");
+    assert.ok(range.closest(".xhs-grid"), "time range sits inside the criteria grid");
+    const age = byId("max-lead-age-days");
+    assert.equal(age.type, "number");
+    assert.deepEqual([age.min, age.max, age.step, age.value], ["0", "3650", "1", "0"]);
+    assert.ok(age.closest(".xhs-grid"));
+    assert.match(byId("freshness-hint").textContent, /时效填 0 表示不限.*老爆文下的新评论会保留/u);
+    const exclude = byId("exclude-keywords");
+    assert.equal(exclude.tagName, "TEXTAREA");
+    assert.equal(exclude.rows, 2);
+    assert.equal(exclude.value, "");
+    assert.match(exclude.placeholder, /代运营.*命中词的帖子与评论会直接过滤/u);
+    assert.equal(byId("intent-keywords").compareDocumentPosition(exclude) & 4, 4, "exclusion box follows intent keywords");
+    assert.equal(byId("fill-default-excludes").textContent, "填入常用排除词");
+    assert.equal(byId("clear-excludes").textContent, "清空排除词");
+    assert.equal(byId("exclude-count").textContent, "未启用排除词");
+    assert.match(byId("bot-upload-hint").textContent, /排除\/过滤词.*一并保存给 Bot/u);
+    assert.equal(byId("intent-keywords").value, DEFAULT_INTENT_KEYWORDS.join("，"));
+    assert.equal(storage.data[XHS_FILTER_PREFS_KEY], undefined, "opening alone must not write preferences");
+
+    change("time-range", "week");
+    change("max-lead-age-days", "99999");
+    assert.equal(age.value, "3650", "lead age is clamped to 3650 days");
+    change("max-lead-age-days", "-4");
+    assert.equal(age.value, "0");
+    change("max-lead-age-days", "30");
+    change("exclude-keywords", "代运营，刷单\n代运营", "input");
+    assert.equal(byId("exclude-count").textContent, "已启用 2 个排除词");
+    change("intent-keywords", "多少钱, 求链接", "input");
+    await t.waitFor(() => assert.deepEqual(storage.data[XHS_FILTER_PREFS_KEY], {
+      version: 1, timeRange: "week", maxLeadAgeDays: 30, intentKeywords: ["多少钱", "求链接"], excludeKeywords: ["代运营", "刷单"],
+    }));
+  }
+
+  const { byId } = mount(t);
+  const requests = [];
+  const open = bindXiaohongshuLeadPanel({
+    storage, getTargetTab: async () => tab, loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "",
+    discoverLeads: async request => { requests.push(request); return report; },
+  });
+  await open();
+  assert.equal(byId("time-range").value, "week");
+  assert.equal(byId("max-lead-age-days").value, "30");
+  assert.deepEqual(parseWords(byId("exclude-keywords").value), ["代运营", "刷单"]);
+  assert.deepEqual(parseWords(byId("intent-keywords").value), ["多少钱", "求链接"]);
+  assert.equal(byId("exclude-count").textContent, "已启用 2 个排除词");
+  byId("collect").click();
+  await t.waitFor(() => assert.equal(requests.length, 1));
+  const [request] = requests;
+  assert.equal(request.timeRange, "week");
+  assert.equal(request.criteria.maxLeadAgeDays, 30);
+  assert.deepEqual(request.criteria.excludeKeywords, ["代运营", "刷单"]);
+  assert.deepEqual(request.criteria.intentKeywords, ["多少钱", "求链接"]);
+});
+
+test("corrupt filter preferences fall back to defaults and storage write failures never block the panel", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage({ [XHS_FILTER_PREFS_KEY]: { timeRange: "bogus", maxLeadAgeDays: "abc", excludeKeywords: 42 } });
+  const open = bindXiaohongshuLeadPanel({ storage, loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "" });
+  await open();
+  assert.equal(byId("time-range").value, "all");
+  assert.equal(byId("max-lead-age-days").value, "0");
+  assert.equal(byId("exclude-keywords").value, "");
+  assert.equal(byId("intent-keywords").value, DEFAULT_INTENT_KEYWORDS.join("，"), "unset intent words keep the default list");
+  storage.set = async () => { throw new Error("quota"); };
+  change("time-range", "day");
+  change("exclude-keywords", "广告号", "input");
+  assert.equal(byId("exclude-count").textContent, "已启用 1 个排除词");
+  assert.equal(byId("status").hasAttribute("data-error"), false);
+});
+
+test("quick-fill merges the default exclude words without duplicates and clear empties the list", async t => {
+  const { byId } = mount(t);
+  const storage = memoryStorage({ [XHS_FILTER_PREFS_KEY]: { version: 1, excludeKeywords: ["刷单", "自定义词"] } });
+  const open = bindXiaohongshuLeadPanel({ storage, loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "" });
+  await open();
+  assert.deepEqual(parseWords(byId("exclude-keywords").value), ["刷单", "自定义词"]);
+  assert.ok(DEFAULT_EXCLUDE_KEYWORDS.includes("刷单"), "fixture overlaps one default word");
+  byId("fill-default-excludes").click();
+  const merged = ["刷单", "自定义词", ...DEFAULT_EXCLUDE_KEYWORDS.filter(word => word !== "刷单")];
+  assert.deepEqual(parseWords(byId("exclude-keywords").value), merged);
+  assert.match(byId("exclude-count").textContent, new RegExp(`已填入 ${DEFAULT_EXCLUDE_KEYWORDS.length - 1} 个常用排除词，共 ${merged.length} 个`, "u"));
+  byId("fill-default-excludes").click();
+  assert.deepEqual(parseWords(byId("exclude-keywords").value), merged, "second fill adds nothing");
+  assert.match(byId("exclude-count").textContent, /已全部在列表中/u);
+  await t.waitFor(() => assert.deepEqual(storage.data[XHS_FILTER_PREFS_KEY].excludeKeywords, merged));
+  byId("clear-excludes").click();
+  assert.equal(byId("exclude-keywords").value, "");
+  assert.equal(byId("exclude-count").textContent, "已清空排除词。");
+  await t.waitFor(() => assert.deepEqual(storage.data[XHS_FILTER_PREFS_KEY].excludeKeywords, []));
+  assert.equal(storage.data[XHS_FILTER_PREFS_KEY].timeRange, "all");
+});
+
+test("reanalyze forwards the current exclude words and lead age to the model", async t => {
+  const { byId, change } = mount(t);
+  const calls = [];
+  const open = bindXiaohongshuLeadPanel({
+    loadReport: async () => report, loadGoal: async () => "目标", saveGoal: async () => "",
+    reanalyzeReport: async request => { calls.push(request); return aiReport; },
+  });
+  await open();
+  change("exclude-keywords", "同行，代运营", "input");
+  change("max-lead-age-days", "14");
+  byId("reanalyze").click();
+  await t.waitFor(() => assert.equal(calls.length, 1));
+  assert.deepEqual(calls[0].excludeKeywords, ["同行", "代运营"]);
+  assert.equal(calls[0].maxLeadAgeDays, 14);
+});
+
+test("saving Bot settings stores filter words and freshness, and a fresh browser inherits them", async t => {
+  const storage = memoryStorage();
+  const botKey = () => Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
+  {
+    const { byId, change } = mount(t);
+    const { open } = bindCrmPanel({ storage, getCrmGatewayStatus: async () => botGateway });
+    await open();
+    change("marketing-goal", "跨境卖家");
+    change("time-range", "half_year");
+    change("max-lead-age-days", "7");
+    change("intent-keywords", "求推荐，多少钱", "input");
+    change("exclude-keywords", "代运营\n招商加盟", "input");
+    assert.match(byId("bot-settings-status").textContent, /请保存后供 Bot 使用/u);
+    byId("save-bot-settings").click();
+    await t.waitFor(() => assert.match(byId("bot-settings-status").textContent, /已保存/u));
+    const saved = storage.data[botKey()];
+    assert.equal(saved.timeRange, "half_year");
+    assert.equal(saved.maxLeadAgeDays, 7);
+    assert.deepEqual(saved.intentKeywords, ["求推荐", "多少钱"]);
+    assert.deepEqual(saved.excludeKeywords, ["代运营", "招商加盟"]);
+  }
+  delete storage.data[XHS_FILTER_PREFS_KEY];
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({ storage, getCrmGatewayStatus: async () => botGateway });
+  await open();
+  assert.equal(byId("time-range").value, "half_year");
+  assert.equal(byId("max-lead-age-days").value, "7");
+  assert.deepEqual(parseWords(byId("intent-keywords").value), ["求推荐", "多少钱"]);
+  assert.deepEqual(parseWords(byId("exclude-keywords").value), ["代运营", "招商加盟"]);
+  assert.doesNotMatch(byId("bot-settings-status").textContent, /有改动/u, "inherited values are not a draft");
+});
+
+test("local filter preferences win over Bot settings, and an unset Bot intent list keeps the defaults", async t => {
+  const storage = memoryStorage();
+  {
+    const { byId, change } = mount(t);
+    const { open } = bindCrmPanel({ storage, getCrmGatewayStatus: async () => botGateway });
+    await open();
+    change("intent-keywords", "", "input");
+    change("exclude-keywords", "广告号", "input");
+    byId("save-bot-settings").click();
+    await t.waitFor(() => assert.match(byId("bot-settings-status").textContent, /已保存/u));
+  }
+  storage.data[XHS_FILTER_PREFS_KEY] = { version: 1, timeRange: "day", maxLeadAgeDays: 3, excludeKeywords: ["本地词"] };
+  {
+    const { byId } = mount(t);
+    const { open } = bindCrmPanel({ storage, getCrmGatewayStatus: async () => botGateway });
+    await open();
+    assert.equal(byId("time-range").value, "day");
+    assert.equal(byId("max-lead-age-days").value, "3");
+    assert.equal(byId("exclude-keywords").value, "本地词");
+  }
+  delete storage.data[XHS_FILTER_PREFS_KEY];
+  const { byId } = mount(t);
+  const { open } = bindCrmPanel({ storage, getCrmGatewayStatus: async () => botGateway });
+  await open();
+  assert.equal(byId("intent-keywords").value, DEFAULT_INTENT_KEYWORDS.join("，"));
+  assert.equal(byId("exclude-keywords").value, "广告号");
+});
+
+test("lead cards show lead time and IP, and the summary / criteria show exclusion and expiry counts", async t => {
+  const { byId } = mount(t);
+  const freshReport = {
+    ok: true, scannedNotes: 9, qualifiedNotes: 4, warnings: [], marketingGoal: "卖获客 SaaS", keywords: ["获客"],
+    timeRange: "week", maxLeadAgeDays: 30, excludeKeywords: ["代运营", "刷单"],
+    summary: { excludedByKeywords: 3, excludedExpired: 2 },
+    leads: [
+      { userId: "c1", nickname: "新评论", role: "commenter", tier: "high", intentScore: 70, leadTime: "3天前", ipLocation: "广东", intentKeywords: [] },
+      { userId: "a1", nickname: "作者甲", role: "author", tier: "medium", intentScore: 40, notePublishTime: "2025-11-02", intentKeywords: [] },
+      { userId: "c2", nickname: "旧格式", role: "commenter", tier: "watch", intentScore: 5, commentTime: "05-12 浙江", ipLocation: "浙江", intentKeywords: [] },
+      { userId: "c3", nickname: "无时间", role: "commenter", tier: "watch", intentScore: 1, intentKeywords: [] },
+    ],
+  };
+  const open = bindXiaohongshuLeadPanel({ loadReport: async () => freshReport, loadGoal: async () => "", saveGoal: async () => "" });
+  await open();
+  const rows = [...byId("lead-list").children];
+  assert.equal(rows[0].querySelector(".xhs-time-badge")?.textContent, "评论 3天前");
+  assert.equal(rows[0].querySelector(".xhs-time-badge")?.title, "评论时间");
+  assert.equal(rows[0].querySelector(".xhs-ip-badge")?.textContent, "IP 广东");
+  assert.match(rows[0].textContent, /新评论.*评论用户.*高意向 · 70 分.*评论 3天前.*IP 广东/u);
+  assert.equal(rows[1].querySelector(".xhs-time-badge")?.textContent, "发布 2025-11-02");
+  assert.equal(rows[1].querySelector(".xhs-time-badge")?.title, "笔记发布时间");
+  assert.equal(rows[2].querySelector(".xhs-time-badge")?.textContent, "评论 05-12 浙江");
+  assert.equal(rows[2].querySelector(".xhs-ip-badge"), null, "IP already shown inside the time text");
+  assert.equal(rows[3].querySelector(".xhs-time-badge"), null);
+  assert.match(byId("summary").textContent, /排除词过滤 3 · 超期过滤 2/u);
+  const criteria = byId("report-criteria").textContent;
+  assert.match(criteria, /发布时间筛选　一周内/u);
+  assert.match(criteria, /线索时效　最近 30 天 · 超期过滤 2/u);
+  assert.match(criteria, /排除词　代运营、刷单 · 排除词过滤 3/u);
+});
+
+test("reports without filters keep the summary and criteria free of filter lines", async t => {
+  const { byId } = mount(t);
+  const open = bindXiaohongshuLeadPanel({ loadReport: async () => ({ ...report, marketingGoal: "目标" }), loadGoal: async () => "", saveGoal: async () => "" });
+  await open();
+  assert.doesNotMatch(byId("summary").textContent, /排除词过滤|超期过滤/u);
+  assert.doesNotMatch(byId("report-criteria").textContent, /发布时间筛选|线索时效|排除词　/u);
+  assert.equal(byId("lead-list").querySelector(".xhs-time-badge"), null);
+});
+
+test("filter controls are disabled while a collection runs", async t => {
+  const { byId } = mount(t);
+  let release;
+  const open = bindXiaohongshuLeadPanel({
+    getTargetTab: async () => tab, loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "",
+    discoverLeads: () => new Promise(resolve => { release = resolve; }),
+  });
+  await open();
+  const ids = ["time-range", "max-lead-age-days", "exclude-keywords", "intent-keywords", "fill-default-excludes", "clear-excludes"];
+  for (const id of ids) assert.equal(byId(id).disabled, false, id);
+  byId("collect").click();
+  await t.waitFor(() => assert.ok(release));
+  for (const id of ids) assert.equal(byId(id).disabled, true, id);
+  release(report);
+  await t.waitFor(() => assert.equal(byId("time-range").disabled, false));
 });

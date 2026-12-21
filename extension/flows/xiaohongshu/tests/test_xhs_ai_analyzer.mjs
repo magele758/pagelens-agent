@@ -3973,6 +3973,144 @@ test("analyzeXhsLeadsWithModel with Bot completion classifies HTTP 400 content_f
   }
 });
 
+test("screening injects exclusion/freshness guidance and hard-skips notes matching exclusion words", async () => {
+  const notes = [
+    { noteId: "ok1", title: "防晒怎么选", authorName: "作者A", likes: 300, publishTime: "3天前" },
+    { noteId: "bad1", title: "代运营招商，私信", authorName: "作者B", likes: 9000 },
+    { noteId: "bad2", title: "好物分享", authorName: "刷单工作室", likes: 50 },
+    { noteId: "ok2", title: "通勤防晒", authorName: "作者C", likes: 120, hashtags: ["防晒"] },
+  ];
+  let seen;
+  const screened = await screenXhsFeedNotes({
+    notes,
+    marketingGoal: "找防晒买家",
+    keywords: ["防晒"],
+    excludeKeywords: "代运营，刷单\n代运营",
+    maxLeadAgeDays: 7,
+    maxSelect: 4,
+    complete: async args => {
+      seen = args;
+      return json({ decisions: [{ noteId: "ok1", shouldOpen: true, relevanceScore: 90, category: "需求", reason: "相关" }] });
+    },
+  });
+  const packed = untrustedPayload(seen.messages);
+  assert.deepEqual(packed.payload.cards.map(card => card.noteId), ["ok1", "ok2"]);
+  assert.equal(packed.payload.cards[0].publishTime, "3天前");
+  assert.equal(Object.hasOwn(packed.payload.cards[1], "publishTime"), false);
+  assert.match(packed.user, /排除\/过滤词（用户设置的硬约束）：代运营、刷单/);
+  assert.match(packed.user, /最近 7 天/);
+  assert.match(packed.system, /命中排除词的卡片必须 shouldOpen=false/);
+  // Exclusion words sit outside the untrusted block.
+  assert.ok(packed.user.indexOf("排除/过滤词") < packed.openAt);
+  assert.deepEqual(screened.selectedNotes.map(note => note.noteId), ["ok1", "ok2"]);
+  assert.deepEqual(screened.skippedNotes.map(note => note.noteId), ["bad1", "bad2"]);
+  assert.equal(screened.skippedNotes[0].aiScreening.category, "排除词");
+  assert.match(screened.skippedNotes[1].aiScreening.reason, /刷单/);
+  assert.equal(screened.decisions.get("bad1").shouldOpen, false);
+
+  // Without filters the prompt is unchanged.
+  let plain;
+  await screenXhsFeedNotes({
+    notes: notes.slice(0, 1),
+    complete: async args => {
+      plain = untrustedPayload(args.messages);
+      return json({ decisions: [] });
+    },
+  });
+  assert.equal(/排除\/过滤词|线索时效/.test(plain.user + plain.system), false);
+
+  // All excluded: no model call, everything skipped.
+  let calls = 0;
+  const allExcluded = await screenXhsFeedNotes({
+    notes: notes.slice(1, 3),
+    excludeKeywords: ["代运营", "刷单"],
+    complete: async () => { calls += 1; return json({ decisions: [] }); },
+  });
+  assert.equal(calls, 0);
+  assert.equal(allExcluded.status, "skipped");
+  assert.deepEqual(allExcluded.selectedNotes, []);
+  assert.equal(allExcluded.skippedNotes.length, 2);
+
+  // Rule fallback (no model) still never selects excluded notes.
+  const fallback = await screenXhsFeedNotes({ notes, excludeKeywords: ["代运营", "刷单"], settings: {} });
+  assert.deepEqual(fallback.selectedNotes.map(note => note.noteId), ["ok1", "ok2"]);
+  assert.deepEqual(fallback.skippedNotes.map(note => note.noteId), ["bad1", "bad2"]);
+});
+
+test("lead analysis carries freshness fields, exclusion guidance and enforces exclusions after the model", async () => {
+  const notesWithDetails = [{
+    noteId: "n1", title: "防晒推荐", content: "通勤防晒怎么选", authorName: "作者", publishTime: "5天前",
+  }];
+  const leads = [
+    { userId: "u1", nickname: "小王", role: "commenter", sourceNoteId: "n1", commentExcerpt: "多少钱", commentTime: "1天前", leadTime: "1天前", notePublishTime: "5天前", intentScore: 50, tier: "medium" },
+    { userId: "u2", nickname: "招商代理号", role: "commenter", sourceNoteId: "n1", commentExcerpt: "看主页", intentScore: 60, tier: "high" },
+    { userId: "u3", nickname: "作者", role: "author", sourceNoteId: "n1", commentExcerpt: "通勤防晒怎么选", notePublishTime: "5天前", leadTime: "5天前", intentScore: 30, tier: "watch" },
+  ];
+  let seen;
+  const result = await analyzeXhsLeadsWithModel({
+    notesWithDetails,
+    leads,
+    marketingGoal: "找防晒买家",
+    keywords: ["防晒"],
+    excludeKeywords: ["招商"],
+    maxLeadAgeDays: 30,
+    complete: async args => {
+      seen = args;
+      return json({
+        noteInsights: [{ noteId: "n1", relevanceScore: 80, category: "需求", summary: "询价", worthReading: true }],
+        leads: ["u1", "u2", "u3"].map(leadKey => ({
+          leadKey, qualified: true, fitScore: 80, tier: "high", buyerStage: "比较", painPoint: "", matchReason: "相关", suggestedAngle: SAFE_ANGLE,
+        })),
+        marketInsight: { overview: "", topPainPoints: [], recommendedKeywords: [] },
+      });
+    },
+  });
+  const packed = untrustedPayload(seen.messages);
+  assert.equal(packed.payload.notes[0].publishTime, "5天前");
+  const byKey = Object.fromEntries(packed.payload.leads.map(lead => [lead.leadKey, lead]));
+  assert.equal(byKey.u1.commentTime, "1天前");
+  assert.equal(byKey.u1.leadTime, "1天前");
+  assert.equal(byKey.u1.notePublishTime, "5天前");
+  assert.equal(Object.hasOwn(byKey.u2, "commentTime"), false);
+  assert.equal(byKey.u3.notePublishTime, "5天前");
+  assert.match(packed.user, /排除\/过滤词（用户设置的硬约束）：招商/);
+  assert.match(packed.user, /最近 30 天内/);
+  assert.match(packed.user, /老笔记下的新评论仍然有效/);
+  assert.match(packed.system, /命中排除词的候选必须 qualified=false、tier=irrelevant/);
+  const u2 = result.leads.find(lead => lead.userId === "u2");
+  assert.equal(u2.tier, "irrelevant");
+  assert.equal(u2.aiQualified, false);
+  assert.equal(u2.excludedByKeyword, true);
+  assert.deepEqual(u2.excludeHits, ["招商"]);
+  assert.equal(result.leads.find(lead => lead.userId === "u1").tier, "high");
+  assert.equal(result.leads.at(-1).userId, "u2");
+  assert.equal(result.analysisStatus.filteredIrrelevant, 1);
+
+  // Model unavailable: exclusions are still enforced on rule tiers.
+  const offline = await analyzeXhsLeadsWithModel({ leads, excludeKeywords: "招商", settings: {} });
+  assert.equal(offline.analysisStatus.status, "model-unavailable");
+  assert.equal(offline.leads.find(lead => lead.userId === "u2").tier, "irrelevant");
+  assert.equal(offline.leads.find(lead => lead.userId === "u1").tier, "medium");
+
+  // Re-running without exclusions restores the rule tier and drops stale flags.
+  const rerun = await analyzeXhsLeadsWithModel({ leads: offline.leads, settings: {} });
+  const restored = rerun.leads.find(lead => lead.userId === "u2");
+  assert.equal(restored.tier, "high");
+  assert.equal(restored.excludedByKeyword, undefined);
+  assert.equal(restored.excludeHits, undefined);
+
+  // No filters: prompt carries neither guidance block.
+  let plain;
+  await analyzeXhsLeadsWithModel({
+    leads: leads.slice(0, 1),
+    complete: async args => {
+      plain = untrustedPayload(args.messages);
+      return json({ leads: [{ leadKey: "u1", qualified: true, fitScore: 50, tier: "medium" }] });
+    },
+  });
+  assert.equal(/排除\/过滤词|线索时效/.test(plain.user + plain.system), false);
+});
+
 const failures = [];
 for (const [name, fn] of tests) {
   try {

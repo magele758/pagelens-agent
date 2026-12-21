@@ -175,6 +175,7 @@ await test("normalizes request overrides and excludes outreach parameters", () =
     autoUploadCrm: true,
     crmBaseUrl: "https://crm.example.test/team",
     sort: "hot",
+    timeRange: "all",
     dedup: true,
     excludeNoteIds: [],
     pacing: "relaxed",
@@ -210,6 +211,75 @@ await test("uses defaults for invalid choices and preserves omitted preferences"
   assert.equal(result.useModel, true);
   assert.equal(result.tabId, undefined);
   assert.deepEqual(normalizeXhsCollectJob({ categoryTags: [] }).categoryTags, []);
+  assert.equal(result.timeRange, "all");
+  assert.equal(result.criteria.maxLeadAgeDays, undefined);
+  assert.equal(result.criteria.excludeKeywords, undefined);
+});
+
+await test("normalizes freshness and exclusion-word aliases for inbox jobs", () => {
+  const camel = normalizeXhsCollectJob({
+    timeRange: "一周内",
+    criteria: { maxLeadAgeDays: "30", excludeKeywords: "代运营，刷单\n代运营" },
+  });
+  assert.equal(camel.timeRange, "week");
+  assert.equal(camel.criteria.maxLeadAgeDays, 30);
+  assert.deepEqual(camel.criteria.excludeKeywords, ["代运营", "刷单"]);
+
+  const snake = normalizeXhsCollectJob({
+    request: { time_range: "half_year", max_lead_age_days: 99999, exclude_keywords: ["招商加盟", 7, ""] },
+  });
+  assert.equal(snake.timeRange, "half_year");
+  assert.equal(snake.criteria.maxLeadAgeDays, 3650);
+  assert.deepEqual(snake.criteria.excludeKeywords, ["招商加盟"]);
+
+  for (const [key, ageKey] of [
+    ["filterKeywords", "leadAgeDays"],
+    ["filter_keywords", "lead_age_days"],
+    ["negativeKeywords", "leadAgeDays"],
+    ["negative_keywords", "lead_age_days"],
+  ]) {
+    const job = normalizeXhsCollectJob({ [key]: ["互粉"], [ageKey]: -5, time_range: "1d" });
+    assert.deepEqual(job.criteria.excludeKeywords, ["互粉"], key);
+    assert.equal(job.criteria.maxLeadAgeDays, 0, ageKey);
+    assert.equal(job.timeRange, "day");
+  }
+
+  const explicitEmpty = normalizeXhsCollectJob({ excludeKeywords: [], maxLeadAgeDays: 0, timeRange: "bogus" });
+  assert.deepEqual(explicitEmpty.criteria.excludeKeywords, []);
+  assert.equal(explicitEmpty.criteria.maxLeadAgeDays, 0);
+  assert.equal(explicitEmpty.timeRange, "all");
+  const capped = normalizeXhsCollectJob({ excludeKeywords: Array.from({ length: 80 }, (_, i) => `词${i}${"x".repeat(60)}`) });
+  assert.equal(capped.criteria.excludeKeywords.length, 50);
+  assert.ok(capped.criteria.excludeKeywords.every(word => word.length <= 40));
+});
+
+await test("passes timeRange, maxLeadAgeDays and excludeKeywords through to discovery", async () => {
+  const seen = [];
+  const receipt = await runXhsCollectAutomation({
+    keywords: ["防晒"],
+    marketingGoal: "通勤用户",
+    useModel: false,
+    time_range: "一天内",
+    criteria: { max_lead_age_days: 7, negative_keywords: "刷单, 互赞" },
+  }, {
+    storage: new Map(),
+    loadSettings: async () => ({}),
+    loadCrmPrefs: async () => null,
+    getTab: async () => undefined,
+    async discoverLeads(options) {
+      seen.push(options);
+      return {
+        ok: true, keywords: options.keywords, scannedNotes: 3, qualifiedNotes: 1, leads: [], warnings: [],
+        summary: { excludedByKeywords: 2, excludedExpired: 1 },
+      };
+    },
+  });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].timeRange, "day");
+  assert.equal(seen[0].criteria.maxLeadAgeDays, 7);
+  assert.deepEqual(seen[0].criteria.excludeKeywords, ["刷单", "互赞"]);
+  assert.equal(receipt.summary.excludedByKeywords, 2);
+  assert.equal(receipt.summary.excludedExpired, 1);
 });
 
 await test("forwards collection and CRM options and returns a compact receipt", async () => {
@@ -1085,6 +1155,7 @@ await test("accepts snake_case, Chinese sort aliases, intentKeywords, and closeC
     autoUploadCrm: true,
     crmBaseUrl: "",
     sort: "latest",
+    timeRange: "all",
     dedup: false,
     excludeNoteIds: ["noteA", "noteB"],
     pacing: "standard",

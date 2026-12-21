@@ -140,7 +140,15 @@ test("panel applies the collection limit and selectors and shows the signed rule
   await t.waitFor(() => assert.match(byId("status").textContent, /远程规则 v1\.4\.2 · 采集完成/u));
   assert.equal(discoveries.length, 1);
   assert.deepEqual(discoveries[0].criteria, {
-    minLikes: 60, minComments: 4, maxNotes: 3, maxScrollRounds: 3, maxComments: 40, includeAuthors: true, intentKeywords: ["想了解"],
+    minLikes: 60,
+    minComments: 4,
+    maxNotes: 3,
+    maxScrollRounds: 3,
+    maxComments: 40,
+    includeAuthors: true,
+    intentKeywords: ["想了解"],
+    excludeKeywords: [],
+    maxLeadAgeDays: 0,
   });
   assert.deepEqual(discoveries[0].selectors, { searchInput: "#search-input", noteCard: "section.note-item" });
   assert.equal(byId("max-notes").valueAsNumber, 3);
