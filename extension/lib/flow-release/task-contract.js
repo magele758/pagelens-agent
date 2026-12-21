@@ -35,6 +35,8 @@ export const FLOW_RELEASE_MESSAGES = Object.freeze({
   REMOVE_DEVICE: "pl.flowTasks.removeDevice",
   RECONNECT_DEVICE: "pl.flowTasks.reconnectDevice",
   DEVICE_REVOKED: "pl.flowTasks.deviceRevoked",
+  // 侧边栏打开/可见时请求 SW 在直连轮询退化（退避/待授权/过期）时自动重连；SW 侧强制 429/撤销/停用/冷却守卫。
+  WAKE_IF_DEGRADED: "pl.flowTasks.wakeIfDegraded",
 });
 
 export const RELAY_ROUTES = Object.freeze({
@@ -57,7 +59,8 @@ export const FLOW_TASK_DEFAULTS = Object.freeze({
   minPollMs: 2_000,
   maxPollMs: 600_000,
   taskHeartbeatMs: 25_000,
-  authBackoffMs: 300_000,
+  // 登录/授权失效后的被动重试间隔：30s 内自愈，不再静默卡 5 分钟（429 仍严格遵守 Retry-After）。
+  authBackoffMs: 30_000,
   jitterRatio: 0.15,
   maxResultBytes: 256 * 1024,
   maxErrorCodeLen: 64,

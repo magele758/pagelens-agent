@@ -482,6 +482,11 @@ const POLLER_RECONNECT_LOGIN = "仍未登录公司网关。请先点「打开管
 const POLLER_RECONNECT_PERMISSION = "未授予访问公司网关的 Chrome 域权限，请在弹窗中允许后再点「立即重连」。";
 const POLLER_RECONNECT_STILL_DOWN = "已重置退避并重试，任务接口暂时仍无法连接；将继续自动重试，也可检查网络与网关状态后再点「立即重连」。";
 const POLLER_RECONNECT_OK = "已重新连接任务通道，可继续接收 Bot 任务。";
+// 侧栏打开/回到前台时被动唤醒：后台 SW 同样会再做 revoked / disabled / 冷却 / 429 校验。
+const WAKE_IF_DEGRADED_MESSAGE = FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED || "pl.flowTasks.wakeIfDegraded";
+const AUTO_WAKE_STATES = new Set(["auth_required", "backoff", "permission_required"]);
+const AUTO_WAKE_STALE_POLL_MS = 35_000;
+const AUTO_WAKE_THROTTLE_MS = 5_000;
 
 function degradedPollerState(current, poller) {
   if (!current?.enabled || current?.taskPollingEnabled !== true) return "";
@@ -653,6 +658,8 @@ export function bindFlowReleasePanel(root, {
   let quickConnectViaRelay = false;
   let quickConnectPendingBaseline = 0;
   let pollerWakeInFlight = null;
+  let autoWakeInFlight = null;
+  let lastAutoWakeAt = 0;
 
   function activeRevokedState(current) {
     return asRevokedState(current?.revokedState) || asRevokedState(storedRevokedState);
@@ -2014,6 +2021,54 @@ export function bindFlowReleasePanel(root, {
     return run;
   }
 
+  /** 是否应在侧栏打开/回到前台时被动唤醒轮询；绝不触碰 revoked / 断开 / 关闭轮询的设备。 */
+  function shouldAutoWakePoller(now) {
+    if (destroyed || !pollerChecked) return false;
+    if (lastConfig?.enabled !== true || lastConfig?.taskPollingEnabled === false) return false;
+    if (isDeviceRevoked(lastConfig, lastPollerStatus)) return false;
+    const poller = lastPollerStatus;
+    if (!poller || typeof poller !== "object" || poller.panelSynthesized === true) return false;
+    const state = String(poller.state || "");
+    if (state === "relay_connected" || state === "revoked" || state === "disabled") return false;
+    const nextPollAt = Number(poller.nextPollAt) || 0;
+    if (state === "backoff" && pollErrorText(poller.lastError).trim() === "rate_limited" && nextPollAt > now) {
+      return false; // 尊重 429 Retry-After
+    }
+    if (AUTO_WAKE_STATES.has(state)) return true;
+    if (state !== "idle") return false;
+    const lastPollAt = Number(poller.lastPollAt) || 0;
+    return (lastPollAt > 0 && now - lastPollAt >= AUTO_WAKE_STALE_POLL_MS) || (nextPollAt > 0 && now >= nextPollAt);
+  }
+
+  /**
+   * 侧栏打开或重新可见时，若直连轮询退化（退避/未登录/缺权限）或已过期未轮询，
+   * 请求后台按需唤醒一次并刷新状态，无需用户点击「立即重连」。从不抛错。
+   */
+  function maybeWakeDegradedPoller(reason) {
+    if (autoWakeInFlight) return autoWakeInFlight;
+    if (busy || quickConnectInFlight || pollerWakeInFlight) return null;
+    const now = getNow();
+    if (lastAutoWakeAt && now - lastAutoWakeAt < AUTO_WAKE_THROTTLE_MS) return null;
+    if (!shouldAutoWakePoller(now)) return null;
+    lastAutoWakeAt = now;
+    const run = (async () => {
+      try {
+        const reply = await sendFlowTask(WAKE_IF_DEGRADED_MESSAGE, { reason: String(reason || "sidepanel") });
+        if (destroyed || !reply || typeof reply !== "object" || reply.ok !== true) return;
+        const result = Object.hasOwn(reply, "result") ? reply.result : reply.value;
+        if (result && typeof result === "object" && (result.skipped === true || result.ok === false)) return;
+        // 显式操作进行中时由该操作负责刷新，避免覆盖其进度文案。
+        if (!busy && !quickConnectInFlight) await refreshPoller();
+      } catch {
+        /* 被动唤醒失败不打扰用户；轮询按原计划重试，用户仍可手动「立即重连」 */
+      } finally {
+        if (autoWakeInFlight === run) autoWakeInFlight = null;
+      }
+    })();
+    autoWakeInFlight = run;
+    return run;
+  }
+
   function presentQuickConnectAlert(message) {
     quickConnectAwaitingConfirmation = false;
     quickConnectViaRelay = false;
@@ -2807,12 +2862,21 @@ export function bindFlowReleasePanel(root, {
       disconnectButton.disabled = false;
     }
   });
-  void showStatus().catch(() => setStatus("暂时无法读取远程工作流状态。", "alert"));
+  const handleVisibilityChange = () => {
+    if (destroyed || doc?.visibilityState !== "visible") return;
+    void maybeWakeDegradedPoller("sidepanel_visible");
+  };
+  doc?.addEventListener("visibilitychange", handleVisibilityChange);
+
+  void showStatus()
+    .then(() => { void maybeWakeDegradedPoller("sidepanel_open"); })
+    .catch(() => setStatus("暂时无法读取远程工作流状态。", "alert"));
 
   return {
     refreshRelayStatus,
     destroy() {
       destroyed = true;
+      doc?.removeEventListener("visibilitychange", handleVisibilityChange);
       clearPairCodeTimer();
       clearBatchTicketTimer();
       baseInput?.removeEventListener("input", handleBaseInput);

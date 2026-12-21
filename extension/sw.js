@@ -63,12 +63,40 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 const relayClient = installRelayClient({ flowTasks });
 flowTasks.attachRelayClient(relayClient);
 // 网络恢复 / 外部授予 host 权限时立即重连直连轮询，而不是等退避或闹钟到期。
-function wakeFlowTasks() {
-  Promise.resolve(flowTasks.kick?.({ resetBackoff: true })).catch(() => {});
+// 经 wakeIfDegraded(force) 走：跳过被动冷却，但绝不绕过 429 Retry-After、撤销、停用与 Relay 聚合。
+function wakeFlowTasks(reason) {
+  Promise.resolve(flowTasks.wakeIfDegraded?.({ reason, force: true })).catch(() => {});
 }
-self.addEventListener("online", () => wakeFlowTasks());
+self.addEventListener("online", () => wakeFlowTasks("online"));
 chrome.permissions?.onAdded?.addListener((added) => {
-  if (added?.origins?.length) wakeFlowTasks();
+  if (added?.origins?.length) wakeFlowTasks("permissions_added");
+});
+// 零新增权限的被动唤醒：用户回到网关页面或浏览器窗口时，若直连轮询处于退化状态则自动重连。
+// 只传 origin，由 poller 过滤非网关来源并施加 5s 冷却，防止标签页事件风暴。
+function httpOriginOf(url) {
+  if (typeof url !== "string" || !/^https?:\/\//i.test(url)) return "";
+  try {
+    return new URL(url).origin;
+  } catch {
+    return "";
+  }
+}
+function passiveWakeFlowTasks(reason, origin) {
+  Promise.resolve(flowTasks.wakeIfDegraded?.(origin ? { reason, origin } : { reason })).catch(() => {});
+}
+chrome.webNavigation?.onCompleted?.addListener((details) => {
+  if (details?.frameId !== 0) return;
+  const origin = httpOriginOf(details?.url);
+  if (origin) passiveWakeFlowTasks("gateway_nav", origin);
+});
+chrome.tabs?.onUpdated?.addListener((_tabId, changeInfo, tab) => {
+  if (changeInfo?.status !== "complete") return;
+  const origin = httpOriginOf(tab?.url);
+  if (origin) passiveWakeFlowTasks("gateway_tab", origin);
+});
+chrome.windows?.onFocusChanged?.addListener((windowId) => {
+  if (windowId === (chrome.windows.WINDOW_ID_NONE ?? -1)) return;
+  passiveWakeFlowTasks("window_focus");
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== RELAY_KEEPALIVE_ALARM) return;
@@ -224,6 +252,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         sendResponse({ ok: true, value });
       })
+      .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
+    return true;
+  }
+  if (msg?.type === FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED) {
+    if (!isExtensionPanelSender(_sender)) return false;
+    Promise.resolve(flowTasks.wakeIfDegraded({ reason: msg.reason || "sidepanel_open", force: msg.force === true }))
+      .then(result => sendResponse({ ok: true, result }))
       .catch(error => sendResponse({ ok: false, error: error?.message || String(error) }));
     return true;
   }

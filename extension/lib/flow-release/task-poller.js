@@ -58,8 +58,13 @@ const ALARM_FLOOR_MINUTES = 0.5;
 const TASK_WATCHDOG_ALARM_MINUTES = 1;
 const CONFLICT_REPOLL_MS = 5_000;
 const RATE_LIMIT_FLOOR_MS = 60_000;
-// 瞬断/服务端重启应在 3–8s 内恢复；持续失败再逐步放缓到 2 分钟封顶。
-const BACKOFF_STEPS_MS = Object.freeze([3_000, 8_000, 20_000, 60_000, 120_000]);
+// 瞬断/服务端重启应在 3–8s 内恢复；持续失败最多放缓到 30s，远小于服务端 210s 在线窗口，避免被判离线。
+const BACKOFF_STEPS_MS = Object.freeze([3_000, 8_000, 15_000, 30_000]);
+// 事件驱动唤醒（导航/聚焦/侧边栏）的被动冷却，防止标签页事件风暴放大成轮询风暴。
+const WAKE_PASSIVE_COOLDOWN_MS = 5_000;
+// 空闲状态下超过该时长未成功轮询视为过期（如笔记本睡眠/锁屏后计时器与闹钟被挂起）。
+const WAKE_STALE_POLL_MS = 35_000;
+const WAKE_KICK_STATES = new Set(["backoff", "auth_required", "permission_required"]);
 const REPORT_RETRY_DELAYS_MS = Object.freeze([0, 2_000, 5_000]);
 const utf8 = new TextEncoder();
 const DEVICE_STATE_KEYS = [
@@ -469,6 +474,8 @@ export function createFlowTaskPoller(deps = {}) {
   let generation = 0;
   let revokedState = null;
   let revocationUpdate = null;
+  let lastWakeAt = null;
+  let wakeInFlight = null;
   const activeControllers = new Set();
 
   const localExecutors = new Map();
@@ -2202,6 +2209,88 @@ export function createFlowTaskPoller(deps = {}) {
     return poll();
   }
 
+  function originOf(url) {
+    try {
+      const parsed = new URL(String(url || ""));
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? parsed.origin : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function directPollInFlight() {
+    return Boolean(inPoll || busy || activePollPromise);
+  }
+
+  /**
+   * 事件驱动的“退化才唤醒”：仅在直连轮询处于退避/待授权/过期空闲时 kick({resetBackoff})。
+   * 绝不绕过 429 Retry-After、撤销、停用、Relay 聚合与进行中的轮询；被动来源受 5s 冷却约束。
+   * 返回后 kick 异步进行（不等待轮询或任务执行完成）；`wait: true` 仅供测试等待 kick 结果。
+   */
+  async function wakeIfDegraded({ reason, origin, force, wait } = {}) {
+    const wakeReason = String(reason || "wake").slice(0, 64);
+    const skip = (code, extra = {}) => ({ ok: true, skipped: true, reason: code, wakeReason, ...extra });
+    if (directPollInFlight()) return skip("in_flight");
+    if (wakeInFlight) return skip("wake_in_flight");
+    if (isRelayAggregating()) return skip("relay_connected");
+    if (force !== true && lastWakeAt != null && now() - lastWakeAt < WAKE_PASSIVE_COOLDOWN_MS) {
+      return skip("cooldown", { retryInMs: WAKE_PASSIVE_COOLDOWN_MS - (now() - lastWakeAt) });
+    }
+    let release;
+    const claim = new Promise(resolve => { release = resolve; });
+    wakeInFlight = claim;
+    const done = (result) => {
+      if (wakeInFlight === claim) wakeInFlight = null;
+      release();
+      return result;
+    };
+    try {
+      const epoch = generation;
+      if (await getRevokedStatus()) return done(skip("revoked"));
+      const status = await getStatus();
+      const state = String(status?.state || "idle");
+      if (state === "revoked") return done(skip("revoked"));
+      if (state === "disabled") return done(skip("disabled"));
+      const config = await loadConfig();
+      if (config.state === "revoked") return done(skip("revoked"));
+      if (!config.enabled) return done(skip("disabled"));
+      if (config.taskPollingEnabled !== true) return done(skip("polling_disabled"));
+      if (origin != null && origin !== "") {
+        const gatewayOrigin = originOf(config.baseUrl);
+        const eventOrigin = originOf(origin);
+        if (!gatewayOrigin || !eventOrigin || gatewayOrigin !== eventOrigin) return done(skip("origin_mismatch"));
+      }
+      if (state === "relay_connected" && await isRelayEnabledForWake()) return done(skip("relay_connected"));
+      if (directPollInFlight()) return done(skip("in_flight"));
+      if (isRelayAggregating()) return done(skip("relay_connected"));
+      if (epoch !== generation) return done(skip("stale_device"));
+      const at = now();
+      const nextPollAt = Number(status?.nextPollAt) || 0;
+      const lastPollAt = Number(status?.lastPollAt) || 0;
+      if (state === "backoff" && status?.lastError === "rate_limited" && nextPollAt > at) {
+        return done(skip("rate_limited", { nextPollAt }));
+      }
+      const overdue = nextPollAt > 0 && at >= nextPollAt;
+      const stale = lastPollAt > 0 && at - lastPollAt >= WAKE_STALE_POLL_MS;
+      let trigger = "";
+      if (WAKE_KICK_STATES.has(state)) trigger = state;
+      else if (overdue) trigger = `${state}_overdue`;
+      else if (stale) trigger = `${state}_stale`;
+      if (!trigger) return done(skip("healthy"));
+      lastWakeAt = at;
+      const kicked = Promise.resolve()
+        .then(() => kick({ resetBackoff: true }))
+        .catch(error => ({ ok: false, code: "wake_failed", error: error?.message || String(error) }));
+      // 在 kick 认领轮询周期前保持唤醒锁，避免同一事件批次重复 kick。
+      kicked.finally(() => { if (wakeInFlight === claim) wakeInFlight = null; release(); });
+      const result = { ok: true, skipped: false, woke: true, reason: wakeReason, trigger, previousState: state };
+      if (wait === true) result.kick = await kicked;
+      return result;
+    } catch (error) {
+      return done({ ok: false, skipped: true, reason: "wake_failed", wakeReason, error: error?.message || String(error) });
+    }
+  }
+
   async function onRelayStateChanged(state = {}) {
     if (state?.mode === "revoked" || state?.deviceRevoked === true) {
       resumeDirectAfterBusy = false;
@@ -2346,11 +2435,15 @@ export function createFlowTaskPoller(deps = {}) {
     if (msg?.type === "pl.flowTasks.configChanged") return onConfigChanged();
     if (msg?.type === FLOW_RELEASE_MESSAGES.REMOVE_DEVICE) return removeDevice(msg);
     if (msg?.type === FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE) return reconnectDevice(msg);
+    if (msg?.type === FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED) {
+      return wakeIfDegraded({ reason: msg?.reason || "sidepanel_open", force: msg?.force === true });
+    }
     return { ok: false, error: "unsupported" };
   }
 
   const poller = {
     kick,
+    wakeIfDegraded,
     restoreAlarmOnWake,
     poll,
     pollNow,

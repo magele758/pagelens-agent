@@ -560,7 +560,7 @@ test("worker wake leaves active polling, timers and busy executors alone", async
   assert.equal(busy.calls.length, 0);
 });
 
-test("429 honors Retry-After with a 60s floor, and 401/403 back off for five minutes", async () => {
+test("429 honors Retry-After with a 60s floor, and 401/403 back off for thirty seconds", async () => {
   const limited = await createHarness({
     onFetch: () => jsonResponse({ nextPollAfterMs: 5_000 }, 429, { "Retry-After": "90" }),
   });
@@ -595,8 +595,10 @@ test("429 honors Retry-After with a 60s floor, and 401/403 back off for five min
     const result = await auth.poller.poll();
     assert.equal(result.code, "auth_required");
     assert.equal((await auth.poller.getStatus()).state, "auth_required");
-    assert.equal(auth.armed().length, 0);
-    assert.equal(auth.lastAlarm().info.delayInMinutes, FLOW_TASK_DEFAULTS.authBackoffMs / 60_000);
+    assert.equal(FLOW_TASK_DEFAULTS.authBackoffMs, 30_000, "auth/permission recovery never stalls for 5 minutes");
+    assert.equal(auth.armed().length, 1, "30s auth backoff rides a short timer");
+    assert.equal(auth.armed()[0].ms, FLOW_TASK_DEFAULTS.authBackoffMs);
+    assert.equal(auth.lastAlarm().info.delayInMinutes, 0.5, "alarm safety net is floored at 0.5min");
     assert.equal((await auth.poller.getStatus()).nextPollAt, auth.clock.now + FLOW_TASK_DEFAULTS.authBackoffMs);
   }
 });
@@ -633,12 +635,15 @@ test("5xx and network failures use exponential backoff and reset after a success
   });
   await seed(h);
   for (let i = 0; i < 6; i += 1) await h.poller.poll();
-  // Fast ladder: 3s / 8s / 20s ride a short timer (alarm floored at 0.5min as a safety net), then 1min, 2min cap.
-  assert.deepEqual(h.timers.map(item => item.ms), [3_000, 8_000, 20_000]);
-  assert.deepEqual(h.alarmLog.filter(item => item.op === "create").map(item => item.info.delayInMinutes), [0.5, 0.5, 0.5, 1, 2, 2]);
-  assert.equal(h.armed().length, 0);
+  // Fast ladder capped at 30s: every step rides a short timer (alarm floored at 0.5min as a safety net),
+  // well inside the server's 210s online window so a degraded browser is never judged offline.
+  assert.deepEqual(h.timers.map(item => item.ms), [3_000, 8_000, 15_000, 30_000, 30_000, 30_000]);
+  assert.deepEqual(h.alarmLog.filter(item => item.op === "create").map(item => item.info.delayInMinutes), [0.5, 0.5, 0.5, 0.5, 0.5, 0.5]);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].ms, 30_000);
   assert.equal((await h.poller.getStatus()).state, "backoff");
   await h.poller.poll();
+  assert.equal(h.armed().length, 0);
   assert.equal(h.lastAlarm().info.delayInMinutes, 1);
   await h.poller.poll();
   assert.equal(h.armed().length, 1);
@@ -4251,7 +4256,7 @@ test("reconnect: fast backoff ladder, manual/event retries reset it, and sw.js w
     const h = await createHarness({ onFetch: () => jsonResponse({}, 503) });
     await seed(h);
     for (let i = 0; i < 4; i += 1) await h.poller.poll();
-    assert.equal(h.lastAlarm().info.delayInMinutes, 1, "4th failure reaches the 60s step");
+    assert.equal(h.armed()[0].ms, 30_000, "4th failure reaches the 30s cap");
     await h.poller.pollNow();
     assert.equal(h.armed().length, 1);
     assert.equal(h.armed()[0].ms, 3_000, "manual retry restarts at 3s instead of escalating");
@@ -4271,10 +4276,10 @@ test("reconnect: fast backoff ladder, manual/event retries reset it, and sw.js w
     });
     await seed(h);
     for (let i = 0; i < 3; i += 1) await h.poller.poll();
-    assert.equal(h.armed()[0].ms, 20_000);
+    assert.equal(h.armed()[0].ms, 15_000);
     await h.poller.kick();
-    assert.equal(h.armed().length, 0, "plain kick keeps escalating to the alarm-only 60s step");
-    assert.equal(h.lastAlarm().info.delayInMinutes, 1);
+    assert.equal(h.armed()[0].ms, 30_000, "plain kick keeps escalating to the 30s cap");
+    assert.equal(h.lastAlarm().info.delayInMinutes, 0.5);
     online = true;
     const pollsBefore = h.polls().length;
     const result = await h.poller.kick({ resetBackoff: true });
@@ -4300,10 +4305,326 @@ test("reconnect: fast backoff ladder, manual/event retries reset it, and sw.js w
     assert.equal((await h.poller.getStatus()).state, "idle");
   });
 
-  await t.test("sw.js registers online and permissions.onAdded wakeups", () => {
+  await t.test("sw.js routes online and permissions.onAdded through the guarded wakeIfDegraded", () => {
     const source = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
-    assert.match(source, /flowTasks\.kick\?\.\(\{ resetBackoff: true \}\)/);
-    assert.match(source, /self\.addEventListener\("online", \(\) => wakeFlowTasks\(\)\)/);
-    assert.match(source, /chrome\.permissions\?\.onAdded\?\.addListener\(\(added\) => \{\s*if \(added\?\.origins\?\.length\) wakeFlowTasks\(\);/);
+    assert.match(source, /flowTasks\.wakeIfDegraded\?\.\(\{ reason, force: true \}\)/);
+    assert.doesNotMatch(source, /flowTasks\.kick\?\.\(\{ resetBackoff: true \}\)/, "online must not bypass 429/revoked via a raw kick");
+    assert.match(source, /self\.addEventListener\("online", \(\) => wakeFlowTasks\("online"\)\)/);
+    assert.match(source, /chrome\.permissions\?\.onAdded\?\.addListener\(\(added\) => \{\s*if \(added\?\.origins\?\.length\) wakeFlowTasks\("permissions_added"\);/);
+  });
+});
+
+test("auto-reconnect: wakeIfDegraded wakes degraded direct polling and strictly skips terminal, relay, 429, foreign-origin, cooldown and healthy cases", async (t) => {
+  // mode: "ok" (8s idle) | "ok60" (60s idle) | "offline" | "auth" | "429"
+  async function degradedHarness(initialMode = "offline", overrides = {}) {
+    const ctl = { mode: initialMode };
+    const h = await createHarness({
+      ...overrides,
+      onFetch: () => {
+        if (ctl.mode === "offline") throw new Error("offline");
+        if (ctl.mode === "auth") return jsonResponse({ error: "login" }, 401);
+        if (ctl.mode === "429") return jsonResponse({}, 429, { "Retry-After": "90" });
+        return jsonResponse({ nextPollAfterMs: ctl.mode === "ok60" ? 60_000 : 8_000 });
+      },
+    });
+    await seed(h);
+    return { h, ctl };
+  }
+
+  await t.test("contract: message type, 30s auth backoff and the poller surface", () => {
+    assert.equal(FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED, "pl.flowTasks.wakeIfDegraded");
+    assert.equal(FLOW_TASK_DEFAULTS.authBackoffMs, 30_000);
+    const installed = installFlowTaskPoller({
+      packagedDefaults: { enabled: false },
+      storage: createMemoryStorage(),
+      sessionStorage: createMemoryStorage(),
+      alarms: { async create() {}, async clear() {} },
+    });
+    assert.equal(typeof installed.wakeIfDegraded, "function");
+  });
+
+  await t.test("backoff (network) wakes with resetBackoff and reconnects to idle", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    for (let i = 0; i < 4; i += 1) await h.poller.poll();
+    assert.equal(h.armed()[0].ms, 30_000);
+    assert.equal((await h.poller.getStatus()).state, "backoff");
+    ctl.mode = "ok";
+    const pollsBefore = h.polls().length;
+    const result = await h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(result.ok, true);
+    assert.equal(result.skipped, false);
+    assert.equal(result.woke, true);
+    assert.equal(result.reason, "window_focus");
+    assert.equal(result.trigger, "backoff");
+    assert.equal(result.previousState, "backoff");
+    assert.deepEqual(result.kick, { ok: true, task: null });
+    assert.equal(h.polls().length, pollsBefore + 1);
+    assert.equal((await h.poller.getStatus()).state, "idle");
+    ctl.mode = "offline";
+    await h.poller.poll();
+    assert.equal(h.armed()[0].ms, 3_000, "the wake reset the failure ladder");
+  });
+
+  await t.test("fire-and-forget: reply returns before the poll finishes and polling follows", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    await h.poller.poll();
+    ctl.mode = "ok";
+    const result = await h.poller.wakeIfDegraded({ reason: "sidepanel_open" });
+    assert.equal(result.woke, true);
+    assert.equal(result.kick, undefined);
+    for (let i = 0; i < 20 && (await h.poller.getStatus()).state !== "idle"; i += 1) await flushTasks();
+    assert.equal((await h.poller.getStatus()).state, "idle");
+  });
+
+  await t.test("auth_required wakes immediately instead of waiting for the auth backoff", async () => {
+    const { h, ctl } = await degradedHarness("auth");
+    assert.equal((await h.poller.poll()).code, "auth_required");
+    ctl.mode = "ok";
+    const result = await h.poller.wakeIfDegraded({ reason: "gateway_nav", origin: GATEWAY, wait: true });
+    assert.equal(result.trigger, "auth_required");
+    assert.deepEqual(result.kick, { ok: true, task: null });
+    assert.equal((await h.poller.getStatus()).state, "idle");
+  });
+
+  await t.test("permission_required wakes once the host permission is granted", async () => {
+    let granted = false;
+    const { h } = await degradedHarness("ok", { permissions: { async contains() { return granted; } } });
+    assert.deepEqual(await h.poller.poll(), { ok: false, code: "permission_required" });
+    granted = true;
+    const result = await h.poller.wakeIfDegraded({ reason: "permissions_added", force: true, wait: true });
+    assert.equal(result.trigger, "permission_required");
+    assert.deepEqual(result.kick, { ok: true, task: null });
+    assert.equal((await h.poller.getStatus()).state, "idle");
+  });
+
+  await t.test("429 rate_limited backoff is never bypassed (even with force) until Retry-After elapses", async () => {
+    const { h, ctl } = await degradedHarness("429");
+    assert.equal((await h.poller.poll()).code, "rate_limited");
+    const status = await h.poller.getStatus();
+    assert.equal(status.nextPollAt, h.clock.now + 90_000);
+    ctl.mode = "ok";
+    const pollsBefore = h.polls().length;
+    for (const opts of [{ reason: "window_focus" }, { reason: "online", force: true }, { reason: "gateway_tab", origin: GATEWAY }]) {
+      const skipped = await h.poller.wakeIfDegraded(opts);
+      assert.equal(skipped.ok, true);
+      assert.equal(skipped.skipped, true);
+      assert.equal(skipped.reason, "rate_limited");
+      assert.equal(skipped.nextPollAt, status.nextPollAt);
+    }
+    h.clock.now += 89_999;
+    assert.equal((await h.poller.wakeIfDegraded({ reason: "window_focus" })).reason, "rate_limited");
+    assert.equal(h.polls().length, pollsBefore, "no poll while Retry-After is pending");
+    h.clock.now += 1;
+    const woke = await h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(woke.trigger, "backoff");
+    assert.equal(h.polls().length, pollsBefore + 1);
+    assert.equal((await h.poller.getStatus()).state, "idle");
+  });
+
+  await t.test("revoked device is never woken", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    await h.poller.poll();
+    await h.poller.onDeviceRevoked({ deviceId: SAVED.deviceId });
+    ctl.mode = "ok";
+    const pollsBefore = h.polls().length;
+    for (const opts of [{ reason: "window_focus" }, { reason: "online", force: true }]) {
+      const result = await h.poller.wakeIfDegraded(opts);
+      assert.equal(result.skipped, true);
+      assert.equal(result.reason, "revoked");
+    }
+    assert.equal(h.polls().length, pollsBefore);
+    assert.equal((await h.poller.getStatus()).state, "revoked");
+  });
+
+  await t.test("disabled / paused polling is never woken", async () => {
+    const stopped = await degradedHarness("offline");
+    await stopped.h.poller.poll();
+    await stopped.h.poller.stop();
+    const disabled = await stopped.h.poller.wakeIfDegraded({ reason: "online", force: true });
+    assert.equal(disabled.skipped, true);
+    assert.equal(disabled.reason, "disabled");
+
+    const off = await createHarness({ packagedDefaults: { ...PACKAGED, enabled: false, locked: false } });
+    await seed(off);
+    await off.local.set(FLOW_TASK_STORAGE_KEYS.status, { state: "backoff", deviceId: SAVED.deviceId, lastError: "network" });
+    const notEnabled = await off.poller.wakeIfDegraded({ reason: "window_focus" });
+    assert.equal(notEnabled.skipped, true);
+    assert.equal(notEnabled.reason, "disabled");
+    assert.equal(off.polls().length, 0);
+
+    const paused = await createHarness();
+    await seed(paused, { taskPollingEnabled: false });
+    await paused.local.set(FLOW_RELEASE_TASK_POLLING_KEY, false);
+    await paused.local.set(FLOW_TASK_STORAGE_KEYS.status, { state: "backoff", deviceId: SAVED.deviceId, lastError: "network" });
+    assert.equal((await paused.poller.readConfig()).taskPollingEnabled, false);
+    const pausedResult = await paused.poller.wakeIfDegraded({ reason: "window_focus", force: true });
+    assert.equal(pausedResult.skipped, true);
+    assert.equal(pausedResult.reason, "polling_disabled");
+    assert.equal(paused.polls().length, 0);
+  });
+
+  await t.test("relay aggregation and relay_connected (relay enabled) are never woken; stale relay_connected with relay disabled is", async () => {
+    const aggregating = await degradedHarness("offline");
+    await aggregating.h.poller.poll();
+    aggregating.h.poller.attachRelayClient({ isAggregating: () => true });
+    const agg = await aggregating.h.poller.wakeIfDegraded({ reason: "online", force: true });
+    assert.equal(agg.skipped, true);
+    assert.equal(agg.reason, "relay_connected");
+
+    const { h } = await degradedHarness("ok");
+    await h.local.set(FLOW_TASK_STORAGE_KEYS.status, {
+      state: "relay_connected",
+      deviceId: SAVED.deviceId,
+      nextPollAt: 0,
+      lastPollAt: h.clock.now - 60_000,
+    });
+    await h.local.set(RELAY_CONFIG_STORAGE_KEY, { enabled: true });
+    const relayOn = await h.poller.wakeIfDegraded({ reason: "window_focus" });
+    assert.equal(relayOn.skipped, true);
+    assert.equal(relayOn.reason, "relay_connected");
+    assert.equal(h.polls().length, 0);
+
+    await h.local.set(RELAY_CONFIG_STORAGE_KEY, { enabled: false });
+    const relayOff = await h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(relayOff.woke, true);
+    assert.equal(relayOff.trigger, "relay_connected_stale");
+    assert.equal(h.polls().length, 1);
+  });
+
+  await t.test("an in-flight poll or task is never interrupted", async () => {
+    let release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const ctl = { block: false };
+    const h = await createHarness({
+      onFetch: async () => {
+        if (ctl.block) await gate;
+        return jsonResponse({}, 503);
+      },
+    });
+    await seed(h);
+    await h.poller.poll();
+    ctl.block = true;
+    const inflight = h.poller.poll();
+    for (let i = 0; i < 20 && h.polls().length < 2; i += 1) await flushTasks();
+    assert.equal(h.polls().length, 2);
+    const result = await h.poller.wakeIfDegraded({ reason: "online", force: true });
+    assert.equal(result.skipped, true);
+    assert.equal(result.reason, "in_flight");
+    release();
+    await inflight;
+    assert.equal(h.polls().length, 2);
+  });
+
+  await t.test("origin filter: only gateway-origin navigations wake; invalid origins/base URLs are ignored safely", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    await h.poller.poll();
+    ctl.mode = "ok";
+    for (const origin of ["https://other.example", "http://gateway.example", "not a url", "chrome://extensions", "https://gateway.example.evil.com"]) {
+      const result = await h.poller.wakeIfDegraded({ reason: "gateway_nav", origin });
+      assert.equal(result.skipped, true, origin);
+      assert.equal(result.reason, "origin_mismatch", origin);
+    }
+    assert.equal(h.polls().length, 1);
+    const woke = await h.poller.wakeIfDegraded({ reason: "gateway_tab", origin: `${GATEWAY}/workbench?x=1`, wait: true });
+    assert.equal(woke.woke, true);
+    assert.equal(h.polls().length, 2);
+
+    const broken = await createHarness({ packagedDefaults: { ...PACKAGED, baseUrl: "::not-a-url::" } });
+    await seed(broken);
+    await broken.local.set(FLOW_TASK_STORAGE_KEYS.status, { state: "backoff", deviceId: SAVED.deviceId, lastError: "network" });
+    const brokenResult = await broken.poller.wakeIfDegraded({ reason: "gateway_nav", origin: GATEWAY, force: true });
+    assert.equal(brokenResult.ok, true, "an invalid gateway URL never throws");
+    assert.equal(brokenResult.skipped, true);
+    assert.ok(["disabled", "origin_mismatch"].includes(brokenResult.reason), brokenResult.reason);
+    assert.equal(broken.polls().length, 0);
+  });
+
+  await t.test("passive 5s cooldown absorbs event storms; force skips the cooldown only", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    await h.poller.poll();
+    const first = await h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(first.woke, true);
+    assert.equal((await h.poller.getStatus()).state, "backoff", "still offline after the wake");
+    const pollsAfterFirst = h.polls().length;
+    for (const reason of ["gateway_tab", "gateway_nav", "window_focus"]) {
+      const result = await h.poller.wakeIfDegraded({ reason, ...(reason === "window_focus" ? {} : { origin: GATEWAY }) });
+      assert.equal(result.skipped, true);
+      assert.equal(result.reason, "cooldown");
+      assert.ok(result.retryInMs > 0 && result.retryInMs <= 5_000);
+    }
+    assert.equal(h.polls().length, pollsAfterFirst);
+    const forced = await h.poller.wakeIfDegraded({ reason: "sidepanel_open", force: true, wait: true });
+    assert.equal(forced.woke, true);
+    assert.equal(h.polls().length, pollsAfterFirst + 1);
+    h.clock.now += 4_999;
+    assert.equal((await h.poller.wakeIfDegraded({ reason: "window_focus" })).reason, "cooldown");
+    h.clock.now += 1;
+    ctl.mode = "ok";
+    const after = await h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(after.woke, true);
+    assert.equal((await h.poller.getStatus()).state, "idle");
+  });
+
+  await t.test("concurrent wake events in the same tick only kick once", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    await h.poller.poll();
+    ctl.mode = "ok";
+    const pollsBefore = h.polls().length;
+    const [a, b, c] = await Promise.all([
+      h.poller.wakeIfDegraded({ reason: "window_focus", force: true, wait: true }),
+      h.poller.wakeIfDegraded({ reason: "gateway_tab", origin: GATEWAY, force: true }),
+      h.poller.wakeIfDegraded({ reason: "online", force: true }),
+    ]);
+    assert.equal(a.woke, true);
+    assert.equal(b.skipped, true);
+    assert.equal(c.skipped, true);
+    assert.ok(["wake_in_flight", "in_flight"].includes(b.reason));
+    assert.equal(h.polls().length, pollsBefore + 1);
+  });
+
+  await t.test("healthy idle is left alone; overdue or stale idle (sleep/lock) wakes", async () => {
+    const stale = await degradedHarness("ok60");
+    await stale.h.poller.poll();
+    assert.equal((await stale.h.poller.getStatus()).state, "idle");
+    assert.equal((await stale.h.poller.wakeIfDegraded({ reason: "window_focus" })).reason, "healthy");
+    stale.h.clock.now += 34_999;
+    assert.equal((await stale.h.poller.wakeIfDegraded({ reason: "window_focus" })).reason, "healthy");
+    assert.equal(stale.h.polls().length, 1);
+    stale.h.clock.now += 1;
+    const staleWake = await stale.h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(staleWake.trigger, "idle_stale");
+    assert.equal(stale.h.polls().length, 2);
+
+    const overdue = await degradedHarness("ok");
+    await overdue.h.poller.poll();
+    overdue.h.clock.now += 7_999;
+    assert.equal((await overdue.h.poller.wakeIfDegraded({ reason: "window_focus" })).reason, "healthy");
+    overdue.h.clock.now += 1;
+    const overdueWake = await overdue.h.poller.wakeIfDegraded({ reason: "window_focus", wait: true });
+    assert.equal(overdueWake.trigger, "idle_overdue");
+    assert.equal(overdue.h.polls().length, 2);
+  });
+
+  await t.test("handleMessage routes WAKE_IF_DEGRADED with sidepanel_open default reason", async () => {
+    const { h, ctl } = await degradedHarness("offline");
+    await h.poller.poll();
+    ctl.mode = "ok";
+    const result = await h.poller.handleMessage({ type: FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED });
+    assert.equal(result.woke, true);
+    assert.equal(result.reason, "sidepanel_open");
+    const again = await h.poller.handleMessage({ type: FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED, reason: "sidepanel_visible" });
+    assert.equal(again.skipped, true);
+  });
+
+  await t.test("sw.js wires zero-permission wake listeners and a panel-gated wake message", () => {
+    const source = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
+    assert.match(source, /chrome\.webNavigation\?\.onCompleted\?\.addListener\(\(details\) => \{\s*if \(details\?\.frameId !== 0\) return;[\s\S]{0,120}passiveWakeFlowTasks\("gateway_nav", origin\)/);
+    assert.match(source, /chrome\.tabs\?\.onUpdated\?\.addListener\(\(_tabId, changeInfo, tab\) => \{\s*if \(changeInfo\?\.status !== "complete"\) return;[\s\S]{0,120}passiveWakeFlowTasks\("gateway_tab", origin\)/);
+    assert.match(source, /chrome\.windows\?\.onFocusChanged\?\.addListener\(\(windowId\) => \{\s*if \(windowId === \(chrome\.windows\.WINDOW_ID_NONE \?\? -1\)\) return;\s*passiveWakeFlowTasks\("window_focus"\);/);
+    assert.match(source, /\/\^https\?:\\\/\\\/\/i\.test\(url\)/);
+    assert.match(source, /if \(msg\?\.type === FLOW_RELEASE_MESSAGES\.WAKE_IF_DEGRADED\) \{\s*if \(!isExtensionPanelSender\(_sender\)\) return false;\s*Promise\.resolve\(flowTasks\.wakeIfDegraded\(\{ reason: msg\.reason \|\| "sidepanel_open", force: msg\.force === true \}\)\)\s*\.then\(result => sendResponse\(\{ ok: true, result \}\)\)/);
+    const manifest = JSON.parse(readFileSync(new URL("../manifest.json", import.meta.url), "utf8"));
+    assert.ok(!manifest.permissions.includes("tabs"), "no new tabs permission");
+    assert.ok(manifest.permissions.includes("webNavigation"), "webNavigation was already granted");
   });
 });
