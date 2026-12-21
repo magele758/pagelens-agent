@@ -6,7 +6,7 @@ const storefront = 'https://www.temu.com/';
 const storefrontPermissionMessage = '请在跨境助手设置的「跨境 Bot 派单」中点击「允许 Temu 选品访问」。';
 const maxFileBytes = 8 * 1024 * 1024;
 const maxCatalogImageBytes = 160 * 1024 * 1024;
-const maxProducts = 90;
+const defaultProductLimit = 90;
 const maxPreviewBytes = 150 * 1024;
 const maxDecodePixels = 24_000_000;
 const imageFailure = code => Object.assign(Error('商品图片读取失败。'), { code });
@@ -29,7 +29,11 @@ function validateRequest(params) {
   if (params?.outputDirectory != null && params.outputDirectory !== 'choose') throw Error('请选择有效的商品输出目录。');
   if (root && params?.outputDirectory === 'choose') throw Error('请仅选择一种商品输出目录。');
   if (!Number.isInteger(maxPages) || maxPages < 1 || maxPages > 3) throw Error('一次可读取 1–3 页 Temu 搜索结果。');
-  return { keyword, root, maxPages };
+  const maxProducts = params?.maxProducts;
+  if (maxProducts !== undefined && (!Number.isInteger(maxProducts) || maxProducts < 1 || maxProducts > 60)) {
+    throw Error('指定的选品数量须为 1–60 之间的整数。');
+  }
+  return { keyword, root, maxPages, maxProducts };
 }
 
 const review = (code, message, diagnostic) => ({
@@ -243,6 +247,8 @@ export async function executeMarketSearch(params, context = {}, {
   if (!context.approved) throw Error('请核对选品关键词和本地输出目录。');
   const { signal = new AbortController().signal } = context;
   const input = validateRequest(params);
+  // A requested count is a successful stopping point. The default safety cap still needs review.
+  const maxProducts = input.maxProducts ?? defaultProductLimit;
   signal.throwIfAborted();
   if (!input.root) {
     const choice = await localDirectory({ choose: params?.outputDirectory === 'choose', signal });
@@ -316,9 +322,11 @@ export async function executeMarketSearch(params, context = {}, {
       for (const candidate of candidates) {
         const snapshot = await run('snapshot', candidate.id);
         if (!snapshot?.sorted || !snapshot.products?.length) continue;
-        const limitReached = snapshot.products.length > maxProducts;
+        const limitReached = input.maxProducts === undefined && snapshot.products.length > maxProducts;
         return exportProducts(snapshot.products.slice(0, maxProducts), { ...input, pages: 1,
-          hasMore: snapshot.hasMore, limitReached, interrupted: snapshot.hasMore && input.maxPages > 1 },
+          hasMore: snapshot.hasMore || snapshot.products.length > maxProducts, limitReached,
+          interrupted: snapshot.hasMore && input.maxPages > 1 &&
+            (input.maxProducts === undefined || snapshot.products.length < maxProducts) },
         { fs, signal, fetcher, date, makeId, decodeImage, makeCanvas });
       }
       return null;
@@ -388,10 +396,11 @@ export async function executeMarketSearch(params, context = {}, {
       }
       if (!next?.clicked) break;
     }
-    const limitReached = productsById.size > maxProducts || productsById.size === maxProducts && page.hasMore && pages < input.maxPages;
+    const limitReached = input.maxProducts === undefined && (productsById.size > maxProducts ||
+      productsById.size === maxProducts && page.hasMore && pages < input.maxPages);
     const products = [...productsById.values()].slice(0, maxProducts);
     return await exportProducts(products, { ...input, pages,
-      hasMore: page.hasMore, limitReached, interrupted }, { fs, signal, fetcher, date, makeId, decodeImage, makeCanvas });
+      hasMore: page.hasMore || productsById.size > maxProducts, limitReached, interrupted }, { fs, signal, fetcher, date, makeId, decodeImage, makeCanvas });
   } finally {
     await api.tabs.remove(tab.id).catch(() => {});
   }
