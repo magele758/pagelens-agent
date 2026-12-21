@@ -646,3 +646,27 @@ test('a manual login, a quick login and an aborted login do not produce delayed 
   await assert.rejects(manager.recoverForBot(config, { reportProgress, signal: controller.signal }), { name: 'AbortError' });
   assert.deepEqual(steps, []);
 });
+
+test('verified account list links unique platform malls without publishing credentials or duplicating entries', async () => {
+  const api = apiFor();
+  const device = { ...config, workbenchUrl: 'https://allinone.uban360.com/ai-shop-cross-country/' };
+  const scope = { tenantId: '22', userId: '101', identify: '1', edition: '0-6' };
+  const row = { accountId: '35', identifierId: '44', mallId: '59', label: 'Mugs', linked: true, region: 'eu',
+    principal: 'internal-only', pwd: 'never-save-this' };
+  let requests = 0;
+  const manager = createTemuLoginAccounts(api, { nativeStore: { read: async () => null },
+    listPlatform: async (_api, url, signal, expected) => {
+      assert.deepEqual(expected, scope);
+      requests++;
+      return [row, row, { ...row, mallId: '60' }, { ...row, mallId: '60', accountId: '36' }];
+    } });
+  const list = () => manager.managePlatformAccounts('list', {}, device, scope);
+  const first = await list();
+  assert.equal(first.accounts.length, 1);
+  assert.equal(first.accounts[0].shops[0].shopId, '59');
+  assert.equal(first.accounts[0].hasPassword, true);
+  assert.equal((await list()).accounts[0].id, first.accounts[0].id);
+  assert.equal(requests, 1);
+  assert.doesNotMatch(JSON.stringify(first), /internal-only|never-save-this/);
+  assert.doesNotMatch(JSON.stringify(api.storage), /never-save-this/);
+});

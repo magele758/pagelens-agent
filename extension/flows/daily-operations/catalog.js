@@ -44,7 +44,7 @@ export const dailySources = {
   },
   traffic: {
     name: "Temu 商品流量", platform: "Temu", module: "商品流量", mode: "analytics",
-    url: europeanTemu + "/main/flux-analysis", sections: ["近1日", "近7日"],
+    url: europeanTemu + "/main/flux-analysis", sections: ["近1日", "近7日", "近14日", "近30日"], defaults: ["近1日", "近7日"],
   },
   sales: {
     name: "Temu 销量分析", platform: "Temu", module: "销量分析", mode: "analytics",
@@ -66,7 +66,7 @@ export const dailySelectionVersion = 3;
 export function dailyPlan(selection, source = "all") {
   return Object.fromEntries(Object.entries(dailySources).flatMap(([id, config]) => {
     if (source !== "all" && id !== source) return [];
-    const sections = selection == null ? config.sections :
+    const sections = selection == null ? config.defaults ?? config.sections :
       config.sections.filter(section => Object.hasOwn(selection, id) &&
         Array.isArray(selection[id]) && selection[id].includes(section));
     return sections.length ? [[id, [...sections]]] : [];
@@ -79,7 +79,7 @@ export function savedDailyPlan(selection) {
   if (selection.version === 2) return dailyPlan({ home: dailySources.home.sections, ...selection.sources });
   // Existing choices used the old catalog. Newly added sources start checked.
   const additions = Object.fromEntries(Object.entries(dailySources)
-    .filter(([, config]) => config.mode).map(([id, config]) => [id, config.sections]));
+    .filter(([, config]) => config.mode).map(([id, config]) => [id, config.defaults ?? config.sections]));
   return dailyPlan({ ...additions, ...selection });
 }
 
