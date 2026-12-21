@@ -2884,6 +2884,28 @@ async function connectThroughHealthyRelay(t, { poller, onMessage }) {
   return ctx;
 }
 
+test("a recovered relay clears stale login guidance without a second click", async (t) => {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: { state: "idle", lastError: "" },
+    tabs: { create: async () => ({ id: 1 }) },
+  });
+  await flushMicrotasks(24);
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { state: "auth_required", lastError: "auth_required" } },
+  });
+  await flushMicrotasks(8);
+  const quick = ctx.q("[data-flow-release=quick-status]");
+  assert.equal(quick.textContent, QUICK_LOGIN_TEXT);
+  ctx.emitStorageChange({
+    [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { state: "relay_connected", lastError: "" } },
+  });
+  assert.equal(quick.textContent, QUICK_LOGIN_TEXT);
+  ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: healthyTaskRelay({ mode: "leader_proxy" }) } });
+  assert.match(quick.textContent, /已通过本机中继连接/);
+  assert.equal(ctx.q("[data-flow-release=status]").textContent, quick.textContent);
+});
+
 test("quick connect drops green relay status when relay disconnects during direct poll backoff", async (t) => {
   let relay = healthyTaskRelay();
   const poller = {

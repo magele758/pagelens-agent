@@ -1949,6 +1949,14 @@ export function bindFlowReleasePanel(root, {
     if (!quickConnectInFlight) reconcilePollerQuickConnect(lastPollerStatus);
     const relayHealthy = isRelayReadyForTasks(lastRelaySnapshot);
     if (!relayHealthy) quickConnectViaRelay = false;
+    // Poller and daemon notifications arrive independently, including when the
+    // panel was closed during recovery. Clear only obsolete login guidance.
+    if (relayHealthy && !quickConnectInFlight && lastPollerStatus?.state === "relay_connected"
+        && !pollerBlocksQuickConnect(lastPollerStatus) && !isDeviceRevoked(current, lastPollerStatus)) {
+      quickConnectViaRelay = true;
+      if (quickStatus?.textContent === QUICK_CONNECT_LOGIN) quickStatusLocked = false;
+      if (status?.textContent === QUICK_CONNECT_LOGIN) setStatus(QUICK_CONNECT_RELAY, "ok");
+    }
     if (quickStatusLocked || quickConnectInFlight) {
       if (quickConnect) {
         if (quickConnectAwaitingConfirmation) quickConnect.dataset.connected = "false";
