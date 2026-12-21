@@ -531,6 +531,9 @@ export function createFlowTaskPoller(deps = {}) {
     if (typeof relayClient.getStatus === "function") {
       try {
         const snap = await relayClient.getStatus();
+        // A reconnecting socket temporarily reports "direct". Its bound device ID
+        // must survive a cookie poll rejected before the relay handshake finishes.
+        if (snap?.enabled && snap.relayId) return false;
         if (snap && typeof snap.relayMode === "string" && snap.relayMode) {
           return snap.relayMode === "direct";
         }
@@ -1950,9 +1953,18 @@ export function createFlowTaskPoller(deps = {}) {
       if (
         response?.status === 401 &&
         responseErrorCode(json) === "relay_unauthorized" &&
-        !rotatedForRelayUnauthorized &&
-        await isDirectRelayMode()
+        !rotatedForRelayUnauthorized
       ) {
+        if (!await isDirectRelayMode()) {
+          // A relay-bound ID cannot poll over cookies. This says nothing about
+          // the user's gateway login. Leave ownership with the reconnecting relay.
+          if (isRelayAggregating()) {
+            await setRelayConnected(config, epoch, true);
+            return { ok: true, mode: "relay", skipped: true };
+          }
+          await backoff("等待本机中继恢复连接", epoch);
+          return { ok: false, code: "relay_pending" };
+        }
         rotatedForRelayUnauthorized = true;
         const rotatedId = await rotateDeviceIdForDirect(config, epoch);
         const afterRotate = await operationStatus(operation);

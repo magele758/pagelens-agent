@@ -47,6 +47,7 @@ import {
   createBridgeExecutor,
   listBridgeCapabilities,
 } from "./bridge-executor.js";
+import { FLOW_TASK_ROUTES } from "../flow-release/task-contract.js";
 import { fetchGatewayIdentity } from "../flow-release/client.js";
 import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders, normalizeRevokedState } from "../flow-release/contract.js";
 import {
@@ -407,6 +408,10 @@ export function createRelayClient(deps = {}) {
   let leaseWriteChain = Promise.resolve();
   let alarmChain = Promise.resolve();
   let statusWriteChain = Promise.resolve();
+  // Session-only. Never include the leader credential in status, storage or peer responses.
+  let proxyGrant = null;
+  let proxyMint = null;
+  let needsRelayAuth = false;
   let leaderProxyActive = 0;
   const leaderProxyQueue = [];
 
@@ -935,6 +940,7 @@ export function createRelayClient(deps = {}) {
     clearSessionAuthState();
     recentCancelledTasks.clear();
     lastReportedAuthState = null;
+    resetTaskProxy();
     memoryMachineId = "";
     daemonStatus = defaultDaemonStatus();
     if (hadActiveTasks) {
@@ -1118,6 +1124,47 @@ export function createRelayClient(deps = {}) {
     await persistStatusSnapshot(failedGen);
   }
 
+  function resetTaskProxy() {
+    proxyGrant = null;
+    proxyMint = null;
+    needsRelayAuth = false;
+  }
+
+  function rememberGrant(result, baseUrl) {
+    const { credential, verifiedScope, relayToken } = result;
+    const expires = credential?.expiresAt;
+    const expiresAt = typeof expires === "number" ? expires : Date.parse(expires);
+    if (!result.ok || !daemonStatus.isAuthLeader || !sessionRelayId || !memoryMachineId
+        || credential?.relayId !== sessionRelayId || credential.machineId !== memoryMachineId
+        || !(expiresAt > Date.now())) return;
+    proxyGrant = { baseUrl, verifiedScope, relayToken, expiresAt, relayId: sessionRelayId, machineId: memoryMachineId };
+  }
+
+  async function taskProxyToken(scope, options, gen) {
+    const { allowedBaseUrl } = options;
+    const active = () => isCurrentSession(gen) && daemonStatus.isAuthLeader && sessionRelayId && memoryMachineId
+      && sessionDeviceId && !options.signal.aborted && scopesEqual(scope, daemonStatus.scope)
+      && scope.edition === daemonStatus.scope.edition;
+    const usable = () => active() && proxyGrant?.baseUrl === allowedBaseUrl && proxyGrant.expiresAt > Date.now()
+      && proxyGrant.relayId === sessionRelayId && proxyGrant.machineId === memoryMachineId
+      && scopesEqual(scope, proxyGrant.verifiedScope) && scope.edition === proxyGrant.verifiedScope.edition;
+    if (!active()) return null;
+    if (!usable()) {
+      // A worker can reconnect while the daemon is already using the browser transport.
+      if (!proxyMint) {
+        const pending = executeLeaderMintRelayToken({
+          baseUrl: allowedBaseUrl, scope, relayId: sessionRelayId, machineId: memoryMachineId,
+          body: { relayId: sessionRelayId, machineId: memoryMachineId, deviceId: sessionDeviceId },
+        }, options).then(result => {
+          if (proxyMint === pending && active()) rememberGrant(result, allowedBaseUrl);
+        }).finally(() => { if (proxyMint === pending) proxyMint = null; });
+        proxyMint = pending;
+      }
+      await proxyMint;
+    }
+    return usable() ? proxyGrant.relayToken : null;
+  }
+
   async function handleMintRelayToken(msg, gen) {
     if (!isCurrentSession(gen)) return;
     // 严格要求本浏览器为当前 AuthLeader 且仅允许代理本浏览器自身配置的网关地址（绝不盲信 daemon 注入的 baseUrl）
@@ -1140,6 +1187,7 @@ export function createRelayClient(deps = {}) {
       signal: sessionAbort.signal,
     }).catch(() => ({ ok: false, status: 502, code: "upstream_unavailable" }));
     if (!isCurrentSession(gen)) return;
+    rememberGrant(res, allowedBaseUrl);
     sendJson({
       type: RELAY_MESSAGE_TYPES.AUTH_RELAY_TOKEN_GRANTED,
       requestId: msg.requestId,
@@ -1204,12 +1252,24 @@ export function createRelayClient(deps = {}) {
           const code = allowedToProxy ? "base_url_not_allowed" : "leader_required";
           res = { status: 403, body: { ok: false, code } };
         } else {
-          res = await executeLeaderProxyFetch(msg, {
-            fetchImpl: gatewayFetch(flowConfig),
-            allowedBaseUrl,
-            getIdentity: deps.getIdentity,
-            signal,
+          const options = { fetchImpl: gatewayFetch(flowConfig), allowedBaseUrl, getIdentity: deps.getIdentity, signal };
+          const authenticated = () => executeLeaderProxyFetch(msg, {
+            ...options, getTaskToken: scope => taskProxyToken(scope, options, gen),
           });
+          if (msg.relayTaskAuth === true) needsRelayAuth = true;
+          if (needsRelayAuth) {
+            res = await authenticated();
+          } else {
+            res = await executeLeaderProxyFetch(msg, options);
+            // Older daemons do not announce their TLS fallback. Negotiate once, only on
+            // an unclaimed cookie poll. Never retry a report or a rejected relay credential.
+            if (msg.path === FLOW_TASK_ROUTES.poll && msg.body?.relayMode === "loopback"
+                && res.status === 401 && res.body?.code === "relay_unauthorized"
+                && res.verifiedScope && isCurrentSession(gen) && daemonStatus.isAuthLeader) {
+              needsRelayAuth = true;
+              res = await authenticated();
+            }
+          }
         }
       } catch {
         res = unavailable;
@@ -1644,6 +1704,7 @@ export function createRelayClient(deps = {}) {
             scope: normalizeScopeTuple(msg.scope),
             baseUrl: normalizeProxyBaseUrl(msg.baseUrl),
           };
+          if (!daemonStatus.isAuthLeader) resetTaskProxy();
           if (msg.requestId) settlePending(msg.requestId, msg);
           await persistStatusSnapshot(gen);
           if (!isCurrentSession(gen)) return;

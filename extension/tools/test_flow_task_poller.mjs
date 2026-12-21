@@ -3377,6 +3377,22 @@ test("P0 #1: direct mode poll auto-heals 401 relay_unauthorized once without rev
     assert.equal(h.polls()[1].body.deviceId, "pl-injected-direct-rotated");
   });
 
+  await t.test("keeps the bound ID during a temporary relay disconnect", async () => {
+    const h = await createHarness({
+      onFetch: () => jsonResponse({ ok: false, code: "relay_unauthorized" }, 401),
+    });
+    await seed(h);
+    h.poller.attachRelayClient({
+      isAggregating: () => false,
+      isActiveAndConnected: () => false,
+      getStatus: async () => ({ enabled: true, connected: false, relayId: "plr_host_test", relayMode: "direct" }),
+    });
+    assert.deepEqual(await h.poller.poll(), { ok: false, code: "relay_pending" });
+    assert.equal((await h.poller.getStatus()).state, "backoff");
+    assert.equal(h.polls().length, 1);
+    assert.equal((await h.local.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, SAVED.deviceId);
+  });
+
   await t.test("bounds auto-heal to max 1 per poll cycle and skips rotation when relay is connected in non-direct mode", async () => {
     const repeated = await createHarness({
       onFetch: () => jsonResponse({ ok: false, code: "relay_unauthorized" }, 401),
@@ -3397,7 +3413,7 @@ test("P0 #1: direct mode poll auto-heals 401 relay_unauthorized once without rev
       getStatus: async () => ({ enabled: true, connected: true, relayMode: "loopback" }),
     });
     const nonDirect = await loopback.poller.poll();
-    assert.deepEqual(nonDirect, { ok: false, code: "auth_required" });
+    assert.deepEqual(nonDirect, { ok: false, code: "relay_pending" });
     assert.equal(loopback.polls().length, 1, "must not rotate deviceId while relayMode !== direct");
     assert.equal((await loopback.local.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, SAVED.deviceId);
   });

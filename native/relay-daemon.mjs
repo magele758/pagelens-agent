@@ -655,7 +655,7 @@ class RelayDaemon {
   async stopServer() {
     clearInterval(this.timer);
     this.shutdown.abort();
-    if (this.nextDeviceVaultRetry !== Infinity) this.persistDeviceRevocations();
+    if (this.nextDeviceVaultRetry !== Infinity) this.persistPendingDevices();
     for (const state of this.scopes.values()) {
       state.upstreamAbort?.abort("relay_closed");
       if (state.staleVaultPending) {
@@ -1768,6 +1768,7 @@ class RelayDaemon {
       leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
       this.store.writeVault(state.vault, { scope: claimedScope, baseUrl: state.baseUrl, relayToken, expiresAt });
       state.staleVaultPending = !this.removeLegacyVaults(state);
+      state.relayTaskAuth = false;
       state.token = relayToken;
       state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
@@ -1817,7 +1818,7 @@ class RelayDaemon {
       } catch {}
     }
     const now = this.now();
-    if (now >= this.nextDeviceVaultRetry) this.persistDeviceRevocations();
+    if (now >= this.nextDeviceVaultRetry) this.persistPendingDevices();
     for (const [key, state] of [...this.scopes.entries()]) {
       if (state.mode === "revoked") {
         if (state.staleVaultPending && this.deleteScopeVaults(state) && state.members.size === 0) {
@@ -1981,7 +1982,7 @@ class RelayDaemon {
     }
   }
 
-  persistDeviceRevocations() {
+  persistPendingDevices() {
     this.nextDeviceVaultRetry = Infinity;
     if (!this.store.devicesNeedSave) return;
     try {
@@ -2083,7 +2084,7 @@ class RelayDaemon {
       });
       this.store.devicesNeedSave = true;
     }
-    if (devicesChanged) this.persistDeviceRevocations();
+    if (devicesChanged) this.persistPendingDevices();
     if (!state.staleVaultPending && this.scopes.get(targetKey) === state) this.scopes.delete(targetKey);
   }
 
@@ -2616,6 +2617,7 @@ class RelayDaemon {
       method: "POST",
       path: route,
       body: { ...body, relayMode: "loopback" },
+      ...(state.relayTaskAuth ? { relayTaskAuth: true } : {}),
       ...(expectedEdition ? { exactEdition: true, scope: { ...state.scope, edition: expectedEdition } } : {}),
     };
     const first = state.leader;
@@ -2676,7 +2678,15 @@ class RelayDaemon {
         retryAfter: response.headers.get("retry-after"),
         gatewayRejected: gatewayRejected(response.status, json, { isRelayEndpoint: false }),
       };
-    } catch {
+    } catch (error) {
+      // Let the authenticated browser use its own trust settings. Never disable TLS
+      // verification, repeat writes or fall back on a rejected relay credential.
+      if (error?.cause?.code === "CERT_HAS_EXPIRED" && route === RELAY_ROUTES.poll
+          && state.leader && state.token === token && !signals.some(signal => signal.aborted)) {
+        state.relayTaskAuth = true;
+        state.nextMint = this.now() + 30 * 60_000;
+        return { status: 502, body: { ok: false, code: "upstream_unavailable" }, gatewayRejected: true };
+      }
       return { status: 502, body: { ok: false, code: "upstream_unavailable" } };
     }
   }
@@ -2748,8 +2758,13 @@ class RelayDaemon {
   }
 
   pollBody(session, state) {
+    // Only the daemon knows which instance was accepted for this exact credential.
+    // Live clones and stale auth sequences have already received new credentials.
+    const prior = this.store.devices.credentials[session.deviceId]?.lastPoll;
+    const handoff = prior && prior.scopeKey === scopeStateKey(state) && prior.instanceId !== session.instanceId;
     return {
       ...session.device,
+      ...(handoff ? { previousInstanceId: prior.instanceId } : {}),
       deviceId: session.deviceId, instanceId: session.instanceId, authSeq: session.authSeq,
       extensionId: session.extensionId, relayId: this.discovery.relayId, machineId: this.discovery.machineId,
       relayMode: state.mode === "relay_token" ? "relay_token" : "loopback", isAuthLeader: state.leader === session,
@@ -2844,6 +2859,16 @@ class RelayDaemon {
     if (result.deviceIdConflict === true) {
       this.rebindCloudConflict(session);
       return;
+    }
+    // Commit only after a non-conflicting poll, not at handshake time. A reload
+    // can be interrupted again before its first successful poll.
+    const record = this.store.devices.credentials[session.deviceId];
+    const key = scopeStateKey(state);
+    if (record && result.ok === true &&
+        (record.lastPoll?.scopeKey !== key || record.lastPoll.instanceId !== session.instanceId)) {
+      record.lastPoll = { scopeKey: key, instanceId: session.instanceId };
+      this.store.devicesNeedSave = true;
+      this.persistPendingDevices();
     }
     const task = object(result.task ?? result.assignment ?? result.tasks?.[0]);
     const taskId = text(task.taskId ?? task.task_id ?? task.id);

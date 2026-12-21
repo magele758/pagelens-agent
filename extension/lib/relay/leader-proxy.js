@@ -9,6 +9,8 @@
  * - 请求体与响应体递归剥离 Cookie 相关字段，POST 错误体也剥离凭据字段。
  */
 
+import { encodeRelayFrame, RELAY_CONTENT_TYPE } from "./protocol.js";
+import { FLOW_TASK_ROUTES, RELAY_ROUTES } from "../flow-release/task-contract.js";
 import { fetchGatewayIdentity } from "../flow-release/client.js";
 import { DEVICE_REVOKED_CODE, DEVICE_REVOKED_ERROR, isDeviceRevokedResponse } from "../flow-release/contract.js";
 
@@ -394,6 +396,7 @@ async function performWhitelistedPost({
   timeoutMs,
   signal,
   goneCode,
+  relayToken,
 }) {
   let cleanBody;
   try {
@@ -416,9 +419,9 @@ async function performWhitelistedPost({
       method: "POST",
       headers: {
         Accept: "application/json",
-        "Content-Type": "application/json",
+        "Content-Type": relayToken ? RELAY_CONTENT_TYPE : "application/json",
       },
-      body: JSON.stringify(cleanBody),
+      body: relayToken ? encodeRelayFrame(relayToken, cleanBody) : JSON.stringify(cleanBody),
     }, fetchImpl, timeoutMs, signal);
     const { status, httpOk, retryAfter, validJson } = response;
     const sanitizedBody = status === 410 && !validJson ? revocationBody(goneCode) : response.body;
@@ -611,11 +614,25 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
     };
   }
 
+  // Only map an already validated task path. Never accept a token or destination from the peer.
+  let relayToken;
+  let target = path;
+  if (deps.getTaskToken && req.body?.relayMode === "loopback"
+      && (path === FLOW_TASK_ROUTES.poll || isValidTaskReportPath(path))) {
+    relayToken = await deps.getTaskToken(beforeScope);
+    if (!relayToken) {
+      return { requestId, ok: false, status: 503, verifiedScope: null,
+        body: { ok: false, code: "relay_credential_unavailable" } };
+    }
+    target = path === FLOW_TASK_ROUTES.poll ? RELAY_ROUTES.poll
+      : RELAY_ROUTES.report(decodeURIComponent(TASK_REPORT_PATH_RE.exec(path)[1]));
+  }
   const isDeviceEndpoint = path !== RELAY_ISSUE_PATH;
   const res = await performWhitelistedPost({
     requestId,
     cleanBaseUrl: baseCheck.cleanBaseUrl,
-    path,
+    path: target,
+    relayToken,
     body: req.body,
     verifiedScope: beforeScope,
     fetchImpl,

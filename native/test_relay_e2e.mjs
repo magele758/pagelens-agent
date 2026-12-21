@@ -35,7 +35,7 @@ import {
 import { hmacSha256Hex } from "../extension/lib/relay/protocol.js";
 import { bootstrapRelay, unregisterRelay } from "./pagelens-host.mjs";
 import { acceptWebSocket, connectWebSocket } from "./relay-ws.mjs";
-import { requestRelayControl } from "./relay-daemon.mjs";
+import { createRelayDaemon, requestRelayControl } from "./relay-daemon.mjs";
 
 const EXT_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const EXT_ORIGIN = `chrome-extension://${EXT_ID}`;
@@ -3471,3 +3471,65 @@ test("E6: Cross-process edition-epoch stale_edition rejection (including ABA) an
     }
   });
 });
+
+for (const fallback of ["expired certificate", "cookie poll refused"]) {
+  test(`authenticated browser relay keeps polling and reports once after ${fallback}`, async t => {
+    const signedRelease = await createSignedRelease();
+    const cloud = startCloud(signedRelease);
+    const baseUrl = await cloud.listen();
+    const privateDir = mkdtempSync(path.join(os.tmpdir(), "pl-relay-auth-"));
+    const server = createRelayDaemon({
+      privateDir, port: 0, allowedExtensionIds: [EXT_ID], fallbackPollIntervalMs: 100,
+      fetchImpl: async () => {
+        if (fallback === "expired certificate") throw new TypeError("fetch failed", { cause: { code: "CERT_HAS_EXPIRED" } });
+        return Response.json({ ok: false, code: -702 });
+      },
+    });
+    t.after(async () => {
+      await server.close();
+      await cloud.close();
+      rmSync(privateDir, { recursive: true, force: true });
+    });
+    const { port } = await server.start();
+    const daemon = { privateDir, port };
+    const sessionFetch = browserFetch(port, SCOPE_A.userId);
+    const storage = createMemoryStorage();
+    let cookiePolls = 0;
+    const leader = createLeader({
+      daemon, baseUrl, scope: SCOPE_A, storage,
+      fetchImpl: async (url, init) => {
+        if (url.endsWith("/flows/tasks/poll") && JSON.parse(init.body).relayMode === "loopback") {
+          cookiePolls++;
+          return Response.json({ ok: false, code: "relay_unauthorized" }, { status: 401 });
+        }
+        return sessionFetch(url, init);
+      },
+    });
+    leader.storage = storage;
+    leader.spki = signedRelease.spki;
+    leader.expectMode = "leader_proxy";
+    const follower = createFollower({ daemon, storage: createMemoryStorage() });
+    try {
+      await bootLeader(leader, baseUrl, SCOPE_A, "pl-auth-leader", "Auth Leader");
+      const { code } = await leader.client.requestPairCode();
+      const { deviceId } = await follower.client.pair({ code, port });
+      const polls = () => cloud.calls.filter(call => call.path === "/api/pagelens/relays/poll" && call.deviceId === deviceId);
+      await waitFor(() => polls().length >= 2, "consecutive relay-authenticated polls");
+      cloud.enqueue(SCOPE_A, {
+        taskId: "plt_auth_test", flowId: "extract_page", leaseToken: "lease_auth_test",
+        capabilityKind: "bridge", targetDeviceId: deviceId, params: { selector: "h1" },
+      });
+      const report = await waitFor(() => cloud.reports.find(item => item.taskId === "plt_auth_test"), "authenticated report");
+      assert.equal(report.path, "/api/pagelens/relays/tasks/plt_auth_test/report");
+      assert.equal(report.status, "succeeded");
+      assert.equal(report.relayFrame, true);
+      assert.ok(polls().every(call => call.relayFrame));
+      assert.equal(cloud.reports.length, 1);
+      assert.equal(cookiePolls, fallback === "expired certificate" ? 0 : 1);
+      assert.equal(cloud.calls.filter(call => call.path === "/api/pagelens/relays/issue").length, 1);
+    } finally {
+      await stopBrowser(follower);
+      await stopBrowser(leader);
+    }
+  });
+}

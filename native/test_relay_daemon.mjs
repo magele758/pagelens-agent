@@ -5430,3 +5430,36 @@ test("R3: AUTH_REPORT-first cancellation still honors late device revocation fro
     await ping(sibling);
   }
 });
+
+test("relay hands off only a confirmed, disconnected browser instance and isolates live clones", testOptions, async t => {
+  const local = await fixture(t, { pollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = scope("reload-company");
+  const token = "plr_mock-reload-token";
+  cloud.addAccount(token, local.info.relayId);
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(leader, cloud, company);
+  replyToMint(leader, await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN), local, token, company);
+  const cred = await pairWithLeader(local, leader);
+  const id = cred.deviceId;
+  const first = await connectBrowser(t, local, cred);
+  reportDevice(first, { previousInstanceId: "untrusted" });
+  const original = await waitForRegistration(local, cloud, token, id);
+  assert.equal(original.previousInstanceId, undefined);
+  await first.disconnect();
+  const interrupted = await connectBrowser(t, local, { ...cred, authSeq: first.welcome.authSeq });
+  await interrupted.disconnect();
+  const since = cloud.requests.length;
+  const next = await connectBrowser(t, local, { ...cred, authSeq: interrupted.welcome.authSeq });
+  reportDevice(next);
+  const poll = await waitForRegistration(local, cloud, token, id, since);
+  assert.notEqual(poll.instanceId, original.instanceId);
+  assert.equal(poll.previousInstanceId, original.instanceId);
+  assert.equal(local.daemon.pollBody(local.daemon.activeByDeviceId.get(id),
+    local.daemon.activeByDeviceId.get(id).scopeState).previousInstanceId, undefined);
+  const clone = await connectBrowser(t, local, { ...cred, authSeq: next.welcome.authSeq });
+  assert.notEqual(clone.welcome.deviceId, id);
+  reportDevice(clone);
+  const clonePoll = await waitForRegistration(local, cloud, token, clone.welcome.deviceId);
+  assert.equal(clonePoll.previousInstanceId, undefined);
+});
