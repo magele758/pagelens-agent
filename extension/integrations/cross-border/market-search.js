@@ -7,6 +7,10 @@ const storefrontPermissionMessage = '请在跨境助手设置的「跨境 Bot �
 const maxFileBytes = 8 * 1024 * 1024;
 const maxCatalogImageBytes = 160 * 1024 * 1024;
 const defaultProductLimit = 90;
+const inputSettleMs = 2_000;
+const searchSettleMs = 3_000;
+const sortSettleMs = 3_000;
+const resultAttempts = 100; // 30s at the 300ms polling interval, excluding script execution.
 const maxPreviewBytes = 150 * 1024;
 const maxDecodePixels = 24_000_000;
 const imageFailure = code => Object.assign(Error('商品图片读取失败。'), { code });
@@ -335,7 +339,7 @@ export async function executeMarketSearch(params, context = {}, {
     if (stop(prepared)) return issue(prepared);
     if (prepared && !prepared.clicked) {
       // Let the storefront commit its controlled input before we verify and submit it.
-      await pause(600);
+      await pause(inputSettleMs);
       const submitted = await poll(() => run('search-submit'), result => result?.clicked || stop(result), signal, pause, 12);
       if (stop(submitted)) return issue(submitted);
     }
@@ -365,9 +369,11 @@ export async function executeMarketSearch(params, context = {}, {
       return poll(() => run(operation), result => {
         emptySamples = empty(result) ? emptySamples + 1 : 0;
         return emptySamples >= 7 || accept(result) || stop(result);
-      }, signal, pause);
+      }, signal, pause, operation === 'snapshot' ? resultAttempts : undefined);
     };
     const firstPage = async () => {
+      // The URL changes before the search data and controls finish rendering.
+      await pause(searchSettleMs);
       const selection = await waitForResults('sort', result => result?.chosen || result?.sorted);
       if (stop(selection) || empty(selection)) return selection;
       if (!selection) return { code: 'sort-missing' };
@@ -376,8 +382,9 @@ export async function executeMarketSearch(params, context = {}, {
         if (stop(sort) || empty(sort)) return sort;
         if (!sort) return { code: 'sort-not-confirmed' };
       }
-      if (selection.chosen) await pause(800);
-      return waitForResults('snapshot', result => result?.products?.length);
+      // Top sales can be marked selected before the new list replaces the old one.
+      await pause(sortSettleMs);
+      return waitForResults('snapshot', result => result?.sorted && result.products?.length);
     };
     let first = await firstPage();
     if (empty(first)) {
@@ -385,8 +392,7 @@ export async function executeMarketSearch(params, context = {}, {
       // injected script checks both the route and empty state again at click time.
       const retry = await run('search-retry');
       if (stop(retry)) return issue(retry);
-      if (retry?.clicked) await pause(1000);
-      else if (retry && retry.code !== 'page-changed') {
+      if (retry && !retry.clicked && retry.code !== 'page-changed') {
         return review('search-empty', 'Temu 未显示商品，无法确认原搜索框，请核对后再试。');
       }
       first = await firstPage();
@@ -398,13 +404,24 @@ export async function executeMarketSearch(params, context = {}, {
     if (first?.code === 'sort-missing') return await reuseSortedPage() || await failure('sort-missing', '未能选择 Temu 的 Top sales。', 'sort-select');
     if (first?.code === 'sort-not-confirmed') return await reuseSortedPage() || await failure('sort-not-confirmed', '未能确认 Temu 已选择 Top sales。', 'sort-verify');
 
+    if (!first) {
+      const observed = await run('diagnose');
+      if (stop(observed)) return issue(observed);
+      const diagnostic = observed?.diagnostic;
+      const message = diagnostic?.keywordMatches === false
+        ? 'Temu 搜索页面已变化，无法确认当前关键词。请重新选品。'
+        : diagnostic?.sortState && diagnostic.sortState !== 'top-sales'
+          ? 'Temu 的销量排序未保持，已暂停采集。请重新选品。'
+          : '等待商品列表约 30 秒后仍未读到可识别的商品，请稍后重试。';
+      return review('results-missing', message, { phase: 'products', ...diagnostic });
+    }
+
     const productsById = new Map();
     let page, pages = 0, interrupted = false;
     while (pages < input.maxPages) {
       const nextPage = pages === 0 ? first : await poll(() => run('snapshot'), result =>
         result?.products?.some(row => !productsById.has(row.id)) || stop(result), signal, pause);
       if (!nextPage || stop(nextPage)) {
-        if (!productsById.size) return issue(nextPage) || await failure('results-missing', '未能读取新的 Temu 搜索结果。', 'products');
         interrupted = true;
         break;
       }

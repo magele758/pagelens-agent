@@ -475,3 +475,69 @@ test('does not export recommendations or repeat clicks after an empty retry, use
     assert.equal(result.data.code, scenario === 'verification' ? 'verification-required' : 'search-empty');
   }
 });
+
+async function slowFirstPage(scenario) {
+  const timeline = new Map();
+  let elapsed = 0;
+  let writes = 0;
+  const product = { id: '601099589300581', title: 'Printed shirt',
+    url: 'https://www.temu.com/shirt-g-601099589300581.html', images: [image] };
+  function answer(operation) {
+    if (!timeline.has(operation)) timeline.set(operation, elapsed);
+    switch (operation) {
+      case 'search': return { prepared: true };
+      case 'search-submit': return { clicked: true };
+      case 'search-state': return { ready: true };
+      case 'sort': return { chosen: true };
+      case 'sort-state': return { sorted: true };
+      case 'snapshot': {
+        const loading = elapsed - timeline.get('sort-state');
+        if (scenario === 'verification') return { code: 'verification-required' };
+        if (scenario === 'lost') return { code: 'sort-not-ready' };
+        return { sorted: true, products: scenario === 'slow' && loading >= 22000 ? [product] : [] };
+      }
+      case 'diagnose': return { diagnostic: { keywordMatches: true, sortState: scenario === 'lost' ? 'relevance' : 'top-sales' } };
+      default: assert.fail('Unexpected operation ' + operation);
+    }
+  }
+  const result = await executeMarketSearch({ keyword: 'printed shirt', outputRoot: '/tmp' }, { approved: true }, {
+    api: {
+      permissions: { contains: async () => true },
+      tabs: { create: async () => ({ id: 1 }), get: async () => ({ url: resultPage }), remove: async () => {} },
+      scripting: { executeScript: async ({ args }) => [{ result: answer(args[0]) }] },
+    },
+    fs: async (action, req) => {
+      if (action === 'stat') return { kind: 'directory' };
+      writes++;
+      if (action === 'writeHostedFile') return { offset: req.offset + Buffer.from(req.data, 'base64').length };
+    },
+    pause: async ms => { elapsed += ms; },
+    fetcher: async () => new Response(png),
+  });
+  assert.ok(timeline.get('search-submit') - timeline.get('search') >= 2000);
+  assert.ok(timeline.get('sort') - timeline.get('search-state') >= 3000);
+  assert.ok(timeline.get('snapshot') - timeline.get('sort-state') >= 3000);
+  return { result, writes, waitMs: elapsed - timeline.get('snapshot') };
+}
+
+test('paces search and sorting and accepts products arriving 22s after Top sales', async () => {
+  const { result } = await slowFirstPage('slow');
+  assert.equal(result.status, 'completed');
+  assert.equal(result.data.count, 1);
+});
+
+test('bounds empty list polling, distinguishes lost sorting and stops on verification', async () => {
+  for (const scenario of ['lost', 'blank', 'verification']) {
+    const { result, writes, waitMs } = await slowFirstPage(scenario);
+    assert.equal(writes, 0);
+    assert.equal(result.status, 'needs_review');
+    if (scenario === 'verification') {
+      assert.equal(result.data.code, 'verification-required');
+      assert.equal(waitMs, 0);
+    } else {
+      assert.equal(result.data.code, 'results-missing');
+      assert.equal(waitMs, 30000);
+      assert.match(result.message, scenario === 'lost' ? /销量排序/ : /商品列表/);
+    }
+  }
+});
