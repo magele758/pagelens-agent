@@ -317,18 +317,24 @@ export async function loginTemuFromSource(source, credential, {
     const first = await executeInDocument(tab.id, openSellerCenter, locate);
     if (!first?.result || typeof first.result !== 'object') return first?.result;
     if (!first.documentId || popupIds.size) return false;
-    const lease = await cdp.acquire(tab.id, cdp.isAttached(tab.id) ? {} : { idleMs: 0 }).catch(() => null);
+    // Activate only the verified authentication tab, never a normal catalog page.
+    await focus(tab, true);
+    if (popupIds.size) return false;
+    const lease = await cdp.acquire(tab.id).catch(() => null);
     // DevTools or browser policy may disallow attachment. Some sessions can
     // still resume directly, or the user may already allow this site's popups.
     if (!lease) return popupIds.size ? false : execute(tab.id, openSellerCenter, args, first.documentId);
     try {
-      // Attaching can resize the viewport. Recheck the hit in the same document.
+      // Chrome's debugger infobar animates the viewport. Wait before measuring
+      // the hit target again, pinned to the same authentication document.
+      await waitForTemu(signal, 350);
+      if (popupIds.size) return false;
       const point = await execute(tab.id, openSellerCenter, locate, first.documentId);
       if (typeof point === 'string') return point;
       if (!Number.isFinite(point?.x) || !Number.isFinite(point?.y)) return false;
       const live = await get(tab.id);
       signal?.throwIfAborted();
-      if (!live || live.windowId !== tab.windowId || live.url !== tab.url || live.pendingUrl || popupIds.size)
+      if (!live?.active || live.windowId !== tab.windowId || live.url !== tab.url || live.pendingUrl || popupIds.size)
         return false;
       const input = { x: point.x, y: point.y, button: 'left', clickCount: 1 };
       await cdp.send(tab.id, 'Input.dispatchMouseEvent', { ...input, type: 'mousePressed', buttons: 1 });
@@ -340,11 +346,11 @@ export async function loginTemuFromSource(source, credential, {
   };
   const sellerDeadline = Date.now() + 30_000;
   const deadline = Date.now() + 5 * 60_000;
-  let opened = false;
+  let attempts = 0;
   let popupReady = false;
   let loginPopup;
   let openDeadline = 0;
-  let promptAt = 0;
+  let retryAt = 0;
   let returnedAt = 0;
   let movedFromHome = false;
   let formDocument;
@@ -382,10 +388,7 @@ export async function loginTemuFromSource(source, credential, {
       signal?.throwIfAborted();
       const original = await get(source.id);
       if (!original) throw loginError('closed', 'Temu 登录原页已关闭。');
-      if (!opened && popupIds.size) {
-        opened = true;
-        openDeadline = Date.now() + 20_000;
-      }
+      if (!openDeadline && popupIds.size) openDeadline = Date.now() + 20_000;
       if (!original.pendingUrl && original.status !== 'loading') {
         const route = routeOf(original.url, sellerOrigin);
         const anyRoute = anySellerRouteOf(original.url);
@@ -408,13 +411,16 @@ export async function loginTemuFromSource(source, credential, {
             }
             return live;
           }
-        } else if (anyRoute?.pathname === authPath && !opened) {
+        } else if (anyRoute?.pathname === authPath && !popupIds.size && attempts < 2 && Date.now() >= retryAt) {
           watching = true;
-          const result = await triggerSellerCenter(original, anyRoute.origin);
+          if (attempts) await progress('正在重新打开 Temu 官方登录窗口', original.id);
+          const result = !popupIds.size && await triggerSellerCenter(original, anyRoute.origin);
           if (result === true) {
-            opened = true;
-            promptAt = Date.now() + 3_000;
-            openDeadline = Date.now() + 20_000;
+            // Dispatch is not proof of a popup. Allow one retry only while the
+            // auth page is idle and no child (including about:blank) was seen.
+            attempts++;
+            retryAt = Date.now() + 3_000;
+            openDeadline ||= Date.now() + 20_000;
           } else if (anyRoute.origin !== sellerOrigin && !result) {
             const live = await get(original.id);
             signal?.throwIfAborted();
@@ -429,7 +435,7 @@ export async function loginTemuFromSource(source, credential, {
           throw loginError('route', 'Temu 登录原页离开了官方卖家中心。');
         }
       }
-      if (!opened) {
+      if (!openDeadline) {
         if (Date.now() >= sellerDeadline) throw loginError('timeout', 'Temu 卖家中心登录入口尚未就绪。');
         await waitForTemu(signal, 250);
         continue;
@@ -438,9 +444,9 @@ export async function loginTemuFromSource(source, credential, {
       if (candidates.length > 1) throw loginError('popup', '无法唯一核对 Temu 官方登录窗口。');
       const [popup] = candidates;
       if (!popup) {
-        if (promptAt && Date.now() >= promptAt && !popupIds.size && !original.pendingUrl &&
+        if (attempts === 2 && retryAt && Date.now() >= retryAt && !popupIds.size && !original.pendingUrl &&
             anySellerRouteOf(original.url)?.pathname === authPath) {
-          promptAt = 0;
+          retryAt = 0;
           openDeadline = Date.now() + 60_000;
           await assist('登录窗口未打开，请点击页面中的「商家中心」继续登录', original);
         }

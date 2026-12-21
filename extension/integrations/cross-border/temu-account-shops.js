@@ -1,4 +1,5 @@
 import { inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
+import { waitForTemu } from '../../flows/temu/workflow-tab.js';
 import { normalizeShopName } from './temu-shop.js';
 
 function accountTab(tab) {
@@ -104,9 +105,11 @@ export async function readTemuAccountShops(api, seller, signal, { reportSignOut 
 // Serialized into the top frame. The menu establishes names and management modes only. Never use a
 // row index or a display name as a mall ID, or interact with confirmation dialogs.
 export async function inspectShopMenu(expectedUrl, current, target, expectedNames) {
-  if (location.href !== expectedUrl || location.origin !== 'https://agentseller.temu.com' ||
+  if (location.href !== expectedUrl || !/^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(location.origin) ||
       !['/', '/main', '/home', '/portal', '/portal/', '/goods/list', '/goods/list/'].includes(location.pathname)) return null;
-  if (target && !['/goods/list', '/goods/list/'].includes(location.pathname)) return null;
+  const global = location.origin === 'https://agentseller.temu.com';
+  const switchPaths = global ? ['/goods/list', '/goods/list/'] : ['/', '/main', '/home', '/portal', '/portal/'];
+  if (target && !switchPaths.includes(location.pathname)) return null;
   const visible = el => el?.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
   const unique = (root, part) => {
     const items = [...root.querySelectorAll('[class*="account-info_' + part + '__"]')].filter(visible);
@@ -166,7 +169,7 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
 
 export async function readTemuShopMenu(api, seller, signal, target = '', expectedNames = []) {
   const tab = seller?.tab;
-  if (!accountTab(tab) || new URL(tab.url).origin !== 'https://agentseller.temu.com') return null;
+  if (!accountTab(tab)) return null;
   signal?.throwIfAborted();
   const [reply] = await api.scripting.executeScript({
     target: { tabId: tab.id, frameIds: [0] }, world: 'ISOLATED', func: inspectShopMenu,
@@ -174,4 +177,33 @@ export async function readTemuShopMenu(api, seller, signal, target = '', expecte
   });
   signal?.throwIfAborted();
   return reply?.frameId === 0 && Array.isArray(reply.result) ? reply.result : null;
+}
+
+// A newly authenticated region can default to another mall. Only switch once,
+// using the target ID from the verified account or the live catalog tab.
+export async function restoreTemuShop(api, seller, target, signal) {
+  const fail = () => Error('经营数据店铺未核实，已停止同步');
+  const name = normalizeShopName(target?.shopName);
+  const tab = seller.tab;
+  if (!name || !target?.shopId || !accountTab(tab)) throw fail();
+  const before = await readTemuAccountShops(api, seller, signal);
+  const matches = before?.shops.filter(row => row.shopName === name);
+  if (matches?.length !== 1 || matches[0].shopId !== target.shopId) throw fail();
+  const names = before.shops.map(row => row.shopName);
+  // Navigation may destroy the reply. Never repeat the click.
+  const clicked = await readTemuShopMenu(api, seller, signal, name, names).catch(() => undefined);
+  if (clicked === null) throw fail();
+  const deadline = Date.now() + 12_000;
+  while (Date.now() < deadline) {
+    await waitForTemu(signal, 400);
+    const live = await api.tabs.get(tab.id);
+    if (live.windowId !== tab.windowId) throw fail();
+    if (live.pendingUrl || live.status === 'loading') continue;
+    if (!accountTab(live) || new URL(live.url).origin !== new URL(tab.url).origin) throw fail();
+    const next = { name, tab: live };
+    const after = await readTemuAccountShops(api, next, signal);
+    if (after?.shopId === target.shopId) return next;
+    if (after) throw fail();
+  }
+  throw fail();
 }

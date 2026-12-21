@@ -7,7 +7,7 @@ import { createTemuCredentialVault } from './temu-credential-vault.js';
 import { listTemuPlatformAccounts, readTemuPlatformLogin } from './temu-platform-login.js';
 import { readCurrentSellerSite } from './temu-current-site.js';
 import { TEMU_LOGIN_ACCESS } from './temu-login-permission.js';
-import { readTemuAccountShops, readTemuShopMenu } from './temu-account-shops.js';
+import { readTemuAccountShops, readTemuShopMenu, restoreTemuShop } from './temu-account-shops.js';
 import { createNativeTemuAccountStore, temuAccountOwner } from './temu-native-account-store.js';
 
 const stateKey = 'pl.temuLogin.accounts';
@@ -469,6 +469,15 @@ export function createTemuLoginAccounts(api, {
       ...(options.switchingAccount && ownedTabId === tab.id && { previousOwned: true }),
     });
     try {
+      if (entry.kind === 'local' && value && options.expectedShop && shopKey(seller.name) !== shopKey(options.expectedShop)) {
+        const targets = entry.shops?.filter(row => shopKey(row.shopName) === shopKey(options.expectedShop));
+        if (targets?.length === 1 && targets[0].shopId && seller.tab?.id === tab.id) {
+          await options.reportProgress?.({ step: '正在恢复上次核实的 Temu 店铺', tabId: tab.id });
+          const restored = await restoreTemuShop(api, seller, targets[0], signal).catch(() => null);
+          signal?.throwIfAborted();
+          if (restored) Object.assign(seller, restored);
+        }
+      }
       if (!seller.name || seller.name === '当前登录的 Temu 店铺' ||
           options.expectedShop && shopKey(seller.name) !== shopKey(options.expectedShop) ||
           options.saveCredential && !credentialLogin ||
