@@ -310,6 +310,67 @@ export async function readProfileMarker(storage) {
   return typeof raw === "string" ? raw.trim() : "";
 }
 
+function withProfileMarkerLock(fn) {
+  const locks = globalThis.navigator?.locks;
+  if (locks && typeof locks.request === "function") {
+    // 与 Hub 的 getOrCreateProfileMarker 共用锁名，避免两处同时生成不同 marker。
+    return locks.request(PROFILE_MARKER_STORAGE_KEY, fn);
+  }
+  return fn();
+}
+
+/**
+ * 读取或生成稳定的每 Profile UUID marker（`savedTabGroupsProfileMarker`）。
+ * 直连模式未运行 Hub 时也能拿到带唯一后缀的 browserProfileHint。
+ * 存储不可写（只读 mock / 受限环境）时返回已有值或空串，绝不每次换新导致 hint 抖动。
+ */
+export async function getOrCreateProfileMarker(storage, { generateMarker } = {}) {
+  let store;
+  try {
+    store = adaptStorageArea(storage);
+  } catch {
+    return "";
+  }
+  const readOrCreate = async () => {
+    let existing = "";
+    try {
+      const raw = await store.get(PROFILE_MARKER_STORAGE_KEY);
+      existing = typeof raw === "string" ? raw.trim() : "";
+    } catch {
+      return "";
+    }
+    if (existing) return existing;
+    const created = generateFreshProfileMarker("", generateMarker);
+    try {
+      await store.set(PROFILE_MARKER_STORAGE_KEY, created);
+      const persisted = await store.get(PROFILE_MARKER_STORAGE_KEY);
+      return typeof persisted === "string" && persisted.trim() === created ? created : "";
+    } catch {
+      return "";
+    }
+  };
+  try {
+    return await withProfileMarkerLock(readOrCreate);
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * 克隆体自愈时轮换 Profile marker（与 applyIdentityRebind 同语义），让克隆出来的两个浏览器
+ * 在 browserProfileHint 上分叉，服务端不会把它们误判为同一台设备去重合并。
+ */
+export async function rotateProfileMarker(storage, { generateMarker } = {}) {
+  const store = adaptStorageArea(storage);
+  return withProfileMarkerLock(async () => {
+    const raw = await store.get(PROFILE_MARKER_STORAGE_KEY);
+    const oldMarker = typeof raw === "string" ? raw.trim() : "";
+    const next = generateFreshProfileMarker(oldMarker, generateMarker);
+    await store.set(PROFILE_MARKER_STORAGE_KEY, next);
+    return next;
+  });
+}
+
 function generateFreshProfileMarker(oldMarker, generateMarker) {
   const maker = typeof generateMarker === "function" ? generateMarker : createUuid;
   for (let attempt = 0; attempt < 8; attempt += 1) {

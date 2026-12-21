@@ -13,6 +13,8 @@ import {
   createSidepanelFlowRelease,
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
+  FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY,
+  rotateDeviceIdForDirect,
 } from "../lib/flow-release/index.js";
 import { FLOW_TASK_POLL_ALARM, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import {
@@ -8724,6 +8726,8 @@ test("relay->direct switch rotates deviceId without revokedState and cold-wake d
       assert.equal(flowCfg.deviceGeneration, 4);
       assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), flowCfg.deviceId);
       assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+      // Intentional relay->direct rotation hands the old row to the server for supersede.
+      assert.equal(await storage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), oldDeviceId);
 
       // Calling setEnabled(false) again while already disabled must NOT rotate a second time.
       const rotatedOnceId = flowCfg.deviceId;
@@ -8783,3 +8787,160 @@ test("relay->direct switch rotates deviceId without revokedState and cold-wake d
     assert.deepEqual(pollerEvents, []);
   }
 });
+
+test("migrateDefaultDirect already in Direct Mode clears stale relay credentials without rotating deviceId", async () => {
+  const storage = createMemoryStorage();
+  const deviceId = "pl-already-direct-device-01";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: GATEWAY,
+    deviceId,
+    deviceGeneration: 2,
+  });
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, deviceId);
+  await saveRelayConfig({
+    enabled: false,
+    preferredLeader: false,
+    port: 47821,
+    relayId: "plr_stale_relay_01",
+    browserToken: "stale-browser-token-01",
+    authSeq: 3,
+  }, storage);
+
+  const client = createRelayClient({
+    storage,
+    sessionStorage: createMemoryStorage(),
+    ports: [47821],
+    alarms: { async create() {}, async clear() {} },
+    fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+    createWebSocket: () => createMockWebSocket(),
+  });
+  try {
+    const migrated = await client.migrateDefaultDirect();
+    assert.deepEqual(migrated, { migrated: true, disabledRelay: false });
+    const flowCfg = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+    assert.equal(flowCfg.deviceId, deviceId, "already-direct device keeps its deviceId");
+    assert.equal(flowCfg.deviceGeneration, 2);
+    assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), deviceId);
+    assert.equal(await storage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), undefined);
+    const relayCfg = await loadRelayConfig(storage);
+    assert.equal(relayCfg.enabled, false);
+    assert.equal(relayCfg.relayId, "");
+    assert.equal(relayCfg.browserToken, "");
+    assert.equal(relayCfg.authSeq, 0);
+    assert.equal(await storage.get(RELAY_DEFAULT_DIRECT_MIGRATION_KEY), true);
+  } finally {
+    await client.disconnect({ keepEnabled: false }).catch(() => {});
+  }
+});
+
+test("rotateDeviceIdForDirect records pendingReplacedDeviceId and keeps the earliest unacknowledged id", async () => {
+  const storage = createMemoryStorage();
+  // No previous device: nothing to supersede.
+  const fresh = await rotateDeviceIdForDirect({ storage });
+  assert.equal(fresh.rotated, true);
+  assert.equal(fresh.previousDeviceId, "");
+  assert.equal(await storage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), undefined);
+
+  const oldId = "pl-rotate-old-01";
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { enabled: true, baseUrl: GATEWAY, deviceId: oldId, deviceGeneration: 1 });
+  await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, oldId);
+  const first = await rotateDeviceIdForDirect({ storage });
+  assert.equal(first.rotated, true);
+  assert.equal(first.previousDeviceId, oldId);
+  assert.notEqual(first.deviceId, oldId);
+  assert.equal(await storage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), oldId);
+
+  // The intermediate id never reached the server, so the original row stays the one to supersede.
+  const second = await rotateDeviceIdForDirect({ storage });
+  assert.equal(second.rotated, true);
+  assert.equal(second.previousDeviceId, first.deviceId);
+  assert.equal(await storage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), oldId);
+
+  // Once the poller acknowledges (clears) the key, the next rotation records the current id.
+  await storage.remove(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY);
+  const third = await rotateDeviceIdForDirect({ storage });
+  assert.equal(await storage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), second.deviceId);
+  assert.equal(third.previousDeviceId, second.deviceId);
+
+  // A revoked device never rotates and never writes the key.
+  const revokedStorage = createMemoryStorage();
+  await revokedStorage.set(FLOW_RELEASE_STORAGE_KEYS.revokedState, { revoked: true, revokedDeviceId: "pl-revoked-01" });
+  const refused = await rotateDeviceIdForDirect({ storage: revokedStorage });
+  assert.equal(refused.rotated, false);
+  assert.equal(await revokedStorage.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), undefined);
+});
+
+for (const [label, serverRemoval, expectPending] of [
+  ["remote row left behind (remoteRemoved=false)", { outcome: "offline", remoteRemoved: false, httpStatus: null, message: "offline" }, true],
+  ["remote row already deleted (remoteRemoved=true)", { outcome: "deleted", remoteRemoved: true, httpStatus: 200, message: "" }, false],
+  ["server-side revocation without removal receipt", null, false],
+]) {
+  for (const entry of ["reconnectDevice", "connectGateway"]) {
+    test(`${entry} revoked recovery persists pendingReplacedDeviceId only when ${label}`, async (t) => {
+      const backing = new Map();
+      const local = {
+        async get(keys) {
+          if (keys == null) return Object.fromEntries(backing);
+          const list = Array.isArray(keys) ? keys : typeof keys === "string" ? [keys] : Object.keys(keys);
+          const out = {};
+          for (const k of list) if (backing.has(k)) out[k] = backing.get(k);
+          return out;
+        },
+        async set(obj) { for (const [k, v] of Object.entries(obj || {})) backing.set(k, v); },
+        async remove(keys) { for (const k of Array.isArray(keys) ? keys : [keys]) backing.delete(k); },
+      };
+      const revokedId = "pl-revoked-before-reconnect";
+      await local.set({
+        [FLOW_RELEASE_STORAGE_KEYS.config]: {
+          enabled: true,
+          baseUrl: GATEWAY,
+          deviceGeneration: 4,
+          trustedPublicKeys: { "key-1": "MCowBQYDK2VwAyEAfixturefixturefixturefixturefixturefixture=" },
+        },
+        [FLOW_RELEASE_STORAGE_KEYS.revokedState]: {
+          revoked: true,
+          revokedDeviceId: revokedId,
+          reason: "device_removed",
+          gatewayBase: GATEWAY,
+          ...(serverRemoval ? { serverRemoval } : {}),
+        },
+      });
+      const prevChrome = globalThis.chrome;
+      const prevFetch = globalThis.fetch;
+      globalThis.chrome = {
+        runtime: {
+          id: EXT_ID,
+          getURL: (p) => `chrome-extension://${EXT_ID}/${p}`,
+          getManifest: () => ({ version: "0.12.32" }),
+          sendMessage: async () => ({ ok: true }),
+        },
+        storage: { local },
+        permissions: { contains: async () => true, request: async () => true },
+      };
+      globalThis.fetch = async (url) => {
+        if (String(url).endsWith("flow-release-defaults.json")) return jsonResponse({}, 404);
+        throw new Error(`unexpected fetch: ${url}`);
+      };
+      t.after(() => {
+        globalThis.chrome = prevChrome;
+        globalThis.fetch = prevFetch;
+      });
+
+      const flow = await createSidepanelFlowRelease();
+      const result = entry === "reconnectDevice"
+        ? await flow.reconnectDevice({ baseUrl: GATEWAY })
+        : await flow.connectGateway({ baseUrl: GATEWAY, fetchKeys: false, signingKeys: { "key-1": "MCowBQYDK2VwAyEAfixturefixturefixturefixturefixturefixture=" } });
+      assert.equal(result.ok, true, JSON.stringify(result));
+      const newId = backing.get(FLOW_RELEASE_DEVICE_ID_KEY);
+      assert.match(newId, /^pl-/);
+      assert.notEqual(newId, revokedId);
+      assert.equal(backing.has(FLOW_RELEASE_STORAGE_KEYS.revokedState), false);
+      if (expectPending) {
+        assert.equal(backing.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), revokedId);
+      } else {
+        assert.equal(backing.has(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), false);
+      }
+    });
+  }
+}

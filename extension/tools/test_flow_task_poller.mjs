@@ -27,12 +27,20 @@ import {
   FLOW_TASK_POLL_ALARM,
   FLOW_TASK_ROUTES,
   FLOW_TASK_STORAGE_KEYS,
+  PENDING_REPLACED_DEVICE_ID_KEY,
 } from "../lib/flow-release/task-contract.js";
-import { RELAY_CONFIG_STORAGE_KEY, RELAY_STATUS_STORAGE_KEY } from "../lib/relay/identity.js";
+import {
+  getOrCreateProfileMarker,
+  PROFILE_MARKER_STORAGE_KEY,
+  RELAY_CONFIG_STORAGE_KEY,
+  RELAY_STATUS_STORAGE_KEY,
+  rotateProfileMarker,
+} from "../lib/relay/identity.js";
 import { createBridgeExecutor } from "../lib/relay/bridge-executor.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 
 const GATEWAY = "https://gateway.example";
+const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const PACKAGED = Object.freeze({
   enabled: true,
   locked: true,
@@ -625,13 +633,17 @@ test("5xx and network failures use exponential backoff and reset after a success
   });
   await seed(h);
   for (let i = 0; i < 6; i += 1) await h.poller.poll();
-  assert.deepEqual(h.alarmLog.filter(item => item.op === "create").map(item => item.info.delayInMinutes), [1, 2, 4, 8, 10, 10]);
+  // Fast ladder: 3s / 8s / 20s ride a short timer (alarm floored at 0.5min as a safety net), then 1min, 2min cap.
+  assert.deepEqual(h.timers.map(item => item.ms), [3_000, 8_000, 20_000]);
+  assert.deepEqual(h.alarmLog.filter(item => item.op === "create").map(item => item.info.delayInMinutes), [0.5, 0.5, 0.5, 1, 2, 2]);
   assert.equal(h.armed().length, 0);
   assert.equal((await h.poller.getStatus()).state, "backoff");
   await h.poller.poll();
   assert.equal(h.lastAlarm().info.delayInMinutes, 1);
   await h.poller.poll();
-  assert.equal(h.lastAlarm().info.delayInMinutes, 1);
+  assert.equal(h.armed().length, 1);
+  assert.equal(h.armed()[0].ms, 3_000, "success resets the ladder back to the first 3s step");
+  assert.equal(h.lastAlarm().info.delayInMinutes, 0.5);
   assert.match((await h.poller.getStatus()).lastError, /offline|http_5/);
 });
 
@@ -751,7 +763,9 @@ test("poll verifies Ed25519, runs web-page-collector once, and reports provenanc
   assert.equal(h.polls()[0].body.extensionId, "ext-test");
   assert.equal(h.polls()[0].body.shellVersion, "0.12.2");
   assert.equal(h.polls()[0].body.browserVendor, "chrome");
-  assert.equal(h.polls()[0].body.browserProfileHint, detectBrowserProfileHint(h.navigator));
+  const autoMarker = await h.local.get(PROFILE_MARKER_STORAGE_KEY);
+  assert.match(autoMarker, UUID_V4_RE, "direct poll lazily creates a stable per-profile UUID marker");
+  assert.equal(h.polls()[0].body.browserProfileHint, detectBrowserProfileHint(h.navigator, { profileMarker: autoMarker }));
   assert.deepEqual(h.polls()[0].body.supportedFlows, ["web-page-collector", "xhs-lead-discovery"]);
   assert.equal(h.polls()[0].body.busy, false);
   assert.equal(seen.prepare.flowId, "web-page-collector");
@@ -3479,12 +3493,14 @@ test("P1 #2: previousInstanceId carries across Chrome restart until first succes
     const secondInstanceId = restarted.polls()[0].body.instanceId;
     assert.notEqual(secondInstanceId, initialInstanceId);
     assert.equal(restarted.polls()[0].body.previousInstanceId, initialInstanceId);
-    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), secondInstanceId);
+    // lastInstanceId only advances after the server acknowledges the new instance.
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), initialInstanceId);
 
     // Poll #2 retries with previousInstanceId still intact because poll #1 failed, then succeeds.
     await restarted.poller.pollNow();
     assert.equal(restarted.polls()[1].body.instanceId, secondInstanceId);
     assert.equal(restarted.polls()[1].body.previousInstanceId, initialInstanceId);
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), secondInstanceId);
 
     // Poll #3 omits previousInstanceId now that handoff succeeded.
     await restarted.poller.pollNow();
@@ -3975,5 +3991,319 @@ test("P1 #6: host permission pre-check, 403 cross_site_forbidden classification,
     assert.equal(res.ok, false);
     assert.equal(res.errorCode, "PAGE_ACCESS_DENIED");
     assert.deepEqual(promptCalls, [], "headless bridge must never invoke interactive permission prompts");
+  });
+});
+
+test("dedup: lastInstanceId only advances after a 2xx non-conflict poll, so quick reloads never fake a conflict", async (t) => {
+  await t.test("two reloads before any accepted poll keep handing off the last acknowledged instance", async () => {
+    const local = createMemoryStorage();
+    const first = await createHarness({ storage: local, onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await seed(first);
+    await first.poller.poll();
+    const acknowledged = first.polls()[0].body.instanceId;
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), acknowledged);
+
+    // Reload #1: fresh session, poll never reaches the server.
+    const reload1 = await createHarness({
+      storage: local,
+      onFetch: () => { throw new Error("offline"); },
+    });
+    await reload1.poller.poll();
+    const transient = reload1.polls()[0].body.instanceId;
+    assert.notEqual(transient, acknowledged);
+    assert.equal(reload1.polls()[0].body.previousInstanceId, acknowledged);
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), acknowledged, "unacknowledged mint must not clobber lastInstanceId");
+
+    // Reload #2: still hands off the acknowledged id, never the transient one.
+    const reload2 = await createHarness({ storage: local, onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await reload2.poller.poll();
+    const current = reload2.polls()[0].body.instanceId;
+    assert.notEqual(current, transient);
+    assert.equal(reload2.polls()[0].body.previousInstanceId, acknowledged);
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), current);
+    await reload2.poller.pollNow();
+    assert.equal(reload2.polls()[1].body.previousInstanceId, undefined);
+  });
+
+  await t.test("service-worker restart inside the same browser session keeps the pending handoff", async () => {
+    const local = createMemoryStorage();
+    await local.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, "inst-acknowledged");
+    const session = createMemoryStorage();
+    const before = await createHarness({
+      storage: local,
+      sessionStorage: session,
+      onFetch: () => jsonResponse({}, 503),
+    });
+    await seed(before);
+    await before.poller.poll();
+    const minted = before.polls()[0].body.instanceId;
+    assert.equal(before.polls()[0].body.previousInstanceId, "inst-acknowledged");
+
+    // Same session storage (SW restart), module memory lost.
+    const after = await createHarness({
+      storage: local,
+      sessionStorage: session,
+      onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }),
+    });
+    await after.poller.poll();
+    assert.equal(after.polls()[0].body.instanceId, minted);
+    assert.equal(after.polls()[0].body.previousInstanceId, "inst-acknowledged");
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), minted);
+  });
+
+  await t.test("a deviceIdConflict response does not persist lastInstanceId; the next accepted poll does", async () => {
+    const local = createMemoryStorage();
+    await local.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, "inst-old");
+    const h = await createHarness({
+      storage: local,
+      onFetch: (call, calls) => (
+        calls.filter(item => item.url.endsWith("/tasks/poll")).length === 1
+          ? jsonResponse({ deviceIdConflict: true, suggestedDeviceId: "pl-conflict-healed-1234" })
+          : jsonResponse({ nextPollAfterMs: 8_000 })
+      ),
+    });
+    await seed(h);
+    await h.poller.poll();
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), "inst-old");
+    await h.poller.pollNow();
+    assert.equal(h.polls()[1].body.deviceId, "pl-conflict-healed-1234");
+    assert.equal(await local.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId), h.polls()[1].body.instanceId);
+  });
+});
+
+test("dedup: stable per-profile UUID marker in browserProfileHint, rotated on clone heal", async (t) => {
+  await t.test("direct poll creates the marker once and reuses it", async () => {
+    const h = await createHarness({ onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await seed(h);
+    assert.equal(await h.local.get(PROFILE_MARKER_STORAGE_KEY), undefined);
+    await h.poller.poll();
+    const marker = await h.local.get(PROFILE_MARKER_STORAGE_KEY);
+    assert.match(marker, UUID_V4_RE);
+    await h.poller.pollNow();
+    assert.equal(await h.local.get(PROFILE_MARKER_STORAGE_KEY), marker);
+    const expected = detectBrowserProfileHint(h.navigator, { profileMarker: marker });
+    assert.ok(expected.endsWith(marker), "hint carries the UUID suffix instead of a generic macOS · chrome/N");
+    assert.equal(h.polls()[0].body.browserProfileHint, expected);
+    assert.equal(h.polls()[1].body.browserProfileHint, expected);
+  });
+
+  await t.test("an existing Hub/Relay marker is preserved as-is", async () => {
+    const h = await createHarness({ onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await seed(h);
+    await h.local.set(PROFILE_MARKER_STORAGE_KEY, "11111111-2222-4333-8444-555555555555");
+    await h.poller.poll();
+    assert.equal(await h.local.get(PROFILE_MARKER_STORAGE_KEY), "11111111-2222-4333-8444-555555555555");
+    assert.equal(
+      h.polls()[0].body.browserProfileHint,
+      detectBrowserProfileHint(h.navigator, { profileMarker: "11111111-2222-4333-8444-555555555555" }),
+    );
+  });
+
+  await t.test("read-only marker storage degrades to the generic hint without failing the poll", async () => {
+    const inner = createMemoryStorage();
+    const readOnlyMarker = {
+      ...inner,
+      async set(key, value) {
+        if (key === PROFILE_MARKER_STORAGE_KEY) throw new Error("read-only");
+        return inner.set(key, value);
+      },
+    };
+    const h = await createHarness({ storage: readOnlyMarker, onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await seed(h);
+    assert.deepEqual(await h.poller.poll(), { ok: true, task: null });
+    assert.equal(h.polls()[0].body.browserProfileHint, detectBrowserProfileHint(h.navigator));
+  });
+
+  await t.test("getOrCreateProfileMarker / rotateProfileMarker work on chrome-style and broken areas", async () => {
+    const bag = {};
+    const chromeArea = {
+      async get(key) { return Object.hasOwn(bag, key) ? { [key]: bag[key] } : {}; },
+      async set(items) { Object.assign(bag, items); },
+      async remove(key) { delete bag[key]; },
+      async clear() {},
+    };
+    const created = await getOrCreateProfileMarker(chromeArea);
+    assert.match(created, UUID_V4_RE);
+    assert.equal(bag[PROFILE_MARKER_STORAGE_KEY], created);
+    assert.equal(await getOrCreateProfileMarker(chromeArea), created);
+    const rotated = await rotateProfileMarker(chromeArea);
+    assert.match(rotated, UUID_V4_RE);
+    assert.notEqual(rotated, created);
+    assert.equal(bag[PROFILE_MARKER_STORAGE_KEY], rotated);
+
+    assert.equal(await getOrCreateProfileMarker({ async get() { return {}; } }), "", "no setter → empty, never throws");
+    assert.equal(await getOrCreateProfileMarker({ get: 1 }), "", "unusable area → empty, never throws");
+    const silentNoop = { async get() { return undefined; }, async set(_key, _value) {} };
+    assert.equal(await getOrCreateProfileMarker(silentNoop), "", "write that does not stick is not reported as stable");
+  });
+
+  await t.test("healDeviceConflict rotates the marker so cloned browsers diverge, without writing replacedDeviceId", async () => {
+    const h = await createHarness({
+      onFetch: (call, calls) => (
+        calls.filter(item => item.url.endsWith("/tasks/poll")).length === 1
+          ? jsonResponse({ deviceIdConflict: true, suggestedDeviceId: "pl-clone-healed-abcd" })
+          : jsonResponse({ nextPollAfterMs: 8_000 })
+      ),
+    });
+    await seed(h);
+    await h.local.set(PROFILE_MARKER_STORAGE_KEY, "cloned-marker-shared");
+    assert.deepEqual(await h.poller.poll(), { ok: true, healed: true });
+    assert.match(h.polls()[0].body.browserProfileHint, /cloned-marker-shared$/);
+    const rotated = await h.local.get(PROFILE_MARKER_STORAGE_KEY);
+    assert.match(rotated, UUID_V4_RE);
+    assert.notEqual(rotated, "cloned-marker-shared");
+    assert.equal(await h.local.get(PENDING_REPLACED_DEVICE_ID_KEY), undefined, "clone heal must never mark a replacement");
+
+    await h.poller.pollNow();
+    assert.equal(h.polls()[1].body.deviceId, "pl-clone-healed-abcd");
+    assert.equal(h.polls()[1].body.replacedDeviceId, undefined);
+    assert.equal(h.polls()[1].body.browserProfileHint, detectBrowserProfileHint(h.navigator, { profileMarker: rotated }));
+  });
+});
+
+test("dedup: 401 relay_unauthorized rotation sends explicit replacedDeviceId until the first accepted poll", async (t) => {
+  assert.equal(PENDING_REPLACED_DEVICE_ID_KEY, "pagelens.flowRelease.pendingReplacedDeviceId.v1");
+  assert.equal(FLOW_TASK_STORAGE_KEYS.pendingReplacedDeviceId, PENDING_REPLACED_DEVICE_ID_KEY);
+
+  await t.test("inline rotation persists the old id, carries it, and clears it on 2xx", async () => {
+    const h = await createHarness({
+      onFetch: () => (
+        h.polls().length === 1
+          ? jsonResponse({ ok: false, code: "relay_unauthorized" }, 401)
+          : jsonResponse({ nextPollAfterMs: 8_000 })
+      ),
+    });
+    await seed(h, { deviceId: "pl-legacy-relay-device" });
+    assert.equal(h.polls().length, 0);
+    assert.deepEqual(await h.poller.poll(), { ok: true, task: null });
+    assert.equal(h.polls()[0].body.replacedDeviceId, undefined);
+    const rotatedId = h.polls()[1].body.deviceId;
+    assert.notEqual(rotatedId, "pl-legacy-relay-device");
+    assert.equal(h.polls()[1].body.replacedDeviceId, "pl-legacy-relay-device");
+    assert.equal(await h.local.get(PENDING_REPLACED_DEVICE_ID_KEY), undefined, "cleared after accepted poll");
+    await h.poller.pollNow();
+    assert.equal(h.polls()[2].body.replacedDeviceId, undefined);
+  });
+
+  await t.test("a failed retry keeps replacedDeviceId pending for the next poll", async () => {
+    let n = 0;
+    const h = await createHarness({
+      onFetch: (call) => {
+        if (!call.url.endsWith("/tasks/poll")) return jsonResponse({ ok: true });
+        n += 1;
+        if (n === 1) return jsonResponse({ ok: false, code: "relay_unauthorized" }, 401);
+        if (n === 2) return jsonResponse({}, 503);
+        return jsonResponse({ nextPollAfterMs: 8_000 });
+      },
+    });
+    await seed(h, { deviceId: "pl-legacy-relay-device" });
+    await h.poller.poll();
+    assert.equal(await h.local.get(PENDING_REPLACED_DEVICE_ID_KEY), "pl-legacy-relay-device");
+    await h.poller.pollNow();
+    assert.equal(h.polls()[2].body.replacedDeviceId, "pl-legacy-relay-device");
+    assert.equal(h.polls()[2].body.deviceId, h.polls()[1].body.deviceId);
+    assert.equal(await h.local.get(PENDING_REPLACED_DEVICE_ID_KEY), undefined);
+  });
+
+  await t.test("injected flowRelease.rotateDeviceIdForDirect also records the replaced id", async () => {
+    const h = await createHarness({
+      flowRelease: {
+        async rotateDeviceIdForDirect() {
+          const current = await h.local.get(FLOW_RELEASE_STORAGE_KEYS.config);
+          await h.local.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...current, deviceId: "pl-injected-rotated" });
+          await h.local.set(FLOW_RELEASE_DEVICE_ID_KEY, "pl-injected-rotated");
+          return { ok: true, deviceId: "pl-injected-rotated" };
+        },
+      },
+      onFetch: () => (
+        h.polls().length === 1
+          ? jsonResponse({ ok: false, code: "relay_unauthorized" }, 401)
+          : jsonResponse({ nextPollAfterMs: 8_000 })
+      ),
+    });
+    await seed(h);
+    await h.poller.poll();
+    assert.equal(h.polls()[1].body.deviceId, "pl-injected-rotated");
+    assert.equal(h.polls()[1].body.replacedDeviceId, SAVED.deviceId);
+    assert.equal(await h.local.get(PENDING_REPLACED_DEVICE_ID_KEY), undefined);
+  });
+
+  await t.test("a pending id equal to the current deviceId is never sent", async () => {
+    const h = await createHarness({ onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await seed(h);
+    await h.local.set(PENDING_REPLACED_DEVICE_ID_KEY, SAVED.deviceId);
+    await h.poller.poll();
+    assert.equal(h.polls()[0].body.replacedDeviceId, undefined);
+  });
+
+  await t.test("revocation clears the pending replacement", async () => {
+    const h = await createHarness({ onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }) });
+    await seed(h);
+    await h.local.set(PENDING_REPLACED_DEVICE_ID_KEY, "pl-some-old-device");
+    const revoked = await h.poller.onDeviceRevoked({ deviceId: SAVED.deviceId });
+    assert.equal(revoked.state, "revoked");
+    assert.equal(await h.local.get(PENDING_REPLACED_DEVICE_ID_KEY), undefined);
+  });
+});
+
+test("reconnect: fast backoff ladder, manual/event retries reset it, and sw.js wires online + permissions.onAdded", async (t) => {
+  await t.test("pollNow resets the failure streak by default; resetBackoff:false escalates", async () => {
+    const h = await createHarness({ onFetch: () => jsonResponse({}, 503) });
+    await seed(h);
+    for (let i = 0; i < 4; i += 1) await h.poller.poll();
+    assert.equal(h.lastAlarm().info.delayInMinutes, 1, "4th failure reaches the 60s step");
+    await h.poller.pollNow();
+    assert.equal(h.armed().length, 1);
+    assert.equal(h.armed()[0].ms, 3_000, "manual retry restarts at 3s instead of escalating");
+    await h.poller.pollNow({ resetBackoff: false });
+    assert.equal(h.armed()[0].ms, 8_000);
+    await h.poller.pollNow({ waitForInFlight: true });
+    assert.equal(h.armed()[0].ms, 3_000, "joined manual poll also resets");
+  });
+
+  await t.test("kick({resetBackoff:true}) cancels the pending backoff and reconnects immediately", async () => {
+    let online = false;
+    const h = await createHarness({
+      onFetch: () => {
+        if (!online) throw new Error("offline");
+        return jsonResponse({ nextPollAfterMs: 8_000 });
+      },
+    });
+    await seed(h);
+    for (let i = 0; i < 3; i += 1) await h.poller.poll();
+    assert.equal(h.armed()[0].ms, 20_000);
+    await h.poller.kick();
+    assert.equal(h.armed().length, 0, "plain kick keeps escalating to the alarm-only 60s step");
+    assert.equal(h.lastAlarm().info.delayInMinutes, 1);
+    online = true;
+    const pollsBefore = h.polls().length;
+    const result = await h.poller.kick({ resetBackoff: true });
+    assert.deepEqual(result, { ok: true, task: null });
+    assert.equal(h.polls().length, pollsBefore + 1);
+    assert.equal((await h.poller.getStatus()).state, "idle");
+    online = false;
+    await h.poller.poll();
+    assert.equal(h.armed()[0].ms, 3_000, "streak was reset by the event-driven kick");
+  });
+
+  await t.test("permission grant + kick clears permission_required right away", async () => {
+    let granted = false;
+    const h = await createHarness({
+      permissions: { async contains() { return granted; } },
+      onFetch: () => jsonResponse({ nextPollAfterMs: 8_000 }),
+    });
+    await seed(h);
+    assert.deepEqual(await h.poller.poll(), { ok: false, code: "permission_required" });
+    assert.equal((await h.poller.getStatus()).state, "permission_required");
+    granted = true;
+    assert.deepEqual(await h.poller.kick({ resetBackoff: true }), { ok: true, task: null });
+    assert.equal((await h.poller.getStatus()).state, "idle");
+  });
+
+  await t.test("sw.js registers online and permissions.onAdded wakeups", () => {
+    const source = readFileSync(new URL("../sw.js", import.meta.url), "utf8");
+    assert.match(source, /flowTasks\.kick\?\.\(\{ resetBackoff: true \}\)/);
+    assert.match(source, /self\.addEventListener\("online", \(\) => wakeFlowTasks\(\)\)/);
+    assert.match(source, /chrome\.permissions\?\.onAdded\?\.addListener\(\(added\) => \{\s*if \(added\?\.origins\?\.length\) wakeFlowTasks\(\);/);
   });
 });

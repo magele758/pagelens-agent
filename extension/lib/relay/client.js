@@ -2580,9 +2580,11 @@ export function createRelayClient(deps = {}) {
         return { migrated: true, disabledRelay: true };
       }
       if (config.relayId || config.browserToken) {
+        // 已经是直连模式：只清掉残留的中继凭据，不再主动换 deviceId。
+        // 若服务端确实把该 deviceId 认作中继设备，task-poller 会在 401 relay_unauthorized 时自愈轮换一次。
         const [relayRev, sharedRev] = await Promise.all([readRelayRevocation(), readSharedRevocation()]);
         if (!relayRev && !sharedRev) {
-          await rotateDeviceIdForDirect({ storage }).catch(() => {});
+          await clearRelayCredentials(storage, { keepEnabled: false }).catch(() => {});
         }
       }
       await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);

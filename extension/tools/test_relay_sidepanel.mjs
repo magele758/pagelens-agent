@@ -3388,3 +3388,211 @@ test("devForm submit clears revokedState and recovers a revoked device", async (
   assert.match(ctx.q("[data-flow-release=device]").textContent, /pl-dev-fresh-01/);
   assert.deepEqual(ctx.jsdomErrors, []);
 });
+
+function pollNowMessages(ctx) {
+  return ctx.sentMessages.filter((m) => m?.type === "pl.flowTasks.pollNow");
+}
+
+test("reconnect button stays hidden when direct polling is healthy, disconnected, or polling is off", async (t) => {
+  const healthy = mountPanel(t, { flowStatus: connectedGatewayStatus() });
+  await flushMicrotasks(12);
+  assert.equal(healthy.q("#btn-flow-release-reconnect").hidden, true);
+
+  const disconnected = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ enabled: false, taskPollingEnabled: false }),
+    pollerStatus: { state: "backoff", lastError: "network", browserVendor: "chrome", nextPollAt: 0 },
+  });
+  await flushMicrotasks(12);
+  assert.equal(disconnected.q("#btn-flow-release-reconnect").hidden, true);
+
+  const pollingOff = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    pollerStatus: { state: "error", lastError: "network", browserVendor: "chrome", nextPollAt: 0 },
+  });
+  await flushMicrotasks(12);
+  assert.equal(pollingOff.q("#btn-flow-release-reconnect").hidden, true);
+
+  const runtimeDown = mountPanel(t, { flowStatus: connectedGatewayStatus() });
+  runtimeDown.window.chrome.runtime.sendMessage = async () => { throw new Error("Extension context invalidated"); };
+  runtimeDown.q("#btn-flow-release-poll-now").click();
+  await flushMicrotasks(12);
+  assert.equal(runtimeDown.q("#btn-flow-release-reconnect").hidden, true, "panel-synthesized runtime errors do not offer reconnect");
+  for (const ctx of [healthy, disconnected, pollingOff, runtimeDown]) assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+for (const state of ["backoff", "error", "auth_required", "permission_required"]) {
+  test(`degraded direct poller (${state}) exposes 立即重连 on the existing reconnect button`, async (t) => {
+    const ctx = mountPanel(t, {
+      flowStatus: connectedGatewayStatus(),
+      pollerStatus: { state, lastError: state === "permission_required" ? "cross_site_forbidden" : state, browserVendor: "chrome", nextPollAt: 0 },
+    });
+    await flushMicrotasks(12);
+    const button = ctx.q("#btn-flow-release-reconnect");
+    assert.equal(button.hidden, false);
+    assert.equal(button.textContent, "立即重连");
+    assert.equal(button.dataset.reconnectMode, state);
+    if (state === "permission_required") {
+      assert.match(ctx.q("[data-flow-release=poller]").textContent, /缺少网关站点权限/);
+    }
+    assert.deepEqual(ctx.jsdomErrors, []);
+  });
+}
+
+test("revoked device keeps the 重新连接 label on the reconnect button", async (t) => {
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({
+      deviceId: "",
+      revoked: true,
+      revokedState: { revoked: true, reason: "device_revoked", gatewayBase: "https://gw.example.com/ai-agent-node" },
+    }),
+    pollerStatus: { state: "backoff", lastError: "network", browserVendor: "chrome", nextPollAt: 0 },
+  });
+  await flushMicrotasks(12);
+  const button = ctx.q("#btn-flow-release-reconnect");
+  assert.equal(button.hidden, false);
+  assert.equal(button.textContent, "重新连接");
+  assert.equal(button.dataset.reconnectMode, "revoked");
+});
+
+test("立即重连 resets backoff, waits for the poll, and hides once the poller recovers", async (t) => {
+  const pollerStatus = { state: "backoff", lastError: "http_503", browserVendor: "chrome", nextPollAt: 0 };
+  let reconnectDeviceCalls = 0;
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus,
+    pollNowResult: () => {
+      Object.assign(pollerStatus, { state: "idle", lastError: "", lastSuccessAt: 1_700_000_100_000 });
+      return { ok: true };
+    },
+    flowRelease: { reconnectDevice: async () => { reconnectDeviceCalls += 1; return { ok: true }; } },
+  });
+  await flushMicrotasks(12);
+  const button = ctx.q("#btn-flow-release-reconnect");
+  assert.equal(button.hidden, false);
+  button.click();
+  await flushMicrotasks(20);
+  assert.deepEqual(pollNowMessages(ctx).map(({ resetBackoff, waitForInFlight }) => ({ resetBackoff, waitForInFlight })), [
+    { resetBackoff: true, waitForInFlight: true },
+  ]);
+  assert.equal(reconnectDeviceCalls, 0, "a degraded poller never mints a new deviceId");
+  assert.equal(button.hidden, true);
+  assert.equal(button.disabled, false);
+  const statusEl = ctx.q("[data-flow-release=status]");
+  assert.equal(statusEl.dataset.tone, "ok");
+  assert.match(statusEl.textContent, /已重新连接任务通道/);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("立即重连 keeps login guidance when the poller is still auth_required", async (t) => {
+  const pollerStatus = { state: "auth_required", lastError: "auth_required", browserVendor: "chrome", nextPollAt: 0 };
+  const ctx = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus,
+    pollNowResult: { ok: false, code: "auth_required", status: 401 },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-reconnect").click();
+  await flushMicrotasks(20);
+  assert.equal(pollNowMessages(ctx).length, 1);
+  assert.equal(pollNowMessages(ctx)[0].resetBackoff, true);
+  const statusEl = ctx.q("[data-flow-release=status]");
+  assert.equal(statusEl.dataset.tone, "alert");
+  assert.match(statusEl.textContent, /仍未登录公司网关.*打开管理台 \/ 登录/);
+  const opsLink = ctx.q("#flow-release-ops-link");
+  assert.equal(opsLink.hidden, false);
+  assert.match(opsLink.getAttribute("href"), /\/ai-agent-web\/ops$/);
+  assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, false);
+  assert.equal(ctx.q("#btn-flow-release-reconnect").textContent, "立即重连");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+for (const granted of [true, false]) {
+  test(`立即重连 on permission_required requests gateway host permission (${granted ? "granted" : "denied"})`, async (t) => {
+    const pollerStatus = { state: "permission_required", lastError: "cross_site_forbidden", browserVendor: "chrome", nextPollAt: 0 };
+    const requests = [];
+    const ctx = mountPanel(t, {
+      flowStatus: connectedGatewayStatus(),
+      pollerStatus,
+      permissions: {
+        contains: async () => false,
+        request: async (req) => {
+          requests.push(req);
+          return granted;
+        },
+      },
+      pollNowResult: () => {
+        Object.assign(pollerStatus, { state: "idle", lastError: "", lastSuccessAt: 1_700_000_200_000 });
+        return { ok: true };
+      },
+    });
+    await flushMicrotasks(12);
+    ctx.q("#btn-flow-release-reconnect").click();
+    await flushMicrotasks(20);
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0].origins.length, 1);
+    assert.match(requests[0].origins[0], /^https:\/\/gw\.example\.com\//);
+    const statusEl = ctx.q("[data-flow-release=status]");
+    if (granted) {
+      assert.deepEqual(pollNowMessages(ctx).map((m) => m.resetBackoff === true && m.waitForInFlight === true), [true]);
+      assert.equal(statusEl.dataset.tone, "ok");
+      assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, true);
+    } else {
+      assert.equal(pollNowMessages(ctx).length, 0, "denied permission never polls");
+      assert.equal(statusEl.dataset.tone, "alert");
+      assert.match(statusEl.textContent, /Chrome 域权限/);
+      assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, false);
+    }
+    assert.deepEqual(ctx.jsdomErrors, []);
+  });
+}
+
+for (const state of ["auth_required", "backoff", "error", "permission_required"]) {
+  test(`检查更新并同步 wakes a ${state} poller with resetBackoff after a successful catalog`, async (t) => {
+    const pollerStatus = { state, lastError: state, browserVendor: "chrome", nextPollAt: 0 };
+    const ctx = mountPanel(t, {
+      flowStatus: connectedGatewayStatus(),
+      pollerStatus,
+      onCatalogRefresh: async () => ({ ok: true, mode: "remote", flows: [] }),
+      pollNowResult: () => {
+        Object.assign(pollerStatus, { state: "idle", lastError: "", lastSuccessAt: 1_700_000_300_000 });
+        return { ok: true };
+      },
+    });
+    await flushMicrotasks(12);
+    assert.equal(pollNowMessages(ctx).length, 0);
+    ctx.q("#btn-flow-release-sync").click();
+    await flushMicrotasks(30);
+    const polls = pollNowMessages(ctx);
+    assert.equal(polls.length, 1);
+    assert.equal(polls[0].resetBackoff, true);
+    assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, true, "poller recovered after the sync wake-up");
+    assert.match(ctx.q("[data-flow-release=poller]").textContent, /轮询 空闲/);
+    assert.deepEqual(ctx.jsdomErrors, []);
+  });
+}
+
+test("检查更新并同步 does not poll when the catalog fails or the poller is already healthy", async (t) => {
+  const failing = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    pollerStatus: { state: "auth_required", lastError: "auth_required", browserVendor: "chrome", nextPollAt: 0 },
+    onCatalogRefresh: async () => ({ ok: false, mode: "remote", code: "auth_required", flows: [] }),
+  });
+  const healthy = mountPanel(t, {
+    flowStatus: connectedGatewayStatus(),
+    onCatalogRefresh: async () => ({ ok: true, mode: "remote", flows: [] }),
+  });
+  const pollingOff = mountPanel(t, {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    pollerStatus: { state: "backoff", lastError: "network", browserVendor: "chrome", nextPollAt: 0 },
+    onCatalogRefresh: async () => ({ ok: true, mode: "remote", flows: [] }),
+  });
+  await flushMicrotasks(12);
+  for (const ctx of [failing, healthy, pollingOff]) {
+    ctx.q("#btn-flow-release-sync").click();
+  }
+  await flushMicrotasks(30);
+  for (const ctx of [failing, healthy, pollingOff]) {
+    assert.equal(pollNowMessages(ctx).length, 0);
+    assert.deepEqual(ctx.jsdomErrors, []);
+  }
+});

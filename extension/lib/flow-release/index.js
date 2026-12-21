@@ -25,6 +25,10 @@ export const XHS_PILOT_FLOW_ID = "xhs-lead-discovery";
 export const FLOW_RELEASE_DEVICE_ID_KEY = FLOW_RELEASE_STORAGE_KEYS.deviceId;
 export const FLOW_RELEASE_DEVICE_NAME_KEY = FLOW_TASK_STORAGE_KEYS.deviceName;
 export const FLOW_RELEASE_TASK_POLLING_KEY = FLOW_TASK_STORAGE_KEYS.taskPollingEnabled;
+// 主动轮换（同一浏览器 profile 换新 deviceId）时记下旧 deviceId。task-poller 在下一次
+// /tasks/poll 里以 replacedDeviceId 发给服务端，首个被接受的 2xx 响应后清除。
+// healDeviceConflict（克隆冲突，旧 deviceId 仍归另一台活着的浏览器）绝不能写这个键。
+export const FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY = "pagelens.flowRelease.pendingReplacedDeviceId.v1";
 const CATALOG_UNAVAILABLE = "暂时无法读取远程工作流目录，请检查网关连接后重试。";
 const CONFIG_CHANGED = "远程工作流配置已变更，请重新打开跨境助手侧栏。";
 const INVALID_URL = "请输入有效的公司网关地址（https://...）。";
@@ -71,6 +75,33 @@ function randomDeviceId() {
 function createDeviceId() {
   const uuid = globalThis.crypto?.randomUUID?.();
   return uuid ? `pl-${uuid}` : randomDeviceId();
+}
+
+/**
+ * 计算本次主动轮换要写入的 pendingReplacedDeviceId。
+ * 若已有未确认的旧值，说明当前 deviceId 还没被服务端接受过（没有远端行），
+ * 真正残留在服务端的是更早那条，所以保留旧值不覆盖。
+ */
+async function nextPendingReplacedDeviceId(store, previousDeviceId, nextDeviceId) {
+  const previous = String(previousDeviceId || "").trim();
+  if (!previous || previous === nextDeviceId) return "";
+  const existing = await store.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY);
+  const pending = typeof existing === "string" ? existing.trim() : "";
+  if (pending && pending !== nextDeviceId) return pending;
+  return previous;
+}
+
+/** 撤销恢复时：仅当服务端没能删除旧设备行（remoteRemoved === false）才需要让服务端顺带清理。 */
+function revokedReplacementCandidate(revokedState) {
+  const state = normalizeRevokedState(revokedState);
+  if (!state?.revokedDeviceId) return "";
+  return state.serverRemoval && state.serverRemoval.remoteRemoved === false ? state.revokedDeviceId : "";
+}
+
+/** reconnectDevice / connectGateway 换新 deviceId 时，应交给服务端替换的旧 deviceId。 */
+function replacedDeviceCandidate(latest) {
+  if (latest?.revokedState) return revokedReplacementCandidate(latest.revokedState);
+  return String(latest?.deviceId || "").trim();
 }
 
 function shellUpgradeMessage(update) {
@@ -267,6 +298,9 @@ export async function rotateDeviceIdForDirect({ storage, expectedDeviceId = "" }
       return { ok: false, rotated: false, code: "device_id_conflict", deviceId: previousDeviceId };
     }
     const nextGeneration = normalizeDeviceGeneration(savedConfig.deviceGeneration) + 1;
+    const pendingReplaced = await nextPendingReplacedDeviceId(store, previousDeviceId, nextId);
+    // 先记下待替换的旧 deviceId，再切换身份：即使中途 SW 被回收，下一次轮询也能带上 replacedDeviceId。
+    if (pendingReplaced) await store.set(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY, pendingReplaced);
     await store.set(FLOW_RELEASE_STORAGE_KEYS.config, {
       ...savedConfig,
       deviceId: nextId,
@@ -791,6 +825,7 @@ export async function createSidepanelFlowRelease() {
       const gatewayPatch = !locked && target
         ? { enabled: true, baseUrl: target, ...(target !== latest.baseUrl ? { industryCode: "" } : {}) }
         : {};
+      const pendingReplaced = await nextPendingReplacedDeviceId(storage, replacedDeviceCandidate(latest), nextId);
       // Install the new identity and retire the old Relay snapshot in the same write.
       await chromeStorage.local.set({
         [FLOW_RELEASE_STORAGE_KEYS.config]: {
@@ -801,6 +836,7 @@ export async function createSidepanelFlowRelease() {
         },
         [FLOW_RELEASE_DEVICE_ID_KEY]: nextId,
         [FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId]: nextId,
+        ...(pendingReplaced ? { [FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY]: pendingReplaced } : {}),
         ...(relayRevoked ? { [RELAY_STATUS_STORAGE_KEY]: null } : {}),
       });
       await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);
@@ -947,10 +983,12 @@ export async function createSidepanelFlowRelease() {
                 deviceId: nextId,
                 deviceGeneration: latest.deviceGeneration + 1,
               };
+          const pendingReplaced = await nextPendingReplacedDeviceId(storage, replacedDeviceCandidate(latest), nextId);
           await chromeStorage.local.set({
             [FLOW_RELEASE_STORAGE_KEYS.config]: nextConfig,
             [FLOW_RELEASE_DEVICE_ID_KEY]: nextId,
             [FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId]: nextId,
+            ...(pendingReplaced ? { [FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY]: pendingReplaced } : {}),
             ...(relayRevoked ? { [RELAY_STATUS_STORAGE_KEY]: null } : {}),
           });
           await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);

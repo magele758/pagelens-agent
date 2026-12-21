@@ -1,4 +1,4 @@
-import { FLOW_RELEASE_STORAGE_KEYS, normalizeBaseUrl } from "../lib/flow-release/contract.js";
+import { FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern, normalizeBaseUrl } from "../lib/flow-release/contract.js";
 import { FLOW_RELEASE_MESSAGES, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import { ensureOptionalAccess } from "../lib/optional-permissions.js";
 import { getActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
@@ -95,6 +95,7 @@ const POLLER_STATE_LABELS = {
   disabled: "未开启",
   backoff: "退避等待",
   auth_required: "需要登录",
+  permission_required: "缺少网关站点权限",
   running: "执行中",
   relay_connected: "中继在线",
 };
@@ -470,7 +471,24 @@ function pollerBlocksQuickConnect(poller) {
   if (!poller || typeof poller !== "object") return false;
   if (isPollAuthFailure(poller) || isPollRevoked(poller)) return true;
   const state = String(poller.state || "");
-  return state === "error" || state === "backoff";
+  return state === "error" || state === "backoff" || state === "permission_required";
+}
+
+// 直连轮询处于这些状态时，允许用户手动“立即重连”，或在同步成功后立刻唤醒轮询（重置退避）。
+const DEGRADED_POLLER_STATES = new Set(["auth_required", "backoff", "error", "permission_required"]);
+const RECONNECT_LABEL_REVOKED = "重新连接";
+const RECONNECT_LABEL_POLLER = "立即重连";
+const POLLER_RECONNECT_LOGIN = "仍未登录公司网关。请先点「打开管理台 / 登录」完成登录，再点「立即重连」。";
+const POLLER_RECONNECT_PERMISSION = "未授予访问公司网关的 Chrome 域权限，请在弹窗中允许后再点「立即重连」。";
+const POLLER_RECONNECT_STILL_DOWN = "已重置退避并重试，任务接口暂时仍无法连接；将继续自动重试，也可检查网络与网关状态后再点「立即重连」。";
+const POLLER_RECONNECT_OK = "已重新连接任务通道，可继续接收 Bot 任务。";
+
+function degradedPollerState(current, poller) {
+  if (!current?.enabled || current?.taskPollingEnabled !== true) return "";
+  // 侧栏联系不上后台时合成的 error 不是轮询器真实状态，不提供“立即重连”。
+  if (poller?.panelSynthesized === true) return "";
+  const state = String(poller?.state || "");
+  return DEGRADED_POLLER_STATES.has(state) ? state : "";
 }
 
 function pollHasSettledSuccess(result, poller) {
@@ -634,6 +652,7 @@ export function bindFlowReleasePanel(root, {
   let quickConnectAwaitingConfirmation = false;
   let quickConnectViaRelay = false;
   let quickConnectPendingBaseline = 0;
+  let pollerWakeInFlight = null;
 
   function activeRevokedState(current) {
     return asRevokedState(current?.revokedState) || asRevokedState(storedRevokedState);
@@ -671,7 +690,13 @@ export function bindFlowReleasePanel(root, {
       if (revoked) text(revokedBanner, revokedBannerText(current));
     }
     if (removeDeviceButton) removeDeviceButton.hidden = !(enabled && !revoked);
-    if (reconnectButton) reconnectButton.hidden = !(revoked && (hasGatewayConfig(current) || isLockedPack(current)));
+    if (reconnectButton) {
+      const revokedReconnect = revoked && (hasGatewayConfig(current) || isLockedPack(current));
+      const pollerReconnect = revoked ? "" : degradedPollerState(current, lastPollerStatus);
+      reconnectButton.hidden = !(revokedReconnect || pollerReconnect);
+      reconnectButton.dataset.reconnectMode = revokedReconnect ? "revoked" : (pollerReconnect || "");
+      text(reconnectButton, pollerReconnect && !revokedReconnect ? RECONNECT_LABEL_POLLER : RECONNECT_LABEL_REVOKED);
+    }
     if (revoked) {
       text(device, REVOKED_DEVICE_TEXT);
       text(pollerLine, REVOKED_POLLER_TEXT);
@@ -1365,7 +1390,7 @@ export function bindFlowReleasePanel(root, {
       lastPollerStatus = parsed;
     } else if (raw?.ok === false || raw == null) {
       const errCode = clampText(raw?.code || raw?.error || "", 120) || "runtime_error";
-      lastPollerStatus = { state: "error", code: errCode, lastError: errCode };
+      lastPollerStatus = { state: "error", code: errCode, lastError: errCode, panelSynthesized: true };
     }
     if (isDeviceRevoked(lastConfig, lastPollerStatus)) {
       text(pollerLine, REVOKED_POLLER_TEXT);
@@ -1961,9 +1986,32 @@ export function bindFlowReleasePanel(root, {
     }
     if (result && result.ok !== false && result.mode === "remote") {
       quickStatusLocked = false;
-      void refreshPoller();
+      if (!wakeDegradedPollerAfterCatalog(result)) void refreshPoller();
     }
     if (!quickStatusLocked) applyQuickConnectChrome(lastConfig);
+  }
+
+  /**
+   * 目录同步成功说明网关可达且已登录。若轮询仍停在 auth_required / backoff / error /
+   * permission_required，立刻重置退避并轮询一次，不让用户再等数分钟。
+   */
+  function wakeDegradedPollerAfterCatalog(result) {
+    if (result?.ok !== true) return null;
+    if (isDeviceRevoked(lastConfig, lastPollerStatus)) return null;
+    if (!degradedPollerState(lastConfig, lastPollerStatus)) return null;
+    if (pollerWakeInFlight) return pollerWakeInFlight;
+    const run = (async () => {
+      try {
+        await sendFlowTask("pl.flowTasks.pollNow", { resetBackoff: true });
+        await refreshPoller();
+      } catch {
+        /* 唤醒失败不影响目录同步结果；轮询会按原计划重试 */
+      } finally {
+        if (pollerWakeInFlight === run) pollerWakeInFlight = null;
+      }
+    })();
+    pollerWakeInFlight = run;
+    return run;
   }
 
   function presentQuickConnectAlert(message) {
@@ -2443,6 +2491,8 @@ export function bindFlowReleasePanel(root, {
     try {
       const result = await onCatalogRefresh?.();
       if (result) showCatalog(result);
+      const wake = pollerWakeInFlight;
+      if (wake) await wake;
       await showStatus();
     } catch (error) {
       const auth = error?.code === "auth_required";
@@ -2614,8 +2664,70 @@ export function bindFlowReleasePanel(root, {
       removeDeviceButton.disabled = false;
     }
   });
+  async function requestGatewayPermissionForReconnect() {
+    const pattern = gatewayOriginPattern(String(lastConfig?.baseUrl || "").trim());
+    if (!pattern) return false;
+    const permissions = getChrome()?.permissions;
+    if (typeof permissions?.request !== "function") return true;
+    try {
+      // 直接在点击手势内申请；已授权时 Chrome 不会弹窗，直接返回 true。
+      return (await permissions.request({ origins: [pattern] })) === true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function reconnectDegradedPoller(state) {
+    busy = true;
+    reconnectButton.disabled = true;
+    setStatus("正在重新连接任务通道…");
+    try {
+      if (state === "permission_required" && !await requestGatewayPermissionForReconnect()) {
+        setStatus(POLLER_RECONNECT_PERMISSION, "alert");
+        return;
+      }
+      text(pollerLine, "正在重新连接远程任务…");
+      const pollResult = normalizePollResult(
+        await sendFlowTask("pl.flowTasks.pollNow", { resetBackoff: true, waitForInFlight: true }),
+      );
+      await refreshPoller();
+      if (isPollRevoked(pollResult) || isDeviceRevoked(lastConfig, lastPollerStatus)) {
+        setStatus(REVOKED_BANNER_TEXT, "alert");
+        return;
+      }
+      if (isPollAuthFailure(pollResult) || isPollAuthFailure(lastPollerStatus)) {
+        revealOpsLink();
+        setStatus(POLLER_RECONNECT_LOGIN, "alert");
+        return;
+      }
+      const remaining = degradedPollerState(lastConfig, lastPollerStatus);
+      if (remaining === "permission_required") {
+        setStatus(POLLER_RECONNECT_PERMISSION, "alert");
+        return;
+      }
+      if (remaining) {
+        setStatus(POLLER_RECONNECT_STILL_DOWN, "alert");
+        return;
+      }
+      setStatus(POLLER_RECONNECT_OK, "ok");
+    } catch (error) {
+      setStatus(error?.message || "重新连接失败", "alert");
+    } finally {
+      busy = false;
+      reconnectButton.disabled = false;
+      applyDeviceLifecycle(lastConfig);
+    }
+  }
+
   reconnectButton?.addEventListener("click", async () => {
     if (busy) return;
+    const pollerReconnect = isDeviceRevoked(lastConfig, lastPollerStatus)
+      ? ""
+      : degradedPollerState(lastConfig, lastPollerStatus);
+    if (pollerReconnect) {
+      await reconnectDegradedPoller(pollerReconnect);
+      return;
+    }
     if (typeof flowRelease.reconnectDevice !== "function") return;
     busy = true;
     reconnectButton.disabled = true;

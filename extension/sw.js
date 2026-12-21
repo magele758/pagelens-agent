@@ -62,6 +62,14 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 const relayClient = installRelayClient({ flowTasks });
 flowTasks.attachRelayClient(relayClient);
+// 网络恢复 / 外部授予 host 权限时立即重连直连轮询，而不是等退避或闹钟到期。
+function wakeFlowTasks() {
+  Promise.resolve(flowTasks.kick?.({ resetBackoff: true })).catch(() => {});
+}
+self.addEventListener("online", () => wakeFlowTasks());
+chrome.permissions?.onAdded?.addListener((added) => {
+  if (added?.origins?.length) wakeFlowTasks();
+});
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== RELAY_KEEPALIVE_ALARM) return;
   relayClient.onAlarm(alarm).catch(() => {});
