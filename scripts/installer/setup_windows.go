@@ -70,8 +70,12 @@ func install() error {
 	cmd := exec.Command(filepath.Join(dir, "node.exe"), filepath.Join(dir, "configure.mjs"))
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	if out, err := cmd.CombinedOutput(); err != nil {
+	out, err := cmd.CombinedOutput()
+	if err != nil {
 		return fmt.Errorf("%w\n%.500s", err, out)
+	}
+	if bytes.Contains(out, []byte("PAGELENS_MANUAL_SETUP")) {
+		dialog("本机助手已安装。部分引导窗口未能打开。\n\n请在 Chrome 地址栏输入 chrome://extensions/，或在 Brave 输入 brave://extensions/。开启开发者模式，选择“加载已解压的扩展程序”，并选择以下目录。\n\n"+filepath.Join(root, "extension")+"\n\n已加载此目录的用户点“重新加载”即可。", 0x40)
 	}
 	return nil
 }

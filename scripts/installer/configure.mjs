@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import { launchDetached, openWindowsGuide } from "./launch.mjs";
+import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { verifyWindowsStorage } from "./native/private-storage.mjs";
 
@@ -55,8 +56,7 @@ async function installWindows() {
     } catch { return false; }
   };
   if (await healthy()) return true;
-  const child = spawn(launcher, ["--relay"], { windowsHide: true, detached: true, stdio: "ignore" });
-  child.unref();
+  await launchDetached(launcher, ["--relay"], true);
   for (let i = 0; i < 40; i++) {
     await delay(300);
     if (await healthy()) return false;
@@ -92,12 +92,13 @@ if (win) {
   ].join("\n");
   process.env.PL_INFO = (pending ? "已更新本机助手。已有中继正在运行，注销并重新登录 Windows 后切换到新版。\n" : "本机助手已就绪。\n") +
     (chrome ? "打开 Chrome 扩展管理页？" : "没有找到 Chrome，打开官方下载页？") + "\n选择“否”可跳过并查看手动安装说明。";
+  let accepted = false;
   try {
     run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script]);
-    if (chrome) spawn(chrome, ["chrome://extensions/"], { detached: true, stdio: "ignore" }).unref();
-    else run(system("rundll32.exe"), ["url.dll,FileProtocolHandler", download]);
+    accepted = true;
   } catch { /* Skipping Chrome is supported. */ }
-  spawn(system("explorer.exe"), [stable], { detached: true, stdio: "ignore" }).unref();
+  const opened = await openWindowsGuide({ systemRoot: process.env.SystemRoot, chrome, accepted, stable, guide });
+  if (!opened) console.log("PAGELENS_MANUAL_SETUP");
 } else {
   const prompt = chrome ? "打开 Chrome 扩展管理页？" : "未检测到 Chrome，打开官方下载页？";
   try {
@@ -105,7 +106,8 @@ if (win) {
       "-e", "if gave up of result then error number -128"]);
     run("/usr/bin/open", chrome ? ["-a", chrome, "chrome://extensions/"] : [download]);
   } catch { /* The guide has a manual fallback. */ }
-  run("/usr/bin/open", ["-R", stable]);
+  for (const args of [["-R", stable], [guide]]) {
+    try { run("/usr/bin/open", args); }
+    catch { console.warn("本机助手已安装，请手动加载插件目录", stable); }
+  }
 }
-if (win) spawn(system("rundll32.exe"), ["url.dll,FileProtocolHandler", guide], { detached: true, stdio: "ignore" }).unref();
-else run("/usr/bin/open", [guide]);

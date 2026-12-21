@@ -41,6 +41,7 @@ const NATIVE_TESTS = [
   "native/test_hub_adapters.mjs",
   "native/test_hub_core.mjs",
   "native/test_hub_e2e.mjs",
+  "native/test_installer_launch.mjs",
   "native/test_relay_daemon.mjs",
   "native/test_relay_e2e.mjs",
   "native/test_relay_ws.mjs",
