@@ -1,3 +1,4 @@
+import { readTemuAccountShops, restoreTemuShop } from './temu-account-shops.js';
 import { shopRegion } from './temu-shop-region.js';
 import { inspectHostedSellerPage, TEMU_REGION_ORIGINS, temuRegionOrigin } from '../../flows/temu/hosted/sessions.js';
 import { isTemuAuthentication, loginTemuFromSource } from './temu-login-popup.js';
@@ -711,7 +712,23 @@ export async function uploadTrafficWindows({ header, traffic1d, traffic7d, uploa
 }
 
 // Only retry read-only navigation. Never use the redirectUrl as the next destination.
-export function createOperationsNavigator({ api, tab, shopName, signal, reportProgress, recoverAuthorizedTemuLogin }) {
+export function createOperationsNavigator({ api, tab, shopName, signal, reportProgress, recoverAuthorizedTemuLogin, catalogShopId }) {
+  const restored = new Set();
+  const checkHome = async (live, origin) => {
+    if (live.windowId !== tab.windowId || new URL(live.url).origin !== origin)
+      throw Error('经营数据区域发生变化，已停止同步');
+    if (catalogShopId && origin !== TEMU_REGION_ORIGINS.global && !restored.has(origin)) {
+      const view = await fluxAction(api, tab.id, signal, inspectHostedSellerPage, 'temu',
+        { identityOnly: true, preferSellerHeader: true, includeTemuShopId: true, expectedUrl: live.url });
+      if (view?.status !== 'ready') return false;
+      if (view.name !== shopName) {
+        restored.add(origin);
+        await reportProgress?.({ step: '正在切换到本次同步的 Temu 店铺', tabId: tab.id });
+        await restoreTemuShop(api, { tab: live, name: view.name }, { shopId: catalogShopId, shopName }, signal);
+      } else if (view.shopId && view.shopId !== catalogShopId) throw Error('经营数据店铺未核实，已停止同步');
+    }
+    return true;
+  };
   const attempted = new Set();
   return async targetUrl => {
     const target = new URL(targetUrl);
@@ -736,13 +753,17 @@ export function createOperationsNavigator({ api, tab, shopName, signal, reportPr
             { api, region, targetPath: '/', signal, reportProgress });
           signal?.throwIfAborted();
           if (ready?.id !== tab.id) throw Error('Temu 登录标签页已切换');
+          await checkHome(await api.tabs.get(tab.id), target.origin);
           await verifyOperationsShop(api, tab.id, target.origin, shopName, signal);
           await api.tabs.update(tab.id, { url: targetUrl });
           deadline = Date.now() + 15_000;
         } else {
           const actual = new URL(live.url);
           if (actual.origin === target.origin && (actual.pathname === target.pathname ||
-              target.pathname === '/' && ['/main', '/home', '/portal', '/portal/'].includes(actual.pathname))) return;
+              target.pathname === '/' && ['/main', '/home', '/portal', '/portal/'].includes(actual.pathname))) {
+            if (target.pathname === '/' && !await checkHome(live, target.origin)) continue;
+            return;
+          }
         }
       }
     }
@@ -787,11 +808,16 @@ export async function enrichTemuShopOperations({
   let tab;
   try {
     signal?.throwIfAborted();
+    let catalogShopId;
     if (inventoryTab) {
       const live = await api.tabs.get(inventoryTab.id);
       const url = new URL(live.pendingUrl || live.url);
       if (live.windowId !== windowId || url.origin !== origin || url.pathname !== '/goods/list')
         return { error: '商品列表页已切换，未同步经营数据' };
+      if (effectiveOrderOrigin !== origin && !ordersOnly) {
+        const membership = await readTemuAccountShops(api, { tab: live, name: shopName }, signal);
+        catalogShopId = membership?.shopId;
+      }
     }
     tab = inventoryTab || await api.tabs.create({
       url: effectiveOrderOrigin + '/',
@@ -801,7 +827,7 @@ export async function enrichTemuShopOperations({
 
     // 1. Regional Home overview metrics (follows configured orderRegion, e.g. EU)
     await reportProgress?.({ step: '同步经营概览、活动与销量数据', detail: `读取${regionLabel}首页经营概览`, tabId: tab.id });
-    const navigate = createOperationsNavigator({ api, tab, shopName, signal, reportProgress, recoverAuthorizedTemuLogin });
+    const navigate = createOperationsNavigator({ api, tab, shopName, signal, reportProgress, recoverAuthorizedTemuLogin, catalogShopId });
     const readRows = async (url, timeout, options) => {
       await navigate(url);
       return readPageRows(api, tab.id, url, signal, timeout, options);

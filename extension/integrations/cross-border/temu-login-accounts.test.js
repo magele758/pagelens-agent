@@ -133,7 +133,7 @@ test('login waits at the official prompt and rejects edits to the verified selle
       throw Object.assign(Error(), { code: 'login-required' });
     },
     recover: async (_, { reportProgress }) => {
-      await reportProgress({ step: '请在 Temu 官方窗口阅读并确认登录协议', tabId: 456 });
+      await reportProgress({ step: '请在 Temu 官方窗口阅读并确认登录协议', tabId: 1234567890 });
       whenPrompt();
       await approved;
       seller = { tab, name: 'Sample Shop' };
@@ -150,7 +150,7 @@ test('login waits at the official prompt and rejects edits to the verified selle
   const pending = await call('list');
   assert.equal(pending.current.status, 'requires-action');
   assert.equal(pending.current.canOpenLoginWindow, true);
-  assert.equal(JSON.stringify(pending).includes('456'), false);
+  assert.equal(JSON.stringify(pending).includes('1234567890'), false);
   settle();
   while (manager.isSwitching()) await new Promise(setImmediate);
   const complete = await call('list');

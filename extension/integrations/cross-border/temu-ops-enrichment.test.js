@@ -229,3 +229,46 @@ test('resume US orders on the same tab only after login and shop verification; n
     assert.equal(logins, 1);
   }
 });
+
+test('a regional default mall is restored once by verified catalog ID before reading metrics', async t => {
+  for (const scenario of ['signed-in', 'login', 'conflicting-id', 'ambiguous', 'wrong-after']) {
+    await t.test(scenario, async () => {
+      const base = 'https://agentseller-us.temu.com';
+      const tab = { id: 17, windowId: 5, status: 'complete', url: base + '/' };
+      const shops = [{ shopId: '11', shopName: 'Default' }, { shopId: '22', shopName: 'Target' }];
+      if (scenario === 'ambiguous') shops.push({ shopId: '33', shopName: 'Target' });
+      let auth = scenario === 'login';
+      let clicks = 0;
+      const api = {
+        tabs: {
+          get: async () => ({ ...tab }),
+          update: async (_, { url }) => { tab.url = auth ? base + '/auth/authentication' : url; },
+        },
+        scripting: { async executeScript({ func, args, target }) {
+          assert.equal(target.tabId, tab.id);
+          const reply = result => [{ frameId: 0, documentId: 'seller', result }];
+          if (func.name === 'inspectHostedSellerPage')
+            return reply({ status: 'ready', name: clicks ? 'Target' : 'Default', shopId: clicks ? '22' : '11' });
+          if (func.name === 'fetchSellerAccountShops') {
+            assert.deepEqual(target.documentIds, ['seller']);
+            return reply({ shopId: !clicks ? '11' : scenario === 'wrong-after' ? '33' : '22', shops });
+          }
+          assert.equal(func.name, 'inspectShopMenu');
+          assert.deepEqual(args, [tab.url, 'Default', 'Target', ['Default', 'Target']]);
+          clicks++;
+          return reply(shops);
+        } },
+      };
+      const navigate = createOperationsNavigator({ api, tab, shopName: 'Target',
+        catalogShopId: scenario === 'conflicting-id' ? '33' : '22',
+        recoverAuthorizedTemuLogin: async () => {
+          auth = false;
+          tab.url = base + '/';
+          return tab;
+        } });
+      if (['signed-in', 'login'].includes(scenario)) await navigate(base + '/');
+      else await assert.rejects(navigate(base + '/'), /店铺未核实/);
+      assert.equal(clicks, ['conflicting-id', 'ambiguous'].includes(scenario) ? 0 : 1);
+    });
+  }
+});
