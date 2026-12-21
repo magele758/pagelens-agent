@@ -156,6 +156,19 @@
 .xhs-stage-badge { background: var(--bg); color: var(--muted); }
 .xhs-badge[data-intent="irrelevant"] { border-style: dashed; color: var(--muted); background: var(--bg); text-decoration: line-through; }
 .xhs-lead-insight { padding-inline-start: 8px; border-inline-start: 2px solid var(--accent); color: var(--ink); }
+.xhs-time-badge,
+.xhs-ip-badge {
+  background: var(--bg);
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+#xhs-freshness-hint { margin-top: -3px; }
+.xhs-exclude-actions { margin-top: -3px; }
+.xhs-exclude-actions button { min-height: 28px; padding: 3px 9px; }
+#xhs-exclude-count { flex: 1 1 auto; text-align: end; font-size: 11px; }
 
 .xhs-automation {
   display: grid;

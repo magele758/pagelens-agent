@@ -1,4 +1,9 @@
+import { normalizeXhsTimeRange } from "./routes.js";
 import { parseKeywordList } from "./scoring.js";
+
+export const XHS_FILTER_KEYWORD_LIMIT = 50;
+export const XHS_FILTER_KEYWORD_CHARS = 40;
+export const XHS_MAX_LEAD_AGE_DAYS = 3650;
 
 // A direct browser can serve multiple workspaces. A local opt-in must never
 // follow a different gateway, login, edition, browser profile or account slot.
@@ -18,6 +23,24 @@ export function cleanBotKeywords(value) {
     .slice(0, 5).map(word => word.slice(0, 100));
 }
 
+// Intent / exclusion word lists: strings or arrays, split on commas/newlines,
+// de-duplicated, capped so a stored or remote value cannot bloat prompts.
+export function cleanFilterKeywords(value) {
+  if (!Array.isArray(value) && typeof value !== "string") return [];
+  return parseKeywordList(Array.isArray(value) ? value.filter(word => typeof word === "string") : value)
+    .map(word => word.slice(0, XHS_FILTER_KEYWORD_CHARS).trim())
+    .filter(Boolean)
+    .filter((word, index, list) => list.indexOf(word) === index)
+    .slice(0, XHS_FILTER_KEYWORD_LIMIT);
+}
+
+// 0 = unlimited. Accepts numbers or numeric strings; anything else falls back.
+export function clampLeadAgeDays(value, fallback = 0) {
+  const number = typeof value === "string" && value.trim() ? Number(value) : value;
+  if (typeof number !== "number" || !Number.isFinite(number)) return fallback;
+  return Math.min(XHS_MAX_LEAD_AGE_DAYS, Math.max(0, Math.floor(number)));
+}
+
 function normalize(raw) {
   const marketingGoal = typeof raw?.marketingGoal === "string" ? raw.marketingGoal.trim().slice(0, 2400) : "";
   const useModel = raw?.useModel !== false;
@@ -25,6 +48,10 @@ function normalize(raw) {
     marketingGoal, useModel, keywords: cleanBotKeywords(raw?.keywords),
     autoUploadCrm: Boolean(marketingGoal && useModel && raw?.autoUploadCrm === true),
     autoUploadTier: raw?.autoUploadTier === "high_medium" ? "high_medium" : "high",
+    intentKeywords: cleanFilterKeywords(raw?.intentKeywords),
+    excludeKeywords: cleanFilterKeywords(raw?.excludeKeywords),
+    timeRange: normalizeXhsTimeRange(raw?.timeRange, "all"),
+    maxLeadAgeDays: clampLeadAgeDays(raw?.maxLeadAgeDays, 0),
   };
 }
 

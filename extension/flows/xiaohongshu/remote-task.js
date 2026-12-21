@@ -1,4 +1,4 @@
-import { normalizeXhsSort, runXhsCollectAutomation } from "./automation.js";
+import { normalizeXhsSort, pickXhsFreshnessFilters, runXhsCollectAutomation } from "./automation.js";
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
 import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
@@ -208,8 +208,18 @@ export async function resolveXhsBotJob(params, opts) {
   const crmRequested = requestedAutoUpload !== false && (prefs.autoUploadCrm || requestedAutoUpload === true);
   const autoUploadCrm = Boolean(crmRequested && prefs.autoUploadCrm && !differentGoal && useModel && opts.confirmCrmWrite);
   const autoUploadTier = resolveAutoUploadTier(prefs.autoUploadTier, pickParam(params, ["autoUploadTier", "auto_upload_tier"]));
+  // Freshness / exclusion filters: an explicit request value (including [] or 0)
+  // overrides for this run only; omitted values inherit the saved local settings.
+  const criteriaSource = { ...(params?.criteria && typeof params.criteria === "object" ? params.criteria : {}), ...params };
+  const requested = pickXhsFreshnessFilters(criteriaSource);
+  const filters = {
+    timeRange: requested.timeRange ?? prefs.timeRange ?? "all",
+    maxLeadAgeDays: requested.maxLeadAgeDays ?? prefs.maxLeadAgeDays ?? 0,
+    excludeKeywords: requested.excludeKeywords ?? (Array.isArray(prefs.excludeKeywords) ? prefs.excludeKeywords : []),
+    savedIntentKeywords: Array.isArray(prefs.intentKeywords) && prefs.intentKeywords.length ? prefs.intentKeywords : undefined,
+  };
   return { marketingGoal, keywords, keywordSource, useModel, complete, autoUploadCrm,
-    autoUploadTier, savedAutoUploadTier: prefs.autoUploadTier, crmBlocked: crmRequested && !autoUploadCrm };
+    autoUploadTier, savedAutoUploadTier: prefs.autoUploadTier, crmBlocked: crmRequested && !autoUploadCrm, filters };
 }
 
 async function uploadXhsBotLeads(input, plan, opts) {
@@ -264,11 +274,13 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     );
     const effectiveMaxNotes = rawMaxNotes === 0 ? 0 : Math.min(config.maxNotes, REMOTE_MAX_NOTES_CAP);
     const rawIntent = pickParam(source, ["intentKeywords", "intent_keywords"]);
-    const intentKeywords = rawIntent === undefined
+    const requestedIntent = rawIntent === undefined
       ? undefined
       : Array.isArray(rawIntent)
         ? parseKeywordList(rawIntent.filter(item => typeof item === "string"))
         : (typeof rawIntent === "string" ? parseKeywordList(rawIntent) : undefined);
+    const intentKeywords = requestedIntent ?? plan.filters.savedIntentKeywords;
+    const { timeRange, maxLeadAgeDays, excludeKeywords } = plan.filters;
     const rawCategoryTags = pickParam(params, ["categoryTags", "category_tags", "tags"]);
     const categoryTags = rawCategoryTags === undefined ? [] : parseCategoryTags(rawCategoryTags);
     const autoTagKeywords = optionalBool(pickParam(params, ["autoTagKeywords", "auto_tag_keywords"])) ?? true;
@@ -282,6 +294,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     const job = {
       keywords: plan.keywords,
       sort: normalizeXhsSort(params.sort, "auto"),
+      timeRange,
       dedup,
       excludeNoteIds,
       closeCreatedTab: closeTab,
@@ -293,6 +306,8 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
         ...(maxScrollRounds !== undefined ? { maxScrollRounds } : {}),
         ...(includeAuthors !== undefined ? { includeAuthors } : {}),
         ...(intentKeywords !== undefined ? { intentKeywords } : {}),
+        maxLeadAgeDays,
+        excludeKeywords,
       },
       marketingGoal: plan.marketingGoal,
       categoryTags,
@@ -388,6 +403,8 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
       autoUploadCrm: plan.autoUploadCrm,
       crmUpload,
       skippedPreviouslyCollected: boundedCount(result.summary?.skippedPreviouslyCollected),
+      excludedByKeywords: boundedCount(result.summary?.excludedByKeywords),
+      excludedExpired: boundedCount(result.summary?.excludedExpired),
       backendDedupSynced: result.summary?.backendDedupSynced === true,
       sortsTriedCount: boundedCount(Array.isArray(result.summary?.sortsTried) ? result.summary.sortsTried.length : 0),
       appliedParams: {
@@ -407,6 +424,9 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
         categoryTagsCount: job.categoryTags.length,
         autoTagKeywords: job.autoTagKeywords,
         closeTab,
+        timeRange: job.timeRange,
+        maxLeadAgeDays: job.criteria.maxLeadAgeDays,
+        excludeKeywordsCount: job.criteria.excludeKeywords.length,
       },
     };
   } catch (error) {

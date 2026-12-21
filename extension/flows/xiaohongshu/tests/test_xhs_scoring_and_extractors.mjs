@@ -3,12 +3,16 @@ import test from "node:test";
 import { JSDOM } from "jsdom";
 import {
   DEFAULT_COLLECTION_CRITERIA,
+  DEFAULT_EXCLUDE_KEYWORDS,
   DEFAULT_INTENT_KEYWORDS,
   extractAndRankLeads,
   filterAndRankNotes,
+  findExcludeHits,
   mergeHotTopics,
   parseChineseCount,
   parseKeywordList,
+  parseXhsTimestamp,
+  resolveLeadAgeDays,
   scoreLeadIntent,
   scoreNote,
   xhsLeadsToCsv,
@@ -22,8 +26,11 @@ import {
   XHS_SEARCH_SORT_OPTIONS,
   XHS_SEARCH_SORT_ROTATION,
   XHS_SEARCH_SORTS,
+  XHS_SEARCH_TIME_RANGES,
   buildSearchUrl,
   isValidXhsSort,
+  isValidXhsTimeRange,
+  normalizeXhsTimeRange,
 } from "../routes.js";
 
 const ORIGIN = "https://www.xiaohongshu.com";
@@ -346,7 +353,7 @@ test("xhsLeadsToCsv emits BOM, CRLF, and neutralizes spreadsheet formulas", () =
   });
   assert.equal(csv.charCodeAt(0), 0xfeff);
   assert.equal(csv.replace(/\r\n/g, "").includes("\n"), false);
-  assert.match(csv, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","评分来源"/);
+  assert.match(csv, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","发布\/评论时间","来源笔记标题","来源笔记链接","用户主页链接","评分来源"/);
   assert.doesNotMatch(csv, /建议触达渠道/);
   assert.match(csv, /"'=HYPERLINK\(""http:\/\/evil""\)"/);
   assert.match(csv, /"评论用户"/);
@@ -1583,7 +1590,7 @@ test("xhsLeadsToCsv appends AI columns and keeps formula neutralization", () => 
     ],
   });
   const header = csv.replace(/^\ufeff/, "").split("\r\n")[0];
-  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","来源笔记标题","来源笔记链接","用户主页链接","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点","分类标签"$/);
+  assert.match(header, /"用户ID","昵称","角色","意向等级","意向分","匹配话题","命中意向词","评论\/内容摘要","IP属地","发布\/评论时间","来源笔记标题","来源笔记链接","用户主页链接","评分来源","需求阶段","核心痛点","AI匹配理由","建议切入点","分类标签"$/);
   assert.match(csv, /"无关\/排除"/);
   assert.doesNotMatch(csv, /"暂不触达"|"私信"|"评论回复"/);
   assert.match(csv, /"AI分析"/);
@@ -1672,4 +1679,383 @@ test("xhsLeadsToCsv appends 分类标签 from tags and crmTags", () => {
   assert.match(csv, /"防晒、敏感肌、高意向"/);
   const cells = csv.replace(/^\ufeff/, "").split("\r\n")[1].split(",");
   assert.equal(cells.at(-1), '"防晒、敏感肌、高意向"');
+});
+
+const FRESH_NOW = new Date(2026, 4, 20, 12, 0, 0).getTime();
+const HOUR_MS = 60 * 60 * 1000;
+const DAY = 24 * HOUR_MS;
+
+test("XHS search time range aliases normalize English and Chinese labels", () => {
+  assert.deepEqual({ ...XHS_SEARCH_TIME_RANGES }, { all: "all", day: "day", week: "week", half_year: "half_year" });
+  assert.throws(() => { XHS_SEARCH_TIME_RANGES.month = "month"; });
+  for (const value of ["all", "any", "不限", ""]) assert.equal(normalizeXhsTimeRange(value), "all");
+  for (const value of ["day", "1d", "24h", "一天内", "1天内", "24小时内", " DAY "]) assert.equal(normalizeXhsTimeRange(value), "day");
+  for (const value of ["week", "7d", "一周内", "7天内", "近7天"]) assert.equal(normalizeXhsTimeRange(value), "week");
+  for (const value of ["half_year", "half-year", "halfYear", "180d", "半年内", "近半年"]) assert.equal(normalizeXhsTimeRange(value), "half_year");
+  assert.equal(normalizeXhsTimeRange("month"), "all");
+  assert.equal(normalizeXhsTimeRange(undefined), "all");
+  assert.equal(normalizeXhsTimeRange(null, "week"), "week");
+  assert.equal(normalizeXhsTimeRange("bogus", "一天内"), "day");
+  assert.equal(normalizeXhsTimeRange({}), "all");
+  assert.equal(isValidXhsTimeRange("半年内"), true);
+  assert.equal(isValidXhsTimeRange("halfYear"), true);
+  assert.equal(isValidXhsTimeRange(""), true);
+  assert.equal(isValidXhsTimeRange("month"), false);
+  assert.equal(isValidXhsTimeRange(null), false);
+  assert.equal(isValidXhsTimeRange(7), false);
+});
+
+test("parseXhsTimestamp reads relative, short, full, ISO and epoch labels", () => {
+  const at = (...args) => new Date(...args).getTime();
+  assert.equal(parseXhsTimestamp("刚刚", FRESH_NOW), FRESH_NOW);
+  assert.equal(parseXhsTimestamp("30秒前", FRESH_NOW), FRESH_NOW - 30 * 1000);
+  assert.equal(parseXhsTimestamp("5分钟前", FRESH_NOW), FRESH_NOW - 5 * 60 * 1000);
+  assert.equal(parseXhsTimestamp("3小时前", FRESH_NOW), FRESH_NOW - 3 * HOUR_MS);
+  assert.equal(parseXhsTimestamp("3天前 广东", FRESH_NOW), FRESH_NOW - 3 * DAY);
+  assert.equal(parseXhsTimestamp("3 天前", FRESH_NOW), FRESH_NOW - 3 * DAY);
+  assert.equal(parseXhsTimestamp("2周前", FRESH_NOW), FRESH_NOW - 14 * DAY);
+  assert.equal(parseXhsTimestamp("2个月前", FRESH_NOW), FRESH_NOW - 60 * DAY);
+  assert.equal(parseXhsTimestamp("1年前", FRESH_NOW), FRESH_NOW - 365 * DAY);
+  assert.equal(parseXhsTimestamp("今天 08:15", FRESH_NOW), at(2026, 4, 20, 8, 15));
+  assert.equal(parseXhsTimestamp("今天", FRESH_NOW), at(2026, 4, 20));
+  assert.equal(parseXhsTimestamp("昨天 12:30", FRESH_NOW), at(2026, 4, 19, 12, 30));
+  assert.equal(parseXhsTimestamp("前天", FRESH_NOW), at(2026, 4, 18));
+  assert.equal(parseXhsTimestamp("编辑于 昨天 21:05 上海", FRESH_NOW), at(2026, 4, 19, 21, 5));
+  assert.equal(parseXhsTimestamp("昨天 IP属地：广东", FRESH_NOW), at(2026, 4, 19));
+  assert.equal(parseXhsTimestamp("05-12 浙江", FRESH_NOW), at(2026, 4, 12));
+  assert.equal(parseXhsTimestamp("5-21", FRESH_NOW), at(2026, 4, 21), "within 24h in the future stays this year");
+  assert.equal(parseXhsTimestamp("5-22", FRESH_NOW), at(2025, 4, 22), "more than 24h ahead rolls back a year");
+  assert.equal(parseXhsTimestamp("12-30", FRESH_NOW), at(2025, 11, 30));
+  assert.equal(parseXhsTimestamp("3月8日", FRESH_NOW), at(2026, 2, 8));
+  assert.equal(parseXhsTimestamp("2025-11-02 北京", FRESH_NOW), at(2025, 10, 2));
+  assert.equal(parseXhsTimestamp("发布于 2025-11-02 14:30", FRESH_NOW), at(2025, 10, 2, 14, 30));
+  assert.equal(parseXhsTimestamp("2025/01/05", FRESH_NOW), at(2025, 0, 5));
+  assert.equal(parseXhsTimestamp("2024年12月31日", FRESH_NOW), at(2024, 11, 31));
+  assert.equal(parseXhsTimestamp("2026-05-18T10:00:00.000Z", FRESH_NOW), Date.parse("2026-05-18T10:00:00.000Z"));
+  assert.equal(parseXhsTimestamp(1700000000000, FRESH_NOW), 1700000000000);
+  assert.equal(parseXhsTimestamp(1700000000, FRESH_NOW), 1700000000000);
+  assert.equal(parseXhsTimestamp("1700000000000", FRESH_NOW), 1700000000000);
+  for (const bad of ["", "   ", null, undefined, true, "哈哈", "13-45", "2025-02-30", "25:61", NaN, -5, {}]) {
+    assert.equal(parseXhsTimestamp(bad, FRESH_NOW), null, `expected null for ${String(bad)}`);
+  }
+  const live = parseXhsTimestamp("1分钟前");
+  assert.ok(Math.abs(Date.now() - 60 * 1000 - live) < 5000);
+});
+
+test("resolveLeadAgeDays returns non-negative fractional days or null", () => {
+  assert.equal(resolveLeadAgeDays("3天前", FRESH_NOW), 3);
+  assert.equal(resolveLeadAgeDays("12小时前", FRESH_NOW), 0.5);
+  assert.equal(resolveLeadAgeDays("刚刚", FRESH_NOW), 0);
+  assert.equal(resolveLeadAgeDays("5-21", FRESH_NOW), 0, "slightly future dates clamp to 0");
+  assert.equal(resolveLeadAgeDays("哈哈", FRESH_NOW), null);
+  assert.equal(resolveLeadAgeDays("", FRESH_NOW), null);
+  assert.equal(resolveLeadAgeDays("2025-05-20", FRESH_NOW), 365.5);
+  assert.equal(resolveLeadAgeDays("2025-05-20 12:00", FRESH_NOW), 365);
+});
+
+test("exclusion keywords: defaults stay opt-in and scoreNote rejects matched notes", () => {
+  assert.equal(DEFAULT_EXCLUDE_KEYWORDS.includes("代运营"), true);
+  assert.equal(DEFAULT_EXCLUDE_KEYWORDS.length, 8);
+  assert.throws(() => DEFAULT_EXCLUDE_KEYWORDS.push("x"));
+  assert.deepEqual([...DEFAULT_COLLECTION_CRITERIA.excludeKeywords], []);
+  assert.equal(DEFAULT_COLLECTION_CRITERIA.maxLeadAgeDays, 0);
+  assert.throws(() => DEFAULT_COLLECTION_CRITERIA.excludeKeywords.push("x"));
+
+  const plain = scoreNote({ title: "代运营经验", likes: 500, commentsKnown: false });
+  assert.equal(plain.qualified, true, "defaults do not exclude anything");
+  assert.equal(plain.excludedByKeyword, false);
+  assert.deepEqual(plain.excludeHits, []);
+
+  const byTitle = scoreNote({ title: "招代理 防晒", likes: 500, commentsKnown: false }, { excludeKeywords: "招代理，刷单" });
+  assert.equal(byTitle.qualified, false);
+  assert.equal(byTitle.excludedByKeyword, true);
+  assert.deepEqual(byTitle.excludeHits, ["招代理"]);
+  assert.ok(byTitle.reasons.includes("命中排除词：招代理"));
+
+  const byAuthor = scoreNote({ title: "普通分享", authorName: "XX代运营工作室", likes: 500, commentsKnown: false }, { excludeKeywords: ["代运营"] });
+  assert.equal(byAuthor.excludedByKeyword, true);
+  const byNickname = scoreNote({ title: "普通分享", author: { nickname: "加vx领资料" }, likes: 500 }, { excludeKeywords: ["VX"] });
+  assert.equal(byNickname.excludedByKeyword, true, "case-insensitive author nickname match");
+  assert.deepEqual(byNickname.excludeHits, ["VX"]);
+  const byTag = scoreNote({ title: "分享", hashtags: ["互粉"], likes: 500 }, { excludeKeywords: "互粉\n刷单" });
+  assert.deepEqual(byTag.excludeHits, ["互粉"]);
+
+  assert.deepEqual(findExcludeHits(["Hello 刷单", null, ["互赞"]], ["刷单", "互赞", "代运营"]), ["刷单", "互赞"]);
+  assert.deepEqual(findExcludeHits("abc", []), []);
+  assert.deepEqual(findExcludeHits("", ["刷单"]), []);
+});
+
+test("filterAndRankNotes never returns excluded notes, even as liked fallback", () => {
+  const ranked = filterAndRankNotes([
+    { noteId: "ex1aaaa", title: "刷单赚钱", likes: 100, commentsKnown: false },
+    { noteId: "ex2bbbb", title: "互赞群", likes: 20, commentsKnown: false },
+    { noteId: "ok3cccc", title: "防晒", likes: 10, commentsKnown: false },
+  ], { minLikes: 50, excludeKeywords: ["刷单", "互赞"] });
+  assert.deepEqual(ranked.notes, []);
+  assert.deepEqual(ranked.fallbackNotes.map(note => note.noteId), ["ok3cccc"]);
+  assert.equal(ranked.stats.excludedByKeywords, 2);
+  assert.equal(ranked.stats.qualified, 0);
+  assert.equal(ranked.stats.fallback, true);
+
+  const allExcluded = filterAndRankNotes([{ noteId: "ex1aaaa", title: "刷单", likes: 100 }], { excludeKeywords: "刷单" });
+  assert.deepEqual(allExcluded.fallbackNotes, []);
+  assert.equal(allExcluded.stats.fallback, false);
+  assert.equal(filterAndRankNotes([{ noteId: "n1", likes: 100 }]).stats.excludedByKeywords, 0);
+});
+
+test("extractAndRankLeads applies exclusion words and lead-level freshness", () => {
+  const notes = [
+    {
+      noteId: "oldviral1",
+      title: "老爆款防晒",
+      content: "长期好评",
+      publishTime: "2024-01-01",
+      authorIpLocation: "广东",
+      likes: 5000,
+      commentCount: 4,
+      commentsKnown: true,
+      authorId: "authorOld",
+      authorName: "老作者",
+      comments: [
+        { userId: "fresh1", nickname: "新评论", text: "求链接", time: "2小时前", ipLocation: "上海" },
+        { userId: "viralfan", nickname: "老帖新粉", text: "求链接", time: "3小时前 北京" },
+        { userId: "stale1", nickname: "老评论", text: "求链接", time: "2024-02-01" },
+        { userId: "notime1", nickname: "无时间", text: "求链接" },
+        { userId: "spam1", nickname: "刷单小号", text: "互粉吗" },
+      ],
+    },
+    {
+      noteId: "fresh2",
+      title: "防晒推荐",
+      content: "新品",
+      publishTime: "3天前",
+      authorIpLocation: "浙江",
+      likes: 300,
+      commentCount: 3,
+      commentsKnown: true,
+      authorId: "authorNew",
+      authorName: "新作者",
+      comments: [{ userId: "fresh1", nickname: "新评论", text: "求链接", time: "10分钟前", ipLocation: "江苏" }],
+    },
+    {
+      noteId: "spamnote",
+      title: "代运营招商",
+      likes: 900,
+      commentCount: 3,
+      commentsKnown: true,
+      comments: [{ userId: "x1", nickname: "路人", text: "求链接" }],
+    },
+  ];
+  const criteria = { minLikes: 50, minComments: 3, includeAuthors: true, excludeKeywords: "刷单、代运营", maxLeadAgeDays: 7, nowMs: FRESH_NOW };
+  const report = extractAndRankLeads(notes, criteria);
+  assert.deepEqual(report.leads.map(lead => lead.userId), ["fresh1", "viralfan", "notime1", "authorNew"]);
+  const fresh = report.leads[0];
+  assert.equal(fresh.appearances, 2);
+  assert.equal(fresh.leadTime, "10分钟前", "fresher duplicate wins the merge at equal intent");
+  assert.equal(fresh.commentTime, "10分钟前");
+  assert.equal(fresh.sourceNoteId, "fresh2");
+  assert.equal(fresh.ipLocation, "江苏");
+  assert.equal(fresh.leadTimestamp, FRESH_NOW - 10 * 60 * 1000);
+  assert.equal(fresh.leadAgeDays, 0);
+  const fan = report.leads[1];
+  assert.equal(fan.sourceNoteId, "oldviral1", "fresh comments on old viral notes are preserved");
+  assert.equal(fan.notePublishTime, "2024-01-01");
+  assert.equal(fan.leadTime, "3小时前 北京");
+  assert.equal(fan.leadAgeDays, 0.1);
+  const noTime = report.leads[2];
+  assert.equal(noTime.leadTime, "");
+  assert.equal(noTime.leadTimestamp, null);
+  assert.equal(noTime.leadAgeDays, null);
+  const author = report.leads[3];
+  assert.equal(author.role, "author");
+  assert.equal(author.commentTime, "3天前");
+  assert.equal(author.notePublishTime, "3天前");
+  assert.equal(author.leadTime, "3天前");
+  assert.equal(author.leadAgeDays, 3);
+  assert.equal(author.leadTimestamp, FRESH_NOW - 3 * DAY);
+  assert.equal(author.ipLocation, "浙江");
+  assert.equal(report.summary.excludedByKeywords, 2);
+  assert.equal(report.summary.excludedExpired, 2);
+  assert.equal(report.summary.totalLeads, 4);
+
+  const unlimited = extractAndRankLeads(notes, { ...criteria, maxLeadAgeDays: 0, excludeKeywords: [] });
+  assert.equal(unlimited.summary.excludedExpired, undefined);
+  assert.equal(unlimited.summary.excludedByKeywords, undefined);
+  assert.equal(unlimited.leads.some(lead => lead.userId === "stale1"), true);
+  assert.equal(unlimited.leads.some(lead => lead.userId === "spam1"), true);
+  const oldAuthor = unlimited.leads.find(lead => lead.userId === "authorOld");
+  assert.equal(oldAuthor.commentTime, "2024-01-01");
+  assert.equal(oldAuthor.ipLocation, "广东");
+  assert.equal(oldAuthor.leadAgeDays, Math.round(((FRESH_NOW - new Date(2024, 0, 1).getTime()) / DAY) * 10) / 10);
+
+  const authorWords = extractAndRankLeads([{
+    noteId: "n9", title: "防晒", likes: 100, commentCount: 0, commentsKnown: true, comments: [],
+    searchKeyword: "互赞", authorId: "a9", authorName: "作者九",
+  }], { minComments: 0, excludeKeywords: ["互赞"] });
+  assert.equal(authorWords.summary.totalLeads, 0);
+  assert.equal(authorWords.summary.excludedByKeywords, 1, "author skipped when its topics hit an exclusion word");
+
+  const noPublish = extractAndRankLeads([{ noteId: "n8", title: "防晒", likes: 100, commentsKnown: false, authorId: "a8", authorName: "作者八" }], { nowMs: FRESH_NOW, maxLeadAgeDays: 1 });
+  assert.equal(noPublish.leads[0].commentTime, "");
+  assert.equal(noPublish.leads[0].ipLocation, "");
+  assert.equal(noPublish.leads[0].leadAgeDays, null, "unknown note age is never treated as expired");
+});
+
+test("xhsLeadsToCsv fills 发布/评论时间 from leadTime, commentTime, then notePublishTime", () => {
+  const csv = xhsLeadsToCsv({
+    leads: [
+      { userId: "u1", nickname: "甲", role: "commenter", leadTime: "2小时前", commentTime: "旧", notePublishTime: "2024-01-01" },
+      { userId: "u2", nickname: "乙", role: "commenter", commentTime: "昨天 12:30" },
+      { userId: "u3", nickname: "丙", role: "author", notePublishTime: "05-12" },
+      { userId: "u4", nickname: "丁", role: "author" },
+    ],
+  });
+  const rows = csv.replace(/^\ufeff/, "").split("\r\n").map(line => line.split(","));
+  const column = rows[0].indexOf('"发布/评论时间"');
+  assert.equal(column, rows[0].indexOf('"IP属地"') + 1);
+  assert.deepEqual(rows.slice(1).map(row => row[column]), ['"2小时前"', '"昨天 12:30"', '"05-12"', '""']);
+});
+
+const timeFilterHtml = (activeTime = "time-all") => `
+  <div class="search-layout">
+    <div class="filter" id="filter-trigger"><span>筛选</span></div>
+    <div class="filter-panel" id="filter-panel" hidden>
+      <div class="filters"><span>排序依据</span><div class="tag-container"><div class="tags active"><span>综合</span></div><div class="tags"><span>最新</span></div></div></div>
+      <div class="filters"><span>笔记类型</span><div class="tag-container"><div class="tags active" id="type-all"><span>不限</span></div><div class="tags"><span>视频</span></div></div></div>
+      <div class="filters"><span>发布时间</span><div class="tag-container">
+        <div class="tags${activeTime === "time-all" ? " active" : ""}" id="time-all"><span>不限</span></div>
+        <div class="tags${activeTime === "time-day" ? " active" : ""}" id="time-day"><span>一天内</span></div>
+        <div class="tags${activeTime === "time-week" ? " active" : ""}" id="time-week"><span>一周内</span></div>
+        <div class="tags${activeTime === "time-half" ? " active" : ""}" id="time-half"><span>半年内</span></div>
+      </div></div>
+    </div>
+  </div>
+  <div class="feeds-container"><section class="note-item"><a class="cover" href="/search_result/note111aaa?xsec_token=T"><span class="title">一天内必看</span></a></section></div>
+`;
+
+function recordTimeFilterClicks(page, { revealOnTrigger = true } = {}) {
+  const clicks = [];
+  const panel = page.document.getElementById("filter-panel");
+  page.document.getElementById("filter-trigger").addEventListener("click", () => {
+    clicks.push("trigger");
+    if (revealOnTrigger) panel.hidden = false;
+  });
+  for (const id of ["type-all", "time-all", "time-day", "time-week", "time-half"]) {
+    page.document.getElementById(id).addEventListener("click", () => clicks.push(id));
+  }
+  return clicks;
+}
+
+test("readXhsSearchAndTopics select-time-range opens 筛选 once and clicks the 发布时间 option", () => {
+  const url = `${ORIGIN}/search_result?keyword=%E9%98%B2%E6%99%92`;
+  const page = mount(url, timeFilterHtml());
+  try {
+    const clicks = recordTimeFilterClicks(page);
+    const result = page.run(readXhsSearchAndTopics, { expectedUrl: url, action: "select-time-range", timeRange: "一周内" });
+    assert.equal(result.ok, true);
+    assert.equal(result.timeRange, "week");
+    assert.equal(result.timeRangeSelected, true);
+    assert.equal(result.timeRangeChanged, true);
+    assert.equal(result.timeRangeLabel, "一周内");
+    assert.deepEqual(clicks, ["trigger", "time-week"]);
+    assert.equal(result.sortSelected, false);
+    assert.equal(result.notes.length, 1, "existing fields stay intact");
+    assert.deepEqual(result.warnings, []);
+
+    const again = page.run(readXhsSearchAndTopics, { expectedUrl: url, action: "select-time-range", timeRange: "half_year" });
+    assert.equal(again.timeRange, "half_year");
+    assert.equal(again.timeRangeLabel, "半年内");
+    assert.deepEqual(clicks, ["trigger", "time-week", "time-half"], "visible panel is reused without re-clicking 筛选");
+  } finally {
+    page.close();
+  }
+});
+
+test("readXhsSearchAndTopics select-time-range scopes 不限 to the 发布时间 row and skips active options", () => {
+  const url = `${ORIGIN}/search_result?keyword=x`;
+  const page = mount(url, timeFilterHtml("time-week"));
+  try {
+    const clicks = recordTimeFilterClicks(page);
+    const reset = page.run(readXhsSearchAndTopics, { expectedUrl: url, action: "select-time-range", timeRange: "不限" });
+    assert.equal(reset.timeRange, "all");
+    assert.equal(reset.timeRangeSelected, true);
+    assert.equal(reset.timeRangeChanged, true);
+    assert.equal(reset.timeRangeLabel, "不限");
+    assert.deepEqual(clicks, ["trigger", "time-all"], "must not click the 笔记类型 不限");
+
+    const active = page.run(readXhsSearchAndTopics, { expectedUrl: url, action: "select-time-range", timeRange: "7d" });
+    assert.equal(active.timeRangeSelected, true);
+    assert.equal(active.timeRangeChanged, false, "already-active option is not toggled");
+    assert.deepEqual(clicks, ["trigger", "time-all"]);
+  } finally {
+    page.close();
+  }
+});
+
+test("readXhsSearchAndTopics select-time-range falls back to hover-only panels and warns when missing", () => {
+  const url = `${ORIGIN}/search_result?keyword=x`;
+  const hover = mount(url, timeFilterHtml());
+  try {
+    const clicks = recordTimeFilterClicks(hover, { revealOnTrigger: false });
+    const result = hover.run(readXhsSearchAndTopics, { expectedUrl: url, action: "select-time-range", timeRange: "day" });
+    assert.equal(result.timeRangeSelected, true);
+    assert.equal(result.timeRangeLabel, "一天内");
+    assert.deepEqual(clicks, ["trigger", "time-day"]);
+  } finally {
+    hover.close();
+  }
+
+  const bare = mount(url, `<div class="feeds-container"><section class="note-item"><a class="cover" href="/search_result/note111aaa?xsec_token=T"><span class="title">一天内</span></a></section></div>`);
+  try {
+    const result = bare.run(readXhsSearchAndTopics, { expectedUrl: url, action: "select-time-range", timeRange: "一天内" });
+    assert.equal(result.ok, true, "missing control is non-fatal");
+    assert.equal(result.timeRangeSelected, false);
+    assert.equal(result.timeRangeChanged, false);
+    assert.equal(result.timeRangeLabel, "");
+    assert.ok(result.warnings.some(item => /未找到发布时间筛选「一天内」/.test(item)));
+    const read = bare.run(readXhsSearchAndTopics, { expectedUrl: url });
+    assert.equal(read.timeRange, "all");
+    assert.equal(read.timeRangeSelected, false);
+  } finally {
+    bare.close();
+  }
+});
+
+test("readXhsNoteDetailAndComments extracts the note publish date and IP without using comment dates", () => {
+  const detail = (dateHtml) => `
+    <div id="noteContainer" class="note-container" data-note-id="note777abc">
+      <div class="author-container"><a href="/user/profile/auth777"><span class="username">作者丁</span></a></div>
+      <div class="comments-container">
+        <div class="comment-item" data-comment-id="c1">
+          <a href="/user/profile/cmt001"><span class="name">评论者</span></a>
+          <div class="content">求链接</div>
+          <div class="date">昨天 12:30 上海</div>
+        </div>
+      </div>
+      <div class="note-content">
+        <div id="detail-title">防晒清单</div>
+        <div id="detail-desc"><span class="note-text">正文</span></div>
+        ${dateHtml}
+      </div>
+    </div>`;
+  const url = `${ORIGIN}/explore/note777abc`;
+  const cases = [
+    [`<div class="bottom-container"><span class="date">编辑于 3天前 广东</span></div>`, "3天前", "广东"],
+    [`<div class="bottom-container"><span class="date">发布于 2025-11-02 北京</span></div>`, "2025-11-02", "北京"],
+    [`<span class="date">05-12</span>`, "05-12", ""],
+    [`<span class="publish-time">昨天 21:05 IP属地：浙江</span>`, "昨天 21:05", "浙江"],
+    ["", "", ""],
+  ];
+  for (const [dateHtml, publishTime, ipLocation] of cases) {
+    const page = mount(url, detail(dateHtml));
+    try {
+      const result = page.run(readXhsNoteDetailAndComments, { expectedUrl: url });
+      assert.equal(result.note.publishTime, publishTime, dateHtml);
+      assert.equal(result.note.authorIpLocation, ipLocation, dateHtml);
+      assert.equal(result.comments[0].time, "昨天 12:30");
+      assert.equal(result.comments[0].ipLocation, "上海");
+    } finally {
+      page.close();
+    }
+  }
 });

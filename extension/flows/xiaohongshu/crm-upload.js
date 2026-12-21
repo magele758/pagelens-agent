@@ -474,10 +474,19 @@ function leadRecord(lead) {
     if (key.startsWith("crm")) delete record[key];
   }
   const userId = String(lead?.userId ?? record.userId ?? "").trim();
+  for (const key of ["notePublishTime", "leadTime"]) {
+    if (typeof record[key] !== "string") continue;
+    const trimmed = record[key].trim();
+    if (trimmed) record[key] = trimmed;
+    else delete record[key];
+  }
   if (typeof record.commentTime === "string") {
     const trimmed = record.commentTime.trim();
     if (trimmed) record.commentTime = trimmed;
     else delete record.commentTime;
+  }
+  if (!record.commentTime && typeof record.leadTime === "string" && record.leadTime) {
+    record.commentTime = record.leadTime;
   }
   return {
     ...record,

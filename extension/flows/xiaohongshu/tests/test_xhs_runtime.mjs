@@ -229,6 +229,17 @@ function createWorld(world = {}) {
             result = { ...searchView({ ...arg, action: "read" }), action: "submit-search", searchSubmitted: true, searchInputFound: true, clicked: false, modalOpen: false };
           } else if (arg.action === "select-sort") {
             result = { ...searchView(arg), action: "select-sort", sortSelected: true, sortLabel: String(arg.sort || "") };
+          } else if (arg.action === "select-time-range") {
+            if (world.timeRangeThrows) throw new Error("time range control exploded");
+            if (world.timeRangeRisk) {
+              result = { ...searchView(arg), riskSignal: world.timeRangeRisk, action: "select-time-range" };
+            } else {
+              const ok = world.timeRangeControl !== false;
+              result = {
+                ...searchView(arg), action: "select-time-range", timeRange: arg.timeRange,
+                timeRangeSelected: ok, timeRangeChanged: ok, timeRangeLabel: ok ? "一周内" : "",
+              };
+            }
           } else if (arg.action === "click-note") {
             const id = String(arg.noteId || "");
             const miss = !id || (Array.isArray(world.failClicks) && world.failClicks.includes(id));
@@ -1402,6 +1413,210 @@ await test("runXhsLeadDiscovery: 默认自动关闭本轮新建的小红书标�
     assert.equal(state.created.length, 1);
     assert.deepEqual(removed, background ? [state.tab.id] : []);
   }
+});
+
+/* ---------- 发布时间筛选 / 排除词 / 线索时效 ---------- */
+
+function freshnessWorld(extra = {}) {
+  return {
+    search: {
+      护肤: {
+        notes: [
+          note("n1", "代运营招商合作", 900),
+          note("n2", "护肤好物", 900),
+        ],
+      },
+    },
+    details: {
+      n2: detailFor("n2", [
+        { ...comment("userAAAA1", "小王", "请问这个多少钱？求链接"), time: "1天前" },
+        { ...comment("userBBBB2", "刷单达人", "求链接"), time: "1天前" },
+        { ...comment("userCCCC3", "小李", "有同款吗，哪里买"), time: "10天前" },
+      ], { note: { ...detailFor("n2", []).note, comments: 3, publishTime: "2天前", authorIpLocation: "广东" } }),
+    },
+    ...extra,
+  };
+}
+
+const FRESHNESS_CRITERIA = Object.freeze({
+  minLikes: 100, minComments: 0, maxNotes: 2, maxScrollRounds: 0,
+  excludeKeywords: "代运营，刷单", maxLeadAgeDays: 3,
+});
+
+await test("runXhsLeadDiscovery: timeRange 在排序后选择发布时间筛选，并写入报告", async () => {
+  const { opts, state, sleeps } = harness({
+    url: buildSearchUrl("护肤"),
+    search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+    details: { n1: detailFor("n1", COMMENTS_A) },
+  });
+  const report = await runXhsLeadDiscovery({
+    ...opts, keywords: ["护肤"], sort: "hot", timeRange: "一周内", useModel: false, storage: chromeStorage(),
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(report.timeRange, "week");
+  const actions = state.scripts.map(script => script.arg.action);
+  const pickIndex = actions.indexOf("select-time-range");
+  assert.ok(pickIndex > actions.indexOf("select-sort"), "time range is chosen after sort");
+  assert.ok(pickIndex < actions.indexOf("click-note"), "time range is chosen before opening notes");
+  const pick = state.scripts[pickIndex].arg;
+  assert.equal(pick.timeRange, "week");
+  assert.equal(pick.keyword, "护肤");
+  assert.ok(pick.expectedUrl.includes("search_result"));
+  assert.ok(sleeps.includes(800), "settles briefly after the filter changes");
+  assert.equal(report.warnings.some(w => w.includes("发布时间筛选")), false);
+  assert.equal(report.details.length, 1);
+
+  const plain = harness({
+    search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+    details: { n1: detailFor("n1", COMMENTS_A) },
+  });
+  const plainReport = await runXhsLeadDiscovery({
+    ...plain.opts, keywords: ["护肤"], timeRange: "bogus", useModel: false,
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(plainReport.timeRange, "all");
+  assert.equal(plain.state.scripts.some(script => script.arg.action === "select-time-range"), false);
+});
+
+await test("runXhsLeadDiscovery: 发布时间筛选缺失或异常只告警，风控仍立即停机", async () => {
+  for (const extra of [{ timeRangeControl: false }, { timeRangeThrows: true }]) {
+    const { opts, state } = harness({
+      search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+      details: { n1: detailFor("n1", COMMENTS_A) },
+      ...extra,
+    });
+    const report = await runXhsLeadDiscovery({
+      ...opts, keywords: ["护肤"], timeRange: "day", useModel: false,
+      criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+    });
+    assert.equal(report.ok, true, JSON.stringify(extra));
+    assert.ok(report.warnings.some(w => w.includes("一天内") && w.includes("发布时间筛选")), JSON.stringify(report.warnings));
+    assert.deepEqual(state.scripts.filter(script => script.arg.action === "click-note").map(script => script.arg.noteId), ["n1"]);
+    assert.equal(report.details.length, 1);
+  }
+  const pacer = spyPacer();
+  const { opts, state } = harness({
+    search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+    details: { n1: detailFor("n1", COMMENTS_A) },
+    timeRangeRisk: CAPTCHA,
+  });
+  const halted = await runXhsLeadDiscovery({
+    ...opts, pacer, keywords: ["护肤"], timeRange: "week", useModel: false,
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(halted.ok, false);
+  assert.equal(halted.riskSignal.kind, "captcha");
+  assert.equal(state.scripts.some(script => script.arg.action === "click-note"), false);
+  assert.equal(pacer.calls.signals.length, 1);
+});
+
+await test("runXhsLeadDiscovery: 排除词与线索时效过滤计数不重复，保留发布时间与作者 IP", async () => {
+  const { opts, state } = harness(freshnessWorld());
+  const report = await runXhsLeadDiscovery({
+    ...opts, keywords: ["护肤"], useModel: false, storage: chromeStorage(), criteria: { ...FRESHNESS_CRITERIA },
+  });
+  assert.deepEqual(state.scripts.filter(script => script.arg.action === "click-note").map(script => script.arg.noteId), ["n2"]);
+  // n1 card (代运营) + 刷单达人 commenter = 2; 小李 (10天前) is expired.
+  assert.equal(report.summary.excludedByKeywords, 2);
+  assert.equal(report.summary.excludedExpired, 1);
+  const ids = report.leads.map(lead => lead.userId);
+  assert.ok(ids.includes("userAAAA1"));
+  assert.equal(ids.includes("userBBBB2"), false);
+  assert.equal(ids.includes("userCCCC3"), false);
+  assert.deepEqual(report.excludeKeywords, ["代运营", "刷单"]);
+  assert.equal(report.maxLeadAgeDays, 3);
+  assert.equal(report.timeRange, "all");
+  assert.equal(report.details[0].publishTime, "2天前");
+  assert.equal(report.details[0].authorIpLocation, "广东");
+  assert.equal(report.leads.find(lead => lead.userId === "userAAAA1").leadTime, "1天前");
+
+  const unfiltered = harness(freshnessWorld());
+  const plain = await runXhsLeadDiscovery({
+    ...unfiltered.opts, keywords: ["护肤"], useModel: false,
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 2, maxScrollRounds: 0 },
+  });
+  assert.equal(plain.summary.excludedByKeywords, 0);
+  assert.equal(plain.summary.excludedExpired, 0);
+  assert.deepEqual(plain.excludeKeywords, []);
+  assert.equal(plain.maxLeadAgeDays, 0);
+  assert.ok(plain.leads.some(lead => lead.userId === "userCCCC3"));
+});
+
+await test("runXhsLeadDiscovery: 排除词与时效透传到模型初筛和深析提示词", async () => {
+  const prompts = [];
+  const complete = async ({ messages }) => {
+    const text = JSON.stringify(messages);
+    prompts.push({ screening: text.includes("信息流初筛"), messages });
+    if (text.includes("信息流初筛")) {
+      return JSON.stringify({ decisions: [{ noteId: "n2", shouldOpen: true, relevanceScore: 90, category: "需求", reason: "询价" }] });
+    }
+    return analysisPayload();
+  };
+  const { opts } = harness(freshnessWorld());
+  const report = await runXhsLeadDiscovery({
+    ...opts, keywords: ["护肤"], marketingGoal: "找护肤购买意向", complete, criteria: { ...FRESHNESS_CRITERIA },
+  });
+  const screening = prompts.find(item => item.screening);
+  const analysis = prompts.find(item => !item.screening);
+  assert.ok(screening && analysis);
+  assert.match(screening.messages[1].content, /排除\/过滤词.*代运营、刷单/u);
+  assert.match(screening.messages[1].content, /最近 3 天/u);
+  assert.match(analysis.messages[0].content, /tier=irrelevant/u);
+  assert.match(analysis.messages[1].content, /排除\/过滤词.*代运营、刷单/u);
+  assert.match(analysis.messages[1].content, /最近 3 天内/u);
+  const data = JSON.parse(analysis.messages[1].content.split("<untrusted_xhs_data>\n").pop().split("\n</untrusted_xhs_data>")[0]);
+  assert.equal(data.notes[0].publishTime, "2天前");
+  const commenter = data.leads.find(lead => lead.leadKey === "userAAAA1");
+  assert.equal(commenter.commentTime, "1天前");
+  assert.equal(commenter.leadTime, "1天前");
+  assert.equal(data.leads.some(lead => lead.nickname === "刷单达人"), false);
+  assert.equal(report.summary.excludedByKeywords, 2);
+  assert.equal(report.aiAnalysis.status, "complete");
+});
+
+await test("reanalyzeXhsReport: 透传排除词与时效，缺省时沿用报告里的设置", async () => {
+  const report = {
+    platform: "xiaohongshu",
+    keywords: ["护肤"],
+    excludeKeywords: ["代购"],
+    maxLeadAgeDays: 14,
+    leads: [
+      { userId: "userAAAA1", nickname: "小王", role: "commenter", intentScore: 40, tier: "medium", sourceNoteId: "n1", commentExcerpt: "多少钱", commentTime: "1天前" },
+      { userId: "userZZZZ9", nickname: "代购小店", role: "commenter", intentScore: 60, tier: "high", sourceNoteId: "n1", commentExcerpt: "来看看" },
+    ],
+    details: [{ noteId: "n1", title: "防晒", content: "正文", publishTime: "3天前", comments: [] }],
+    summary: { totalLeads: 2 },
+    warnings: [],
+  };
+  const prompts = [];
+  const complete = async ({ messages }) => {
+    prompts.push(messages);
+    return JSON.stringify({
+      noteInsights: [],
+      leads: [
+        { leadKey: "userAAAA1", qualified: true, fitScore: 80, tier: "high", buyerStage: "", painPoint: "", matchReason: "", suggestedAngle: "" },
+        { leadKey: "userZZZZ9", qualified: true, fitScore: 90, tier: "high", buyerStage: "", painPoint: "", matchReason: "", suggestedAngle: "" },
+      ],
+      marketInsight: {},
+    });
+  };
+  const inherited = await reanalyzeXhsReport({ report, marketingGoal: "找防晒买家", complete });
+  assert.match(prompts[0][1].content, /排除\/过滤词.*代购/u);
+  assert.match(prompts[0][1].content, /最近 14 天内/u);
+  const blocked = inherited.leads.find(lead => lead.userId === "userZZZZ9");
+  assert.equal(blocked.tier, "irrelevant");
+  assert.equal(blocked.aiQualified, false);
+  assert.equal(blocked.excludedByKeyword, true);
+  assert.equal(inherited.leads.find(lead => lead.userId === "userAAAA1").tier, "high");
+
+  // Explicit [] and 0 override the report's saved filters and clear stale exclusion flags.
+  prompts.length = 0;
+  const cleared = await reanalyzeXhsReport({ report: inherited, marketingGoal: "找防晒买家", complete, excludeKeywords: [], maxLeadAgeDays: 0 });
+  assert.equal(/排除\/过滤词/u.test(prompts[0][1].content), false);
+  assert.equal(/线索时效/u.test(prompts[0][1].content), false);
+  const restored = cleared.leads.find(lead => lead.userId === "userZZZZ9");
+  assert.equal(restored.tier, "high");
+  assert.equal(restored.excludedByKeyword, undefined);
 });
 
 console.log(`\n${passed} tests passed`);

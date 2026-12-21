@@ -2603,3 +2603,27 @@ describe("Bot CRM imports", () => {
     assert.equal(fetchCalled, false);
   });
 });
+
+describe("buildCrmImportPayload lead freshness", () => {
+  test("keeps trimmed notePublishTime/leadTime and backfills blank commentTime from leadTime", () => {
+    const source = report([
+      lead("author-fresh", { role: "author", tier: "high", intentScore: 70, commentTime: "  ", notePublishTime: " 3天前 ", leadTime: " 3天前 ", leadTimestamp: 1700000000000, leadAgeDays: 3 }),
+      lead("commenter-fresh", { tier: "high", intentScore: 80, commentTime: " 昨天 12:30 ", leadTime: " 昨天 12:30 ", notePublishTime: "2025-11-02" }),
+      lead("no-time", { tier: "high", intentScore: 75, notePublishTime: "   ", leadTime: "" }),
+    ]);
+    const payload = buildCrmImportPayload({ report: source, leads: source.leads });
+    const [author, commenter, plain] = payload.leads;
+    assert.equal(author.notePublishTime, "3天前");
+    assert.equal(author.leadTime, "3天前");
+    assert.equal(author.commentTime, "3天前");
+    assert.equal(author.leadTimestamp, 1700000000000);
+    assert.equal(author.leadAgeDays, 3);
+    assert.equal(commenter.commentTime, "昨天 12:30");
+    assert.equal(commenter.leadTime, "昨天 12:30");
+    assert.equal(commenter.notePublishTime, "2025-11-02");
+    assert.equal(Object.hasOwn(plain, "commentTime"), false);
+    assert.equal(Object.hasOwn(plain, "leadTime"), false);
+    assert.equal(Object.hasOwn(plain, "notePublishTime"), false);
+    assert.equal(plain.outreach, null);
+  });
+});

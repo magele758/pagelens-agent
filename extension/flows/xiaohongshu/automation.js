@@ -9,7 +9,8 @@ import {
 } from "./crm-upload.js";
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
-import { isValidXhsSort, isXiaohongshuUrl } from "./routes.js";
+import { isValidXhsSort, isXiaohongshuUrl, normalizeXhsTimeRange } from "./routes.js";
+import { clampLeadAgeDays, cleanFilterKeywords } from "./bot-settings.js";
 import { loadMarketingGoal, runXhsLeadDiscovery, XHS_PACING_PROFILES } from "./runtime.js";
 import { parseKeywordList } from "./scoring.js";
 import { emitXhsRunReport } from "./telemetry.js";
@@ -75,6 +76,25 @@ function numericValue(value) {
   return NaN;
 }
 
+export const XHS_TIME_RANGE_KEYS = Object.freeze(["timeRange", "time_range"]);
+export const XHS_MAX_LEAD_AGE_KEYS = Object.freeze(["maxLeadAgeDays", "max_lead_age_days", "leadAgeDays", "lead_age_days"]);
+export const XHS_EXCLUDE_KEYWORD_KEYS = Object.freeze([
+  "excludeKeywords", "exclude_keywords", "filterKeywords", "filter_keywords", "negativeKeywords", "negative_keywords",
+]);
+
+// undefined = not provided (callers may inherit saved settings); [] / 0 are explicit.
+export function pickXhsFreshnessFilters(source) {
+  const out = {};
+  const rawTimeRange = pickField(source, XHS_TIME_RANGE_KEYS);
+  if (typeof rawTimeRange === "string") out.timeRange = normalizeXhsTimeRange(rawTimeRange, "all");
+  const rawAge = pickField(source, XHS_MAX_LEAD_AGE_KEYS);
+  const age = numericValue(rawAge);
+  if (Number.isFinite(age)) out.maxLeadAgeDays = clampLeadAgeDays(age, 0);
+  const rawExclude = pickField(source, XHS_EXCLUDE_KEYWORD_KEYS);
+  if (Array.isArray(rawExclude) || typeof rawExclude === "string") out.excludeKeywords = cleanFilterKeywords(rawExclude);
+  return out;
+}
+
 function normalizeCriteria(source) {
   const criteria = {};
   for (const [key, minimum] of Object.entries(CRITERIA_MINIMUMS)) {
@@ -92,6 +112,9 @@ function normalizeCriteria(source) {
       criteria.intentKeywords = parseKeywordList(rawIntent);
     }
   }
+  const filters = pickXhsFreshnessFilters(source);
+  if (filters.maxLeadAgeDays !== undefined) criteria.maxLeadAgeDays = filters.maxLeadAgeDays;
+  if (filters.excludeKeywords !== undefined) criteria.excludeKeywords = filters.excludeKeywords;
   return criteria;
 }
 
@@ -119,6 +142,7 @@ export function normalizeXhsCollectJob(job = {}) {
     autoUploadCrm: optionalBoolean(rawAutoUploadCrm),
     crmBaseUrl: normalizeCrmBaseUrl(rawCrmBaseUrl),
     sort: normalizeXhsSort(source.sort, "general"),
+    timeRange: pickXhsFreshnessFilters(mergedCriteriaSource).timeRange ?? "all",
     dedup: optionalBoolean(rawDedup) ?? true,
     excludeNoteIds: normalizeExcludeNoteIds(rawExcludeNoteIds),
     pacing: typeof source.pacing === "string" && Object.hasOwn(XHS_PACING_PROFILES, source.pacing)
@@ -230,7 +254,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
     autoUploadCrm = request.autoUploadCrm ?? prefs.autoUploadCrm;
     signal?.throwIfAborted();
     const result = await discoverLeads({
-      tab, keywords: request.keywords, sort: request.sort, marketingGoal, pacing: request.pacing,
+      tab, keywords: request.keywords, sort: request.sort, timeRange: request.timeRange, marketingGoal, pacing: request.pacing,
       dedup: request.dedup, excludeNoteIds: request.excludeNoteIds,
       closeCreatedTab: request.closeCreatedTab,
       useModel: request.useModel, criteria, categoryTags, autoTagKeywords, autoUploadCrm,

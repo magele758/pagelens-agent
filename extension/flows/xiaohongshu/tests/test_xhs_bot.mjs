@@ -2252,7 +2252,10 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
       maxScrollRounds: 5,
       includeAuthors: false,
       intentKeywords: ["求推荐", "怎么买"],
+      maxLeadAgeDays: 0,
+      excludeKeywords: [],
     });
+    assert.equal(seen[0].timeRange, "all");
     assert.deepEqual(removedIds, [201]);
     assert.deepEqual(customReceipt.appliedParams, {
       sort: "latest",
@@ -2269,6 +2272,9 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
       categoryTagsCount: 2,
       autoTagKeywords: false,
       closeTab: true,
+      timeRange: "all",
+      maxLeadAgeDays: 0,
+      excludeKeywordsCount: 0,
     });
     // Receipt must not leak raw tag or keyword strings in appliedParams
     assert.equal(JSON.stringify(customReceipt.appliedParams).includes("求推荐"), false);
@@ -2360,4 +2366,152 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
     }),
     error => error.code === "XHS_CAPTCHA" && error.message.includes("人工验证"),
   );
+});
+
+test("Bot settings persist intent/exclusion words, timeRange and maxLeadAgeDays while staying v1-compatible", async () => {
+  const storage = new Map();
+  // A stored object written before these fields existed still loads with safe defaults.
+  await saveXhsBotSettings(status, optedIn, storage);
+  const legacy = await loadXhsBotSettings(status, storage);
+  assert.equal(legacy.configured, true);
+  assert.deepEqual(legacy.intentKeywords, []);
+  assert.deepEqual(legacy.excludeKeywords, []);
+  assert.equal(legacy.timeRange, "all");
+  assert.equal(legacy.maxLeadAgeDays, 0);
+  assert.equal(legacy.autoUploadCrm, true);
+  assert.equal(legacy.marketingGoal, marketingGoal);
+
+  const saved = await saveXhsBotSettings(status, {
+    ...optedIn,
+    intentKeywords: "求推荐，怎么买\n求推荐",
+    excludeKeywords: ["代运营", "  刷单 ", 42, "代运营", "x".repeat(80)],
+    timeRange: "一周内",
+    maxLeadAgeDays: "45.9",
+  }, storage);
+  assert.deepEqual(saved.intentKeywords, ["求推荐", "怎么买"]);
+  assert.deepEqual(saved.excludeKeywords, ["代运营", "刷单", "x".repeat(40)]);
+  assert.equal(saved.timeRange, "week");
+  assert.equal(saved.maxLeadAgeDays, 45);
+  assert.equal(saved.autoUploadTier, "high");
+  assert.deepEqual(saved.keywords, [keyword]);
+
+  const clamped = await saveXhsBotSettings(status, {
+    ...optedIn,
+    excludeKeywords: Array.from({ length: 70 }, (_, index) => `排除${index}`),
+    timeRange: "not-a-range",
+    maxLeadAgeDays: 99999,
+  }, storage);
+  assert.equal(clamped.excludeKeywords.length, 50);
+  assert.equal(clamped.timeRange, "all");
+  assert.equal(clamped.maxLeadAgeDays, 3650);
+  const negative = await saveXhsBotSettings(status, { ...optedIn, maxLeadAgeDays: -3, timeRange: "half_year" }, storage);
+  assert.equal(negative.maxLeadAgeDays, 0);
+  assert.equal(negative.timeRange, "half_year");
+  // Other accounts never see these filters.
+  const other = await loadXhsBotSettings({ ...status, deviceId: "other" }, storage);
+  assert.deepEqual(other.excludeKeywords, []);
+  assert.equal(other.timeRange, "all");
+});
+
+test("Bot remote tasks inherit saved freshness/exclusion filters, honor explicit overrides and leak no raw words", async t => {
+  installBotHarness(t);
+  const storage = new Map();
+  await saveXhsBotSettings(status, {
+    marketingGoal: "寻找跨境收款买家",
+    keywords: ["默认词"],
+    useModel: true,
+    autoUploadCrm: false,
+    intentKeywords: ["保存意向词"],
+    excludeKeywords: ["保存排除词", "代运营"],
+    timeRange: "week",
+    maxLeadAgeDays: 30,
+  }, storage);
+
+  const inherited = await resolveXhsBotJob({ keywords: ["POD"] }, { flowReleaseStatus: status, storage });
+  assert.deepEqual(inherited.filters, {
+    timeRange: "week",
+    maxLeadAgeDays: 30,
+    excludeKeywords: ["保存排除词", "代运营"],
+    savedIntentKeywords: ["保存意向词"],
+  });
+
+  async function run(params) {
+    const seen = [];
+    const receipt = await runXhsRemoteTask(params, {
+      flowReleaseStatus: status,
+      storage,
+      permissions: { contains: async () => true },
+      tabs: { async create() { return null; }, async get() { return null; }, async update() {}, async remove() {} },
+      async discoverLeads(req) {
+        seen.push(req);
+        return {
+          ok: true, collectedAt: "2026-12-21T00:00:00.000Z", keywords: req.keywords,
+          scannedNotes: 4, qualifiedNotes: 2, notes: [], leads: [], warnings: [],
+          summary: { totalLeads: 0, excludedByKeywords: 3, excludedExpired: "2" },
+        };
+      },
+    });
+    return { receipt, req: seen[0] };
+  }
+
+  const omitted = await run({ keywords: ["POD"], useModel: false });
+  assert.equal(omitted.req.timeRange, "week");
+  assert.equal(omitted.req.criteria.maxLeadAgeDays, 30);
+  assert.deepEqual(omitted.req.criteria.excludeKeywords, ["保存排除词", "代运营"]);
+  assert.deepEqual(omitted.req.criteria.intentKeywords, ["保存意向词"]);
+  assert.equal(omitted.receipt.excludedByKeywords, 3);
+  assert.equal(omitted.receipt.excludedExpired, 2);
+  assert.equal(omitted.receipt.appliedParams.timeRange, "week");
+  assert.equal(omitted.receipt.appliedParams.maxLeadAgeDays, 30);
+  assert.equal(omitted.receipt.appliedParams.excludeKeywordsCount, 2);
+  assertNoSentinelsInReceipt(omitted.receipt, ["保存排除词", "代运营", "保存意向词", "POD"]);
+
+  // Explicit values override for this run only, including [] and 0; aliases also work via params.criteria.
+  const explicit = await run({
+    keywords: ["POD"], useModel: false,
+    time_range: "一天内",
+    criteria: { max_lead_age_days: 0, negative_keywords: [], intent_keywords: "本次意向" },
+  });
+  assert.equal(explicit.req.timeRange, "day");
+  assert.equal(explicit.req.criteria.maxLeadAgeDays, 0);
+  assert.deepEqual(explicit.req.criteria.excludeKeywords, []);
+  assert.deepEqual(explicit.req.criteria.intentKeywords, ["本次意向"]);
+  assert.equal(explicit.receipt.appliedParams.timeRange, "day");
+  assert.equal(explicit.receipt.appliedParams.maxLeadAgeDays, 0);
+  assert.equal(explicit.receipt.appliedParams.excludeKeywordsCount, 0);
+
+  for (const [key, ageKey] of [
+    ["excludeKeywords", "maxLeadAgeDays"], ["exclude_keywords", "leadAgeDays"],
+    ["filterKeywords", "lead_age_days"], ["filter_keywords", "max_lead_age_days"],
+    ["negativeKeywords", "maxLeadAgeDays"], ["negative_keywords", "leadAgeDays"],
+  ]) {
+    const aliased = await run({ keywords: ["POD"], useModel: false, [key]: "本次排除A，本次排除B", [ageKey]: 9999, timeRange: "半年内" });
+    assert.deepEqual(aliased.req.criteria.excludeKeywords, ["本次排除A", "本次排除B"], key);
+    assert.equal(aliased.req.criteria.maxLeadAgeDays, 3650, ageKey);
+    assert.equal(aliased.req.timeRange, "half_year");
+    assert.equal(aliased.receipt.appliedParams.excludeKeywordsCount, 2);
+    assertNoSentinelsInReceipt(aliased.receipt.appliedParams, ["本次排除A", "本次排除B"]);
+  }
+
+  // With no saved intent words the runtime defaults stay in charge (criteria.intentKeywords omitted).
+  await saveXhsBotSettings(status, { marketingGoal: "寻找跨境收款买家", keywords: ["默认词"], useModel: true }, storage);
+  const defaults = await run({ keywords: ["POD"], useModel: false });
+  assert.equal(Object.hasOwn(defaults.req.criteria, "intentKeywords"), false);
+  assert.equal(defaults.req.timeRange, "all");
+  assert.equal(defaults.req.criteria.maxLeadAgeDays, 0);
+  assert.deepEqual(defaults.req.criteria.excludeKeywords, []);
+  assert.equal(defaults.receipt.excludedByKeywords, 3);
+});
+
+test("changing saved filters does not loosen the CRM upload safety check", async t => {
+  installBotHarness(t);
+  const storage = new Map();
+  await saveXhsBotSettings(status, { ...optedIn, excludeKeywords: ["代运营"], timeRange: "week" }, storage);
+  const plan = await resolveXhsBotJob({}, opts(storage));
+  assert.equal(plan.autoUploadCrm, true);
+  assert.deepEqual(plan.filters.excludeKeywords, ["代运营"]);
+  // Revoking consent still blocks the run's CRM write even though filters are unchanged.
+  await saveXhsBotSettings(status, { ...optedIn, autoUploadCrm: false, excludeKeywords: ["代运营"] }, storage);
+  const blocked = await resolveXhsBotJob({ autoUploadCrm: true }, opts(storage));
+  assert.equal(blocked.autoUploadCrm, false);
 });
