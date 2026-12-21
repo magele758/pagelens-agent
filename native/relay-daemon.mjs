@@ -1768,6 +1768,7 @@ class RelayDaemon {
       leader.scopeEpoch = (leader.scopeEpoch ?? 0) + 1;
       this.store.writeVault(state.vault, { scope: claimedScope, baseUrl: state.baseUrl, relayToken, expiresAt });
       state.staleVaultPending = !this.removeLegacyVaults(state);
+      state.relayTaskAuth = false;
       state.token = relayToken;
       state.tokenScope = claimedScope;
       state.expiresAt = expiresAt;
@@ -2616,6 +2617,7 @@ class RelayDaemon {
       method: "POST",
       path: route,
       body: { ...body, relayMode: "loopback" },
+      ...(state.relayTaskAuth ? { relayTaskAuth: true } : {}),
       ...(expectedEdition ? { exactEdition: true, scope: { ...state.scope, edition: expectedEdition } } : {}),
     };
     const first = state.leader;
@@ -2676,7 +2678,15 @@ class RelayDaemon {
         retryAfter: response.headers.get("retry-after"),
         gatewayRejected: gatewayRejected(response.status, json, { isRelayEndpoint: false }),
       };
-    } catch {
+    } catch (error) {
+      // Let the authenticated browser use its own trust settings. Never disable TLS
+      // verification, repeat writes or fall back on a rejected relay credential.
+      if (error?.cause?.code === "CERT_HAS_EXPIRED" && route === RELAY_ROUTES.poll
+          && state.leader && state.token === token && !signals.some(signal => signal.aborted)) {
+        state.relayTaskAuth = true;
+        state.nextMint = this.now() + 30 * 60_000;
+        return { status: 502, body: { ok: false, code: "upstream_unavailable" }, gatewayRejected: true };
+      }
       return { status: 502, body: { ok: false, code: "upstream_unavailable" } };
     }
   }

@@ -2250,7 +2250,7 @@ export function bindFlowReleasePanel(root, {
     };
   }
 
-  async function disableLocalRelayForDirect() {
+  async function prepareTaskConnection() {
     const seq = ++relayStatusSeq;
     const snapBefore = relaySnapshotSeq;
     const fresh = await readFreshRelaySnapshot();
@@ -2269,6 +2269,8 @@ export function bindFlowReleasePanel(root, {
       || snapshot?.connected === true
       || (!fresh && relayEnabledInput?.checked === true);
     if (!enabled) return snapshot || null;
+    // Reconnecting the gateway must not silently retire a bound browser.
+    if (snapshot?.enabled && snapshot.relayId) return snapshot;
     const hadRelayPairing = Boolean(
       snapshot?.relayId || snapshot?.paired || snapshot?.hasBrowserToken || snapshot?.connected,
     );
@@ -2458,7 +2460,7 @@ export function bindFlowReleasePanel(root, {
         };
         if (pollingInput) pollingInput.checked = true;
       }
-      const relaySnapshot = await disableLocalRelayForDirect();
+      const relaySnapshot = await prepareTaskConnection();
       const relaySnapAfterRetire = relaySnapshotSeq;
       const liveRelayHealthy = () => {
         if (String(lastPollerStatus?.state || "") === "error") return false;
@@ -2613,7 +2615,7 @@ export function bindFlowReleasePanel(root, {
         lastConfig = { ...lastConfig, enabled: true, taskPollingEnabled: true };
         if (pollingInput) pollingInput.checked = true;
       }
-      await disableLocalRelayForDirect();
+      await prepareTaskConnection();
       await sendFlowTask("pl.flowTasks.pollNow", { waitForInFlight: true });
       await refreshAfterChange("已连接公司网关，正在同步工作流…");
     } catch (error) {

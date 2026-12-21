@@ -2371,7 +2371,7 @@ test("quick connect disables a broken local relay and succeeds by direct polling
   assert.equal(ctx.q("#btn-flow-release-quick-connect").textContent, "重新检查连接");
 });
 
-test("quick connect disables an already connected local relay and switches to direct polling", async (t) => {
+test("quick connect uses direct polling if the local relay has no binding ID", async (t) => {
   let relay = {
     enabled: true,
     connected: true,
@@ -2417,10 +2417,11 @@ test("quick connect disables an already connected local relay and switches to di
   assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
 });
 
-test("dev form submit (授权并连接) enables direct polling and disables an active local relay", async (t) => {
+test("dev form submit (授权并连接) preserves a registered relay", async (t) => {
   let relay = {
     enabled: true,
     connected: true,
+    relayId: "plr_host_active",
     state: "connected",
     role: "leader",
     isAuthLeader: true,
@@ -2467,12 +2468,9 @@ test("dev form submit (授权并连接) enables direct polling and disables an a
   ctx.q("#flow-release-dev-form").dispatchEvent(new ctx.window.Event("submit", { bubbles: true, cancelable: true }));
   await flushMicrotasks(20);
   assert.deepEqual(savedPatches, [{ taskPollingEnabled: true }]);
-  assert.deepEqual(ctx.sentMessages.find(message => message?.type === "pl.relay.setEnabled"), {
-    type: "pl.relay.setEnabled",
-    enabled: false,
-  });
+  assert.equal(ctx.sentMessages.some(message => message?.type === "pl.relay.setEnabled"), false);
   assert.equal(ctx.q("#flow-release-task-polling").checked, true);
-  assert.equal(ctx.q("#flow-release-relay-enabled").checked, false);
+  assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
   assert.equal(ctx.sentMessages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
 });
 
@@ -3210,7 +3208,7 @@ test("quick connect prefers user-edited baseUrl when unlocked, updates ops link 
   assert.deepEqual(ctx.jsdomErrors, []);
 });
 
-test("quick connect auto-selects active/default industry on Industry Edition, short-circuits on catalog deviceRevoked, and rotates paired relay deviceId", async (t) => {
+test("quick connect auto-selects active/default industry on Industry Edition, short-circuits on catalog deviceRevoked, and preserves paired relay deviceId", async (t) => {
   // Part A: Industry Edition auto-selects default/general industry before saving config
   {
     const savedPatches = [];
@@ -3270,8 +3268,8 @@ test("quick connect auto-selects active/default industry on Industry Edition, sh
     await flushMicrotasks(24);
     assert.deepEqual(savedPatches, [{ taskPollingEnabled: true, industryCode: "0" }]);
     assert.equal(ctx.q("#flow-release-industry-code").value, "0");
-    assert.equal(rotatedCalls.length, 1);
-    assert.match(ctx.q("[data-flow-release=device]").textContent, /pl-rotated-direct-01/);
+    assert.equal(rotatedCalls.length, 0);
+    assert.equal(ctx.q("#flow-release-relay-enabled").checked, true);
     assert.equal(ctx.sentMessages.some((m) => m?.type === "pl.relay.getStatus"), false);
   }
 

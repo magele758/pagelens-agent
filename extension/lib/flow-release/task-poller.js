@@ -531,6 +531,9 @@ export function createFlowTaskPoller(deps = {}) {
     if (typeof relayClient.getStatus === "function") {
       try {
         const snap = await relayClient.getStatus();
+        // A reconnecting socket temporarily reports "direct". Its bound device ID
+        // must survive a cookie poll rejected before the relay handshake finishes.
+        if (snap?.enabled && snap.relayId) return false;
         if (snap && typeof snap.relayMode === "string" && snap.relayMode) {
           return snap.relayMode === "direct";
         }
