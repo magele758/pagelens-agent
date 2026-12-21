@@ -16,7 +16,7 @@ test('workbench accepts only a fixed seller operation and a single explicit regi
 for (const [region, area] of Object.entries({ product: '', global: '全球', us: '美国', eu: '欧区' })) {
   test('saves and closes only the temporary ' + region + ' authorization document after receipt', async () => {
     const kind = area ? '订单' : '商品';
-    let page, win, close, submitted = 0, removed = 0;
+    let page, win, close, submitted = 0, removed = 0, vendorClicks = 0;
     const api = {
       tabs: {
         async create({ url, active }) {
@@ -25,11 +25,17 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
           assert.equal(new URL(url).pathname, (area ? '/open-platform' : '/open') + '/system-manage/client-manage');
           page = { id: 4, status: 'complete', url };
           win = new JSDOM(`<span class="account-info_mallInfo__1">One</span>
+            <div><span>授权管理(${kind})</span> · <span>${area || '全球'}</span></div>
             <button aria-selected="true">${area}</button>
-            <button role="tab" aria-selected="false">授权管理（${kind}）</button>
-            <button id="get">获取授权</button>
+            <button role="tab" aria-selected="true">授权管理（${kind}）</button>
+            <section>发品应用推荐${Array.from({ length: 5 }, (_, i) =>
+              `<div>推荐应用${i}<button class="recommend"><span>获取授权</span></button></div>`).join('')}</section>
+            <section>
+              <div><button id="get">${area ? '+' : '<svg></svg>'}<span>获取授权</span></button></div>
+              <table><thead><tr><th>应用信息</th><th><div>授权类型</div></th><th>授权内容</th></tr></thead></table>
+            </section>
             <div role="dialog" style="display:none">
-              <h3>获取授权</h3><div><span>请选择对接系统</span><input id="search"><span id="app">探果</span></div>
+              <h3>获取授权</h3><div><span>请选择对接系统</span><input id="search"><span id="app">探果${area ? ' 不支持在线Call面单' : ''}</span></div>
               <span>请选择授权内容</span><div><span>特殊授权</span><input id="special"></div>
               <label><input id="all" type="checkbox"><span>全选</span></label>
               <label><input id="agree" type="checkbox">同意授权给探果使用</label>
@@ -40,6 +46,7 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
           win.HTMLElement.prototype.getClientRects = function () { return this.closest('[style="display:none"]') ? [] : [{}]; };
           const el = selector => doc.querySelector(selector);
           el('[role=tab]').onclick = e => e.target.setAttribute('aria-selected', 'true');
+          for (const btn of doc.querySelectorAll('.recommend')) btn.onclick = () => vendorClicks++;
           el('#get').onclick = () => el('[role=dialog]').removeAttribute('style');
           el('#app').onclick = () => { assert.equal(el('#search').value, '探果'); };
           el('#confirm').onclick = () => {
@@ -59,6 +66,7 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
     const grant = await grantTemuToken(api, { ...target, region }, async () => {}, (_, fn) => { close = fn; });
     assert.equal(grant.token, secret);
     assert.equal(grant.region, region);
+    assert.equal(vendorClicks, 0);
     assert.equal(submitted, 1);
     assert.equal(removed, 0);
     await close();
@@ -77,4 +85,51 @@ test('a changed shop cannot reach the grant form', async () => {
     } } };
   await assert.rejects(grantTemuToken(api, target, async () => {}), { code: 'platform-account-grant-shop' });
   assert.ok(removed);
+});
+
+for (const variant of ['existing', 'ambiguous', 'recommendations only']) {
+  test('never clicks a vendor or issues another grant: ' + variant, async () => {
+    const url = 'https://agentseller.temu.com/open/system-manage/client-manage';
+    const count = variant === 'existing' ? 1 : variant === 'ambiguous' ? 2 : 0;
+    const win = new JSDOM(`
+      <button role="tab" data-state="active">授权管理(商品)</button>
+      <div>发品应用推荐<button>获取授权</button></div>
+      <section><div>${'<button>＋获取授权</button>'.repeat(count)}</div>
+        <table><tr><th>应用信息</th><th>授权类型</th><th>授权内容</th></tr>
+        ${variant === 'existing' ? '<tr><td>探果</td></tr>' : ''}</table>
+      </section>`, { url, runScripts: 'outside-only' }).window;
+    win.document.cookie = 'mallid=51; path=/';
+    win.HTMLElement.prototype.getClientRects = () => [{}];
+    let clicks = 0, now = 0;
+    win.document.onclick = () => clicks++;
+    win.Date.now = () => now;
+    win.setTimeout = resolve => { now += 50000; resolve(); };
+    try {
+      const result = await win.eval('(' + grantPageStep.toString() + ')')('prepare', url, '51', '商品', '');
+      assert.equal(result, variant === 'existing' ? 'existing' : null);
+      assert.equal(clicks, 0);
+    } finally { win.close(); }
+  });
+}
+
+test('a missing ERP in the order list does not select a similarly named provider', async () => {
+  const url = 'https://agentseller.temu.com/open-platform/system-manage/client-manage';
+  const win = new JSDOM(`<div><span>授权管理(订单)</span> · 全球</div>
+    <div>授权管理(订单)</div><button>获取授权</button>
+    <table><tr><th>应用信息</th><th>授权类型</th><th>授权内容</th></tr></table>
+    <div role="dialog"><h3>获取授权</h3><div>请选择对接系统<input></div><button>确认</button></div>
+    <div role="listbox"><span>无结果</span></div><span>方果</span>`, { url, runScripts: 'outside-only' }).window;
+  win.document.cookie = 'mallid=51; path=/';
+  win.HTMLElement.prototype.getClientRects = () => [{}];
+  const clicks = [];
+  let now = 0;
+  win.Date.now = () => now;
+  win.setTimeout = resolve => { now += 500; resolve(); };
+  win.document.onclick = event => clicks.push(event.target.textContent);
+  try {
+    const result = await win.eval('(' + grantPageStep.toString() + ')')('prepare', url, '51', '订单', '全球');
+    assert.equal(result, 'unsupported');
+    assert.deepEqual(clicks, ['获取授权', '']);
+    assert.equal(win.document.querySelector('input').value, '探果');
+  } finally { win.close(); }
 });
