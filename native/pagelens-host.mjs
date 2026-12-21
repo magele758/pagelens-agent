@@ -9,6 +9,7 @@ import { draftPort } from "./mx-draft-port.mjs";
 import { spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { privateMode, verifyWindowsStorage } from "./private-storage.mjs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -1185,7 +1186,7 @@ function spawnRelayDaemon(opts) {
   const execPath = opts.execPath || process.execPath;
   const relayDaemonPath = opts.relayDaemonPath
     || path.resolve(path.dirname(fileURLToPath(import.meta.url)), "relay-daemon.mjs");
-  const child = spawnImpl(execPath, [relayDaemonPath, "--private-dir", relayPrivateDir(opts)], { detached: true, stdio: "ignore" });
+  const child = spawnImpl(execPath, [relayDaemonPath, "--private-dir", relayPrivateDir(opts)], { windowsHide: true, detached: true, stdio: "ignore" });
   if (typeof child?.on === "function") child.on("error", () => {});
   if (typeof child?.unref === "function") child.unref();
 }
@@ -1317,9 +1318,9 @@ async function withPendingUnregisterLock(privateDir, fn) {
 
 async function enqueuePendingUnregister(privateDir, entry) {
   fs.mkdirSync(privateDir, { recursive: true, mode: 0o700 });
+  verifyWindowsStorage(privateDir);
   const dirStat = fs.lstatSync(privateDir);
-  if (!dirStat.isDirectory() || (dirStat.mode & 0o777) !== 0o700 ||
-      (process.getuid && dirStat.uid !== process.getuid())) {
+  if (!dirStat.isDirectory() || !privateMode(dirStat, 0o700)) {
     throw new Error("unsafe_private_storage");
   }
   return withPendingUnregisterLock(privateDir, () => {
@@ -1329,8 +1330,7 @@ async function enqueuePendingUnregister(privateDir, entry) {
       const fd = fs.openSync(queueFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
       try {
         const st = fs.fstatSync(fd);
-        if (!st.isFile() || (st.mode & 0o777) !== 0o600 ||
-            (process.getuid && st.uid !== process.getuid()) || st.size > MAX_PENDING_UNREGISTERS_BYTES) {
+        if (!st.isFile() || !privateMode(st, 0o600) || st.size > MAX_PENDING_UNREGISTERS_BYTES) {
           throw new Error("unsafe_private_storage");
         }
         const parsed = JSON.parse(fs.readFileSync(fd, "utf8"));

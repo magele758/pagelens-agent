@@ -3,6 +3,7 @@ import {
   createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, randomUUID, timingSafeEqual,
 } from "node:crypto";
 import fs from "node:fs";
+import { privateMode, verifyWindowsStorage } from "./private-storage.mjs";
 import { createServer, request } from "node:http";
 import os from "node:os";
 import path from "node:path";
@@ -92,7 +93,7 @@ function oneHeader(req, name) {
 }
 
 function verifyPrivateStat(stat, mode) {
-  if ((stat.mode & 0o777) !== mode || (process.getuid && stat.uid !== process.getuid())) {
+  if (!privateMode(stat, mode)) {
     throw fail("unsafe_private_storage");
   }
 }
@@ -601,6 +602,7 @@ class RelayDaemon {
     try {
       fs.mkdirSync(this.dir, { mode: 0o700, recursive: true });
       const stat = fs.lstatSync(this.dir);
+      verifyWindowsStorage(this.dir);
       verifyPrivateStat(stat, 0o700);
       if (!stat.isDirectory()) throw fail("unsafe_private_storage");
       this.release = acquireLock(path.join(this.dir, "relay.lock"));

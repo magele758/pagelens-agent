@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>跨境助手 · 连接浏览器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;color:#162542;background:linear-gradient(145deg,#edf4ff,#f8fbfe);min-height:100vh;font:16px/1.65 system-ui}
+main{margin:auto;padding:9vh 22px;width:min(100%,740px)}article{border:1px solid #dae6f8;padding:clamp(20px,5vw,44px);background:white;border-radius:24px;box-shadow:0 14px 56px #19427710}
+b{color:#06785c}h1{font-size:28px;margin:10px 0}ol{padding-left:24px}li{margin-bottom:14px}li::marker{font-weight:bold;color:#215bd4}
+code{background:#edf4ff;border-radius:6px;padding:3px 6px;overflow-wrap:anywhere}footer{border-top:1px solid #dae6f8;padding-top:16px;color:#49617f;font-size:14px}a{color:#154cb7}
+</style>
+<main><article><b>✓ 本机助手已安装</b>
+<h1>最后一步，连接你的浏览器</h1>
+<p>使用你平时经营店铺的浏览器和个人资料。已安装同一目录的插件时，点「重新加载」即可。</p>
+<ol><li>在 Chrome 地址栏输入 <code>chrome://extensions/</code> 并回车。使用 Brave 时输入 <code>brave://extensions/</code>。</li>
+<li>打开右上角的「开发者模式」，点「加载已解压的扩展程序」。</li>
+<li>选择 <strong>extension</strong> 文件夹。不要选外层目录，也不要删除或移动这个文件夹。<br><code id="folder"></code></li>
+<li>固定「跨境助手」，打开工作台并登录，检查插件设置里的本机中继状态。</li></ol>
+<footer>暂时不安装插件可直接关闭此页。<a href="https://www.google.com/chrome/">下载 Chrome</a> · 更新时重新运行安装包，再到扩展管理页刷新插件。若 Windows 提示旧中继运行中，注销并重新登录后生效。</footer></article></main>
+<script>
+const windows = /^\/[A-Za-z]:/.test(location.pathname)
+const folder = decodeURIComponent(new URL(windows ? '../extension' : 'extension', location.href).pathname)
+document.getElementById('folder').textContent = windows ? folder.slice(1).replaceAll('/', '\\') : folder
+</script></html>
