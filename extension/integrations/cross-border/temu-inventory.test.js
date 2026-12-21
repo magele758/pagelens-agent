@@ -330,3 +330,26 @@ test('50-row API pages are collected once and committed in the server snapshot f
   assert.equal(options.length, 0);
   assert.deepEqual(uploads.filter(i => i.products).map(i => i.products.length), [100, 1]);
 });
+
+test('catalogue probes one page then reads at most four pages, preserving order across busy replies', async () => {
+  const { readCatalog } = await import('./temu-catalog.js');
+  const attempts = [], waits = [];
+  let active = 0, peak = 0;
+  const result = await readCatalog({ membership, account, api: {}, signal: new AbortController().signal,
+    seller: { tab: { id: 1 } }, progress: async () => {}, now: Date.now, wait: async ms => waits.push(ms),
+    read: async ({ page }) => {
+      attempts.push(page);
+      peak = Math.max(peak, ++active);
+      await new Promise(resolve => setTimeout(resolve, 8 - page));
+      active--;
+      if (page === 3 && waits.length < 2) return { source: 'busy' };
+      return { ...batch, page, total: 251, rows: Array.from({ length: page === 6 ? 1 : 50 }, (_, i) =>
+        ({ ...product, skcId: String(page * 100 + i), skuId: String(page * 100 + i) })) };
+    } });
+  assert.equal(peak, 4);
+  assert.deepEqual(attempts, [1, 2, 3, 4, 5, 2, 3, 2, 3, 4, 5, 6]);
+  assert.deepEqual(waits, [20000, 40000]);
+  assert.equal(result.products.length, 251);
+  assert.equal(result.products[250].skcId, '600');
+  assert.equal(result.needScan, false);
+});

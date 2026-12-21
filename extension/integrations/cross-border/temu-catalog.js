@@ -67,18 +67,51 @@ export function mergeBrowserCatalog(catalog, browser) {
   return { ...browser, products };
 }
 
+function backoff(ms, signal) {
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(signal.reason); };
+    const timer = setTimeout(() => { signal.removeEventListener('abort', abort); resolve(); }, ms);
+    signal.addEventListener('abort', abort, { once: true });
+  });
+}
+
+// Fetch in bounded waves. Verify source and membership in page order, even for out-of-order replies.
 export async function readCatalog({ seller, account, api, signal, read, progress, now,
-  membership = readTemuAccountShops }) {
+  wait = backoff, membership = readTemuAccountShops }) {
   const startedAt = now();
   const shopId = (await membership(api, seller, signal))?.shopId;
   if (!valid(shopId)) return null;
   const products = [], skcs = new Set(), skus = new Map(), spus = new Set(), seen = new Set();
   let total, source, pages = 0, browserReads = 0;
   const pageSize = 50;
+  let width = 4, retries = 0;
+  const ready = [];
   do {
     signal.throwIfAborted();
     const page = pages + 1;
-    const batch = await read({ shopName: account, shopId, page }, { signal });
+    if (!ready.length) {
+      const count = pages ? Math.min(width, Math.ceil(total / pageSize) - pages) : 1;
+      const wave = await Promise.allSettled(Array.from({ length: count }, (_, i) =>
+        read({ shopName: account, shopId, page: page + i }, { signal })));
+      signal.throwIfAborted();
+      for (const r of wave) {
+        if (r.status === 'rejected' && [401, 403, 409].includes(r.reason?.status)) throw r.reason;
+      }
+      const busy = wave.some(r => r.status === 'fulfilled' && r.value?.source === 'busy');
+      if (busy || wave.some(r => r.status === 'rejected')) {
+        if (++retries > 6 || (!busy && width === 1)) return null;
+        width = Math.max(1, width / 2);
+        await progress({ step: '平台响应超时，正在降低并发重试', tabId: seller.tab.id,
+          current: pages, detail: '已核对 ' + skcs.size + ' 款，本轮并发 ' + width });
+        await wait(busy ? Math.min(60000, retries * 20000) : retries * 800, signal);
+        if ((await membership(api, seller, signal))?.shopId !== shopId)
+          throw Object.assign(Error('店铺已变化，无法核对商品。'), { code: 'shop-changed' });
+        continue;
+      }
+      ready.push(...wave.map(r => r.value));
+    }
+    const batch = ready.shift();
     if (!['token', 'java'].includes(batch?.source) || batch.shopId !== shopId || batch.page !== page ||
         !Number.isSafeInteger(batch.total) || batch.total < 0 || batch.total > 50000 ||
         !Array.isArray(batch.rows) || (pages && (batch.total !== total || batch.source !== source))) return null;
@@ -113,7 +146,7 @@ export async function readCatalog({ seller, account, api, signal, read, progress
     await progress({ step: '读取 Temu 商品分页', tabId: seller.tab.id, current: page,
       total: Math.max(1, Math.ceil(total / pageSize)), verifiedSkcCount: skcs.size,
       detail: (source === 'token' ? '商品授权' : '运营账号') + ' · 已核对 ' + skcs.size + '/' + total + ' 款' });
-  } while (skcs.size < total);
+  } while (!pages || skcs.size < total);
   if ((await membership(api, seller, signal))?.shopId !== shopId) throw Object.assign(Error('店铺已变化，无法核对商品。'), { code: 'shop-changed' });
   const scannedAt = now();
   return { account, startedAt, scannedAt, scope: 'active', complete: true, fresh: true, products,
