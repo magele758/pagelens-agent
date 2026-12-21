@@ -264,3 +264,69 @@ test('single-worker sync uses the same fresh verified list tab even on retry wit
   assert.deepEqual(options.map(o => [o.tabId, o.workerMode, o.reuseCurrent]), [[56, 'tabs', true], [56, 'tabs', false]]);
   assert.deepEqual(events, ['verify', 'release']);
 });
+
+const product = { ...snapshot.products[0], title: 'Cup', sourceSku: 'C1', siteId: '10',
+  thumbnailUrl: 'https://img.kwcdn.com/1.jpg', price: 21.5, currency: 'CNY' };
+const membership = async () => ({ shopId: '99' });
+const batch = { source: 'token', page: 1, total: 1, shopId: '99', rows: [product] };
+const fast = (data, uploads) => ({
+  readCatalogPage: async ({ shopId, shopName }) => {
+    assert.equal(shopId, '99');
+    assert.equal(shopName, account);
+    return structuredClone(data);
+  },
+  uploadInventory: async fields => { uploads.push(fields); return { snapshotId: 'saved', saved: true }; },
+});
+
+test('a verified API catalogue uses the normal snapshot commit without walking product pages', async () => {
+  const { deps, options } = fixture([]);
+  const uploads = [];
+  const result = await executeTemuInventory(params, fast(batch, uploads), { ...deps, membership });
+  assert.equal(result.data.catalogSnapshotId, 'saved');
+  assert.equal(options.length, 0);
+  assert.deepEqual(uploads.map(r => r.phase), ['begin', 'page', 'commit']);
+  assert.equal(uploads[1].products[0].priceCny, 21.5);
+});
+
+test('seller fallback fills prices by exact site and SKU, never by row position', async () => {
+  for (const siteId of ['10', '11']) {
+    const { deps, options } = fixture([{ ...snapshot, products: [{ ...product, price: 17, sourceSku: '' }] }]);
+    const uploads = [];
+    deps.api.scripting = { executeScript: async () => [{ frameId: 0, result: [
+      { ...product, skuId: '44', prices: [{ siteId, fen: 9999, currency: 'CNY' }] },
+      { ...product, prices: [{ siteId, fen: 450, currency: 'CNY' }] },
+    ] }] };
+    const result = await executeTemuInventory(params, fast({ ...batch, rows: [{ ...product, price: null }] }, uploads),
+      { ...deps, membership });
+    assert.equal(result.status, 'completed');
+    assert.equal(options.length, siteId === '10' ? 0 : 1);
+    assert.equal(uploads[1].products[0].priceCny, siteId === '10' ? 4.5 : 17);
+    assert.deepEqual(uploads[1].products[0].sellerSkus, ['C1']);
+  }
+});
+
+test('short pages and duplicate SKUs cannot replace a snapshot, shop switches abort', async () => {
+  for (const invalid of [{ ...batch, total: 2 }, { ...batch, rows: [product, product] }, null, batch]) {
+    const { deps, options } = fixture([incomplete]);
+    const uploads = [];
+    let n = 0;
+    const result = await executeTemuInventory(params, fast(invalid, uploads),
+      { ...deps, membership: async () => ({ shopId: n++ ? '100' : '99' }) });
+    assert.equal(result.status, 'needs_review');
+    assert.equal(uploads.length, 0);
+    assert.equal(options.length, invalid === batch ? 0 : 1);
+  }
+});
+
+test('50-row API pages are collected once and committed in the server snapshot format', async () => {
+  const { deps, options } = fixture([]);
+  const uploads = [];
+  const stub = fast(batch, uploads);
+  stub.readCatalogPage = async ({ page }) => ({ ...batch, page, total: 101,
+    rows: Array.from({ length: page === 3 ? 1 : 50 }, (_, i) =>
+      ({ ...product, skuId: String(page * 100 + i), skcId: String(page * 100 + i) })) });
+  const result = await executeTemuInventory(params, stub, { ...deps, membership });
+  assert.equal(result.data.skcCount, 101);
+  assert.equal(options.length, 0);
+  assert.deepEqual(uploads.filter(i => i.products).map(i => i.products.length), [100, 1]);
+});

@@ -1,9 +1,10 @@
+import { readCatalog, mergeBrowserCatalog } from './temu-catalog.js';
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
 import { openTemuTaskSession } from './temu-task-session.js';
 import { openTemuInventoryWorker, readTemuInventory } from '../../flows/temu/hosted/campaigns/inventory.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
 import { createTemuInventoryStream, enrichTemuInventoryThumbnails, syncTemuShopInventory } from './temu-inventory-snapshot.js';
-import { loadTemuCampaignInventory, loadTemuInventory, recordTemuInventoryServerSnapshot } from '../../flows/temu/hosted/campaigns/inventory-cache.js';
+import { saveTemuInventory, loadTemuCampaignInventory, loadTemuInventory, recordTemuInventoryServerSnapshot } from '../../flows/temu/hosted/campaigns/inventory-cache.js';
 import { enrichTemuShopOperations } from './temu-ops-enrichment.js';
 
 const sizes = new Set(['auto', 20, 50, 100, 200, 500]);
@@ -22,7 +23,7 @@ function inventoryIssue(message) {
 
 export async function executeTemuInventory(params, context = {}, {
   api = globalThis.chrome, session = hostedSession, scan = readTemuInventory, loadInventory = loadTemuInventory,
-  recordServerSnapshot = recordTemuInventoryServerSnapshot, now = Date.now,
+  membership, saveInventory = saveTemuInventory, recordServerSnapshot = recordTemuInventoryServerSnapshot, now = Date.now,
 } = {}) {
   const { signal: callerSignal, reportProgress, uploadInventory, uploadOpsData, workerBase } = context;
   const { platform, shopName, inventoryScope = 'active', inventoryTabs = 1, inventoryPageSize = 200,
@@ -125,9 +126,21 @@ export async function executeTemuInventory(params, context = {}, {
     workerTab = singleTab ? seller.tab : await openTemuInventoryWorker(api, { url: 'about:blank', windowId: seller.tab.windowId,
       mode: inventoryWorkerMode, count: inventoryTabs });
     let reuseCurrent = singleTab;
-    await reportProgress?.({ step: '打开 Temu 商品列表', tabId: workerTab.id });
+    let catalogRead;
+    if (fullCloudScan && context.readCatalogPage && singleTab) {
+      await reportProgress?.({ step: '通过商品授权读取在售商品', tabId: workerTab.id });
+      catalogRead = await readCatalog({ seller, account, api, signal, membership, now, read: context.readCatalogPage,
+        progress: update => { restartIdleTimer(); return reportProgress?.(update); },
+      }).catch(error => {
+        signal.throwIfAborted();
+        if (error?.code === 'shop-changed' || [401, 403, 409].includes(error?.status)) throw error;
+        return null;
+      });
+    }
+    const browserScan = !catalogRead || catalogRead.needScan;
+    if (browserScan) await reportProgress?.({ step: catalogRead ? '核对缺少的商品字段' : '打开 Temu 商品列表', tabId: workerTab.id });
     let stream;
-    const attempt = async (preferPageSize, strictPageSize, allowStream = true) => {
+    const attempt = async (preferPageSize, strictPageSize, allowStream = !catalogRead) => {
       signal.throwIfAborted();
       const attemptSkcs = new Set();
       completedPages = 0;
@@ -141,7 +154,7 @@ export async function executeTemuInventory(params, context = {}, {
       const result = await scan({ tabId: workerTab.id, expectedAccount: account, singleTab, reuseCurrent: reuse,
         ...(context.relaySellerSession && { sellerOrigin: new URL(seller.tab.url).origin }),
         signal, activeOnly: inventoryScope === 'active', preferPageSize, strictPageSize, concurrency: inventoryTabs,
-        maxPages: inventoryMaxPages, cacheMode, accelerateViewport: true, expandVariants: fullCloudScan,
+        maxPages: inventoryMaxPages, cacheMode: catalogRead ? 'full' : cacheMode, accelerateViewport: true, expandVariants: fullCloudScan,
         recoverPages: fullCloudScan, fastSweep: true, asyncStream: Boolean(stream), cacheStreamed: Boolean(stream),
         ...(stream && { streamInventory: stream.writePage }),
         workerMode: inventoryWorkerMode, workerAnchor: seller.tab.windowId,
@@ -185,7 +198,7 @@ export async function executeTemuInventory(params, context = {}, {
       return result;
     };
     const firstSize = inventoryPageSize === 'auto' ? 500 : inventoryPageSize;
-    let result = await attempt(firstSize, [100, 200, 500].includes(firstSize));
+    let result = browserScan ? await attempt(firstSize, [100, 200, 500].includes(firstSize)) : catalogRead;
     signal.throwIfAborted();
     const sameStore = value => !value.issues?.some(issue => /登录|店铺(?:不同|变化)|店铺与任务/u.test(issue));
     let firstAttemptIssues = [];
@@ -196,6 +209,7 @@ export async function executeTemuInventory(params, context = {}, {
       signal.throwIfAborted();
       if (smaller.complete || stream?.started || (smaller.products?.length ?? 0) >= (result.products?.length ?? 0)) result = smaller;
     }
+    if (catalogRead && browserScan && result.complete) result = mergeBrowserCatalog(catalogRead, result);
     const { complete, sampled, productCount, skuCount, skcCount, total, pages, pageSize, elapsedMs, concurrency, cached,
       incremental, fresh, issues, order, hiddenVariantRows, workerMode, visibleWorkers } = result;
     const successfulSample = sampled === true && inventoryMaxPages && pages === inventoryMaxPages;
@@ -220,6 +234,9 @@ export async function executeTemuInventory(params, context = {}, {
           const snapshot = complete ? result : enrichTemuInventoryThumbnails(
             await loadTemuCampaignInventory(account, { signal }), result);
           catalog = await syncTemuShopInventory(snapshot, { upload, signal, reportProgress });
+        }
+        if (catalogRead && complete && catalog?.snapshotId && !browserScan) {
+          await saveInventory(result, { storage: api.storage?.local, signal }).catch(() => false);
         }
         if (catalog?.snapshotId && !catalog.reused && workerBase) {
           await recordServerSnapshot(account, workerBase, {
@@ -262,6 +279,12 @@ export async function executeTemuInventory(params, context = {}, {
       signal.throwIfAborted();
       if (!opsSummary) opsSummary = { error: '未能读取店铺经营数据' };
       if (opsSummary.error) resultIssues.unshift(inventoryIssue(opsSummary.error) || '未能核实本轮经营数据');
+    }
+    if (catalogRead && complete) {
+      const missingPrices = new Set(result.products.filter(r => !(r.price > 0) || !r.currency).map(r => r.skuId));
+      const missingCodes = new Set(result.products.filter(r => !r.sourceSku).map(r => r.skuId));
+      if (missingPrices.size || missingCodes.size)
+        resultIssues.push('缺少有效价格 ' + missingPrices.size + ' 个 SKU，缺少货号 ' + missingCodes.size + ' 个 SKU。');
     }
     const opsNote = opsSummary?.error ? " 部分经营数据未核实，请查看同步详情。" : opsSummary
       ? ` 已同步订单 ${opsSummary.orderCount} 条、活动 ${opsSummary.activityCount} 条、商品流量 ${opsSummary.performanceCount} 条。`
