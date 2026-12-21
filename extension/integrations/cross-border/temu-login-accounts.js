@@ -581,9 +581,18 @@ export function createTemuLoginAccounts(api, {
     const hidden = (await api.storage.local.get(key))[key] || [];
     await api.storage.local.set({ [key]: [...new Set([...hidden, entry.selection.mallId])] });
   }
+  const refreshing = new Map();
   async function linkPlatform(current, config, scope) {
-    if (!scope || !config.workbenchUrl || current.pendingId || switching || current.native?.seen && !current.native.available ||
-        current.owner !== await temuAccountOwner(config, scope) ||
+    if (!scope || current.owner !== await temuAccountOwner(config, scope)) return current;
+    let pending = refreshing.get(current.owner);
+    if (!pending) {
+      pending = refreshLinks(current, config, scope).finally(() => refreshing.delete(current.owner));
+      refreshing.set(current.owner, pending);
+    }
+    return pending;
+  }
+  async function refreshLinks(current, config, scope) {
+    if (!config.workbenchUrl || current.pendingId || switching || (current.native?.seen && !current.native.available) ||
         (refreshedAt.get(current.owner) || 0) > Date.now() - 60_000) return current;
     const rows = await listPlatform(api, config.workbenchUrl, AbortSignal.timeout(5000), scope).catch(() => null);
     if (!Array.isArray(rows) || switching) return current;

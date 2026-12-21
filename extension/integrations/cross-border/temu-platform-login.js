@@ -96,7 +96,7 @@ async function requestTemuAccount({ origin, pathname, requestId, mode, selection
         !mallId || id(mallId) !== mallId) return { error: 'selection' };
     const query = new URLSearchParams({ accountId, identifierId });
     const row = await read(accountsPath + 'get-with-malls?' + query);
-    if (selection.linked && row?.loginType === 2) return { error: 'selection' };
+    if (row?.loginType === 2) return { error: 'selection' };
     if (await profile() !== identity) return { error: 'identity' };
     if (!temuRow(row) || id(row.accountId) !== accountId || identifier(row.id) !== identifierId ||
         !Array.isArray(row.mallList) || row.mallList.filter(mall => id(mall?.mallId) === mallId).length !== 1)
