@@ -38,20 +38,28 @@ import {
   FLOW_TASK_ROUTES,
   FLOW_TASK_STORAGE_KEYS,
   normalizeDeviceName,
+  PENDING_REPLACED_DEVICE_ID_KEY,
   WEB_COLLECTOR_FLOW_ID,
 } from "./task-contract.js";
 import {
   createBridgeExecutor,
   listBridgeCapabilities,
 } from "../relay/bridge-executor.js";
-import { readProfileMarker, RELAY_CONFIG_STORAGE_KEY, RELAY_STATUS_STORAGE_KEY } from "../relay/identity.js";
+import {
+  getOrCreateProfileMarker,
+  readProfileMarker,
+  RELAY_CONFIG_STORAGE_KEY,
+  RELAY_STATUS_STORAGE_KEY,
+  rotateProfileMarker,
+} from "../relay/identity.js";
 
 const ALARM_ONLY_AFTER_MS = 55_000;
 const ALARM_FLOOR_MINUTES = 0.5;
 const TASK_WATCHDOG_ALARM_MINUTES = 1;
 const CONFLICT_REPOLL_MS = 5_000;
 const RATE_LIMIT_FLOOR_MS = 60_000;
-const BACKOFF_STEPS_MS = Object.freeze([60_000, 120_000, 240_000, 480_000, 600_000]);
+// 瞬断/服务端重启应在 3–8s 内恢复；持续失败再逐步放缓到 2 分钟封顶。
+const BACKOFF_STEPS_MS = Object.freeze([3_000, 8_000, 20_000, 60_000, 120_000]);
 const REPORT_RETRY_DELAYS_MS = Object.freeze([0, 2_000, 5_000]);
 const utf8 = new TextEncoder();
 const DEVICE_STATE_KEYS = [
@@ -455,6 +463,8 @@ export function createFlowTaskPoller(deps = {}) {
   let failureStreak = 0;
   let memoryInstanceId = "";
   let pendingPreviousInstanceId = "";
+  // 最近一次被服务端 2xx 非冲突确认并已写入 lastInstanceId 的实例 id。
+  let acknowledgedInstanceId = "";
   let packagedCache = null;
   let generation = 0;
   let revokedState = null;
@@ -726,6 +736,7 @@ export function createFlowTaskPoller(deps = {}) {
     failureStreak = 0;
     memoryInstanceId = "";
     pendingPreviousInstanceId = "";
+    acknowledgedInstanceId = "";
     clearArmedTimer();
     for (const controller of activeControllers) controller.abort();
   }
@@ -789,6 +800,7 @@ export function createFlowTaskPoller(deps = {}) {
           clearAlarm(),
           sessionStorage.remove?.(FLOW_TASK_STORAGE_KEYS.instanceId),
           storage.remove?.(FLOW_TASK_STORAGE_KEYS.lastInstanceId),
+          storage.remove?.(PENDING_REPLACED_DEVICE_ID_KEY),
         ]);
         const terminal = revokedPollStatus(current);
         await storeStatus(terminal);
@@ -1114,19 +1126,29 @@ export function createFlowTaskPoller(deps = {}) {
     return status ?? await getRevokedStatus() ?? staleDevice();
   }
 
+  /**
+   * lastInstanceId 只记录“服务端已确认”的实例 id：这里只读不写，把尚未交接的旧 id
+   * 放进 pendingPreviousInstanceId；真正写入延后到 2xx 非冲突 poll 响应之后（acknowledgeInstance）。
+   * 否则连续两次快速重载会在服务端确认前覆盖 lastInstanceId，导致误报 deviceIdConflict。
+   */
+  async function adoptPendingPreviousInstanceId(currentId) {
+    if (pendingPreviousInstanceId) return;
+    try {
+      const prior = String(await storage.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId) || "").trim();
+      if (prior && prior !== currentId) pendingPreviousInstanceId = prior;
+    } catch {
+      // Best-effort local handoff tracking.
+    }
+  }
+
   async function ensureInstanceId() {
     try {
       const existing = await sessionStorage.get(FLOW_TASK_STORAGE_KEYS.instanceId);
       const saved = String(existing || "").trim();
       if (saved) {
-        memoryInstanceId = saved;
-        try {
-          const persisted = String(await storage.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId) || "").trim();
-          if (persisted !== saved) {
-            await storage.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, saved);
-          }
-        } catch {
-          // Best-effort local handoff tracking.
+        if (memoryInstanceId !== saved) {
+          memoryInstanceId = saved;
+          if (acknowledgedInstanceId !== saved) await adoptPendingPreviousInstanceId(saved);
         }
         return saved;
       }
@@ -1136,15 +1158,7 @@ export function createFlowTaskPoller(deps = {}) {
     if (!memoryInstanceId) {
       memoryInstanceId = globalThis.crypto?.randomUUID?.()
         || `mem-${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
-      try {
-        const prior = String(await storage.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId) || "").trim();
-        if (prior && prior !== memoryInstanceId) {
-          pendingPreviousInstanceId = prior;
-        }
-        await storage.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, memoryInstanceId);
-      } catch {
-        // Best-effort local handoff tracking.
-      }
+      await adoptPendingPreviousInstanceId(memoryInstanceId);
     }
     try {
       await sessionStorage.set(FLOW_TASK_STORAGE_KEYS.instanceId, memoryInstanceId);
@@ -1154,11 +1168,64 @@ export function createFlowTaskPoller(deps = {}) {
     return memoryInstanceId;
   }
 
-  function buildPollBody({ config, instanceId, previousInstanceId, who, profileMarker }) {
+  async function acknowledgeInstance(instanceId, replacedDeviceId, epoch) {
+    const cleanId = String(instanceId || "").trim();
+    if (!replacedDeviceId && (!cleanId || acknowledgedInstanceId === cleanId)) return;
+    await withActiveDevice(epoch, async () => {
+      if (cleanId && acknowledgedInstanceId !== cleanId) {
+        try {
+          const persisted = String(await storage.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId) || "").trim();
+          if (persisted !== cleanId) await storage.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, cleanId);
+          acknowledgedInstanceId = cleanId;
+        } catch {
+          // Best-effort local handoff tracking.
+        }
+      }
+      if (replacedDeviceId) {
+        try {
+          const pending = String(await storage.get(PENDING_REPLACED_DEVICE_ID_KEY) || "").trim();
+          if (pending === replacedDeviceId) await storage.remove?.(PENDING_REPLACED_DEVICE_ID_KEY);
+        } catch {
+          // Next accepted poll retries the cleanup.
+        }
+      }
+    });
+  }
+
+  function cleanReplacedDeviceId(raw) {
+    const text = typeof raw === "string" ? raw.trim() : "";
+    if (!text || text.length > 128 || /[\u0000-\u001f\u007f]/.test(text)) return "";
+    return text;
+  }
+
+  async function readPendingReplacedDeviceId(config) {
+    try {
+      const pending = cleanReplacedDeviceId(await storage.get(PENDING_REPLACED_DEVICE_ID_KEY));
+      return pending && pending !== config?.deviceId ? pending : "";
+    } catch {
+      return "";
+    }
+  }
+
+  async function rememberReplacedDeviceId(previousId, nextId) {
+    const prev = cleanReplacedDeviceId(previousId);
+    if (!prev || prev === nextId) return;
+    try {
+      const pending = cleanReplacedDeviceId(await storage.get(PENDING_REPLACED_DEVICE_ID_KEY));
+      // 连续轮换时保留服务端真正认识的最早那个旧 id。
+      if (pending && pending !== nextId) return;
+      await storage.set(PENDING_REPLACED_DEVICE_ID_KEY, prev);
+    } catch {
+      // Best-effort: server falls back to profile-hint dedup.
+    }
+  }
+
+  function buildPollBody({ config, instanceId, previousInstanceId, replacedDeviceId, who, profileMarker }) {
     return {
       deviceId: config.deviceId,
       instanceId,
       ...(previousInstanceId ? { previousInstanceId } : {}),
+      ...(replacedDeviceId && replacedDeviceId !== config.deviceId ? { replacedDeviceId } : {}),
       deviceName: who.deviceName,
       accountSlot: who.accountSlot,
       extensionId: who.extensionId,
@@ -1187,6 +1254,7 @@ export function createFlowTaskPoller(deps = {}) {
       const nextId = String(rotated?.deviceId || rotated || "").trim();
       if (nextId && nextId !== config.deviceId) {
         pendingPreviousInstanceId = "";
+        await withActiveDevice(epoch, () => rememberReplacedDeviceId(config.deviceId, nextId));
         return nextId;
       }
     }
@@ -1199,6 +1267,7 @@ export function createFlowTaskPoller(deps = {}) {
       const activeId = String(saved.deviceId || storedDeviceId || config.deviceId || "").trim();
       if (activeId && config.deviceId && activeId !== config.deviceId) {
         pendingPreviousInstanceId = "";
+        await rememberReplacedDeviceId(config.deviceId, activeId);
         return activeId;
       }
       let nextId = createDeviceId();
@@ -1215,6 +1284,7 @@ export function createFlowTaskPoller(deps = {}) {
       if (activeId) {
         await clearDeviceScopedCache(activeId, storage).catch(() => {});
       }
+      await rememberReplacedDeviceId(activeId || config.deviceId, nextId);
       pendingPreviousInstanceId = "";
       await storeStatus({
         deviceId: nextId,
@@ -1269,6 +1339,9 @@ export function createFlowTaskPoller(deps = {}) {
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
       await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, newDeviceId);
       await storage.set(FLOW_RELEASE_DEVICE_NAME_KEY, deviceName);
+      // 克隆体同时轮换 Profile marker（与 Relay applyIdentityRebind 一致），让 browserProfileHint 分叉，
+      // 服务端不会把两台真实的克隆浏览器错误去重。此处绝不写 replacedDeviceId。
+      await rotateProfileMarker(storage).catch(() => {});
       return storeStatus({
         state: "idle",
         deviceId: newDeviceId,
@@ -1809,7 +1882,8 @@ export function createFlowTaskPoller(deps = {}) {
     }
     const instanceId = await withActiveDevice(epoch, ensureInstanceId);
     if (!instanceId) return await operationStatus(operation) ?? staleDevice();
-    const profileMarker = await readProfileMarker(storage).catch(() => "");
+    const profileMarker = await getOrCreateProfileMarker(storage).catch(() => "");
+    let replacedDeviceId = "";
     let rotatedForRelayUnauthorized = false;
     let clearedIndustryCode = false;
     let response;
@@ -1826,6 +1900,7 @@ export function createFlowTaskPoller(deps = {}) {
       const beforeRequest = await operationStatus(operation);
       if (beforeRequest) return beforeRequest;
       const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.poll}`;
+      replacedDeviceId = await readPendingReplacedDeviceId(config);
       try {
         response = await postJson(
           url,
@@ -1833,6 +1908,7 @@ export function createFlowTaskPoller(deps = {}) {
             config,
             instanceId,
             previousInstanceId: pendingPreviousInstanceId,
+            replacedDeviceId,
             who,
             profileMarker,
           }),
@@ -1923,6 +1999,7 @@ export function createFlowTaskPoller(deps = {}) {
       await schedule(CONFLICT_REPOLL_MS, epoch);
       return { ok: true, healed: true };
     }
+    await acknowledgeInstance(instanceId, replacedDeviceId, epoch);
     const task = readTask(json);
     const nextDelay = readNextPollMs(json, task ? FLOW_TASK_DEFAULTS.activePollMs : FLOW_TASK_DEFAULTS.idlePollMs);
     await writeStatus({ state: task ? "running" : "idle", lastPollAt: now(), lastError: "" }, epoch);
@@ -2018,7 +2095,7 @@ export function createFlowTaskPoller(deps = {}) {
     }
   }
 
-  async function joinPollNow() {
+  async function joinPollNow({ resetBackoff = true } = {}) {
     for (;;) {
       const inflight = activePollPromise;
       if (inflight) {
@@ -2037,18 +2114,24 @@ export function createFlowTaskPoller(deps = {}) {
       if (activePollPromise || inPoll) continue;
       if (busy) return { ok: true, busy: true, skipped: true };
       clearArmedTimer();
+      if (resetBackoff) failureStreak = 0;
       const result = await poll();
       if (result?.busy === true && result?.skipped === true && (activePollPromise || inPoll)) continue;
       return result;
     }
   }
 
+  /**
+   * 手动立即轮询。默认 resetBackoff：手动重试不会把退避阶梯继续往上推。
+   */
   async function pollNow(options = {}) {
-    if (options?.waitForInFlight === true) return joinPollNow();
+    const resetBackoff = options?.resetBackoff !== false;
+    if (options?.waitForInFlight === true) return joinPollNow({ resetBackoff });
     const terminal = await getRevokedStatus();
     if (terminal) return terminal;
     if (inPoll || busy || activePollPromise) return { ok: true, busy: true, skipped: true };
     clearArmedTimer();
+    if (resetBackoff) failureStreak = 0;
     return poll();
   }
 
@@ -2101,13 +2184,21 @@ export function createFlowTaskPoller(deps = {}) {
     return status ?? await getRevokedStatus() ?? staleDevice();
   }
 
-  async function kick() {
+  /**
+   * 事件驱动唤醒（启动、网络恢复、授权变化等）。`resetBackoff: true` 时清零失败阶梯并取消
+   * 已排队的退避定时器，立即重连，而不是等待退避/闹钟到期。
+   */
+  async function kick(options = {}) {
     const epoch = generation;
     const config = await loadConfig();
     if (config.state === "revoked") return config;
     if (epoch !== generation) return await getRevokedStatus() ?? staleDevice();
     if (isRelayAggregating()) return setRelayConnected(config, epoch, true);
     if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
+    if (options?.resetBackoff === true && !inPoll && !busy && !activePollPromise) {
+      failureStreak = 0;
+      clearArmedTimer();
+    }
     return poll();
   }
 
@@ -2234,6 +2325,8 @@ export function createFlowTaskPoller(deps = {}) {
       await clearAlarm();
       await sessionStorage.remove?.(FLOW_TASK_STORAGE_KEYS.instanceId);
       await storage.remove?.(FLOW_TASK_STORAGE_KEYS.lastInstanceId);
+      // 不清 PENDING_REPLACED_DEVICE_ID_KEY：index.js 撤销恢复会在装入新 deviceId 的同一次写入里
+      // 记录被替换的旧 id，需要由首个被接受的 poll 带给服务端后再清除。
       await storeStatus({ state: "idle", deviceId, nextPollAt: 0, lastTask: null, lastError: "" });
       return true;
     });

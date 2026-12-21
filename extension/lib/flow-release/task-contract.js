@@ -13,7 +13,15 @@ export const FLOW_TASK_STORAGE_KEYS = Object.freeze({
   lastInstanceId: "pagelens.flowTaskPoller.lastInstanceId.v1",
   deviceName: "pagelens.flowRelease.deviceName.v1",
   taskPollingEnabled: "pagelens.flowRelease.taskPollingEnabled.v1",
+  pendingReplacedDeviceId: "pagelens.flowRelease.pendingReplacedDeviceId.v1",
 });
+
+/**
+ * 直连模式因 401 relay_unauthorized 自愈换新 deviceId 时，记录被替换的旧 id；
+ * 下一次 poll 以 `replacedDeviceId` 显式告知服务端合并旧设备行，首个 2xx 非冲突响应后清除。
+ * 克隆体自愈（deviceIdConflict）绝不写入此键，避免把两台真实浏览器错误合并。
+ */
+export const PENDING_REPLACED_DEVICE_ID_KEY = FLOW_TASK_STORAGE_KEYS.pendingReplacedDeviceId;
 
 export const FLOW_TASK_ROUTES = Object.freeze({
   poll: "/api/pagelens/flows/tasks/poll",

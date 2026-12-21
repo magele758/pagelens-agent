@@ -6,7 +6,7 @@ import { JSDOM, VirtualConsole } from "jsdom";
 import { browserFixture } from "../../scripts/bombadil/browser-fixture.mjs";
 import { XHS_LAST_REPORT_KEY } from "../flows/xiaohongshu/runtime.js";
 import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
-import { FLOW_RELEASE_DEVICE_ID_KEY } from "../lib/flow-release/index.js";
+import { FLOW_RELEASE_DEVICE_ID_KEY, FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY } from "../lib/flow-release/index.js";
 import { FLOW_RELEASE_MESSAGES, FLOW_TASK_POLL_ALARM, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import { createFlowTaskPoller } from "../lib/flow-release/task-poller.js";
 
@@ -121,6 +121,7 @@ async function mountDeviceLifecycle(t, { locked, deleteResponse, deliverBroadcas
   const deletions = [];
   const catalogs = [];
   const polls = [];
+  const pollBodies = [];
   let pollRevoked = false;
   const { byId, ready, broadcast } = mount(t, {
     defaults,
@@ -136,6 +137,7 @@ async function mountDeviceLifecycle(t, { locked, deleteResponse, deliverBroadcas
       }
       if (route === "poll") {
         polls.push(body.deviceId);
+        pollBodies.push(body);
         if (pollRevoked) return new Response(null, { status: 410 });
         return Response.json({ nextPollAfterMs: 60_000 });
       }
@@ -211,7 +213,7 @@ async function mountDeviceLifecycle(t, { locked, deleteResponse, deliverBroadcas
   assert.ok((await storage.session.get(FLOW_TASK_STORAGE_KEYS.instanceId))[FLOW_TASK_STORAGE_KEYS.instanceId]);
 
   return {
-    oldDeviceId, field, storage, poller, alarms, polls, catalogs, runtimeMessages, daemonCalls, deletions, remove, reconnect, banner, status,
+    oldDeviceId, field, storage, poller, alarms, polls, pollBodies, catalogs, runtimeMessages, daemonCalls, deletions, remove, reconnect, banner, status,
     broadcast,
     revokeViaPoll: () => {
       pollRevoked = true;
@@ -422,6 +424,39 @@ for (const [profile, locked] of [["developer", false], ["locked enterprise", tru
       assert.equal(banner.hidden, true);
       assert.equal(remove.hidden, false);
       assert.equal(reconnect.hidden, true);
+      // The server already revoked the old row, so reconnect never asks it to supersede anything.
+      const pending = await storage.local.get(FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY);
+      assert.equal(Object.hasOwn(pending, FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), false);
+      assert.equal(panel.pollBodies.at(-1)?.replacedDeviceId, undefined);
     });
   }
+}
+
+for (const [name, deleteResponse, expectReplacement] of [
+  ["offline removal", () => { throw new TypeError("fixture gateway offline"); }, true],
+  ["HTTP 200 removal", deviceId => Response.json({ ok: true, deleted: true, deviceId }), false],
+]) {
+  test(`reconnect after ${name} ${expectReplacement ? "hands" : "does not hand"} the old deviceId to the server for cleanup`, async t => {
+    const panel = await mountDeviceLifecycle(t, { locked: false, deleteResponse });
+    const { oldDeviceId, storage, remove, reconnect, status, catalogs, alarms, pollBodies } = panel;
+    remove.click();
+    await until(() => !remove.disabled && !reconnect.hidden, "device removed");
+    const revocation = await assertDeviceCleared(panel);
+    assert.equal(revocation.serverRemoval.remoteRemoved, !expectReplacement);
+
+    reconnect.click();
+    await until(() => status.textContent.includes("已生成新设备 ID 并重新连接")
+      && catalogs.some(id => id && id !== oldDeviceId)
+      && alarms.has(FLOW_TASK_POLL_ALARM), "new device syncs and schedules polling");
+    const stored = await storage.local.get([FLOW_RELEASE_DEVICE_ID_KEY, FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY]);
+    const newId = stored[FLOW_RELEASE_DEVICE_ID_KEY];
+    assert.notEqual(newId, oldDeviceId);
+    // Either still pending in storage or already sent with the first poll of the new device.
+    const handedOver = stored[FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY] === oldDeviceId
+      || pollBodies.some(body => body.deviceId === newId && body.replacedDeviceId === oldDeviceId);
+    assert.equal(handedOver, expectReplacement);
+    if (!expectReplacement) {
+      assert.equal(Object.hasOwn(stored, FLOW_RELEASE_PENDING_REPLACED_DEVICE_ID_KEY), false);
+    }
+  });
 }
