@@ -334,6 +334,8 @@ export async function executeMarketSearch(params, context = {}, {
     const prepared = await poll(() => run('search'), result => result?.prepared || result?.clicked || stop(result), signal, pause, 20);
     if (stop(prepared)) return issue(prepared);
     if (prepared && !prepared.clicked) {
+      // Let the storefront commit its controlled input before we verify and submit it.
+      await pause(600);
       const submitted = await poll(() => run('search-submit'), result => result?.clicked || stop(result), signal, pause, 12);
       if (stop(submitted)) return issue(submitted);
     }
@@ -355,18 +357,51 @@ export async function executeMarketSearch(params, context = {}, {
     }
     if (stop(ready)) return issue(ready);
     if (!ready?.ready) return await failure('search-not-ready', '未能确认 Temu 已显示该关键词的搜索结果。', 'search');
-    const selection = await poll(() => run('sort'), result => result?.chosen || result?.sorted || stop(result), signal, pause);
-    if (stop(selection)) return issue(selection);
-    if (!selection) return await reuseSortedPage() || await failure('sort-missing', '未能选择 Temu 的 Top sales。', 'sort-select');
-    const sort = selection.sorted ? selection : await poll(() => run('sort-state'), result => result?.sorted || stop(result), signal, pause);
-    if (stop(sort)) return issue(sort);
-    if (!sort) return await reuseSortedPage() || await failure('sort-not-confirmed', '未能确认 Temu 已选择 Top sales。', 'sort-verify');
+    // Re-check the visible state for ~1.8s. A transient empty placeholder
+    // must not cause a second submission or a premature "no results".
+    const empty = result => result?.code === 'search-empty';
+    const waitForResults = (operation, accept) => {
+      let emptySamples = 0;
+      return poll(() => run(operation), result => {
+        emptySamples = empty(result) ? emptySamples + 1 : 0;
+        return emptySamples >= 7 || accept(result) || stop(result);
+      }, signal, pause);
+    };
+    const firstPage = async () => {
+      const selection = await waitForResults('sort', result => result?.chosen || result?.sorted);
+      if (stop(selection) || empty(selection)) return selection;
+      if (!selection) return { code: 'sort-missing' };
+      if (!selection.sorted) {
+        const sort = await waitForResults('sort-state', result => result?.sorted);
+        if (stop(sort) || empty(sort)) return sort;
+        if (!sort) return { code: 'sort-not-confirmed' };
+      }
+      if (selection.chosen) await pause(800);
+      return waitForResults('snapshot', result => result?.products?.length);
+    };
+    let first = await firstPage();
+    if (empty(first)) {
+      // Re-submit only the unchanged visible query in this task's tab. The
+      // injected script checks both the route and empty state again at click time.
+      const retry = await run('search-retry');
+      if (stop(retry)) return issue(retry);
+      if (retry?.clicked) await pause(1000);
+      else if (retry && retry.code !== 'page-changed') {
+        return review('search-empty', 'Temu 未显示商品，无法确认原搜索框，请核对后再试。');
+      }
+      first = await firstPage();
+      if (empty(first)) return review('search-empty', retry?.clicked
+        ? 'Temu 再次搜索同一关键词后仍没有结果，请稍后再试或更换关键词。'
+        : 'Temu 暂无搜索结果，请稍后再试。');
+    }
+    if (stop(first)) return issue(first);
+    if (first?.code === 'sort-missing') return await reuseSortedPage() || await failure('sort-missing', '未能选择 Temu 的 Top sales。', 'sort-select');
+    if (first?.code === 'sort-not-confirmed') return await reuseSortedPage() || await failure('sort-not-confirmed', '未能确认 Temu 已选择 Top sales。', 'sort-verify');
 
-    if (selection.chosen) await pause(800);
     const productsById = new Map();
     let page, pages = 0, interrupted = false;
     while (pages < input.maxPages) {
-      const nextPage = await poll(() => run('snapshot'), result =>
+      const nextPage = pages === 0 ? first : await poll(() => run('snapshot'), result =>
         result?.products?.some(row => !productsById.has(row.id)) || stop(result), signal, pause);
       if (!nextPage || stop(nextPage)) {
         if (!productsById.size) return issue(nextPage) || await failure('results-missing', '未能读取新的 Temu 搜索结果。', 'products');

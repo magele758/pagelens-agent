@@ -390,3 +390,88 @@ test('a still-loading results tab can be inspected once interactive, never durin
   assert.equal(result.data.code, 'sort-missing');
   assert.ok(diagnosed && closed);
 });
+
+async function runEmptySearch(scenario) {
+  const { window, invoke } = pageRun('<input type="search"><button aria-label="Submit search"></button><main></main>',
+    { url: 'https://www.temu.com/' });
+  const { document } = window;
+  const input = document.querySelector('input');
+  const main = document.querySelector('main');
+  const submissions = [];
+  let elapsed = 0, closed = 0, writes = 0;
+  function showResults() {
+    main.innerHTML = '<button aria-label="Sort by: Relevance"></button><button hidden>Top sales</button>' +
+      '<article><a href="/hoodie-g-601099589300581.html">Winter hoodie</a><img src="' + image + '"></article>';
+    const [sort, option] = main.querySelectorAll('button');
+    sort.onclick = () => { option.hidden = false; };
+    option.onclick = () => { sort.setAttribute('aria-label', 'Sort by: Top sales'); };
+  }
+  document.querySelector('button').onclick = () => {
+    submissions.push({ value: input.value, elapsed });
+    window.history.replaceState(null, '', resultPage);
+    main.innerHTML = '<h2>No results for "' + keyword + '"</h2>' +
+      '<a href="/unrelated-g-601099589300582.html">Recommended item</a>';
+    if (scenario === 'recover' && submissions.length === 2) showResults();
+  };
+  const api = {
+    permissions: { contains: async () => true },
+    tabs: {
+      create: async () => ({ id: 73 }),
+      get: async () => ({ status: 'complete', url: window.location.href }),
+      remove: async id => { assert.equal(id, 73); closed++; },
+    },
+    scripting: { executeScript: async ({ args: [operation], target }) => {
+      assert.equal(target.tabId, 73);
+      if (operation === 'search-retry') {
+        if (scenario === 'edited') input.value = 'other';
+        if (scenario === 'verification') main.innerHTML = 'Security verification';
+        if (scenario === 'late') showResults();
+      }
+      return [{ result: invoke(operation) }];
+    } },
+  };
+  try {
+    const result = await executeMarketSearch({ keyword, outputRoot: '/tmp' }, { approved: true }, {
+      api, pause: async ms => {
+        elapsed += ms;
+        if (scenario === 'transient' && submissions.length && main.querySelector('h2')) showResults();
+      },
+      fs: async (operation, req) => {
+        if (operation === 'stat') return { kind: 'directory' };
+        writes++;
+        if (operation === 'writeHostedFile') return { offset: req.offset + Buffer.from(req.data, 'base64').length };
+      },
+      fetcher: async () => new Response(png),
+    });
+    assert.equal(closed, 1);
+    assert.ok(submissions[0].elapsed >= 500);
+    assert.ok(submissions.every(s => s.value === keyword));
+    if (submissions[1]) assert.ok(submissions[1].elapsed - submissions[0].elapsed >= 1500);
+    return { result, clicks: submissions.length, writes };
+  } finally { window.close(); }
+}
+
+test('retries persistent empty results once with the same keyword, then sorts and exports', async () => {
+  const { result, clicks } = await runEmptySearch('recover');
+  assert.equal(clicks, 2);
+  assert.equal(result.status, 'completed');
+  assert.deepEqual(result.data.products.map(p => p.id), ['601099589300581']);
+});
+
+test('does not resubmit if results arrive during the wait or just before clicking', async () => {
+  for (const scenario of ['transient', 'late']) {
+    const { result, clicks } = await runEmptySearch(scenario);
+    assert.equal(clicks, 1);
+    assert.equal(result.status, 'completed');
+  }
+});
+
+test('does not export recommendations or repeat clicks after an empty retry, user edit or verification', async () => {
+  for (const scenario of ['empty', 'edited', 'verification']) {
+    const { result, clicks, writes } = await runEmptySearch(scenario);
+    assert.equal(clicks, scenario === 'empty' ? 2 : 1);
+    assert.equal(writes, 0);
+    assert.equal(result.status, 'needs_review');
+    assert.equal(result.data.code, scenario === 'verification' ? 'verification-required' : 'search-empty');
+  }
+});

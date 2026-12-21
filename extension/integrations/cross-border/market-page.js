@@ -85,8 +85,15 @@ export function temuMarketPage(operation, keyword, attemptedImages = [], waitFor
   }
   if (operation === 'search-state' || operation === 'diagnose') return { ready: searchResult, diagnostic: state() };
 
-  if (operation === 'search' || operation === 'search-submit') {
-    if (searchResult) return { prepared: true, clicked: true };
+  // The results URL can be live while Temu is still rendering, or while it
+  // shows an empty state above unrelated recommendations. Never infer empty
+  // from a missing sort button or a slow product list.
+  const empty = searchResult && /(?:no results for|keine ergebnisse für|未找到相关商品|暂无搜索结果)/iu.test(intro);
+  const retry = operation === 'search-retry';
+  if (retry && !empty) return { code: 'page-changed' };
+  if (empty && !retry) return { code: 'search-empty' };
+  if (operation === 'search' || operation === 'search-submit' || retry) {
+    if (searchResult && !retry) return { prepared: true, clicked: true };
     const input = searchInput();
     if (!input) return { code: 'search-missing' };
     if (operation === 'search') {
