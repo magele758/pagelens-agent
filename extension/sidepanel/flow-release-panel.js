@@ -101,6 +101,13 @@ const POLLER_STATE_LABELS = {
 };
 
 const RELAY_STATUS_STORAGE_KEY = "pagelens.relay.status.v1";
+const RECOVERY_HINTS = new Map([
+  ["checking", "测二网关暂时无法访问，正在自动检测连接。"],
+  ["recovering", "正在后台恢复测二网关连接，请勿重复派发任务。"],
+  ["login", "测二登录已失效，请点击「打开管理台 / 登录」重新登录。登录后会自动检测连接。"],
+  ["network", "测二网关连接未恢复。请检查内网连接，点击「打开管理台 / 登录」查看是否有证书或登录提示。"],
+  ["certificate", "Chrome 拦截了测二网关证书。请点击「打开管理台 / 登录」检查证书，并联系网关管理员。"],
+]);
 
 const RELAY_STATE_LABELS = {
   connected: "本机中继在线",
@@ -242,6 +249,7 @@ export function sanitizeRelaySnapshot(raw) {
     paired: src.paired === true,
     hasBrowserToken: src.hasBrowserToken === true,
     lastError: clampText(src.lastError, 160),
+    ...(isOnline && RECOVERY_HINTS.has(src.gatewayRecovery) ? { gatewayRecovery: src.gatewayRecovery } : {}),
     bootstrapError: clampText(src.bootstrapError, 64),
     daemonReachable: src.daemonReachable === true,
   };
@@ -254,6 +262,7 @@ export function formatRelayStateLabel(state) {
 }
 
 export function formatRelayRoleLabel(snapshot) {
+  if (snapshot?.gatewayRecovery && snapshot.gatewayRecovery !== "login") return "等待网关连接";
   if (snapshot?.connected && !snapshot?.isAuthLeader && snapshot?.mode === "waiting") {
     return "待认证浏览器（未登录网关）";
   }
@@ -586,6 +595,7 @@ export function bindFlowReleasePanel(root, {
   const saveDeviceButton = root.querySelector("#btn-flow-release-save-device");
   const pollingInput = root.querySelector("#flow-release-task-polling");
   const pollerLine = root.querySelector("[data-flow-release=poller]");
+  const recoveryLine = root.querySelector("[data-flow-release=gateway-recovery]");
   const pollNowButton = root.querySelector("#btn-flow-release-poll-now");
 
   const relayStateBadge = root.querySelector("[data-flow-relay=state]");
@@ -1179,6 +1189,11 @@ export function bindFlowReleasePanel(root, {
   function renderRelayStatus(rawSnapshot, { seq = null } = {}) {
     if (seq !== null && seq !== relayStatusSeq) return;
     const snapshot = sanitizeRelaySnapshot(rawSnapshot);
+    if (recoveryLine) {
+      const hint = RECOVERY_HINTS.get(snapshot?.gatewayRecovery);
+      text(recoveryLine, hint || "");
+      recoveryLine.hidden = !hint;
+    }
     if (!snapshot) {
       if (lastRelaySnapshot) {
         dropQuickConnectRelayIfUnready(null);
