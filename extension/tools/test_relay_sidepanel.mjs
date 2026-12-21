@@ -3596,3 +3596,218 @@ test("检查更新并同步 does not poll when the catalog fails or the poller i
     assert.deepEqual(ctx.jsdomErrors, []);
   }
 });
+
+// ── 侧栏打开 / 回到前台时被动唤醒退化的直连轮询 ──────────────────────────────
+
+const WAKE_TYPE = FLOW_RELEASE_MESSAGES.WAKE_IF_DEGRADED || "pl.flowTasks.wakeIfDegraded";
+const CLOCK_START = 1_700_000_000_000;
+
+function wakeMessages(ctx) {
+  return ctx.sentMessages.filter((m) => m?.type === WAKE_TYPE);
+}
+
+function statusRequestsAfterFirstWake(ctx) {
+  const at = ctx.sentMessages.findIndex((m) => m?.type === WAKE_TYPE);
+  if (at < 0) return 0;
+  return ctx.sentMessages.slice(at + 1).filter((m) => m?.type === "pl.flowTasks.status").length;
+}
+
+function setVisibility(ctx, state) {
+  Object.defineProperty(ctx.document, "visibilityState", { configurable: true, get: () => state });
+  ctx.document.dispatchEvent(new ctx.window.Event("visibilitychange"));
+}
+
+/** 模拟 SW：唤醒成功后把轮询器状态改为健康 idle。 */
+function mountWakePanel(t, { flowStatus = connectedGatewayStatus(), pollerStatus, wakeResult, clock = createFakeClock(CLOCK_START), ...rest } = {}) {
+  const poller = { browserVendor: "chrome", nextPollAt: 0, lastTask: null, ...pollerStatus };
+  const ctx = mountPanel(t, {
+    flowStatus,
+    pollerStatus: poller,
+    clock,
+    onMessage: async (message) => {
+      if (message?.type === WAKE_TYPE) {
+        if (typeof wakeResult === "function") return await wakeResult(message, poller);
+        if (wakeResult) return wakeResult;
+        Object.assign(poller, { state: "idle", lastError: "", lastPollAt: clock.now(), lastSuccessAt: clock.now(), nextPollAt: clock.now() + 8_000 });
+        return { ok: true, result: { ok: true, skipped: false, woke: true, reason: message.reason, trigger: "backoff" } };
+      }
+      return { ok: true, value: { enabled: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 } };
+    },
+    ...rest,
+  });
+  return { ctx, poller };
+}
+
+const DEGRADED_OPEN_CASES = [
+  ["backoff", { state: "backoff", lastError: "http_503" }],
+  ["auth_required", { state: "auth_required", lastError: "auth_required" }],
+  ["permission_required", { state: "permission_required", lastError: "cross_site_forbidden" }],
+  ["stale idle (lastPollAt ≥ 35s ago)", { state: "idle", lastError: "", lastPollAt: CLOCK_START - 60_000 }],
+  ["overdue idle (nextPollAt passed)", { state: "idle", lastError: "", lastPollAt: CLOCK_START - 10_000, nextPollAt: CLOCK_START - 1_000 }],
+];
+
+for (const [label, pollerStatus] of DEGRADED_OPEN_CASES) {
+  test(`opening the sidepanel auto-wakes a ${label} poller and repaints connected without a click`, async (t) => {
+    const { ctx } = mountWakePanel(t, { pollerStatus });
+    await flushMicrotasks(30);
+    const wakes = wakeMessages(ctx);
+    assert.equal(wakes.length, 1);
+    assert.equal(wakes[0].reason, "sidepanel_open");
+    assert.equal(statusRequestsAfterFirstWake(ctx), 1, "refreshes poller status after a real wake");
+    assert.equal(pollNowMessages(ctx).length, 0, "passive wake never uses the explicit pollNow path");
+    assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, true, "UI recovers from degraded without user action");
+    assert.match(ctx.q("[data-flow-release=poller]").textContent, /轮询 空闲/);
+    assert.deepEqual(ctx.jsdomErrors, []);
+  });
+}
+
+test("visibilitychange back to visible auto-wakes a degraded poller, throttled to once per 5s", async (t) => {
+  const clock = createFakeClock(CLOCK_START);
+  let woke = 0;
+  const { ctx, poller } = mountWakePanel(t, {
+    clock,
+    pollerStatus: { state: "idle", lastError: "", lastPollAt: CLOCK_START - 1_000, nextPollAt: CLOCK_START + 8_000 },
+    wakeResult: async () => {
+      woke += 1;
+      return { ok: true, result: { ok: true, skipped: false, woke: true, trigger: "backoff" } };
+    },
+  });
+  await flushMicrotasks(30);
+  assert.equal(wakeMessages(ctx).length, 0, "healthy idle on open does not wake");
+
+  const degraded = { state: "backoff", lastError: "network", browserVendor: "chrome", nextPollAt: CLOCK_START + 60_000 };
+  Object.assign(poller, degraded);
+  ctx.emitStorageChange({ [FLOW_TASK_STORAGE_KEYS.status]: { newValue: { ...degraded } } });
+  await flushMicrotasks(4);
+  assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, false);
+
+  setVisibility(ctx, "hidden");
+  await flushMicrotasks(20);
+  assert.equal(wakeMessages(ctx).length, 0, "hidden never wakes");
+
+  setVisibility(ctx, "visible");
+  await flushMicrotasks(20);
+  assert.equal(wakeMessages(ctx).length, 1);
+  assert.equal(wakeMessages(ctx)[0].reason, "sidepanel_visible");
+  assert.equal(statusRequestsAfterFirstWake(ctx), 1);
+
+  setVisibility(ctx, "visible");
+  await flushMicrotasks(20);
+  assert.equal(wakeMessages(ctx).length, 1, "local throttle suppresses rapid duplicate wakes");
+
+  clock.advance(5_000);
+  setVisibility(ctx, "visible");
+  await flushMicrotasks(20);
+  assert.equal(wakeMessages(ctx).length, 2, "wakes again after the throttle window");
+  assert.equal(woke, 2);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("overlapping visibility events share a single in-flight wake", async (t) => {
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const clock = createFakeClock(CLOCK_START);
+  const { ctx } = mountWakePanel(t, {
+    clock,
+    pollerStatus: { state: "auth_required", lastError: "auth_required" },
+    wakeResult: async () => {
+      await gate;
+      return { ok: true, result: { ok: true, skipped: false, woke: true } };
+    },
+  });
+  await flushMicrotasks(30);
+  assert.equal(wakeMessages(ctx).length, 1);
+  clock.advance(6_000);
+  setVisibility(ctx, "visible");
+  setVisibility(ctx, "visible");
+  await flushMicrotasks(10);
+  assert.equal(wakeMessages(ctx).length, 1, "no second wake while the first is in flight");
+  release();
+  await flushMicrotasks(20);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("skipped or failed SW wake replies do not trigger an extra status refresh", async (t) => {
+  for (const wakeResult of [
+    { ok: true, result: { ok: true, skipped: true, reason: "cooldown" } },
+    { ok: false, error: "boom" },
+    async () => { throw new Error("Could not establish connection"); },
+  ]) {
+    const { ctx } = mountWakePanel(t, { pollerStatus: { state: "backoff", lastError: "network" }, wakeResult });
+    await flushMicrotasks(30);
+    assert.equal(wakeMessages(ctx).length, 1);
+    assert.equal(statusRequestsAfterFirstWake(ctx), 0);
+    assert.equal(ctx.q("#btn-flow-release-reconnect").hidden, false, "manual 立即重连 stays available");
+    assert.equal(ctx.q("[data-flow-release=status]").dataset.tone !== "alert", true, "passive failure stays silent");
+    assert.deepEqual(ctx.jsdomErrors, []);
+  }
+});
+
+const NO_WAKE_CASES = [
+  ["revoked device", {
+    flowStatus: connectedGatewayStatus({
+      deviceId: "",
+      revoked: true,
+      revokedState: { revoked: true, reason: "device_revoked", gatewayBase: "https://gw.example.com/ai-agent-node" },
+    }),
+    pollerStatus: { state: "backoff", lastError: "network" },
+  }],
+  ["revoked poller state", { pollerStatus: { state: "revoked", lastError: "device_revoked" } }],
+  ["disabled gateway", {
+    flowStatus: connectedGatewayStatus({ enabled: false }),
+    pollerStatus: { state: "backoff", lastError: "network" },
+  }],
+  ["taskPollingEnabled: false", {
+    flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+    pollerStatus: { state: "auth_required", lastError: "auth_required" },
+  }],
+  ["healthy idle", { pollerStatus: { state: "idle", lastError: "", lastPollAt: CLOCK_START - 2_000, nextPollAt: CLOCK_START + 6_000 } }],
+  ["relay_connected", { pollerStatus: { state: "relay_connected", lastError: "", lastPollAt: CLOCK_START - 120_000 } }],
+  ["active rate_limited backoff", { pollerStatus: { state: "backoff", lastError: "rate_limited", lastPollAt: CLOCK_START - 1_000, nextPollAt: CLOCK_START + 30_000 } }],
+];
+
+for (const [label, options] of NO_WAKE_CASES) {
+  test(`sidepanel never auto-wakes on open or visible for ${label}`, async (t) => {
+    const { ctx } = mountWakePanel(t, options);
+    await flushMicrotasks(30);
+    setVisibility(ctx, "visible");
+    await flushMicrotasks(20);
+    assert.equal(wakeMessages(ctx).length, 0);
+    assert.equal(pollNowMessages(ctx).length, 0);
+    assert.deepEqual(ctx.jsdomErrors, []);
+  });
+}
+
+test("passive wake does not block an explicit 立即重连 click", async (t) => {
+  let poller = null;
+  const mounted = mountWakePanel(t, {
+    pollerStatus: { state: "backoff", lastError: "http_503" },
+    wakeResult: { ok: true, result: { ok: true, skipped: true, reason: "cooldown" } },
+    pollNowResult: () => {
+      Object.assign(poller, { state: "idle", lastError: "", lastSuccessAt: CLOCK_START + 1 });
+      return { ok: true };
+    },
+  });
+  const { ctx } = mounted;
+  poller = mounted.poller;
+  await flushMicrotasks(30);
+  assert.equal(wakeMessages(ctx).length, 1);
+  ctx.q("#btn-flow-release-reconnect").click();
+  await flushMicrotasks(30);
+  assert.deepEqual(pollNowMessages(ctx).map(({ resetBackoff, waitForInFlight }) => ({ resetBackoff, waitForInFlight })), [
+    { resetBackoff: true, waitForInFlight: true },
+  ]);
+  assert.equal(wakeMessages(ctx).length, 1, "explicit click does not add passive wakes");
+  assert.equal(ctx.q("[data-flow-release=status]").dataset.tone, "ok");
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("destroy removes the visibilitychange listener", async (t) => {
+  const { ctx, poller } = mountWakePanel(t, { pollerStatus: { state: "idle", lastError: "", lastPollAt: CLOCK_START - 1_000, nextPollAt: CLOCK_START + 8_000 } });
+  await flushMicrotasks(30);
+  ctx.handle.destroy();
+  Object.assign(poller, { state: "backoff", lastError: "network" });
+  setVisibility(ctx, "visible");
+  await flushMicrotasks(20);
+  assert.equal(wakeMessages(ctx).length, 0);
+});
