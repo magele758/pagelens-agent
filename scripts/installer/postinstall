@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+user=$(/usr/bin/stat -f %Su /dev/console)
+case "$user" in root|loginwindow|_mbsetupuser|'') echo '请登录桌面后再安装' >&2; exit 1;; esac
+uid=$(/usr/bin/id -u "$user")
+[ "$uid" -ge 501 ] || exit 1
+root='/Library/Application Support/PageLensHelper'
+# Never start the relay or write user settings as the installer (root).
+exec /bin/launchctl asuser "$uid" /usr/bin/sudo -H -u "$user" /usr/bin/env -i \
+  PATH=/usr/bin:/bin:/usr/sbin:/sbin HOME="$(/usr/bin/sudo -H -u "$user" /usr/bin/printenv HOME)" USER="$user" \
+  "$root/node" "$root/configure.mjs"
