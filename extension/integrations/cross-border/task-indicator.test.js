@@ -44,6 +44,15 @@ test('the centered notice uses the extension logo and leaves seller content unto
     assert.equal(root.host.style.pointerEvents, 'none');
     assert.equal(document.body.textContent, '商品列表');
     assert.match(root.querySelector('.notice').textContent, /请保持前台/);
+    assert.equal(root.querySelectorAll('.dots[aria-hidden="true"] i').length, 3);
+    const warning = { title: 'Temu 自动登录已超过 20 秒', hint: '请点击「商家中心」继续登录' };
+    paint('login', '登录 Temu', false, warning);
+    paint('one', '同步商品与订单', true);
+    assert.equal(root.querySelector('.notice.warn span').textContent, warning.title);
+    assert.equal(root.querySelector('small').textContent, warning.hint);
+    paint('login', null);
+    assert.equal(root.querySelector('.notice.warn'), null);
+    assert.match(root.querySelector('.notice').textContent, /正在同步商品与订单/);
     paint('one', '同步商品与订单', false);
     assert.match(root.querySelector('.notice').textContent, /可切换标签页/);
     const css = root.querySelector('style').textContent;
