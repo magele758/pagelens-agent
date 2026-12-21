@@ -41,6 +41,7 @@ const REPORT_EVENTS = new Set(["run_ok", "run_fail", "verify_fail"]);
 const CHANNELS = Object.freeze(["prod", "dev"]);
 const AUTH_GATE_ROUTES = new Set(["catalog", "resolve", "payload", "keys"]);
 const AUTH_REQUIRED_MESSAGE = "未登录公司网关，请先打开网关页面登录后重试。";
+const CROSS_SITE_FORBIDDEN_MESSAGE = "未授予访问该网关的 Chrome 域权限，请求被跨站保护拒绝，请先点击「授权并连接」。";
 const REQUEST_TIMEOUT_MS = 10_000;
 const REQUEST_ABORTED_MESSAGE = "请求已取消";
 
@@ -164,21 +165,28 @@ function decisionMessage(decision, reason) {
 }
 
 const HOSTED_SHELL_ZIP = /^\/api\/pagelens\/flows\/shells\/[a-f0-9]{64}\.zip$/;
+const PREFIXED_HOSTED_SHELL_ZIP = /^\/(?:[A-Za-z0-9._-]+\/)+api\/pagelens\/flows\/shells\/[a-f0-9]{64}\.zip$/;
 
 function sanitizeHttpUrl(raw, baseUrl) {
   const value = textOf(raw);
   if (!value) return "";
   if (value.startsWith("/")) {
-    if (!HOSTED_SHELL_ZIP.test(value)) return "";
+    if (value.startsWith("//")) return "";
+    const isBareHosted = HOSTED_SHELL_ZIP.test(value);
+    const isPrefixedHosted = !isBareHosted
+      && PREFIXED_HOSTED_SHELL_ZIP.test(value)
+      && !value.split("/").some((segment) => segment === "." || segment === "..");
+    if (!isBareHosted && !isPrefixedHosted) return "";
     const base = textOf(baseUrl).replace(/\/+$/, "");
     if (!base) return "";
+    let parsed;
     try {
-      const parsed = new URL(base);
+      parsed = new URL(base);
       if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
     } catch {
       return "";
     }
-    return `${base}${value}`;
+    return isBareHosted ? `${base}${value}` : `${parsed.origin}${value}`;
   }
   try {
     const parsed = new URL(value);
@@ -253,6 +261,21 @@ function authRequiredError(status) {
   error.code = "auth_required";
   error.status = status;
   return error;
+}
+
+function isCrossSiteForbidden(...bodies) {
+  return bodies.some((body) => textOf(body?.code) === "cross_site_forbidden");
+}
+
+function crossSiteForbiddenError(status) {
+  const error = new Error(CROSS_SITE_FORBIDDEN_MESSAGE);
+  error.code = "cross_site_forbidden";
+  error.status = status;
+  return error;
+}
+
+function isIdentityIllegal(...bodies) {
+  return bodies.some((body) => textOf(body?.code) === "IDENTITY_ILLEGAL");
 }
 
 function revokedErrorFromState(state) {
@@ -365,35 +388,59 @@ function normalizeIdentity(raw) {
   return { tenantId, userId, identify, edition, scope: [tenantId, userId, identify, edition].join(":") };
 }
 
-export async function fetchGatewayIdentity(baseUrl, fetchImpl = globalThis.fetch, industryCode, { signal } = {}) {
+export async function fetchGatewayIdentity(
+  baseUrl,
+  fetchImpl = globalThis.fetch,
+  industryCode,
+  { signal, onClearIndustryCode } = {},
+) {
   const cleanBase = String(baseUrl || "").trim().replace(/\/+$/, "");
   if (!cleanBase || typeof fetchImpl !== "function") return null;
-  const init = {
-    method: "GET",
-    credentials: "include",
-    cache: "no-store",
-    redirect: "error",
-    headers: { Accept: "application/json", ...industryHeaders(industryCode) },
+  const runOnce = async (activeIndustryCode) => {
+    const init = {
+      method: "GET",
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+      headers: { Accept: "application/json", ...industryHeaders(activeIndustryCode) },
+    };
+    if (typeof globalThis.AbortSignal?.timeout === "function") {
+      const timeoutSignal = globalThis.AbortSignal.timeout(5_000);
+      init.signal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+    } else if (signal) {
+      init.signal = signal;
+    }
+    init.signal?.throwIfAborted();
+    const response = await fetchImpl(`${cleanBase}/api/identity`, init);
+    if (!response) return { identity: null, retry: false };
+    const contentType = typeof response.headers?.get === "function" ? String(response.headers.get("content-type") || "") : "";
+    if (response.status === 401) throw authRequiredError(response.status);
+    if (response.status === 403) {
+      const errJson = contentType && /text\/html/i.test(contentType)
+        ? null
+        : (typeof response.json === "function" ? await response.json().catch(() => null) : null);
+      if (isCrossSiteForbidden(errJson, errJson?.data)) throw crossSiteForbiddenError(response.status);
+      throw authRequiredError(response.status);
+    }
+    if (contentType && /text\/html/i.test(contentType)) return { identity: null, retry: false };
+    const json = typeof response.json === "function" ? await response.json().catch(() => null) : null;
+    if (!json || typeof json !== "object" || Array.isArray(json)) return { identity: null, retry: false };
+    const data = unwrapBody(json);
+    if ([json, data].some(item => textOf(item?.code) === "-702")) throw authRequiredError(response.status);
+    if (response.status === 400 && activeIndustryCode && isIdentityIllegal(json, data)) {
+      return { identity: null, retry: true };
+    }
+    if (!response.ok) return { identity: null, retry: false };
+    if (gatewayRejected(json) || gatewayRejected(data)) return { identity: null, retry: false };
+    return { identity: normalizeIdentity(data), retry: false };
   };
-  if (typeof globalThis.AbortSignal?.timeout === "function") {
-    const timeoutSignal = globalThis.AbortSignal.timeout(5_000);
-    init.signal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-  } else if (signal) {
-    init.signal = signal;
+  const first = await runOnce(industryCode);
+  if (!first.retry) return first.identity;
+  if (typeof onClearIndustryCode === "function") {
+    await Promise.resolve(onClearIndustryCode(industryCode)).catch(() => {});
   }
-  init.signal?.throwIfAborted();
-  const response = await fetchImpl(`${cleanBase}/api/identity`, init);
-  if (!response) return null;
-  if (response.status === 401 || response.status === 403) throw authRequiredError(response.status);
-  const contentType = typeof response.headers?.get === "function" ? String(response.headers.get("content-type") || "") : "";
-  if (contentType && /text\/html/i.test(contentType)) return null;
-  const json = typeof response.json === "function" ? await response.json().catch(() => null) : null;
-  if (!json || typeof json !== "object" || Array.isArray(json)) return null;
-  const data = unwrapBody(json);
-  if ([json, data].some(item => textOf(item?.code) === "-702")) throw authRequiredError(response.status);
-  if (!response.ok) return null;
-  if (gatewayRejected(json) || gatewayRejected(data)) return null;
-  return normalizeIdentity(data);
+  const retried = await runOnce("");
+  return retried.identity;
 }
 
 export function normalizeDeviceGeneration(value) {
@@ -515,9 +562,17 @@ export function createFlowReleaseClient(options = {}) {
       identity = normalizeIdentity(await options.getIdentity(config.baseUrl, config.industryCode, { signal }));
     } catch (error) {
       if (error?.code === "auth_required") return denial(error.code, AUTH_REQUIRED_MESSAGE);
+      if (error?.code === "cross_site_forbidden") return denial(error.code, CROSS_SITE_FORBIDDEN_MESSAGE);
       if (error?.code === "identity_changed") return denial("identity_changed");
     }
     if (!identity) return denial("identity_unavailable");
+    if (config.industryCode) {
+      const latest = await readConfig().catch(() => null);
+      if (latest && !latest.industryCode && latest.deviceId === config.deviceId && latest.baseUrl === config.baseUrl
+        && latest.deviceGeneration === config.deviceGeneration) {
+        config.industryCode = "";
+      }
+    }
     const { tenantId, userId, identify, edition } = identity;
     const key = JSON.stringify([config.baseUrl, tenantId, userId, identify, edition]);
     if (scope.identityKey && scope.identityKey !== key) return denial("identity_changed");
@@ -581,7 +636,27 @@ export function createFlowReleaseClient(options = {}) {
     return revoked;
   }
 
-  async function post(config, route, body, callOptions) {
+  async function clearStaleIndustryCode(config) {
+    const staleCode = textOf(config?.industryCode);
+    if (!staleCode) return;
+    config.industryCode = "";
+    if (typeof options.onClearIndustryCode === "function") {
+      await Promise.resolve(options.onClearIndustryCode({
+        baseUrl: config.baseUrl,
+        deviceId: config.deviceId,
+        industryCode: staleCode,
+      })).catch(() => {});
+      return;
+    }
+    await withFlowReleaseDeviceLock(async () => {
+      const saved = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+      if (saved && typeof saved === "object" && !Array.isArray(saved) && saved.industryCode === staleCode) {
+        await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...saved, industryCode: "" });
+      }
+    }).catch(() => {});
+  }
+
+  async function post(config, route, body, callOptions, { allowIdentityRetry = true } = {}) {
     const request = { requestedDeviceId: textOf(body.device_id), requestGeneration: config.deviceGeneration };
     await assertActiveDevice(config, callOptions?.signal);
     const headers = {
@@ -616,6 +691,13 @@ export function createFlowReleaseClient(options = {}) {
     await assertActiveDevice(config, callOptions?.signal);
     if (requestSignal.aborted) throw transportError("请求超时", { status });
     const payload = parsed ? unwrapBody(rawBody) : null;
+    if (status === 400 && allowIdentityRetry && config.industryCode && parsed && isIdentityIllegal(rawBody, payload)) {
+      await clearStaleIndustryCode(config);
+      return post(config, route, body, callOptions, { allowIdentityRetry: false });
+    }
+    if (status === 403 && parsed && isCrossSiteForbidden(rawBody, payload)) {
+      throw crossSiteForbiddenError(status);
+    }
     // 公司网关也可能用 HTTP 200 表示登录失效，不可按断网复用缓存。
     if (AUTH_GATE_ROUTES.has(route) && response?.ok && [rawBody, payload].some(body => textOf(body?.code) === "-702")) {
       throw authRequiredError(status);
@@ -628,8 +710,9 @@ export function createFlowReleaseClient(options = {}) {
     }
     const shaped = Boolean(payload.decision || Array.isArray(payload.flows));
     if (!response?.ok && !shaped) {
+      const explicitCode = textOf(payload.code) === "revoked" ? "revoked" : (status >= 500 ? "network" : "http");
       throw transportError(payload.error || payload.reason || `HTTP ${status}`, {
-        code: status >= 500 ? "network" : "http",
+        code: explicitCode,
         status,
       });
     }
@@ -978,6 +1061,7 @@ export function createFlowReleaseClient(options = {}) {
         device_id: scope.deviceId,
         account_slot: scope.accountSlot,
         shell_version: shell,
+        schema_version_max: FLOW_SCHEMA_VERSION_MAX,
       }, optionsIn);
       const switched = await checkIdentity(config, scope, signal);
       await assertActiveDevice(config, signal);
@@ -1059,7 +1143,10 @@ export function createFlowReleaseClient(options = {}) {
         account_slot: config.accountSlot,
         shell_version: await shellVersion(),
       }, callOptions);
-      const bundle = json.keySet || json.key_set || json;
+      const wrappedKeySet = field(json, "keySet", "key_set");
+      const bundle = wrappedKeySet && typeof wrappedKeySet === "object" && !Array.isArray(wrappedKeySet)
+        ? wrappedKeySet
+        : json;
       const verified = await verifyKeySet({
         bundle,
         trustedPublicKeys: config.trustedPublicKeys,
@@ -1111,17 +1198,26 @@ export function createFlowReleaseClient(options = {}) {
     if (!id || !config.baseUrl) {
       return fail("http_error", null, "缺少设备 ID 或网关地址。");
     }
+    const sendDelete = (activeIndustryCode) => requestJson(`${config.baseUrl}${FLOW_DEVICE_ROUTES.delete(id)}`, {
+      method: "DELETE",
+      headers: { Accept: "application/json", ...industryHeaders(activeIndustryCode) },
+      credentials: "include",
+      cache: "no-store",
+      redirect: "error",
+    }, { signal, timeoutMs });
     try {
-      const { response, rawBody, requestSignal } = await requestJson(`${config.baseUrl}${FLOW_DEVICE_ROUTES.delete(id)}`, {
-        method: "DELETE",
-        headers: { Accept: "application/json", ...industryHeaders(config.industryCode) },
-        credentials: "include",
-        cache: "no-store",
-        redirect: "error",
-      }, { signal, timeoutMs });
-      const httpStatus = response?.status ?? null;
+      let { response, rawBody, requestSignal } = await sendDelete(config.industryCode);
+      let httpStatus = response?.status ?? null;
+      if (httpStatus === 400 && config.industryCode && isIdentityIllegal(rawBody, rawBody?.data)) {
+        await clearStaleIndustryCode(config);
+        ({ response, rawBody, requestSignal } = await sendDelete(""));
+        httpStatus = response?.status ?? null;
+      }
       if (httpStatus === 404 || httpStatus === 410) {
         return { ok: true, remoteRemoved: true, outcome: "already_absent", httpStatus, deviceId: id };
+      }
+      if (httpStatus === 403 && isCrossSiteForbidden(rawBody, rawBody?.data)) {
+        return fail("cross_site_forbidden", httpStatus, CROSS_SITE_FORBIDDEN_MESSAGE);
       }
       if (httpStatus === 401 || httpStatus === 403 || [rawBody, rawBody?.data].some(body => textOf(body?.code ?? body) === "-702")) {
         return fail("auth_required", httpStatus, AUTH_REQUIRED_MESSAGE);
@@ -1184,7 +1280,17 @@ export function getDefaultFlowReleaseClient() {
     defaultClient = createFlowReleaseClient({
       storage,
       getConfig: () => loadFlowReleaseConfig(storage),
-      getIdentity: (baseUrl, code, callOptions) => fetchGatewayIdentity(baseUrl, globalThis.fetch, code, callOptions),
+      getIdentity: (baseUrl, code, callOptions) => fetchGatewayIdentity(baseUrl, globalThis.fetch, code, {
+        ...callOptions,
+        onClearIndustryCode: async (staleCode) => {
+          await withFlowReleaseDeviceLock(async () => {
+            const saved = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+            if (saved && typeof saved === "object" && !Array.isArray(saved) && saved.industryCode === staleCode) {
+              await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...saved, industryCode: "" });
+            }
+          }).catch(() => {});
+        },
+      }),
       getShellVersion: () => textOf(globalThis.chrome?.runtime?.getManifest?.()?.version),
     });
   }

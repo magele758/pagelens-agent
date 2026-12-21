@@ -253,8 +253,113 @@ test("gateway authentication failures retain Bot wording and give the default mo
   const fetchImpl = async () => Response.json({ code: -702 }, { status: 400 });
   const botComplete = createXhsBotCompletion(status, { fetchImpl });
   const defaultComplete = createXhsGatewayDefaultCompletion({ flowReleaseStatus: status }, { fetchImpl });
-  await assert.rejects(botComplete({ messages: [] }), { message: "工作流网关模型不可用（HTTP 400）。" });
-  await assert.rejects(defaultComplete({ messages: [] }), { message: defaultMessage });
+  await assert.rejects(botComplete({ messages: [] }), {
+    code: BOT_MODEL_ERROR_CODES.AUTH_REQUIRED,
+    message: "请重新登录工作流网关并确认模型权限。",
+  });
+  await assert.rejects(defaultComplete({ messages: [] }), {
+    code: BOT_MODEL_ERROR_CODES.AUTH_REQUIRED,
+    message: defaultMessage,
+  });
+});
+
+test("Bot completion classifies bounded 4xx JSON envelopes without leaking raw upstream text", async t => {
+  const secret = "UPSTREAM_SECRET_NICKNAME_98765";
+  const cases = [
+    {
+      label: "HTTP 400 -702 auth envelope",
+      response: () => Response.json({ code: -702, message: secret }, { status: 400 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.AUTH_REQUIRED,
+      expectedMessage: "请重新登录工作流网关并确认模型权限。",
+    },
+    {
+      label: "HTTP 422 nested -702 auth envelope",
+      response: () => Response.json({ data: { code: "-702", error: secret } }, { status: 422 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.AUTH_REQUIRED,
+      expectedMessage: "请重新登录工作流网关并确认模型权限。",
+    },
+    {
+      label: "HTTP 400 content_filter error envelope",
+      response: () => Response.json({ error: { code: "content_filter", message: secret } }, { status: 400 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.CONTENT_FILTERED,
+      expectedMessage: "工作流网关模型触发内容过滤，未返回分析结果。",
+    },
+    {
+      label: "HTTP 422 Chinese content filter message",
+      response: () => Response.json({ code: 422, message: `触发内容过滤：${secret}` }, { status: 422 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.CONTENT_FILTERED,
+      expectedMessage: "工作流网关模型触发内容过滤，未返回分析结果。",
+    },
+    {
+      label: "HTTP 400 arbitrary upstream error JSON stays model_http_4xx with zero text leak",
+      response: () => Response.json({ error: { code: "bad_request", message: secret } }, { status: 400 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.HTTP_4XX,
+      expectedMessage: "工作流网关模型不可用（HTTP 400）。",
+    },
+  ];
+  for (const tc of cases) {
+    await t.test(tc.label, async () => {
+      const botComplete = createXhsBotCompletion(status, { fetchImpl: async () => tc.response() });
+      await assert.rejects(
+        botComplete({ messages: [{ role: "user", content: "请分析" }] }),
+        (error) => {
+          assert.equal(error?.code, tc.expectedCode);
+          assert.equal(error?.message, tc.expectedMessage);
+          assert.equal(String(error?.message || "").includes(secret), false);
+          return true;
+        },
+      );
+    });
+  }
+
+  // Oversized (> 64 KiB) HTTP 400 stream stops early, unlocks the stream, and falls back to model_http_4xx.
+  await t.test("HTTP 400 oversized stream caps memory and classifies as model_http_4xx", async () => {
+    const encoder = new TextEncoder();
+    const chunk = encoder.encode("x".repeat(32 * 1024));
+    let reads = 0;
+    let cancelled = false;
+    const stream = new ReadableStream({
+      pull(controller) {
+        reads += 1;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const response = new Response(stream, { status: 400, headers: { "content-type": "application/json" } });
+    const botComplete = createXhsBotCompletion(status, { fetchImpl: async () => response });
+    await assert.rejects(
+      botComplete({ messages: [{ role: "user", content: "请分析" }] }),
+      { code: BOT_MODEL_ERROR_CODES.HTTP_4XX, message: "工作流网关模型不可用（HTTP 400）。" },
+    );
+    assert.equal(cancelled, true);
+    assert.ok(reads <= 4, `expected bounded reads, got ${reads}`);
+    assert.equal(response.body.locked, false);
+  });
+
+  // HTTP 429 and 500 still bypass error body reading even on Bot completion.
+  for (const [httpStatus, expectedCode] of [[429, BOT_MODEL_ERROR_CODES.HTTP_4XX], [500, BOT_MODEL_ERROR_CODES.HTTP_5XX]]) {
+    await t.test(`Bot completion bypasses -702 body read on HTTP ${httpStatus}`, async st => {
+      let getReaderSpy = null;
+      const fetchImpl = async () => {
+        const response = Response.json({ code: -702, message: secret }, { status: httpStatus });
+        getReaderSpy = st.mock.method(response.body, "getReader");
+        return response;
+      };
+      const botComplete = createXhsBotCompletion(status, { fetchImpl });
+      await assert.rejects(
+        botComplete({ messages: [{ role: "user", content: "请分析" }] }),
+        (error) => {
+          assert.equal(error?.code, expectedCode);
+          assert.match(error?.message || "", new RegExp(`HTTP ${httpStatus}`));
+          assert.equal(String(error?.message || "").includes(secret), false);
+          return true;
+        },
+      );
+      assert.equal(getReaderSpy.mock.callCount(), 0);
+    });
+  }
 });
 
 test("Bot model still rejects unsupported gateways and mismatched account editions before fetching", () => {
@@ -1213,6 +1318,92 @@ test("degraded diagnostics on model_truncated report closed code/warning, skip C
   assert.equal(crmImports.length, 0);
   assert.equal(timers.activeRequestTimeouts().length, 0);
   assertNoSentinelsInReceipt(result, leakChecks);
+});
+
+test("degraded diagnostics on HTTP 400 content_filter and -702 classify accurately, skip CRM upload, and leak zero PII", async t => {
+  const cases = [
+    {
+      label: "HTTP 400 content_filter",
+      response: (sentinels) => Response.json(
+        { error: { code: "content_filter", message: `blocked ${sentinels.nickname} ${sentinels.apiToken}` } },
+        { status: 400 },
+      ),
+      expectedCode: "model_content_filtered",
+      expectedWarning: "工作流网关模型触发内容过滤，已保留规则评分。",
+    },
+    {
+      label: "HTTP 400 -702 auth_required",
+      response: (sentinels) => Response.json(
+        { code: -702, message: `session expired for ${sentinels.userId} ${sentinels.jwt}` },
+        { status: 400 },
+      ),
+      expectedCode: "model_auth_required",
+      expectedWarning: "工作流网关登录或模型权限失效，请重新登录后重试。",
+    },
+  ];
+  for (const tc of cases) {
+    await t.test(tc.label, async st => {
+      const timers = installBotHarness(st);
+      const { sentinels, note, comments, leakChecks } = createDegradedFixture();
+      const storage = new Map();
+      await saveXhsBotSettings(status, {
+        ...optedIn,
+        keywords: [sentinels.keyword],
+        autoUploadTier: "high_medium",
+      }, storage);
+      const crmImports = [];
+      let analyzeCalls = 0;
+      let tab;
+
+      const result = await runXhsRemoteTask({
+        maxNotes: 1,
+        minComments: 3,
+        maxScrollRounds: 0,
+      }, {
+        ...opts(storage),
+        tabs: {
+          async create(options) { tab = { ...options, id: 56, status: "complete" }; return tab; },
+          async get() { return tab; },
+          async remove() {},
+        },
+        scripting: {
+          async executeScript({ args: [arg] }) {
+            if (arg.action === "click-note") return [{ result: { clicked: true } }];
+            if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+            return [{ result: { note, modalOpen: arg.action !== "close-note", comments } }];
+          },
+        },
+        async fetchImpl(url, init) {
+          const ledgerResponse = mockLedgerResponse(url);
+          if (ledgerResponse) return ledgerResponse;
+          if (url.endsWith("/api/crm/leads/import")) {
+            crmImports.push(JSON.parse(init.body));
+            throw new Error("CRM import must not be called when AI analysis degrades");
+          }
+          const body = JSON.parse(init.body);
+          const { data } = parseUntrustedData(body);
+          if (data.cards) {
+            return Response.json({
+              choices: [{ message: { content: JSON.stringify({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }) } }],
+            });
+          }
+          analyzeCalls += 1;
+          return tc.response(sentinels);
+        },
+      });
+
+      assert.equal(analyzeCalls, 1);
+      assert.equal(result.aiStatus, "degraded", JSON.stringify(result));
+      assert.equal(result.aiAnalyzedLeads, 0);
+      assert.equal(result.aiErrorCode, tc.expectedCode);
+      assert.equal(result.aiWarning, tc.expectedWarning);
+      assert.equal(result.crmUpload?.ok, false);
+      assert.equal(result.crmUpload?.code, "no_valuable_leads");
+      assert.equal(crmImports.length, 0);
+      assert.equal(timers.activeRequestTimeouts().length, 0);
+      assertNoSentinelsInReceipt(result, leakChecks);
+    });
+  }
 });
 
 test("degraded diagnostics sanitize injected non-enum model_* error codes carrying PII and skip CRM upload", async t => {

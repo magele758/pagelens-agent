@@ -53,6 +53,7 @@ import {
   FLOW_RELEASE_DEVICE_ID_KEY,
   FLOW_RELEASE_DEVICE_NAME_KEY,
   persistDeviceRevocation,
+  rotateDeviceIdForDirect,
   withFlowReleaseDeviceLock,
 } from "../flow-release/index.js";
 import {
@@ -921,6 +922,7 @@ export function createRelayClient(deps = {}) {
 
   function closeConnection(code, reason, requestCode, requestMessage) {
     const previous = socket;
+    const hadActiveTasks = activeTasks.size > 0;
     socketGeneration += 1;
     socket = null;
     connecting = false;
@@ -935,8 +937,12 @@ export function createRelayClient(deps = {}) {
     lastReportedAuthState = null;
     memoryMachineId = "";
     daemonStatus = defaultDaemonStatus();
-    abortActiveTasks(reason);
-    void persistActiveLeases();
+    if (hadActiveTasks) {
+      abortActiveTasks(reason);
+      void persistActiveLeases();
+    } else if (previous) {
+      void persistActiveLeases();
+    }
     rejectAllPending(requestCode, requestMessage);
     const closeReason = new TextEncoder().encode(reason).length <= 123 ? reason : requestCode;
     previous?.close(code, closeReason);
@@ -976,6 +982,7 @@ export function createRelayClient(deps = {}) {
     lastBootstrapError = "";
     lastDaemonReachable = false;
     closeConnection(1000, revokedReason, revokedScope === "relay" ? "relay_revoked" : "device_revoked", revokedReason);
+    void persistActiveLeases();
     const gen = socketGeneration;
     pollerAggregating = false;
 
@@ -2061,13 +2068,31 @@ export function createRelayClient(deps = {}) {
     }
   }
 
-  function disconnect({ keepEnabled = true, resetCredentials = false, reason = "client_disconnect", configPatch = null } = {}) {
+  function disconnect({
+    keepEnabled = true,
+    resetCredentials = false,
+    reason = "client_disconnect",
+    configPatch = null,
+    rotateOnDirectSwitch = false,
+  } = {}) {
     if (revocation) return stopPromise ?? buildStatusSnapshot();
     if (stopPromise) {
-      return keepEnabled && !resetCredentials && !configPatch
+      return keepEnabled && !resetCredentials && !configPatch && !rotateOnDirectSwitch
         ? stopPromise
-        : stopPromise.then(() => disconnect({ keepEnabled, resetCredentials, reason, configPatch }));
+        : stopPromise.then(() => disconnect({ keepEnabled, resetCredentials, reason, configPatch, rotateOnDirectSwitch }));
     }
+    const wasActive = Boolean(
+      socket || connecting || connected || authenticated || reconnectTimer != null || pollerAggregating,
+    );
+    const wasPaired = Boolean(
+      daemonStatus.paired
+      || daemonStatus.relayId
+      || sessionRelayId
+      || sessionBrowserToken
+      || activeConfig.relayId
+      || activeConfig.browserToken,
+    );
+    const wasMemoryEnabled = activeConfig.enabled === true;
     intentionallyStopped = true;
     lastError = "";
     lastBootstrapError = "";
@@ -2075,15 +2100,43 @@ export function createRelayClient(deps = {}) {
     closeConnection(1000, reason, "relay_stopped", "本机中继已关闭");
     const gen = socketGeneration;
     const run = (async () => {
+      const prevConfig = (!keepEnabled || rotateOnDirectSwitch || resetCredentials || configPatch)
+        ? await loadRelayConfig(storage)
+        : activeConfig;
+      const effectivePatch = configPatch || { enabled: false };
+      const patchChangesConfig = !resetCredentials && (!keepEnabled || Boolean(configPatch))
+        && Object.entries(effectivePatch).some(([key, value]) => prevConfig[key] !== value);
+      const hadRelayPairing = Boolean(wasPaired || prevConfig.relayId || prevConfig.browserToken);
+      const wasRelayEnabledOrActive = Boolean(wasActive || wasMemoryEnabled || prevConfig.enabled);
+      const shouldRotate = Boolean(rotateOnDirectSwitch && !keepEnabled && hadRelayPairing && wasRelayEnabledOrActive);
+      const alreadyIdleAndDisabled = !keepEnabled
+        && !wasActive
+        && !wasMemoryEnabled
+        && !prevConfig.enabled
+        && !resetCredentials
+        && !patchChangesConfig
+        && !shouldRotate;
+      if (alreadyIdleAndDisabled) {
+        if (gen === socketGeneration) activeConfig = prevConfig;
+        await Promise.all([clearKeepaliveAlarm(), leaseWriteChain]);
+        const savedStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+        if (savedStatus && savedStatus.enabled === false && savedStatus.state === "disabled") {
+          return buildStatusSnapshot();
+        }
+        return persistStatusSnapshot(gen);
+      }
       const credentials = resetCredentials
         ? clearRelayCredentials(storage, { keepEnabled })
-        : keepEnabled && !configPatch
-          ? activeConfig
-          : saveRelayConfig(configPatch || { enabled: false }, storage);
+        : (keepEnabled && !configPatch) || !patchChangesConfig
+          ? Promise.resolve(prevConfig)
+          : saveRelayConfig(effectivePatch, storage);
       const [config] = await Promise.all([credentials, clearKeepaliveAlarm(), leaseWriteChain]);
+      if (shouldRotate && gen === socketGeneration && !revocation) {
+        await rotateDeviceIdForDirect({ storage }).catch(() => {});
+      }
       if (gen === socketGeneration) {
         activeConfig = config;
-        syncPollerAggregation({ forceNotifyFalse: !keepEnabled });
+        syncPollerAggregation({ forceNotifyFalse: !keepEnabled && (wasRelayEnabledOrActive || patchChangesConfig) });
       }
       return persistStatusSnapshot(gen);
     })();
@@ -2463,7 +2516,7 @@ export function createRelayClient(deps = {}) {
         // Synchronously advance socketGeneration / mark intentionallyStopped before any
         // storage await so a pending pair() waiting on bootstrap cancels immediately, and
         // persist configPatch atomically before publishing the status snapshot.
-        return disconnect({ keepEnabled: false, configPatch: patch });
+        return disconnect({ keepEnabled: false, configPatch: patch, rotateOnDirectSwitch: true });
       }
     }
     explicitRelayOptIn = true;
@@ -2526,6 +2579,12 @@ export function createRelayClient(deps = {}) {
         defaultDirectMigrated = true;
         return { migrated: true, disabledRelay: true };
       }
+      if (config.relayId || config.browserToken) {
+        const [relayRev, sharedRev] = await Promise.all([readRelayRevocation(), readSharedRevocation()]);
+        if (!relayRev && !sharedRev) {
+          await rotateDeviceIdForDirect({ storage }).catch(() => {});
+        }
+      }
       await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
       defaultDirectMigrated = true;
       return { migrated: true, disabledRelay: false };
@@ -2584,6 +2643,14 @@ export function createRelayClient(deps = {}) {
       return buildStatusSnapshot();
     }
     if (!config.enabled) {
+      const wasRunning = Boolean(
+        socket || connecting || connected || authenticated || reconnectTimer != null || pollerAggregating || activeConfig.enabled,
+      );
+      activeConfig = config;
+      if (!wasRunning) {
+        await clearKeepaliveAlarm();
+        return buildStatusSnapshot();
+      }
       return disconnect({ keepEnabled: false });
     }
     if (isActiveAndConnected()) {

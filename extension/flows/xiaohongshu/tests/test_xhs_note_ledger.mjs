@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { gatewayOriginPattern } from "../../../lib/flow-release/contract.js";
 import {
+  NOTE_LEDGER_CRM_DISABLED_COOLDOWN_MS,
   NOTE_LEDGER_DEFAULT_TTL_MS,
   NOTE_LEDGER_FAILED_TTL_MS,
   NOTE_LEDGER_HYDRATE_COOLDOWN_MS,
@@ -1797,5 +1798,175 @@ describe("xhs note ledger", { concurrency: 1 }, () => {
     await secondPush;
     assert.equal(evictBag.bag[`${XHS_NOTE_LEDGER_KEY}:${targetScope.scopeKey}`], undefined);
     assert.equal((await loadXhsNoteLedger(targetOpts)).totalActive, 0);
+  });
+
+  test("records crmDisabledAt cooldown on GET /api/crm/captures 404 to prevent repeated remote churn", async () => {
+    const area = chromeArea();
+    let crmEnabled = false;
+    const { calls, fetchImpl } = recorder((url) => {
+      if (isIdentityUrl(url)) return jsonResponse(identityFor(enterprise()));
+      if (url.includes("/collected-notes/query")) return jsonResponse({ ok: false }, 404);
+      if (url.includes("/api/crm/captures")) {
+        if (!crmEnabled) return jsonResponse({ ok: false, error: "Not Found" }, 404);
+        return jsonResponse({ items: [captureItem("prod0001")] });
+      }
+      throw new Error(`unexpected ${url}`);
+    });
+    const common = { storage: area, fetchImpl, now: NOW, flowReleaseStatus: enterprise() };
+
+    const first = await syncXhsNoteLedgerFromBackend(common);
+    assert.equal(first.ok, false);
+    assert.equal(first.source, "crm_captures");
+    assert.equal(first.code, "not_found");
+    const afterFirstCalls = calls.length;
+    const loaded = await loadXhsNoteLedger(common);
+    assert.equal(loaded.crmDisabledAt, NOW);
+    assert.equal(loaded.tier2UnsupportedAt, NOW);
+    assert.equal(loaded.hydratedAt, 0);
+
+    // Within 5-minute cooldown, repeated runs do zero remote HTTP requests.
+    const cooled = await syncXhsNoteLedgerFromBackend({ ...common, now: NOW + 60_000 });
+    assert.deepEqual(cooled, {
+      ok: false,
+      source: "crm_captures",
+      added: 0,
+      totalActive: 0,
+      code: "crm_disabled",
+    });
+    assert.equal(calls.length, afterFirstCalls);
+
+    // Push also short-circuits with zero remote HTTP requests while CRM is in cooldown.
+    const skippedPush = await pushXhsNotesToBackend([{ noteId: "prod0002", status: "collected", at: NOW }], {
+      ...common,
+      now: NOW + 60_000,
+    });
+    assert.deepEqual(skippedPush, { ok: false, synced: 0, code: "endpoint_not_available" });
+    assert.equal(calls.length, afterFirstCalls);
+
+    // Once cooldown expires and CRM is re-enabled, sync recovers and clears crmDisabledAt.
+    crmEnabled = true;
+    const recovered = await syncXhsNoteLedgerFromBackend({
+      ...common,
+      now: NOW + NOTE_LEDGER_CRM_DISABLED_COOLDOWN_MS,
+    });
+    assert.equal(recovered.ok, true);
+    assert.equal(recovered.source, "crm_captures");
+    assert.equal(recovered.added, 1);
+    const afterRecovery = await loadXhsNoteLedger({
+      ...common,
+      now: NOW + NOTE_LEDGER_CRM_DISABLED_COOLDOWN_MS,
+    });
+    assert.equal(afterRecovery.crmDisabledAt, 0);
+    assert.equal(afterRecovery.hydratedAt, NOW + NOTE_LEDGER_CRM_DISABLED_COOLDOWN_MS);
+    assert.equal(afterRecovery.skipIds.has("prod0001"), true);
+  });
+
+  test("rejects CGW -702, negative codes, and non-ok:true envelopes in pushXhsNotesToBackend and hydration", async () => {
+    const account = enterprise();
+    const cases = [
+      [{ code: -702 }, "unauthorized"],
+      [{ code: "-702" }, "unauthorized"],
+      [{ ok: true, data: { code: -702 } }, "unauthorized"],
+      [{ ok: true, data: { code: "-702" } }, "unauthorized"],
+      [{ code: -500, message: "gateway failed" }, "rejected"],
+      [{ ok: true, data: { code: -1 } }, "rejected"],
+      [{ ok: false }, "rejected"],
+      [{ synced: 1 }, "rejected"],
+      [{ data: { synced: 1 } }, "rejected"],
+    ];
+    for (const [body, expectedCode] of cases) {
+      const area = chromeArea();
+      const { fetchImpl } = recorder((url) => {
+        if (isIdentityUrl(url)) return jsonResponse(identityFor(account));
+        return jsonResponse(body, 200);
+      });
+      const result = await pushXhsNotesToBackend(
+        [{ noteId: "push0001", status: "collected", at: NOW }],
+        { storage: area, fetchImpl, now: NOW, flowReleaseStatus: account },
+      );
+      assert.deepEqual(result, { ok: false, synced: 0, code: expectedCode }, JSON.stringify(body));
+    }
+
+    // Non-JSON HTML HTTP 200 on push is rejected as invalid_payload, never ok: true.
+    const htmlPush = await pushXhsNotesToBackend(
+      [{ noteId: "push0001", status: "collected", at: NOW }],
+      {
+        storage: chromeArea(),
+        now: NOW,
+        flowReleaseStatus: account,
+        fetchImpl: async (url) => (
+          isIdentityUrl(url)
+            ? jsonResponse(identityFor(account))
+            : new Response("<html>SSO</html>", { status: 200, headers: { "Content-Type": "text/html" } })
+        ),
+      },
+    );
+    assert.deepEqual(htmlPush, { ok: false, synced: 0, code: "invalid_payload" });
+
+    // HTTP 200 -702 on collected-notes/query and captures classifies as unauthorized.
+    const queryAuth = await syncXhsNoteLedgerFromBackend({
+      storage: chromeArea(),
+      now: NOW,
+      flowReleaseStatus: account,
+      fetchImpl: async (url) => (
+        isIdentityUrl(url)
+          ? jsonResponse(identityFor(account))
+          : jsonResponse({ code: -702 }, 200)
+      ),
+    });
+    assert.equal(queryAuth.ok, false);
+    assert.equal(queryAuth.code, "unauthorized");
+    assert.equal(queryAuth.source, "collected_notes");
+  });
+
+  test("ignores disabled flowReleaseStatus baseUrl, identity, and industryCode in resolveXhsDedupScope", async () => {
+    const disabledStatus = {
+      enabled: false,
+      baseUrl: "https://stale-gateway.example/ai-agent-node/",
+      industryCode: "6",
+      identity: { tenantId: "42", userId: "7", identify: "1", edition: "0-6", industryCode: "8" },
+    };
+
+    const standalone = resolveXhsDedupScope({ flowReleaseStatus: disabledStatus });
+    assert.equal(standalone.baseUrl, "");
+    assert.equal(standalone.gatewayOrigin, "");
+    assert.equal(standalone.industryCode, "");
+    assert.equal(standalone.tenantId, "");
+    assert.equal(standalone.userId, "");
+    assert.equal(standalone.scopeKey, "local:default");
+    assert.equal(standalone.canSyncBackend, false);
+
+    const withFallback = resolveXhsDedupScope({
+      flowReleaseStatus: disabledStatus,
+      settings: { crmBaseUrl: "https://custom.example/node/" },
+    });
+    assert.equal(withFallback.baseUrl, "https://custom.example/node");
+    assert.equal(withFallback.gatewayOrigin, "https://custom.example");
+    assert.equal(withFallback.industryCode, "");
+    assert.equal(withFallback.tenantId, "");
+    assert.equal(withFallback.userId, "");
+    assert.equal(withFallback.scopeKey, "local:https://custom.example");
+    assert.equal(withFallback.canSyncBackend, false);
+
+    // Sync and push refuse to touch a disconnected gateway.
+    let fetchCalled = false;
+    const fetchImpl = async () => {
+      fetchCalled = true;
+      return jsonResponse({ ok: true });
+    };
+    const synced = await syncXhsNoteLedgerFromBackend({
+      storage: chromeArea(),
+      now: NOW,
+      flowReleaseStatus: disabledStatus,
+      fetchImpl,
+    });
+    assert.equal(synced.ok, false);
+    assert.equal(synced.code, "sync_disabled");
+    const pushed = await pushXhsNotesToBackend(
+      [{ noteId: "disc0001", status: "collected", at: NOW }],
+      { storage: chromeArea(), now: NOW, flowReleaseStatus: disabledStatus, fetchImpl },
+    );
+    assert.deepEqual(pushed, { ok: false, synced: 0, code: "sync_disabled" });
+    assert.equal(fetchCalled, false);
   });
 });

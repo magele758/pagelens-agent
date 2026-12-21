@@ -35,6 +35,7 @@ export const BOT_MODEL_SW_KEEPALIVE_MS = 20_000;
 const TIMEOUT_FLOOR_MS = 45_000;
 const TIMEOUT_CAP_MS = 120_000;
 const ERROR_BODY_TIMEOUT_MS = 2_000;
+const ERROR_BODY_MAX_BYTES = 64 * 1024;
 const TIMEOUT_MS_PER_TOKEN = 35;
 const RETRY_TOKEN_CAP = 8192;
 
@@ -210,7 +211,8 @@ function isContentFilterEnvelope(body) {
     || hasContentFilterMarker(body.error?.type)
     || hasContentFilterMarker(body.error?.message)
     || hasContentFilterMarker(body.code)
-    || hasContentFilterMarker(body.reason);
+    || hasContentFilterMarker(body.reason)
+    || hasContentFilterMarker(body.message);
 }
 
 function isGenericFailure(body) {
@@ -508,10 +510,15 @@ async function readStreamedErrorBody(body, signal) {
   else signal?.addEventListener("abort", failFromSignal, { once: true });
   const readAll = async () => {
     let text = "";
+    let totalBytes = 0;
     while (true) {
       if (signal?.aborted) signal.throwIfAborted();
       const { value, done } = await reader.read();
-      if (value) text += decoder.decode(value, { stream: true });
+      if (value) {
+        totalBytes += value.byteLength ?? value.length ?? 0;
+        if (totalBytes > ERROR_BODY_MAX_BYTES) return undefined;
+        text += decoder.decode(value, { stream: true });
+      }
       if (done) {
         text += decoder.decode();
         break;
@@ -688,6 +695,6 @@ export function createXhsBotCompletion(status, { fetchImpl = globalThis.fetch, t
     fetchImpl,
     timeoutMs,
     authError: "请重新登录工作流网关并确认模型权限。",
-    readErrorBody: false,
+    readErrorBody: true,
   });
 }

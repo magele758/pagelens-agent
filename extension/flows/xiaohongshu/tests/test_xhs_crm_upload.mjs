@@ -81,16 +81,23 @@ function chromeArea(initial = {}) {
 }
 
 describe("normalizeCrmBaseUrl / buildCrmPageUrl", () => {
-  test("keeps http(s) origin and path, and drops query, hash, and trailing slashes", () => {
+  test("keeps https or loopback http origin and path, and drops query, hash, and trailing slashes", () => {
     assert.equal(normalizeCrmBaseUrl(" https://CRM.Example/ai-agent-node/// "), "https://crm.example/ai-agent-node");
     assert.equal(normalizeCrmBaseUrl("http://127.0.0.1:8811/root/?token=1#panel"), "http://127.0.0.1:8811/root");
+    assert.equal(normalizeCrmBaseUrl("http://localhost:8811/root/"), "http://localhost:8811/root");
+    assert.equal(normalizeCrmBaseUrl("HTTP://LOCALHOST:8811/api/"), "http://localhost:8811/api");
     assert.equal(normalizeCrmBaseUrl("http://[::1]:8811/api/"), "http://[::1]:8811/api");
     assert.equal(buildCrmPageUrl("https://crm.example/ai-agent-node/"), "https://crm.example/ai-agent-node/ai-agent-web/crm");
     assert.equal(buildCrmPageUrl("http://127.0.0.1:8811"), "http://127.0.0.1:8811/ai-agent-web/crm");
   });
 
-  test("rejects empty, invalid, and non-http protocols", () => {
-    for (const raw of ["", "   ", "not a url", "ftp://files.example/crm", "javascript:alert(1)", "file:///tmp/crm", "//crm.example/a"]) {
+  test("rejects empty, invalid, non-http protocols, cleartext non-loopback http, and embedded credentials", () => {
+    for (const raw of [
+      "", "   ", "not a url", "ftp://files.example/crm", "javascript:alert(1)", "file:///tmp/crm", "//crm.example/a",
+      "http://10.0.0.8:8811", "http://crm.example/ai-agent-node", "http://localhost.example:8811",
+      "http://127.0.0.1.evil.example:8811", "http://127.0.0.2:8811",
+      "https://user:pass@crm.example/node", "http://user@127.0.0.1:8811",
+    ]) {
       assert.equal(normalizeCrmBaseUrl(raw), "", raw);
       assert.equal(buildCrmPageUrl(raw), "", raw);
     }
@@ -112,13 +119,18 @@ describe("deriveBaseUrlFromSettings", () => {
     }), "https://gw.example/aipaas-cgw/ai-agent-node");
   });
 
-  test("accepts cookie-proxy model-proxy providers and ignores unrelated ones", () => {
+  test("accepts cookie-proxy model-proxy providers and ignores unrelated or cleartext remote ones", () => {
     assert.equal(deriveBaseUrlFromSettings({
       textProviders: [
-        { preset: "custom", authMode: "cookie-proxy", baseUrl: "http://10.0.0.8:9000/v1" },
-        { preset: "custom", authMode: "cookie-proxy", baseUrl: "http://10.0.0.8:8811/api/model-proxy" },
+        { preset: "custom", authMode: "cookie-proxy", baseUrl: "https://10.0.0.8:9000/v1" },
+        { preset: "custom", authMode: "cookie-proxy", baseUrl: "https://10.0.0.8:8811/api/model-proxy" },
       ],
-    }), "http://10.0.0.8:8811");
+    }), "https://10.0.0.8:8811");
+    assert.equal(deriveBaseUrlFromSettings({
+      textProviders: [
+        { preset: "ai-agent-node", authMode: "cookie-proxy", baseUrl: "http://10.0.0.8:8811/api/model-proxy/v1" },
+      ],
+    }), "");
     assert.equal(deriveBaseUrlFromSettings({ textProviders: [] }), "");
     assert.equal(deriveBaseUrlFromSettings(null), "");
   });
@@ -126,7 +138,7 @@ describe("deriveBaseUrlFromSettings", () => {
   test("prefers preset ai-agent-node over an earlier cookie-proxy provider", () => {
     assert.equal(deriveBaseUrlFromSettings({
       textProviders: [
-        { preset: "custom", authMode: "cookie-proxy", baseUrl: "http://10.0.0.2:8811/api/model-proxy/v1" },
+        { preset: "custom", authMode: "cookie-proxy", baseUrl: "https://10.0.0.2:8811/api/model-proxy/v1" },
         { preset: "ai-agent-node", authMode: "cookie-proxy", baseUrl: "http://127.0.0.1:8811/api/model-proxy/v1" },
       ],
     }), "http://127.0.0.1:8811");
@@ -160,7 +172,7 @@ describe("saved CRM base URL", () => {
 describe("resolveCrmBaseUrl", () => {
   const settings = {
     textProviders: [
-      { preset: "ai-agent-node", baseUrl: "http://10.0.0.9:8811/api/model-proxy/v1" },
+      { preset: "ai-agent-node", baseUrl: "https://10.0.0.9:8811/api/model-proxy/v1" },
     ],
   };
 
@@ -231,13 +243,13 @@ describe("resolveCrmBaseUrl", () => {
       savedBaseUrl: "",
       settings,
     });
-    assert.deepEqual(disabledFlowRelease, { baseUrl: "http://10.0.0.9:8811", source: "provider", locked: false });
+    assert.deepEqual(disabledFlowRelease, { baseUrl: "https://10.0.0.9:8811", source: "provider", locked: false });
 
     const saved = await resolveCrmBaseUrl({ savedBaseUrl: "http://127.0.0.1:8811/", settings });
     assert.deepEqual(saved, { baseUrl: "http://127.0.0.1:8811", source: "saved", locked: false });
 
     const provider = await resolveCrmBaseUrl({ settings });
-    assert.deepEqual(provider, { baseUrl: "http://10.0.0.9:8811", source: "provider", locked: false });
+    assert.deepEqual(provider, { baseUrl: "https://10.0.0.9:8811", source: "provider", locked: false });
 
     const none = await resolveCrmBaseUrl({});
     assert.deepEqual(none, { baseUrl: "", source: "none", locked: false });
@@ -524,10 +536,10 @@ describe("uploadXhsLeadsToCrm", () => {
     let requested = "";
     const result = await uploadXhsLeadsToCrm({
       report: report([lead("u1", { tier: "high" })]),
-      baseUrl: "http://10.9.9.9:8811",
+      baseUrl: "https://10.9.9.9:8811",
       storage: area,
       settings: {
-        textProviders: [{ preset: "ai-agent-node", baseUrl: "http://10.0.0.3:8811/api/model-proxy/v1" }],
+        textProviders: [{ preset: "ai-agent-node", baseUrl: "https://10.0.0.3:8811/api/model-proxy/v1" }],
       },
       flowReleaseStatus: {
         lockedByPackagedDefaults: true,
@@ -2530,5 +2542,64 @@ describe("Bot CRM imports", () => {
     assert.deepEqual(calls, [
       ["https://other.example/api/identity", undefined], ["https://other.example" + CRM_IMPORT_PATH, undefined],
     ]);
+  });
+
+  test("classifies HTTP 404 on CRM upload as crm_disabled without leaking raw response bodies", async () => {
+    const html404 = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://prod.example/aipaas-cgw/ai-agent-node",
+      requestPermission: () => true,
+      fetchImpl: async () => new Response("<!doctype html><pre>Cannot POST /api/crm/leads/import</pre>", {
+        status: 404,
+        headers: { "Content-Type": "text/html" },
+      }),
+    });
+    assert.equal(html404.ok, false);
+    assert.equal(html404.code, "crm_disabled");
+    assert.equal(html404.status, 404);
+    assert.equal(html404.message, "当前环境未启用 CRM 服务。");
+    assert.equal(html404.crmUrl, "https://prod.example/aipaas-cgw/ai-agent-node/ai-agent-web/crm");
+
+    const json404 = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://prod.example/aipaas-cgw/ai-agent-node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse(
+        { ok: false, error: "Not Found", message: "raw internal route disabled" },
+        404,
+        { "X-Request-Id": "req-crm-404" },
+      ),
+    });
+    assert.equal(json404.ok, false);
+    assert.equal(json404.code, "crm_disabled");
+    assert.equal(json404.status, 404);
+    assert.equal(json404.requestId, "req-crm-404");
+    assert.equal(json404.message, "当前环境未启用 CRM 服务。（请求号 req-crm-404）");
+    assert.doesNotMatch(json404.message, /Not Found|raw internal/);
+
+    // HTTP 404 with gateway -702 envelope still takes precedence as auth_required.
+    const auth404 = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "https://prod.example/aipaas-cgw/ai-agent-node",
+      requestPermission: () => true,
+      fetchImpl: async () => jsonResponse({ code: -702, message: "session expired" }, 404),
+    });
+    assert.equal(auth404.ok, false);
+    assert.equal(auth404.code, "auth_required");
+    assert.equal(auth404.status, 404);
+
+    // Cleartext non-loopback http:// baseUrl is rejected before permission or fetch.
+    let permissionCalled = false;
+    let fetchCalled = false;
+    const cleartext = await uploadXhsLeadsToCrm({
+      report: report([lead("u1", { tier: "high" })]),
+      baseUrl: "http://10.0.0.8:8811",
+      requestPermission: () => { permissionCalled = true; return true; },
+      fetchImpl: async () => { fetchCalled = true; return jsonResponse({}); },
+    });
+    assert.equal(cleartext.ok, false);
+    assert.equal(cleartext.code, "missing_base_url");
+    assert.equal(permissionCalled, false);
+    assert.equal(fetchCalled, false);
   });
 });

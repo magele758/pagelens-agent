@@ -7,6 +7,7 @@ import {
   FLOW_RELEASE_STORAGE_KEYS,
   gatewayOriginPattern,
   industryHeaders,
+  normalizeBaseUrl,
   normalizeFlowReleaseConfig,
   normalizeRevokedState,
   parseSemver,
@@ -19,7 +20,7 @@ import {
   normalizeDeviceName,
 } from "./task-contract.js";
 
-export { gatewayOriginPattern, withFlowReleaseDeviceLock };
+export { gatewayOriginPattern, normalizeBaseUrl, withFlowReleaseDeviceLock };
 export const XHS_PILOT_FLOW_ID = "xhs-lead-discovery";
 export const FLOW_RELEASE_DEVICE_ID_KEY = FLOW_RELEASE_STORAGE_KEYS.deviceId;
 export const FLOW_RELEASE_DEVICE_NAME_KEY = FLOW_TASK_STORAGE_KEYS.deviceName;
@@ -29,6 +30,7 @@ const CONFIG_CHANGED = "远程工作流配置已变更，请重新打开跨境�
 const INVALID_URL = "请输入有效的公司网关地址（https://...）。";
 const PERMISSION_DENIED = "未授予访问该网关的 Chrome 权限，无法同步远程工作流。";
 const PERMISSION_REQUIRED = "尚未授权访问公司网关，请点击「授权并连接」完成 Chrome 域权限授权。";
+const CROSS_SITE_FORBIDDEN = "未授予访问该网关的 Chrome 域权限，请求被跨站保护拒绝，请先点击「授权并连接」。";
 const AUTH_CONNECT = "未登录公司网关，请先点击「打开管理台 / 登录」登录后再点连接。";
 const LOCKED = "当前企业发行包已锁定网关配置。";
 const NO_SIGNING_KEYS = "未能从公司网关获取可用的签名公钥，请确认网关已配置活跃公钥后再连接。";
@@ -105,6 +107,9 @@ export function mergeFlowReleaseSettings({
       ? savedObj.deviceName
       : (typeof storedDeviceName === "string" ? storedDeviceName : ""),
   );
+  const packagedBase = normalizeBaseUrl(packagedObj.baseUrl);
+  const savedBase = normalizeBaseUrl(savedObj.baseUrl);
+  const unlockedBaseChanged = Boolean(!locked && packagedBase && savedBase && savedBase !== packagedBase);
   const merged = locked
     ? {
         ...packagedObj,
@@ -119,10 +124,12 @@ export function mergeFlowReleaseSettings({
         ...packagedObj,
         ...savedObj,
         deviceName,
-        trustedPublicKeys: {
-          ...rawObject(packagedObj.trustedPublicKeys),
-          ...rawObject(savedObj.trustedPublicKeys),
-        },
+        trustedPublicKeys: unlockedBaseChanged
+          ? { ...rawObject(savedObj.trustedPublicKeys) }
+          : {
+              ...rawObject(packagedObj.trustedPublicKeys),
+              ...rawObject(savedObj.trustedPublicKeys),
+            },
         allowUnverifiedDev: false,
       };
   delete merged.revokedState;
@@ -231,6 +238,58 @@ export async function persistDeviceRevocation({
   });
 }
 
+export async function rotateDeviceIdForDirect({ storage, expectedDeviceId = "" } = {}) {
+  const store = storage || chromeLocalStorageAdapter();
+  return withFlowReleaseDeviceLock(async () => {
+    const [saved, storedId, rawRevocation] = await Promise.all([
+      store.get(FLOW_RELEASE_STORAGE_KEYS.config),
+      store.get(FLOW_RELEASE_STORAGE_KEYS.deviceId),
+      store.get(FLOW_RELEASE_STORAGE_KEYS.revokedState),
+    ]);
+    if (normalizeRevokedState(rawRevocation)) {
+      return { ok: false, rotated: false, code: "device_revoked", deviceId: "" };
+    }
+    const savedConfig = rawObject(saved);
+    const previousDeviceId = String(savedConfig.deviceId || storedId || "").trim();
+    const expected = String(expectedDeviceId || "").trim();
+    if (expected && previousDeviceId && previousDeviceId !== expected) {
+      return {
+        ok: true,
+        rotated: false,
+        deviceId: previousDeviceId,
+        previousDeviceId,
+        deviceGeneration: normalizeDeviceGeneration(savedConfig.deviceGeneration),
+      };
+    }
+    let nextId = createDeviceId();
+    if (nextId === previousDeviceId) nextId = randomDeviceId();
+    if (nextId === previousDeviceId) {
+      return { ok: false, rotated: false, code: "device_id_conflict", deviceId: previousDeviceId };
+    }
+    const nextGeneration = normalizeDeviceGeneration(savedConfig.deviceGeneration) + 1;
+    await store.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      ...savedConfig,
+      deviceId: nextId,
+      deviceGeneration: nextGeneration,
+    });
+    await store.set(FLOW_RELEASE_DEVICE_ID_KEY, nextId);
+    await store.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, nextId);
+    if (previousDeviceId) {
+      await clearDeviceScopedCache(previousDeviceId, store);
+    } else {
+      await store.remove(FLOW_RELEASE_STORAGE_KEYS.cache);
+      await store.remove(FLOW_RELEASE_STORAGE_KEYS.decisions);
+    }
+    return {
+      ok: true,
+      rotated: true,
+      deviceId: nextId,
+      previousDeviceId,
+      deviceGeneration: nextGeneration,
+    };
+  });
+}
+
 function revokedFailure(revokedState) {
   return {
     ok: false,
@@ -245,7 +304,35 @@ function revokedFailure(revokedState) {
 }
 
 function canonicalBase(raw) {
-  return String(raw ?? "").trim().replace(/\/+$/, "");
+  return normalizeBaseUrl(raw);
+}
+
+function isCgwAuthFailureEnvelope(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return false;
+  const candidates = [json, json.data].filter(item => item && typeof item === "object" && !Array.isArray(item));
+  for (const item of candidates) {
+    const rawCode = String(item.code ?? "").trim();
+    if (rawCode === "-702" || rawCode === "-401" || rawCode === "-403") return true;
+    if (/^-\d+$/.test(rawCode)) {
+      const msg = String(item.msg ?? item.message ?? item.error ?? "");
+      if (/unauth|login|token|session|auth|登录|未登录|令牌|认证|失效|过期/i.test(msg)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isGatewayRejectedEnvelope(json) {
+  if (!json || typeof json !== "object" || Array.isArray(json)) return true;
+  if (json.ok === false || json.success === false || Boolean(json.error)) return true;
+  if (/^-\d+$/.test(String(json.code ?? "").trim())) return true;
+  const inner = json.data;
+  if (inner && typeof inner === "object" && !Array.isArray(inner)) {
+    if (inner.ok === false || inner.success === false || Boolean(inner.error)) return true;
+    if (/^-\d+$/.test(String(inner.code ?? "").trim())) return true;
+  }
+  return false;
 }
 
 function sameConnection(left, right) {
@@ -298,12 +385,17 @@ function collectSigningKeys(raw) {
     return target;
   }
   absorbKeyList(target, rejected, raw.keys);
+  absorbKeyList(target, rejected, raw.keySet?.keys);
+  absorbKeyList(target, rejected, raw.key_set?.keys);
   absorbKeyList(target, rejected, raw.data?.keys);
+  absorbKeyList(target, rejected, raw.data?.keySet?.keys);
+  absorbKeyList(target, rejected, raw.data?.key_set?.keys);
   if (Array.isArray(raw.data)) absorbKeyList(target, rejected, raw.data);
   absorbKeyMap(target, rejected, raw.signingKeys);
   absorbKeyMap(target, rejected, raw.trustedPublicKeys);
   absorbKeyMap(target, rejected, raw.data?.signingKeys);
-  const structured = raw.keys != null || raw.signingKeys != null || raw.trustedPublicKeys != null || raw.data != null;
+  const structured = raw.keys != null || raw.keySet != null || raw.key_set != null
+    || raw.signingKeys != null || raw.trustedPublicKeys != null || raw.data != null;
   if (!structured) absorbKeyMap(target, rejected, raw);
   for (const keyId of rejected) delete target[keyId];
   return target;
@@ -358,6 +450,28 @@ export async function createSidepanelFlowRelease() {
   const storage = chromeLocalStorageAdapter(chromeStorage.local);
   let liveEnabled = false;
   let lastIdentity = null;
+  let industryClearSeq = 0;
+
+  async function clearStaleIndustryCode(staleCode) {
+    const clean = String(staleCode || "").trim();
+    if (!clean) return false;
+    const cleared = await withFlowReleaseDeviceLock(async () => {
+      const [packagedRaw, savedRaw] = await Promise.all([
+        defaults,
+        storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+      ]);
+      const saved = rawObject(savedRaw);
+      const packaged = rawObject(packagedRaw);
+      const effective = Object.hasOwn(saved, "industryCode") ? saved.industryCode : packaged.industryCode;
+      if (String(effective ?? "").trim() !== clean) return false;
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...saved, industryCode: "" });
+      lastIdentity = null;
+      industryClearSeq += 1;
+      return true;
+    });
+    if (cleared) notifyFlowTaskConfigChanged();
+    return cleared;
+  }
 
   async function readConfigUnlocked({ createMissing = true } = {}) {
     const [packagedRaw, savedRaw, storedDeviceId, storedDeviceName, storedPolling, storedRevokedState] = await Promise.all([
@@ -409,11 +523,21 @@ export async function createSidepanelFlowRelease() {
 
   async function fetchCurrentIdentity(baseUrl, industryCode, options) {
     lastIdentity = null;
-    const before = await readConfig();
+    let before = await readConfig();
     if (before.revokedState || before.baseUrl !== baseUrl || (before.industryCode || "") !== (industryCode || "")) return null;
-    const identity = await fetchGatewayIdentity(baseUrl, fetchImpl, industryCode, options);
+    const clearSeqBefore = industryClearSeq;
+    const identity = await fetchGatewayIdentity(baseUrl, fetchImpl, industryCode, {
+      ...options,
+      onClearIndustryCode: (staleCode) => clearStaleIndustryCode(staleCode),
+    });
     const after = await readConfig();
-    if (after.revokedState || !sameConnection(after, before)) return null;
+    if (after.revokedState) return null;
+    if (industryClearSeq !== clearSeqBefore && before.industryCode && !after.industryCode
+      && after.deviceId === before.deviceId && after.baseUrl === before.baseUrl
+      && after.deviceGeneration === before.deviceGeneration) {
+      before = after;
+    }
+    if (!sameConnection(after, before)) return null;
     lastIdentity = { deviceId: after.deviceId, value: identity };
     return identity;
   }
@@ -486,7 +610,7 @@ export async function createSidepanelFlowRelease() {
     });
   }
 
-  async function fetchActiveSigningKeys(cleanBase) {
+  async function fetchActiveSigningKeys(cleanBase, { allowEmpty = false } = {}) {
     let response;
     try {
       const init = {
@@ -502,9 +626,6 @@ export async function createSidepanelFlowRelease() {
     } catch (error) {
       return { ok: false, code: "network", message: error?.message || "无法连接公司网关。" };
     }
-    if (response.status === 401 || response.status === 403) {
-      return { ok: false, code: "auth_required", message: AUTH_CONNECT };
-    }
     let json = null;
     const text = await response.text().catch(() => "");
     if (text) {
@@ -514,8 +635,20 @@ export async function createSidepanelFlowRelease() {
         json = null;
       }
     }
+    if (response.status === 403 && [json, json?.data].some(item => String(item?.code ?? "").trim() === "cross_site_forbidden")) {
+      return { ok: false, code: "cross_site_forbidden", message: CROSS_SITE_FORBIDDEN };
+    }
+    if (response.status === 401 || response.status === 403 || isCgwAuthFailureEnvelope(json)) {
+      return { ok: false, code: "auth_required", message: AUTH_CONNECT };
+    }
     const keys = collectSigningKeys(json);
-    if (!response.ok || !Object.keys(keys).length) {
+    if (!response.ok) {
+      return { ok: false, code: "no_signing_keys", message: NO_SIGNING_KEYS };
+    }
+    if (!Object.keys(keys).length) {
+      if (allowEmpty && !isGatewayRejectedEnvelope(json)) {
+        return { ok: true, keys: {} };
+      }
       return { ok: false, code: "no_signing_keys", message: NO_SIGNING_KEYS };
     }
     return { ok: true, keys };
@@ -534,6 +667,7 @@ export async function createSidepanelFlowRelease() {
     getIdentity: fetchCurrentIdentity,
     getShellVersion: () => runtime.getManifest().version,
     fetchImpl,
+    onClearIndustryCode: ({ industryCode }) => clearStaleIndustryCode(industryCode),
     async onDeviceRevoked({ deviceId, reason, requestGeneration, reportedDeviceId }) {
       const revokedState = await markDeviceRevoked({ deviceId, reason, requestGeneration });
       if (!revokedState) return false;
@@ -578,7 +712,12 @@ export async function createSidepanelFlowRelease() {
     };
     if (deviceId && baseUrl) {
       try {
-        const deletionClient = createFlowReleaseClient({ getConfig: current, fetchImpl });
+        const deletionClient = createFlowReleaseClient({
+          storage,
+          getConfig: current,
+          fetchImpl,
+          onClearIndustryCode: ({ industryCode }) => clearStaleIndustryCode(industryCode),
+        });
         serverRemoval = await deletionClient.deleteDevice({ deviceId, signal });
       } catch (error) {
         serverRemoval = { ...serverRemoval, message: error?.message || serverRemoval.message };
@@ -624,10 +763,14 @@ export async function createSidepanelFlowRelease() {
 
   async function reconnectDevice({ baseUrl, userGesture = true } = {}) {
     const current = await readConfig({ createMissing: false });
-    const requested = canonicalBase(baseUrl);
+    const rawRequested = baseUrl != null ? String(baseUrl).trim() : "";
     const locked = current.lockedByPackagedDefaults;
+    if (!locked && rawRequested && !canonicalBase(rawRequested)) {
+      return { ok: false, code: "invalid_url", message: INVALID_URL };
+    }
+    const requested = rawRequested ? canonicalBase(rawRequested) : "";
     const target = locked ? current.baseUrl : requested || current.baseUrl;
-    if (!locked && target) {
+    if (target) {
       if (!gatewayOriginPattern(target)) return { ok: false, code: "invalid_url", message: INVALID_URL };
       if (userGesture) {
         const permission = await requestGatewayHostPermission(target);
@@ -699,6 +842,14 @@ export async function createSidepanelFlowRelease() {
     markDeviceRevoked,
     removeDevice,
     reconnectDevice,
+    async rotateDeviceIdForDirect(options = {}) {
+      const result = await rotateDeviceIdForDirect({ storage, ...options });
+      if (result.ok && result.rotated) {
+        lastIdentity = null;
+        notifyFlowTaskConfigChanged();
+      }
+      return { ...result, status: await statusOf() };
+    },
     async listIndustries() {
       const config = normalizeFlowReleaseConfig(await readConfig());
       if (!config.enabled || !config.baseUrl || !(await hostPermissionGranted(config.baseUrl))) {
@@ -713,7 +864,13 @@ export async function createSidepanelFlowRelease() {
       const rows = body?.editions ?? body?.data?.editions;
       if (!Array.isArray(rows)) throw new Error("请检查 Tengo 登录状态后重试。");
       return rows.filter(row => row?.enabled !== false && /^0-[0-9]{1,8}$/.test(row?.value))
-        .map(row => ({ code: row.value.slice(2), label: String(row.label || row.value).slice(0, 80) }));
+        .map(row => ({
+          code: row.value.slice(2),
+          label: String(row.label || row.value).slice(0, 80),
+          ...(row.active === true ? { active: true } : {}),
+          ...(row.default === true || row.isDefault === true ? { isDefault: true } : {}),
+          ...(row.builtin === true ? { builtin: true } : {}),
+        }));
     },
     async reportFlowEvent(event, info) {
       try {
@@ -736,28 +893,77 @@ export async function createSidepanelFlowRelease() {
     },
     async connectGateway(options = {}) {
       const source = rawObject(options);
-      const current = normalizeFlowReleaseConfig(await readConfig());
-      const requested = Object.hasOwn(source, "baseUrl") ? canonicalBase(source.baseUrl) : "";
-      const target = requested || current.baseUrl;
-      if (await isLockedByPackagedDefaults() && requested && requested !== current.baseUrl) {
+      const merged = await readConfig({ createMissing: false });
+      const current = normalizeFlowReleaseConfig(merged);
+      const locked = await isLockedByPackagedDefaults();
+      const rawRequested = Object.hasOwn(source, "baseUrl") ? String(source.baseUrl ?? "").trim() : "";
+      const requested = rawRequested ? canonicalBase(rawRequested) : "";
+      if (locked && rawRequested && requested !== current.baseUrl) {
         return { ok: false, code: "locked", message: LOCKED };
       }
+      if (rawRequested && !requested) return { ok: false, code: "invalid_url", message: INVALID_URL };
+      const target = requested || current.baseUrl;
       if (!gatewayOriginPattern(target)) return { ok: false, code: "invalid_url", message: INVALID_URL };
       const permission = await requestGatewayHostPermission(target);
       if (!permission.ok) return { ok: false, code: "permission_denied", message: PERMISSION_DENIED };
+      const hasEmbeddedKeys = locked && Object.keys(current.trustedPublicKeys).length > 0;
       const provided = collectSigningKeys(source.signingKeys);
       let keys = Object.keys(provided).length ? provided : null;
       if (!keys) {
-        if (source.fetchKeys === false) return { ok: false, code: "no_signing_keys", message: NO_SIGNING_KEYS };
-        const fetched = await fetchActiveSigningKeys(target);
-        if (!fetched.ok) return fetched;
-        keys = fetched.keys;
+        if (source.fetchKeys === false) {
+          if (hasEmbeddedKeys) keys = {};
+          else return { ok: false, code: "no_signing_keys", message: NO_SIGNING_KEYS };
+        } else {
+          const fetched = await fetchActiveSigningKeys(target, { allowEmpty: hasEmbeddedKeys });
+          if (!fetched.ok) return fetched;
+          keys = fetched.keys;
+        }
       }
-      const trustedPublicKeys = plainKeys({ ...current.trustedPublicKeys, ...keys });
+      const baseChanged = !locked && target !== current.baseUrl;
+      const trustedPublicKeys = baseChanged
+        ? plainKeys(keys)
+        : plainKeys({ ...current.trustedPublicKeys, ...keys });
       if (!Object.keys(trustedPublicKeys).length) {
         return { ok: false, code: "no_signing_keys", message: NO_SIGNING_KEYS };
       }
-      if (await isLockedByPackagedDefaults()) {
+      if (merged.revokedState) {
+        const nextDeviceId = await withFlowReleaseDeviceLock(async () => {
+          const latest = await readConfigUnlocked({ createMissing: false });
+          const relayStatus = await storage.get(RELAY_STATUS_STORAGE_KEY);
+          const relayRevoked = relayStatus?.state === "revoked" || relayStatus?.revoked === true;
+          const previousIds = [latest.deviceId, latest.revokedState?.revokedDeviceId, relayRevoked && relayStatus.deviceId];
+          let nextId = createDeviceId();
+          if (previousIds.includes(nextId)) nextId = randomDeviceId();
+          if (previousIds.includes(nextId)) return "";
+          const saved = rawObject(await storage.get(FLOW_RELEASE_STORAGE_KEYS.config));
+          const nextConfig = locked
+            ? { ...saved, deviceId: nextId, deviceGeneration: latest.deviceGeneration + 1 }
+            : {
+                ...saved,
+                enabled: true,
+                baseUrl: target,
+                trustedPublicKeys,
+                ...(target !== latest.baseUrl ? { industryCode: "" } : {}),
+                deviceId: nextId,
+                deviceGeneration: latest.deviceGeneration + 1,
+              };
+          await chromeStorage.local.set({
+            [FLOW_RELEASE_STORAGE_KEYS.config]: nextConfig,
+            [FLOW_RELEASE_DEVICE_ID_KEY]: nextId,
+            [FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId]: nextId,
+            ...(relayRevoked ? { [RELAY_STATUS_STORAGE_KEY]: null } : {}),
+          });
+          await storage.remove(FLOW_RELEASE_STORAGE_KEYS.revokedState);
+          lastIdentity = null;
+          return nextId;
+        });
+        if (!nextDeviceId) return { ok: false, code: "device_id_conflict", message: "无法生成新设备标识，请重试。" };
+        liveEnabled = true;
+        await notifyDeviceChange(FLOW_RELEASE_MESSAGES.RECONNECT_DEVICE, { deviceId: nextDeviceId }, "pl.relay.reconnect");
+        notifyFlowTaskConfigChanged();
+        return { ok: true, deviceId: nextDeviceId, status: await statusOf() };
+      }
+      if (locked) {
         liveEnabled = true;
         notifyFlowTaskConfigChanged();
         return { ok: true, status: await statusOf() };
@@ -816,6 +1022,7 @@ export async function createSidepanelFlowRelease() {
           return { mode: "remote", ok: false, flows: [], code: "permission_required", message: PERMISSION_REQUIRED };
         }
       }
+      const clearSeqBefore = industryClearSeq;
       const result = await client.fetchCatalog(options);
       if (result.mode === "local") {
         if (await isLockedByPackagedDefaults()) return { mode: "remote", flows: [], message: CONFIG_CHANGED };
@@ -834,11 +1041,36 @@ export async function createSidepanelFlowRelease() {
             message: result.message || result.reason || "",
           };
         }
+        if (result.code === "cross_site_forbidden") {
+          return {
+            ...result,
+            mode: "remote",
+            ok: false,
+            flows: [],
+            code: "cross_site_forbidden",
+            message: result.message || result.reason || CROSS_SITE_FORBIDDEN,
+          };
+        }
         return { ...result, flows: [], message: CATALOG_UNAVAILABLE };
       }
+      if (industryClearSeq !== clearSeqBefore && merged.industryCode) {
+        const refreshed = await readConfig();
+        if (refreshed.revokedState) return { ...revokedFailure(refreshed.revokedState), mode: "remote", flows: [] };
+        if (!refreshed.industryCode && refreshed.deviceId === merged.deviceId
+          && refreshed.baseUrl === merged.baseUrl && refreshed.deviceGeneration === merged.deviceGeneration) {
+          merged = refreshed;
+          config = normalizeFlowReleaseConfig(refreshed);
+        }
+      }
+      const clearSeqBeforeIdentity = industryClearSeq;
       const identity = await fetchCurrentIdentity(config.baseUrl, config.industryCode, options).catch(() => null);
       const current = await readConfig();
       if (current.revokedState) return { ...revokedFailure(current.revokedState), mode: "remote", flows: [] };
+      if (industryClearSeq !== clearSeqBeforeIdentity && merged.industryCode && !current.industryCode
+        && current.deviceId === merged.deviceId && current.baseUrl === merged.baseUrl
+        && current.deviceGeneration === merged.deviceGeneration) {
+        merged = current;
+      }
       if (!sameConnection(current, merged)) {
         return { mode: "remote", ok: false, flows: [], message: CONFIG_CHANGED };
       }

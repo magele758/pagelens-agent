@@ -1417,3 +1417,33 @@ test("quick connect disables an online local relay and switches to direct pollin
   assert.equal(messages.some(message => message?.type === "pl.flowTasks.pollNow"), true);
   assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /正在等待轮询确认登录状态/);
 });
+
+test("quick connect opens the ops login page when CGW returns HTTP 200 code -702 on /flows/keys", async t => {
+  const opened = [];
+  const { byId, ready } = mount(t, {
+    permissions: grantHostPermissionOnRequest,
+    request(route) {
+      if (route === "keys") {
+        return Response.json({ success: false, code: -702, msg: "token expired" }, { status: 200 });
+      }
+      if (route === "catalog") return managedCatalogResponse();
+      return Response.json({ ok: true });
+    },
+  });
+  await until(ready, "cgw -702 quick connect boot");
+  byId("btn-settings").click();
+  const block = byId("block-flow-release");
+  const view = block.ownerDocument.defaultView;
+  await until(() => block.querySelector("[data-flow-release=mode]").textContent === "待连接网关", "disconnected start");
+  view.chrome.tabs.create = async (options) => {
+    opened.push(String(options?.url || ""));
+    return { id: 33 };
+  };
+  byId("flow-release-base-url").value = GATEWAY;
+  byId("btn-flow-release-quick-connect").click();
+  await until(() => block.querySelector("[data-flow-release=quick-status]").textContent.includes("尚未登录公司工作台"), "cgw -702 login guidance");
+  assert.equal(byId("flow-release-ops-link").hidden, false);
+  assert.equal(byId("flow-release-ops-link").getAttribute("href"), `${GATEWAY}/ai-agent-web/ops`);
+  assert.deepEqual(opened, [`${GATEWAY}/ai-agent-web/ops`]);
+  assert.doesNotMatch(block.querySelector("[data-flow-release=quick-status]").textContent, /签名公钥/);
+});
