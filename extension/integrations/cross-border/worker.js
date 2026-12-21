@@ -257,6 +257,10 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
           validateTemuSession: shop => temuLogin.validateBotSession(config, shop),
         }),
         ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
+          ...(task.action === 'temu_inventory' && {
+            readCatalogPage: (fields, { signal }) =>
+              post(config, 'inventory-snapshot', { ...fields, phase: 'catalog', ...leaseBody }, { signal, timeout: 95000 }),
+          }),
           uploadInventory: (fields, { signal = controller.signal } = {}) =>
             post(config, 'inventory-snapshot', { ...fields, ...leaseBody }, { signal }),
           ...(temuLogin?.operationRegion && { resolveInventoryRegion: name => temuLogin.operationRegion(config, name) }),
