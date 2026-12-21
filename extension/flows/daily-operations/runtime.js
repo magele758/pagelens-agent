@@ -135,8 +135,19 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
     let sectionReselections = 0;
     let polished = false;
     let missingSectionSince;
+    let verifyingSince;
     while (Date.now() < deadline) {
       last = await invoke(action, section, filters);
+      // Seller headers can briefly show a placeholder during initial hydration.
+      // The page guard checks the exact account before every section action.
+      if (!pageReady && config.mode === "analytics" && action === "section" &&
+          filters?.expectedAccount && last?.code === "account-changed") {
+        verifyingSince ??= Date.now();
+        if (Date.now() - verifyingSince < 4000) {
+          await pause(320);
+          continue;
+        }
+      }
       if (id === "orders" && last?.code === "login-required" && onLogin) {
         if (!waitingForLogin) {
           waitingForLogin = true;

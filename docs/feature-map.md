@@ -101,7 +101,7 @@
 从「工作流 → 每日运营数据」或方果、Temu 对应页面的快捷入口打开。按平台、模块和页签选择关注项，首次默认全选。手动及北京时间定时采集均跳过未选项。对话内显示采集进度、摘要、最近七天趋势及前往源页和重试入口。仅完整快照参与历史比较，发送给模型的数据为各项汇总数值和采集状态。识别不到弹窗关闭图标时暂停对应来源。
 
 - [来源与页面识别](../extension/flows/daily-operations/catalog.js)
-- [指定店铺运营采集](../extension/integrations/cross-border/collect.js)在工作台和中继均返回分析指标值及实际统计周期。[测试](../extension/integrations/cross-border/collect.test.js)
+- [指定店铺运营采集](../extension/integrations/cross-border/collect.js)首次打开分析页时等待店名加载，逐次核对目标店铺后返回指标值及实际统计周期。[测试](../extension/integrations/cross-border/collect.test.js)
 - [按页采集及快照](../extension/flows/daily-operations/runtime.js)
 - [侧栏动态组件](../extension/skill-components/daily-operations/panel.js)
 - [报告数据与模型摘要](../extension/flows/daily-operations/report.js)

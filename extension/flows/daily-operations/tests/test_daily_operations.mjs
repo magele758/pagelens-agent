@@ -622,3 +622,37 @@ test("the report uses aggregate facts and its cards link to and retry the select
     assert.deepEqual(action, [["chat", "待回复消息"], { funds: ["限制记录"] }]);
   } finally { globalThis.document = previousDocument; }
 });
+
+test("waits for the initial analytics shop header and refuses changes after selection", async () => {
+  const previous = globalThis.chrome;
+  const tab = { id: 42, windowId: 7, url: dailySources.traffic.url };
+  let initial = true, changed = false;
+  const calls = [];
+  try {
+    globalThis.chrome = {
+      permissions: { contains: async () => true },
+      tabs: { query: async () => [tab], create: async () => tab, get: async () => tab, remove: async () => {} },
+      scripting: { executeScript: async ({ args: [args] }) => {
+        assert.equal(args.expectedAccount, "Test shop");
+        calls.push(args.action);
+        const result = initial || (changed && args.action === "read")
+          ? { ok: false, code: "account-changed", error: "shop mismatch" }
+          : { ok: true, account: "Test shop", records: [{ id: "商品曝光量", fields: { 数值: "123" } }],
+              total: 1, meta: { type: "metrics", date: "2026-11-21 ~ 2026-12-20" } };
+        initial = false;
+        return [{ frameId: 0, documentId: "doc", result }];
+      } },
+    };
+    const read = () => readRequestedDailySections("traffic", ["近30日"], {
+      expectedAccount: "Test shop", includeMetricValues: true, signal: new AbortController().signal,
+    });
+    const [ok] = await read();
+    assert.equal(ok.points[0].value, "123");
+    assert.deepEqual(calls.splice(0), ["section", "section", "read"]);
+    changed = true;
+    const [blocked] = await read();
+    assert.equal(blocked.code, "account-changed");
+    assert.equal(blocked.points, undefined);
+    assert.deepEqual(calls, ["section", "read"]);
+  } finally { globalThis.chrome = previous; }
+});
