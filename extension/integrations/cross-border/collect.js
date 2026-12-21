@@ -80,7 +80,11 @@ export async function executeCollect(params, {
     try {
       if (item.url) metrics.push({ metric: item.metric, ...await shopee(item.url, signal, api) });
       else metrics.push(...await daily(item.source, item.sections, {
-        startDay: params.startDay, endDay: params.endDay, expectedAccount: params.shopName, signal, includeMetricValues, ...(api && { api }),
+        startDay: params.startDay, endDay: params.endDay, expectedAccount: params.shopName, signal,
+        // Return the verified period and aggregate cards on the workbench path as well as the relay.
+        includeMetricValues: includeMetricValues || (params.platform === 'temu' && Boolean(params.shopName?.trim()) &&
+          dailySources[item.source].mode === 'analytics'),
+        ...(api && { api }),
       }));
     } catch (error) {
       signal.throwIfAborted();
