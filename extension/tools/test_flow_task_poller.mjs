@@ -36,6 +36,7 @@ import {
   RELAY_STATUS_STORAGE_KEY,
   rotateProfileMarker,
 } from "../lib/relay/identity.js";
+import { createCrossBorderRelay } from "../integrations/cross-border/relay.js";
 import { createBridgeExecutor } from "../lib/relay/bridge-executor.js";
 import { inject, injectFrames } from "../lib/chrome.js";
 
@@ -136,6 +137,7 @@ async function createHarness(overrides = {}) {
     },
     executors: overrides.executors,
     bridgeExecutor: overrides.bridgeExecutor,
+    crossBorder: overrides.crossBorder,
   });
   return {
     local,
@@ -4627,4 +4629,44 @@ test("auto-reconnect: wakeIfDegraded wakes degraded direct polling and strictly 
     assert.ok(!manifest.permissions.includes("tabs"), "no new tabs permission");
     assert.ok(manifest.permissions.includes("webNavigation"), "webNavigation was already granted");
   });
+});
+
+test("direct seller tasks advertise, check the poll owner and report through the same gateway", async () => {
+  const owner = { tenantId: "tenant", userId: "operator", identify: "1", edition: "0" };
+  for (const scenario of ["read", "noScope", "wrongUser", "denied", "changedDuringApproval", "changedAfterRead"]) {
+    let live = owner;
+    const actions = [];
+    const write = ["denied", "changedDuringApproval"].includes(scenario);
+    const task = { taskId: "seller-1", leaseToken: "lease", capabilityKind: "cross_border",
+      flowId: write ? "temu_list" : "temu_shop_probe", params: { approved: true, gatewayScope: owner } };
+    const h = await createHarness({
+      crossBorder: createCrossBorderRelay({
+        confirm() {
+          live = { ...owner, edition: "2" };
+          if (scenario === "denied") live = owner;
+          return { approved: scenario !== "denied" };
+        },
+        temu(input, context) {
+          actions.push(input.action);
+          assert.equal(context.workerBase, GATEWAY);
+          if (scenario === "changedAfterRead") live = { ...owner, identify: "0" };
+          return { status: "completed", data: { shopName: "Store" } };
+        },
+      }),
+      onFetch({ url }) {
+        if (url.endsWith("/tasks/poll")) return jsonResponse({ task, gatewayScope: scenario === "noScope" ? null : owner });
+        if (url.endsWith("/api/identity")) return jsonResponse(scenario === "wrongUser" ? { ...live, userId: "other" } : live);
+        return jsonResponse({ ok: true });
+      },
+    });
+    await seed(h);
+    await h.poller.pollNow();
+    assert.ok(h.polls()[0].body.capabilities.some(c => c.kind === "cross_border" && c.id === task.flowId));
+    assert.deepEqual(actions, ["read", "changedAfterRead"].includes(scenario) ? ["temu_shop_probe"] : [], scenario);
+    const [report] = h.reports();
+    assert.equal(report.body.status, scenario === "read" ? "succeeded" : "failed", scenario);
+    if (scenario === "read") assert.equal(report.body.result.data.shopName, "Store");
+    else assert.ok(!report.body.result);
+    if (scenario === "denied") assert.equal(report.body.errorCode, "approval_required");
+  }
 });

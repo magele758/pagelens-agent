@@ -514,9 +514,9 @@ export function createFlowTaskPoller(deps = {}) {
     return listRegisteredRemoteFlows(localExecutors);
   }
 
-  function listPollerCapabilities(relayed = true) {
+  function listPollerCapabilities() {
     const capabilities = listCapabilities({ executors: localExecutors, includeBridge: true, allowBridgeAct });
-    return relayed && deps.crossBorder ? capabilities.concat(deps.crossBorder.capabilities) : capabilities;
+    return deps.crossBorder ? capabilities.concat(deps.crossBorder.capabilities) : capabilities;
   }
 
   function isRelayAggregating() {
@@ -1240,7 +1240,7 @@ export function createFlowTaskPoller(deps = {}) {
       browserVendor: who.browserVendor,
       browserProfileHint: browserProfileHint(profileMarker ? { profileMarker } : {}),
       supportedFlows: listSupportedFlows(),
-      capabilities: listPollerCapabilities(false),
+      capabilities: listPollerCapabilities(),
       busy,
     };
   }
@@ -1580,19 +1580,35 @@ export function createFlowTaskPoller(deps = {}) {
     try {
 
     if (task.capabilityKind === "cross_border") {
-      const identity = formatRelayScopeIdentity(opts.relayScope);
+      // The direct poll response pins the authenticated owner. Never derive it
+      // from user-supplied task params or an earlier cached login.
+      const identity = formatRelayScopeIdentity(reportViaRelay ? opts.relayScope : opts.gatewayScope);
+      const baseUrl = reportViaRelay ? opts.relayBaseUrl : runtimeConfig.baseUrl;
+      if (!deps.crossBorder || !identity || !baseUrl) {
+        return finish({ status: "failed", errorCode: reportViaRelay ? "relay_required" : "identity_unavailable",
+          errorMessage: "无法核验跨境任务身份，请检查工作台登录状态和服务版本。" });
+      }
       const check = async () => {
         operation.signal.throwIfAborted();
-        if (await operationStatus(operation) || !identity ||
-            formatRelayScopeIdentity(opts.getRelayScope?.())?.scope !== identity.scope)
-          throw Error("中继连接或登录身份已变化，请重新发起任务。");
+        let current;
+        if (reportViaRelay) {
+          current = formatRelayScopeIdentity(opts.getRelayScope?.());
+        } else {
+          const config = await loadConfig();
+          if (!config.enabled || !config.taskPollingEnabled || isRelayAggregating() ||
+              config.baseUrl !== baseUrl || config.deviceId !== runtimeConfig.deviceId ||
+              config.industryCode !== runtimeConfig.industryCode || config.accountSlot !== runtimeConfig.accountSlot)
+            throw Error("浏览器连接已变化，请重新发起任务。");
+          current = await fetchGatewayIdentity(baseUrl, fetchImpl, config.industryCode, { signal: operation.signal });
+        }
+        if (await operationStatus(operation) || !current ||
+            ["tenantId", "userId", "identify", "edition"].some(key => current[key] !== identity[key]))
+          throw Error("浏览器登录身份已变化，请重新发起任务。");
+        operation.signal.throwIfAborted();
       };
-      if (!reportViaRelay || !deps.crossBorder || !identity || !opts.relayBaseUrl)
-        return finish({ status: "failed", errorCode: "relay_required", errorMessage: "跨境任务需要已认证的本机中继。" });
       try {
         const receipt = await deps.crossBorder.execute(task, { signal: operation.signal, scope: identity,
-          baseUrl: opts.relayBaseUrl, check });
-        await check();
+          baseUrl, check });
         return finish(receipt);
       } catch (error) {
         return finish({ status: "failed", errorCode: "cross_border_failed",
@@ -2020,7 +2036,7 @@ export function createFlowTaskPoller(deps = {}) {
     busy = true;
     await armTaskWatchdogAlarm(epoch);
     try {
-      outcome = await executeTask(config, task, { operation, reportViaRelay: false });
+      outcome = await executeTask(config, task, { operation, reportViaRelay: false, gatewayScope: json.gatewayScope });
     } finally {
       if (epoch === generation) busy = false;
     }
