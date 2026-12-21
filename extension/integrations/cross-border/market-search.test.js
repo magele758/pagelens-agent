@@ -174,6 +174,23 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     for (const photo of row.images) assert.deepEqual(files.get(photo.path), Buffer.from(png));
   }
   assert.deepEqual(clicks, ['search', 'search-state', 'sort', 'sort-state', 'snapshot', 'next', 'snapshot', ['closed', 73]]);
+
+  page = 1;
+  clicks.length = 0;
+  files.clear();
+  const limited = await executeMarketSearch({ keyword, outputRoot: '/tmp', maxPages: 2, maxProducts: 1 },
+    { approved: true }, { api, fs, pause: async () => {}, fetcher: async () => new Response(png) });
+  assert.equal(limited.status, 'completed');
+  assert.equal(limited.data.count, 1);
+  assert.equal(limited.data.imageCount, 1);
+  assert.equal(clicks.includes('next'), false);
+  assert.equal(JSON.parse(files.get('catalog.json')).products.length, 1);
+});
+
+test('invalid product limits are rejected before opening a storefront', async () => {
+  for (const maxProducts of [0, -1, 1.5, '2', null, 61]) {
+    await assert.rejects(executeMarketSearch({ keyword, outputRoot: '/tmp', maxProducts }, { approved: true }), /选品数量/u);
+  }
 });
 
 test('blocked storefront permissions or an unapproved task never open a shopping tab', async () => {
@@ -250,16 +267,19 @@ test('an already sorted exact-keyword tab is a read-only fallback', async () => 
       if (tabId !== owned.id) {
         calls.push([operation, tabId]);
         assert.equal(operation, 'snapshot');
-        return [{ result: { sorted: true, products: [{
+        return [{ result: { sorted: true, hasMore: true, products: [{
           id: '601099589300586', title: 'Long hoodie', images: [image],
           url: 'https://www.temu.com/long-hoodie-g-601099589300586.html',
+        }, {
+          id: '601099589300587', title: 'Short hoodie', images: [image],
+          url: 'https://www.temu.com/short-hoodie-g-601099589300587.html',
         }] } }];
       }
       return [{ result: operation === 'search' ? { clicked: true }
         : operation === 'search-state' ? { ready: true } : operation === 'sort' ? { chosen: true } : { sorted: false } }];
     } },
   };
-  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp' }, { approved: true }, {
+  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp', maxProducts: 1, maxPages: 2 }, { approved: true }, {
     api, pause: async () => {},
     fs: async (action, req) => action === 'stat' ? { kind: 'directory' }
       : action === 'ensureDir' ? { ok: true }
