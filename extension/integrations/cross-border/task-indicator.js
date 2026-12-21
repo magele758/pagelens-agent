@@ -1,5 +1,5 @@
 // Executed in Chrome's isolated world. Keep the text out of seller page scans.
-export function paintTaskIndicator(id, label, foreground) {
+export function paintTaskIndicator(id, label, foreground, warning) {
   const key = Symbol.for('pagelens.crossBorder.indicator');
   let state = document[key];
   if (!state) {
@@ -45,6 +45,16 @@ export function paintTaskIndicator(id, label, foreground) {
         display:flex; align-items:center; gap:12px; width:max-content; max-width:94%;
         border:1px solid #a8ccff88; border-radius:28px; background:#112045ed; color:white;
         padding:12px 16px; box-shadow:0 6px 24px #13255338; font:600 16px/1.5 system-ui,sans-serif }
+      .copy { min-width:0; overflow-wrap:anywhere }
+      .dots { display:inline-flex; gap:3px; margin-left:5px; vertical-align:baseline }
+      .dots i { width:4px; height:4px; border-radius:50%; background:currentColor }
+      @media (prefers-reduced-motion:no-preference) {
+        .dots i:nth-child(2) { animation:second 1.2s step-end infinite }
+        .dots i:nth-child(3) { animation:third 1.2s step-end infinite }
+      }
+      @keyframes second { 0% { opacity:0 } 33.33% { opacity:1 } }
+      @keyframes third { 0% { opacity:0 } 66.67% { opacity:1 } }
+      .notice.warn { border-color:#ffb572; background:#36243bf5 }
       svg { flex:none; width:28px; height:28px }
       small { font:650 15px/1.5 system-ui,sans-serif; color:#b42318; background:#fff1f0; padding:4px 11px; border-radius:18px }
       @media (max-width:610px) {
@@ -63,13 +73,14 @@ export function paintTaskIndicator(id, label, foreground) {
 </linearGradient>
 </defs>
 </svg>
-      <span></span><small></small></div>`;
+      <div class="copy"><span></span><b class="dots" aria-hidden="true"><i></i><i></i><i></i></b></div>
+      <small></small></div>`;
     state = document[key] = { host, entries: new Map(), title: shadow.querySelector('span'), hint: shadow.querySelector('small') };
   }
   clearTimeout(state.entries.get(id)?.timer);
   if (label) {
     const timer = setTimeout(() => paintTaskIndicator(id, null), 65000);
-    state.entries.set(id, { label, foreground, timer });
+    state.entries.set(id, { label, foreground, timer, warning });
   } else state.entries.delete(id);
   if (!state.entries.size) {
     state.host.remove();
@@ -78,9 +89,12 @@ export function paintTaskIndicator(id, label, foreground) {
   }
   if (!state.host.isConnected) document.documentElement.append(state.host);
   const tasks = [...state.entries.values()];
-  const active = tasks.find(task => task.foreground) || tasks[0];
-  state.title.textContent = '跨境助手正在' + active.label;
-  state.hint.textContent = active.foreground ? '请保持前台，勿关闭或最小化' : '可切换标签页，请勿关闭此页';
+  // A login can share the same tab with an inventory sync. Surface its warning first.
+  const active = tasks.find(task => task.warning) || tasks.find(task => task.foreground) || tasks[0];
+  state.title.closest('.notice').classList.toggle('warn', Boolean(active.warning));
+  state.title.textContent = active.warning?.title || '跨境助手正在' + active.label;
+  state.hint.textContent = active.warning?.hint ||
+    (active.foreground ? '请保持前台，勿关闭或最小化' : '可切换标签页，请勿关闭此页');
 }
 
 // Scope observers to the task's own API. Do not change focus or patch shared Chrome APIs.
@@ -89,10 +103,16 @@ export async function withTaskIndicator(api, label, run, signal) {
   const id = crypto.randomUUID();
   const tracked = new Map();
   let done = false;
+  let warning;
+  function warn(title, hint) {
+    if (done) return;
+    warning = { title, hint };
+    for (const tabId of tracked.keys()) paint(tabId);
+  }
   function paint(tabId, remove = false) {
     try {
       void api.scripting.executeScript({ target: { tabId }, world: 'ISOLATED',
-        func: paintTaskIndicator, args: [id, remove ? null : label, tracked.get(tabId)] }).catch(() => {});
+        func: paintTaskIndicator, args: [id, remove ? null : label, tracked.get(tabId), ...(warning && !remove ? [warning] : [])] }).catch(() => {});
     } catch { /* closed tab or revoked host permission */ }
   }
   function track(tabId, foreground = false) {
@@ -146,6 +166,6 @@ export async function withTaskIndicator(api, label, run, signal) {
     tracked.clear();
   }
   signal?.addEventListener('abort', dispose, { once: true });
-  try { return await run(scoped); }
+  try { return await run(scoped, warn); }
   finally { dispose(); }
 }

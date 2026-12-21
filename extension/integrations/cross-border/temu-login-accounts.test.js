@@ -575,3 +575,74 @@ test('interactive login only returns ownership to the lease for assistant-create
     assert.deepEqual(removed, owned ? [tab.id] : []);
   }
 });
+
+test('automatic login warns once at 20s across tabs and preserves specific verification instructions', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  const api = apiFor();
+  const paints = [];
+  const updates = new Set();
+  api.tabs = {
+    onUpdated: { addListener: cb => updates.add(cb), removeListener: cb => updates.delete(cb) },
+    get: async id => ({ id }),
+  };
+  api.scripting = {
+    async executeScript({ target, func, args }) {
+      if (func?.name === 'paintTaskIndicator') paints.push({ tab: target.tabId, label: args[1], warning: args[3] });
+      return [];
+    },
+  };
+  const steps = [];
+  const manager = createTemuLoginAccounts(api, {
+    recoverFromSource: async (source, value, { api: scoped, reportProgress }) => {
+      await scoped.scripting.executeScript({ target: { tabId: source.id } });
+      await reportProgress({ step: '登录窗口未打开，请点击页面中的「商家中心」继续登录', tabId: source.id });
+      t.mock.timers.tick(18_000);
+      await scoped.scripting.executeScript({ target: { tabId: 456 } });
+      for (const update of updates) update(source.id, { status: 'complete' });
+      t.mock.timers.tick(1_999);
+      assert.ok(paints.every(p => !p.warning));
+      t.mock.timers.tick(1);
+      assert.deepEqual(paints.filter(p => p.warning).map(p => p.tab), [123, 456]);
+      assert.match(paints.at(-1).warning.title, /超过 20 秒/);
+      assert.match(steps.at(-1).step, /超过 20 秒.*商家中心/);
+      await reportProgress({ step: '请在 Temu 官方登录窗口完成验证', tabId: 456 });
+      t.mock.timers.tick(6_000);
+      assert.match(paints.at(-1).warning.hint, /完成验证/);
+      assert.equal(steps.filter(p => p.step.includes('超过 20 秒')).length, 1);
+      return source;
+    },
+    session: async () => ({ name: 'Sample Shop', tab: { id: 123 } }),
+    readSite: async () => '全球',
+  });
+  await manager.managePlatformAccounts('save', credential, config);
+  await manager.recoverForBot(config, { sourceTabId: 123, reportProgress: p => steps.push(p) });
+  assert.deepEqual(paints.slice(-2).map(p => [p.tab, p.label]), [[123, null], [456, null]]);
+  assert.equal(updates.size, 0);
+});
+
+test('a manual login, a quick login and an aborted login do not produce delayed alerts', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const steps = [];
+  const controller = new AbortController();
+  let count = 0;
+  const manager = createTemuLoginAccounts(apiFor(), {
+    recover: async value => {
+      if (!value) t.mock.timers.tick(21_000);
+      else if (++count === 2) {
+        controller.abort();
+        t.mock.timers.tick(21_000);
+        controller.signal.throwIfAborted();
+      }
+      return { id: 123 };
+    },
+    session: async () => ({ name: 'Sample Shop', tab: { id: 123 } }),
+    readSite: async () => '全球',
+  });
+  const reportProgress = p => steps.push(p);
+  await manager.recoverForBot(config, { reportProgress });
+  await manager.managePlatformAccounts('save', credential, config);
+  await manager.recoverForBot(config, { reportProgress });
+  t.mock.timers.tick(21_000);
+  await assert.rejects(manager.recoverForBot(config, { reportProgress, signal: controller.signal }), { name: 'AbortError' });
+  assert.deepEqual(steps, []);
+});

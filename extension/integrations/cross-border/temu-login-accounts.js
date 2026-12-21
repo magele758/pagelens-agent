@@ -308,15 +308,45 @@ export function createTemuLoginAccounts(api, {
     return readPlatform(api, config.workbenchUrl, entry.selection, signal);
   };
   async function openLogin(value, { signal, reportProgress, sourceTabId, onCreated, region = 'global', regional = false, approvedOfficialLogin, onOfficialApproval, onCredentialLogin } = {}) {
-    return withTaskIndicator(api, '登录 Temu', async loginApi => {
+    return withTaskIndicator(api, '登录 Temu', async (loginApi, warn) => {
       const source = Number.isInteger(sourceTabId) && await api.tabs.get(sourceTabId).catch(() => null);
       if (regional && (!source || source.pendingUrl || !isTemuAuthentication(source.url, region)))
         throw loginError('Temu 区域认证页已切换，已停止登录。');
-      const response = { api: loginApi, ...(regional && { targetPath: '/' }), region: normalizeRegion(region), signal, reportProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
-      if (source) return recoverFromSource(source, value, response);
-      const tab = await recover(value, response);
-      onCreated?.(tab.id);
-      return tab;
+      // One soft deadline per automatic login, shared by the original tab and popup.
+      // Keep the official verification flow and its existing hard deadlines intact.
+      const title = 'Temu 自动登录已超过 20 秒';
+      let slow = false;
+      let latest;
+      const showDelay = () => {
+        const step = latest?.step || '';
+        const hint = step.startsWith('登录窗口未打开') ? '请点击「商家中心」继续登录'
+          : step.startsWith('请在') ? step : '请检查登录弹窗或验证码，勿关闭此页';
+        warn?.(title, hint);
+        // Preserve the action prefix used by the account card to open the login window.
+        return step.startsWith('请在') ? hint + '（' + title + '）' : title + '，' + hint;
+      };
+      const onProgress = progress => {
+        latest = progress;
+        if (slow) showDelay();
+        return reportProgress?.(progress);
+      };
+      const timer = value == null ? undefined : setTimeout(async () => {
+        if (signal?.aborted) return;
+        slow = true;
+        const step = showDelay();
+        try { await reportProgress?.({ step, tabId: latest?.tabId ?? sourceTabId }); }
+        catch { /* Progress delivery must not interrupt login. */ }
+      }, 20_000);
+      try {
+        const response = { api: loginApi, ...(regional && { targetPath: '/' }), region: normalizeRegion(region),
+          signal, reportProgress: onProgress, approvedOfficialLogin, onOfficialApproval, onCredentialLogin };
+        if (source) return await recoverFromSource(source, value, response);
+        const tab = await recover(value, response);
+        onCreated?.(tab.id);
+        return tab;
+      } finally {
+        clearTimeout(timer);
+      }
     }, signal);
   }
   async function readShopMembership(seller, signal, reportSignOut = false) {
