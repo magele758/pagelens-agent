@@ -3831,3 +3831,15 @@ test("destroy removes the visibilitychange listener", async (t) => {
   await flushMicrotasks(20);
   assert.equal(wakeMessages(ctx).length, 0);
 });
+
+test("test gateway recovery guidance clears on reconnection", async t => {
+  const ctx = mountPanel(t);
+  await flushMicrotasks(20);
+  const hint = ctx.q("[data-flow-release=gateway-recovery]");
+  const status = snap => ctx.emitStorageChange({ "pagelens.relay.status.v1": { newValue: snap } });
+  status(healthyTaskRelay({ mode: "waiting", gatewayRecovery: "certificate" }));
+  assert.match(hint.textContent, /网关证书/);
+  assert.equal(hint.hidden, false);
+  status(healthyTaskRelay());
+  assert.equal(hint.hidden, true);
+});

@@ -48,6 +48,7 @@ import {
   listBridgeCapabilities,
 } from "./bridge-executor.js";
 import { FLOW_TASK_ROUTES } from "../flow-release/task-contract.js";
+import { createGatewayRecovery, TEST_GATEWAY } from "./gateway-recovery.js";
 import { fetchGatewayIdentity } from "../flow-release/client.js";
 import { FLOW_RELEASE_STORAGE_KEYS, industryHeaders, normalizeRevokedState } from "../flow-release/contract.js";
 import {
@@ -330,6 +331,7 @@ export function createRelayClient(deps = {}) {
   const runtime = deps.runtime ?? chromeApi?.runtime ?? { id: "", getManifest: () => ({}) };
   const nav = deps.navigator ?? globalThis.navigator;
   const now = deps.now ?? (() => Date.now());
+  const recovery = createGatewayRecovery({ chromeApi, sessionStorage, now });
   const random = deps.random ?? Math.random;
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
@@ -699,9 +701,10 @@ export function createRelayClient(deps = {}) {
         });
       const scope = normalizeScopeTuple(identity);
       if (scope) return { loggedIn: true, baseUrl: cleanBase, scope };
-      return { loggedIn: false, baseUrl: cleanBase, scope: null };
-    } catch {
-      return { loggedIn: false, baseUrl: cleanBase, scope: null };
+      return { loggedIn: false, baseUrl: cleanBase, scope: null, failure: "unavailable" };
+    } catch (error) {
+      return { loggedIn: false, baseUrl: cleanBase, scope: null,
+        failure: error?.code === "auth_required" ? "login" : "network" };
     }
   }
 
@@ -776,6 +779,9 @@ export function createRelayClient(deps = {}) {
       return sendRequest(message).catch(() => null);
     }
     sendJson(message);
+    if (probe.failure && flowConfig.taskPollingEnabled !== false) {
+      return { ...lastReportedAuthState, failure: probe.failure, checkedBase: probe.baseUrl };
+    }
     return lastReportedAuthState;
   }
 
@@ -877,6 +883,8 @@ export function createRelayClient(deps = {}) {
       bootstrapError: revoked ? "" : lastBootstrapError,
       daemonReachable: Boolean(!revoked && (online || lastDaemonReachable)),
       lastPongAt,
+      ...(online && recovery.status && !isUpstreamAggregating() && configuredLocalBaseUrl(flowConfig) === TEST_GATEWAY
+        ? { gatewayRecovery: recovery.status } : {}),
       lastError: revoked?.reason || lastError,
       ...(revoked ? { revoked: true, revokedScope: revoked.scope, revokedReason: revoked.reason } : {}),
     };
@@ -2693,7 +2701,19 @@ export function createRelayClient(deps = {}) {
       return { ok: true, action: "reconnect" };
     }
     sendJson({ type: RELAY_MESSAGE_TYPES.PING });
-    await enqueueAuthReport(gen).catch(() => {});
+    const probe = await enqueueAuthReport(gen).catch(() => null);
+    const previous = recovery.status;
+    await recovery.check({
+      baseUrl: probe?.checkedBase || probe?.baseUrl,
+      probe,
+      eligible: () => isCurrentSession(gen) && isActiveAndConnected() && !daemonStatus.paired
+        && !pairingInFlight && !revocation && activeTasks.size === 0
+        // The first failed report can precede the daemon's transition to waiting.
+        && (daemonStatus.isAuthLeader || !isUpstreamAggregating()),
+      retry: () => enqueueAuthReport(gen),
+      publish: () => persistStatusSnapshot(gen),
+    });
+    if (previous !== recovery.status && isCurrentSession(gen)) await persistStatusSnapshot(gen);
     return { ok: true, action: "keepalive" };
   }
 
