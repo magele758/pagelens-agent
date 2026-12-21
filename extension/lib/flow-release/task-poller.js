@@ -6,11 +6,13 @@
  * - 指纹浏览器克隆导致 deviceId 冲突时立刻换新 id；任何远程 Flow 任务执行前仍强制完成 Ed25519 验签（绝不降级）。
  */
 
+import { clearDeviceScopedCache } from "./cache.js";
 import { createFlowReleaseClient, fetchGatewayIdentity, normalizeDeviceGeneration } from "./client.js";
 import {
   DEVICE_REVOKED_ERROR,
   FLOW_RELEASE_STORAGE_KEYS,
   extractRevokedDeviceId,
+  gatewayOriginPattern,
   industryHeaders,
   isDeviceRevokedResponse,
   normalizeRevokedState,
@@ -42,12 +44,16 @@ import {
   createBridgeExecutor,
   listBridgeCapabilities,
 } from "../relay/bridge-executor.js";
-import { readProfileMarker, RELAY_STATUS_STORAGE_KEY } from "../relay/identity.js";
+import { readProfileMarker, RELAY_CONFIG_STORAGE_KEY, RELAY_STATUS_STORAGE_KEY } from "../relay/identity.js";
 
 const ALARM_ONLY_AFTER_MS = 55_000;
+const ALARM_FLOOR_MINUTES = 0.5;
+const TASK_WATCHDOG_ALARM_MINUTES = 1;
 const CONFLICT_REPOLL_MS = 5_000;
 const RATE_LIMIT_FLOOR_MS = 60_000;
 const BACKOFF_STEPS_MS = Object.freeze([60_000, 120_000, 240_000, 480_000, 600_000]);
+const REPORT_RETRY_DELAYS_MS = Object.freeze([0, 2_000, 5_000]);
+const utf8 = new TextEncoder();
 const DEVICE_STATE_KEYS = [
   FLOW_RELEASE_STORAGE_KEYS.revokedState,
   RELAY_STATUS_STORAGE_KEY,
@@ -223,6 +229,42 @@ function blankStatus() {
   };
 }
 
+function safeUtf16Slice(text, maxLength) {
+  if (maxLength <= 0) return "";
+  if (maxLength >= text.length) return text;
+  let end = maxLength;
+  const prev = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+    end -= 1;
+  }
+  return text.slice(0, end);
+}
+
+function defaultAbortableSleep(ms, signal) {
+  if (ms <= 0 || signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(id);
+      resolve();
+    };
+    const id = setTimeout(() => {
+      signal?.removeEventListener?.("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener?.("abort", onAbort, { once: true });
+  });
+}
+
+function responseErrorCode(json) {
+  const raw = json?.code ?? json?.data?.code ?? "";
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+function isIdentityIllegalResponse(response, json) {
+  return response?.status === 400 && responseErrorCode(json) === "IDENTITY_ILLEGAL";
+}
+
 function clampResult(value, maxBytes) {
   let text;
   try {
@@ -231,26 +273,36 @@ function clampResult(value, maxBytes) {
     text = JSON.stringify({ error: "unserializable_result" });
   }
   if (text == null) text = "null";
-  const encoded = new TextEncoder().encode(text);
-  if (encoded.byteLength <= maxBytes) {
+  const originalBytes = utf8.encode(text).byteLength;
+  if (originalBytes <= maxBytes) {
     try {
       return JSON.parse(text);
     } catch {
       return null;
     }
   }
-  const marker = { truncated: true, originalBytes: encoded.byteLength, preview: "" };
-  let preview = text;
-  while (preview.length > 0) {
-    marker.preview = preview;
-    if (new TextEncoder().encode(JSON.stringify(marker)).byteLength <= maxBytes) break;
-    const next = Math.floor(preview.length * 0.75);
-    preview = preview.slice(0, Math.max(0, next === preview.length ? preview.length - 1 : next));
+  const baseMarker = { truncated: true, originalBytes, preview: "" };
+  const baseBytes = utf8.encode(JSON.stringify(baseMarker)).byteLength;
+  if (baseBytes > maxBytes) {
+    const minimal = { truncated: true, originalBytes };
+    if (utf8.encode(JSON.stringify(minimal)).byteLength <= maxBytes) return minimal;
+    return { truncated: true };
   }
-  if (new TextEncoder().encode(JSON.stringify(marker)).byteLength > maxBytes) {
-    return { truncated: true, originalBytes: encoded.byteLength };
+  let lo = 0;
+  let hi = Math.min(text.length, Math.max(0, maxBytes - baseBytes));
+  let best = "";
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1;
+    const candidate = safeUtf16Slice(text, mid);
+    const bytes = utf8.encode(JSON.stringify({ truncated: true, originalBytes, preview: candidate })).byteLength;
+    if (bytes <= maxBytes) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
   }
-  return marker;
+  return { truncated: true, originalBytes, preview: best };
 }
 
 function parseRetryAfterMs(header, nowMs) {
@@ -271,6 +323,9 @@ function readNextPollMs(json, fallback) {
 // The gateway can send an error envelope with HTTP 200 and even a null task.
 function gatewayError(response, json, invalidResponse) {
   const envelopes = [json, json?.data];
+  if (response?.status === 403 && responseErrorCode(json) === "cross_site_forbidden") {
+    return "cross_site_forbidden";
+  }
   if (response?.status === 401 || response?.status === 403 ||
       envelopes.some(body => String(body?.code ?? "").trim() === "-702")) return "auth_required";
   if (!response?.ok || response.status >= 500) {
@@ -362,6 +417,8 @@ function formatRelayScopeIdentity(scope) {
 
 export function createFlowTaskPoller(deps = {}) {
   const chromeApi = deps.chrome ?? globalThis.chrome;
+  const hasExplicitPermissions = Object.hasOwn(deps, "permissions");
+  const hasExplicitChrome = Object.hasOwn(deps, "chrome");
   const storage = deps.storage ?? chromeAreaAdapter(chromeApi?.storage?.local);
   const sessionStorage = deps.sessionStorage ?? chromeAreaAdapter(chromeApi?.storage?.session);
   const fetchImpl = deps.fetchImpl ?? globalThis.fetch?.bind(globalThis);
@@ -369,6 +426,7 @@ export function createFlowTaskPoller(deps = {}) {
   const random = deps.random ?? Math.random;
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimerFn = deps.clearTimer ?? ((id) => clearTimeout(id));
+  const sleepMs = deps.sleep ?? defaultAbortableSleep;
   const alarms = deps.alarms ?? chromeApi?.alarms ?? { async create() {}, async clear() {} };
   const runtime = deps.runtime ?? chromeApi?.runtime ?? { id: "", getManifest: () => ({}), getURL: () => "" };
   const nav = deps.navigator ?? globalThis.navigator;
@@ -396,6 +454,7 @@ export function createFlowTaskPoller(deps = {}) {
   let resumeDirectAfterBusy = false;
   let failureStreak = 0;
   let memoryInstanceId = "";
+  let pendingPreviousInstanceId = "";
   let packagedCache = null;
   let generation = 0;
   let revokedState = null;
@@ -447,6 +506,58 @@ export function createFlowTaskPoller(deps = {}) {
     if (!relayClient) return false;
     if (typeof relayClient.isAggregating === "function") return Boolean(relayClient.isAggregating());
     return Boolean(typeof relayClient.isActiveAndConnected === "function" && relayClient.isActiveAndConnected());
+  }
+
+  async function isDirectRelayMode() {
+    if (isRelayAggregating()) return false;
+    if (!relayClient) return true;
+    if (typeof relayClient.getStatus === "function") {
+      try {
+        const snap = await relayClient.getStatus();
+        if (snap && typeof snap.relayMode === "string" && snap.relayMode) {
+          return snap.relayMode === "direct";
+        }
+      } catch {
+        // Fall through to connection state check.
+      }
+    }
+    if (typeof relayClient.isActiveAndConnected === "function") {
+      return !relayClient.isActiveAndConnected();
+    }
+    return true;
+  }
+
+  async function isRelayEnabledForWake() {
+    if (isRelayAggregating()) return true;
+    if (relayClient) {
+      if (typeof relayClient.isActiveAndConnected === "function" && relayClient.isActiveAndConnected()) {
+        return true;
+      }
+      if (typeof relayClient.getStatus === "function") {
+        try {
+          const snap = await relayClient.getStatus();
+          if (snap && typeof snap.enabled === "boolean") return snap.enabled;
+        } catch {
+          // Fall back to persisted relay config.
+        }
+      }
+    }
+    const relayConfig = await storage.get(RELAY_CONFIG_STORAGE_KEY).catch(() => null);
+    return relayConfig?.enabled === true;
+  }
+
+  async function hasGatewayHostPermission(baseUrl) {
+    const api = hasExplicitPermissions
+      ? deps.permissions
+      : (hasExplicitChrome ? deps.chrome?.permissions : globalThis.chrome?.permissions);
+    if (typeof api?.contains !== "function") return true;
+    const pattern = gatewayOriginPattern(baseUrl);
+    if (!pattern) return false;
+    try {
+      return (await api.contains({ origins: [pattern] })) === true;
+    } catch {
+      return false;
+    }
   }
 
   function shellVersion() {
@@ -614,6 +725,7 @@ export function createFlowTaskPoller(deps = {}) {
     resumeDirectAfterBusy = false;
     failureStreak = 0;
     memoryInstanceId = "";
+    pendingPreviousInstanceId = "";
     clearArmedTimer();
     for (const controller of activeControllers) controller.abort();
   }
@@ -676,6 +788,7 @@ export function createFlowTaskPoller(deps = {}) {
         await Promise.all([
           clearAlarm(),
           sessionStorage.remove?.(FLOW_TASK_STORAGE_KEYS.instanceId),
+          storage.remove?.(FLOW_TASK_STORAGE_KEYS.lastInstanceId),
         ]);
         const terminal = revokedPollStatus(current);
         await storeStatus(terminal);
@@ -885,6 +998,24 @@ export function createFlowTaskPoller(deps = {}) {
     await alarms.clear(FLOW_TASK_POLL_ALARM);
   }
 
+  async function createPollAlarm(delayInMinutes) {
+    if (typeof alarms.create !== "function") return;
+    const clamped = Math.max(ALARM_FLOOR_MINUTES, Number(delayInMinutes) || 0);
+    try {
+      await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: clamped });
+    } catch {
+      await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, clamped) });
+    }
+  }
+
+  async function armTaskWatchdogAlarm(epoch) {
+    if (typeof alarms.create !== "function" || isRelayAggregating()) return;
+    await withActiveDevice(epoch, async () => {
+      if (epoch !== generation || isRelayAggregating()) return;
+      await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: TASK_WATCHDOG_ALARM_MINUTES });
+    });
+  }
+
   async function storeStatus(patch) {
     const current = rawObject(await storage.get(FLOW_TASK_STORAGE_KEYS.status));
     const next = { ...blankStatus(), ...current, ...patch };
@@ -925,14 +1056,15 @@ export function createFlowTaskPoller(deps = {}) {
     if (occupied() || typeof alarms.get !== "function" || typeof alarms.create !== "function") return;
     const previous = await getStatus();
     if (previous.state === "revoked") return previous;
-    if (!previous.deviceId || ["disabled", "relay_connected"].includes(previous.state)) return;
+    if (!previous.deviceId || previous.state === "disabled") return;
+    if (previous.state === "relay_connected" && await isRelayEnabledForWake()) return;
     const config = await loadConfig();
     if (config.state === "revoked") return config;
     if (!config.enabled || config.taskPollingEnabled !== true || config.deviceId !== previous.deviceId) return;
     await withActiveDevice(epoch, async () => {
       if (await alarms.get(FLOW_TASK_POLL_ALARM) || occupied() || epoch !== generation) return;
       const remaining = (Number(previous.nextPollAt) || 0) - now();
-      await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, remaining / 60_000) });
+      await createPollAlarm(remaining / 60_000);
     });
     return await getRevokedStatus() ?? undefined;
   }
@@ -957,9 +1089,7 @@ export function createFlowTaskPoller(deps = {}) {
           poll().catch(() => {});
         }, delay);
       }
-      if (typeof alarms.create === "function") {
-        await alarms.create(FLOW_TASK_POLL_ALARM, { delayInMinutes: Math.max(1, delay / 60_000) });
-      }
+      await createPollAlarm(delay / 60_000);
       return delay;
     });
   }
@@ -990,6 +1120,14 @@ export function createFlowTaskPoller(deps = {}) {
       const saved = String(existing || "").trim();
       if (saved) {
         memoryInstanceId = saved;
+        try {
+          const persisted = String(await storage.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId) || "").trim();
+          if (persisted !== saved) {
+            await storage.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, saved);
+          }
+        } catch {
+          // Best-effort local handoff tracking.
+        }
         return saved;
       }
     } catch {
@@ -998,6 +1136,15 @@ export function createFlowTaskPoller(deps = {}) {
     if (!memoryInstanceId) {
       memoryInstanceId = globalThis.crypto?.randomUUID?.()
         || `mem-${Date.now().toString(16)}-${Math.random().toString(16).slice(2, 10)}`;
+      try {
+        const prior = String(await storage.get(FLOW_TASK_STORAGE_KEYS.lastInstanceId) || "").trim();
+        if (prior && prior !== memoryInstanceId) {
+          pendingPreviousInstanceId = prior;
+        }
+        await storage.set(FLOW_TASK_STORAGE_KEYS.lastInstanceId, memoryInstanceId);
+      } catch {
+        // Best-effort local handoff tracking.
+      }
     }
     try {
       await sessionStorage.set(FLOW_TASK_STORAGE_KEYS.instanceId, memoryInstanceId);
@@ -1005,6 +1152,78 @@ export function createFlowTaskPoller(deps = {}) {
       // 克隆体即使拷走了 local storage，也拿不到这份进程内 id。
     }
     return memoryInstanceId;
+  }
+
+  function buildPollBody({ config, instanceId, previousInstanceId, who, profileMarker }) {
+    return {
+      deviceId: config.deviceId,
+      instanceId,
+      ...(previousInstanceId ? { previousInstanceId } : {}),
+      deviceName: who.deviceName,
+      accountSlot: who.accountSlot,
+      extensionId: who.extensionId,
+      shellVersion: who.shellVersion,
+      browserVendor: who.browserVendor,
+      browserProfileHint: browserProfileHint(profileMarker ? { profileMarker } : {}),
+      supportedFlows: listSupportedFlows(),
+      capabilities: listPollerCapabilities(false),
+      busy,
+    };
+  }
+
+  async function clearStaleIndustryCode(config, epoch) {
+    if (!String(config?.industryCode || "").trim()) return false;
+    const cleared = await withActiveDevice(epoch, async () => {
+      const saved = rawObject(await storage.get(FLOW_RELEASE_STORAGE_KEYS.config));
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, { ...saved, industryCode: "" });
+      return true;
+    });
+    return cleared === true;
+  }
+
+  async function rotateDeviceIdForDirect(config, epoch) {
+    if (typeof deps.flowRelease?.rotateDeviceIdForDirect === "function") {
+      const rotated = await deps.flowRelease.rotateDeviceIdForDirect();
+      const nextId = String(rotated?.deviceId || rotated || "").trim();
+      if (nextId && nextId !== config.deviceId) {
+        pendingPreviousInstanceId = "";
+        return nextId;
+      }
+    }
+    return withActiveDevice(epoch, async () => {
+      const [savedRaw, storedDeviceId] = await Promise.all([
+        storage.get(FLOW_RELEASE_STORAGE_KEYS.config),
+        storage.get(FLOW_RELEASE_DEVICE_ID_KEY),
+      ]);
+      const saved = rawObject(savedRaw);
+      const activeId = String(saved.deviceId || storedDeviceId || config.deviceId || "").trim();
+      if (activeId && config.deviceId && activeId !== config.deviceId) {
+        pendingPreviousInstanceId = "";
+        return activeId;
+      }
+      let nextId = createDeviceId();
+      if (nextId === activeId || nextId === config.deviceId) nextId = createDeviceId();
+      const nextGeneration = normalizeDeviceGeneration(saved.deviceGeneration) + 1;
+      const nextConfig = {
+        ...saved,
+        deviceId: nextId,
+        deviceGeneration: nextGeneration,
+      };
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, nextId);
+      await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, nextConfig);
+      await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, nextId);
+      if (activeId) {
+        await clearDeviceScopedCache(activeId, storage).catch(() => {});
+      }
+      pendingPreviousInstanceId = "";
+      await storeStatus({
+        deviceId: nextId,
+        deviceName: normalizeDeviceName(config.deviceName),
+        browserVendor: browserVendor(),
+        lastError: "",
+      });
+      return nextId;
+    });
   }
 
   async function postJson(url, body, industryCode, signal) {
@@ -1039,10 +1258,13 @@ export function createFlowTaskPoller(deps = {}) {
       let deviceName = normalizeDeviceName(config.deviceName);
       let healed = saved.deviceNameHealed === true;
       if (deviceName && !healed) {
-        deviceName = normalizeDeviceName(`${deviceName}-${shortSuffix(newDeviceId)}`);
+        const suffix = `-${shortSuffix(newDeviceId)}`;
+        const maxBaseLen = Math.max(0, FLOW_TASK_DEFAULTS.maxDeviceNameLen - suffix.length);
+        deviceName = normalizeDeviceName(`${safeUtf16Slice(deviceName, maxBaseLen)}${suffix}`);
         healed = true;
       }
       const next = { ...saved, deviceId: newDeviceId, deviceName, deviceNameHealed: healed };
+      pendingPreviousInstanceId = "";
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.localUnenrolledDeviceId, newDeviceId);
       await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, next);
       await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, newDeviceId);
@@ -1058,33 +1280,64 @@ export function createFlowTaskPoller(deps = {}) {
     });
   }
 
+  async function abortInterruptedTask(terminal, task, operation) {
+    if (terminal) return interruptedTask(terminal);
+    if (operation.signal.aborted && operation.epoch === generation) {
+      const latestTerminal = await operationStatus(operation);
+      if (latestTerminal) return interruptedTask(latestTerminal);
+      const abortReason = String(operation.heartbeatAbortReason || "").trim();
+      const abortStatus = abortReason === "expired" ? "expired" : "cancelled";
+      await writeStatus({
+        state: isRelayAggregating() ? "relay_connected" : "idle",
+        lastTask: task ? { taskId: task.taskId, flowId: task.flowId, status: abortStatus, at: now() } : null,
+        lastError: "",
+      }, operation.epoch);
+    }
+    return interruptedTask(null);
+  }
+
   async function sendTaskHeartbeat(config, task, operation, heartbeatSignal) {
     const stopped = await operationStatus(operation);
     if (stopped || operation.signal.aborted) return interruptedTask(stopped);
     if (heartbeatSignal?.aborted) return { ok: false, code: "aborted" };
     const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.heartbeat(task.taskId)}`;
     const signal = heartbeatSignal ? AbortSignal.any([operation.signal, heartbeatSignal]) : operation.signal;
-    try {
-      const response = await postJson(url, {
-        deviceId: config.deviceId,
-        leaseToken: task.leaseToken || "",
-      }, config.industryCode, signal);
-      const json = await readResponseBody(response);
-      const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
-      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
-      if (response?.status === 409 && json?.code === "lease_mismatch") {
-        const remoteStatus = String(json?.status || "").trim();
-        if (["cancelled", "expired", "failed", "succeeded"].includes(remoteStatus)
-            || (json?.claimedDeviceId && json.claimedDeviceId !== config.deviceId)) {
-          operation.controller.abort(new Error(remoteStatus || "lease_mismatch"));
+    let clearedIndustry = false;
+    for (;;) {
+      try {
+        const response = await postJson(url, {
+          deviceId: config.deviceId,
+          leaseToken: task.leaseToken || "",
+        }, config.industryCode, signal);
+        const json = await readResponseBody(response);
+        const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
+        if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+        if (isIdentityIllegalResponse(response, json) && !clearedIndustry && String(config.industryCode || "").trim()) {
+          clearedIndustry = true;
+          await clearStaleIndustryCode(config, operation.epoch);
+          config.industryCode = "";
+          const afterClear = await operationStatus(operation);
+          if (afterClear || operation.signal.aborted) return interruptedTask(afterClear);
+          if (heartbeatSignal?.aborted) return { ok: false, code: "aborted" };
+          continue;
         }
+        const errCode = responseErrorCode(json);
+        if (response?.status === 409 && errCode === "lease_mismatch") {
+          const remoteStatus = String(json?.status || json?.data?.status || "").trim();
+          const reason = remoteStatus || "lease_mismatch";
+          operation.heartbeatAbortReason = reason;
+          operation.controller.abort(new Error(reason));
+        } else if (response?.status === 404 && errCode === "task_not_found") {
+          operation.heartbeatAbortReason = "task_not_found";
+          operation.controller.abort(new Error("task_not_found"));
+        }
+        return { ok: Boolean(response?.ok && (json?.ok === true || json?.data?.ok === true)) };
+      } catch (error) {
+        if (heartbeatSignal?.aborted && !operation.signal.aborted) return { ok: false, code: "aborted" };
+        const terminal = await checkOperationResponse(config, operation, null, null, error);
+        if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+        return { ok: false, code: "network" };
       }
-      return { ok: Boolean(response?.ok && (json?.ok === true || json?.data?.ok === true)) };
-    } catch (error) {
-      if (heartbeatSignal?.aborted && !operation.signal.aborted) return { ok: false, code: "aborted" };
-      const terminal = await checkOperationResponse(config, operation, null, null, error);
-      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
-      return { ok: false, code: "network" };
     }
   }
 
@@ -1124,7 +1377,7 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function reportTask(config, task, fields, operation) {
     const stopped = await operationStatus(operation);
-    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
+    if (stopped || operation.signal.aborted) return abortInterruptedTask(stopped, task, operation);
     const who = provenance(config);
     const rawCode = fields.errorCode != null ? String(fields.errorCode).trim() : "";
     const rawMsg = fields.errorMessage != null ? String(fields.errorMessage).trim() : "";
@@ -1133,7 +1386,7 @@ export function createFlowTaskPoller(deps = {}) {
       leaseToken: task.leaseToken || "",
       status: fields.status,
       result: fields.result === undefined ? null : fields.result,
-      errorCode: rawCode ? rawCode.slice(0, 120) : null,
+      errorCode: rawCode ? rawCode.slice(0, FLOW_TASK_DEFAULTS.maxErrorCodeLen) : null,
       errorMessage: rawMsg ? rawMsg.slice(0, 1000) : null,
       deviceName: who.deviceName,
       accountSlot: who.accountSlot,
@@ -1143,38 +1396,83 @@ export function createFlowTaskPoller(deps = {}) {
     };
     if (body.result != null) body.result = clampResult(body.result, maxResultBytes);
     const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.report(task.taskId)}`;
-    try {
-      const response = await postJson(url, body, config.industryCode, operation.signal);
-      const json = await readResponseBody(response);
-      const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
-      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
-      return gatewayError(response, json, "invalid_report_response") ||
-        (json?.ok === true || json?.data?.ok === true ? "" : "invalid_report_response");
-    } catch (error) {
-      const terminal = await checkOperationResponse(config, operation, null, null, error);
-      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
-      return "network";
+    let clearedIndustry = false;
+    for (let attempt = 0; attempt < REPORT_RETRY_DELAYS_MS.length; attempt += 1) {
+      const delay = REPORT_RETRY_DELAYS_MS[attempt];
+      if (delay > 0) {
+        await sleepMs(delay, operation.signal);
+        const interrupted = await operationStatus(operation);
+        if (interrupted || operation.signal.aborted) return abortInterruptedTask(interrupted, task, operation);
+      }
+      for (;;) {
+        try {
+          const response = await postJson(url, body, config.industryCode, operation.signal);
+          const json = await readResponseBody(response);
+          const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
+          if (terminal || operation.signal.aborted) return abortInterruptedTask(terminal, task, operation);
+          if (isIdentityIllegalResponse(response, json) && !clearedIndustry && String(config.industryCode || "").trim()) {
+            clearedIndustry = true;
+            await clearStaleIndustryCode(config, operation.epoch);
+            config.industryCode = "";
+            const afterClear = await operationStatus(operation);
+            if (afterClear || operation.signal.aborted) return abortInterruptedTask(afterClear, task, operation);
+            continue;
+          }
+          const errCode = responseErrorCode(json);
+          const remoteStatus = String(json?.status || json?.data?.status || "").trim();
+          if (response?.status === 409 && errCode === "lease_mismatch" && remoteStatus === "cancelled") {
+            return { cancelled: true };
+          }
+          if (response?.status >= 500 && attempt < REPORT_RETRY_DELAYS_MS.length - 1) {
+            break;
+          }
+          return gatewayError(response, json, "invalid_report_response") ||
+            (json?.ok === true || json?.data?.ok === true ? "" : "invalid_report_response");
+        } catch (error) {
+          const terminal = await checkOperationResponse(config, operation, null, null, error);
+          if (terminal || operation.signal.aborted) return abortInterruptedTask(terminal, task, operation);
+          if (attempt < REPORT_RETRY_DELAYS_MS.length - 1) {
+            break;
+          }
+          return "network";
+        }
+      }
     }
+    return "network";
   }
 
   async function finishTaskReport(config, task, fields, { reportViaRelay, operation }) {
     const stopped = await operationStatus(operation);
-    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
+    if (stopped || operation.signal.aborted) return abortInterruptedTask(stopped, task, operation);
     const clampedResult = fields.result != null ? clampResult(fields.result, maxResultBytes) : null;
     const rawCode = fields.errorCode != null ? String(fields.errorCode).trim() : "";
     const rawMsg = fields.errorMessage != null ? String(fields.errorMessage).trim() : "";
     const normalized = {
       status: fields.status === "succeeded" ? "succeeded" : "failed",
       result: clampedResult,
-      errorCode: fields.status === "succeeded" ? null : (rawCode ? rawCode.slice(0, 120) : "execution_failed"),
+      errorCode: fields.status === "succeeded" ? null : (rawCode ? rawCode.slice(0, FLOW_TASK_DEFAULTS.maxErrorCodeLen) : "execution_failed"),
       errorMessage: fields.status === "succeeded" ? null : (rawMsg ? rawMsg.slice(0, 1000) : "任务执行失败"),
     };
     const reportError = reportViaRelay ? "" : await reportTask(config, task, normalized, operation);
-    if (reportError && typeof reportError === "object") return reportError;
+    if (reportError && typeof reportError === "object") {
+      if (reportError.cancelled === true) {
+        await writeStatus({
+          state: isRelayAggregating() ? "relay_connected" : "idle",
+          lastTask: { taskId: task.taskId, flowId: task.flowId, status: "cancelled", at: now() },
+          lastError: "",
+        }, operation.epoch);
+        return { status: "cancelled", result: null, errorCode: "task_cancelled", errorMessage: "任务已取消" };
+      }
+      return reportError;
+    }
     if (reportError) {
       // The executor already ran. Do not re-run it or send a second failure report.
       await writeStatus({
-        state: reportError === "auth_required" ? "auth_required" : "backoff",
+        state: reportError === "auth_required"
+          ? "auth_required"
+          : reportError === "cross_site_forbidden"
+            ? "permission_required"
+            : "backoff",
         lastTask: { taskId: task.taskId, flowId: task.flowId, status: "report_failed", at: now() },
         lastError: reportError,
       }, operation.epoch);
@@ -1191,12 +1489,13 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function executeTask(config, task, opts = {}) {
     const { operation, reportViaRelay } = opts;
+    const runtimeConfig = { ...config };
     const stopped = await operationStatus(operation);
-    if (stopped || operation.signal.aborted) return interruptedTask(stopped);
-    const stopHeartbeat = startDirectTaskHeartbeat(config, task, operation, reportViaRelay);
+    if (stopped || operation.signal.aborted) return abortInterruptedTask(stopped, task, operation);
+    const stopHeartbeat = startDirectTaskHeartbeat(runtimeConfig, task, operation, reportViaRelay);
     const finish = (fields) => {
       stopHeartbeat();
-      return finishTaskReport(config, task, fields, opts);
+      return finishTaskReport(runtimeConfig, task, fields, opts);
     };
     try {
 
@@ -1228,8 +1527,8 @@ export function createFlowTaskPoller(deps = {}) {
           taskId: task.taskId,
           signal: operation.signal,
         });
-        const terminal = await checkOperationResponse(config, operation, res?.status, res, null);
-        if (terminal) return interruptedTask(terminal);
+        const terminal = await checkOperationResponse(runtimeConfig, operation, res?.status, res, null);
+        if (terminal || operation.signal.aborted) return abortInterruptedTask(terminal, task, operation);
         if (res.ok) return finish({ status: "succeeded", result: res.result });
         return finish({
           status: "failed",
@@ -1237,8 +1536,8 @@ export function createFlowTaskPoller(deps = {}) {
           errorMessage: res.errorMessage || "Bridge 执行失败",
         });
       } catch (error) {
-        const terminal = await checkOperationResponse(config, operation, null, null, error);
-        if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+        const terminal = await checkOperationResponse(runtimeConfig, operation, null, null, error);
+        if (terminal || operation.signal.aborted) return abortInterruptedTask(terminal, task, operation);
         throw error;
       }
     }
@@ -1264,20 +1563,52 @@ export function createFlowTaskPoller(deps = {}) {
       );
     }
 
+    async function prepareWorkflow(prepareOpts) {
+      let result = await activeReleaseClient.prepareFlowExecution(task.flowId, prepareOpts);
+      const initialTerminal = await checkPreparationResponse(runtimeConfig, operation, result, null);
+      if (initialTerminal || operation.signal.aborted) return { prepared: result, terminal: initialTerminal };
+      if (result && result.allowed !== true && (result.decision === "unknown_key" || result.code === "unknown_key")) {
+        const refreshFn = typeof activeReleaseClient.refreshSigningKeys === "function"
+          ? (o) => activeReleaseClient.refreshSigningKeys(o)
+          : (!reportViaRelay && !activeRelay && typeof deps.flowRelease?.refreshSigningKeys === "function"
+            ? (o) => deps.flowRelease.refreshSigningKeys(o)
+            : null);
+        if (refreshFn) {
+          let refreshed = null;
+          try {
+            refreshed = await refreshFn({ signal: operation.signal });
+          } catch (refreshError) {
+            const refreshTerminal = await checkPreparationResponse(runtimeConfig, operation, null, refreshError);
+            if (refreshTerminal || operation.signal.aborted) return { prepared: result, terminal: refreshTerminal };
+          }
+          if (refreshed) {
+            const refreshTerminal = await checkPreparationResponse(runtimeConfig, operation, refreshed, null);
+            if (refreshTerminal || operation.signal.aborted) return { prepared: result, terminal: refreshTerminal };
+            if (refreshed.ok === true) {
+              result = await activeReleaseClient.prepareFlowExecution(task.flowId, prepareOpts);
+              const retryTerminal = await checkPreparationResponse(runtimeConfig, operation, result, null);
+              return { prepared: result, terminal: retryTerminal };
+            }
+          }
+        }
+      }
+      return { prepared: result, terminal: null };
+    }
+
     let prepared;
+    let prepTerminal = null;
     try {
-      prepared = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite, signal: operation.signal });
+      ({ prepared, terminal: prepTerminal } = await prepareWorkflow({ requireWrite, signal: operation.signal }));
     } catch (error) {
-      const terminal = await checkPreparationResponse(config, operation, null, error);
-      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+      const terminal = await checkPreparationResponse(runtimeConfig, operation, null, error);
+      if (terminal || operation.signal.aborted) return abortInterruptedTask(terminal, task, operation);
       return finish({
         status: "failed",
         errorCode: error?.code || error?.decision || "verify_failed",
         errorMessage: error?.message || "Ed25519 验签失败",
       });
     }
-    const terminal = await checkPreparationResponse(config, operation, prepared, null);
-    if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+    if (prepTerminal || operation.signal.aborted) return abortInterruptedTask(prepTerminal, task, operation);
     if (!prepared || prepared.allowed !== true || prepared.mode !== "remote") {
       return finish({
         status: "failed",
@@ -1328,23 +1659,31 @@ export function createFlowTaskPoller(deps = {}) {
       // use its own gateway model or a locally saved CRM opt-in.
       if (task.flowId === XHS_PILOT_FLOW_ID && !reportViaRelay && !activeRelay &&
           prepared.verifiedIdentity && !prepared.degradedOffline) {
-        const { baseUrl, deviceId, accountSlot, industryCode } = config;
+        const { baseUrl, deviceId, accountSlot, industryCode } = runtimeConfig;
         const identity = prepared.verifiedIdentity;
-        execOpts.flowReleaseStatus = { enabled: true, baseUrl, deviceId, accountSlot, industryCode, identity };
+        execOpts.flowReleaseStatus = {
+          enabled: true,
+          baseUrl,
+          deviceId,
+          accountSlot,
+          industryCode,
+          identity,
+          hasHostPermission: true,
+        };
         execOpts.confirmCrmWrite = async () => {
           if (await operationStatus(operation) || operation.signal.aborted) return false;
           const current = await loadConfig();
           if (!current.enabled || current.baseUrl !== baseUrl || current.deviceId !== deviceId ||
               current.accountSlot !== accountSlot || current.industryCode !== industryCode) return false;
-          const fresh = await activeReleaseClient.prepareFlowExecution(task.flowId, { requireWrite: true, signal: operation.signal });
-          if (await checkPreparationResponse(config, operation, fresh, null) || operation.signal.aborted) return false;
+          const { prepared: fresh, terminal: freshTerminal } = await prepareWorkflow({ requireWrite: true, signal: operation.signal });
+          if (freshTerminal || operation.signal.aborted) return false;
           return Boolean(fresh?.allowed && fresh.mode === "remote" && !fresh.degradedOffline &&
             fresh.verifiedIdentity?.scope && fresh.verifiedIdentity.scope === identity.scope);
         };
       } else if (task.flowId === XHS_PILOT_FLOW_ID && (reportViaRelay || activeRelay) && prepared.verifiedIdentity) {
         // Relay stays read-only: no gateway model client and no CRM write confirmation.
         // The verified identity still isolates the local dedup ledger per account.
-        const { baseUrl, deviceId, accountSlot, industryCode } = config;
+        const { baseUrl, deviceId, accountSlot, industryCode } = runtimeConfig;
         execOpts.dedupScopeStatus = {
           enabled: true,
           baseUrl,
@@ -1358,8 +1697,8 @@ export function createFlowTaskPoller(deps = {}) {
       const result = await executor(task.params, execOpts);
       return finish({ status: "succeeded", result });
     } catch (error) {
-      const terminal = await checkOperationResponse(config, operation, null, null, error);
-      if (terminal || operation.signal.aborted) return interruptedTask(terminal);
+      const terminal = await checkOperationResponse(runtimeConfig, operation, null, null, error);
+      if (terminal || operation.signal.aborted) return abortInterruptedTask(terminal, task, operation);
       return finish({
         status: "failed",
         errorCode: error?.code || "execution_failed",
@@ -1443,7 +1782,7 @@ export function createFlowTaskPoller(deps = {}) {
 
   async function doPoll(operation) {
     const { epoch, signal } = operation;
-    const config = await loadConfig();
+    let config = await loadConfig();
     const stopped = await operationStatus(operation);
     if (stopped) return stopped;
     if (isRelayAggregating()) {
@@ -1451,44 +1790,106 @@ export function createFlowTaskPoller(deps = {}) {
       return { ok: true, mode: "relay", skipped: true };
     }
     if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
+    const hasHostPermission = await hasGatewayHostPermission(config.baseUrl);
+    const afterPermCheck = await operationStatus(operation);
+    if (afterPermCheck) return afterPermCheck;
+    if (!hasHostPermission) {
+      failureStreak = 0;
+      const who = provenance(config);
+      await writeStatus({
+        state: "permission_required",
+        deviceId: config.deviceId,
+        deviceName: who.deviceName,
+        browserVendor: who.browserVendor,
+        lastPollAt: now(),
+        lastError: "permission_required",
+      }, epoch);
+      await schedule(FLOW_TASK_DEFAULTS.authBackoffMs, epoch);
+      return { ok: false, code: "permission_required" };
+    }
     const instanceId = await withActiveDevice(epoch, ensureInstanceId);
     if (!instanceId) return await operationStatus(operation) ?? staleDevice();
     const profileMarker = await readProfileMarker(storage).catch(() => "");
-    const who = provenance(config);
-    await writeStatus({
-      state: busy ? "running" : "polling",
-      deviceId: config.deviceId,
-      deviceName: who.deviceName,
-      browserVendor: who.browserVendor,
-      lastError: "",
-    }, epoch);
-    const beforeRequest = await operationStatus(operation);
-    if (beforeRequest) return beforeRequest;
-    const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.poll}`;
+    let rotatedForRelayUnauthorized = false;
+    let clearedIndustryCode = false;
     let response;
-    try {
-      response = await postJson(url, {
+    let json;
+    for (;;) {
+      const who = provenance(config);
+      await writeStatus({
+        state: busy ? "running" : "polling",
         deviceId: config.deviceId,
-        instanceId,
         deviceName: who.deviceName,
-        accountSlot: who.accountSlot,
-        extensionId: who.extensionId,
-        shellVersion: who.shellVersion,
         browserVendor: who.browserVendor,
-        browserProfileHint: browserProfileHint(profileMarker ? { profileMarker } : {}),
-        supportedFlows: listSupportedFlows(),
-        capabilities: listPollerCapabilities(false),
-        busy,
-      }, config.industryCode, signal);
-    } catch (error) {
-      const terminal = await checkOperationResponse(config, operation, null, null, error);
+        lastError: "",
+      }, epoch);
+      const beforeRequest = await operationStatus(operation);
+      if (beforeRequest) return beforeRequest;
+      const url = `${String(config.baseUrl || "").replace(/\/+$/, "")}${FLOW_TASK_ROUTES.poll}`;
+      try {
+        response = await postJson(
+          url,
+          buildPollBody({
+            config,
+            instanceId,
+            previousInstanceId: pendingPreviousInstanceId,
+            who,
+            profileMarker,
+          }),
+          config.industryCode,
+          signal,
+        );
+      } catch (error) {
+        const terminal = await checkOperationResponse(config, operation, null, null, error);
+        if (terminal) return terminal;
+        await backoff(error?.message || "network", epoch);
+        return { ok: false, code: "network" };
+      }
+      json = await readResponseBody(response);
+      const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
       if (terminal) return terminal;
-      await backoff(error?.message || "network", epoch);
-      return { ok: false, code: "network" };
+      if (
+        response?.status === 401 &&
+        responseErrorCode(json) === "relay_unauthorized" &&
+        !rotatedForRelayUnauthorized &&
+        await isDirectRelayMode()
+      ) {
+        rotatedForRelayUnauthorized = true;
+        const rotatedId = await rotateDeviceIdForDirect(config, epoch);
+        const afterRotate = await operationStatus(operation);
+        if (afterRotate) return afterRotate;
+        if (rotatedId) {
+          config = await loadConfig();
+          const afterReload = await operationStatus(operation);
+          if (afterReload) return afterReload;
+          if (isRelayAggregating()) {
+            await setRelayConnected(config, epoch, true);
+            return { ok: true, mode: "relay", skipped: true };
+          }
+          if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
+          continue;
+        }
+      }
+      if (
+        isIdentityIllegalResponse(response, json) &&
+        !clearedIndustryCode &&
+        String(config.industryCode || "").trim()
+      ) {
+        clearedIndustryCode = true;
+        const cleared = await clearStaleIndustryCode(config, epoch);
+        const afterClear = await operationStatus(operation);
+        if (afterClear) return afterClear;
+        if (cleared) {
+          config = await loadConfig();
+          const afterReload = await operationStatus(operation);
+          if (afterReload) return afterReload;
+          if (!config.enabled || config.taskPollingEnabled !== true) return stop(config, epoch);
+          config = { ...config, industryCode: "" };
+          continue;
+        }
+      }
+      break;
     }
-    const json = await readResponseBody(response);
-    const terminal = await checkOperationResponse(config, operation, response?.status, json, null);
-    if (terminal) return terminal;
     if (response?.status === 429) {
       failureStreak = 0;
       const retryAfter = parseRetryAfterMs(response.headers?.get?.("Retry-After"), now());
@@ -1498,6 +1899,12 @@ export function createFlowTaskPoller(deps = {}) {
       return { ok: false, code: "rate_limited" };
     }
     const error = gatewayError(response, json, "invalid_poll_response");
+    if (error === "cross_site_forbidden") {
+      failureStreak = 0;
+      await writeStatus({ state: "permission_required", lastPollAt: now(), lastError: "cross_site_forbidden" }, epoch);
+      await schedule(FLOW_TASK_DEFAULTS.authBackoffMs, epoch);
+      return { ok: false, code: "cross_site_forbidden" };
+    }
     if (error === "auth_required") {
       failureStreak = 0;
       await writeStatus({ state: "auth_required", lastPollAt: now(), lastError: "auth_required" }, epoch);
@@ -1510,6 +1917,7 @@ export function createFlowTaskPoller(deps = {}) {
       return { ok: false, code: error.startsWith("http_") ? "http" : "invalid_poll_response" };
     }
     failureStreak = 0;
+    pendingPreviousInstanceId = "";
     if (json.deviceIdConflict === true) {
       await healDeviceConflict(config, json, epoch);
       await schedule(CONFLICT_REPOLL_MS, epoch);
@@ -1524,7 +1932,9 @@ export function createFlowTaskPoller(deps = {}) {
     }
     if (epoch !== generation) return await operationStatus(operation) ?? staleDevice();
     let outcome;
+    clearArmedTimer();
     busy = true;
+    await armTaskWatchdogAlarm(epoch);
     try {
       outcome = await executeTask(config, task, { operation, reportViaRelay: false });
     } finally {
@@ -1534,8 +1944,11 @@ export function createFlowTaskPoller(deps = {}) {
     if (afterTask) return afterTask;
     if (outcome.status === "report_failed") {
       if (!isRelayAggregating()) {
-        if (outcome.errorCode === "auth_required") await schedule(FLOW_TASK_DEFAULTS.authBackoffMs, epoch);
-        else await backoff(outcome.errorCode, epoch);
+        if (outcome.errorCode === "auth_required" || outcome.errorCode === "cross_site_forbidden") {
+          await schedule(FLOW_TASK_DEFAULTS.authBackoffMs, epoch);
+        } else {
+          await backoff(outcome.errorCode, epoch);
+        }
       }
       return { ok: false, code: "report_failed", task: task.taskId };
     }
@@ -1647,7 +2060,11 @@ export function createFlowTaskPoller(deps = {}) {
       clearArmedTimer();
       return { skipped: true, reason: "relay_connected" };
     }
-    if (timer != null || inPoll || busy) return { skipped: true, reason: timer != null ? "active_timer" : "busy" };
+    if (busy) {
+      await armTaskWatchdogAlarm(generation);
+      return { skipped: true, reason: "busy" };
+    }
+    if (timer != null || inPoll) return { skipped: true, reason: timer != null ? "active_timer" : "busy" };
     return poll();
   }
 
@@ -1816,6 +2233,7 @@ export function createFlowTaskPoller(deps = {}) {
       revokedState = null;
       await clearAlarm();
       await sessionStorage.remove?.(FLOW_TASK_STORAGE_KEYS.instanceId);
+      await storage.remove?.(FLOW_TASK_STORAGE_KEYS.lastInstanceId);
       await storeStatus({ state: "idle", deviceId, nextPollAt: 0, lastTask: null, lastError: "" });
       return true;
     });

@@ -7,6 +7,7 @@
 
 import { createTokenRecord } from "../bridge/auth.js";
 import { createBridge, createDefaultEnv } from "../bridge/index.js";
+import { BridgeError } from "../bridge/protocol.js";
 import { FLOW_TASK_DEFAULTS } from "../flow-release/task-contract.js";
 import {
   BRIDGE_ACT_TOOLS,
@@ -361,9 +362,29 @@ export function createBridgeExecutor(deps = {}) {
           ),
         ]);
 
+        const wrapHeadlessInject = (fn) => (
+          typeof fn === "function"
+            ? async (tabId, func, args = [], opts = {}) => {
+                const nextOpts = opts && typeof opts === "object"
+                  ? { ...opts, interactive: false }
+                  : { interactive: false };
+                try {
+                  return await fn(tabId, func, args, nextOpts);
+                } catch (err) {
+                  if (err?.code === "PAGE_ACCESS_DENIED" && !(err instanceof BridgeError)) {
+                    throw new BridgeError("PAGE_ACCESS_DENIED", err?.message || "未授予权限。", { retryable: false });
+                  }
+                  throw err;
+                }
+              }
+            : fn
+        );
+
         const baseEnv = createEnv();
         const scopedEnv = {
           ...baseEnv,
+          ...(typeof baseEnv?.inject === "function" ? { inject: wrapHeadlessInject(baseEnv.inject) } : {}),
+          ...(typeof baseEnv?.injectFrames === "function" ? { injectFrames: wrapHeadlessInject(baseEnv.injectFrames) } : {}),
           ...(typeof baseEnv?.getSettings === "function" ? {} : { getSettings: async () => ({}) }),
           ...(typeof baseEnv?.now === "function" ? {} : { now }),
           getAgentTokens: async () => [readToken.record, actToken.record],
@@ -480,17 +501,19 @@ export function createBridgeExecutor(deps = {}) {
       };
     }
 
+    const baseResult = isPlainObject(res.result) ? res.result : { data: res.result ?? null };
     const output = Array.isArray(res.artifacts) && res.artifacts.length > 0
-      ? { ...(isPlainObject(res.result) ? res.result : { data: res.result }), artifacts: res.artifacts }
-      : res.result;
+      ? { ...baseResult, artifacts: res.artifacts }
+      : baseResult;
 
     const clamped = clampBridgeResult(output, opts?.maxResultBytes ?? maxResultBytes);
+    const safeResult = isPlainObject(clamped) ? clamped : { data: clamped ?? null };
     return {
       ok: true,
       tool: spec.toolName,
       category: spec.category,
       capabilityId: spec.capabilityId,
-      result: clamped,
+      result: safeResult,
     };
   }
 

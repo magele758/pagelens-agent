@@ -23,13 +23,20 @@ const TAG_SEPARATORS = /[,，、\n\r;；]+/;
 
 const MODEL_PROXY_SUFFIX = /\/api\/model-proxy(?:\/v1)?$/i;
 
+function isLoopbackHostname(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  return host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+}
+
 export function normalizeCrmBaseUrl(raw) {
   const value = String(raw ?? "").trim().replace(/\/+$/, "");
   if (!value) return "";
   try {
     const parsed = new URL(value);
-    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return "";
-    if (!parsed.hostname) return "";
+    if (!parsed.hostname || parsed.username || parsed.password) return "";
+    if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopbackHostname(parsed.hostname))) {
+      return "";
+    }
     return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, "");
   } catch {
     return "";
@@ -1001,6 +1008,15 @@ export async function uploadXhsLeadsToCrm({
     }
     if (isCloudOnly(status, json, text)) {
       return fail("cloud_only", withRequestId(textMessage(json, text, "CRM 仅在云端节点可用（CLOUD_ONLY）。"), requestId), {
+        status,
+        crmUrl,
+        baseUrl: cleanBase,
+        ...partialReceipt(parts, meta),
+        ...requestIdField,
+      });
+    }
+    if (status === 404) {
+      return fail("crm_disabled", withRequestId("当前环境未启用 CRM 服务。", requestId), {
         status,
         crmUrl,
         baseUrl: cleanBase,

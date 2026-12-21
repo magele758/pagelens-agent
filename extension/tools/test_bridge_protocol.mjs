@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { BridgeError, ERROR_CODES, makeArtifact, toBridgeError, validateRequest } from "../lib/bridge/protocol.js";
 import { DEFAULT_ALLOWED_ORIGINS, isUrlAllowed, normalizeBridgeSettings, originMatches } from "../lib/bridge/policy.js";
 import { createBridge } from "../lib/bridge/index.js";
+import { createBridgeExecutor } from "../lib/relay/bridge-executor.js";
 import { defaultSettings, normalizeSettings } from "../lib/storage.js";
 
 // ---- policy ----
@@ -371,5 +372,83 @@ assert.ok(res.result.entries.some((e) => e.code === ERROR_CODES.ORIGIN_NOT_ALLOW
 settings = { ...settings, agentBridgeEnabled: false };
 res = await req("list_tabs");
 assert.equal(res.error.code, ERROR_CODES.DISABLED);
+
+// ---- bridge-executor wrapping & headless interactive:false ----
+{
+  const isPlainObject = (v) => v != null && typeof v === "object" && !Array.isArray(v) && Object.getPrototypeOf(v) === Object.prototype;
+  const seenInjectOpts = [];
+  const executor = createBridgeExecutor({
+    allowedOrigins: ["*"],
+    createEnv: () => ({
+      getSettings: async () => ({ agentBridgeEnabled: true, agentBridgeOrigins: ["*"] }),
+      tabs: {
+        get: async (id) => TABS.get(id),
+        query: async () => [...TABS.values()],
+      },
+      windows: {
+        getAll: async () => [{ id: 1, focused: true, state: "normal", type: "normal", incognito: false, tabs: [...TABS.values()] }],
+      },
+      inject: async (_tabId, _fn, _args, opts) => {
+        seenInjectOpts.push({ via: "inject", opts });
+        return [{ tag: "P", text: "paragraph" }];
+      },
+      injectFrames: async (_tabId, _fn, _args, opts) => {
+        seenInjectOpts.push({ via: "injectFrames", opts });
+        const err = new Error("未授予权限。");
+        err.code = "PAGE_ACCESS_DENIED";
+        throw err;
+      },
+      cdp: { send: async () => ({}) },
+      clipboard: { write: async () => ({ via: "mock" }) },
+      platform: () => "mac",
+      sleep: async () => {},
+      now: () => Date.now(),
+      extensionVersion: () => "test",
+    }),
+  });
+
+  const tabsRes = await executor.execute("bridge.read:list_tabs", {});
+  assert.equal(tabsRes.ok, true);
+  assert.equal(isPlainObject(tabsRes.result), true, "list_tabs must return a plain object");
+  assert.equal(Array.isArray(tabsRes.result.data), true);
+  assert.deepEqual(tabsRes.result.data.map((t) => t.id), [1, 2, 3]);
+
+  const winsRes = await executor.execute("bridge.read:list_windows", {});
+  assert.equal(winsRes.ok, true);
+  assert.equal(isPlainObject(winsRes.result), true, "list_windows must return a plain object");
+  assert.equal(Array.isArray(winsRes.result.data), true);
+  assert.equal(winsRes.result.data[0].id, 1);
+
+  const domRes = await executor.execute("bridge.read:query_dom", { tabId: 1, selector: "p" });
+  assert.equal(domRes.ok, true);
+  assert.equal(isPlainObject(domRes.result), true, "query_dom must return a plain object");
+  assert.deepEqual(domRes.result, { data: [{ tag: "P", text: "paragraph" }] });
+  assert.equal(seenInjectOpts[0].via, "inject");
+  assert.equal(seenInjectOpts[0].opts.interactive, false, "headless inject must pass interactive: false");
+
+  const deniedRes = await executor.execute("bridge.read:snapshot_controls", { tabId: 1 });
+  assert.equal(deniedRes.ok, false);
+  assert.equal(deniedRes.errorCode, "PAGE_ACCESS_DENIED");
+  assert.equal(seenInjectOpts[1].via, "injectFrames");
+  assert.equal(seenInjectOpts[1].opts.interactive, false, "headless injectFrames must pass interactive: false");
+
+  // Non-object + artifacts wraps into { data, artifacts } plain object
+  const artifactExecutor = createBridgeExecutor({
+    bridge: {
+      async call() {
+        return {
+          ok: true,
+          result: ["a", "b"],
+          artifacts: [makeArtifact("out.txt", "text/plain", "hello")],
+        };
+      },
+    },
+  });
+  const withArtifacts = await artifactExecutor.execute("bridge.read:list_tabs", {});
+  assert.equal(withArtifacts.ok, true);
+  assert.equal(isPlainObject(withArtifacts.result), true);
+  assert.deepEqual(withArtifacts.result.data, ["a", "b"]);
+  assert.equal(withArtifacts.result.artifacts.length, 1);
+}
 
 console.log("bridge protocol tests passed");

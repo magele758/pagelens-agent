@@ -1444,4 +1444,56 @@ await test("导航落地未通过排序校验但页内存在登录墙或验证�
   }
 });
 
+await test("prod CRM captures 返回 404 时记录冷却，后续采集不再重复请求后端", async () => {
+  const storage = memoryStorage();
+  const calls = [];
+  const fetchImpl = async (url, init = {}) => {
+    const href = String(url);
+    calls.push({ href, method: init.method || "GET" });
+    if (href.endsWith("/api/identity")) return crmIdentityResponse();
+    return new Response(JSON.stringify({ ok: false, error: "Not Found" }), {
+      status: 404,
+      headers: { "Content-Type": "application/json" },
+    });
+  };
+  const firstNote = "prodNote01";
+  const secondNote = "prodNote02";
+  const run1Harness = createHarness({
+    search: { 护肤: { notes: [note(firstNote, "笔记1", 900)] } },
+    details: { [firstNote]: detailFor(firstNote, { comments: [comment("userProd1", "求链接")] }) },
+  });
+  const report1 = await runXhsLeadDiscovery({
+    ...run1Harness.opts,
+    storage,
+    keywords: ["护肤"],
+    fetchImpl,
+    flowReleaseStatus: CRM,
+    crm: { requestPermission: async () => true, baseUrl: CRM.baseUrl, flowReleaseStatus: CRM },
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.equal(report1.summary.backendDedupSynced, false);
+  assert.equal(report1.summary.backendDedupSource, "crm_captures");
+  const callsAfterRun1 = calls.length;
+  assert.ok(callsAfterRun1 > 0);
+
+  // Second run within cooldown should make zero remote HTTP calls while local dedup still skips firstNote.
+  const run2Harness = createHarness({
+    search: { 护肤: { notes: [note(firstNote, "笔记1", 900), note(secondNote, "笔记2", 800)] } },
+    details: { [secondNote]: detailFor(secondNote, { comments: [comment("userProd2", "求报价")] }) },
+  });
+  const report2 = await runXhsLeadDiscovery({
+    ...run2Harness.opts,
+    storage,
+    keywords: ["护肤"],
+    fetchImpl,
+    flowReleaseStatus: CRM,
+    crm: { requestPermission: async () => true, baseUrl: CRM.baseUrl, flowReleaseStatus: CRM },
+    criteria: baseCriteria({ maxNotes: 1 }),
+  });
+  assert.equal(calls.length, callsAfterRun1);
+  assert.equal(report2.summary.backendDedupSynced, false);
+  assert.deepEqual(run2Harness.state.clicks, [secondNote]);
+  assert.equal(report2.summary.skippedPreviouslyCollected, 1);
+});
+
 console.log(`${passed} XHS runtime dedup tests passed`);

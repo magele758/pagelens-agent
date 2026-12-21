@@ -8685,3 +8685,101 @@ test("migrateDefaultDirect disables legacy relay once, wakes direct polling, and
     await client.disconnect({ keepEnabled: false }).catch(() => {});
   }
 });
+
+test("relay->direct switch rotates deviceId without revokedState and cold-wake disabled relay avoids storage/poller churn", async () => {
+  // Part A: migrateDefaultDirect rotates deviceId for a previously paired relay device
+  {
+    const storage = createMemoryStorage();
+    const oldDeviceId = "pl-paired-relay-device-01";
+    await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+      enabled: true,
+      baseUrl: GATEWAY,
+      deviceId: oldDeviceId,
+      deviceGeneration: 3,
+    });
+    await storage.set(FLOW_RELEASE_DEVICE_ID_KEY, oldDeviceId);
+    await saveRelayConfig({
+      enabled: true,
+      preferredLeader: true,
+      port: 47821,
+      relayId: "plr_host_paired_01",
+      browserToken: "paired-token-01",
+      authSeq: 4,
+    }, storage);
+
+    const client = createRelayClient({
+      storage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      alarms: { async create() {}, async clear() {} },
+      fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+      createWebSocket: () => createMockWebSocket(),
+    });
+    try {
+      const migrated = await client.migrateDefaultDirect();
+      assert.deepEqual(migrated, { migrated: true, disabledRelay: true });
+      const flowCfg = await storage.get(FLOW_RELEASE_STORAGE_KEYS.config);
+      assert.match(flowCfg.deviceId, /^pl-/);
+      assert.notEqual(flowCfg.deviceId, oldDeviceId);
+      assert.equal(flowCfg.deviceGeneration, 4);
+      assert.equal(await storage.get(FLOW_RELEASE_DEVICE_ID_KEY), flowCfg.deviceId);
+      assert.equal(await storage.get(FLOW_RELEASE_STORAGE_KEYS.revokedState), undefined);
+
+      // Calling setEnabled(false) again while already disabled must NOT rotate a second time.
+      const rotatedOnceId = flowCfg.deviceId;
+      await client.setEnabled(false);
+      assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).deviceId, rotatedOnceId);
+    } finally {
+      await client.disconnect({ keepEnabled: false }).catch(() => {});
+    }
+  }
+
+  // Part B: Cold-wake onConfigChanged & redundant disconnect({ keepEnabled: false }) cause zero storage/poller churn when already disabled
+  {
+    const baseStorage = createMemoryStorage();
+    await saveRelayConfig({ enabled: false, preferredLeader: false }, baseStorage);
+    await baseStorage.set(RELAY_STATUS_STORAGE_KEY, {
+      enabled: false,
+      connected: false,
+      state: "disabled",
+      role: "direct",
+      mode: "direct",
+      browserCount: 0,
+    });
+    const writes = [];
+    const trackedStorage = {
+      get: (key) => baseStorage.get(key),
+      set: async (key, value) => {
+        writes.push(key);
+        await baseStorage.set(key, value);
+      },
+      remove: async (key) => {
+        writes.push(`remove:${key}`);
+        await baseStorage.remove(key);
+      },
+    };
+    const pollerEvents = [];
+    const client = createRelayClient({
+      storage: trackedStorage,
+      sessionStorage: createMemoryStorage(),
+      ports: [47821],
+      alarms: { async create() {}, async clear() {} },
+      flowTasks: {
+        onRelayStateChanged(event) {
+          pollerEvents.push(event);
+        },
+      },
+    });
+    const snap1 = await client.onConfigChanged();
+    assert.equal(snap1.enabled, false);
+    assert.equal(snap1.state, "disabled");
+    assert.deepEqual(writes, []);
+    assert.deepEqual(pollerEvents, []);
+
+    const snap2 = await client.disconnect({ keepEnabled: false });
+    assert.equal(snap2.enabled, false);
+    assert.equal(snap2.state, "disabled");
+    assert.deepEqual(writes, []);
+    assert.deepEqual(pollerEvents, []);
+  }
+});

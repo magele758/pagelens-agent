@@ -595,7 +595,7 @@ test("expands the CRM address form when unset, then uploads after the address is
         updated: 0,
         syncedIndices: [0],
         items: [{ index: 0, crmLeadId: "crm-new", action: "created" }],
-        crmUrl: "http://10.0.0.8:8811/ai-agent-web/crm",
+        crmUrl: "https://10.0.0.8:8811/ai-agent-web/crm",
         baseUrl: request.baseUrl,
       };
     },
@@ -611,16 +611,16 @@ test("expands the CRM address form when unset, then uploads after the address is
   assert.match(byId("status").textContent, /公司网关地址/u);
   assert.equal(byId("status").hasAttribute("data-error"), true);
 
-  byId("crm-base-url").value = "http://10.0.0.8:8811";
+  byId("crm-base-url").value = "https://10.0.0.8:8811";
   byId("crm-save-url").click();
   await t.waitFor(() => assert.equal(byId("open-crm").hidden, false));
-  assert.equal(byId("open-crm").href, "http://10.0.0.8:8811/ai-agent-web/crm");
-  assert.equal(storage.data[XHS_CRM_BASE_URL_KEY], "http://10.0.0.8:8811");
-  assert.match(byId("status").textContent, /已保存 CRM 地址 http:\/\/10\.0\.0\.8:8811/u);
+  assert.equal(byId("open-crm").href, "https://10.0.0.8:8811/ai-agent-web/crm");
+  assert.equal(storage.data[XHS_CRM_BASE_URL_KEY], "https://10.0.0.8:8811");
+  assert.match(byId("status").textContent, /已保存 CRM 地址 https:\/\/10\.0\.0\.8:8811/u);
   byId("upload-crm").click();
   await t.waitFor(() => assert.equal(byId("lead-list").querySelector(".xhs-crm-badge")?.textContent, "已入 CRM"));
   assert.equal(uploads.length, 1);
-  assert.equal(uploads[0].baseUrl, "http://10.0.0.8:8811");
+  assert.equal(uploads[0].baseUrl, "https://10.0.0.8:8811");
   assert.equal(uploads[0].selectedIndices, undefined);
   assert.equal(source.leads[0].crmLeadId, "crm-new");
   assert.equal(source.leads[1].crmSyncedAt, undefined);

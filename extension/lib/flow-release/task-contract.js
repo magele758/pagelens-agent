@@ -10,6 +10,7 @@ export const FLOW_TASK_POLL_ALARM = "pagelens.flowTaskPoller.v1";
 export const FLOW_TASK_STORAGE_KEYS = Object.freeze({
   status: "pagelens.flowTaskPoller.status.v1",
   instanceId: "pagelens.flowTaskPoller.instanceId.v1",
+  lastInstanceId: "pagelens.flowTaskPoller.lastInstanceId.v1",
   deviceName: "pagelens.flowRelease.deviceName.v1",
   taskPollingEnabled: "pagelens.flowRelease.taskPollingEnabled.v1",
 });
@@ -51,6 +52,7 @@ export const FLOW_TASK_DEFAULTS = Object.freeze({
   authBackoffMs: 300_000,
   jitterRatio: 0.15,
   maxResultBytes: 256 * 1024,
+  maxErrorCodeLen: 64,
   maxDeviceNameLen: 80,
   maxAccountSlotLen: 80,
 });

@@ -123,19 +123,39 @@ export function isShellVersionCompatible(shellVersion, minVersion, maxVersion = 
 }
 
 /**
- * Chrome 的 host permission 不能带端口。`protocol//hostname/*` 匹配该主机上的全部端口。
- * 无效 URL，或协议不是 http/https，返回空字符串。
+ * 规范化公司网关基础地址：只接受 http/https，拒绝 ?query、#hash 和 user:pass@ 凭据，并去掉末尾斜杠。
  */
-export function gatewayOriginPattern(baseUrl) {
-  const raw = String(baseUrl ?? "").trim();
-  if (!raw) return "";
+export function normalizeBaseUrl(raw) {
+  const value = String(raw ?? "").trim();
+  if (!value || value.includes("?") || value.includes("#")) return "";
   let url;
   try {
-    url = new URL(raw);
+    url = new URL(value);
   } catch {
     return "";
   }
   if (url.protocol !== "http:" && url.protocol !== "https:") return "";
+  if (url.username || url.password) return "";
+  if (url.search || url.hash) return "";
+  let hostname = String(url.hostname || "");
+  if (hostname.startsWith("[") && hostname.endsWith("]")) hostname = hostname.slice(1, -1);
+  if (!hostname || hostname === "*") return "";
+  return url.href.replace(/\/+$/, "");
+}
+
+/**
+ * Chrome 的 host permission 不能带端口。`protocol//hostname/*` 匹配该主机上的全部端口。
+ * 无效 URL，或协议不是 http/https，或含 query/hash/凭据，返回空字符串。
+ */
+export function gatewayOriginPattern(baseUrl) {
+  const normalized = normalizeBaseUrl(baseUrl);
+  if (!normalized) return "";
+  let url;
+  try {
+    url = new URL(normalized);
+  } catch {
+    return "";
+  }
   let hostname = String(url.hostname || "");
   if (hostname.startsWith("[") && hostname.endsWith("]")) hostname = hostname.slice(1, -1);
   if (!hostname || hostname === "*") return "";
@@ -151,7 +171,7 @@ export function industryHeaders(code) {
 
 export function normalizeFlowReleaseConfig(raw = {}) {
   const obj = raw && typeof raw === "object" ? raw : {};
-  const baseUrl = String(obj.baseUrl || "").trim().replace(/\/+$/, "");
+  const baseUrl = normalizeBaseUrl(obj.baseUrl);
   const trustedPublicKeys = {};
   if (obj.trustedPublicKeys && typeof obj.trustedPublicKeys === "object") {
     for (const [kid, pub] of Object.entries(obj.trustedPublicKeys)) {
@@ -181,18 +201,38 @@ function isRevokedMarker(value) {
   return normalizeRevokedToken(value) === DEVICE_REVOKED_ERROR;
 }
 
+function hasExplicitNonDeviceError(body, err) {
+  const tokens = [];
+  if (body && typeof body === "object") {
+    tokens.push(body.code, body.error);
+    const inner = body.data && typeof body.data === "object" ? body.data : null;
+    if (inner) tokens.push(inner.code, inner.error);
+  }
+  if (err && typeof err === "object") {
+    tokens.push(err.code, err.error);
+  }
+  return tokens.some((value) => {
+    const token = normalizeRevokedToken(value);
+    return token !== "" && token !== DEVICE_REVOKED_ERROR;
+  });
+}
+
 export function isDeviceRevokedResponse(status, body, err) {
-  const numericStatus = Number(status);
-  if (Number.isFinite(numericStatus) && numericStatus === 410) return true;
   if (err && typeof err === "object") {
     if (err.name === "DeviceRevokedError") return true;
-    if (Number(err.status) === 410) return true;
     if (isRevokedMarker(err.code) || isRevokedMarker(err.error)) return true;
   }
   if (body && typeof body === "object") {
     if (isRevokedMarker(body.error) || isRevokedMarker(body.code)) return true;
     const inner = body.data && typeof body.data === "object" ? body.data : null;
     if (inner && (isRevokedMarker(inner.error) || isRevokedMarker(inner.code))) return true;
+  }
+  const numericStatus = Number(status);
+  const errStatus = err && typeof err === "object" ? Number(err.status) : NaN;
+  const isGone = (Number.isFinite(numericStatus) && numericStatus === 410)
+    || (Number.isFinite(errStatus) && errStatus === 410);
+  if (isGone) {
+    return !hasExplicitNonDeviceError(body, err);
   }
   return false;
 }

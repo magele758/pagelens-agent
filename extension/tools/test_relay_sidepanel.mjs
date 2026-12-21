@@ -3162,3 +3162,229 @@ test("quick connect never stays green on cached relay or direct polling/catalog 
   assert.notEqual(ctxB.q("[data-flow-release=quick-status]").dataset.tone, "ok");
   assert.doesNotMatch(ctxB.q("[data-flow-release=quick-status]").textContent, /已一键连接|已通过本机中继连接/);
 });
+
+test("quick connect prefers user-edited baseUrl when unlocked, updates ops link on input, and uses pl.relay.status directly", async (t) => {
+  const seenBases = [];
+  const opened = [];
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      lockedByPackagedDefaults: false,
+      enabled: false,
+      baseUrl: "http://localhost:8811",
+      opsUrl: "http://localhost:8811/ai-agent-web/ops",
+      taskPollingEnabled: false,
+    },
+    tabs: {
+      create: async (options) => {
+        opened.push(options.url);
+        return { id: 42 };
+      },
+    },
+    flowRelease: {
+      connectGateway: async ({ baseUrl }) => {
+        seenBases.push(baseUrl);
+        return { ok: false, code: "auth_required", message: "未登录公司网关" };
+      },
+    },
+  });
+  await flushMicrotasks();
+
+  const baseInput = ctx.q("#flow-release-base-url");
+  const opsLink = ctx.q("#flow-release-ops-link");
+  assert.equal(baseInput.getAttribute("placeholder"), "https://allinone.uban360.com/aipaas-cgw/ai-agent-node");
+
+  // Typing a new gateway URL immediately updates #flow-release-ops-link via input listener
+  const newUrl = "https://10.2.31.12:21006/aipaas-cgw/ai-agent-node";
+  baseInput.value = newUrl;
+  baseInput.dispatchEvent(new ctx.window.Event("input", { bubbles: true }));
+  assert.equal(opsLink.hidden, false);
+  assert.equal(opsLink.getAttribute("href"), `${newUrl}/ai-agent-web/ops`);
+
+  // Quick connect uses the user-edited baseUrl rather than stale lastConfig.baseUrl, and opens its ops login tab
+  ctx.q("#btn-flow-release-quick-connect").click();
+  await flushMicrotasks(12);
+  assert.deepEqual(seenBases, [newUrl]);
+  assert.deepEqual(opened, [`${newUrl}/ai-agent-web/ops`]);
+  assert.equal(opsLink.getAttribute("href"), `${newUrl}/ai-agent-web/ops`);
+  assert.equal(ctx.sentMessages.some((m) => m?.type === "pl.relay.getStatus"), false);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("quick connect auto-selects active/default industry on Industry Edition, short-circuits on catalog deviceRevoked, and rotates paired relay deviceId", async (t) => {
+  // Part A: Industry Edition auto-selects default/general industry before saving config
+  {
+    const savedPatches = [];
+    const rotatedCalls = [];
+    let relay = {
+      enabled: true,
+      connected: true,
+      state: "connected",
+      role: "leader",
+      isAuthLeader: true,
+      mode: "relay_token",
+      relayId: "plr_host_qc",
+      paired: true,
+      browserCount: 1,
+    };
+    const ctx = mountPanel(t, {
+      flowStatus: connectedGatewayStatus({ taskPollingEnabled: false, industryCode: "" }),
+      onMessage: async (message) => {
+        assert.notEqual(message?.type, "pl.relay.getStatus", "must never call unsupported pl.relay.getStatus");
+        if (message?.type === "pl.relay.setEnabled" && message.enabled === false) {
+          relay = { enabled: false, connected: false, state: "disabled", role: "direct", mode: "direct", browserCount: 0 };
+        }
+        return { ok: true, value: relay };
+      },
+      flowRelease: {
+        connectGateway: async () => ({
+          ok: true,
+          status: connectedGatewayStatus({ taskPollingEnabled: false, industryCode: "" }),
+        }),
+        fetchCatalog: async () => ({
+          ok: true,
+          mode: "remote",
+          flows: [],
+          identity: { tenantId: "acme", userId: "9", identify: "1", edition: "0" },
+        }),
+        listIndustries: async () => [
+          { code: "0", label: "通用", builtin: true },
+          { code: "6", label: "跨境电商" },
+        ],
+        saveConfig: async (patch) => {
+          savedPatches.push(patch);
+          return { ...connectedGatewayStatus(), ...patch, taskPollingEnabled: true };
+        },
+        rotateDeviceIdForDirect: async (opts) => {
+          rotatedCalls.push(opts);
+          return {
+            ok: true,
+            rotated: true,
+            deviceId: "pl-rotated-direct-01",
+            status: connectedGatewayStatus({ deviceId: "pl-rotated-direct-01", industryCode: "0" }),
+          };
+        },
+      },
+    });
+    await flushMicrotasks(12);
+    ctx.q("#btn-flow-release-quick-connect").click();
+    await flushMicrotasks(24);
+    assert.deepEqual(savedPatches, [{ taskPollingEnabled: true, industryCode: "0" }]);
+    assert.equal(ctx.q("#flow-release-industry-code").value, "0");
+    assert.equal(rotatedCalls.length, 1);
+    assert.match(ctx.q("[data-flow-release=device]").textContent, /pl-rotated-direct-01/);
+    assert.equal(ctx.sentMessages.some((m) => m?.type === "pl.relay.getStatus"), false);
+  }
+
+  // Part B: fetchCatalog returning deviceRevoked: true short-circuits without listIndustries/saveConfig/pollNow
+  {
+    const calls = [];
+    const ctx = mountPanel(t, {
+      flowStatus: connectedGatewayStatus({ taskPollingEnabled: false }),
+      flowRelease: {
+        connectGateway: async () => {
+          calls.push("connect");
+          return { ok: true, status: connectedGatewayStatus({ taskPollingEnabled: false }) };
+        },
+        fetchCatalog: async () => {
+          calls.push("catalog");
+          return { ok: false, mode: "remote", deviceRevoked: true, code: "DEVICE_REVOKED", error: "device_revoked", flows: [] };
+        },
+        listIndustries: async () => {
+          calls.push("industries");
+          return [];
+        },
+        saveConfig: async () => {
+          calls.push("save");
+          return {};
+        },
+      },
+    });
+    await flushMicrotasks(12);
+    ctx.q("#btn-flow-release-quick-connect").click();
+    await flushMicrotasks(20);
+    assert.deepEqual(calls, ["connect", "catalog"]);
+    assert.equal(ctx.sentMessages.some((m) => m?.type === "pl.flowTasks.pollNow"), false);
+    assert.equal(ctx.q("[data-flow-release=revoked-banner]").hidden, false);
+    assert.equal(ctx.q("[data-flow-release=quick-status]").dataset.tone, "alert");
+    assert.match(ctx.q("[data-flow-release=quick-status]").textContent, /设备已撤销/);
+  }
+});
+
+test("reconnectButton preserves error status from refreshAfterChange instead of overwriting with success", async (t) => {
+  const ctx = mountPanel(t, {
+    flowStatus: {
+      revoked: true,
+      enabled: true,
+      lockedByPackagedDefaults: true,
+      baseUrl: "https://gw.example.com/ai-agent-node",
+      deviceId: "",
+      revokedState: {
+        revoked: true,
+        reason: "device_revoked",
+        gatewayBase: "https://gw.example.com/ai-agent-node",
+      },
+    },
+    onCatalogRefresh: async () => ({
+      mode: "remote",
+      ok: false,
+      code: "auth_required",
+      flows: [],
+      message: "未登录公司网关。请先点「打开管理台 / 登录」完成登录，再点「检查更新并同步」。",
+    }),
+    flowRelease: {
+      reconnectDevice: async () => ({
+        ok: true,
+        deviceId: "pl-reconnected-01",
+        status: connectedGatewayStatus({ lockedByPackagedDefaults: true, deviceId: "pl-reconnected-01" }),
+      }),
+    },
+  });
+  await flushMicrotasks(12);
+  ctx.q("#btn-flow-release-reconnect").click();
+  await flushMicrotasks(20);
+  const statusEl = ctx.q("[data-flow-release=status]");
+  assert.equal(statusEl.dataset.tone, "alert");
+  assert.match(statusEl.textContent, /未登录公司网关/);
+  assert.doesNotMatch(statusEl.textContent, /已生成新设备 ID 并重新连接/);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});
+
+test("devForm submit clears revokedState and recovers a revoked device", async (t) => {
+  let connectCount = 0;
+  let status = {
+    enabled: false,
+    lockedByPackagedDefaults: false,
+    baseUrl: "https://gw.example.com/ai-agent-node",
+    deviceId: "",
+    revoked: true,
+    revokedState: {
+      revoked: true,
+      reason: "device_removed",
+      gatewayBase: "https://gw.example.com/ai-agent-node",
+    },
+  };
+  const ctx = mountPanel(t, {
+    flowStatus: status,
+    flowRelease: {
+      getStatus: async () => status,
+      connectGateway: async ({ baseUrl }) => {
+        connectCount += 1;
+        status = connectedGatewayStatus({ lockedByPackagedDefaults: false, baseUrl, deviceId: "pl-dev-fresh-01" });
+        return { ok: true, deviceId: "pl-dev-fresh-01", status };
+      },
+      saveConfig: async (patch) => {
+        status = { ...status, ...patch };
+        return status;
+      },
+    },
+  });
+  await flushMicrotasks(12);
+  assert.equal(ctx.q("[data-flow-release=revoked-banner]").hidden, false);
+  ctx.q("#flow-release-base-url").value = "https://gw.example.com/ai-agent-node";
+  ctx.q("#flow-release-dev-form").dispatchEvent(new ctx.window.Event("submit", { bubbles: true, cancelable: true }));
+  await flushMicrotasks(20);
+  assert.equal(connectCount, 1);
+  assert.equal(ctx.q("[data-flow-release=revoked-banner]").hidden, true);
+  assert.match(ctx.q("[data-flow-release=device]").textContent, /pl-dev-fresh-01/);
+  assert.deepEqual(ctx.jsdomErrors, []);
+});

@@ -3935,6 +3935,44 @@ test("analyzeXhsLeadsWithModel merges out-of-order split failures in batch index
   assert.equal(result.leads.find(lead => lead.userId === "u2-0").aiAnalyzed, true);
 });
 
+test("analyzeXhsLeadsWithModel with Bot completion classifies HTTP 400 content_filter and 422 -702 without leaking raw upstream text", async () => {
+  const baseUrl = "https://gateway.example.org";
+  const secret = "SECRET_UPSTREAM_4XX_PII";
+  for (const tc of [
+    {
+      label: "HTTP 400 content_filter",
+      response: () => Response.json({ error: { code: "content_filter", message: secret } }, { status: 400 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.CONTENT_FILTERED,
+    },
+    {
+      label: "HTTP 422 -702 auth_required",
+      response: () => Response.json({ code: -702, message: secret }, { status: 422 }),
+      expectedCode: BOT_MODEL_ERROR_CODES.AUTH_REQUIRED,
+    },
+  ]) {
+    let calls = 0;
+    const result = await analyzeXhsLeadsWithModel({
+      notesWithDetails: [{ noteId: "n1", title: "防晒", content: "正文" }],
+      leads: [
+        { userId: "u1", nickname: "甲", role: "commenter", intentScore: 10, tier: "watch", sourceNoteId: "n1", commentExcerpt: "求推荐" },
+        { userId: "u2", nickname: "乙", role: "commenter", intentScore: 10, tier: "watch", sourceNoteId: "n1", commentExcerpt: "怎么买" },
+      ],
+      marketingGoal: "找买家",
+      complete: createXhsBotCompletion({ baseUrl }, {
+        fetchImpl: async () => {
+          calls += 1;
+          return tc.response();
+        },
+      }),
+    });
+    assert.equal(calls, 1, tc.label);
+    assert.equal(result.analysisStatus.status, "failed", tc.label);
+    assert.equal(result.analysisStatus.errorCode, tc.expectedCode, tc.label);
+    assert.equal(String(result.analysisStatus.warning || "").includes(secret), false, tc.label);
+    assert.equal(String(result.analysisStatus.errorCode || "").includes(secret), false, tc.label);
+  }
+});
+
 const failures = [];
 for (const [name, fn] of tests) {
   try {

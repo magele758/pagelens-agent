@@ -1,4 +1,4 @@
-import { FLOW_RELEASE_STORAGE_KEYS } from "../lib/flow-release/contract.js";
+import { FLOW_RELEASE_STORAGE_KEYS, normalizeBaseUrl } from "../lib/flow-release/contract.js";
 import { FLOW_RELEASE_MESSAGES, FLOW_TASK_STORAGE_KEYS } from "../lib/flow-release/task-contract.js";
 import { ensureOptionalAccess } from "../lib/optional-permissions.js";
 import { getActiveRemoteCatalogSnapshot } from "../flows/catalog-gate.js";
@@ -55,7 +55,7 @@ function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
     if (message.includes("打开管理台")) return message;
     return "未登录公司网关。请先点「打开管理台 / 登录」完成登录，再点「检查更新并同步」。";
   }
-  if (result?.code === "permission_required") {
+  if (result?.code === "permission_required" || result?.code === "cross_site_forbidden") {
     return result.message || "尚未授权访问公司网关，请点击「授权并连接」完成 Chrome 域权限授权。";
   }
   if (!result || result.mode === "local") {
@@ -78,15 +78,8 @@ function catalogMessage(result, currentVersion, { unlocked = false } = {}) {
 }
 
 function draftOpsUrl(raw) {
-  const value = String(raw || "").trim().replace(/\/+$/, "");
-  if (!value) return "";
-  try {
-    const parsed = new URL(value);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
-    return `${value}/ai-agent-web/ops`;
-  } catch {
-    return "";
-  }
+  const value = normalizeBaseUrl(raw);
+  return value ? `${value}/ai-agent-web/ops` : "";
 }
 
 function keyLabel(current) {
@@ -244,6 +237,8 @@ export function sanitizeRelaySnapshot(raw) {
     deviceName: clampText(src.deviceName, 80),
     accountSlot: clampText(src.accountSlot, 80),
     browserVendor: clampText(src.browserVendor, 40),
+    relayId: clampText(src.relayId, 128),
+    paired: src.paired === true,
     hasBrowserToken: src.hasBrowserToken === true,
     lastError: clampText(src.lastError, 160),
     bootstrapError: clampText(src.bootstrapError, 64),
@@ -419,17 +414,23 @@ function pollErrorText(value) {
 
 function isPollAuthFailure(result, allowNested = true) {
   if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+  const code = String(result.code || result.errorCode || "");
+  if (code === "cross_site_forbidden" || code === "permission_required" || String(result.state || "") === "permission_required") {
+    return false;
+  }
   const status = Number(result.status ?? result.httpStatus);
   if (status === 401 || status === 403) return true;
-  const code = String(result.code || result.errorCode || "");
   if (code === "auth_required") return true;
   if (String(result.state || "") === "auth_required") return true;
   if (result.lastError && typeof result.lastError === "object") {
+    const nestedCode = String(result.lastError.code || "");
+    if (nestedCode === "cross_site_forbidden" || nestedCode === "permission_required") return false;
     const nestedStatus = Number(result.lastError.status ?? result.lastError.httpStatus);
     if (nestedStatus === 401 || nestedStatus === 403) return true;
-    if (String(result.lastError.code || "") === "auth_required") return true;
+    if (nestedCode === "auth_required") return true;
   }
   const blob = [result.lastError, result.error, result.message].map(pollErrorText).join(" ");
+  if (/cross_site_forbidden/i.test(blob)) return false;
   if (/登录|401|auth/i.test(blob)) return true;
   if (!allowNested) return false;
   return isPollAuthFailure(result.pollerSnapshot, false) || isPollAuthFailure(result.lastPollerStatus, false);
@@ -1248,7 +1249,10 @@ export function bindFlowReleasePanel(root, {
     if (result?.mode === "local" || result?.code === "auth_required") renderAccount(null);
     else if (result?.identity) renderAccount(result.identity);
     text(count, `已同步工作流：${countVisibleRemoteFlows(result)}`);
-    const alert = result?.code === "auth_required" || result?.code === "permission_required" || result?.ok === false;
+    const alert = result?.code === "auth_required"
+      || result?.code === "permission_required"
+      || result?.code === "cross_site_forbidden"
+      || result?.ok === false;
     setStatus(catalogMessage(result, knownVersion, { unlocked }), alert ? "alert" : "");
     if (opsLink && result?.code === "auth_required") opsLink.hidden = !opsLink.getAttribute("href");
     renderUpdateBox(result?.shellUpdate, result?.shellVersion || knownVersion);
@@ -1447,7 +1451,21 @@ export function bindFlowReleasePanel(root, {
     const catalog = await onCatalogRefresh?.();
     if (catalog) showCatalog(catalog);
     else if (fallback) setStatus(fallback);
+    return catalog;
   }
+
+  const handleBaseInput = () => {
+    if (!opsLink) return;
+    const opsUrl = draftOpsUrl(baseInput?.value) || String(lastConfig?.opsUrl || "").trim();
+    if (opsUrl) {
+      opsLink.href = opsUrl;
+      opsLink.hidden = false;
+    } else {
+      opsLink.hidden = true;
+      opsLink.removeAttribute("href");
+    }
+  };
+  baseInput?.addEventListener("input", handleBaseInput);
 
   const handleCatalogEvent = event => {
     if (event.detail) showCatalog(event.detail);
@@ -1837,14 +1855,18 @@ export function bindFlowReleasePanel(root, {
   }
 
   function quickConnectBaseUrl() {
+    if (unlocked) {
+      const typed = String(baseInput?.value || "").trim();
+      if (typed) return typed;
+    }
     const saved = String(lastConfig?.baseUrl || "").trim();
     if (saved) return saved;
-    return String(baseInput?.value || "").trim();
+    return unlocked ? "" : String(baseInput?.value || "").trim();
   }
 
   function revealOpsLink(baseUrl) {
-    const opsUrl = String(lastConfig?.opsUrl || "").trim()
-      || draftOpsUrl(baseUrl)
+    const opsUrl = draftOpsUrl(baseUrl)
+      || String(lastConfig?.opsUrl || "").trim()
       || draftOpsUrl(lastConfig?.baseUrl)
       || draftOpsUrl(baseInput?.value);
     if (opsLink && opsUrl) {
@@ -1926,7 +1948,7 @@ export function bindFlowReleasePanel(root, {
 
   function syncQuickConnectFromCatalog(result) {
     if (quickConnectInFlight) return;
-    if (result?.code === "auth_required" || result?.code === "permission_required") {
+    if (result?.code === "auth_required" || result?.code === "permission_required" || result?.code === "cross_site_forbidden") {
       if (quickStatus?.dataset.tone === "alert") return;
       quickStatusLocked = true;
       if (quickConnect) delete quickConnect.dataset.connected;
@@ -2030,19 +2052,50 @@ export function bindFlowReleasePanel(root, {
     await openLoginTab(opsUrl);
   }
 
+  function isIndustryEditionIdentity(identity) {
+    if (!identity || typeof identity !== "object") return false;
+    const clientType = String(identity.client_type ?? identity.clientType ?? "").trim();
+    if (clientType === "0" || clientType.startsWith("0-")) return true;
+    const edition = String(identity.edition ?? identity.clientTypeBucket ?? "").trim();
+    return edition === "0" || edition.startsWith("0-");
+  }
+
+  function pickDefaultIndustryCode(rows, identity) {
+    const list = Array.isArray(rows)
+      ? rows.filter((item) => /^[0-9]{1,8}$/.test(String(item?.code ?? "").trim()))
+      : [];
+    const editionCandidates = [identity?.edition, identity?.clientTypeBucket, identity?.clientType, identity?.client_type];
+    for (const candidate of editionCandidates) {
+      const match = /^0-([0-9]{1,8})$/.exec(String(candidate ?? "").trim());
+      if (match && (!list.length || list.some((item) => String(item.code).trim() === match[1]))) {
+        return match[1];
+      }
+    }
+    const active = list.find((item) => item?.active === true || item?.isActive === true);
+    if (active) return String(active.code).trim();
+    const preferred = list.find((item) => item?.isDefault === true || item?.default === true);
+    if (preferred) return String(preferred.code).trim();
+    const general = list.find((item) => String(item.code).trim() === "0");
+    if (general) return "0";
+    return list.length ? String(list[0].code).trim() : "";
+  }
+
   async function loadIndustriesBestEffort() {
-    if (typeof flowRelease.listIndustries !== "function" || !industrySelect) return;
+    if (typeof flowRelease.listIndustries !== "function") return [];
     try {
       const rows = await flowRelease.listIndustries();
-      if (destroyed) return;
+      if (destroyed) return [];
+      const list = Array.isArray(rows) ? rows : [];
       const choices = new Map();
-      for (const item of Array.isArray(rows) ? rows : []) {
+      for (const item of list) {
         const code = String(item?.code ?? "").trim();
         if (code) choices.set(code, String(item.label || code));
       }
       industryLabels = choices;
-      showIndustryOptions(industrySelect.value);
+      if (industrySelect) showIndustryOptions(industrySelect.value);
+      return list;
     } catch { /* an unavailable industries endpoint must not fail quick connect */ }
+    return [];
   }
 
   async function readFreshRelaySnapshot() {
@@ -2052,8 +2105,6 @@ export function bindFlowReleasePanel(root, {
         if (direct) return direct;
       } catch { /* the runtime message channel is the fallback */ }
     }
-    const viaAlias = sanitizeRelaySnapshot(await sendRelayMessage({ type: "pl.relay.getStatus" }));
-    if (viaAlias) return viaAlias;
     return sanitizeRelaySnapshot(await sendRelayMessage({ type: "pl.relay.status" }));
   }
 
@@ -2115,6 +2166,10 @@ export function bindFlowReleasePanel(root, {
       || snapshot?.connected === true
       || (!fresh && relayEnabledInput?.checked === true);
     if (!enabled) return snapshot || null;
+    const hadRelayPairing = Boolean(
+      snapshot?.relayId || snapshot?.paired || snapshot?.hasBrowserToken || snapshot?.connected,
+    );
+    const previousDeviceId = String(lastConfig?.deviceId || "").trim();
     const disableSeq = ++relayStatusSeq;
     const raw = await sendRelayMessage({
       type: "pl.relay.setEnabled",
@@ -2144,6 +2199,25 @@ export function bindFlowReleasePanel(root, {
         };
     if (relayEnabledInput) relayEnabledInput.checked = false;
     renderRelayStatus(next, { seq: disableSeq });
+    if (hadRelayPairing) {
+      const backendDeviceId = clampText(unwrapped?.deviceId, 80);
+      if (backendDeviceId && previousDeviceId && backendDeviceId !== previousDeviceId) {
+        if (lastConfig) lastConfig = { ...lastConfig, deviceId: backendDeviceId };
+        if (!isDeviceRevoked(lastConfig)) text(device, `设备 ID：${backendDeviceId}`);
+      } else if (typeof flowRelease.rotateDeviceIdForDirect === "function") {
+        try {
+          const rotated = await flowRelease.rotateDeviceIdForDirect({ expectedDeviceId: previousDeviceId });
+          if (!destroyed && rotated?.ok && rotated.deviceId) {
+            if (rotated.status && typeof rotated.status === "object") {
+              lastConfig = { ...(lastConfig || {}), ...rotated.status };
+            } else if (lastConfig) {
+              lastConfig = { ...lastConfig, deviceId: rotated.deviceId };
+            }
+            if (!isDeviceRevoked(lastConfig)) text(device, `设备 ID：${rotated.deviceId}`);
+          }
+        } catch { /* direct polling auto-heals if rotation cannot run here */ }
+      }
+    }
     return lastRelaySnapshot;
   }
 
@@ -2179,7 +2253,10 @@ export function bindFlowReleasePanel(root, {
           presentQuickConnectAlert("设备已撤销，重新连接尚未就绪。");
           return;
         }
-        const recovered = await flowRelease.reconnectDevice({ userGesture: true });
+        const reconnectOpts = unlocked && baseUrl && baseUrl !== lastConfig?.baseUrl
+          ? { baseUrl, userGesture: true }
+          : { userGesture: true };
+        const recovered = await flowRelease.reconnectDevice(reconnectOpts);
         if (!recovered || recovered.ok === false) {
           presentQuickConnectAlert(recovered?.message || recovered?.error || "重新连接失败");
           return;
@@ -2225,21 +2302,57 @@ export function bindFlowReleasePanel(root, {
         await presentLoginRequired(baseUrl);
         return;
       }
+      if (catalog && (catalog.deviceRevoked === true || isPollRevoked(catalog))) {
+        showCatalog(catalog);
+        storedRevokedState = asRevokedState(catalog.revokedState) || {
+          revoked: true,
+          reason: clampText(catalog.reason || catalog.error || "", 120) || "device_revoked",
+          gatewayBase: String(lastConfig?.baseUrl || baseUrl || "").trim(),
+        };
+        applyDeviceLifecycle(lastConfig);
+        presentQuickConnectAlert("设备已撤销，请重新连接后再试。");
+        return;
+      }
+      if (catalog && (catalog.code === "cross_site_forbidden" || catalog.code === "permission_required")) {
+        showCatalog(catalog);
+        presentQuickConnectAlert(catalog.message || "尚未授权访问公司网关，请点击「授权并连接」完成 Chrome 域权限授权。");
+        return;
+      }
       if (catalog) showCatalog(catalog);
-      await loadIndustriesBestEffort();
+      const industryRows = await loadIndustriesBestEffort();
+      const identity = catalog?.identity || lastConfig?.identity || null;
+      const currentIndustryCode = String(lastConfig?.industryCode ?? industrySelect?.value ?? "").trim();
+      const autoIndustryCode = !currentIndustryCode && isIndustryEditionIdentity(identity)
+        ? pickDefaultIndustryCode(industryRows, identity)
+        : "";
+      if (autoIndustryCode) {
+        savedIndustry = autoIndustryCode;
+        showIndustryOptions(autoIndustryCode);
+      }
+      const configPatch = {
+        taskPollingEnabled: true,
+        ...(autoIndustryCode ? { industryCode: autoIndustryCode } : {}),
+      };
       if (typeof flowRelease.saveConfig === "function") {
-        const saved = await flowRelease.saveConfig({ taskPollingEnabled: true });
+        const saved = await flowRelease.saveConfig(configPatch);
         const savedConfig = saved && typeof saved === "object" ? saved : {};
         lastConfig = {
           ...(lastConfig || {}),
           ...savedConfig,
           enabled: savedConfig.enabled !== false,
           baseUrl: savedConfig.baseUrl || lastConfig?.baseUrl || baseUrl,
+          ...(autoIndustryCode && !savedConfig.industryCode ? { industryCode: autoIndustryCode } : {}),
           taskPollingEnabled: true,
         };
         if (pollingInput) pollingInput.checked = true;
       } else if (lastConfig) {
-        lastConfig = { ...lastConfig, enabled: true, baseUrl: lastConfig.baseUrl || baseUrl, taskPollingEnabled: true };
+        lastConfig = {
+          ...lastConfig,
+          enabled: true,
+          baseUrl: lastConfig.baseUrl || baseUrl,
+          ...(autoIndustryCode ? { industryCode: autoIndustryCode } : {}),
+          taskPollingEnabled: true,
+        };
         if (pollingInput) pollingInput.checked = true;
       }
       const relaySnapshot = await disableLocalRelayForDirect();
@@ -2352,16 +2465,34 @@ export function bindFlowReleasePanel(root, {
     if (connectButton) connectButton.disabled = true;
     setStatus("正在授权并连接公司网关…");
     try {
-      const result = await flowRelease.connectGateway({ baseUrl: baseInput?.value || "" });
+      const targetBaseUrl = String(baseInput?.value || "").trim();
+      const wasRevoked = deviceNeedsRecovery();
+      const result = await flowRelease.connectGateway({ baseUrl: targetBaseUrl });
       if (!result?.ok) {
         const auth = result?.code === "auth_required";
+        if (auth) revealOpsLink(targetBaseUrl);
         setStatus(auth && result.message && !String(result.message).includes("打开管理台")
           ? `${result.message}请先点「打开管理台 / 登录」完成登录，再点「授权并连接」。`
           : (result?.message || "连接失败"), "alert");
         await showStatus({ keepStatus: true });
         return;
       }
-      if (result.status) renderConnection(result.status);
+      if (wasRevoked && (!result.status || result.status?.revokedState?.revoked === true)
+        && typeof flowRelease.reconnectDevice === "function") {
+        const recovered = await flowRelease.reconnectDevice({ baseUrl: targetBaseUrl, userGesture: true });
+        if (!recovered || recovered.ok === false) {
+          setStatus(recovered?.message || recovered?.error || "重新连接失败", "alert");
+          await showStatus({ keepStatus: true });
+          return;
+        }
+        storedRevokedState = asRevokedState(recovered.revokedState);
+        if (recovered.status) renderConnection(recovered.status);
+        else if (result.status) renderConnection({ ...result.status, revoked: false, revokedState: null, deviceId: recovered.deviceId || result.status.deviceId });
+      } else {
+        storedRevokedState = asRevokedState(result.status?.revokedState);
+        if (result.status) renderConnection(result.status);
+        else if (wasRevoked && lastConfig) renderConnection({ ...lastConfig, revoked: false, revokedState: null });
+      }
       if (typeof flowRelease.saveConfig === "function") {
         const saved = await flowRelease.saveConfig({ taskPollingEnabled: true });
         const savedConfig = saved && typeof saved === "object" ? saved : {};
@@ -2496,16 +2627,39 @@ export function bindFlowReleasePanel(root, {
         return;
       }
       storedRevokedState = asRevokedState(result?.revokedState);
+      let refreshedCatalog = null;
+      let refreshError = null;
       try {
         if (result?.status) renderConnection(result.status);
-        await refreshAfterChange();
-      } catch {
-        /* catalog sync is best-effort after a new device id is issued */
+        refreshedCatalog = await refreshAfterChange();
+      } catch (error) {
+        refreshError = error;
       }
       if (result?.revokedState?.revoked === true) storedRevokedState = result.revokedState;
-      else storedRevokedState = null;
+      else if (refreshedCatalog?.deviceRevoked === true) {
+        storedRevokedState = asRevokedState(refreshedCatalog.revokedState) || {
+          revoked: true,
+          reason: clampText(refreshedCatalog.reason || refreshedCatalog.error || "", 120) || "device_revoked",
+          gatewayBase: String(lastConfig?.baseUrl || "").trim(),
+        };
+      } else {
+        storedRevokedState = null;
+      }
       applyDeviceLifecycle(lastConfig);
-      setStatus("已生成新设备 ID 并重新连接", "ok");
+      const catalogFailed = Boolean(
+        refreshedCatalog && (
+          refreshedCatalog.ok === false
+          || refreshedCatalog.code === "auth_required"
+          || refreshedCatalog.code === "permission_required"
+          || refreshedCatalog.code === "cross_site_forbidden"
+          || refreshedCatalog.deviceRevoked === true
+        ),
+      );
+      if (refreshError) {
+        setStatus(refreshError?.message || "已生成新设备 ID，但同步工作流失败", "alert");
+      } else if (!catalogFailed && status?.dataset.tone !== "alert") {
+        setStatus("已生成新设备 ID 并重新连接", "ok");
+      }
     } catch (error) {
       setStatus(error?.message || "重新连接失败", "alert");
     } finally {
@@ -2549,6 +2703,7 @@ export function bindFlowReleasePanel(root, {
       destroyed = true;
       clearPairCodeTimer();
       clearBatchTicketTimer();
+      baseInput?.removeEventListener("input", handleBaseInput);
       doc?.removeEventListener("pagelens-flow-catalog", handleCatalogEvent);
       if (typeof storageEvents?.removeListener === "function") {
         storageEvents.removeListener(handleStorageChanged);

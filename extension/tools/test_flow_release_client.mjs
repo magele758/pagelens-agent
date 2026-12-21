@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import test from "node:test";
-import { buildReleaseSignatureMessage, FLOW_RELEASE_STORAGE_KEYS, gatewayOriginPattern } from "../lib/flow-release/contract.js";
+import {
+  buildReleaseSignatureMessage,
+  DeviceRevokedError,
+  FLOW_RELEASE_STORAGE_KEYS,
+  FLOW_SCHEMA_VERSION_MAX,
+  gatewayOriginPattern,
+  isDeviceRevokedResponse,
+  normalizeBaseUrl,
+} from "../lib/flow-release/contract.js";
 import { createMemoryStorage } from "../lib/flow-release/cache.js";
-import { createSidepanelFlowRelease } from "../lib/flow-release/index.js";
+import { createSidepanelFlowRelease, rotateDeviceIdForDirect } from "../lib/flow-release/index.js";
 import {
   createFlowReleaseClient,
   fetchGatewayIdentity,
@@ -188,6 +196,7 @@ test("resolve then payload is cached and the next unchanged resolve does not dow
       if (route === "payload") {
         payloadHits += 1;
         assert.equal(body.content_sha256, pack.hashed.sha256);
+        assert.equal(body.schema_version_max, FLOW_SCHEMA_VERSION_MAX);
         return { ok: true, payload: pack.payload, release: pack.envelope, server_time: SERVER_TIME };
       }
       return { ok: true };
@@ -1430,4 +1439,391 @@ test("XHS pilot strips legacy outreach caps, keeps read-only limits, and fails c
   online = true;
   flow.release = (await signedRelease(signer, pack.payload, { notAfter: new Date(Date.now() - 60_000).toISOString() })).envelope;
   assert.equal((await draft()).decision, "expired");
+});
+
+test("isDeviceRevokedResponse distinguishes withdrawn flow release HTTP 410 from device revocation", async () => {
+  assert.equal(isDeviceRevokedResponse(410, { ok: false, code: "revoked", error: "该版本已撤回" }), false);
+  assert.equal(isDeviceRevokedResponse(410, { ok: false, error: "该版本已撤回" }), false);
+  assert.equal(isDeviceRevokedResponse(410, { ok: false, data: { code: "revoked" } }), false);
+  assert.equal(isDeviceRevokedResponse(410, null, Object.assign(new Error("该版本已撤回"), { status: 410, code: "revoked" })), false);
+  assert.equal(isDeviceRevokedResponse(410, null), true);
+  assert.equal(isDeviceRevokedResponse(410, { reason: "removed_by_admin" }), true);
+  assert.equal(isDeviceRevokedResponse(410, { code: "DEVICE_REVOKED", error: "当前设备已被撤销" }), true);
+  assert.equal(isDeviceRevokedResponse(200, { error: "device_revoked" }), true);
+  assert.equal(isDeviceRevokedResponse(null, null, new DeviceRevokedError()), true);
+
+  const root = await makeSigner("k1");
+  const pack = await signedRelease(root, flowBody());
+  const notices = [];
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    onDeviceRevoked: (notice) => notices.push(notice),
+    routes: ({ route }) => {
+      if (route === "resolve") {
+        return { ok: true, server_time: SERVER_TIME, flows: [allowFlow(pack, { offline_policy: "cache_ttl", ttl_sec: 600 })] };
+      }
+      if (route === "payload") {
+        return jsonResponse({ ok: false, error: "该版本已撤回", code: "revoked" }, 410);
+      }
+      return { ok: true };
+    },
+  });
+
+  const denied = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.decision, "revoked");
+  assert.equal(denied.deviceRevoked, undefined);
+  assert.equal(denied.message, "该版本已撤回");
+  assert.deepEqual(notices, []);
+});
+
+test("normalizeBaseUrl and gatewayOriginPattern reject query, hash, and embedded credentials", () => {
+  assert.equal(normalizeBaseUrl("https://allinone.uban360.com/aipaas-cgw/ai-agent-node/"), "https://allinone.uban360.com/aipaas-cgw/ai-agent-node");
+  assert.equal(normalizeBaseUrl("http://localhost:8811///"), "http://localhost:8811");
+  for (const invalid of [
+    "https://allinone.uban360.com/aipaas-cgw/ai-agent-node?x=1",
+    "https://allinone.uban360.com/aipaas-cgw/ai-agent-node/?x=1",
+    "https://allinone.uban360.com/aipaas-cgw/ai-agent-node#ops",
+    "https://user:pass@allinone.uban360.com/aipaas-cgw/ai-agent-node",
+    "https://user@allinone.uban360.com/aipaas-cgw/ai-agent-node",
+    "https://:pass@allinone.uban360.com/aipaas-cgw/ai-agent-node",
+  ]) {
+    assert.equal(normalizeBaseUrl(invalid), "", invalid);
+    assert.equal(gatewayOriginPattern(invalid), "", invalid);
+  }
+});
+
+test("fetchCatalog accepts path-prefixed hosted shell ZIP downloadUrl without doubling gateway prefix", async () => {
+  const sha = "ef".repeat(32);
+  const root = await makeSigner("k1");
+  let downloadUrl = `/aipaas-cgw/ai-agent-node/api/pagelens/flows/shells/${sha}.zip`;
+  const { client } = createHarness({
+    config: enabledConfig(root, { baseUrl: `${BASE}/` }),
+    routes: () => ({
+      ok: true,
+      serverTime: SERVER_TIME,
+      shellUpdate: { latestVersion: "0.12.5", downloadUrl, zipSha256: sha },
+      flows: [],
+    }),
+  });
+
+  const prefixed = await client.fetchCatalog();
+  assert.equal(prefixed.shellUpdate.downloadUrl, `https://gateway.example.invalid/aipaas-cgw/ai-agent-node/api/pagelens/flows/shells/${sha}.zip`);
+
+  downloadUrl = `/../evil/api/pagelens/flows/shells/${sha}.zip`;
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+
+  downloadUrl = `//evil.example/aipaas-cgw/ai-agent-node/api/pagelens/flows/shells/${sha}.zip`;
+  assert.equal((await client.fetchCatalog()).shellUpdate.downloadUrl, "");
+});
+
+test("refreshSigningKeys unwraps server keySet envelope alongside top-level keys array", async () => {
+  const root = await makeSigner("k1");
+  const next = await makeSigner("k2");
+  const keySet = {
+    schemaVersion: 1,
+    notAfter: null,
+    issuedAt: SERVER_TIME,
+    signingKeyId: "k1",
+    keys: [
+      { keyId: "k1", publicKey: root.spki },
+      { keyId: "k2", publicKey: next.spki },
+    ],
+  };
+  keySet.signature = await root.sign(buildKeySetSignatureMessage(keySet));
+
+  for (const responseShape of [
+    { ok: true, serverTime: SERVER_TIME, keys: keySet.keys, keySet },
+    { code: 0, data: { ok: true, serverTime: SERVER_TIME, keys: keySet.keys, keySet } },
+  ]) {
+    const { client } = createHarness({
+      config: enabledConfig(root),
+      routes: ({ route }) => {
+        assert.equal(route, "keys");
+        return responseShape;
+      },
+    });
+    const refreshed = await client.refreshSigningKeys();
+    assert.equal(refreshed.ok, true, refreshed.reason);
+    assert.equal(refreshed.keys.k1, root.spki);
+    assert.equal(refreshed.keys.k2, next.spki);
+  }
+});
+
+test("HTTP 403 cross_site_forbidden is distinct from auth_required across client endpoints", async () => {
+  const root = await makeSigner("k1");
+  const forbidden = () => jsonResponse({ ok: false, code: "cross_site_forbidden", error: "禁止跨站请求" }, 403);
+  const { client } = createHarness({
+    config: enabledConfig(root),
+    routes: () => forbidden(),
+  });
+
+  const catalog = await client.fetchCatalog();
+  assert.equal(catalog.ok, false);
+  assert.equal(catalog.code, "cross_site_forbidden");
+
+  const prepared = await client.prepareFlowExecution(FLOW_ID);
+  assert.equal(prepared.allowed, false);
+  assert.equal(prepared.decision, "cross_site_forbidden");
+
+  const keys = await client.refreshSigningKeys();
+  assert.equal(keys.ok, false);
+  assert.equal(keys.code, "cross_site_forbidden");
+
+  const deletionClient = createFlowReleaseClient({
+    getConfig: enabledConfig(root),
+    fetchImpl: async () => forbidden(),
+  });
+  const deleted = await deletionClient.deleteDevice({ deviceId: "device-1" });
+  assert.equal(deleted.ok, false);
+  assert.equal(deleted.outcome, "cross_site_forbidden");
+
+  await assert.rejects(
+    () => fetchGatewayIdentity(BASE, async () => forbidden()),
+    (error) => error?.code === "cross_site_forbidden" && error?.status === 403,
+  );
+});
+
+test("400 IDENTITY_ILLEGAL clears stale industryCode and retries once without x-industry-code", async () => {
+  const root = await makeSigner("k1");
+  const identityHeadersSeen = [];
+  const clearedCodes = [];
+  const recoveredIdentity = await fetchGatewayIdentity(
+    BASE,
+    async (_url, init) => {
+      identityHeadersSeen.push(init.headers["x-industry-code"]);
+      if (init.headers["x-industry-code"]) {
+        return jsonResponse({ code: "IDENTITY_ILLEGAL", error: "标准版不允许携带行业码" }, 400);
+      }
+      return jsonResponse({ tenantId: "tenant-a", userId: "user-a", identify: "1", clientType: "1" });
+    },
+    "6",
+    { onClearIndustryCode: (code) => clearedCodes.push(code) },
+  );
+  assert.deepEqual(identityHeadersSeen, ["6", undefined]);
+  assert.deepEqual(clearedCodes, ["6"]);
+  assert.equal(recoveredIdentity?.edition, "1");
+
+  const storage = createMemoryStorage();
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: BASE,
+    deviceId: "device-1",
+    accountSlot: "slot-a",
+    industryCode: "6",
+    trustedPublicKeys: { [root.id]: root.spki },
+  });
+  const catalogHeadersSeen = [];
+  const client = createFlowReleaseClient({
+    storage,
+    getConfig: () => loadFlowReleaseConfig(storage),
+    getShellVersion: () => "0.12.1",
+    fetchImpl: async (_url, init) => {
+      catalogHeadersSeen.push(init.headers["x-industry-code"]);
+      if (init.headers["x-industry-code"]) {
+        return jsonResponse({ code: "IDENTITY_ILLEGAL", error: "标准版不允许携带行业码" }, 400);
+      }
+      return jsonResponse({ ok: true, flows: [{ flowId: FLOW_ID, decision: "allow", version: "1.0.0" }] });
+    },
+  });
+  const catalog = await client.fetchCatalog();
+  assert.equal(catalog.ok, true);
+  assert.deepEqual(catalogHeadersSeen, ["6", undefined]);
+  assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).industryCode, "");
+
+  const deleteHeadersSeen = [];
+  await storage.set(FLOW_RELEASE_STORAGE_KEYS.config, {
+    enabled: true,
+    baseUrl: BASE,
+    deviceId: "device-1",
+    industryCode: "6",
+  });
+  const deletionClient = createFlowReleaseClient({
+    storage,
+    getConfig: () => loadFlowReleaseConfig(storage),
+    fetchImpl: async (_url, init) => {
+      deleteHeadersSeen.push(init.headers["x-industry-code"]);
+      if (init.headers["x-industry-code"]) {
+        return jsonResponse({ code: "IDENTITY_ILLEGAL", error: "标准版不允许携带行业码" }, 400);
+      }
+      return jsonResponse({ ok: true, deleted: true, deviceId: "device-1" });
+    },
+  });
+  const deleted = await deletionClient.deleteDevice({ deviceId: "device-1" });
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.outcome, "deleted");
+  assert.deepEqual(deleteHeadersSeen, ["6", undefined]);
+  assert.equal((await storage.get(FLOW_RELEASE_STORAGE_KEYS.config)).industryCode, "");
+});
+
+test("connectGateway handles CGW -702, locked empty keys, baseUrl key replacement, revoked recovery, locked reconnect permission, and direct rotation", async (t) => {
+  const previousChrome = globalThis.chrome;
+  t.after(() => {
+    if (previousChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = previousChrome;
+  });
+
+  function setupChrome(memory, { granted = true, requestResult = true } = {}) {
+    const messages = [];
+    globalThis.chrome = {
+      runtime: {
+        getURL: (path) => `chrome-extension://fixture/${path}`,
+        getManifest: () => ({ version: "0.12.1" }),
+        async sendMessage(msg) {
+          messages.push(msg);
+          return { ok: true };
+        },
+      },
+      permissions: {
+        async contains() { return granted; },
+        async request() { return requestResult; },
+      },
+      storage: {
+        local: {
+          async get(key) { return key === null ? { ...memory } : { [key]: memory[key] }; },
+          async set(values) { Object.assign(memory, values); },
+          async remove(key) { delete memory[key]; },
+        },
+      },
+    };
+    return messages;
+  }
+
+  // 1. CGW HTTP 200 { code: -702 } in fetchActiveSigningKeys returns auth_required
+  {
+    const memory = {};
+    setupChrome(memory);
+    let keysBody = { success: false, code: -702, msg: "token invalid" };
+    t.mock.method(globalThis, "fetch", async (url) => {
+      const route = routeOf(url);
+      if (route === "flow-release-defaults.json") return jsonResponse({}, 404);
+      if (route === "keys") return jsonResponse(keysBody, 200);
+      return jsonResponse({ ok: true });
+    });
+    const release = await createSidepanelFlowRelease();
+    const res1 = await release.connectGateway({ baseUrl: BASE });
+    assert.equal(res1.ok, false);
+    assert.equal(res1.code, "auth_required");
+
+    keysBody = { data: { code: "-702" } };
+    const res2 = await release.connectGateway({ baseUrl: BASE });
+    assert.equal(res2.ok, false);
+    assert.equal(res2.code, "auth_required");
+
+    // Reject ?query / #hash / user:pass@ without falling back to old baseUrl
+    memory[FLOW_RELEASE_STORAGE_KEYS.config] = { enabled: true, baseUrl: BASE, trustedPublicKeys: { old: "pub" } };
+    const badQuery = await release.connectGateway({ baseUrl: `${BASE}?x=1` });
+    assert.equal(badQuery.ok, false);
+    assert.equal(badQuery.code, "invalid_url");
+    const badCreds = await release.connectGateway({ baseUrl: "https://u:p@gateway.example.invalid/aipaas-cgw/ai-agent-node" });
+    assert.equal(badCreds.ok, false);
+    assert.equal(badCreds.code, "invalid_url");
+  }
+
+  // 2. Locked Enterprise ZIP with embedded trustedPublicKeys accepts HTTP 200 valid empty keys,
+  //    still rejects -702 / 401, and checks host permission in reconnectDevice().
+  {
+    const memory = {};
+    setupChrome(memory, { granted: true, requestResult: true });
+    let keysResponse = () => jsonResponse({ ok: true, keys: [] }, 200);
+    t.mock.method(globalThis, "fetch", async (url) => {
+      const route = routeOf(url);
+      if (route === "flow-release-defaults.json") {
+        return jsonResponse({ enabled: true, locked: true, baseUrl: BASE, trustedPublicKeys: { "root-key": "pub-root" } });
+      }
+      if (route === "keys") return keysResponse();
+      return jsonResponse({ ok: true });
+    });
+    const release = await createSidepanelFlowRelease();
+    const okEmpty = await release.connectGateway();
+    assert.equal(okEmpty.ok, true);
+    assert.deepEqual(okEmpty.status.trustedKeyIds, ["root-key"]);
+
+    keysResponse = () => jsonResponse({ success: false, code: -702 }, 200);
+    const cgwAuth = await release.connectGateway();
+    assert.equal(cgwAuth.ok, false);
+    assert.equal(cgwAuth.code, "auth_required");
+
+    // Locked reconnectDevice still checks host permissions!
+    setupChrome(memory, { granted: false, requestResult: false });
+    const deniedGesture = await release.reconnectDevice({ userGesture: true });
+    assert.equal(deniedGesture.ok, false);
+    assert.equal(deniedGesture.code, "permission_denied");
+    const deniedSilent = await release.reconnectDevice({ userGesture: false });
+    assert.equal(deniedSilent.ok, false);
+    assert.equal(deniedSilent.code, "permission_required");
+  }
+
+  // 3. Unlocked baseUrl change replaces trustedPublicKeys, clears revokedState on explicit connectGateway,
+  //    and rotateDeviceIdForDirect rotates cleanly without setting revokedState.
+  {
+    const memory = {
+      [FLOW_RELEASE_STORAGE_KEYS.config]: {
+        enabled: false,
+        baseUrl: "https://old.example.invalid/aipaas-cgw/ai-agent-node",
+        deviceId: "pl-old-device-1111",
+        deviceGeneration: 2,
+        trustedPublicKeys: { "old-key": "old-pub" },
+      },
+      [FLOW_RELEASE_STORAGE_KEYS.deviceId]: "pl-old-device-1111",
+      [FLOW_RELEASE_STORAGE_KEYS.revokedState]: {
+        revoked: true,
+        revokedDeviceId: "pl-old-device-1111",
+        reason: "device_removed",
+        gatewayBase: "https://old.example.invalid/aipaas-cgw/ai-agent-node",
+      },
+    };
+    const messages = setupChrome(memory);
+    t.mock.method(globalThis, "fetch", async (url) => {
+      const route = routeOf(url);
+      if (route === "flow-release-defaults.json") return jsonResponse({}, 404);
+      if (route === "keys") {
+        return jsonResponse({ ok: true, keys: [{ keyId: "new-key", publicKey: "new-pub", status: "active" }] });
+      }
+      return jsonResponse({ ok: true });
+    });
+    const release = await createSidepanelFlowRelease();
+    const connected = await release.connectGateway({ baseUrl: BASE });
+    assert.equal(connected.ok, true);
+    assert.equal(connected.status.baseUrl, BASE);
+    assert.deepEqual(connected.status.trustedKeyIds, ["new-key"]);
+    assert.equal(connected.status.revokedState, null);
+    assert.match(connected.status.deviceId, /^pl-/);
+    assert.notEqual(connected.status.deviceId, "pl-old-device-1111");
+    assert.equal(memory[FLOW_RELEASE_STORAGE_KEYS.revokedState], undefined);
+    assert.ok(messages.some((m) => m?.type === "pl.flowTasks.reconnectDevice"));
+
+    // Seed flow cache for current device, then rotateDeviceIdForDirect
+    const beforeId = connected.status.deviceId;
+    const beforeGen = memory[FLOW_RELEASE_STORAGE_KEYS.config].deviceGeneration;
+    const scopeKey = `\u001f${beforeId}`;
+    memory[FLOW_RELEASE_STORAGE_KEYS.cache] = {
+      version: 1,
+      entries: { sha1: { scopeKey, payloadText: "{}" } },
+      latest: { [`${scopeKey}\u0000prod\u0000${FLOW_ID}`]: "sha1" },
+      revoked: [],
+      blocks: {},
+    };
+    memory[FLOW_RELEASE_STORAGE_KEYS.decisions] = {
+      version: 1,
+      byFlow: { [`${scopeKey}\u0000prod\u0000${FLOW_ID}`]: { serial: 1 } },
+    };
+
+    const rotated = await release.rotateDeviceIdForDirect();
+    assert.equal(rotated.ok, true);
+    assert.equal(rotated.rotated, true);
+    assert.match(rotated.deviceId, /^pl-/);
+    assert.notEqual(rotated.deviceId, beforeId);
+    assert.equal(rotated.deviceGeneration, beforeGen + 1);
+    assert.equal(memory[FLOW_RELEASE_STORAGE_KEYS.revokedState], undefined);
+    assert.deepEqual(memory[FLOW_RELEASE_STORAGE_KEYS.cache].entries, {});
+    assert.deepEqual(memory[FLOW_RELEASE_STORAGE_KEYS.decisions].byFlow, {});
+
+    // Standalone rotateDeviceIdForDirect refuses when revokedState is active
+    const revokedMem = createMemoryStorage();
+    await revokedMem.set(FLOW_RELEASE_STORAGE_KEYS.revokedState, { revoked: true, revokedDeviceId: "pl-rev" });
+    const refused = await rotateDeviceIdForDirect({ storage: revokedMem });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.code, "device_revoked");
+  }
 });

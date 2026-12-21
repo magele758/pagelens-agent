@@ -15,6 +15,7 @@ export const NOTE_LEDGER_DEFAULT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const NOTE_LEDGER_FAILED_TTL_MS = 24 * 60 * 60 * 1000;
 export const NOTE_LEDGER_MAX_ENTRIES = 5000;
 export const NOTE_LEDGER_HYDRATE_COOLDOWN_MS = 5 * 60 * 1000;
+export const NOTE_LEDGER_CRM_DISABLED_COOLDOWN_MS = NOTE_LEDGER_HYDRATE_COOLDOWN_MS;
 
 export const NOTE_STATUS_STRENGTH = Object.freeze({
   failed: 1,
@@ -255,9 +256,15 @@ function readIndustryCode(status) {
   return "";
 }
 
+function activeFlowReleaseStatus(status) {
+  if (!status || typeof status !== "object" || status.enabled === false) return null;
+  return status;
+}
+
 function resolveBaseUrl(opts = {}) {
   const settings = opts.settings && typeof opts.settings === "object" ? opts.settings : null;
-  const candidates = [opts.flowReleaseStatus?.baseUrl, settings?.crmBaseUrl, opts.baseUrl];
+  const flowStatus = activeFlowReleaseStatus(opts.flowReleaseStatus);
+  const candidates = [flowStatus?.baseUrl, settings?.crmBaseUrl, opts.baseUrl];
   for (const candidate of candidates) {
     const clean = normalizeCrmBaseUrl(candidate);
     if (clean) return clean;
@@ -266,6 +273,7 @@ function resolveBaseUrl(opts = {}) {
 }
 
 export function resolveXhsDedupScope(opts = {}) {
+  const flowStatus = activeFlowReleaseStatus(opts.flowReleaseStatus);
   const baseUrl = resolveBaseUrl(opts);
   let gatewayOrigin = "";
   if (baseUrl) {
@@ -275,13 +283,16 @@ export function resolveXhsDedupScope(opts = {}) {
       gatewayOrigin = "";
     }
   }
-  const identity = opts.flowReleaseStatus?.identity;
+  const flowBaseUrl = normalizeCrmBaseUrl(flowStatus?.baseUrl);
+  const identity = flowStatus?.identity;
   const source = identity && typeof identity === "object" ? identity : {};
   const tenantId = fieldText(source.tenantId);
   const userId = fieldText(source.userId);
   const identify = fieldText(source.identify);
   const edition = fieldText(source.edition);
-  const industryCode = readIndustryCode(opts.flowReleaseStatus);
+  const industryCode = flowStatus && flowBaseUrl && baseUrl === flowBaseUrl
+    ? readIndustryCode(flowStatus)
+    : "";
   const usableBase = gatewayOrigin ? baseUrl : "";
   let scopeKey;
   if (identify === "1" && tenantId && tenantId !== "0") scopeKey = `ent:${gatewayOrigin}:${tenantId}:${userId || "0"}:${edition || "0"}`;
@@ -325,6 +336,7 @@ function emptyBucket(now = 0) {
     lastBackendSyncAt: 0,
     nextSince: "",
     tier2UnsupportedAt: 0,
+    crmDisabledAt: 0,
     touchedAt: now,
   };
 }
@@ -361,6 +373,7 @@ function sanitizeBucket(raw, now) {
   bucket.hydratedAt = nonNeg(raw.hydratedAt);
   bucket.lastBackendSyncAt = nonNeg(raw.lastBackendSyncAt);
   bucket.tier2UnsupportedAt = nonNeg(raw.tier2UnsupportedAt);
+  bucket.crmDisabledAt = nonNeg(raw.crmDisabledAt);
   bucket.nextSince = raw.nextSince == null ? "" : String(raw.nextSince).slice(0, 200);
   const source = raw.entries && typeof raw.entries === "object" && !Array.isArray(raw.entries) ? raw.entries : {};
   for (const [id, entry] of Object.entries(source)) {
@@ -469,6 +482,7 @@ async function writeScopeBucket(store, scopeKey, bucket) {
     lastBackendSyncAt: bucket.lastBackendSyncAt || 0,
     nextSince: bucket.nextSince || "",
     tier2UnsupportedAt: bucket.tier2UnsupportedAt || 0,
+    crmDisabledAt: bucket.crmDisabledAt || 0,
     touchedAt: bucket.touchedAt || 0,
   }));
   await stripLegacyField(store, XHS_NOTE_LEDGER_KEY, "buckets", scopeKey);
@@ -681,6 +695,7 @@ function viewOf(bucket, scope) {
     lastBackendSyncAt: bucket.lastBackendSyncAt || 0,
     nextSince: bucket.nextSince || "",
     tier2UnsupportedAt: bucket.tier2UnsupportedAt || 0,
+    crmDisabledAt: bucket.crmDisabledAt || 0,
   };
 }
 
@@ -697,6 +712,7 @@ function emptyView(scopeKey) {
     lastBackendSyncAt: 0,
     nextSince: "",
     tier2UnsupportedAt: 0,
+    crmDisabledAt: 0,
   };
 }
 
@@ -730,6 +746,9 @@ function mergeBucketState(base, incoming, now, flags = {}) {
   if (flags.clearTier2) bucket.tier2UnsupportedAt = 0;
   else if (flags.tier2UnsupportedAt != null) bucket.tier2UnsupportedAt = nonNeg(flags.tier2UnsupportedAt);
   else bucket.tier2UnsupportedAt = Math.max(nonNeg(base?.tier2UnsupportedAt), nonNeg(incoming?.tier2UnsupportedAt));
+  if (flags.clearCrmDisabled) bucket.crmDisabledAt = 0;
+  else if (flags.crmDisabledAt != null) bucket.crmDisabledAt = nonNeg(flags.crmDisabledAt);
+  else bucket.crmDisabledAt = Math.max(nonNeg(base?.crmDisabledAt), nonNeg(incoming?.crmDisabledAt));
   if (flags.nextSince !== undefined) bucket.nextSince = flags.nextSince || "";
   else bucket.nextSince = base?.nextSince || incoming?.nextSince || "";
   bucket.touchedAt = now;
@@ -1316,6 +1335,10 @@ function tier2UnsupportedFresh(bucket, now) {
   return bucket.tier2UnsupportedAt > 0 && now - bucket.tier2UnsupportedAt < TIER2_UNSUPPORTED_MS;
 }
 
+function crmDisabledFresh(bucket, now) {
+  return bucket.crmDisabledAt > 0 && now - bucket.crmDisabledAt < NOTE_LEDGER_CRM_DISABLED_COOLDOWN_MS;
+}
+
 function activeCount(bucket) {
   return Object.keys(bucket.entries).length;
 }
@@ -1324,8 +1347,13 @@ function isUnauthorizedCode(value) {
   return fieldText(value) === "-702";
 }
 
+function isNegativeCode(value) {
+  if (typeof value === "number") return Number.isFinite(value) && value < 0;
+  return /^-\d+$/u.test(fieldText(value));
+}
+
 function gatewayRejected(body) {
-  return body?.ok === false || body?.success === false || Boolean(body?.error) || /^-\d+$/u.test(fieldText(body?.code));
+  return body?.ok === false || body?.success === false || Boolean(body?.error) || isNegativeCode(body?.code);
 }
 
 function parseLiveIdentity(source) {
@@ -1404,11 +1432,15 @@ async function commitHydration(store, scope, now, patch, clearEpoch) {
     if (patch.lastBackendSyncAt != null) bucket.lastBackendSyncAt = patch.lastBackendSyncAt;
     if (patch.clearTier2) bucket.tier2UnsupportedAt = 0;
     else if (patch.tier2UnsupportedAt != null) bucket.tier2UnsupportedAt = patch.tier2UnsupportedAt;
+    if (patch.clearCrmDisabled) bucket.crmDisabledAt = 0;
+    else if (patch.crmDisabledAt != null) bucket.crmDisabledAt = patch.crmDisabledAt;
     if (patch.nextSince !== undefined) bucket.nextSince = patch.nextSince;
     const fresh = await readScopeBucket(store, scope.scopeKey, now);
     const merged = mergeBucketState(fresh.bucket, bucket, now, {
       clearTier2: patch.clearTier2 === true,
       tier2UnsupportedAt: patch.clearTier2 ? null : patch.tier2UnsupportedAt,
+      clearCrmDisabled: patch.clearCrmDisabled === true,
+      crmDisabledAt: patch.clearCrmDisabled ? null : patch.crmDisabledAt,
       nextSince: patch.nextSince,
     });
     merged.touchedAt = now;
@@ -1440,6 +1472,9 @@ async function hydrateFromBackend(fetchFn, scope, bucket, opts, now) {
     } else if (status !== 200) {
       return { write: false, source: "collected_notes", code: httpCode(status) };
     } else {
+      if (isUnauthorizedCode(queried.json?.code) || isUnauthorizedCode(queried.json?.data?.code)) {
+        return { write: false, source: "collected_notes", code: "unauthorized" };
+      }
       const parsed = tier2Body(queried.json);
       if (!parsed) return { write: false, source: "collected_notes", code: "invalid_payload" };
       return {
@@ -1452,6 +1487,7 @@ async function hydrateFromBackend(fetchFn, scope, bucket, opts, now) {
         hydratedAt: now,
         lastBackendSyncAt: now,
         clearTier2: true,
+        clearCrmDisabled: true,
       };
     }
   }
@@ -1461,7 +1497,14 @@ async function hydrateFromBackend(fetchFn, scope, bucket, opts, now) {
   const gapPatch = discoveredTier2Gap ? { tier2UnsupportedAt: now } : {};
   for (let page = 0; page < pages; page += 1) {
     if (opts.signal?.aborted) {
-      return { write: true, ok: false, source: "crm_captures", code: "aborted", records: collected, ...gapPatch };
+      return {
+        write: collected.length > 0 || discoveredTier2Gap,
+        ok: false,
+        source: "crm_captures",
+        code: "aborted",
+        records: collected,
+        ...gapPatch,
+      };
     }
     const params = new URLSearchParams({
       platform: "xiaohongshu",
@@ -1476,17 +1519,22 @@ async function hydrateFromBackend(fetchFn, scope, bucket, opts, now) {
       redirect: "error",
       headers: buildHeaders(scope.industryCode, false),
     }, opts);
-    const failed = (code) => ({
-      write: true,
+    const failed = (code, extra = {}) => ({
+      write: collected.length > 0 || discoveredTier2Gap || Boolean(extra.crmDisabledAt),
       ok: false,
       source: "crm_captures",
       code,
       records: collected,
       ...gapPatch,
+      ...extra,
     });
     if (fetched.error) return failed(fetched.error);
     const status = Number(fetched.response?.status) || 0;
+    if (status === 404 && page === 0) return failed(httpCode(status), { crmDisabledAt: now });
     if (status !== 200) return failed(httpCode(status));
+    if (isUnauthorizedCode(fetched.json?.code) || isUnauthorizedCode(fetched.json?.data?.code)) {
+      return failed("unauthorized");
+    }
     const items = captureItems(fetched.json);
     if (!items) return failed("invalid_payload");
     collected.push(...captureRecords(items, now));
@@ -1500,6 +1548,7 @@ async function hydrateFromBackend(fetchFn, scope, bucket, opts, now) {
     records: collected,
     hydratedAt: now,
     lastBackendSyncAt: now,
+    clearCrmDisabled: true,
     ...gapPatch,
   };
 }
@@ -1524,6 +1573,9 @@ export async function syncXhsNoteLedgerFromBackend(opts = {}) {
     }
     if (!scope.canSyncBackend || !scope.baseUrl) {
       return syncResult({ ok: false, source: "skipped", totalActive, code: "sync_disabled" });
+    }
+    if (!opts.force && snap.existed && crmDisabledFresh(snap.bucket, now)) {
+      return syncResult({ ok: false, source: "crm_captures", added: 0, totalActive, code: "crm_disabled" });
     }
     if (!(await safePermission(scope.baseUrl, opts.requestPermission))) {
       return syncResult({ ok: false, source: "permission", totalActive, code: "permission_denied" });
@@ -1617,7 +1669,9 @@ export async function pushXhsNotesToBackend(records, opts = {}) {
       return { snap: bucketSnap, clearEpoch: epoch };
     });
     if (!scope.canSyncBackend || !scope.baseUrl) return pushResult({ code: "sync_disabled" });
-    if (tier2UnsupportedFresh(snap.bucket, now)) return pushResult({ code: "endpoint_not_available" });
+    if (tier2UnsupportedFresh(snap.bucket, now) || crmDisabledFresh(snap.bucket, now)) {
+      return pushResult({ code: "endpoint_not_available" });
+    }
     if (!(await safePermission(scope.baseUrl, opts.requestPermission))) return pushResult({ code: "permission_denied" });
     const fetchFn = resolveFetch(opts);
     if (!fetchFn) return pushResult({ code: "network" });
@@ -1642,8 +1696,17 @@ export async function pushXhsNotesToBackend(records, opts = {}) {
     }
     if (status !== 200 && status !== 201) return pushResult({ code: httpCode(status) });
     const json = fetched.json;
-    if (json && json.ok === false) return pushResult({ code: "rejected" });
-    const reported = Number(json?.data?.synced ?? json?.synced);
+    if (!json || typeof json !== "object" || Array.isArray(json)) {
+      return pushResult({ code: "invalid_payload" });
+    }
+    const nested = json.data && typeof json.data === "object" && !Array.isArray(json.data) ? json.data : null;
+    if (isUnauthorizedCode(json.code) || isUnauthorizedCode(nested?.code)) {
+      return pushResult({ code: "unauthorized" });
+    }
+    if (gatewayRejected(json) || gatewayRejected(nested) || json.ok !== true) {
+      return pushResult({ code: "rejected" });
+    }
+    const reported = Number(nested?.synced ?? json.synced);
     const synced = Number.isFinite(reported) && reported >= 0 ? Math.min(Math.floor(reported), notes.length) : notes.length;
     return pushResult({ ok: true, synced, code: "ok" });
   } catch {
