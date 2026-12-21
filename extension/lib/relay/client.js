@@ -2707,7 +2707,9 @@ export function createRelayClient(deps = {}) {
       baseUrl: probe?.checkedBase || probe?.baseUrl,
       probe,
       eligible: () => isCurrentSession(gen) && isActiveAndConnected() && !daemonStatus.paired
-        && !pairingInFlight && !revocation && activeTasks.size === 0 && !isUpstreamAggregating(),
+        && !pairingInFlight && !revocation && activeTasks.size === 0
+        // The first failed report can precede the daemon's transition to waiting.
+        && (daemonStatus.isAuthLeader || !isUpstreamAggregating()),
       retry: () => enqueueAuthReport(gen),
       publish: () => persistStatusSnapshot(gen),
     });
