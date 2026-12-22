@@ -37,7 +37,9 @@ function validateRequest(params) {
   if (maxProducts !== undefined && (!Number.isInteger(maxProducts) || maxProducts < 1 || maxProducts > 60)) {
     throw Error('指定的选品数量须为 1–60 之间的整数。');
   }
-  return { keyword, root, maxPages, maxProducts };
+  const sort = params.sort ?? 'default';
+  if (!['default', 'top-sales'].includes(sort)) throw Error('请选择有效的 Temu 选品排序。');
+  return { keyword, root, maxPages, maxProducts, sort };
 }
 
 const review = (code, message, diagnostic) => ({
@@ -167,7 +169,7 @@ async function writeFile(fs, root, rel, bytes, signal) {
   }
 }
 
-async function exportProducts(products, { keyword, root, pages, hasMore, limitReached, interrupted },
+async function exportProducts(products, { keyword, sort, root, pages, hasMore, limitReached, interrupted },
     { fs, signal, fetcher, date, makeId, decodeImage, makeCanvas }) {
   const folder = 'Temu-选品-' + date.toISOString().replace(/\D/gu, '').slice(0, 14) + '-' + makeId();
   const path = root + (root.endsWith('/') ? '' : '/') + folder;
@@ -215,7 +217,7 @@ async function exportProducts(products, { keyword, root, pages, hasMore, limitRe
   }
   const missingImages = saved.filter(row => !row.images.length).length;
   const catalog = {
-    schemaVersion: 1, source: 'temu-storefront', keyword, sort: 'top-sales',
+    schemaVersion: 1, source: 'temu-storefront', keyword, sort,
     capturedAt: date.toISOString(), count: saved.length, imageCount, pages,
     hasMore, limitReached, interrupted, missingImages, imageFailures, imageFailureReasons: failureReasons, products: saved,
   };
@@ -286,7 +288,7 @@ export async function executeMarketSearch(params, context = {}, {
       try {
         const [response] = await api.scripting.executeScript({
           target: { tabId }, func: temuMarketPage,
-          args: [operation, input.keyword, attemptedImages || [], live.status === 'loading'],
+          args: [operation, input.keyword, attemptedImages || [], live.status === 'loading', input.sort],
         });
         return response?.result;
       } catch (error) {
@@ -374,6 +376,7 @@ export async function executeMarketSearch(params, context = {}, {
     const firstPage = async () => {
       // The URL changes before the search data and controls finish rendering.
       await pause(searchSettleMs);
+      if (input.sort !== 'top-sales') return waitForResults('snapshot', result => result?.products?.length);
       const selection = await waitForResults('sort', result => result?.chosen || result?.sorted);
       if (stop(selection) || empty(selection)) return selection;
       if (!selection) return { code: 'sort-missing' };
@@ -410,7 +413,7 @@ export async function executeMarketSearch(params, context = {}, {
       const diagnostic = observed?.diagnostic;
       const message = diagnostic?.keywordMatches === false
         ? 'Temu 搜索页面已变化，无法确认当前关键词。请重新选品。'
-        : diagnostic?.sortState && diagnostic.sortState !== 'top-sales'
+        : input.sort === 'top-sales' && diagnostic?.sortState && diagnostic.sortState !== 'top-sales'
           ? 'Temu 的销量排序未保持，已暂停采集。请重新选品。'
           : '等待商品列表约 30 秒后仍未读到可识别的商品，请稍后重试。';
       return review('results-missing', message, { phase: 'products', ...diagnostic });
