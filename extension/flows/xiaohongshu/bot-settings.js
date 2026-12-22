@@ -41,13 +41,19 @@ export function clampLeadAgeDays(value, fallback = 0) {
   return Math.min(XHS_MAX_LEAD_AGE_DAYS, Math.max(0, Math.floor(number)));
 }
 
+export function deriveDefaultMarketingGoal(keywords) {
+  const list = cleanBotKeywords(keywords);
+  if (!list.length) return "";
+  return `围绕「${list.join("、")}」寻找有真实需求、咨询或采购意向的潜在客户，排除同行推广、代运营与广告号`;
+}
+
 function normalize(raw) {
   const marketingGoal = typeof raw?.marketingGoal === "string" ? raw.marketingGoal.trim().slice(0, 2400) : "";
   const useModel = raw?.useModel !== false;
   return {
     marketingGoal, useModel, keywords: cleanBotKeywords(raw?.keywords),
-    autoUploadCrm: Boolean(marketingGoal && useModel && raw?.autoUploadCrm === true),
-    autoUploadTier: raw?.autoUploadTier === "high_medium" ? "high_medium" : "high",
+    autoUploadCrm: Boolean(useModel && raw?.autoUploadCrm !== false),
+    autoUploadTier: raw?.autoUploadTier === "high" ? "high" : "high_medium",
     intentKeywords: cleanFilterKeywords(raw?.intentKeywords),
     excludeKeywords: cleanFilterKeywords(raw?.excludeKeywords),
     timeRange: normalizeXhsTimeRange(raw?.timeRange, "all"),
@@ -74,7 +80,9 @@ export async function saveXhsBotSettings(status, values, storage) {
   const store = localStore(storage);
   if (!key || !store?.set) throw new Error("请先连接网关并同步当前行业账号。");
   const saved = { version: 1, ...normalize(values) };
-  if (values?.autoUploadCrm && !saved.autoUploadCrm) throw new Error("请填写获客目标与客户画像，并开启模型分析。");
+  if (values?.autoUploadCrm === true && !saved.useModel) {
+    throw new Error("请先开启模型分析（AI 意图分级），再启用自动上传 CRM。");
+  }
   if (store instanceof Map || (store.set.length >= 2 && typeof store.remove !== "function")) await store.set(key, saved);
   else await store.set({ [key]: saved });
   return loadXhsBotSettings(status, storage);

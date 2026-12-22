@@ -2035,23 +2035,24 @@ describe("XHS CRM prefs", () => {
     assert.deepEqual(DEFAULT_XHS_CRM_PREFS, {
       categoryTags: [],
       autoTagKeywords: true,
-      autoUploadCrm: false,
+      autoUploadCrm: true,
     });
     assert.equal(XHS_CRM_PREFS_KEY, "pagelens.xhs.crmPrefs.v1");
     assert.deepEqual(normalizeXhsCrmPrefs(undefined), {
       categoryTags: [],
       autoTagKeywords: true,
-      autoUploadCrm: false,
+      autoUploadCrm: true,
     });
     assert.deepEqual(normalizeXhsCrmPrefs({
       categoryTags: " #防晒 , 敏感肌 ",
       autoTagKeywords: false,
-      autoUploadCrm: "true",
+      autoUploadCrm: false,
     }), {
       categoryTags: ["防晒", "敏感肌"],
       autoTagKeywords: false,
       autoUploadCrm: false,
     });
+    assert.equal(normalizeXhsCrmPrefs({ autoUploadCrm: "true", autoTagKeywords: 0 }).autoUploadCrm, true);
     assert.equal(normalizeXhsCrmPrefs({ autoUploadCrm: true, autoTagKeywords: 0 }).autoUploadCrm, true);
     assert.equal(normalizeXhsCrmPrefs({ autoUploadCrm: true, autoTagKeywords: 0 }).autoTagKeywords, true);
     const copy = normalizeXhsCrmPrefs(DEFAULT_XHS_CRM_PREFS);
@@ -2076,7 +2077,7 @@ describe("XHS CRM prefs", () => {
     assert.deepEqual(await loadXhsCrmPrefs({ local: area }), expected);
 
     const map = new Map();
-    assert.deepEqual(await saveXhsCrmPrefs({ categoryTags: "A，a", autoUploadCrm: 1 }, map), {
+    assert.deepEqual(await saveXhsCrmPrefs({ categoryTags: "A，a", autoUploadCrm: false }, map), {
       categoryTags: ["A"],
       autoTagKeywords: true,
       autoUploadCrm: false,
@@ -2101,9 +2102,9 @@ describe("XHS CRM prefs", () => {
   });
 
   test("falls back when prefs are missing, corrupt, or the store fails", async () => {
-    const defaults = { categoryTags: [], autoTagKeywords: true, autoUploadCrm: false };
+    const defaults = { categoryTags: [], autoTagKeywords: true, autoUploadCrm: true };
     assert.deepEqual(await loadXhsCrmPrefs(null), defaults);
-    assert.deepEqual(await saveXhsCrmPrefs({ categoryTags: ["不会写入"], autoUploadCrm: true }, null), defaults);
+    assert.deepEqual(await saveXhsCrmPrefs({ categoryTags: ["不会写入"], autoUploadCrm: false }, null), defaults);
 
     const area = chromeArea({
       [XHS_CRM_PREFS_KEY]: "oops",
@@ -2119,7 +2120,7 @@ describe("XHS CRM prefs", () => {
       async set() { throw new Error("boom"); },
     };
     assert.deepEqual(await loadXhsCrmPrefs(broken), defaults);
-    assert.deepEqual(await saveXhsCrmPrefs({ autoUploadCrm: true, categoryTags: ["X"] }, broken), defaults);
+    assert.deepEqual(await saveXhsCrmPrefs({ autoUploadCrm: false, categoryTags: ["X"] }, broken), defaults);
   });
 });
 

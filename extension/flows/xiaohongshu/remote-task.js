@@ -2,8 +2,9 @@ import { normalizeXhsSort, pickXhsFreshnessFilters, runXhsCollectAutomation } fr
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
 import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
-import { runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
-import { cleanBotKeywords, loadXhsBotSettings } from "./bot-settings.js";
+import { loadMarketingGoal, runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
+import { cleanBotKeywords, deriveDefaultMarketingGoal, loadXhsBotSettings } from "./bot-settings.js";
+export { deriveDefaultMarketingGoal };
 import { BOT_MODEL_ERROR_CODES, createXhsBotCompletion } from "./bot-model.js";
 import { parseCategoryTags, uploadXhsLeadsToCrm } from "./crm-upload.js";
 import { DEFAULT_COLLECTION_CRITERIA, parseKeywordList } from "./scoring.js";
@@ -40,7 +41,7 @@ function optionalFiniteNumber(value) {
 }
 
 function resolveAutoUploadTier(savedTier, requestedTier) {
-  const base = savedTier === "high_medium" ? "high_medium" : "high";
+  const base = savedTier === "high" ? "high" : "high_medium";
   const req = typeof requestedTier === "string" ? requestedTier.trim().toLowerCase() : "";
   // Remote callers may narrow high_medium -> high, but never widen high -> high_medium.
   if (req === "high") return "high";
@@ -181,20 +182,22 @@ function sanitizeForeignRemoteError(error) {
 }
 
 // Use only scoped browser preferences. Requests can narrow the work or opt out,
-// but can't enable CRM, supply account credentials or choose any endpoints.
+// but can't bypass local opt-out, supply account credentials or choose any endpoints.
 export async function resolveXhsBotJob(params, opts) {
   const { flowReleaseStatus: status, storage, signal } = opts;
   const prefs = await loadXhsBotSettings(status, storage);
+  const panelGoal = String(await loadMarketingGoal(storage).catch(() => "") || "").trim().slice(0, 2400);
+  const savedGoal = prefs.marketingGoal || panelGoal;
   const goalText = field(pickParam(params, ["marketingGoal", "marketing_goal"]));
   const portrait = field(pickParam(params, ["targetCustomerProfile", "customerProfile", "target_customer_profile", "customer_profile"]));
   const explicitGoal = [goalText, portrait && "目标客户画像：" + portrait].filter(Boolean).join("\n").slice(0, 2400);
-  const marketingGoal = explicitGoal || prefs.marketingGoal;
-  const differentGoal = Boolean(explicitGoal && explicitGoal !== prefs.marketingGoal);
+  const differentGoal = Boolean(explicitGoal && savedGoal && explicitGoal !== savedGoal);
   const explicitKeywords = cleanBotKeywords(pickParam(params, ["keywords", "keyword", "topics"]));
-  let keywords = explicitKeywords.length ? explicitKeywords : differentGoal ? [] : prefs.keywords;
+  let keywords = explicitKeywords.length ? explicitKeywords : (differentGoal ? [] : prefs.keywords);
+  const marketingGoal = explicitGoal || savedGoal || deriveDefaultMarketingGoal(keywords);
   let keywordSource = explicitKeywords.length ? "request" : "saved";
   const requestedUseModel = optionalBool(pickParam(params, ["useModel", "use_model"]));
-  const useModel = Boolean(status?.identity && prefs.useModel && requestedUseModel !== false && marketingGoal);
+  const useModel = Boolean(status?.identity && prefs.useModel !== false && requestedUseModel !== false && marketingGoal);
   const complete = useModel ? createXhsBotCompletion(status, { fetchImpl: opts.fetchImpl }) : undefined;
   if (!keywords.length) {
     if (!marketingGoal) requireInput("请提供获客目标、客户画像和搜索关键词，或先在插件保存 Bot 采集配置。");
@@ -205,8 +208,9 @@ export async function resolveXhsBotJob(params, opts) {
     keywordSource = "suggested";
   }
   const requestedAutoUpload = optionalBool(pickParam(params, ["autoUploadCrm", "auto_upload_crm"]));
-  const crmRequested = requestedAutoUpload !== false && (prefs.autoUploadCrm || requestedAutoUpload === true);
-  const autoUploadCrm = Boolean(crmRequested && prefs.autoUploadCrm && !differentGoal && useModel && opts.confirmCrmWrite);
+  const localAutoUploadAllowed = prefs.autoUploadCrm !== false;
+  const crmRequested = requestedAutoUpload !== false && (localAutoUploadAllowed || requestedAutoUpload === true);
+  const autoUploadCrm = Boolean(crmRequested && localAutoUploadAllowed && useModel && opts.confirmCrmWrite);
   const autoUploadTier = resolveAutoUploadTier(prefs.autoUploadTier, pickParam(params, ["autoUploadTier", "auto_upload_tier"]));
   // Freshness / exclusion filters: an explicit request value (including [] or 0)
   // overrides for this run only; omitted values inherit the saved local settings.
@@ -218,8 +222,15 @@ export async function resolveXhsBotJob(params, opts) {
     excludeKeywords: requested.excludeKeywords ?? (Array.isArray(prefs.excludeKeywords) ? prefs.excludeKeywords : []),
     savedIntentKeywords: Array.isArray(prefs.intentKeywords) && prefs.intentKeywords.length ? prefs.intentKeywords : undefined,
   };
-  return { marketingGoal, keywords, keywordSource, useModel, complete, autoUploadCrm,
+  return { marketingGoal, explicitGoal: Boolean(explicitGoal), keywords, keywordSource, useModel, complete, autoUploadCrm,
     autoUploadTier, savedAutoUploadTier: prefs.autoUploadTier, crmBlocked: crmRequested && !autoUploadCrm, filters };
+}
+
+function botSettingsChanged(current, plan) {
+  if (current.autoUploadCrm === false) return true;
+  if (current.configured && current.autoUploadTier === "high" && plan.autoUploadTier === "high_medium") return true;
+  if (current.configured && current.marketingGoal && !plan.explicitGoal && current.marketingGoal !== plan.marketingGoal) return true;
+  return false;
 }
 
 async function uploadXhsBotLeads(input, plan, opts) {
@@ -227,10 +238,9 @@ async function uploadXhsBotLeads(input, plan, opts) {
   if (!plan.autoUploadCrm || !await confirmCrmWrite()) {
     return { ok: false, code: "identity_mismatch", message: "原工作流授权已变化，已停止 CRM 上传。" };
   }
-  // The local user can revoke consent or change the target while a task runs.
+  // The local user can revoke consent, narrow the tier, or change the saved target while a task runs.
   const current = await loadXhsBotSettings(status, storage);
-  if (!current.autoUploadCrm || current.marketingGoal !== plan.marketingGoal ||
-      current.autoUploadTier !== (plan.savedAutoUploadTier ?? plan.autoUploadTier)) {
+  if (botSettingsChanged(current, plan)) {
     return { ok: false, code: "settings_changed", message: "本机采集配置已更改，已停止 CRM 上传。" };
   }
   return uploadXhsLeadsToCrm({
@@ -328,9 +338,7 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
           if (plan.autoUploadCrm !== true || typeof opts.confirmCrmWrite !== "function") return false;
           if (!await opts.confirmCrmWrite()) return false;
           const current = await loadXhsBotSettings(opts.flowReleaseStatus, opts.storage);
-          return current.autoUploadCrm === true
-            && current.marketingGoal === plan.marketingGoal
-            && current.autoUploadTier === (plan.savedAutoUploadTier ?? plan.autoUploadTier);
+          return !botSettingsChanged(current, plan);
         }
       : null;
     const result = await runXhsCollectAutomation(job, {

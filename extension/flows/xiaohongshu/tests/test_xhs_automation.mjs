@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { XHS_COLLECT_INBOX_ACTION, normalizeXhsCollectJob, runXhsCollectAutomation } from "../automation.js";
 import { saveXhsBotSettings } from "../bot-settings.js";
-import { runXhsRemoteTask } from "../remote-task.js";
+import { runXhsRemoteTask, deriveDefaultMarketingGoal } from "../remote-task.js";
 import { XHS_CRM_PREFS_KEY, ensureCrmHostPermission } from "../crm-upload.js";
 import { XHS_EXPLORE_URL, XHS_ORIGIN } from "../routes.js";
 import { XHS_MARKETING_GOAL_KEY } from "../runtime.js";
@@ -1039,7 +1039,7 @@ await test("authorized Bot re-checks saved CRM settings before a Tier 2 dedup wr
     keywords: ["防晒"],
     useModel: true,
     autoUploadCrm: true,
-    autoUploadTier: "high",
+    autoUploadTier: "high_medium",
   };
   await saveXhsBotSettings(botStatus, saved, storage);
   let confirmCalls = 0;
@@ -1084,7 +1084,7 @@ await test("authorized Bot re-checks saved CRM settings before a Tier 2 dedup wr
   assert.equal(await seen[0].confirmBackendDedupWrite(), false);
   await saveXhsBotSettings(botStatus, { ...saved, marketingGoal: "另一个目标" }, storage);
   assert.equal(await seen[0].confirmBackendDedupWrite(), false);
-  await saveXhsBotSettings(botStatus, { ...saved, autoUploadTier: "high_medium" }, storage);
+  await saveXhsBotSettings(botStatus, { ...saved, autoUploadTier: "high" }, storage);
   assert.equal(await seen[0].confirmBackendDedupWrite(), false);
   await saveXhsBotSettings(botStatus, saved, storage);
   assert.equal(await seen[0].confirmBackendDedupWrite(), true);
@@ -1201,6 +1201,46 @@ await test("accepts snake_case, Chinese sort aliases, intentKeywords, and closeC
     maxComments: 60,
     intentKeywords: ["求推荐"],
   });
+});
+
+await test("defaults autoUploadCrm to true and derives default marketingGoal from keywords when useModel is enabled", async () => {
+  const seen = [];
+  const emptyStorage = new Map();
+  const receipt = await runXhsCollectAutomation({
+    keywords: ["跨境电商", "POD"],
+  }, {
+    storage: emptyStorage,
+    settings: {},
+    getTab: async () => undefined,
+    async discoverLeads(options) {
+      seen.push(options);
+      return { ok: true };
+    },
+  });
+  assert.equal(receipt.autoUploadCrm, true);
+  assert.equal(seen[0].autoUploadCrm, true);
+  assert.equal(seen[0].useModel, true);
+  assert.equal(seen[0].marketingGoal, deriveDefaultMarketingGoal(["跨境电商", "POD"]));
+
+  // Explicit saved autoUploadCrm: false or request useModel: false is honored.
+  const optedOutStorage = new Map([
+    [XHS_CRM_PREFS_KEY, { categoryTags: [], autoTagKeywords: true, autoUploadCrm: false }],
+  ]);
+  const receipt2 = await runXhsCollectAutomation({
+    keywords: ["跨境电商"],
+    useModel: false,
+  }, {
+    storage: optedOutStorage,
+    settings: {},
+    getTab: async () => undefined,
+    async discoverLeads(options) {
+      seen.push(options);
+      return { ok: true };
+    },
+  });
+  assert.equal(receipt2.autoUploadCrm, false);
+  assert.equal(seen[1].autoUploadCrm, false);
+  assert.equal(seen[1].marketingGoal, "");
 });
 
 console.log(`${passed} XHS automation tests passed`);
