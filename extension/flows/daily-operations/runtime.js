@@ -136,6 +136,7 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
     let polished = false;
     let missingSectionSince;
     let verifyingSince;
+    let homeSnapshot;
     while (Date.now() < deadline) {
       last = await invoke(action, section, filters);
       // Seller headers can briefly show a placeholder during initial hydration.
@@ -172,6 +173,18 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
         continue;
       }
       missingSectionSince = undefined;
+      // Temu can render all cards while the sales request is still in flight.
+      // Compare snapshots from the same document. Keep genuine dashes as-is.
+      if (id === "home" && action === "read" && last?.ok) {
+        const snapshot = JSON.stringify([last.account, last.meta?.date, last.records]);
+        if (snapshot !== homeSnapshot) {
+          homeSnapshot = snapshot;
+          const pendingSales = last.records.some(row => row.id.endsWith("销量") &&
+            /^(?:-|--|—|暂无数据)$/u.test(row.fields.数值));
+          await pause(pendingSales ? 2500 : 750);
+          continue;
+        }
+      } else homeSnapshot = undefined;
       if (last?.ok && accept(last)) {
         if (waitingForLogin) {
           waitingForLogin = false;

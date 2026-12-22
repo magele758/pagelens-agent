@@ -673,3 +673,26 @@ test("waits for the initial analytics shop header and refuses changes after sele
     assert.deepEqual(calls, ["section", "read"]);
   } finally { globalThis.chrome = previous; }
 });
+
+test("home reads wait for sales to settle and preserve genuine missing values", async () => {
+  const tab = { id: 42, windowId: 7, url: dailySources.home.url };
+  let reads = 0;
+  const api = {
+    permissions: { contains: async () => true },
+    tabs: { query: async () => [tab], create: async () => tab, get: async () => tab, remove: async () => {} },
+    scripting: { executeScript: async ({ args: [args] }) => {
+      const result = { ok: true, account: "Test shop" };
+      if (args.action === "read") Object.assign(result, {
+        records: [{ id: "今日销量", fields: { 数值: ++reads === 1 ? "-" : "0" } },
+          { id: "近90天品质售后率", fields: { 数值: "-" } }],
+        total: 2, meta: { type: "metrics" },
+      });
+      return [{ frameId: 0, documentId: "doc", result }];
+    } },
+  };
+  const [summary] = await readRequestedDailySections("home", ["经营概览"], {
+    api, expectedAccount: "Test shop", includeMetricValues: true, signal: new AbortController().signal,
+  });
+  assert.equal(reads, 3);
+  assert.deepEqual(summary.points.map(row => row.value), ["0", "-"]);
+});
