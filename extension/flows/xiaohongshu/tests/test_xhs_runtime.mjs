@@ -1471,11 +1471,102 @@ await test("runXhsLeadDiscovery: timeRange 在排序后选择发布时间筛选�
     details: { n1: detailFor("n1", COMMENTS_A) },
   });
   const plainReport = await runXhsLeadDiscovery({
-    ...plain.opts, keywords: ["护肤"], timeRange: "bogus", useModel: false,
+    ...plain.opts, keywords: ["护肤"], timeRange: "不限", useModel: false,
     criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
   });
   assert.equal(plainReport.timeRange, "all");
   assert.equal(plain.state.scripts.some(script => script.arg.action === "select-time-range"), false);
+
+  const fallback = harness({
+    search: { 护肤: { notes: [note("n1", "护肤好物", 900)] } },
+    details: { n1: detailFor("n1", COMMENTS_A) },
+  });
+  const fallbackReport = await runXhsLeadDiscovery({
+    ...fallback.opts, keywords: ["护肤"], timeRange: "bogus", useModel: false,
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(fallbackReport.timeRange, "half_year");
+  assert.ok(fallback.state.scripts.some(script => script.arg.action === "select-time-range" && script.arg.timeRange === "half_year"));
+});
+
+await test("runXhsLeadDiscovery: 发布时间筛选支持 SPA 延迟渲染、异步悬停弹层、点击兜底与刷新等待", async () => {
+  // 1) SPA hydration (filterTriggerFound=false twice) + async hover popover mount + feed refresh wait
+  let selectCalls = 0;
+  let readAfterChange = 0;
+  const oldNote = note("old01", "老帖护肤", 900);
+  const freshNote = note("new01", "半年内护肤好物", 950);
+  const { opts, state, sleeps } = harness({
+    url: buildSearchUrl("护肤"),
+    search: { 护肤: { notes: [freshNote] } },
+    details: { new01: detailFor("new01", COMMENTS_A) },
+  });
+  const originalExec = opts.scripting.executeScript;
+  opts.scripting.executeScript = async (req) => {
+    const [arg] = req.args;
+    if (req.func.name === "readXhsSearchAndTopics" && arg.action === "select-time-range") {
+      selectCalls += 1;
+      state.scripts.push({ name: req.func.name, arg, url: state.tab.url });
+      if (selectCalls === 1) {
+        return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "select-time-range", timeRange: arg.timeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", filterTriggerFound: false, filterPanelTriggered: false, notes: [], hotTopics: [], warnings: [] } }];
+      }
+      if (selectCalls === 2) {
+        assert.equal(arg.filterTriggerMode, "hover");
+        return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "select-time-range", timeRange: arg.timeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", filterTriggerFound: true, filterPanelTriggered: true, notes: [oldNote], hotTopics: [], warnings: [] } }];
+      }
+      assert.equal(arg.filterTriggerMode, "none");
+      return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "select-time-range", timeRange: arg.timeRange, timeRangeSelected: true, timeRangeChanged: true, timeRangeLabel: "半年内", filterTriggerFound: true, filterPanelTriggered: false, notes: [oldNote], hotTopics: [], warnings: [] } }];
+    }
+    if (req.func.name === "readXhsSearchAndTopics" && arg.action === "read" && selectCalls >= 3) {
+      readAfterChange += 1;
+      state.scripts.push({ name: req.func.name, arg, url: state.tab.url });
+      const notes = readAfterChange === 1 ? [oldNote] : [freshNote];
+      return [{ result: { ok: true, url: state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "read", notes, hotTopics: [], warnings: [] } }];
+    }
+    return originalExec(req);
+  };
+  const report = await runXhsLeadDiscovery({
+    ...opts, keywords: ["护肤"], useModel: false, storage: chromeStorage(),
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.equal(report.timeRange, "half_year");
+  assert.equal(selectCalls, 3);
+  assert.ok(sleeps.includes(350), "waits for async Vue filter popover to mount");
+  assert.ok(sleeps.includes(800), "settles after filter selection");
+  assert.equal(report.warnings.some(w => w.includes("发布时间筛选")), false);
+  assert.deepEqual(state.scripts.filter(s => s.arg.action === "click-note").map(s => s.arg.noteId), ["new01"]);
+
+  // 2) Hover fails to open popover -> click fallback succeeds
+  const clickModes = [];
+  const clickRun = harness({
+    url: buildSearchUrl("护肤"),
+    search: { 护肤: { notes: [freshNote] } },
+    details: { new01: detailFor("new01", COMMENTS_A) },
+  });
+  const clickOrigExec = clickRun.opts.scripting.executeScript;
+  clickRun.opts.scripting.executeScript = async (req) => {
+    const [arg] = req.args;
+    if (req.func.name === "readXhsSearchAndTopics" && arg.action === "select-time-range") {
+      clickModes.push(arg.filterTriggerMode);
+      clickRun.state.scripts.push({ name: req.func.name, arg, url: clickRun.state.tab.url });
+      if (arg.filterTriggerMode === "hover") {
+        return [{ result: { ok: true, url: clickRun.state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "select-time-range", timeRange: arg.timeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", filterTriggerFound: true, filterPanelTriggered: true, notes: [], hotTopics: [], warnings: [] } }];
+      }
+      if (arg.filterTriggerMode === "none" && clickModes.length === 2) {
+        return [{ result: { ok: true, url: clickRun.state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "select-time-range", timeRange: arg.timeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", filterTriggerFound: true, filterPanelTriggered: false, notes: [], hotTopics: [], warnings: [] } }];
+      }
+      if (arg.filterTriggerMode === "click") {
+        return [{ result: { ok: true, url: clickRun.state.tab.url, urlMatches: true, loggedIn: true, riskSignal: null, action: "select-time-range", timeRange: arg.timeRange, timeRangeSelected: true, timeRangeChanged: true, timeRangeLabel: "半年内", filterTriggerFound: true, filterPanelTriggered: true, notes: [], hotTopics: [], warnings: [] } }];
+      }
+    }
+    return clickOrigExec(req);
+  };
+  const clickReport = await runXhsLeadDiscovery({
+    ...clickRun.opts, keywords: ["护肤"], useModel: false, storage: chromeStorage(),
+    criteria: { minLikes: 100, minComments: 0, maxNotes: 1, maxScrollRounds: 0 },
+  });
+  assert.deepEqual(clickModes, ["hover", "none", "click"]);
+  assert.equal(clickReport.timeRange, "half_year");
+  assert.equal(clickReport.warnings.some(w => w.includes("发布时间筛选")), false);
 });
 
 await test("runXhsLeadDiscovery: 发布时间筛选缺失或异常只告警，风控仍立即停机", async () => {
@@ -1525,7 +1616,7 @@ await test("runXhsLeadDiscovery: 排除词与线索时效过滤计数不重复�
   assert.equal(ids.includes("userCCCC3"), false);
   assert.deepEqual(report.excludeKeywords, ["代运营", "刷单"]);
   assert.equal(report.maxLeadAgeDays, 3);
-  assert.equal(report.timeRange, "all");
+  assert.equal(report.timeRange, "half_year");
   assert.equal(report.details[0].publishTime, "2天前");
   assert.equal(report.details[0].authorIpLocation, "广东");
   assert.equal(report.leads.find(lead => lead.userId === "userAAAA1").leadTime, "1天前");

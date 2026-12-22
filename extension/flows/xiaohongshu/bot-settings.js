@@ -1,4 +1,4 @@
-import { normalizeXhsTimeRange } from "./routes.js";
+import { DEFAULT_XHS_TIME_RANGE, normalizeXhsTimeRange } from "./routes.js";
 import { parseKeywordList } from "./scoring.js";
 
 export const XHS_FILTER_KEYWORD_LIMIT = 50;
@@ -56,7 +56,7 @@ function normalize(raw) {
     autoUploadTier: raw?.autoUploadTier === "high" ? "high" : "high_medium",
     intentKeywords: cleanFilterKeywords(raw?.intentKeywords),
     excludeKeywords: cleanFilterKeywords(raw?.excludeKeywords),
-    timeRange: normalizeXhsTimeRange(raw?.timeRange, "all"),
+    timeRange: normalizeXhsTimeRange(raw?.timeRange, DEFAULT_XHS_TIME_RANGE),
     maxLeadAgeDays: clampLeadAgeDays(raw?.maxLeadAgeDays, 0),
   };
 }

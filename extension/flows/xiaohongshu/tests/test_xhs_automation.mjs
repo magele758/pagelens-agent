@@ -175,7 +175,7 @@ await test("normalizes request overrides and excludes outreach parameters", () =
     autoUploadCrm: true,
     crmBaseUrl: "https://crm.example.test/team",
     sort: "hot",
-    timeRange: "all",
+    timeRange: "half_year",
     dedup: true,
     excludeNoteIds: [],
     pacing: "relaxed",
@@ -211,7 +211,7 @@ await test("uses defaults for invalid choices and preserves omitted preferences"
   assert.equal(result.useModel, true);
   assert.equal(result.tabId, undefined);
   assert.deepEqual(normalizeXhsCollectJob({ categoryTags: [] }).categoryTags, []);
-  assert.equal(result.timeRange, "all");
+  assert.equal(result.timeRange, "half_year");
   assert.equal(result.criteria.maxLeadAgeDays, undefined);
   assert.equal(result.criteria.excludeKeywords, undefined);
 });
@@ -247,7 +247,8 @@ await test("normalizes freshness and exclusion-word aliases for inbox jobs", () 
   const explicitEmpty = normalizeXhsCollectJob({ excludeKeywords: [], maxLeadAgeDays: 0, timeRange: "bogus" });
   assert.deepEqual(explicitEmpty.criteria.excludeKeywords, []);
   assert.equal(explicitEmpty.criteria.maxLeadAgeDays, 0);
-  assert.equal(explicitEmpty.timeRange, "all");
+  assert.equal(explicitEmpty.timeRange, "half_year");
+  assert.equal(normalizeXhsCollectJob({ timeRange: "不限" }).timeRange, "all");
   const capped = normalizeXhsCollectJob({ excludeKeywords: Array.from({ length: 80 }, (_, i) => `词${i}${"x".repeat(60)}`) });
   assert.equal(capped.criteria.excludeKeywords.length, 50);
   assert.ok(capped.criteria.excludeKeywords.every(word => word.length <= 40));
@@ -1155,7 +1156,7 @@ await test("accepts snake_case, Chinese sort aliases, intentKeywords, and closeC
     autoUploadCrm: true,
     crmBaseUrl: "",
     sort: "latest",
-    timeRange: "all",
+    timeRange: "half_year",
     dedup: false,
     excludeNoteIds: ["noteA", "noteB"],
     pacing: "standard",

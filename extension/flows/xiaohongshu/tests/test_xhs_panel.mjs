@@ -1656,7 +1656,7 @@ test("Bot uploads default on per account, require a model, allow saving without 
   assert.deepEqual(storage.data[key()], {
     version: 1, marketingGoal: "跨境商家，有选品软件采购意向",
     keywords: [], useModel: true, autoUploadCrm: true, autoUploadTier: "high_medium",
-    intentKeywords: [...DEFAULT_INTENT_KEYWORDS], excludeKeywords: [], timeRange: "all", maxLeadAgeDays: 0,
+    intentKeywords: [...DEFAULT_INTENT_KEYWORDS], excludeKeywords: [], timeRange: "half_year", maxLeadAgeDays: 0,
   });
   byId("close").click();
   await open();
@@ -2380,7 +2380,7 @@ test("freshness and exclusion controls render with safe defaults, persist edits,
     assert.deepEqual([...range.options].map(option => [option.value, option.textContent]), [
       ["all", "不限"], ["day", "一天内"], ["week", "一周内"], ["half_year", "半年内"],
     ]);
-    assert.equal(range.value, "all");
+    assert.equal(range.value, "half_year");
     assert.ok(range.closest(".xhs-grid"), "time range sits inside the criteria grid");
     const age = byId("max-lead-age-days");
     assert.equal(age.type, "number");
@@ -2440,7 +2440,7 @@ test("corrupt filter preferences fall back to defaults and storage write failure
   const storage = memoryStorage({ [XHS_FILTER_PREFS_KEY]: { timeRange: "bogus", maxLeadAgeDays: "abc", excludeKeywords: 42 } });
   const open = bindXiaohongshuLeadPanel({ storage, loadReport: async () => null, loadGoal: async () => "", saveGoal: async () => "" });
   await open();
-  assert.equal(byId("time-range").value, "all");
+  assert.equal(byId("time-range").value, "half_year");
   assert.equal(byId("max-lead-age-days").value, "0");
   assert.equal(byId("exclude-keywords").value, "");
   assert.equal(byId("intent-keywords").value, DEFAULT_INTENT_KEYWORDS.join("，"), "unset intent words keep the default list");
@@ -2470,7 +2470,7 @@ test("quick-fill merges the default exclude words without duplicates and clear e
   assert.equal(byId("exclude-keywords").value, "");
   assert.equal(byId("exclude-count").textContent, "已清空排除词。");
   await t.waitFor(() => assert.deepEqual(storage.data[XHS_FILTER_PREFS_KEY].excludeKeywords, []));
-  assert.equal(storage.data[XHS_FILTER_PREFS_KEY].timeRange, "all");
+  assert.equal(storage.data[XHS_FILTER_PREFS_KEY].timeRange, "half_year");
 });
 
 test("reanalyze forwards the current exclude words and lead age to the model", async t => {

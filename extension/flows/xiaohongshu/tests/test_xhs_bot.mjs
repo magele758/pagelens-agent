@@ -2174,6 +2174,9 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
       async executeScript({ func, args: [arg] }) {
         if (func.name === "readXhsSearchAndTopics") {
           const notes = [{ noteId: "slashNote01", title: "跨境独立站收款求推荐", likes: 50, comments: 5, url: "https://www.xiaohongshu.com/explore/slashNote01" }];
+          if (arg.action === "select-time-range") {
+            return [{ result: { ok: true, url: tab.url, urlMatches: true, loggedIn: true, riskSignal: null, notes, timeRange: arg.timeRange, timeRangeSelected: true, timeRangeChanged: false, timeRangeLabel: "半年内", hotTopics: [], warnings: [] } }];
+          }
           if (arg.action === "click-note") {
             return [{ result: { ok: true, url: tab.url, urlMatches: true, loggedIn: true, riskSignal: null, notes, clicked: true, clickedNoteId: "slashNote01", modalOpen: true } }];
           }
@@ -2284,7 +2287,7 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
       maxLeadAgeDays: 0,
       excludeKeywords: [],
     });
-    assert.equal(seen[0].timeRange, "all");
+    assert.equal(seen[0].timeRange, "half_year");
     assert.deepEqual(removedIds, [201]);
     assert.deepEqual(customReceipt.appliedParams, {
       sort: "latest",
@@ -2301,7 +2304,7 @@ test("runXhsRemoteTask accepts trailing-slash /search_result/ landing URLs and s
       categoryTagsCount: 2,
       autoTagKeywords: false,
       closeTab: true,
-      timeRange: "all",
+      timeRange: "half_year",
       maxLeadAgeDays: 0,
       excludeKeywordsCount: 0,
     });
@@ -2405,7 +2408,7 @@ test("Bot settings persist intent/exclusion words, timeRange and maxLeadAgeDays 
   assert.equal(legacy.configured, true);
   assert.deepEqual(legacy.intentKeywords, []);
   assert.deepEqual(legacy.excludeKeywords, []);
-  assert.equal(legacy.timeRange, "all");
+  assert.equal(legacy.timeRange, "half_year");
   assert.equal(legacy.maxLeadAgeDays, 0);
   assert.equal(legacy.autoUploadCrm, true);
   assert.equal(legacy.marketingGoal, marketingGoal);
@@ -2431,15 +2434,17 @@ test("Bot settings persist intent/exclusion words, timeRange and maxLeadAgeDays 
     maxLeadAgeDays: 99999,
   }, storage);
   assert.equal(clamped.excludeKeywords.length, 50);
-  assert.equal(clamped.timeRange, "all");
+  assert.equal(clamped.timeRange, "half_year");
   assert.equal(clamped.maxLeadAgeDays, 3650);
+  const explicitAll = await saveXhsBotSettings(status, { ...optedIn, timeRange: "不限" }, storage);
+  assert.equal(explicitAll.timeRange, "all");
   const negative = await saveXhsBotSettings(status, { ...optedIn, maxLeadAgeDays: -3, timeRange: "half_year" }, storage);
   assert.equal(negative.maxLeadAgeDays, 0);
   assert.equal(negative.timeRange, "half_year");
   // Other accounts never see these filters.
   const other = await loadXhsBotSettings({ ...status, deviceId: "other" }, storage);
   assert.deepEqual(other.excludeKeywords, []);
-  assert.equal(other.timeRange, "all");
+  assert.equal(other.timeRange, "half_year");
 });
 
 test("Bot remote tasks inherit saved freshness/exclusion filters, honor explicit overrides and leak no raw words", async t => {
@@ -2526,8 +2531,11 @@ test("Bot remote tasks inherit saved freshness/exclusion filters, honor explicit
   await saveXhsBotSettings(status, { marketingGoal: "寻找跨境收款买家", keywords: ["默认词"], useModel: true }, storage);
   const defaults = await run({ keywords: ["POD"], useModel: false });
   assert.equal(Object.hasOwn(defaults.req.criteria, "intentKeywords"), false);
-  assert.equal(defaults.req.timeRange, "all");
+  assert.equal(defaults.req.timeRange, "half_year");
   assert.equal(defaults.req.criteria.maxLeadAgeDays, 0);
+  const allRange = await run({ keywords: ["POD"], useModel: false, timeRange: "all" });
+  assert.equal(allRange.req.timeRange, "all");
+  assert.equal(allRange.receipt.appliedParams.timeRange, "all");
   assert.deepEqual(defaults.req.criteria.excludeKeywords, []);
   assert.equal(defaults.receipt.excludedByKeywords, 3);
 });
