@@ -60,6 +60,7 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
     downloadText: (...args) => downloads.push(args),
     onBack: () => { back += 1; },
     loadReport: async () => null,
+    loadCrmPrefs: async () => ({ autoUploadCrm: false }),
     collectTopics: async request => {
       assert.deepEqual(request.tab, tab);
       return { ok: true, hotTopics: [{ topic: "独立开发", count: 5 }] };
@@ -67,7 +68,7 @@ test("loads the panel lazily, collects with the chosen criteria, filters, and ex
     discoverLeads: async request => {
       discovery.push(request);
       request.onProgress({ message: "正在读取来源笔记" });
-      return report;
+      return cloneReport(report);
     },
   });
   assert.equal(byId("lead-dialog"), null);
@@ -231,7 +232,7 @@ test("restores and persists the marketing goal, wires pacing / model toggle / se
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab, storage, getSettings: () => settings,
     loadReport: async () => null,
-    discoverLeads: async request => { requests.push(request); return report; },
+    discoverLeads: async request => { requests.push(request); return cloneReport(report); },
   });
   await open();
   assert.equal(byId("marketing-goal").value, "卖获客 SaaS，目标是小微商家");
@@ -269,7 +270,8 @@ test("falls back to the saved report goal and tolerates goal storage write failu
   const open = bindXiaohongshuLeadPanel({
     getTargetTab: async () => tab, loadReport: async () => aiReport,
     loadGoal: async () => "", saveGoal: async () => { throw new Error("quota"); },
-    discoverLeads: async request => { requests.push(request); return report; },
+    loadCrmPrefs: async () => ({ autoUploadCrm: false }),
+    discoverLeads: async request => { requests.push(request); return cloneReport(report); },
   });
   await open();
   assert.equal(byId("marketing-goal").value, "卖获客 SaaS");
@@ -865,7 +867,7 @@ test("fills classification tags from keywords, deduplicates, persists prefs, and
   });
   await open();
   assert.equal(byId("auto-tag-keywords").checked, true);
-  assert.equal(byId("auto-upload-crm").checked, false);
+  assert.equal(byId("auto-upload-crm").checked, true);
 
   change("category-tags", "已有标签, AI工具", "input");
   change("keywords", "#AI工具\n独立开发，效率神器", "input");
@@ -876,7 +878,7 @@ test("fills classification tags from keywords, deduplicates, persists prefs, and
   await t.waitFor(() => assert.deepEqual(storage.data[XHS_CRM_PREFS_KEY], {
     categoryTags: ["已有标签", "AI工具", "独立开发", "效率神器"],
     autoTagKeywords: true,
-    autoUploadCrm: false,
+    autoUploadCrm: true,
   }));
 });
 
@@ -918,7 +920,7 @@ test("manual CRM upload passes categoryTags and autoTagKeywords, persists prefs,
   assert.deepEqual(storage.data[XHS_CRM_PREFS_KEY], {
     categoryTags: ["AI工具", "独立开发"],
     autoTagKeywords: false,
-    autoUploadCrm: false,
+    autoUploadCrm: true,
   });
 
   byId("upload-crm").click();
@@ -974,6 +976,8 @@ test("auto-upload toggle prechecks permission, persists state, runs end-to-end c
     },
   });
   await open();
+  assert.equal(byId("auto-upload-crm").checked, true);
+  assert.deepEqual(events, [], "opening with default auto-upload must not trigger permission prompt");
   change("category-tags", "AI工具, 热点选题", "input");
   change("auto-upload-crm", true);
   await t.waitFor(() => assert.equal(storage.data[XHS_CRM_PREFS_KEY]?.autoUploadCrm, true));
@@ -1594,7 +1598,11 @@ test("restores actual report search terms, keeps draft changes, and separates CR
   assert.equal(byId("marketing-goal").value, saved.marketingGoal);
   assert.match(byId("report-criteria").textContent, /卖获客 SaaS.*AI工具、独立开发/su);
   assert.equal(byId("auto-upload-crm").disabled, false);
+  assert.equal(byId("auto-upload-crm").checked, true);
   assert.equal(byId("bot-auto-upload-crm").disabled, true);
+  assert.equal(byId("bot-auto-upload-crm").checked, true);
+  assert.equal(byId("bot-upload-tier").disabled, true);
+  assert.equal(byId("bot-upload-tier").value, "high_medium");
   assert.equal(byId("save-bot-settings").disabled, true);
   change("marketing-goal", "询价的中小商家", "input");
   byId("close").click();
@@ -1609,7 +1617,7 @@ test("restores actual report search terms, keeps draft changes, and separates CR
   assert.match(byId("report-criteria").textContent, /实际搜索词　新报告/u);
 });
 
-test("Bot uploads are opt-in per account, require a goal and model, and can be revoked without saving other edits", async t => {
+test("Bot uploads default on per account, require a model, allow saving without goal, and can be revoked without saving other edits", async t => {
   const { byId, change } = mount(t);
   const storage = memoryStorage({ [XHS_CRM_PREFS_KEY]: { autoUploadCrm: true } });
   const { open } = bindCrmPanel({
@@ -1622,21 +1630,25 @@ test("Bot uploads are opt-in per account, require a goal and model, and can be r
   const status = byId("bot-settings-status");
   const key = () => Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
   assert.equal(byId("auto-upload-crm").checked, true);
-  assert.equal(auto.checked, false);
+  assert.equal(auto.checked, true);
   assert.equal(auto.disabled, false);
-  assert.equal(byId("bot-upload-tier").disabled, true);
+  assert.equal(byId("bot-upload-tier").value, "high_medium");
+  assert.equal(byId("bot-upload-tier").disabled, false);
+  assert.match(status.textContent, /默认已开启 AI 意图分级与同账号 CRM 自动上传（高\/中意向）/u);
   assert.match(byId("target-hint").textContent, /客户画像/u);
-  auto.click();
-  save.click();
-  assert.match(status.textContent, /获客目标/u);
-  assert.equal(key(), undefined);
-  change("marketing-goal", "跨境商家，有选品软件采购意向");
-  change("keywords", "", "input");
   change("use-model", false);
   save.click();
   assert.match(status.textContent, /启用模型分析/u);
   assert.equal(key(), undefined);
   change("use-model", true);
+  // Saving without a marketingGoal is allowed when useModel is enabled.
+  save.click();
+  await t.waitFor(() => assert.match(status.textContent, /已保存.*0-6.*高、中意向/u));
+  assert.equal(storage.data[key()].marketingGoal, "");
+  assert.equal(storage.data[key()].autoUploadCrm, true);
+  assert.equal(storage.data[key()].autoUploadTier, "high_medium");
+  change("marketing-goal", "跨境商家，有选品软件采购意向");
+  change("keywords", "", "input");
   assert.match(byId("target-hint").textContent, /按目标/u);
   change("bot-upload-tier", "high_medium");
   save.click();
@@ -1659,7 +1671,7 @@ test("Bot uploads are opt-in per account, require a goal and model, and can be r
   assert.equal(storage.data[XHS_CRM_PREFS_KEY].autoUploadCrm, true);
 });
 
-test("rejects changed workspace and failed storage writes without claiming Bot upload is on", async t => {
+test("rejects changed workspace and failed storage writes without claiming Bot upload state changed", async t => {
   const { byId, change } = mount(t);
   let active = botGateway;
   const storage = memoryStorage();
@@ -1667,6 +1679,12 @@ test("rejects changed workspace and failed storage writes without claiming Bot u
   await open();
   const save = byId("save-bot-settings");
   const status = byId("bot-settings-status");
+  // First opt out so we can verify failed re-enable never claims Bot upload is on.
+  byId("bot-auto-upload-crm").click();
+  await t.waitFor(() => assert.match(status.textContent, /已关闭 Bot 自动上传/u));
+  const botKey = Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
+  assert.equal(storage.data[botKey].autoUploadCrm, false);
+
   active = { ...botGateway, accountSlot: "other" };
   change("marketing-goal", "企业买家");
   change("keywords", "客户询价");
@@ -1674,7 +1692,7 @@ test("rejects changed workspace and failed storage writes without claiming Bot u
   save.click();
   await t.waitFor(() => assert.match(status.textContent, /切换/u));
   assert.equal(byId("bot-auto-upload-crm").checked, false);
-  assert.equal(Object.keys(storage.data).length, 0);
+  assert.equal(storage.data[botKey].autoUploadCrm, false);
   active = botGateway;
   storage.set = async () => { throw new Error("存储不可用"); };
   change("bot-auto-upload-crm", true);
@@ -1759,6 +1777,7 @@ test("shows the gateway default model and forwards auto modelRef when no custom 
       seen.push(request);
       return source;
     },
+    uploadToCrm: async () => ({ ok: true, created: 2, updated: 0, syncedIndices: [0, 1], baseUrl: botGateway.baseUrl }),
   });
   await open();
   assert.equal(byId("model-badge").dataset.state, "default");
@@ -1994,6 +2013,7 @@ test("uses a freshly verified same-tenant user and edition for collection, stats
     getLedgerStats,
     clearLedger,
     discoverLeads,
+    uploadToCrm: async () => ({ ok: true, created: 0, updated: 0, syncedIndices: [] }),
   });
 
   const verifiedIdentity = { ...switchedIdentity, scope: "shop:9990002:1:0-7" };
@@ -2041,6 +2061,7 @@ test("refreshes the current gateway scope before discovery without a verified de
     getLedgerStats,
     clearLedger,
     discoverLeads,
+    uploadToCrm: async () => ({ ok: true, created: 0, updated: 0, syncedIndices: [] }),
   });
 
   await open();
@@ -2138,6 +2159,7 @@ async function collectAfterGatewaySwitch(t, prepareRemoteFlow) {
     getLedgerStats: async () => ({ total: 0 }),
     ...(prepareRemoteFlow ? { prepareRemoteFlow } : {}),
     discoverLeads,
+    uploadToCrm: async () => ({ ok: true, created: 0, updated: 0, syncedIndices: [] }),
   });
   await open();
   change("auto-upload-crm", true);
@@ -2177,8 +2199,10 @@ test("uses Chrome storage and keeps dedup writes read-only without auto-upload",
   await open();
   assert.equal(byId("dedup-enabled").checked, false);
   assert.match(byId("dedup-stats").textContent, /历史记录 1 篇 · 已采集 1/u);
-  assert.equal(byId("auto-upload-crm").checked, false);
+  assert.equal(byId("auto-upload-crm").checked, true);
 
+  change("auto-upload-crm", false);
+  await t.waitFor(() => assert.equal(local.data[XHS_CRM_PREFS_KEY]?.autoUploadCrm, false));
   change("dedup-enabled", true);
   await t.waitFor(() => assert.deepEqual(local.data[XHS_DEDUP_PREF_KEY], { enabled: true }));
 
@@ -2581,4 +2605,96 @@ test("filter controls are disabled while a collection runs", async t => {
   for (const id of ids) assert.equal(byId(id).disabled, true, id);
   release(report);
   await t.waitFor(() => assert.equal(byId("time-range").disabled, false));
+});
+
+test("defaults enable AI grading, manual auto-upload, and Bot high_medium auto-upload without prompting on open", async t => {
+  const { byId } = mount(t);
+  const permCalls = [];
+  const storage = memoryStorage();
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => botGateway,
+    ensureCrmPermission: async baseUrl => { permCalls.push(baseUrl); return { ok: true }; },
+  });
+  await open();
+  assert.equal(byId("use-model").checked, true);
+  assert.equal(byId("model-select").value, "auto");
+  assert.equal(byId("auto-upload-crm").checked, true);
+  assert.equal(byId("bot-auto-upload-crm").checked, true);
+  assert.equal(byId("bot-auto-upload-crm").disabled, false);
+  assert.equal(byId("bot-upload-tier").value, "high_medium");
+  assert.equal(byId("bot-upload-tier").disabled, false);
+  assert.match(byId("bot-settings-status").textContent, /默认已开启 AI 意图分级与同账号 CRM 自动上传（高\/中意向）/u);
+  assert.match(byId("bot-upload-hint").textContent, /AI 意图分级和同账号 CRM 自动上传默认开启（高\/中意向）/u);
+  assert.match(byId("bot-upload-hint").textContent, /失焦时自动保存/u);
+  assert.deepEqual(permCalls, [], "opening with default auto-upload must not trigger host permission prompt");
+});
+
+test("explicit opt-out persists across reopen for both manual and Bot CRM auto-upload", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => botGateway,
+  });
+  await open();
+  assert.equal(byId("auto-upload-crm").checked, true);
+  assert.equal(byId("bot-auto-upload-crm").checked, true);
+
+  change("auto-upload-crm", false);
+  await t.waitFor(() => assert.equal(storage.data[XHS_CRM_PREFS_KEY]?.autoUploadCrm, false));
+  byId("bot-auto-upload-crm").click();
+  const botKey = () => Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
+  await t.waitFor(() => assert.equal(storage.data[botKey()]?.autoUploadCrm, false));
+
+  byId("close").click();
+  await open();
+  assert.equal(byId("auto-upload-crm").checked, false);
+  assert.equal(byId("bot-auto-upload-crm").checked, false);
+  assert.equal(byId("bot-upload-tier").disabled, true);
+  assert.match(byId("bot-settings-status").textContent, /自动上传已关闭/u);
+});
+
+test("marketing goal auto-persists on blur, syncs on Bot save, and survives empty Bot saves", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const savedGoals = [];
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    loadGoal: async s => s.data[XHS_MARKETING_GOAL_KEY] ?? "",
+    saveGoal: async (goal, s) => {
+      savedGoals.push(goal);
+      s.data[XHS_MARKETING_GOAL_KEY] = goal;
+      return goal;
+    },
+    getCrmGatewayStatus: async () => botGateway,
+  });
+  await open();
+  // Auto-persist on blur even if only value + blur fires.
+  const goalField = byId("marketing-goal");
+  goalField.value = "  寻找跨境独立站卖家  ";
+  goalField.dispatchEvent(new goalField.ownerDocument.defaultView.Event("blur"));
+  await t.waitFor(() => assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "寻找跨境独立站卖家"));
+
+  // Reopen restores the auto-persisted goal.
+  byId("close").click();
+  await open();
+  assert.equal(byId("marketing-goal").value, "寻找跨境独立站卖家");
+
+  // Updating goal with input and clicking Save Bot syncs marketingGoal to saveGoal too.
+  change("marketing-goal", "出海 SaaS 采购决策人", "input");
+  byId("save-bot-settings").click();
+  await t.waitFor(() => assert.match(byId("bot-settings-status").textContent, /已保存/u));
+  assert.equal(storage.data[XHS_MARKETING_GOAL_KEY], "出海 SaaS 采购决策人");
+  assert.equal(savedGoals.at(-1), "出海 SaaS 采购决策人");
+
+  // If Bot settings has an empty marketingGoal, reopening preserves the saved panel goal instead of wiping it.
+  const botKey = Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
+  storage.data[botKey] = { ...storage.data[botKey], marketingGoal: "" };
+  byId("close").click();
+  await open();
+  assert.equal(byId("marketing-goal").value, "出海 SaaS 采购决策人");
 });

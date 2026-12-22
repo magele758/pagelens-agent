@@ -11,8 +11,8 @@ import {
 } from "../bot-model.js";
 import { loadXhsBotSettings, saveXhsBotSettings } from "../bot-settings.js";
 import { MAX_CRM_IMPORT_BATCH } from "../crm-upload.js";
-import { resolveXhsBotJob, runXhsRemoteTask } from "../remote-task.js";
-import { loadLastXhsReport } from "../runtime.js";
+import { deriveDefaultMarketingGoal, resolveXhsBotJob, runXhsRemoteTask } from "../remote-task.js";
+import { loadLastXhsReport, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { buildSearchUrl, openXhsWorkflowTab } from "../routes.js";
 
 const status = {
@@ -845,18 +845,40 @@ test("default gateway rejects HTTP 429 and 500 immediately without reading -702 
   }
 });
 
-test("Bot consent never carries across account, site, device, industry or slot and cannot be asserted in params", async () => {
+test("Bot consent defaults on with AI grading, isolates per account/site/device/industry/slot, and enforces explicit opt-out", async () => {
   const storage = new Map();
-  await assert.rejects(saveXhsBotSettings(status, { autoUploadCrm: true }, storage), /获客目标/);
-  await assert.rejects(resolveXhsBotJob({}, opts(storage)), { code: "xhs_target_required" });
+  // Enabling autoUploadCrm requires useModel: true, but does not require a pre-saved marketingGoal.
+  await assert.rejects(saveXhsBotSettings(status, { autoUploadCrm: true, useModel: false }, storage), /模型分析/);
+  const goalLess = await saveXhsBotSettings(status, { autoUploadCrm: true }, storage);
+  assert.equal(goalLess.configured, true);
+  assert.equal(goalLess.useModel, true);
+  assert.equal(goalLess.autoUploadCrm, true);
+  assert.equal(goalLess.autoUploadTier, "high_medium");
+
+  // Empty storage with neither goal nor keywords still requires target input.
+  const freshStorage = new Map();
+  await assert.rejects(resolveXhsBotJob({}, opts(freshStorage)), { code: "xhs_target_required" });
+
+  // Unconfigured device with custom goal + keyword defaults to AI grading + same-account CRM upload (high_medium).
   const request = { autoUploadCrm: true, marketingGoal: "服务商", targetCustomerProfile: "买家", keyword };
-  const job = await resolveXhsBotJob(request, opts(storage));
+  const job = await resolveXhsBotJob(request, opts(freshStorage));
   assert.equal(job.marketingGoal, "服务商\n目标客户画像：买家");
-  assert.equal(job.autoUploadCrm, false);
-  assert.equal(job.crmBlocked, true);
+  assert.equal(job.useModel, true);
+  assert.equal(job.autoUploadCrm, true);
+  assert.equal(job.autoUploadTier, "high_medium");
+  assert.equal(job.crmBlocked, false);
+
+  // Explicit local opt-out blocks Bot CRM upload even if request asks for autoUploadCrm: true.
+  await saveXhsBotSettings(status, { ...optedIn, autoUploadCrm: false }, storage);
+  const blockedByLocal = await resolveXhsBotJob(request, opts(storage));
+  assert.equal(blockedByLocal.autoUploadCrm, false);
+  assert.equal(blockedByLocal.crmBlocked, true);
+
+  // Saved settings stay strictly scoped per account/site/device/industry/slot.
   const saved = await saveXhsBotSettings(status, optedIn, storage);
   assert.equal(saved.configured, true);
   assert.equal(saved.autoUploadCrm, true);
+  assert.equal(saved.autoUploadTier, "high");
   for (const changes of [
     { identity: { ...status.identity, tenantId: "other" } },
     { identity: { ...status.identity, userId: "other" } },
@@ -864,11 +886,18 @@ test("Bot consent never carries across account, site, device, industry or slot a
     { deviceId: "not-desktop" }, { accountSlot: "2" }, { baseUrl: "https://other.example" },
   ]) {
     const other = await loadXhsBotSettings({ ...status, ...changes }, storage);
+    assert.equal(other.configured, false);
     assert.equal(other.marketingGoal, "");
-    assert.equal(other.autoUploadCrm, false);
+    assert.deepEqual(other.keywords, []);
+    assert.equal(other.autoUploadCrm, true);
+    assert.equal(other.autoUploadTier, "high_medium");
   }
-  assert.equal((await resolveXhsBotJob(request, opts(storage))).autoUploadCrm, false);
+  // Custom goal from Bot still allows same-account CRM upload, while preserving saved high-tier lock.
+  const customGoalJob = await resolveXhsBotJob(request, opts(storage));
+  assert.equal(customGoalJob.autoUploadCrm, true);
+  assert.equal(customGoalJob.autoUploadTier, "high");
   assert.equal((await resolveXhsBotJob({ autoUploadCrm: false }, opts(storage))).autoUploadCrm, false);
+  assert.equal((await resolveXhsBotJob({ autoUploadCrm: false }, opts(storage))).crmBlocked, false);
   assert.equal((await resolveXhsBotJob({ useModel: false }, opts(storage))).autoUploadCrm, false);
   assert.equal((await resolveXhsBotJob({}, opts(storage))).autoUploadCrm, true);
   assert.equal((await resolveXhsBotJob({ keyword, autoUploadCrm: true }, { storage })).autoUploadCrm, false);
@@ -2514,4 +2543,335 @@ test("changing saved filters does not loosen the CRM upload safety check", async
   await saveXhsBotSettings(status, { ...optedIn, autoUploadCrm: false, excludeKeywords: ["代运营"] }, storage);
   const blocked = await resolveXhsBotJob({ autoUploadCrm: true }, opts(storage));
   assert.equal(blocked.autoUploadCrm, false);
+  assert.equal(blocked.crmBlocked, true);
+});
+
+test("unconfigured device runs out of the box with keywords only: derives goal, AI-grades, and auto-uploads high/medium leads to same-account CRM", async t => {
+  installBotHarness(t);
+  const storage = new Map();
+  const keywords = ["跨境电商", "POD", "AI自动化"];
+  const expectedGoal = deriveDefaultMarketingGoal(keywords);
+  assert.equal(
+    expectedGoal,
+    "围绕「跨境电商、POD、AI自动化」寻找有真实需求、咨询或采购意向的潜在客户，排除同行推广、代运营与广告号",
+  );
+  assert.equal(deriveDefaultMarketingGoal([]), "");
+
+  const plan = await resolveXhsBotJob({ keywords }, opts(storage));
+  assert.equal(plan.useModel, true);
+  assert.equal(plan.marketingGoal, expectedGoal);
+  assert.equal(plan.autoUploadCrm, true);
+  assert.equal(plan.autoUploadTier, "high_medium");
+  assert.equal(plan.crmBlocked, false);
+  assert.equal(plan.keywordSource, "request");
+
+  const note = {
+    noteId: "note_oob_1",
+    title: "跨境电商 POD 用 AI自动化怎么选品",
+    likes: 300,
+    comments: 3,
+    commentsKnown: true,
+    url: "https://www.xiaohongshu.com/explore/note_oob_1",
+    authorId: "author_oob_1",
+    authorName: "广告号",
+  };
+  const uploads = [];
+  const modelPrompts = [];
+  let tab;
+  const result = await runXhsRemoteTask({
+    keywords,
+    maxNotes: 1,
+    minComments: 0,
+    maxScrollRounds: 0,
+  }, {
+    ...opts(storage),
+    tabs: {
+      async create(options) { tab = { ...options, id: 301, status: "complete" }; return tab; },
+      async get() { return tab; },
+      async update(id, options) { tab = { ...tab, ...options, id, status: "complete" }; return tab; },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true, url: tab.url, urlMatches: true, searchSubmitted: true } }];
+        return [{
+          result: {
+            note,
+            modalOpen: arg.action !== "close-note",
+            comments: [
+              { userId: "buyer_high", nickname: "高意向买家", text: "请问POD怎么接AI自动化，求报价" },
+              { userId: "buyer_med", nickname: "中意向买家", text: "最近也在研究跨境POD工具" },
+              { userId: "spam_ad", nickname: "代运营广告", text: "专业代运营私聊" },
+            ],
+          },
+        }];
+      },
+    },
+    async fetchImpl(url, init) {
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
+      const body = JSON.parse(init.body);
+      if (url.endsWith("/api/crm/leads/import")) {
+        uploads.push(body);
+        return Response.json({
+          ok: true,
+          data: {
+            created: body.leads.length,
+            updated: 0,
+            items: body.leads.map((l, idx) => ({ index: idx, action: "created", userId: l.userId, leadId: `crm_${idx}` })),
+          },
+        });
+      }
+      const { content, data } = parseUntrustedData(body);
+      modelPrompts.push(content);
+      const json = data.cards
+        ? { decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }
+        : {
+          leads: data.leads.map(l => {
+            if (l.leadKey === "buyer_high") return { leadKey: l.leadKey, qualified: true, tier: "high", fitScore: 92, matchReason: "明确询价" };
+            if (l.leadKey === "buyer_med") return { leadKey: l.leadKey, qualified: true, tier: "medium", fitScore: 75, matchReason: "潜在需求" };
+            return { leadKey: l.leadKey, qualified: false, tier: "irrelevant", fitScore: 10, matchReason: "广告推广" };
+          }),
+        };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(json) } }] });
+    },
+  });
+
+  assert.equal(result.aiStatus, "ok", JSON.stringify(result));
+  assert.equal(result.hasMarketingGoal, true);
+  assert.equal(result.autoUploadCrm, true);
+  assert.equal(result.appliedParams.useModel, true);
+  assert.equal(result.appliedParams.autoUploadTier, "high_medium");
+  assert.equal(result.crmUpload?.ok, true, JSON.stringify(result.crmUpload));
+  assert.equal(result.crmUpload?.created, 2);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].marketingGoal, expectedGoal);
+  assert.deepEqual(uploads[0].leads.map(l => l.userId), ["buyer_high", "buyer_med"]);
+  assert.ok(modelPrompts.length >= 2 && modelPrompts.every(p => p.includes(expectedGoal)));
+});
+
+test("Bot custom marketingGoal auto-uploads AI-qualified leads to same-account CRM without settings_changed abort", async t => {
+  installBotHarness(t);
+  const storage = new Map();
+  // Even when a different local marketingGoal is saved, a custom Bot marketingGoal still auto-uploads.
+  await saveXhsBotSettings(status, {
+    marketingGoal: "旧的本地保存目标",
+    keywords: ["旧词"],
+    useModel: true,
+    autoUploadCrm: true,
+    autoUploadTier: "high_medium",
+  }, storage);
+
+  const customGoal = "寻找需要独立站建站与投放服务的DTC品牌主";
+  const note = {
+    noteId: "note_custom_1",
+    title: "独立站DTC建站避坑",
+    likes: 200,
+    comments: 2,
+    commentsKnown: true,
+    url: "https://www.xiaohongshu.com/explore/note_custom_1",
+    authorId: "author_c1",
+    authorName: "作者",
+  };
+  const uploads = [];
+  let tab;
+  const result = await runXhsRemoteTask({
+    keywords: ["独立站建站"],
+    marketingGoal: customGoal,
+    maxNotes: 1,
+    minComments: 0,
+    maxScrollRounds: 0,
+  }, {
+    ...opts(storage),
+    tabs: {
+      async create(options) { tab = { ...options, id: 302, status: "complete" }; return tab; },
+      async get() { return tab; },
+      async remove() {},
+    },
+    scripting: {
+      async executeScript({ args: [arg] }) {
+        if (arg.action === "click-note") return [{ result: { clicked: true } }];
+        if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+        return [{
+          result: {
+            note,
+            modalOpen: arg.action !== "close-note",
+            comments: [{ userId: "dtc_buyer", nickname: "品牌主A", text: "需要建站团队报价" }],
+          },
+        }];
+      },
+    },
+    async fetchImpl(url, init) {
+      const ledgerResponse = mockLedgerResponse(url);
+      if (ledgerResponse) return ledgerResponse;
+      const body = JSON.parse(init.body);
+      if (url.endsWith("/api/crm/leads/import")) {
+        uploads.push(body);
+        return Response.json({ ok: true, data: { created: 1, updated: 0, items: [{ index: 0, action: "created", leadId: "crm_c1" }] } });
+      }
+      const { data } = parseUntrustedData(body);
+      const json = data.cards
+        ? { decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }
+        : {
+          leads: data.leads.map(l => ({
+            leadKey: l.leadKey,
+            qualified: l.leadKey === "dtc_buyer",
+            tier: l.leadKey === "dtc_buyer" ? "high" : "irrelevant",
+            fitScore: 90,
+            matchReason: "建站询价",
+          })),
+        };
+      return Response.json({ choices: [{ message: { content: JSON.stringify(json) } }] });
+    },
+  });
+  assert.equal(result.autoUploadCrm, true);
+  assert.equal(result.crmUpload?.ok, true, JSON.stringify(result.crmUpload));
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].marketingGoal, customGoal);
+  assert.deepEqual(uploads[0].leads.map(l => l.userId), ["dtc_buyer"]);
+});
+
+test("Bot automatically inherits panel-saved marketingGoal when per-device bot-settings has none", async () => {
+  const storage = new Map([[XHS_MARKETING_GOAL_KEY, "  寻找需要海外社媒投放的跨境卖家  "]]);
+  const plan = await resolveXhsBotJob({ keywords: ["TikTok投流"] }, opts(storage));
+  assert.equal(plan.marketingGoal, "寻找需要海外社媒投放的跨境卖家");
+  assert.equal(plan.useModel, true);
+  assert.equal(plan.autoUploadCrm, true);
+  assert.equal(plan.autoUploadTier, "high_medium");
+
+  // Once per-device bot-settings saves a non-empty marketingGoal, it takes precedence over panelGoal.
+  await saveXhsBotSettings(status, { marketingGoal: "Bot专属获客目标", keywords: ["海外仓"] }, storage);
+  const overridden = await resolveXhsBotJob({}, opts(storage));
+  assert.equal(overridden.marketingGoal, "Bot专属获客目标");
+  assert.deepEqual(overridden.keywords, ["海外仓"]);
+});
+
+test("explicit local opt-out, request opt-out, mid-run opt-out, mid-run tier narrowing, and identity mismatch block CRM upload", async t => {
+  installBotHarness(t);
+  const note = {
+    noteId: "note_guard_1",
+    title: "海外仓选型",
+    likes: 300,
+    comments: 1,
+    commentsKnown: true,
+    url: "https://www.xiaohongshu.com/explore/note_guard_1",
+    authorId: "author_g1",
+    authorName: "作者",
+  };
+  async function runGuardCase({ storage, params, confirmCrmWrite, onBeforeUpload }) {
+    const uploads = [];
+    let tab;
+    const result = await runXhsRemoteTask({
+      keywords: ["海外仓"],
+      maxNotes: 1,
+      minComments: 0,
+      maxScrollRounds: 0,
+      ...params,
+    }, {
+      flowReleaseStatus: status,
+      storage,
+      confirmCrmWrite: confirmCrmWrite ?? (async () => true),
+      tabs: {
+        async create(options) { tab = { ...options, id: 310, status: "complete" }; return tab; },
+        async get() { return tab; },
+        async remove() {},
+      },
+      scripting: {
+        async executeScript({ args: [arg] }) {
+          if (arg.action === "click-note") return [{ result: { clicked: true } }];
+          if (!arg.expectedNoteId) return [{ result: { notes: [note], loggedIn: true } }];
+          return [{
+            result: {
+              note,
+              modalOpen: arg.action !== "close-note",
+              comments: [{ userId: "buyer_m", nickname: "中意向卖家", text: "想了解海外仓" }],
+            },
+          }];
+        },
+      },
+      async fetchImpl(url, init) {
+        const ledgerResponse = mockLedgerResponse(url);
+        if (ledgerResponse) return ledgerResponse;
+        if (url.endsWith("/api/crm/leads/import")) {
+          uploads.push(JSON.parse(init.body));
+          return Response.json({ ok: true, data: { created: 1, updated: 0, items: [{ index: 0, action: "created", leadId: "crm_g" }] } });
+        }
+        const body = JSON.parse(init.body);
+        const { data } = parseUntrustedData(body);
+        if (data.cards) {
+          return Response.json({ choices: [{ message: { content: JSON.stringify({ decisions: [{ noteId: note.noteId, shouldOpen: true, relevanceScore: 95 }] }) } }] });
+        }
+        if (onBeforeUpload) await onBeforeUpload();
+        return Response.json({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                leads: data.leads.map(l => ({
+                  leadKey: l.leadKey,
+                  qualified: l.leadKey === "buyer_m",
+                  tier: l.leadKey === "buyer_m" ? "medium" : "irrelevant",
+                  fitScore: 78,
+                  matchReason: "有潜在需求",
+                })),
+              }),
+            },
+          }],
+        });
+      },
+    });
+    return { result, uploads };
+  }
+
+  // 1. Explicit local opt-out blocks Bot CRM upload with local_approval_required when Bot requests autoUploadCrm: true.
+  const optOutStorage = new Map();
+  await saveXhsBotSettings(status, { autoUploadCrm: false }, optOutStorage);
+  const localBlocked = await runGuardCase({ storage: optOutStorage, params: { autoUploadCrm: true } });
+  assert.equal(localBlocked.result.autoUploadCrm, false);
+  assert.deepEqual(localBlocked.result.crmUpload, { ok: false, code: "local_approval_required" });
+  assert.equal(localBlocked.uploads.length, 0);
+
+  // 2. Explicit request autoUploadCrm: false disables upload cleanly with crmUpload: null.
+  const reqOptOut = await runGuardCase({ storage: new Map(), params: { autoUploadCrm: false } });
+  assert.equal(reqOptOut.result.autoUploadCrm, false);
+  assert.equal(reqOptOut.result.crmUpload, null);
+  assert.equal(reqOptOut.uploads.length, 0);
+
+  // 3. Explicit request useModel: false disables AI grading & CRM upload.
+  const noModel = await runGuardCase({ storage: new Map(), params: { useModel: false } });
+  assert.equal(noModel.result.appliedParams.useModel, false);
+  assert.equal(noModel.result.autoUploadCrm, false);
+  assert.equal(noModel.uploads.length, 0);
+
+  // 4. Mid-run local opt-out aborts upload with settings_changed.
+  const midOptOutStorage = new Map();
+  const midOptOut = await runGuardCase({
+    storage: midOptOutStorage,
+    params: {},
+    onBeforeUpload: () => saveXhsBotSettings(status, { autoUploadCrm: false }, midOptOutStorage),
+  });
+  assert.equal(midOptOut.result.crmUpload?.ok, false);
+  assert.equal(midOptOut.result.crmUpload?.code, "settings_changed");
+  assert.equal(midOptOut.uploads.length, 0);
+
+  // 5. Mid-run narrowing from default high_medium to high aborts upload with settings_changed.
+  const midNarrowStorage = new Map();
+  const midNarrow = await runGuardCase({
+    storage: midNarrowStorage,
+    params: {},
+    onBeforeUpload: () => saveXhsBotSettings(status, { autoUploadCrm: true, autoUploadTier: "high" }, midNarrowStorage),
+  });
+  assert.equal(midNarrow.result.crmUpload?.ok, false);
+  assert.equal(midNarrow.result.crmUpload?.code, "settings_changed");
+  assert.equal(midNarrow.uploads.length, 0);
+
+  // 6. Identity mismatch at upload time aborts with identity_mismatch.
+  const idMismatch = await runGuardCase({
+    storage: new Map(),
+    params: {},
+    confirmCrmWrite: async () => false,
+  });
+  assert.equal(idMismatch.result.crmUpload?.ok, false);
+  assert.equal(idMismatch.result.crmUpload?.code, "identity_mismatch");
+  assert.equal(idMismatch.uploads.length, 0);
 });

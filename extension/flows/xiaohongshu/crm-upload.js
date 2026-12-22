@@ -16,7 +16,7 @@ export const MAX_CRM_TAG_LENGTH = 64;
 export const DEFAULT_XHS_CRM_PREFS = Object.freeze({
   categoryTags: [],
   autoTagKeywords: true,
-  autoUploadCrm: false,
+  autoUploadCrm: true,
 });
 
 const TAG_SEPARATORS = /[,，、\n\r;；]+/;
@@ -199,7 +199,7 @@ export function normalizeXhsCrmPrefs(raw) {
   return {
     categoryTags: parseCategoryTags(raw?.categoryTags),
     autoTagKeywords: raw?.autoTagKeywords !== false,
-    autoUploadCrm: raw?.autoUploadCrm === true,
+    autoUploadCrm: raw?.autoUploadCrm !== false,
   };
 }
 

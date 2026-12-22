@@ -189,7 +189,7 @@ function panelMarkup(scoring, pacingProfiles) {
             </label>
             <button type="button" id="xhs-save-bot-settings">保存 Bot 采集配置</button>
           </div>
-          <p id="xhs-bot-upload-hint" class="xhs-muted">保存上方目标、搜索词、模型开关和 Bot 入库条件，意向词、排除/过滤词、发布时间筛选与线索时效也会一并保存给 Bot。Bot 可使用同一网关的模型，仅自动上传模型确认的匹配用户。</p>
+          <p id="xhs-bot-upload-hint" class="xhs-muted">AI 意图分级和同账号 CRM 自动上传默认开启（高/中意向），可随时取消勾选并保存关闭；获客目标在输入框失焦时自动保存，也会随 Bot 配置一并同步。保存上方目标、搜索词、模型开关和 Bot 入库条件时，意向词、排除/过滤词、发布时间筛选与线索时效也会一并保存给 Bot，仅自动上传模型确认的匹配用户。</p>
           <p id="xhs-target-hint" class="xhs-muted"></p>
           <p id="xhs-bot-settings-status" aria-live="polite"></p>
         </div>
@@ -335,7 +335,9 @@ function panelMarkup(scoring, pacingProfiles) {
   panel["dedup-enabled"].checked = true;
   panel["use-model"].checked = true;
   panel["auto-tag-keywords"].checked = true;
-  panel["auto-upload-crm"].checked = false;
+  panel["auto-upload-crm"].checked = true;
+  panel["bot-auto-upload-crm"].checked = true;
+  panel["bot-upload-tier"].value = "high_medium";
   for (const [id, profile] of Object.entries(pacingProfiles)) {
     const option = element("option", PACING_LABELS[id] || profile?.label || id);
     option.value = id;
@@ -1381,7 +1383,7 @@ function connectPanel(deps, scoring) {
   function renderTargetHint() {
     const hint = p["target-hint"];
     hint.textContent = !p["use-model"].checked ? "当前仅用规则评分。Bot 自动入库需要开启模型分析。"
-      : !p["marketing-goal"].value.trim() ? "请填写获客目标和客户画像，供模型判断意向。"
+      : !p["marketing-goal"].value.trim() ? "未填写获客目标时，将按关键词自动推导默认目标；填写具体目标与客户画像可提高 AI 匹配准确度。"
       : !p.keywords.value.trim() ? "未填搜索词，Bot 将按目标建议搜索词。"
       : "";
     hint.hidden = !hint.textContent;
@@ -1397,6 +1399,10 @@ function connectPanel(deps, scoring) {
     const label = crmIdentityLabel(botGateway?.identity);
     const bucket = botGateway?.identity?.edition;
     const target = [label, bucket].filter(Boolean).join(" · ");
+    if (!botSettings.configured) {
+      const defaultState = "默认已开启 AI 意图分级与同账号 CRM 自动上传（高/中意向）；修改后点「保存 Bot 采集配置」即可自定义或关闭。";
+      return [target, defaultState].filter(Boolean).join(" · ");
+    }
     const state = botSettings.autoUploadCrm
       ? (botSettings.autoUploadTier === "high_medium" ? "自动上传高、中意向用户" : "仅自动上传高意向用户")
       : "自动上传已关闭";
@@ -1420,11 +1426,6 @@ function connectPanel(deps, scoring) {
       p.keywords.focus();
       return;
     }
-    if (config.autoUploadCrm && !config.marketingGoal) {
-      botMessage("自动上传需要获客目标与客户画像，请先填写。", true);
-      p["marketing-goal"].focus();
-      return;
-    }
     if (config.autoUploadCrm && !config.useModel) {
       botMessage("自动上传需要启用模型分析并确认用户意向。", true);
       p["use-model"].focus();
@@ -1444,7 +1445,13 @@ function connectPanel(deps, scoring) {
       if (!stillOpen(current)) return;
       if (!saved?.available || saved.autoUploadCrm !== config.autoUploadCrm) throw new Error("未能保存 Bot 采集配置，请重试。");
       botSettings = saved;
-      if (!revoke) edited.clear();
+      if (!revoke) {
+        if (config.marketingGoal || edited.has(p["marketing-goal"])) {
+          await persistGoal(config.marketingGoal);
+        }
+        if (!stillOpen(current)) return;
+        edited.clear();
+      }
       botMessage(revoke ? "已关闭 Bot 自动上传。" : `已保存 · ${botLabel()}`);
     } catch (error) {
       if (!stillOpen(current)) return;
@@ -1524,9 +1531,12 @@ function connectPanel(deps, scoring) {
     }
   }
 
-  p["marketing-goal"].addEventListener("blur", () => {
-    if (edited.has(p["marketing-goal"])) void persistGoal(p["marketing-goal"].value.trim());
-  });
+  for (const eventName of ["blur", "change"]) {
+    p["marketing-goal"].addEventListener(eventName, () => {
+      if (restoring || working) return;
+      void persistGoal(p["marketing-goal"].value.trim());
+    });
+  }
   p["category-tags"].addEventListener("blur", () => void persistCrmPrefs());
   p["tags-from-keywords"].addEventListener("click", () => {
     if (p["tags-from-keywords"].disabled || working || restoring) return;
@@ -1915,14 +1925,14 @@ function connectPanel(deps, scoring) {
       .map(field => [field, field.type === "checkbox" ? field.checked : field.value]));
     edited.clear();
     botSettings = null;
-    botAuto.checked = false;
-    botTier.value = "high";
+    botAuto.checked = true;
+    botTier.value = "high_medium";
     botMessage("正在读取当前账号的配置…");
     p["marketing-goal"].value = "";
     p.keywords.value = "";
     p["category-tags"].value = "";
     p["auto-tag-keywords"].checked = true;
-    p["auto-upload-crm"].checked = false;
+    p["auto-upload-crm"].checked = true;
     p["dedup-stats"].textContent = "正在读取去重记录…";
     p["ledger-status"].textContent = "";
     renderTopics();
@@ -1957,7 +1967,7 @@ function connectPanel(deps, scoring) {
         if (field.type === "checkbox") field.checked = value;
         else field.value = value;
       };
-      restore(p["marketing-goal"], configured ? botSettings.marketingGoal : goal || reportGoal);
+      restore(p["marketing-goal"], (configured && botSettings.marketingGoal) ? botSettings.marketingGoal : (goal || reportGoal));
       restore(p.keywords, scoring.parseKeywordList(source?.keywords).join("\n"));
       restore(p["use-model"], configured ? botSettings.useModel : true);
       // Local filter prefs win; a fresh browser inherits what was last saved for the Bot.
@@ -1970,8 +1980,8 @@ function connectPanel(deps, scoring) {
       restore(p["intent-keywords"], (filters?.intentKeywords ?? scoring.DEFAULT_COLLECTION_CRITERIA.intentKeywords).join("，"));
       restore(p["exclude-keywords"], (filters?.excludeKeywords ?? []).join("，"));
       renderExcludeCount();
-      botAuto.checked = configured && botSettings.autoUploadCrm === true;
-      botTier.value = configured ? botSettings.autoUploadTier : "high";
+      botAuto.checked = configured ? botSettings.autoUploadCrm === true : true;
+      botTier.value = configured ? botSettings.autoUploadTier : "high_medium";
       renderTargetHint();
       botMessage(!botSettings?.available ? "请连接工作台并同步当前账号，再配置 Bot。"
         : edited.size ? "配置有改动，请保存后供 Bot 使用。" : botLabel());
@@ -1982,7 +1992,7 @@ function connectPanel(deps, scoring) {
       const effectiveTags = restoredTags.length ? restoredTags : parseCategoryTags(savedReport?.categoryTags);
       p["category-tags"].value = effectiveTags.join(", ");
       p["auto-tag-keywords"].checked = prefs ? prefs.autoTagKeywords !== false : (savedReport?.autoTagKeywords !== false);
-      p["auto-upload-crm"].checked = prefs?.autoUploadCrm === true;
+      p["auto-upload-crm"].checked = prefs ? prefs.autoUploadCrm !== false : true;
       p["dedup-enabled"].checked = savedDedupPref.status !== "fulfilled" || savedDedupPref.value?.enabled !== false;
       p["ledger-status"].textContent = "";
       await refreshLedgerStats(current);

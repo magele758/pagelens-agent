@@ -10,7 +10,7 @@ import {
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
 import { isValidXhsSort, isXiaohongshuUrl, normalizeXhsTimeRange } from "./routes.js";
-import { clampLeadAgeDays, cleanFilterKeywords } from "./bot-settings.js";
+import { clampLeadAgeDays, cleanFilterKeywords, deriveDefaultMarketingGoal } from "./bot-settings.js";
 import { loadMarketingGoal, runXhsLeadDiscovery, XHS_PACING_PROFILES } from "./runtime.js";
 import { parseKeywordList } from "./scoring.js";
 import { emitXhsRunReport } from "./telemetry.js";
@@ -206,7 +206,7 @@ export async function runXhsCollectAutomation(job, deps = {}) {
   const request = normalizeXhsCollectJob(job);
   const { criteria } = request;
   let releaseMeta = null;
-  let autoUploadCrm = request.autoUploadCrm ?? false;
+  let autoUploadCrm = request.autoUploadCrm ?? true;
   let selectors;
 
   const reportRun = ({ result, error }) => {
@@ -241,13 +241,17 @@ export async function runXhsCollectAutomation(job, deps = {}) {
 
     const needsCrmPrefs = request.categoryTags === undefined
       || request.autoTagKeywords === undefined || request.autoUploadCrm === undefined;
-    const [settings, marketingGoal, savedPrefs, flowReleaseStatus, tab] = await Promise.all([
+    const [settings, loadedGoal, savedPrefs, flowReleaseStatus, tab] = await Promise.all([
       deps.settings ?? loadSettings(),
       request.marketingGoal ?? loadGoal(storage),
       needsCrmPrefs ? loadCrmPrefs(storage) : null,
       getFlowReleaseStatus ? getFlowReleaseStatus() : Promise.resolve(providedFlowReleaseStatus ?? null),
       getTab(request.tabId),
     ]);
+    let marketingGoal = typeof loadedGoal === "string" ? loadedGoal.trim() : "";
+    if (request.useModel !== false && !marketingGoal && request.keywords.length > 0) {
+      marketingGoal = deriveDefaultMarketingGoal(request.keywords);
+    }
     const prefs = normalizeXhsCrmPrefs(savedPrefs);
     const categoryTags = request.categoryTags ?? prefs.categoryTags;
     const autoTagKeywords = request.autoTagKeywords ?? prefs.autoTagKeywords;
