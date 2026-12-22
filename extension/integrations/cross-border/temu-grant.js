@@ -222,7 +222,8 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     }
     return null;
   };
-  const dialogs = () => shown(document, '[role=dialog],[class*="modal" i],[class*="dialog" i]')
+  // Product grants switch from MDL_modal to MDL_alert after the ERP is selected.
+  const dialogs = () => shown(document, '[role=dialog],[data-testid="beast-core-modal"],[class*="MDL_alert_"],[class*="modal" i],[class*="dialog" i]')
     .filter(n => /获取授权|授权成功|授权码|token/iu.test(text(n)));
   const panel = () => {
     const list = dialogs().filter(n => text(n).includes('请选择对接系统') && exact(n, '确认'));
@@ -301,7 +302,12 @@ export async function grantPageStep(step, href, shopId, kind, area) {
       });
       if (vendor === 'unsupported') return vendor;
       click(vendor);
-      await wait(() => system(root));
+      // The search input already contains 探果 before the selection is applied.
+      // Reacquire the rendered form, not the potentially detached search dialog.
+      await wait(() => {
+        const form = panel();
+        return form && system(form) && field(form, '特殊授权');
+      });
       return 'ready';
     }
 

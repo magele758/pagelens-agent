@@ -48,7 +48,17 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
           el('[role=tab]').onclick = e => e.target.setAttribute('aria-selected', 'true');
           for (const btn of doc.querySelectorAll('.recommend')) btn.onclick = () => vendorClicks++;
           el('#get').onclick = () => el('[role=dialog]').removeAttribute('style');
-          el('#app').onclick = () => { assert.equal(el('#search').value, '探果'); };
+          el('#app').onclick = () => {
+            assert.equal(el('#search').value, '探果');
+            if (!area) {
+              // Product management replaces the searchable modal with an alert.
+              const old = el('[role=dialog]');
+              const form = doc.createElement('div');
+              form.className = 'MDL_outerWrapper_5-120-1 MDL_alert_5-120-1';
+              old.replaceWith(form);
+              win.setTimeout(() => form.append(...old.childNodes), 50);
+            }
+          };
           el('#all').onchange = () => {
             const label = el('#all').closest('label');
             const fresh = label.cloneNode(true);
@@ -58,7 +68,7 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
           el('#confirm').onclick = () => {
             assert.ok(el('#agree').checked && el('#all').checked);
             submitted++;
-            el('[role=dialog]').innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
+            el('#confirm').parentElement.innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
           };
           return page;
         },
