@@ -772,12 +772,21 @@ export function createTemuLoginAccounts(api, {
       const signal = AbortSignal.timeout(160_000);
       const options = { chromeApi: browser, keep: true, accountOnly: true, region: 'global', signal,
         waitForSellerRedirect: true, keepLoginTab: false };
-      const seller = await session('temu', options);
-      const tabId = seller?.tab?.id;
+      // check-shop may have verified a fresh home and closed it, leaving an
+      // older goods tab showing the previous account. Only retry before a click.
+      let seller;
       try {
-        if (!Number.isInteger(tabId) || shopKey(seller.name) !== shopName) throw fail();
-        const before = await readShopMembership(seller, signal);
-        if (current.currentView.shopId && current.currentView.shopId !== before?.shopId) throw fail();
+        for (const fresh of [false, true]) {
+          seller = await session('temu', { ...options, fresh });
+          if (Number.isInteger(seller?.tab?.id) && shopKey(seller.name) === shopName) {
+            const before = await readShopMembership(seller, signal);
+            if (!current.currentView.shopId || current.currentView.shopId === before?.shopId) break;
+          }
+          if (fresh) throw fail();
+          await seller?.release?.().catch(() => {});
+          seller = null;
+        }
+        const tabId = seller.tab.id;
         // Never retry the click. Navigation can destroy the frame before its reply arrives.
         await save({ ...current, currentView: { status: 'unknown' } });
         const clicked = await readShopMenu(browser, seller, signal, target, menuNames).catch(() => undefined);
@@ -937,7 +946,7 @@ export function createTemuLoginAccounts(api, {
       switching = withTaskIndicator(api, '登录 Temu', async loginApi => {
         let seller;
         let sourceTabId, sourceOwned;
-        try { seller = await session('temu', { signal, chromeApi: loginApi, keep: true, closeAfterSignOut: true }); }
+        try { seller = await session('temu', { signal, chromeApi: loginApi, keep: true, region: 'global', closeAfterSignOut: true }); }
         catch (error) {
           if (!usableLogin.has(error.code)) throw error;
           sourceTabId = error.login?.tabId;
@@ -1001,6 +1010,19 @@ export function createTemuLoginAccounts(api, {
         }
         throw loginError('当前 Chrome 登录的店铺与选择的 Temu 账号不一致。');
       }
+    },
+    // Order grants are region-specific, independent of the shop's preferred
+    // reporting region. Never change that preference or log out another account.
+    async recoverForGrant(config, target, sourceTabId, signal) {
+      const current = await state(config);
+      const entry = current.accounts.find(row => row.id === target.accountId);
+      if (!entry || !target.accountId || current.pendingId || switching || !validRegions.has(target.region) ||
+          entry.id !== current.selectedId || entry.id !== current.verifiedId || platformIdOf(entry) !== 'temu' ||
+          current.currentView?.shopId !== target.shopId || current.verifiedShop !== target.shopName)
+        throw loginError('授权店铺未核实，已停止登录。');
+      const value = localCredential(await credentials(entry, config, signal));
+      return openLogin(value, { signal, sourceTabId, region: target.region, regional: true,
+        approvedOfficialLogin: knownOfficialApproval(entry) });
     },
     async recoverForBot(config, { signal, reportProgress, sourceTabId, savedAccountOnly = false, operationRegion, shopName } = {}) {
       const current = await state(config);

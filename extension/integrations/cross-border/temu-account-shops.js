@@ -3,7 +3,7 @@ import { waitForTemu } from '../../flows/temu/workflow-tab.js';
 import { normalizeShopName } from './temu-shop.js';
 
 function accountTab(tab) {
-  if (!Number.isInteger(tab?.id) || tab.incognito || tab.discarded || tab.pendingUrl || tab.status !== 'complete') return false;
+  if (!Number.isInteger(tab?.id) || tab.incognito || tab.discarded || tab.pendingUrl || !['complete', 'loading'].includes(tab.status)) return false;
   try {
     const url = new URL(tab.url);
     return !url.username && !url.password && /^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(url.origin) &&
