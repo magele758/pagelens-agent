@@ -177,6 +177,23 @@ test("Temu home separates the latest overview from dated yesterday traffic", () 
   assert.equal(run({ section: "昨日流量" }).code, "loading");
 });
 
+test("Temu home keeps full-service metrics separate from dated traffic and preserves missing values", () => {
+  const full = ["在售商品数", "今日销量", "近7日销量", "商品流量情况", "即将售罄", "近90天品质售后率",
+    "建议备货", "商品信息待修改", "开款价格待确认", "调价待确认"];
+  const semi = ["待发货", "已售罄", "低库存预警", "售罄影响交易额占比", "库存可售天数", "在售商品数",
+    "今日销量", "近7日销量", "近30日销量", "近90天品质售后率"];
+  for (const metrics of [full, semi]) {
+    const cards = metrics.map(name => `<div><span>${name}</span> <b>${name.includes("售后率") ? "-" : "0"}</b></div>`);
+    const { run, doc } = fixture("home", `<div class="_Wrz4-O9w">shop</div><main>${cards.join("")}</main>`);
+    const summary = run({ section: "经营概览" });
+    assert.deepEqual(Array.from(summary.records, r => r.id), metrics);
+    assert.equal(summary.records.find(row => row.id.includes("售后率")).fields.数值, "-");
+    assert.equal(run({ section: "昨日流量" }).code, metrics === full ? "unavailable" : "loading");
+    doc.querySelector("main > div").remove();
+    assert.equal(run({ section: "经营概览" }).code, "loading");
+  }
+});
+
 test("campaign shortcuts match the unique row in the selected category and shop", () => {
   const { run, doc } = fixture("campaigns", `
     <div class="_Wrz4-O9w">shop</div>

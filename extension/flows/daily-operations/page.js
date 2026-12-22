@@ -239,11 +239,19 @@ export function readDailyPage({ source, targetUrl, sections, translations, heade
 
     if (source === "home") {
       const yesterday = section === "昨日流量";
+      // Full-service dashboards have restocking cards instead of the semi-managed
+      // fulfillment cards. An undated traffic count is not yesterday's traffic.
+      const full = labelsFor("建议备货").length && labelsFor("开款价格待确认").length;
+      const quality = labelsFor("近90天品质售后率").length ? "近90天品质售后率" : "近90日品质退货率";
       const metrics = yesterday
         ? ["商品访客数", "商品浏览量", "商品加购人数", "商品收藏人数", "商详支付买家数", "全部支付买家数"]
-        : ["待发货", "已售罄", "低库存预警", "售罄影响交易额占比", "库存可售天数", "在售商品数",
-          "今日销量", "近7日销量", "近30日销量", "近90日品质退货率"];
+        : full
+          ? ["在售商品数", "今日销量", "近7日销量", "商品流量情况", "即将售罄", quality,
+            "建议备货", "商品信息待修改", "开款价格待确认", "调价待确认"]
+          : ["待发货", "已售罄", "低库存预警", "售罄影响交易额占比", "库存可售天数", "在售商品数",
+            "今日销量", "近7日销量", "近30日销量", quality];
       const date = text(document.body).match(/昨日流量\s*统计日期\s*[:：]?\s*(\d{4}-\d{2}-\d{2})/u)?.[1];
+      if (yesterday && full && !date) return failure("unavailable", "全托首页没有标注统计日期的昨日流量。");
       if (yesterday && !date) return failure("loading", "正在等待首页昨日流量的统计日期。");
       const records = metricRecords(metrics);
       if (records.length !== metrics.length) return failure("loading", "正在等待首页经营指标。");

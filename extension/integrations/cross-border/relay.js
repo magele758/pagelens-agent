@@ -1,3 +1,4 @@
+import { selectReadActions } from './collect.js';
 import { executeCrossBorderTask } from './task.js';
 import { manageTiktokShop, tiktokCommand } from './tiktok-shop.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
@@ -129,6 +130,12 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
         input.metrics = ['traffic:近' + input.days + '日'];
       }
       const args = { ...(action === 'temu_inventory' && { inventoryWorkerMode: 'tabs', cacheMode: 'full', inventoryPageSize: 50 }), ...input, platform };
+      if (action === 'collect') {
+        try { selectReadActions(args); }
+        catch (error) {
+          return failure('invalid_params', error.message + ' 首页可单独指定 home:经营概览、home:昨日流量，无需传 days 或 site。');
+        }
+      }
       const receipt = await temu({ id: taskId, action, params: args, approved: approval }, context, { api });
       await check();
       if (action === 'temu_orders' && receipt.data?.orders) {

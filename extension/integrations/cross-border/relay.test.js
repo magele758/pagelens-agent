@@ -98,3 +98,10 @@ test('Temu explicit period replaces default traffic windows and rejects unsuppor
   assert.deepEqual(result.result.data.metrics, ['traffic:近30日']);
   assert.equal((await dispatch('temu_collect', { days: 9 })).status, 'failed');
 });
+
+test('unsupported home metrics return a parameter error instead of a login failure', async () => {
+  const { dispatch } = harness({ temu: () => assert.fail('invalid input should not open a tab') });
+  const result = await dispatch('temu_collect', { metrics: ['经营概览'] });
+  assert.equal(result.errorCode, 'invalid_params');
+  assert.match(result.errorMessage, /home:经营概览/);
+});
