@@ -1,7 +1,7 @@
 import { normalizeXhsSort, pickXhsFreshnessFilters, runXhsCollectAutomation } from "./automation.js";
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
-import { isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
+import { DEFAULT_XHS_TIME_RANGE, isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
 import { loadMarketingGoal, runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
 import { cleanBotKeywords, deriveDefaultMarketingGoal, loadXhsBotSettings } from "./bot-settings.js";
 export { deriveDefaultMarketingGoal };
@@ -217,7 +217,7 @@ export async function resolveXhsBotJob(params, opts) {
   const criteriaSource = { ...(params?.criteria && typeof params.criteria === "object" ? params.criteria : {}), ...params };
   const requested = pickXhsFreshnessFilters(criteriaSource);
   const filters = {
-    timeRange: requested.timeRange ?? prefs.timeRange ?? "all",
+    timeRange: requested.timeRange ?? prefs.timeRange ?? DEFAULT_XHS_TIME_RANGE,
     maxLeadAgeDays: requested.maxLeadAgeDays ?? prefs.maxLeadAgeDays ?? 0,
     excludeKeywords: requested.excludeKeywords ?? (Array.isArray(prefs.excludeKeywords) ? prefs.excludeKeywords : []),
     savedIntentKeywords: Array.isArray(prefs.intentKeywords) && prefs.intentKeywords.length ? prefs.intentKeywords : undefined,

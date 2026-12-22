@@ -9,7 +9,7 @@ import {
 } from "./crm-upload.js";
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
-import { isValidXhsSort, isXiaohongshuUrl, normalizeXhsTimeRange } from "./routes.js";
+import { DEFAULT_XHS_TIME_RANGE, isValidXhsSort, isXiaohongshuUrl, normalizeXhsTimeRange } from "./routes.js";
 import { clampLeadAgeDays, cleanFilterKeywords, deriveDefaultMarketingGoal } from "./bot-settings.js";
 import { loadMarketingGoal, runXhsLeadDiscovery, XHS_PACING_PROFILES } from "./runtime.js";
 import { parseKeywordList } from "./scoring.js";
@@ -86,7 +86,7 @@ export const XHS_EXCLUDE_KEYWORD_KEYS = Object.freeze([
 export function pickXhsFreshnessFilters(source) {
   const out = {};
   const rawTimeRange = pickField(source, XHS_TIME_RANGE_KEYS);
-  if (typeof rawTimeRange === "string") out.timeRange = normalizeXhsTimeRange(rawTimeRange, "all");
+  if (typeof rawTimeRange === "string") out.timeRange = normalizeXhsTimeRange(rawTimeRange, DEFAULT_XHS_TIME_RANGE);
   const rawAge = pickField(source, XHS_MAX_LEAD_AGE_KEYS);
   const age = numericValue(rawAge);
   if (Number.isFinite(age)) out.maxLeadAgeDays = clampLeadAgeDays(age, 0);
@@ -142,7 +142,7 @@ export function normalizeXhsCollectJob(job = {}) {
     autoUploadCrm: optionalBoolean(rawAutoUploadCrm),
     crmBaseUrl: normalizeCrmBaseUrl(rawCrmBaseUrl),
     sort: normalizeXhsSort(source.sort, "general"),
-    timeRange: pickXhsFreshnessFilters(mergedCriteriaSource).timeRange ?? "all",
+    timeRange: pickXhsFreshnessFilters(mergedCriteriaSource).timeRange ?? DEFAULT_XHS_TIME_RANGE,
     dedup: optionalBoolean(rawDedup) ?? true,
     excludeNoteIds: normalizeExcludeNoteIds(rawExcludeNoteIds),
     pacing: typeof source.pacing === "string" && Object.hasOwn(XHS_PACING_PROFILES, source.pacing)

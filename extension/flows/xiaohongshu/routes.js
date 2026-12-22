@@ -31,6 +31,8 @@ export const XHS_SEARCH_TIME_RANGES = Object.freeze({
   half_year: "half_year",
 });
 
+export const DEFAULT_XHS_TIME_RANGE = XHS_SEARCH_TIME_RANGES.half_year;
+
 const XHS_TIME_RANGE_ALIASES = Object.freeze({
   all: ["all", "any", "不限", ""],
   day: ["day", "1d", "24h", "一天内", "1天内", "24小时内"],

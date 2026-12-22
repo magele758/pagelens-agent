@@ -171,7 +171,17 @@ export function inspectXhsPageStatus({ expectedUrl } = {}) {
   };
 }
 
-export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword = "", sort = "general", noteId = "", scrollRatio = 0.8, timeRange = "all" } = {}) {
+export function readXhsSearchAndTopics({
+  expectedUrl,
+  action = "read",
+  keyword = "",
+  sort = "general",
+  noteId = "",
+  scrollRatio = 0.8,
+  timeRange = "all",
+  filterTriggerMode = "auto",
+  allowHiddenFallback = true,
+} = {}) {
   const appliedScrollRatio = (() => {
     const value = Number(scrollRatio);
     const ratio = Number.isFinite(value) ? value : 0.8;
@@ -189,7 +199,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     return "all";
   })();
   if (typeof document === "undefined" || !document.querySelector) {
-    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortChanged: false, sortLabel: "", timeRange: requestedTimeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
+    return { ok: false, error: "当前没有可读取的文档", url: "", expectedUrl: String(expectedUrl || ""), action, keyword: String(keyword || ""), sort: String(sort || "general"), noteId: String(noteId || ""), scrollRatio: appliedScrollRatio, scrollY: 0, pageType: "other", loggedIn: false, riskSignal: null, scrolled: false, sortSelected: false, sortChanged: false, sortLabel: "", timeRange: requestedTimeRange, timeRangeSelected: false, timeRangeChanged: false, timeRangeLabel: "", filterTriggerFound: false, filterPanelTriggered: false, searchSubmitted: false, searchInputFound: false, clicked: false, clickedNoteId: "", modalOpen: false, notes: [], hotTopics: [], warnings: [] };
   }
   const view = document.defaultView;
   const isVisible = (el) => {
@@ -356,6 +366,8 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
   let timeRangeSelected = false;
   let timeRangeChanged = false;
   let timeRangeLabel = "";
+  let filterTriggerFound = false;
+  let filterPanelTriggered = false;
   let searchSubmitted = false;
   let searchInputFound = false;
   let clicked = false;
@@ -391,7 +403,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     const aliases = groups[sort] || [String(sort || "")];
     const wanted = new Set(aliases.filter(Boolean));
     const compact = (value) => String(value || "").replace(/\s+/g, "");
-    const isFilterTrigger = (el) => compact(textOf(el)) === "筛选" || compact(el.getAttribute?.("aria-label")) === "筛选";
+    const isFilterTrigger = (el) => /^(?:已)?筛选$/u.test(compact(textOf(el))) || /^(?:已)?筛选$/u.test(compact(el.getAttribute?.("aria-label")));
     const matchesWanted = (el) => {
       const data = el.getAttribute("data-sort") || "";
       const label = compact(textOf(el));
@@ -448,7 +460,14 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     const rangeAnchors = new Set([...labelsByRange.day, ...labelsByRange.week, ...labelsByRange.half_year]);
     const compact = (value) => String(value || "").replace(/\s+/g, "");
     const noise = ".note-item, .comment-item, .parent-comment, .comments-container, #detail-desc, .note-content, header, .header, .side-bar";
+    const isFilterTriggerText = (value) => /^(?:已)?筛选$/u.test(compact(value));
     const isDisabledOption = (el) => el?.disabled === true || el?.getAttribute?.("aria-disabled") === "true";
+    const isActiveClass = (cls) => {
+      const token = String(cls || "").trim();
+      if (!token || /^(?:in|un|non|not)[-_]?(?:active|selected|checked)$/iu.test(token)) return false;
+      return /^(?:active|selected|checked|is-active|is-selected|is-checked)$/iu.test(token)
+        || /[-_](?:active|selected|checked)$/iu.test(token);
+    };
     const isActiveOption = (el) => {
       const label = compact(textOf(el));
       for (let node = el; node && node.nodeType === 1 && node !== document.body; node = node.parentElement) {
@@ -456,7 +475,7 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
         if (node.getAttribute("aria-selected") === "true" || node.getAttribute("aria-checked") === "true" || node.getAttribute("aria-pressed") === "true") return true;
         if (node.getAttribute("data-active") === "true") return true;
         const classes = typeof node.className === "string" ? node.className.split(/\s+/u) : [...(node.classList || [])];
-        if (classes.includes("active") || classes.includes("selected") || classes.includes("checked")) return true;
+        if (classes.some(isActiveClass)) return true;
       }
       return false;
     };
@@ -472,6 +491,12 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
           if (optionNodes(node, new Set(labelsByRange.all), requireVisible).length) return node;
         }
       }
+      for (const heading of optionNodes(document, new Set(["发布时间"]), requireVisible)) {
+        const container = heading.parentElement;
+        if (container && container !== document.body && optionNodes(container, rangeAnchors, requireVisible).length) {
+          return container;
+        }
+      }
       return null;
     };
     const findOption = (requireVisible) => {
@@ -483,28 +508,66 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
       if (requestedTimeRange === "all") return null;
       return optionNodes(document, wanted, requireVisible).find(el => !isDisabledOption(el)) || null;
     };
-    let option = findOption(true);
-    if (!option) {
-      const trigger = [...document.querySelectorAll(".filter, .filter-box, .filter-btn, [class*='filter'] button, [class*='filter'] span, [class*='filter'] div, button, [role='button']")]
-        .filter(el => isVisible(el) && !el.closest(noise) && !el.querySelector(noise) && (compact(textOf(el)) === "筛选" || compact(el.getAttribute?.("aria-label")) === "筛选"))
-        .find((el, _index, list) => !list.some(other => other !== el && el.contains(other)));
-      if (trigger) {
-        const fire = (type) => {
-          try {
-            const Ctor = view?.MouseEvent || view?.Event;
-            trigger.dispatchEvent(new Ctor(type, { bubbles: true, cancelable: true, view }));
-          } catch { /* ignore */ }
-        };
-        fire("mouseover");
-        fire("mouseenter");
-        try { trigger.click(); } catch { /* ignore */ }
-        option = findOption(true) || findOption(false);
+    const findFilterTrigger = () => {
+      const candidates = [...document.querySelectorAll(".filter, .filter-box, .filter-btn, [class*='filter'] button, [class*='filter'] span, [class*='filter'] div, [class*='filter'], button, [role='button'], span, div")]
+        .filter(el => isVisible(el) && !el.closest(noise) && !el.querySelector(noise)
+          && (isFilterTriggerText(textOf(el)) || isFilterTriggerText(el.getAttribute?.("aria-label"))));
+      return candidates.find(el => !candidates.some(other => other !== el && el.contains(other))) || null;
+    };
+    const triggerChainOf = (trigger) => {
+      if (!trigger) return [];
+      const chain = [trigger];
+      let node = trigger.parentElement;
+      for (let depth = 0; node && node !== document.body && depth < 3; node = node.parentElement, depth += 1) {
+        if (node.closest(noise) || node.querySelector(noise)) break;
+        const textMatches = isFilterTriggerText(textOf(node)) || isFilterTriggerText(node.getAttribute?.("aria-label"));
+        if (!textMatches) break;
+        chain.push(node);
       }
+      return chain;
+    };
+    const dispatchPointer = (targets, types) => {
+      for (const target of targets) {
+        for (const type of types) {
+          try {
+            const Ctor = (type.startsWith("pointer") && view?.PointerEvent) || view?.MouseEvent || view?.Event;
+            const bubbles = type !== "mouseenter" && type !== "mouseleave" && type !== "pointerenter" && type !== "pointerleave";
+            target.dispatchEvent(new Ctor(type, { bubbles, cancelable: true, view }));
+          } catch { /* ignore */ }
+        }
+      }
+    };
+    const mode = ["auto", "hover", "click", "none"].includes(filterTriggerMode) ? filterTriggerMode : "auto";
+    const trigger = findFilterTrigger();
+    const triggerChain = triggerChainOf(trigger);
+    filterTriggerFound = Boolean(trigger);
+    let option = findOption(true);
+    if (!option && trigger && mode !== "none") {
+      if (mode === "auto" || mode === "hover") {
+        dispatchPointer(triggerChain, ["pointerover", "pointerenter", "mouseover", "mouseenter"]);
+        filterPanelTriggered = true;
+        option = findOption(true);
+      }
+      if (!option && (mode === "auto" || mode === "click")) {
+        try { trigger.click(); } catch { /* ignore */ }
+        filterPanelTriggered = true;
+        option = findOption(true);
+        if (!option && mode === "auto" && allowHiddenFallback !== false) {
+          option = findOption(false);
+        }
+      }
+    } else if (!option && mode === "none" && allowHiddenFallback === true) {
+      option = findOption(false);
     }
     if (option) {
       const wasActive = isActiveOption(option);
       if (!wasActive) {
         try { option.click(); } catch { /* ignore */ }
+      }
+      const popover = option.closest("[class*='filter'], [class*='popover'], [class*='dropdown'], [role='menu'], [role='listbox']");
+      const dismissTargets = [...new Set([...(popover ? [popover] : []), ...triggerChain])];
+      if (dismissTargets.length) {
+        dispatchPointer(dismissTargets, ["pointerleave", "mouseleave", "mouseout"]);
       }
       timeRangeSelected = true;
       timeRangeChanged = !wasActive;
@@ -707,6 +770,8 @@ export function readXhsSearchAndTopics({ expectedUrl, action = "read", keyword =
     timeRangeSelected,
     timeRangeChanged,
     timeRangeLabel,
+    filterTriggerFound,
+    filterPanelTriggered,
     searchSubmitted,
     searchInputFound,
     clicked,

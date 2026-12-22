@@ -2016,8 +2016,117 @@ test("readXhsSearchAndTopics select-time-range falls back to hover-only panels a
     const read = bare.run(readXhsSearchAndTopics, { expectedUrl: url });
     assert.equal(read.timeRange, "all");
     assert.equal(read.timeRangeSelected, false);
+    assert.equal(read.filterTriggerFound, false);
   } finally {
     bare.close();
+  }
+});
+
+test("readXhsSearchAndTopics select-time-range handles 已筛选 trigger, parent @mouseenter hover without click-close, BEM active classes, and dismisses popover", () => {
+  const url = `${ORIGIN}/search_result?keyword=%E8%B7%A8%E5%A2%83%E7%94%B5%E5%95%86`;
+  const html = `
+    <div class="search-layout">
+      <div class="filter-box" id="filter-wrap">
+        <span id="filter-label">已筛选</span>
+        <svg class="reds-icon" width="16" height="16"></svg>
+      </div>
+      <div class="filter-popover" id="filter-pop" hidden>
+        <div class="group"><div class="group-title">排序依据</div><div class="tags"><span>综合</span><span>最新</span></div></div>
+        <div class="group"><div class="group-title">笔记类型</div><div class="tags"><span>不限</span><span>视频</span><span>图文</span></div></div>
+        <div class="group"><div class="group-title">发布时间</div><div class="tags"><span id="t-all">不限</span><span id="t-day">一天内</span><span id="t-week">一周内</span><span id="t-half">半年内</span></div></div>
+      </div>
+      <div class="feeds-container"><section class="note-item"><a class="cover" href="/search_result/note999abc?xsec_token=T"><span class="title">跨境电商</span></a></section></div>
+    </div>
+  `;
+  const page = mount(url, html);
+  try {
+    const events = [];
+    const wrap = page.document.getElementById("filter-wrap");
+    const pop = page.document.getElementById("filter-pop");
+    const half = page.document.getElementById("t-half");
+    // Non-bubbling mouseenter bound on the parent wrapper (standard Vue @mouseenter)
+    wrap.addEventListener("mouseenter", () => {
+      events.push("wrap:mouseenter");
+      pop.hidden = false;
+    });
+    wrap.addEventListener("click", () => {
+      events.push("wrap:click");
+      pop.hidden = !pop.hidden;
+    });
+    pop.addEventListener("mouseleave", () => {
+      events.push("pop:mouseleave");
+      pop.hidden = true;
+    });
+    half.addEventListener("click", () => {
+      events.push("half:click");
+      half.className = "tag-active";
+    });
+
+    const first = page.run(readXhsSearchAndTopics, {
+      expectedUrl: url, action: "select-time-range", timeRange: "half_year",
+    });
+    assert.equal(first.timeRangeSelected, true);
+    assert.equal(first.timeRangeChanged, true);
+    assert.equal(first.timeRangeLabel, "半年内");
+    assert.equal(first.filterTriggerFound, true);
+    assert.equal(first.filterPanelTriggered, true);
+    assert.deepEqual(events, ["wrap:mouseenter", "half:click", "pop:mouseleave"], "hover opens without toggle-clicking, selects 半年内, and dismisses popover");
+    assert.equal(pop.hidden, true);
+
+    // Second pass: BEM tag-active class is recognized so 半年内 is not clicked again
+    events.length = 0;
+    const second = page.run(readXhsSearchAndTopics, {
+      expectedUrl: url, action: "select-time-range", timeRange: "half_year",
+    });
+    assert.equal(second.timeRangeSelected, true);
+    assert.equal(second.timeRangeChanged, false);
+    assert.equal(second.timeRangeLabel, "半年内");
+    assert.deepEqual(events, ["wrap:mouseenter", "pop:mouseleave"]);
+  } finally {
+    page.close();
+  }
+});
+
+test("readXhsSearchAndTopics select-time-range supports two-step async hover/none modes without premature hidden click", () => {
+  const url = `${ORIGIN}/search_result?keyword=x`;
+  const page = mount(url, `
+    <div class="filter" id="trigger"><span>筛选</span></div>
+    <div class="filter-panel" id="panel" hidden>
+      <div><span>不限</span><span>一天内</span><span>一周内</span><span id="half">半年内</span></div>
+    </div>
+  `);
+  try {
+    let clickedHalf = 0;
+    const trigger = page.document.getElementById("trigger");
+    const panel = page.document.getElementById("panel");
+    const half = page.document.getElementById("half");
+    let hoverFired = false;
+    trigger.addEventListener("mouseenter", () => { hoverFired = true; });
+    half.addEventListener("click", () => { clickedHalf += 1; });
+
+    // Step 1: hover triggers async mount (panel still hidden synchronously)
+    const step1 = page.run(readXhsSearchAndTopics, {
+      expectedUrl: url, action: "select-time-range", timeRange: "half_year", filterTriggerMode: "hover", allowHiddenFallback: false,
+    });
+    assert.equal(hoverFired, true);
+    assert.equal(step1.filterTriggerFound, true);
+    assert.equal(step1.filterPanelTriggered, true);
+    assert.equal(step1.timeRangeSelected, false);
+    assert.equal(clickedHalf, 0);
+
+    // Vue mounts panel asynchronously
+    panel.hidden = false;
+
+    // Step 2: mode=none picks the now-visible option without touching trigger
+    const step2 = page.run(readXhsSearchAndTopics, {
+      expectedUrl: url, action: "select-time-range", timeRange: "half_year", filterTriggerMode: "none", allowHiddenFallback: false,
+    });
+    assert.equal(step2.timeRangeSelected, true);
+    assert.equal(step2.timeRangeChanged, true);
+    assert.equal(step2.timeRangeLabel, "半年内");
+    assert.equal(clickedHalf, 1);
+  } finally {
+    page.close();
   }
 });
 

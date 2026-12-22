@@ -1,6 +1,6 @@
 import { fetchGatewayIdentity } from "../../lib/flow-release/client.js";
 import { applyXhsRemotePayload, formatXhsRemoteRuleLabel } from "./remote-config.js";
-import { isXiaohongshuNoteUrl, normalizeXhsTimeRange, XHS_FEATURES } from "./routes.js";
+import { DEFAULT_XHS_TIME_RANGE, isXiaohongshuNoteUrl, normalizeXhsTimeRange, XHS_FEATURES } from "./routes.js";
 import { emitXhsRunReport } from "./telemetry.js";
 import {
   clearXhsNoteLedger, getXhsNoteLedgerStats, loadXhsDedupPref, saveXhsDedupPref,
@@ -55,7 +55,7 @@ export function normalizeXhsFilterPrefs(raw) {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const hasIntent = Array.isArray(raw.intentKeywords) || typeof raw.intentKeywords === "string";
   return {
-    timeRange: normalizeXhsTimeRange(raw.timeRange, "all"),
+    timeRange: normalizeXhsTimeRange(raw.timeRange, DEFAULT_XHS_TIME_RANGE),
     maxLeadAgeDays: clampLeadAge(raw.maxLeadAgeDays),
     intentKeywords: hasIntent ? cleanFilterWords(raw.intentKeywords) : null,
     excludeKeywords: cleanFilterWords(raw.excludeKeywords),
@@ -222,14 +222,14 @@ function panelMarkup(scoring, pacingProfiles) {
               <option value="all">不限</option>
               <option value="day">一天内</option>
               <option value="week">一周内</option>
-              <option value="half_year">半年内</option>
+              <option value="half_year" selected>半年内</option>
             </select>
           </label>
           <label class="xhs-field">线索时效（天）
             <input id="xhs-max-lead-age-days" type="number" min="0" max="3650" step="1" inputmode="numeric" aria-label="线索时效（天）" aria-describedby="xhs-freshness-hint">
           </label>
         </div>
-        <p id="xhs-freshness-hint" class="xhs-muted">时效填 0 表示不限；评论按评论时间、作者按发帖时间过滤，老爆文下的新评论会保留。</p>
+        <p id="xhs-freshness-hint" class="xhs-muted">搜索默认筛选「半年内」帖子以提升时效性（可改回不限/一天内/一周内）；时效填 0 表示不限；评论按评论时间、作者按发帖时间过滤，老爆文下的新评论会保留。</p>
         <label class="xhs-check">
           <input id="xhs-include-authors" type="checkbox" aria-label="包含笔记作者">包含笔记作者
         </label>
@@ -706,7 +706,7 @@ function connectPanel(deps, scoring) {
   }
 
   function readTimeRange() {
-    return normalizeXhsTimeRange(p["time-range"].value, "all");
+    return normalizeXhsTimeRange(p["time-range"].value, DEFAULT_XHS_TIME_RANGE);
   }
 
   function readFilterPrefs() {
@@ -1975,7 +1975,7 @@ function connectPanel(deps, scoring) {
       const botFilters = configured ? normalizeXhsFilterPrefs(botSettings) : null;
       if (botFilters && !botFilters.intentKeywords?.length) botFilters.intentKeywords = null;
       const filters = localFilters ?? botFilters;
-      restore(p["time-range"], filters?.timeRange ?? "all");
+      restore(p["time-range"], filters?.timeRange ?? DEFAULT_XHS_TIME_RANGE);
       restore(p["max-lead-age-days"], String(filters?.maxLeadAgeDays ?? 0));
       restore(p["intent-keywords"], (filters?.intentKeywords ?? scoring.DEFAULT_COLLECTION_CRITERIA.intentKeywords).join("，"));
       restore(p["exclude-keywords"], (filters?.excludeKeywords ?? []).join("，"));

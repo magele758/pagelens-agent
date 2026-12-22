@@ -1,6 +1,7 @@
 import { requireHostUrl } from "../../lib/optional-permissions.js";
 import { createOriginPacer } from "../../lib/agent/origin-pacer.js";
 import {
+  DEFAULT_XHS_TIME_RANGE,
   XHS_ORIGIN,
   XHS_EXPLORE_URL,
   buildSearchUrl,
@@ -82,6 +83,9 @@ const MAX_SCROLL_ROUNDS = 16;
 const SORT_LABELS = Object.freeze({ general: "综合", latest: "最新", hot: "最热" });
 const TIME_RANGE_LABELS = Object.freeze({ all: "不限", day: "一天内", week: "一周内", half_year: "半年内" });
 const TIME_RANGE_SETTLE_MS = 800;
+const TIME_RANGE_PANEL_OPEN_MS = 350;
+const TIME_RANGE_HYDRATE_POLLS = 4;
+const TIME_RANGE_REFRESH_POLLS = 3;
 
 /* ---------- 存储 ---------- */
 
@@ -471,7 +475,7 @@ export async function collectXhsHotTopics({ tab, signal, pacer, tabs, scripting,
 
 /* ---------- 线索发现 ---------- */
 
-function emptyReport({ keywords, sort, timeRange = "all" }) {
+function emptyReport({ keywords, sort, timeRange = DEFAULT_XHS_TIME_RANGE }) {
   return {
     ok: true,
     platform: "xiaohongshu",
@@ -705,7 +709,7 @@ export async function reanalyzeXhsReport({
 }
 
 export async function runXhsLeadDiscovery({
-  tab, keywords, sort = "general", timeRange = "all", criteria = {}, signal, onProgress, pacer, storage,
+  tab, keywords, sort = "general", timeRange = DEFAULT_XHS_TIME_RANGE, criteria = {}, signal, onProgress, pacer, storage,
   tabs, scripting, requireHost, sleep, random = Math.random,
   marketingGoal = "", pacing = "standard", useModel = true, settings, getSettings, complete,
   modelRef, flowReleaseStatus, gatewayBaseUrl, crmBaseUrl, fetchImpl,
@@ -728,7 +732,7 @@ export async function runXhsLeadDiscovery({
     const rules = { ...DEFAULT_COLLECTION_CRITERIA, ...criteriaObject };
     rules.excludeKeywords = cleanFilterKeywords(rules.excludeKeywords ?? []);
     rules.maxLeadAgeDays = clampLeadAgeDays(rules.maxLeadAgeDays, 0);
-    const effectiveTimeRange = normalizeXhsTimeRange(timeRange, "all");
+    const effectiveTimeRange = normalizeXhsTimeRange(timeRange, DEFAULT_XHS_TIME_RANGE);
     const scrollExplicit = Object.prototype.hasOwnProperty.call(criteriaObject, "maxScrollRounds");
     const explicitScrollZero = scrollExplicit && Number(criteriaObject.maxScrollRounds) === 0;
     const baseScrollRounds = explicitScrollZero
@@ -1016,22 +1020,71 @@ export async function runXhsLeadDiscovery({
       return null;
     };
 
-    // Publish-time filter lives in the search page's 筛选 panel and is not part of
-    // the search URL, so it is re-applied after every sort pass. Failures only warn.
+    // Publish-time filter lives in the search page's 筛选/已筛选 popover and is not
+    // part of the search URL, so it is re-applied after every sort pass. Handles SPA
+    // hydration and async Vue popover mounting via hover-first then click fallback.
     const applyTimeRange = async (keyword, sortMode, expectedUrl) => {
       if (effectiveTimeRange === "all") return expectedUrl;
       const label = TIME_RANGE_LABELS[effectiveTimeRange] || effectiveTimeRange;
       const missWarning = `未能在「${keyword}」搜索页选择「${label}」发布时间筛选，已按不限时间继续采集。`;
+      const selectArgs = (extra = {}) => ({
+        expectedUrl, keyword, sort: sortMode, action: "select-time-range", timeRange: effectiveTimeRange, ...extra,
+      });
       try {
-        await ctx.sleep(rhythm.nextCardSkimMs());
-        const picked = await readSearch(ctx, {
-          expectedUrl, keyword, sort: sortMode, action: "select-time-range", timeRange: effectiveTimeRange,
+        emit("search", `为「${keyword}」应用发布时间筛选「${label}」…`, {
+          current: Math.max(1, keywordList.indexOf(keyword) + 1),
+          total: keywordList.length,
         });
+        await ctx.sleep(rhythm.nextCardSkimMs());
+        let picked = null;
+        let beforeIds = [];
+        const rememberBefore = (res) => {
+          if (!beforeIds.length && Array.isArray(res?.notes) && res.notes.length) {
+            beforeIds = visibleNoteIds(res.notes);
+          }
+        };
+        for (let attempt = 0; attempt < TIME_RANGE_HYDRATE_POLLS; attempt += 1) {
+          picked = await readSearch(ctx, selectArgs({ filterTriggerMode: "hover", allowHiddenFallback: false }));
+          rememberBefore(picked);
+          if (picked?.timeRangeSelected === true) break;
+          if (picked?.filterPanelTriggered === true) {
+            await ctx.sleep(TIME_RANGE_PANEL_OPEN_MS);
+            picked = await readSearch(ctx, selectArgs({ filterTriggerMode: "none", allowHiddenFallback: false }));
+            rememberBefore(picked);
+            if (picked?.timeRangeSelected === true) break;
+            picked = await readSearch(ctx, selectArgs({ filterTriggerMode: "click", allowHiddenFallback: false }));
+            rememberBefore(picked);
+            if (picked?.timeRangeSelected === true) break;
+            if (picked?.filterPanelTriggered === true) {
+              await ctx.sleep(TIME_RANGE_PANEL_OPEN_MS);
+              picked = await readSearch(ctx, selectArgs({ filterTriggerMode: "none", allowHiddenFallback: true }));
+              rememberBefore(picked);
+            }
+            break;
+          }
+          if (picked?.filterTriggerFound === false && attempt + 1 < TIME_RANGE_HYDRATE_POLLS) {
+            await ctx.sleep(READY_POLL_MS);
+            continue;
+          }
+          break;
+        }
         if (picked?.timeRangeSelected !== true) {
           pushWarning(warnings, missWarning);
           return expectedUrl;
         }
-        await ctx.sleep(TIME_RANGE_SETTLE_MS);
+        if (picked.timeRangeChanged !== false) {
+          await ctx.sleep(TIME_RANGE_SETTLE_MS);
+          if (beforeIds.length > 0 && picked.timeRangeChanged === true) {
+            for (let poll = 0; poll < TIME_RANGE_REFRESH_POLLS; poll += 1) {
+              const refreshed = await readSearch(ctx, { expectedUrl, keyword, sort: sortMode, action: "read" });
+              if (Array.isArray(refreshed?.notes) && refreshed.notes.length && !sameVisibleNoteIds(beforeIds, visibleNoteIds(refreshed.notes))) {
+                if (refreshed.url) picked = { ...picked, url: refreshed.url };
+                break;
+              }
+              if (poll + 1 < TIME_RANGE_REFRESH_POLLS) await ctx.sleep(READY_POLL_MS);
+            }
+          }
+        }
         const nextUrl = String(picked.url || "");
         if (nextUrl && isXiaohongshuUrl(nextUrl) && keywordInSearchUrl(nextUrl, keyword)) {
           rememberPage(nextUrl);
