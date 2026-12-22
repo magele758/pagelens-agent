@@ -858,6 +858,27 @@ test("bridge-executor strictly enforces allowlist/denylist and clamps output to 
   assert.ok(new TextEncoder().encode(JSON.stringify(clamped)).byteLength <= 1024);
 });
 
+test("bridge-executor removes sensitive URL query tokens from nested results", () => {
+  const result = clampBridgeResult({
+    url: "https://www.xiaohongshu.com/explore/note-1?xsec_token=private-token&xsec_source=pc_search#comments",
+    nested: [
+      "See https://example.test/page?access_token=private-access&keep=1 and https://example.test/ok?keep=2",
+      { encoded: "https://example.test/page?%78%73%65%63_token=encoded-secret&safe=value" },
+    ],
+  });
+
+  assert.equal(
+    result.url,
+    "https://www.xiaohongshu.com/explore/note-1?xsec_source=pc_search#comments",
+  );
+  assert.equal(
+    result.nested[0],
+    "See https://example.test/page?keep=1 and https://example.test/ok?keep=2",
+  );
+  assert.equal(result.nested[1].encoded, "https://example.test/page?safe=value");
+  assert.doesNotMatch(JSON.stringify(result), /private-token|private-access|encoded-secret|xsec_token/iu);
+});
+
 test("dynamic remote flow registry, Ed25519 verification preservation, and smooth relay-to-direct fallback", async () => {
   const storage = createMemoryStorage();
   const sessionStorage = createMemoryStorage();
