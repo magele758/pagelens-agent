@@ -705,18 +705,26 @@ export function createTemuLoginAccounts(api, {
       const signal = AbortSignal.timeout(action === 'refresh' ? 160_000 : 30_000);
       try {
         await readSellerRights();
-        const seller = action === 'refresh'
-          ? await session('temu', { signal, chromeApi: browser, keep: true, accountOnly: true, waitForSellerRedirect: true, keepLoginTab: false, region: 'global' })
-            .catch(error => { if (!usableLogin.has(error.code)) throw error; return null; })
-          : await currentSeller(signal, browser);
         let active = signedOut();
-        if (seller) {
+        // A reused tab can still show a previous login's header. If membership
+        // cannot be verified, check once in a fresh home before deciding.
+        for (const fresh of [false, true]) {
+          const seller = action === 'refresh'
+            ? await session('temu', { signal, chromeApi: browser, keep: true, accountOnly: true, fresh,
+              waitForSellerRedirect: true, keepLoginTab: false, region: 'global' })
+              .catch(error => { if (!usableLogin.has(error.code)) throw error; return null; })
+            : await currentSeller(signal, browser);
+          if (!seller) {
+            active = signedOut();
+            break;
+          }
           try {
             if (!boundedLabel(seller.name) || seller.name === '当前登录的 Temu 店铺')
               throw accountError('unavailable', '暂时无法核实浏览器当前的 Temu 店铺。');
             if (action === 'logout') await signOut(browser, seller, signal);
             else active = await browserShop(current, seller, signal, checking);
           } finally { await seller.release?.().catch(() => {}); }
+          if (!checking || active.status !== 'unknown' || !seller.tab) break;
         }
         if (action === 'refresh') await rememberActive(current, active, checking);
         else await save({ ...current, currentView: active, pendingId: '',
@@ -762,7 +770,8 @@ export function createTemuLoginAccounts(api, {
           target === shopName || input.fromShopName !== shopName || current.verifiedShop !== shopName) throw fail();
       await readSellerRights();
       const signal = AbortSignal.timeout(160_000);
-      const options = { chromeApi: browser, keep: true, accountOnly: true, region: 'global', signal };
+      const options = { chromeApi: browser, keep: true, accountOnly: true, region: 'global', signal,
+        waitForSellerRedirect: true, keepLoginTab: false };
       const seller = await session('temu', options);
       const tabId = seller?.tab?.id;
       try {
