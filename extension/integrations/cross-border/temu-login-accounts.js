@@ -1,3 +1,4 @@
+import { privateBindingKey } from './browser-session.js';
 import { withTaskIndicator } from './task-indicator.js';
 import { shopKey, validRegions, normalizeRegion, shopRegion, withShopRegion, bindShopRegions } from './temu-shop-region.js';
 import { hostedSession, isHostedLoginUrl } from '../../flows/temu/hosted/sessions.js';
@@ -877,7 +878,67 @@ export function createTemuLoginAccounts(api, {
     return result();
   }
 
+  async function guardRegularLogin(entry) {
+    const binding = (await storage.get(privateBindingKey))[privateBindingKey];
+    if (binding && (binding.id === entry.id || entry.shops?.some(shop => binding.shopId && shop.shopId === binding.shopId)))
+      throw loginError('该账号已分配给隐身窗口，请在普通窗口选择其他账号。');
+  }
+
+  async function guardPrivateLogin(entry, signal) {
+    if (switching) throw loginError('普通窗口正在切换账号，请稍后再试。');
+    // A stale seller tab or saved selection does not prove who is currently logged in.
+    const seller = await session('temu', { signal, chromeApi: api, keep: true, accountOnly: true,
+      region: 'global', fresh: true, waitForSellerRedirect: true, keepLoginTab: false }).catch(error => {
+      if (error.code !== 'hosted-login') throw error;
+      return null;
+    });
+    if (!seller) return;
+    try {
+      const info = await readAccountShops(api, seller, signal);
+      if (!info?.shopId) throw loginError('未能核实普通窗口的账号，已停止自动登录。');
+      if (entry.shops.some(shop => shop.shopId === info.shopId || info.shops?.some(row => row.shopId === shop.shopId)))
+        throw loginError('该账号正在普通窗口使用，请为隐身窗口选择其他账号。');
+    } finally { await seller.release(); }
+  }
+
   const manager = {
+    // A private window shares the verified directory only. Its login must never
+    // overwrite the regular selection, pending login, or verified shop.
+    async privateAccount(config, scope, id, privateApi, check) {
+      const current = await state(config, scope);
+      if (current.owner !== await temuAccountOwner(config, scope)) throw storageError();
+      const entry = current.accounts.find(row => row.id === id && platformIdOf(row) === 'temu');
+      if (!entry?.shops?.some(shop => shop.shopId)) throw loginError('请先在工作台核实该账号的店铺。');
+      const shops = entry.shops.map(({ shopId, shopName }) => ({ shopId, shopName }));
+      async function checkAccount() {
+        await check();
+        const latest = await state(config, scope);
+        const account = latest.accounts.find(row => row.id === id && platformIdOf(row) === 'temu');
+        if (latest.owner !== current.owner || !account || latest.native?.seen && !latest.native.available)
+          throw loginError('账号目录已变化，请重新连接隐身窗口。');
+        for (const shop of shops) {
+          if (!account.shops?.some(row => row.shopId === shop.shopId && row.shopName === shop.shopName))
+            throw loginError('店铺已变化，请重新连接隐身窗口。');
+          shop.orderRegion = shopRegion(account, shop.shopName, shop.shopId).orderRegion;
+        }
+        return account;
+      }
+      return {
+        shops,
+        async check() { await checkAccount(); },
+        async login(source, signal) {
+          if (!source?.incognito || source.windowId !== privateApi.privateWindowId ||
+              !isTemuAuthentication(source.url, 'global')) throw loginError('请核对隐身窗口的官方登录页。');
+          const selected = await checkAccount();
+          await guardPrivateLogin(selected, signal);
+          const value = await credentials(selected, config, signal);
+          await check();
+          return withTaskIndicator(privateApi, '登录隐身窗口 Temu', loginApi =>
+            recoverFromSource(source, value, { api: loginApi, signal, region: 'global', targetPath: '/',
+              approvedOfficialLogin: knownOfficialApproval(selected) }), signal);
+        },
+      };
+    },
     async status(config) { return result(await state(config)); },
     managePlatformAccounts(action, payload, config, verifiedScope) {
       const label = { 'switch-shop': '切换 Temu 店铺', logout: '退出 Temu 登录',
@@ -930,6 +991,7 @@ export function createTemuLoginAccounts(api, {
       if (message.type !== 'pl.crossBorder.temu-login-switch') throw Error('未知的 Temu 登录操作。');
       const entry = current.accounts.find(row => row.id === message.id && platformIdOf(row) === 'temu');
       if (!entry) throw Error('请先选择 Temu 账号。');
+      await guardRegularLogin(entry);
       switchAbort = new AbortController();
       const signal = AbortSignal.any([switchAbort.signal, AbortSignal.timeout(300000)]);
       // Resolve the new account before signing out a working seller session.
@@ -1020,6 +1082,7 @@ export function createTemuLoginAccounts(api, {
           entry.id !== current.selectedId || entry.id !== current.verifiedId || platformIdOf(entry) !== 'temu' ||
           current.currentView?.shopId !== target.shopId || current.verifiedShop !== target.shopName)
         throw loginError('授权店铺未核实，已停止登录。');
+      await guardRegularLogin(entry);
       const value = localCredential(await credentials(entry, config, signal));
       return openLogin(value, { signal, sourceTabId, region: target.region, regional: true,
         approvedOfficialLogin: knownOfficialApproval(entry) });
@@ -1036,6 +1099,7 @@ export function createTemuLoginAccounts(api, {
         throw loginError('当前账号与任务店铺或区域不匹配，已停止登录。');
       if (!entry) return savedAccountOnly ? null : openLogin(null, { signal, reportProgress, sourceTabId });
       let credential;
+      await guardRegularLogin(entry);
       try { credential = localCredential(await credentials(entry, config, signal)); }
       catch {
         signal?.throwIfAborted();

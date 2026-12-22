@@ -114,7 +114,9 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
     if (platform === 'temu') {
       let items;
       const context = { signal, includeMetricValues: true,
-        relaySellerSession: (platform, options) => relaySellerSession(platform, { ...options, requireCatalog: action === 'temu_inventory' }), workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
+        relaySellerSession: (platform, options) => relaySellerSession(platform, { ...options,
+          accountOnly: action === 'temu_shop_probe' || action === 'temu_orders', requireCatalog: action === 'temu_inventory' }),
+        workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
         onInventory: products => { items = page(inventoryRows(products), offset, limit); } };
       if (action === 'list' && worker) {
         Object.assign(context, await worker.relayListingContext(scope, baseUrl));

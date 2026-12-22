@@ -194,4 +194,36 @@ function bindTemuLogin(get, send, api) {
     if (area === 'local' && Object.hasOwn(changes, 'pl.crossBorderWorker.connection')) void syncLogin();
   });
   void syncLogin();
+  const connect = get('private-connect');
+  const stop = get('private-stop');
+  const note = get('private-status');
+  if (!connect || !stop || !note) return;
+  let busy = false;
+  async function privateAction(action) {
+    if (busy) return;
+    busy = true;
+    try {
+      const id = select.value;
+      if (action === 'connect') {
+        if (!id) throw Error('请先选择 Temu 账号。');
+        if (!await api.permissions.request(TEMU_LOGIN_ACCESS)) throw Error('请允许访问 Temu 卖家中心。');
+        note.textContent = '正在核对隐身窗口，请在官方页面完成必要验证…';
+        connect.disabled = true;
+      }
+      const response = await api.runtime.sendMessage({ type: 'pl.privateTemu', action, id });
+      if (!response?.ok) throw Error(response?.error || '暂时无法连接隐身窗口。');
+      const state = response.value;
+      connect.hidden = state.enabled;
+      stop.hidden = !state.enabled;
+      note.textContent = state.enabled ? [state.shopName, state.online ? '中继在线' : state.message || '正在连接中继'].filter(Boolean).join(' · ') : '未连接';
+    } catch (error) { note.textContent = error.message; }
+    finally { connect.disabled = false; busy = false; }
+  }
+  connect.addEventListener('click', () => void privateAction('connect'));
+  stop.addEventListener('click', () => void privateAction('stop'));
+  api.storage.onChanged.addListener(changes => {
+    if (changes['pl.temu.private.window'] || changes['pl.temu.private.pagelens.relay.status.v1'])
+      void privateAction('status');
+  });
+  void privateAction('status');
 }

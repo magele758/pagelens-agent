@@ -2,8 +2,10 @@ import { inspectHostedSellerPage } from '../../flows/temu/hosted/sessions.js';
 import { waitForTemu } from '../../flows/temu/workflow-tab.js';
 import { normalizeShopName } from './temu-shop.js';
 
-function accountTab(tab) {
-  if (!Number.isInteger(tab?.id) || tab.incognito || tab.discarded || tab.pendingUrl || !['complete', 'loading'].includes(tab.status)) return false;
+function accountTab(tab, privateWindowId) {
+  if (Boolean(tab?.incognito) !== (privateWindowId !== undefined) ||
+      privateWindowId !== undefined && tab?.windowId !== privateWindowId) return false;
+  if (!Number.isInteger(tab?.id) || tab.discarded || tab.pendingUrl || !['complete', 'loading'].includes(tab.status)) return false;
   try {
     const url = new URL(tab.url);
     return !url.username && !url.password && /^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(url.origin) &&
@@ -71,8 +73,8 @@ export async function fetchSellerAccountShops(expectedUrl, shopName, match) {
   } catch { return null; }
 }
 
-export async function readTemuAccountShops(api, seller, signal, { reportSignOut = false, matchPhone } = {}) {
-  if (!accountTab(seller?.tab)) return null;
+export async function readTemuAccountShops(api, seller, signal, { reportSignOut = false, matchPhone, privateWindowId } = {}) {
+  if (!accountTab(seller?.tab, privateWindowId)) return null;
   const { id, url, windowId } = seller.tab;
   const name = normalizeShopName(seller.name);
   const execute = async (func, args, documentId) => {
@@ -99,7 +101,7 @@ export async function readTemuAccountShops(api, seller, signal, { reportSignOut 
   const live = await api.tabs.get(id).catch(() => null);
   signal?.throwIfAborted();
   return after?.documentId === before.documentId && matches(after) &&
-    accountTab(live) && live.url === url && live.windowId === windowId ? data.result : null;
+    accountTab(live, privateWindowId) && live.url === url && live.windowId === windowId ? data.result : null;
 }
 
 // Serialized into the top frame. The menu establishes names and management modes only. Never use a
