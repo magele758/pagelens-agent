@@ -69,7 +69,11 @@ test('verified shop identities combine direct and company rows and reject confli
   } finally { window.close(); }
 });
 
-test('a mixed menu identifies each row independently, preserving the header and literal shop names', async () => {
+for (const page of [url, new URL('/', url).href, new URL('/home', url).href,
+  new URL('/goods/create/category', url).href, 'https://agentseller-us.temu.com/goods/list'])
+  test('mixed menu switches only on verified seller pages: ' + page, () => checkMixedMenu(page));
+
+async function checkMixedMenu(url) {
   const shops = ['One', 'Two', 'Three 半托管'];
   const { window } = new JSDOM(`
     <div class="account-info_accountInfo__a"><div class="account-info_mallInfo__b"><div>One</div></div></div>
@@ -97,6 +101,11 @@ test('a mixed menu identifies each row independently, preserving the header and 
     const inspect = window.eval('(' + inspectShopMenu.toString() + ')');
     const identity = window.eval('(' + inspectHostedSellerPage.toString() + ')');
     const read = () => identity('temu', { identityOnly: true, preferSellerHeader: true });
+    if (url.includes('/goods/create/') || url.includes('agentseller-us')) {
+      assert.equal(await inspect(url, 'One', shops[2], shops), null);
+      assert.deepEqual(clicks, []);
+      return;
+    }
     const original = doc.body.innerHTML;
     assert.deepEqual(Array.from(await inspect(url, 'One'), row => [row.shopName, row.managementType]),
       [['One', 'full'], ['Two', 'full'], ['Three 半托管', 'semi']]);
@@ -104,15 +113,15 @@ test('a mixed menu identifies each row independently, preserving the header and 
     assert.equal(doc.body.innerHTML, original);
     assert.equal(await inspect(url, 'One', 'Two半托管', shops), null);
     assert.deepEqual(clicks, []);
-    await inspect(url, 'One', 'Two', shops);
-    assert.deepEqual(clicks, [1]);
+    await inspect(url, 'One', shops[2], shops);
+    assert.deepEqual(clicks, [2]);
     rows[2].querySelector('span').textContent = 'Two';
     assert.equal(await inspect(url, 'One', 'Two', shops), null);
-    assert.deepEqual(clicks, [1]);
+    assert.deepEqual(clicks, [2]);
     doc.body.firstElementChild.remove();
     assert.equal(read().status, 'loading');
   } finally { window.close(); }
-});
+}
 
 test('only a complete matching Temu mobile can link a manually authenticated shop', async () => {
   const { window } = new JSDOM('', { url, runScripts: 'outside-only' });

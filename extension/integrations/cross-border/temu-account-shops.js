@@ -108,8 +108,9 @@ export async function inspectShopMenu(expectedUrl, current, target, expectedName
   if (location.href !== expectedUrl || !/^https:\/\/agentseller(?:-us|-eu)?\.temu\.com$/u.test(location.origin) ||
       !['/', '/main', '/home', '/portal', '/portal/', '/goods/list', '/goods/list/'].includes(location.pathname)) return null;
   const global = location.origin === 'https://agentseller.temu.com';
-  const switchPaths = global ? ['/goods/list', '/goods/list/'] : ['/', '/main', '/home', '/portal', '/portal/'];
-  if (target && !switchPaths.includes(location.pathname)) return null;
+  // Account-only sessions can lease the global home when no goods list is open.
+  // Regional switches still require the regional home header.
+  if (target && !global && location.pathname.startsWith('/goods/')) return null;
   const visible = el => el?.isConnected && el.getClientRects().length > 0 && getComputedStyle(el).visibility === 'visible';
   const unique = (root, part) => {
     const items = [...root.querySelectorAll('[class*="account-info_' + part + '__"]')].filter(visible);
