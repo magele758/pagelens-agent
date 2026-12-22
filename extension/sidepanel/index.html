@@ -772,6 +772,16 @@
                       <select aria-label="工作台账号" data-cross-border="temu-login-platform" hidden></select>
                       <button class="compact secondary" type="button" data-cross-border="temu-login-link" hidden>关联所选账号</button>
                     </div>
+                    <fieldset>
+                      <legend>Temu 隐身执行端</legend>
+                      <p class="hint">仅使用已登录店铺时不会登录或切店。若需自动登录，请先选择上方账号。连接后，授权的 Bot 可通过中继读取店铺、订单和经营数据。</p>
+                      <div class="row-btns">
+                        <button class="compact" type="button" data-cross-border="private-current">仅使用已登录店铺</button>
+                        <button class="compact secondary" type="button" data-cross-border="private-connect">使用所选账号连接</button>
+                        <button class="compact secondary" type="button" data-cross-border="private-stop" hidden>停止接单</button>
+                      </div>
+                      <p class="status" role="status" data-cross-border="private-status"></p>
+                    </fieldset>
                     <form autocomplete="off" data-cross-border="temu-login-form">
                       <label class="field">名称<input type="text" maxlength="64" data-cross-border="temu-login-label" required /></label>
                       <label class="field">区号<select data-cross-border="temu-login-country"><option value="+86">中国大陆 +86</option><option value="+852">中国香港 +852</option></select></label>

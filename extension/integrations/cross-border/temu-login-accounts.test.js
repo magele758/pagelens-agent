@@ -726,3 +726,33 @@ test('workbench link checks the identity, excludes masked and disabled credentia
   await assert.rejects(list, { code: 'identity' });
   await assert.rejects(login, { code: 'identity' });
 });
+
+test('private and regular automatic login reject reuse of the same seller before entering credentials', async () => {
+  const api = apiFor();
+  const device = { ...config, workbenchUrl: 'https://allinone.uban360.com/ai-shop-cross-country/' };
+  const scope = { tenantId: 't', userId: 'u', identify: '1', edition: '0-6' };
+  let released = 0;
+  const manager = createTemuLoginAccounts(api, {
+    nativeStore: { read: async () => null },
+    session: async (_, options) => {
+      assert.equal(options.chromeApi, api);
+      assert.ok(options.fresh && options.accountOnly);
+      return { release: async () => { released++; } };
+    },
+    readAccountShops: async () => ({ shopId: '1', shops: [{ shopId: '1' }, { shopId: '2' }] }),
+    recoverFromSource: () => assert.fail('must not submit credentials'),
+  });
+  const { accounts: [entry] } = await manager.managePlatformAccounts('save', credential, device, scope);
+  const state = api.storage.session.values['pl.temuLogin.accounts'];
+  state.accounts[0].shops = [{ shopId: '2', shopName: 'second shop' }];
+  const account = await manager.privateAccount(device, scope, entry.id, { privateWindowId: 2 }, async () => {});
+  await account.check();
+  await assert.rejects(account.login({ incognito: true, windowId: 2,
+    url: 'https://agentseller.temu.com/auth/authentication' }, AbortSignal.timeout(2000)), /正在普通窗口/);
+  assert.equal(released, 1);
+  await api.storage.session.set({ 'pl.temu.private.window': { id: entry.id } });
+  await assert.rejects(manager.manage({ type: 'pl.crossBorder.temu-login-switch', id: entry.id }, device), /已分配给隐身窗口/);
+  await assert.rejects(manager.recoverForBot(device), /已分配给隐身窗口/);
+  state.accounts = [];
+  await assert.rejects(account.check(), /账号目录/);
+});

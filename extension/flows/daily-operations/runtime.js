@@ -28,16 +28,16 @@ async function existingOrderTab(windowId) {
     orders.find(tab => tab.windowId === windowId) || orders.find(tab => !tab.incognito);
 }
 
-async function sellerWindow(source) {
-  if (!chrome.tabs.query) return;
+async function sellerWindow(source, api = chrome) {
+  if (!api.tabs.query) return;
   const config = dailySources[source];
   const origin = new URL(config.url).origin;
   const patterns = config.platform === "Temu"
     ? ["https://agentseller.temu.com/*", "https://agentseller-eu.temu.com/*", "https://agentseller-us.temu.com/*", "https://seller.kuajingmaihuo.com/*"]
     : [origin + "/*"];
-  const tabs = await chrome.tabs.query({ url: patterns });
+  const tabs = await api.tabs.query({ url: patterns });
   const matches = tabs.filter(tab => {
-    if (tab.incognito || !Number.isInteger(tab.id) || !Number.isInteger(tab.windowId) || tab.pendingUrl) return false;
+    if (Boolean(tab.incognito) !== Number.isInteger(api.privateWindowId) || !Number.isInteger(tab.id) || !Number.isInteger(tab.windowId) || tab.pendingUrl) return false;
     const url = new URL(tab.url || "about:blank");
     const hostOk = config.platform === "Temu" ? isTemuSellerOrigin(tab.url) : url.origin === origin;
     return hostOk && !url.pathname.startsWith("/auth/") &&
@@ -50,24 +50,24 @@ async function sellerWindow(source) {
 async function openCollector(id, windowId, visible, lane, signal, onLogin, { reuseOrders = true, api = chrome } = {}) {
   signal?.throwIfAborted();
   const config = dailySources[id];
-  const anchor = id !== "orders" ? await sellerWindow(id) : undefined;
+  const anchor = id !== "orders" ? await sellerWindow(id, api) : undefined;
   const activeOrigin = anchor?.url ? new URL(anchor.url).origin : undefined;
   const targetUrl = resolveDailySourceUrl(id, activeOrigin);
   const permission = new URL(targetUrl).origin + "/*";
-  if (!await chrome.permissions.contains({ origins: [permission] })) throw new Error("请在每日运营面板允许读取对应站点。");
+  if (!await api.permissions.contains({ origins: [permission] })) throw new Error("请在每日运营面板允许读取对应站点。");
   const existing = id === "orders" && reuseOrders ? await existingOrderTab(windowId) : undefined;
   let tab = existing;
   if (existing) {
     if (!onLogin && visible) {
-      await chrome.windows.update(existing.windowId, { focused: true });
-      await chrome.tabs.update(existing.id, { active: true });
+      await api.windows.update(existing.windowId, { focused: true });
+      await api.tabs.update(existing.id, { active: true });
     }
   } else if (lane?.tabId != null) {
     // Reuse the owned collector tab so switching modules never exceeds the three-tab limit.
-    tab = await chrome.tabs.update(lane.tabId, { url: targetUrl });
+    tab = await api.tabs.update(lane.tabId, { url: targetUrl });
   } else if (lane) {
-    const win = await chrome.windows.create({ url: targetUrl, type: "normal", focused: false });
-    tab = win.tabs?.[0] || (await chrome.tabs.query({ windowId: win.id }))[0];
+    const win = await api.windows.create({ url: targetUrl, type: "normal", focused: false });
+    tab = win.tabs?.[0] || (await api.tabs.query({ windowId: win.id }))[0];
     if (!tab?.id) throw new Error("无法定位采集窗口的标签页。");
     lane.windowId = win.id;
     lane.tabId = tab.id;
@@ -84,7 +84,7 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
   if (id === "orders" && onLogin) collectingOrders.add(tabId);
   async function invoke(action, section, filters = {}) {
     signal?.throwIfAborted();
-    const tab = await chrome.tabs.get(tabId);
+    const tab = await api.tabs.get(tabId);
     // A seller dashboard can already be interactive while third-party images are still downloading.
     // Run in the committed document, never the previous document of a navigating tab.
     if (!tab.url || tab.url === "about:blank" || tab.pendingUrl && tab.pendingUrl !== tab.url) {
@@ -95,14 +95,14 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
       if (id === "orders" && url.origin === new URL(config.url).origin) {
         const loginRoute = /(?:^|\/)(?:login|sign-in|signin|passport|auth)(?:[/?#]|$)/iu.test(url.pathname + url.hash);
         if (loginRoute) return { ok: false, code: "login-required", error: "等待方果登录" };
-        const [auth] = await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: () => ({
+        const [auth] = await api.scripting.executeScript({ target: { tabId, frameIds: [0] }, func: () => ({
           login: [...document.querySelectorAll('input[type=password],input[autocomplete="one-time-code"]')].some(input => input.getClientRects().length),
           authenticated: Boolean(document.querySelector(".avatar-box .name-line")?.textContent.trim()),
         }) });
         if (auth?.result?.login) return { ok: false, code: "login-required", error: "等待方果登录" };
         if (waitingForLogin && auth?.result?.authenticated && !returnedToOrders) {
           returnedToOrders = true;
-          await chrome.tabs.update(tabId, { url: config.url });
+          await api.tabs.update(tabId, { url: config.url });
           return { ok: false, code: "loading", error: "登录成功，正在打开方果订单" };
         }
         if (waitingForLogin) return { ok: false, code: "loading", error: "正在等待方果恢复订单页面" };
@@ -116,7 +116,7 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
       }
       throw new Error("页面跳转至 " + url.origin + url.pathname + "，请检查店铺访问权限或登录状态。");
     }
-    const [reply] = await chrome.scripting.executeScript({
+    const [reply] = await api.scripting.executeScript({
       target: documentId && !waitingForLogin ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] },
       injectImmediately: true, func: readDailyPage,
       args: [{ source: id, targetUrl: tab.url, sections: config.sections, translations: config.translations,
@@ -136,6 +136,7 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
     let polished = false;
     let missingSectionSince;
     let verifyingSince;
+    let homeSnapshot;
     while (Date.now() < deadline) {
       last = await invoke(action, section, filters);
       // Seller headers can briefly show a placeholder during initial hydration.
@@ -156,8 +157,8 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
           returnedToOrders = false;
           deadline = Date.now() + 5 * 60000;
           await onLogin?.(true);
-          await chrome.windows.update(tab.windowId, { focused: true });
-          await chrome.tabs.update(tabId, { active: true });
+          await api.windows.update(tab.windowId, { focused: true });
+          await api.tabs.update(tabId, { active: true });
         }
         await pause(650);
         continue;
@@ -172,6 +173,18 @@ async function openCollector(id, windowId, visible, lane, signal, onLogin, { reu
         continue;
       }
       missingSectionSince = undefined;
+      // Temu can render all cards while the sales request is still in flight.
+      // Compare snapshots from the same document. Keep genuine dashes as-is.
+      if (id === "home" && action === "read" && last?.ok) {
+        const snapshot = JSON.stringify([last.account, last.meta?.date, last.records]);
+        if (snapshot !== homeSnapshot) {
+          homeSnapshot = snapshot;
+          const pendingSales = last.records.some(row => row.id.endsWith("销量") &&
+            /^(?:-|--|—|暂无数据)$/u.test(row.fields.数值));
+          await pause(pendingSales ? 2500 : 750);
+          continue;
+        }
+      } else homeSnapshot = undefined;
       if (last?.ok && accept(last)) {
         if (waitingForLogin) {
           waitingForLogin = false;
@@ -300,7 +313,7 @@ async function collectRows(id, collector, section, filters) {
 
 // Execute only the requested page/sections; a dispatcher owns planning and the final report.
 export async function readRequestedDailySections(source, sections, {
-  startDay, endDay, expectedAccount, signal, api, includeMetricValues = false,
+  startDay, endDay, expectedAccount, signal, api = chrome, includeMetricValues = false,
 } = {}) {
   const config = dailySources[source];
   if (!config || sections.some(section => !config.sections.includes(section)))
@@ -337,7 +350,7 @@ export async function readRequestedDailySections(source, sections, {
       }
     }
     return results;
-  } finally { await chrome.tabs.remove(collector.tabId).catch(() => {}); }
+  } finally { await api.tabs.remove(collector.tabId).catch(() => {}); }
 }
 
 export async function openDailyShortcut({ source, section, startDay, endDay, number, recordId, windowId }) {

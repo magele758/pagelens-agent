@@ -753,7 +753,18 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
       return temuLogin.validateBotSession(config, shop);
     } };
   }
-  return { manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, recoverConnection, tick, relayListingContext, async start() {
+  async function privateAccount(scope, id, privateApi, verify) {
+    const config = (await current())[CONFIG];
+    const check = async () => {
+      await verify();
+      if (!config || !matchesPlatformAccountScope(await pairedScope(config), scope))
+        throw platformAccountError('platform-account-identity');
+      await requireConnection(config);
+    };
+    await check();
+    return temuLogin.privateAccount(config, scope, id, privateApi, check);
+  }
+  return { privateAccount, manage, managePlatformAccounts, manageRichImageCatalog, resumeTemuLogin, recoverConnection, tick, relayListingContext, async start() {
     if ((await current())[CONFIG]) {
       await setAlarm();
       void tick();

@@ -1,3 +1,4 @@
+import { selectReadActions } from './collect.js';
 import { executeCrossBorderTask } from './task.js';
 import { manageTiktokShop, tiktokCommand } from './tiktok-shop.js';
 import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
@@ -114,7 +115,9 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
     if (platform === 'temu') {
       let items;
       const context = { signal, includeMetricValues: true,
-        relaySellerSession: (platform, options) => relaySellerSession(platform, { ...options, requireCatalog: action === 'temu_inventory' }), workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
+        relaySellerSession: (platform, options) => relaySellerSession(platform, { ...options,
+          accountOnly: action === 'temu_shop_probe' || action === 'temu_orders', requireCatalog: action === 'temu_inventory' }),
+        workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
         onInventory: products => { items = page(inventoryRows(products), offset, limit); } };
       if (action === 'list' && worker) {
         Object.assign(context, await worker.relayListingContext(scope, baseUrl));
@@ -127,6 +130,12 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
         input.metrics = ['traffic:近' + input.days + '日'];
       }
       const args = { ...(action === 'temu_inventory' && { inventoryWorkerMode: 'tabs', cacheMode: 'full', inventoryPageSize: 50 }), ...input, platform };
+      if (action === 'collect') {
+        try { selectReadActions(args); }
+        catch (error) {
+          return failure('invalid_params', error.message + ' 首页可单独指定 home:经营概览、home:昨日流量，无需传 days 或 site。');
+        }
+      }
       const receipt = await temu({ id: taskId, action, params: args, approved: approval }, context, { api });
       await check();
       if (action === 'temu_orders' && receipt.data?.orders) {

@@ -25,6 +25,8 @@ import { OPEN_FULL_TAB_MENU_ID, OPEN_FULL_TAB_MSG, isExtensionPanelSender, openO
 import { handleGeekbiMessage } from "./integrations/geekbi/runtime.js";
 import { handleDailyMessage, onDailyAlarm, restoreDailyOperations } from "./flows/daily-operations/runtime.js";
 import { handleHostedMessage, onHostedAlarm, onHostedTabUpdated, restoreHosted } from "./flows/temu/hosted/runtime.js";
+import { createPrivateRunner } from "./integrations/cross-border/private-temu.js";
+import { sessionApi } from "./integrations/cross-border/browser-session.js";
 import { createCrossBorderRelay } from "./integrations/cross-border/relay.js";
 import { installFlowTaskPoller } from "./lib/flow-release/task-poller.js";
 import { FLOW_RELEASE_MESSAGES, FLOW_TASK_POLL_ALARM } from "./lib/flow-release/task-contract.js";
@@ -48,13 +50,16 @@ onAgentTaskEvent((ev) => {
 const bridge = installBridge();
 installAgentGateway(bridge);
 const hubService = installHubService({ bridge, singleton: true });
-const sellerWorker = installCrossBorderWorker({ execute: executeCrossBorderTask });
+const regularSellerApi = sessionApi(chrome);
+const sellerWorker = installCrossBorderWorker({ api: regularSellerApi,
+  execute: (task, context) => executeCrossBorderTask(task, context, { api: regularSellerApi }),
+});
 const inboxConfirm = installInboxConfirm();
 wireAgentInboxAlarm();
 chrome.alarms.onAlarm.addListener(onDailyAlarm);
 chrome.alarms.onAlarm.addListener(onHostedAlarm);
 const flowTasks = installFlowTaskPoller({
-  crossBorder: createCrossBorderRelay({ api: chrome, worker: sellerWorker, confirm: summary => inboxConfirm.request(summary) }),
+  crossBorder: createCrossBorderRelay({ api: regularSellerApi, worker: sellerWorker, confirm: summary => inboxConfirm.request(summary) }),
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== FLOW_TASK_POLL_ALARM) return;
@@ -62,6 +67,8 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 const relayClient = installRelayClient({ flowTasks });
 flowTasks.attachRelayClient(relayClient);
+const privateTemu = createPrivateRunner({ api: chrome, primary: relayClient, worker: sellerWorker });
+chrome.windows.onRemoved.addListener(id => { void Promise.resolve(privateTemu.removed(id)).catch(() => {}); });
 // 网络恢复 / 外部授予 host 权限时立即重连直连轮询，而不是等退避或闹钟到期。
 // 经 wakeIfDegraded(force) 走：跳过被动冷却，但绝不绕过 429 Retry-After、撤销、停用与 Relay 聚合。
 function wakeFlowTasks(reason) {
@@ -100,7 +107,7 @@ chrome.windows?.onFocusChanged?.addListener((windowId) => {
 });
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm?.name !== RELAY_KEEPALIVE_ALARM) return;
-  relayClient.onAlarm(alarm).catch(() => {});
+  relayClient.onAlarm(alarm).then(() => privateTemu.wake()).catch(() => {});
 });
 chrome.tabs.onUpdated.addListener(onHostedTabUpdated);
 restoreDailyOperations().catch(() => {});
@@ -111,6 +118,7 @@ const defaultDirectReady = relayClient.migrateDefaultDirect()
 defaultDirectReady.then(async () => {
   await relayClient.kick();
   await flowTasks.restoreAlarmOnWake();
+  await privateTemu.wake();
 }).catch(() => {});
 // Kick once shortly after SW starts so agents do not wait a full alarm period (no-op when disabled).
 setTimeout(() => {
@@ -186,6 +194,18 @@ function coordinateFlowDeviceChange(msg) {
 }
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type === "pl.privateTemu") {
+    if (!isExtensionPanelSender(_sender) || _sender.tab?.incognito) return false;
+    const perform = async () => {
+      if (msg.action === "use-current") return privateTemu.connect(null);
+      if (msg.action === "connect" && typeof msg.id === "string" && msg.id) return privateTemu.connect(msg.id);
+      if (msg.action === "stop") await privateTemu.stop();
+      return privateTemu.status();
+    };
+    perform().then(value => sendResponse({ ok: true, value }),
+      error => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
   if (msg?.type === OPEN_FULL_TAB_MSG) {
     if (!isExtensionPanelSender(_sender)) return false;
     openOrFocusFullTab({
