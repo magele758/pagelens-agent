@@ -1,5 +1,5 @@
 /** Operates on the visible Temu storefront in a tab opened for this task. */
-export function temuMarketPage(operation, keyword, attemptedImages = [], waitForDom = false) {
+export function temuMarketPage(operation, keyword, attemptedImages = [], waitForDom = false, requestedSort = 'default') {
   const page = new URL(location.href);
   if (page.protocol !== 'https:' || !/^(?:www\.)?temu\.com$/u.test(page.hostname)) {
     return { code: 'site-changed' };
@@ -124,7 +124,8 @@ export function temuMarketPage(operation, keyword, attemptedImages = [], waitFor
     return { opened: true };
   }
   if (operation === 'sort-state') return { sorted: sorted() };
-  if (!sorted()) return { code: 'sort-not-ready' };
+  const salesSelected = sorted();
+  if (requestedSort === 'top-sales' && !salesSelected) return { code: 'sort-not-ready' };
 
   if (operation === 'next') {
     const more = moreButton();
@@ -243,5 +244,5 @@ export function temuMarketPage(operation, keyword, attemptedImages = [], waitFor
     if (anchor) anchor.scrollIntoView({ block: 'center' });
     return { revealed: missing?.id };
   }
-  return { sorted: true, hasMore: Boolean(moreButton()), products };
+  return { sorted: salesSelected, hasMore: Boolean(moreButton()), products };
 }

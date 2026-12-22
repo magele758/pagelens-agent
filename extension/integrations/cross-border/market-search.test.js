@@ -154,7 +154,7 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     assert.equal(action, 'ensureDir');
     return { ok: true };
   };
-  const result = await executeMarketSearch({ keyword, outputRoot: '/Users/work/output', maxPages: 2 }, { approved: true }, {
+  const result = await executeMarketSearch({ sort: 'top-sales', keyword, outputRoot: '/Users/work/output', maxPages: 2 }, { approved: true }, {
     api, fs, pause: async () => {}, makeId: () => 'fixture-id', date: new Date('2026-11-30T08:00:00Z'),
     fetcher: async (url, options) => {
       assert.match(url, /^https:\/\/img\.kwcdn\.com\//u);
@@ -168,6 +168,7 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
   assert.equal(result.data.imageCount, 2);
   assert.equal(result.data.pages, 2);
   const catalog = JSON.parse(files.get('catalog.json').toString('utf8'));
+  assert.equal(catalog.sort, 'top-sales');
   assert.equal(catalog.products[0].title, '连帽卫衣');
   assert.notEqual(catalog.products[0].images[0].path, catalog.products[1].images[0].path);
   for (const row of catalog.products) {
@@ -182,6 +183,9 @@ test('worker exports verified rows with local images and a UTF-8 catalog', async
     { approved: true }, { api, fs, pause: async () => {}, fetcher: async () => new Response(png) });
   assert.equal(limited.status, 'completed');
   assert.equal(limited.data.count, 1);
+  assert.deepEqual(clicks, ['search', 'search-state', 'snapshot', ['closed', 73]]);
+  assert.equal(limited.data.sort, 'default');
+  assert.equal(JSON.parse(files.get('catalog.json')).sort, 'default');
   assert.equal(limited.data.imageCount, 1);
   assert.equal(clicks.includes('next'), false);
   assert.equal(JSON.parse(files.get('catalog.json')).products.length, 1);
@@ -237,7 +241,7 @@ test('the observed public results route is a fallback and a missing sort never e
           } : { code: 'sort-missing' },
     }] },
   };
-  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp' }, { approved: true }, {
+  const result = await executeMarketSearch({ sort: 'top-sales', keyword, outputRoot: '/tmp' }, { approved: true }, {
     api, pause: async () => {},
     fs: async (action) => { assert.equal(action, 'stat'); return { kind: 'directory' }; },
     fetcher: () => { throw Error('must not fetch an unsorted result'); },
@@ -279,7 +283,7 @@ test('an already sorted exact-keyword tab is a read-only fallback', async () => 
         : operation === 'search-state' ? { ready: true } : operation === 'sort' ? { chosen: true } : { sorted: false } }];
     } },
   };
-  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp', maxProducts: 1, maxPages: 2 }, { approved: true }, {
+  const result = await executeMarketSearch({ sort: 'top-sales', keyword, outputRoot: '/tmp', maxProducts: 1, maxPages: 2 }, { approved: true }, {
     api, pause: async () => {},
     fs: async (action, req) => action === 'stat' ? { kind: 'directory' }
       : action === 'ensureDir' ? { ok: true }
@@ -384,7 +388,7 @@ test('a still-loading results tab can be inspected once interactive, never durin
       return [{ result: {} }];
     } },
   };
-  const result = await executeMarketSearch({ keyword, outputRoot: '/tmp' }, { approved: true }, {
+  const result = await executeMarketSearch({ sort: 'top-sales', keyword, outputRoot: '/tmp' }, { approved: true }, {
     api, pause: async () => {}, fs: async () => ({ kind: 'directory' }),
   });
   assert.equal(result.data.code, 'sort-missing');
@@ -398,6 +402,7 @@ async function runEmptySearch(scenario) {
   const input = document.querySelector('input');
   const main = document.querySelector('main');
   const submissions = [];
+  const operations = [];
   let elapsed = 0, closed = 0, writes = 0;
   function showResults() {
     main.innerHTML = '<button aria-label="Sort by: Relevance"></button><button hidden>Top sales</button>' +
@@ -422,6 +427,7 @@ async function runEmptySearch(scenario) {
     },
     scripting: { executeScript: async ({ args: [operation], target }) => {
       assert.equal(target.tabId, 73);
+      operations.push(operation);
       if (operation === 'search-retry') {
         if (scenario === 'edited') input.value = 'other';
         if (scenario === 'verification') main.innerHTML = 'Security verification';
@@ -444,6 +450,7 @@ async function runEmptySearch(scenario) {
       fetcher: async () => new Response(png),
     });
     assert.equal(closed, 1);
+    assert.ok(!operations.includes('sort') && !operations.includes('sort-state'));
     assert.ok(submissions[0].elapsed >= 500);
     assert.ok(submissions.every(s => s.value === keyword));
     if (submissions[1]) assert.ok(submissions[1].elapsed - submissions[0].elapsed >= 1500);
@@ -451,7 +458,7 @@ async function runEmptySearch(scenario) {
   } finally { window.close(); }
 }
 
-test('retries persistent empty results once with the same keyword, then sorts and exports', async () => {
+test('retries persistent empty results once with the same keyword, then exports without touching sort controls', async () => {
   const { result, clicks } = await runEmptySearch('recover');
   assert.equal(clicks, 2);
   assert.equal(result.status, 'completed');
@@ -500,7 +507,7 @@ async function slowFirstPage(scenario) {
       default: assert.fail('Unexpected operation ' + operation);
     }
   }
-  const result = await executeMarketSearch({ keyword: 'printed shirt', outputRoot: '/tmp' }, { approved: true }, {
+  const result = await executeMarketSearch({ sort: 'top-sales', keyword: 'printed shirt', outputRoot: '/tmp' }, { approved: true }, {
     api: {
       permissions: { contains: async () => true },
       tabs: { create: async () => ({ id: 1 }), get: async () => ({ url: resultPage }), remove: async () => {} },
@@ -540,4 +547,18 @@ test('bounds empty list polling, distinguishes lost sorting and stops on verific
       assert.match(result.message, scenario === 'lost' ? /销量排序/ : /商品列表/);
     }
   }
+});
+
+test('default snapshots and pagination preserve storefront order without requiring a sort control', () => {
+  const { window } = pageRun('<main><a href="/a-g-601099589300589.html">A hoodie</a>' +
+    '<a href="/b-g-601099589300581.html">B hoodie</a></main><button>See more items</button>');
+  const run = window.eval('(' + temuMarketPage.toString() + ')');
+  const read = (op, sort) => run(op, keyword, [], false, sort);
+  assert.equal(read('snapshot', 'top-sales').code, 'sort-not-ready');
+  const page = read('snapshot');
+  assert.equal(page.sorted, false);
+  assert.deepEqual(Array.from(page.products, row => row.title), ['A hoodie', 'B hoodie']);
+  assert.equal(read('next', 'top-sales').code, 'sort-not-ready');
+  assert.equal(read('next', 'default').clicked, true);
+  window.close();
 });
