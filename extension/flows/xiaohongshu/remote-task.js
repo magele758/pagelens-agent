@@ -2,7 +2,7 @@ import { normalizeXhsSort, pickXhsFreshnessFilters, runXhsCollectAutomation } fr
 import { normalizeExcludeNoteIds } from "./note-ledger.js";
 import { applyXhsRemotePayload } from "./remote-config.js";
 import { DEFAULT_XHS_TIME_RANGE, isXiaohongshuUrl, XHS_ORIGIN } from "./routes.js";
-import { loadMarketingGoal, runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
+import { loadMarketingGoal, loadXhsKeywords, runXhsLeadDiscovery, suggestXhsKeywords, XHS_PACING_PROFILES } from "./runtime.js";
 import { cleanBotKeywords, deriveDefaultMarketingGoal, loadXhsBotSettings } from "./bot-settings.js";
 export { deriveDefaultMarketingGoal };
 import { BOT_MODEL_ERROR_CODES, createXhsBotCompletion } from "./bot-model.js";
@@ -38,6 +38,15 @@ function optionalFiniteNumber(value) {
     if (Number.isFinite(parsed)) return parsed;
   }
   return undefined;
+}
+
+const MIN_LIKES_KEYS = ["minLikes", "min_likes", "minLike", "min_like"];
+const MIN_COMMENTS_KEYS = ["minComments", "min_comments", "minComment", "min_comment"];
+
+function optionalNonNegativeInt(value) {
+  const number = optionalFiniteNumber(value);
+  if (number === undefined || number < 0) return undefined;
+  return Math.floor(number);
 }
 
 function resolveAutoUploadTier(savedTier, requestedTier) {
@@ -193,7 +202,9 @@ export async function resolveXhsBotJob(params, opts) {
   const explicitGoal = [goalText, portrait && "目标客户画像：" + portrait].filter(Boolean).join("\n").slice(0, 2400);
   const differentGoal = Boolean(explicitGoal && savedGoal && explicitGoal !== savedGoal);
   const explicitKeywords = cleanBotKeywords(pickParam(params, ["keywords", "keyword", "topics"]));
-  let keywords = explicitKeywords.length ? explicitKeywords : (differentGoal ? [] : prefs.keywords);
+  const panelKeywords = cleanBotKeywords(await loadXhsKeywords(storage).catch(() => []));
+  const savedKeywords = prefs.keywords.length ? prefs.keywords : panelKeywords;
+  let keywords = explicitKeywords.length ? explicitKeywords : (differentGoal ? [] : savedKeywords);
   const marketingGoal = explicitGoal || savedGoal || deriveDefaultMarketingGoal(keywords);
   let keywordSource = explicitKeywords.length ? "request" : "saved";
   const requestedUseModel = optionalBool(pickParam(params, ["useModel", "use_model"]));
@@ -296,8 +307,8 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
     const autoTagKeywords = optionalBool(pickParam(params, ["autoTagKeywords", "auto_tag_keywords"])) ?? true;
     const dedup = optionalBool(pickParam(params, ["dedup", "skipCollected", "skip_collected"])) ?? true;
     const excludeNoteIds = normalizeExcludeNoteIds(pickParam(params, ["excludeNoteIds", "exclude_note_ids"]));
-    const minLikes = optionalFiniteNumber(pickParam(source, ["minLikes", "min_likes"]));
-    const minComments = optionalFiniteNumber(pickParam(source, ["minComments", "min_comments"]));
+    const minLikes = optionalNonNegativeInt(pickParam(source, MIN_LIKES_KEYS));
+    const minComments = optionalNonNegativeInt(pickParam(source, MIN_COMMENTS_KEYS));
     const maxComments = optionalFiniteNumber(pickParam(source, ["maxComments", "max_comments"]));
     const maxScrollRounds = optionalFiniteNumber(pickParam(source, ["maxScrollRounds", "max_scroll_rounds"]));
     const includeAuthors = optionalBool(pickParam(source, ["includeAuthors", "include_authors"]));
@@ -420,8 +431,8 @@ export async function runXhsRemoteTask(params = {}, opts = {}) {
         pacing: job.pacing,
         dedup: job.dedup,
         maxNotes: job.criteria.maxNotes,
-        minLikes: minLikes !== undefined && minLikes >= 0 ? Math.floor(minLikes) : DEFAULT_COLLECTION_CRITERIA.minLikes,
-        minComments: minComments !== undefined && minComments >= 0 ? Math.floor(minComments) : DEFAULT_COLLECTION_CRITERIA.minComments,
+        minLikes: minLikes !== undefined ? minLikes : DEFAULT_COLLECTION_CRITERIA.minLikes,
+        minComments: minComments !== undefined ? minComments : DEFAULT_COLLECTION_CRITERIA.minComments,
         maxComments: maxComments !== undefined && maxComments >= 1 ? Math.min(200, Math.floor(maxComments)) : DEFAULT_MAX_COMMENTS,
         maxScrollRounds: maxScrollRounds !== undefined && maxScrollRounds >= 0
           ? Math.min(16, Math.floor(maxScrollRounds))
