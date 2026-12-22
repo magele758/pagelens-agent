@@ -1,10 +1,11 @@
-import { TEMU_REGION_ORIGINS, TEMU_REGION_LABELS } from '../../flows/temu/hosted/sessions.js';
+import { restoreTemuShop } from './temu-account-shops.js';
+import { inspectHostedSellerPage, TEMU_REGION_ORIGINS, TEMU_REGION_LABELS } from '../../flows/temu/hosted/sessions.js';
 import { confirmTemuPageShop } from './temu-shop.js';
 import { withTaskIndicator } from './task-indicator.js';
 
 // One grant per call. The workbench persists the result before requesting the next region.
 // Never return page text, cookies, screenshots or dialog contents in an error.
-export async function grantTemuToken(api, target, check, onSaved) {
+export async function grantTemuToken(api, target, check, onSaved, recoverLogin) {
   const { shopId, shopName, region } = target;
   const product = region === 'product';
   const origin = TEMU_REGION_ORIGINS[product ? 'global' : region];
@@ -19,16 +20,69 @@ export async function grantTemuToken(api, target, check, onSaved) {
     const signal = AbortSignal.timeout(125000);
     let submitted = false;
     try {
-      let page;
-      do {
-        page = await browser.tabs.get(tab.id);
-        if (page.status === 'complete' && !page.pendingUrl && page.url && page.url !== 'about:blank') break;
-        await new Promise(resolve => setTimeout(resolve, 300));
-      } while (!signal.aborted);
-      const url = new URL(page.url);
-      if (url.origin === origin && url.pathname === '/auth/authentication') throw fail('login');
-      if (signal.aborted || url.origin !== origin || url.pathname.replace(/\/$/u, '') !== path ||
-          url.username || url.password || page.incognito) throw fail('shop');
+      let attemptedLogin = false;
+      const loaded = async expected => {
+        while (!signal.aborted) {
+          const live = await browser.tabs.get(tab.id);
+          if (live.windowId !== tab.windowId || live.incognito) throw fail('shop');
+          if (live.status === 'complete' && !live.pendingUrl && live.url && live.url !== 'about:blank') {
+            const url = new URL(live.url);
+            if (url.origin !== origin || url.username || url.password) throw fail('shop');
+            if (url.pathname === '/auth/authentication') {
+              if (attemptedLogin || product || !recoverLogin) throw fail('login');
+              attemptedLogin = true;
+              await check();
+              const ready = await recoverLogin(tab.id, signal).catch(() => null);
+              await check();
+              // Regional login can return directly to the authorization list, which
+              // is outside the login helper's normal home/catalog destinations.
+              const returned = await browser.tabs.get(tab.id);
+              if (returned.id !== tab.id || returned.windowId !== tab.windowId || returned.incognito) throw fail('shop');
+              if (returned.status === 'complete' && !returned.pendingUrl && returned.url) {
+                const dest = new URL(returned.url);
+                if (dest.origin !== origin || dest.username || dest.password) throw fail('shop');
+                if (dest.pathname.replace(/\/$/u, '') === expected) return returned;
+              }
+              if (ready?.id !== tab.id || ready.windowId !== tab.windowId ||
+                  new URL(ready.url).origin !== origin) throw fail('login');
+              await browser.tabs.update(tab.id, { url: origin + (expected || '/') });
+              await new Promise(resolve => setTimeout(resolve, 400));
+              continue;
+            }
+            if (url.pathname.replace(/\/$/u, '') === expected) return live;
+            if (![path, '/', '/main', '/home', '/portal', '/portal/'].includes(url.pathname)) throw fail('shop');
+          }
+          await new Promise(resolve => setTimeout(resolve, 300));
+        }
+        throw fail('shop');
+      };
+      let page = await loaded(path);
+      // Regional seller sessions remember a different mall from the global catalog.
+      // Restore once, only in our temporary tab, using verified membership and the native switcher.
+      if (!product && origin !== TEMU_REGION_ORIGINS.global &&
+          !await confirmTemuPageShop(page, shopName, signal, browser, { mallId: shopId })) {
+        await check();
+        await browser.tabs.update(tab.id, { url: origin + '/' });
+        const home = await loaded('');
+        let view;
+        do {
+          const [reply] = await browser.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] },
+            func: inspectHostedSellerPage, args: ['temu', { identityOnly: true, preferSellerHeader: true,
+              includeTemuShopId: true, expectedUrl: home.url }] });
+          view = reply?.result;
+          if (view?.status !== 'loading') break;
+          await new Promise(resolve => setTimeout(resolve, 300));
+        } while (!signal.aborted);
+        if (view?.status !== 'ready' || !view.shopId || !view.name) throw fail('shop');
+        await check();
+        if (view.name !== shopName) {
+          await restoreTemuShop(browser, { tab: home, name: view.name }, target, signal)
+            .catch(() => { throw fail('shop'); });
+        } else if (view.shopId !== shopId) throw fail('shop');
+        await check();
+        await browser.tabs.update(tab.id, { url: origin + path });
+        page = await loaded(path);
+      }
       let documentId;
       const run = async step => {
         await check();
@@ -45,10 +99,15 @@ export async function grantTemuToken(api, target, check, onSaved) {
         documentId = reply.documentId;
         return reply.result;
       };
-      const prepared = await run('prepare');
+      const prepared = await run(target.inspectOnly ? 'inspect' : 'prepare');
+      if (prepared === 'missing' && target.inspectOnly) return { shopId, region, missing: true };
       if (prepared === 'unsupported') throw fail('unsupported');
       if (prepared !== 'ready') throw fail(prepared === 'existing' ? 'existing' : 'form');
       const token = await run('submit');
+      if (token === 'oauth') {
+        await browser.tabs.update(tab.id, { active: true }).catch(() => {});
+        throw fail('oauth');
+      }
       if (typeof token !== 'string' || !/^[A-Za-z0-9._~+/=-]{16,2048}$/u.test(token)) throw fail('unknown');
       await check();
       if (!await confirmTemuPageShop(page, shopName, signal, browser, { mallId: shopId })) throw fail('shop');
@@ -62,7 +121,7 @@ export async function grantTemuToken(api, target, check, onSaved) {
       });
       return { shopId, region, token, receipt };
     } catch (error) {
-      if (submitted) throw fail('unknown');
+      if (submitted && error?.code !== 'platform-account-grant-oauth') throw fail('unknown');
       if (error?.code?.startsWith('platform-account-')) throw error;
       throw fail('form');
     } finally {
@@ -113,9 +172,25 @@ export async function grantPageStep(step, href, shopId, kind, area) {
   };
   // Recommendations have their own 获取授权 buttons. Only use the toolbar
   // next to the authorization records, never a card or a positional fallback.
-  const grantEntry = () => {
+  const grantHeader = () => {
     const header = one(shown(document, 'th,[role=columnheader]').filter(n => text(n) === '授权类型')) ||
       exact(document, '授权类型');
+    return header;
+  };
+  // Temu can render the header and body in separate tables. Inspect only the
+  // application column, never a recommendation, permission description or toast.
+  const records = () => {
+    const header = grantHeader();
+    const table = header?.closest('[class*="TB_outerWrapper_"]') || header?.closest('table,[role=table]');
+    if (!table || !text(table).includes('应用信息') || !text(table).includes('授权内容')) return '';
+    const rows = shown(table, 'tr,[role=row]').filter(row => row.querySelector('td,[role=cell]'));
+    if (rows.some(row => /^探果(?:不支持在线Call面单)?$/iu.test(text(row.querySelector('td,[role=cell]'))) &&
+        !/已过期|已失效|已取消/u.test(text(row)))) return 'existing';
+    if (shown(table, '[aria-busy=true],[class*="loading" i]').length) return '';
+    return rows.length || /暂无数据|暂无授权记录/u.test(text(table)) ? 'loaded' : '';
+  };
+  const grantEntry = () => {
+    const header = grantHeader();
     if (!header) return null;
     for (let root = header.parentElement; root; root = root.parentElement) {
       if (!text(root).includes('应用信息') || !text(root).includes('授权内容')) continue;
@@ -124,7 +199,7 @@ export async function grantPageStep(step, href, shopId, kind, area) {
           (n.compareDocumentPosition(header) & Node.DOCUMENT_POSITION_FOLLOWING));
       if (!buttons.length) continue;
       const plus = buttons.filter(n => /^[+＋]/u.test(text(n)) ||
-        n.querySelector('[class*="plus" i],[data-icon="plus"],[aria-label="添加"],use[href*="plus" i]'));
+        n.querySelector('[class*="plus" i],[data-icon="plus"],[data-testid="beast-core-icon-plus"],[aria-label="添加"],use[href*="plus" i]'));
       if (plus.length) return one(plus);
       // A plus rendered as an unlabelled SVG has no text. The toolbar
       // must then be unambiguous and outside the recommendation section.
@@ -175,16 +250,22 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     return input?.value === '探果' || !!exact(root, '探果');
   };
   try {
-    if (step === 'prepare') {
+    if (step === 'prepare' || step === 'inspect') {
       const selected = await wait(() => correctView() ? true :
         one(shown(document, '[role=tab]').filter(n => text(n) === title)) || exact(document, title));
       if (selected !== true) click(selected);
+      let stableSince;
       const get = await wait(() => {
-        if (!correctView()) return null;
+        const state = correctView() && records();
+        if (state === 'existing') return state;
+        if (!state) { stableSince = undefined; return null; }
+        stableSince ??= Date.now();
+        if (Date.now() - stableSince < 1000) return null;
+        if (step === 'inspect') return 'missing';
         const entry = grantEntry();
         return enabled(entry) ? entry : null;
       });
-      if (shown(document, 'tr,[role=row]').some(n => /探果/u.test(text(n)) && !/已过期|已失效|已取消/u.test(text(n)))) return 'existing';
+      if (get === 'existing' || get === 'missing') return get;
       click(get);
       const root = await wait(panel);
       const select = await wait(() => field(root, '请选择对接系统'));
@@ -213,25 +294,32 @@ export async function grantPageStep(step, href, shopId, kind, area) {
       const special = await wait(() => field(root, '特殊授权'));
       click(special);
       const all = await wait(() => exact(document, '全选'));
-      const checkAll = () => checked(all.closest('label,[role=checkbox],li,[role=option]') || all.parentElement);
+      // The cascader replaces the checkbox DOM on selection.
+      const checkAll = (current = exact(document, '全选')) =>
+        current && checked(current.closest('label,[role=checkbox],li,[role=option]') || current.parentElement);
       if (!checkAll()) click(all);
       await wait(checkAll);
+      const selectedAll = exact(document, '全选');
       click(exact(root, '请选择授权内容') || exact(root, '特殊授权'));
       const agree = await wait(() => agreement(root));
       if (!checked(agree)) click(agree);
       await wait(() => checked(agree) && enabled(action(root, '确认')));
-      globalThis.__plTemuGrant = { root, shopId, href, checkAll, all };
+      globalThis.__plTemuGrant = { root, shopId, href, checkAll, all: selectedAll };
       return 'ready';
     }
     const root = panel();
     const prepared = globalThis.__plTemuGrant;
     delete globalThis.__plTemuGrant;
     if (!prepared || prepared.root !== root || prepared.href !== href || prepared.shopId !== shopId ||
-        (prepared.all.isConnected && !prepared.checkAll())) return null;
-    if (step !== 'submit' || !root || !guard() || !correctView() || !system(root) ||
+        (prepared.all.isConnected && !prepared.checkAll(prepared.all))) return null;
+    if (step !== 'submit' || !root || !guard() || !correctView() || !system(root) || records() !== 'loaded' ||
         !checked(agreement(root)) || !exact(root, '特殊授权')) return null;
     click(action(root, '确认'));
     return await wait(() => {
+      // Some 探果 apps use OAuth. A login prompt or a callback code is
+      // never an access token. Keep the original tab for the seller.
+      if (shown(document, '[role=dialog],[class*="MDL_alert_"],[class*="modal" i]')
+        .some(n => /获取成功.*探果.*Temu授权登录/iu.test(text(n)))) return 'oauth';
       const values = new Set();
       for (const box of dialogs()) {
         if (!/授权成功|token|授权码/iu.test(text(box)) || box.contains(root) && root.isConnected && panel()) continue;

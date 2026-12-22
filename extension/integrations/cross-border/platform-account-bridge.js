@@ -16,6 +16,7 @@ const failures = {
   'platform-account-grant-unsupported': '当前区域暂未找到探果，可稍后补齐授权。',
   'platform-account-grant-shop': '未核实店铺或区域，已停止授权。',
   'platform-account-grant-form': '未能核对探果授权表单，请检查商家后台。',
+  'platform-account-grant-oauth': '已在 Temu 创建授权，请在保留的页面完成探果授权登录。',
   'platform-account-grant-existing': '已有探果授权，请核对原授权，避免重复签发。',
   'platform-account-grant-unknown': '未核实签发结果，请查看保留的授权页，勿重复申请。',
   'platform-account-pairing': '请先连接本页面对应的跨境助手派单服务。',
@@ -432,11 +433,12 @@ export function platformAccountRequest(input) {
       exactFields(input, ['action', 'receipt']);
       return { action, payload: { receipt: uuidField(input, 'receipt') } };
     case 'temu-grant': {
-      exactFields(input, ['action', 'shopId', 'shopName', 'accountId', 'region']);
+      exactFields(input, ['action', 'shopId', 'shopName', 'accountId', 'region', ...(input.inspectOnly === true ? ['inspectOnly'] : [])]);
+      if (input.inspectOnly !== undefined && input.inspectOnly !== true) throw platformAccountError('platform-account-invalid');
       const { region, shopId, accountId } = input;
       if (!['product', 'global', 'us', 'eu'].includes(region) || typeof shopId !== 'string' || !numericIdentity.test(shopId))
         throw platformAccountError('platform-account-invalid');
-      return { action, payload: { region, shopId, shopName: field(input, 'shopName', 80, true),
+      return { action, payload: { region, ...(input.inspectOnly && { inspectOnly: true }), shopId, shopName: field(input, 'shopName', 80, true),
         accountId: accountId === '' ? '' : field(input, 'accountId', 128, true) } };
     }
     case 'tiktok-shop':

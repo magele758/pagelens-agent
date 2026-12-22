@@ -703,7 +703,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
         return grantTemuToken(api, payload, check, (key, close) => {
           grantReceipts.set(key, { tab: sender.tabId, scope: browserScope, close });
           setTimeout(() => grantReceipts.delete(key), 120000);
-        });
+        }, (id, signal) => temuLogin.recoverForGrant(config, payload, id, signal));
       }
       const latest = await requireConnection(config);
       if (operation === 'list') return accountOverview(latest, sender, browserScope);

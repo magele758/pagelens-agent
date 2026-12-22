@@ -162,7 +162,10 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
       const url = live.url;
       let view;
       const busy = tabLoading(live);
-      if (!busy) {
+      // A hydrated global header can precede slow home-page assets. Only
+      // identity reads may proceed before window.load; never race a pending URL.
+      const headerReady = identity && !live.pendingUrl && matches(url) && live.status === 'loading';
+      if (!busy || headerReady) {
         if (isHostedLoginUrl(url, platform)) {
           // Signed-in sellers can briefly visit /auth/authentication before SSO returns to the catalog.
           const redirect = waitForSellerRedirect && owned && platform === "temu" &&
@@ -173,7 +176,8 @@ export async function hostedSession(platform, { shopId = defaultHostedShopId, re
           const results = await chromeApi.scripting.executeScript({ target: { tabId: live.id }, func: inspectHostedSellerPage,
             args: identity ? [platform, { identityOnly: true, preferSellerHeader: true, expectedUrl: url }] : [platform] })
             .catch(() => []);
-          if ((await tabs.get(live.id).catch(() => null))?.url === url) view = results[0]?.result;
+          const after = await tabs.get(live.id).catch(() => null);
+          if (after?.url === url && !after.pendingUrl) view = results[0]?.result;
         }
       }
       const canWait = waiting(busy) && Date.now() - startedAt < limit;

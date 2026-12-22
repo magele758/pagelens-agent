@@ -278,12 +278,12 @@ for (const partial of [false, true]) test(`local account follows native shops an
   const api = apiFor();
   const tab = { id: 42, windowId: 7 };
   const names = ['One', 'Two', 'Three'];
-  let current = '', clicks = 0;
+  let current = '', clicks = 0, stale = false;
   const steps = [];
   const manager = createTemuLoginAccounts(api, {
-    session: async () => {
+    session: async (_, { fresh }) => {
       if (!current) throw Object.assign(Error(), { code: 'login-required' });
-      const name = current;
+      const name = stale && !fresh && !clicks ? 'Older account' : current;
       steps.push('read:' + name);
       return { tab, name, release: async () => steps.push('release:' + name) };
     },
@@ -333,7 +333,9 @@ for (const partial of [false, true]) test(`local account follows native shops an
   assert.equal(clicks, 0);
   const input = { id, platformId, fromShopName: 'One', shopName: 'Two' };
   assert.throws(() => platformAccountRequest({ ...input, action: 'switch-shop', url: 'bad' }));
+  stale = partial;
   const switched = await call('switch-shop', platformAccountRequest({ ...input, action: 'switch-shop' }).payload);
+  if (partial) assert.ok(steps.includes('release:Older account'));
   assert.deepEqual(steps.slice(-4), ['read:One', 'read:Two', 'release:Two', 'release:One']);
   assert.equal(switched.current.accountId, id);
   assert.equal(switched.current.shopName, 'Two');
