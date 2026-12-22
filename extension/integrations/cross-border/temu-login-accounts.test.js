@@ -393,6 +393,30 @@ test('check-shop accepts manual login without saving an account and rejects stal
   assert.equal(released, 3);
 });
 
+test('check-shop retries an unverified seller tab once without treating an unavailable identity as logout', async () => {
+  for (const status of ['logged-in', 'signed-out', 'unknown']) {
+    const opens = [], released = [];
+    const manager = createTemuLoginAccounts(apiFor(), {
+      session: async (_, { fresh, keepLoginTab, waitForSellerRedirect }) => {
+        opens.push(fresh);
+        assert.equal(keepLoginTab, false);
+        assert.equal(waitForSellerRedirect, true);
+        if (fresh && status === 'signed-out') throw Object.assign(new Error(), { code: 'hosted-login' });
+        return { tab: { id: fresh ? 2 : 1 }, name: 'One', release: async () => { released.push(fresh); } };
+      },
+      readAccountShops: async (_, seller) => seller.tab.id === 2 && status === 'logged-in'
+        ? { shopId: '201', shops: [{ shopName: 'One', shopId: '201' }] } : null,
+      readSite: async () => '',
+      signOut: async () => assert.fail('must not sign out'),
+      recover: async () => assert.fail('must not start login'),
+    });
+    const view = await manager.managePlatformAccounts('check-shop', {}, config);
+    assert.equal(view.current.status, status);
+    assert.deepEqual(opens, [false, true]);
+    assert.deepEqual(released, status === 'signed-out' ? [false] : [false, true]);
+  }
+});
+
 test('a matched shop is associated after a verified account login and never by label', async () => {
   const api = apiFor();
   let mall = '201';
