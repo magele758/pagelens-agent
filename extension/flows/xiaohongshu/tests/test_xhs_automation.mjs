@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { XHS_COLLECT_INBOX_ACTION, normalizeXhsCollectJob, runXhsCollectAutomation } from "../automation.js";
 import { saveXhsBotSettings } from "../bot-settings.js";
-import { runXhsRemoteTask, deriveDefaultMarketingGoal } from "../remote-task.js";
+import { runXhsRemoteTask, deriveDefaultMarketingGoal, resolveXhsBotJob } from "../remote-task.js";
 import { XHS_CRM_PREFS_KEY, ensureCrmHostPermission } from "../crm-upload.js";
 import { XHS_EXPLORE_URL, XHS_ORIGIN } from "../routes.js";
-import { XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { saveXhsKeywords, XHS_KEYWORDS_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { buildXhsRunReportEvent } from "../telemetry.js";
 
 let passed = 0;
@@ -1242,6 +1242,42 @@ await test("defaults autoUploadCrm to true and derives default marketingGoal fro
   assert.equal(receipt2.autoUploadCrm, false);
   assert.equal(seen[1].autoUploadCrm, false);
   assert.equal(seen[1].marketingGoal, "");
+});
+
+await test("Bot remote tasks inherit panel-saved keywords and honor minLikes/minComments aliases", async () => {
+  const storage = new Map([[XHS_MARKETING_GOAL_KEY, "寻找跨境收款买家"]]);
+  await saveXhsKeywords(["跨境电商", "POD"], storage);
+  const plan = await resolveXhsBotJob({}, {
+    flowReleaseStatus: {
+      baseUrl: "https://gateway.example", enabled: true, industryCode: "88", deviceId: "pl-device",
+      identity: { tenantId: "tenant-a", userId: "user-a", identify: "1", edition: "0-88" },
+    },
+    storage,
+  });
+  assert.deepEqual(plan.keywords, ["跨境电商", "POD"]);
+  assert.equal(plan.keywordSource, "saved");
+  assert.deepEqual(storage.get(XHS_KEYWORDS_KEY), ["跨境电商", "POD"]);
+
+  const seen = [];
+  const receipt = await runXhsRemoteTask({
+    keywords: ["POD"], useModel: false, minLike: "5", min_comment: 0, maxNotes: 1, maxScrollRounds: 0,
+  }, {
+    permissions: { async contains() { return true; } },
+    tabs: {
+      async create(options) { return { ...options, id: 51, status: "complete", url: options.url }; },
+      async get(id) { return { id, status: "complete", url: "https://www.xiaohongshu.com/explore" }; },
+      async update(id, options) { return { id, ...options }; },
+      async remove() {},
+    },
+    async discoverLeads(request) {
+      seen.push(request);
+      return { ok: true, collectedAt: "2026-12-22T00:00:00.000Z", summary: {} };
+    },
+  });
+  assert.equal(seen[0].criteria.minLikes, 5);
+  assert.equal(seen[0].criteria.minComments, 0);
+  assert.equal(receipt.appliedParams.minLikes, 5);
+  assert.equal(receipt.appliedParams.minComments, 0);
 });
 
 console.log(`${passed} XHS automation tests passed`);

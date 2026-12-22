@@ -430,7 +430,7 @@ function leadRow(index, lead, checked, onSelect) {
 function connectPanel(deps, scoring) {
   const { getTargetTab, isAgentBusy, downloadText, onBack, storage, getSettings,
     collectTopics, discoverLeads, loadReport,
-    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles, prepareRemoteFlow,
+    suggestKeywords, reanalyzeReport, loadGoal, saveGoal, loadKeywords, saveKeywords, pacingProfiles, prepareRemoteFlow,
     getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
     loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, reportRemoteEvent = null, crm,
     loadDedupPref = loadXhsDedupPref, saveDedupPref = saveXhsDedupPref,
@@ -1133,6 +1133,7 @@ function connectPanel(deps, scoring) {
   function addKeyword(keyword) {
     p.keywords.value = scoring.parseKeywordList([...scoring.parseKeywordList(p.keywords.value), keyword]).join("\n");
     draftChanged(p.keywords);
+    void persistKeywords(p.keywords.value);
     p.keywords.focus();
   }
 
@@ -1449,6 +1450,7 @@ function connectPanel(deps, scoring) {
         if (config.marketingGoal || edited.has(p["marketing-goal"])) {
           await persistGoal(config.marketingGoal);
         }
+        await persistKeywords(config.keywords);
         if (!stillOpen(current)) return;
         edited.clear();
       }
@@ -1531,10 +1533,22 @@ function connectPanel(deps, scoring) {
     }
   }
 
+  async function persistKeywords(value) {
+    try {
+      await saveKeywords?.(value, storage);
+    } catch {
+      // 关键词保存失败不影响本次运行
+    }
+  }
+
   for (const eventName of ["blur", "change"]) {
     p["marketing-goal"].addEventListener(eventName, () => {
       if (restoring || working) return;
       void persistGoal(p["marketing-goal"].value.trim());
+    });
+    p.keywords.addEventListener(eventName, () => {
+      if (restoring || working) return;
+      void persistKeywords(p.keywords.value);
     });
   }
   p["category-tags"].addEventListener("blur", () => void persistCrmPrefs());
@@ -1565,6 +1579,7 @@ function connectPanel(deps, scoring) {
       message: "正在让模型建议搜索词…",
       action: async ({ signal }) => {
         await persistGoal(marketingGoal);
+        await persistKeywords(p.keywords.value);
         return suggestKeywords({
           marketingGoal, hotTopics: topics, existingKeywords, getSettings, signal, ...modelCallOptions(),
         });
@@ -1603,6 +1618,7 @@ function connectPanel(deps, scoring) {
       message: "正在用模型重新分析已采集的笔记与潜在用户…",
       action: async ({ signal, onProgress }) => {
         await persistGoal(marketingGoal);
+        await persistKeywords(keywords);
         return reanalyzeReport({
           report: target, marketingGoal, keywords, storage, getSettings, signal, ...modelCallOptions(),
           excludeKeywords, maxLeadAgeDays,
@@ -1719,7 +1735,7 @@ function connectPanel(deps, scoring) {
         kind: "collection",
         message: "正在搜索话题与笔记…",
         action: async runRequest => {
-          await Promise.all([persistGoal(marketingGoal), persistCrmPrefs(prefs)]);
+          await Promise.all([persistGoal(marketingGoal), persistKeywords(p.keywords.value), persistCrmPrefs(prefs)]);
           const result = await discoverLeads({ ...runRequest, ...request });
           if (
             autoUploadCrm
@@ -1939,9 +1955,10 @@ function connectPanel(deps, scoring) {
     showReport(null);
     dialog.showModal();
     startWatchingStorage();
-    const [saved, savedGoal, savedPrefs, savedBot, savedModelPref, savedDedupPref, savedFilterPrefs] = await Promise.allSettled([
+    const [saved, savedGoal, savedKeywords, savedPrefs, savedBot, savedModelPref, savedDedupPref, savedFilterPrefs] = await Promise.allSettled([
       Promise.resolve().then(() => loadReport(storage)),
       Promise.resolve().then(() => loadGoal?.(storage)),
+      Promise.resolve().then(() => loadKeywords?.(storage)),
       Promise.resolve().then(() => loadCrmPrefs?.(storage)),
       refreshCrmTarget(current, { verifyIdentity: true, failClosed: false }).then(() => stillOpen(current) ? bot.loadXhsBotSettings(gatewayStatus, storage) : null),
       Promise.resolve().then(() => loadModelPref?.(storage)),
@@ -1956,7 +1973,6 @@ function connectPanel(deps, scoring) {
       botGateway = gatewayStatus;
       botSettings = savedBot.status === "fulfilled" ? savedBot.value : null;
       const configured = botSettings?.available && botSettings.configured;
-      const source = configured ? botSettings : savedReport;
       const reportGoal = typeof savedReport?.marketingGoal === "string" ? savedReport.marketingGoal : "";
       const restore = (field, value) => {
         if (edited.has(field)) return;
@@ -1968,7 +1984,15 @@ function connectPanel(deps, scoring) {
         else field.value = value;
       };
       restore(p["marketing-goal"], (configured && botSettings.marketingGoal) ? botSettings.marketingGoal : (goal || reportGoal));
-      restore(p.keywords, scoring.parseKeywordList(source?.keywords).join("\n"));
+      const botKeywords = configured ? scoring.parseKeywordList(botSettings.keywords) : [];
+      const panelKeywords = scoring.parseKeywordList(savedKeywords.status === "fulfilled" ? savedKeywords.value : []);
+      const reportKeywords = scoring.parseKeywordList(savedReport?.keywords);
+      restore(p.keywords, (
+        botKeywords.length ? botKeywords
+          : panelKeywords.length ? panelKeywords
+          : configured ? []
+          : reportKeywords
+      ).join("\n"));
       restore(p["use-model"], configured ? botSettings.useModel : true);
       // Local filter prefs win; a fresh browser inherits what was last saved for the Bot.
       const localFilters = savedFilterPrefs.status === "fulfilled" ? normalizeXhsFilterPrefs(savedFilterPrefs.value) : null;
@@ -2017,6 +2041,8 @@ export function bindXiaohongshuLeadPanel({
   reanalyzeReport = request => import("./runtime.js").then(module => module.reanalyzeXhsReport(request)),
   loadGoal = storage => import("./runtime.js").then(module => module.loadMarketingGoal(storage)),
   saveGoal = (goal, storage) => import("./runtime.js").then(module => module.saveMarketingGoal(goal, storage)),
+  loadKeywords = storage => import("./runtime.js").then(module => module.loadXhsKeywords(storage)),
+  saveKeywords = (keywords, storage) => import("./runtime.js").then(module => module.saveXhsKeywords(keywords, storage)),
   prepareRemoteFlow = null,
   reportRemoteEvent = null,
   getCrmGatewayStatus = null,
@@ -2049,7 +2075,7 @@ export function bindXiaohongshuLeadPanel({
       open ??= connectPanel({
         getTargetTab, isAgentBusy, downloadText, onBack, storage: storage ?? globalThis.chrome?.storage,
         getSettings, collectTopics, discoverLeads,
-        loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, pacingProfiles: pacing.XHS_PACING_PROFILES,
+        loadReport, suggestKeywords, reanalyzeReport, loadGoal, saveGoal, loadKeywords, saveKeywords, pacingProfiles: pacing.XHS_PACING_PROFILES,
         prepareRemoteFlow, reportRemoteEvent, getCrmGatewayStatus, uploadToCrm, syncCrmOutcome, confirmContact, saveReport, loadCrmBaseUrl, saveCrmBaseUrl,
         loadCrmPrefs, saveCrmPrefs, bot, ensureCrmPermission, crm,
         loadDedupPref, saveDedupPref, getLedgerStats, clearLedger,

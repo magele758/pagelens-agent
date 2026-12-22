@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { JSDOM } from "jsdom";
 import { bindXiaohongshuLeadPanel, XHS_FILTER_PREFS_KEY } from "../panel.js";
-import { XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { XHS_KEYWORDS_KEY, XHS_LAST_REPORT_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { XHS_CRM_BASE_URL_KEY, XHS_CRM_PREFS_KEY } from "../crm-upload.js";
 import { XHS_MODEL_PREF_KEY } from "../ai-analyzer.js";
 import { recordXhsNotesToLedger, XHS_DEDUP_PREF_KEY } from "../note-ledger.js";
@@ -2697,4 +2697,30 @@ test("marketing goal auto-persists on blur, syncs on Bot save, and survives empt
   byId("close").click();
   await open();
   assert.equal(byId("marketing-goal").value, "出海 SaaS 采购决策人");
+});
+
+test("sidepanel keywords auto-persist on blur, restore on reopen, and sync when Bot settings are saved", async t => {
+  const { byId, change } = mount(t);
+  const storage = memoryStorage();
+  const open = bindXiaohongshuLeadPanel({
+    storage,
+    loadReport: async () => null,
+    getCrmGatewayStatus: async () => botGateway,
+  });
+  await open();
+  const keywordsField = byId("keywords");
+  keywordsField.value = "  跨境电商，POD  ";
+  keywordsField.dispatchEvent(new keywordsField.ownerDocument.defaultView.Event("blur"));
+  await t.waitFor(() => assert.deepEqual(storage.data[XHS_KEYWORDS_KEY], ["跨境电商", "POD"]));
+
+  byId("close").click();
+  await open();
+  assert.equal(byId("keywords").value, "跨境电商\nPOD");
+
+  change("keywords", "独立站收款", "input");
+  byId("save-bot-settings").click();
+  await t.waitFor(() => assert.match(byId("bot-settings-status").textContent, /已保存/u));
+  assert.deepEqual(storage.data[XHS_KEYWORDS_KEY], ["独立站收款"]);
+  const botKey = Object.keys(storage.data).find(k => k.startsWith("pagelens.xhs.bot."));
+  assert.deepEqual(storage.data[botKey].keywords, ["独立站收款"]);
 });

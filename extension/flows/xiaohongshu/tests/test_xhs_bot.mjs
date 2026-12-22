@@ -12,7 +12,7 @@ import {
 import { loadXhsBotSettings, saveXhsBotSettings } from "../bot-settings.js";
 import { MAX_CRM_IMPORT_BATCH } from "../crm-upload.js";
 import { deriveDefaultMarketingGoal, resolveXhsBotJob, runXhsRemoteTask } from "../remote-task.js";
-import { loadLastXhsReport, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
+import { loadLastXhsReport, loadXhsKeywords, saveXhsKeywords, XHS_KEYWORDS_KEY, XHS_MARKETING_GOAL_KEY } from "../runtime.js";
 import { buildSearchUrl, openXhsWorkflowTab } from "../routes.js";
 
 const status = {
@@ -2753,6 +2753,80 @@ test("Bot automatically inherits panel-saved marketingGoal when per-device bot-s
   const overridden = await resolveXhsBotJob({}, opts(storage));
   assert.equal(overridden.marketingGoal, "Bot专属获客目标");
   assert.deepEqual(overridden.keywords, ["海外仓"]);
+});
+
+test("Bot falls back to panel-saved keywords when Bot omits keywords and settings were never saved", async () => {
+  const storage = new Map();
+  assert.deepEqual(await saveXhsKeywords("  跨境电商，POD  ", storage), ["跨境电商", "POD"]);
+  assert.deepEqual(await loadXhsKeywords(storage), ["跨境电商", "POD"]);
+  assert.deepEqual(storage.get(XHS_KEYWORDS_KEY), ["跨境电商", "POD"]);
+
+  const plan = await resolveXhsBotJob({ marketingGoal: "寻找跨境收款买家" }, opts(storage));
+  assert.deepEqual(plan.keywords, ["跨境电商", "POD"]);
+  assert.equal(plan.keywordSource, "saved");
+
+  const withGoalOnly = await resolveXhsBotJob({}, {
+    ...opts(new Map([[XHS_MARKETING_GOAL_KEY, "寻找需要海外仓的卖家"], [XHS_KEYWORDS_KEY, ["海外仓怎么选"]]])),
+  });
+  assert.deepEqual(withGoalOnly.keywords, ["海外仓怎么选"]);
+  assert.equal(withGoalOnly.keywordSource, "saved");
+});
+
+test("differentGoal does not reuse saved Bot keywords or panel-saved keywords", async () => {
+  const storage = new Map([[XHS_KEYWORDS_KEY, ["面板词"]]]);
+  await saveXhsBotSettings(status, { marketingGoal: "寻找海外仓买家", keywords: ["海外仓"] }, storage);
+  await assert.rejects(resolveXhsBotJob({ marketingGoal: "新产品" }, {
+    ...opts(storage), fetchImpl: async () => Response.json({ choices: [] }),
+  }), { code: "xhs_target_required" });
+
+  const suggested = [];
+  const plan = await resolveXhsBotJob({ marketingGoal: "新产品" }, {
+    ...opts(storage),
+    fetchImpl: async (_url, init) => {
+      suggested.push(JSON.parse(init.body));
+      return Response.json({ choices: [{ message: { content: JSON.stringify({ keywords: [{ keyword: "新搜索词" }] }) } }] });
+    },
+  });
+  assert.deepEqual(plan.keywords, ["新搜索词"]);
+  assert.equal(plan.keywordSource, "suggested");
+  assert.equal(suggested.length, 1);
+});
+
+test("minLikes/minComments aliases, numeric strings, and zero are applied to criteria and appliedParams", async () => {
+  const cases = [
+    { params: { minLikes: 5, minComments: 1 }, minLikes: 5, minComments: 1 },
+    { params: { minLikes: 0, minComments: 0 }, minLikes: 0, minComments: 0 },
+    { params: { minLikes: "5", minComments: "1" }, minLikes: 5, minComments: 1 },
+    { params: { min_likes: 5, min_comments: 1 }, minLikes: 5, minComments: 1 },
+    { params: { minLike: 5, minComment: 1 }, minLikes: 5, minComments: 1 },
+    { params: { min_like: "5", min_comment: "1" }, minLikes: 5, minComments: 1 },
+    { params: { criteria: { minLike: 5, min_comment: 0 } }, minLikes: 5, minComments: 0 },
+  ];
+  for (const item of cases) {
+    const seen = [];
+    const receipt = await runXhsRemoteTask({
+      keywords: ["POD"], useModel: false, maxNotes: 1, maxScrollRounds: 0, ...item.params,
+    }, {
+      flowReleaseStatus: status,
+      storage: new Map(),
+      permissions: { contains: async () => true },
+      tabs: {
+        async create(options) { return { ...options, id: 41, status: "complete", url: options.url }; },
+        async get(id) { return { id, status: "complete", url: "https://www.xiaohongshu.com/explore" }; },
+        async update(id, options) { return { id, ...options }; },
+        async remove() {},
+      },
+      async discoverLeads(req) {
+        seen.push(req);
+        return { ok: true, collectedAt: "2026-12-22T00:00:00.000Z", summary: {} };
+      },
+    });
+    assert.equal(seen.length, 1, JSON.stringify(item.params));
+    assert.equal(seen[0].criteria.minLikes, item.minLikes, JSON.stringify(item.params));
+    assert.equal(seen[0].criteria.minComments, item.minComments, JSON.stringify(item.params));
+    assert.equal(receipt.appliedParams.minLikes, item.minLikes, JSON.stringify(item.params));
+    assert.equal(receipt.appliedParams.minComments, item.minComments, JSON.stringify(item.params));
+  }
 });
 
 test("explicit local opt-out, request opt-out, mid-run opt-out, mid-run tier narrowing, and identity mismatch block CRM upload", async t => {

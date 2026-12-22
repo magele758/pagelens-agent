@@ -74,6 +74,7 @@ export {
 };
 
 export const XHS_LAST_REPORT_KEY = "pagelens.xhs.lastReport.v1";
+export const XHS_KEYWORDS_KEY = "pagelens.xhs.keywords.v1";
 
 const READY_POLL_MS = 500;
 const READY_MAX_POLLS = 12;
@@ -127,6 +128,54 @@ export async function saveLastXhsReport(report, storage) {
   if (chromeArea) await store.set({ [XHS_LAST_REPORT_KEY]: report });
   else await store.set(XHS_LAST_REPORT_KEY, report);
   return report;
+}
+
+function storedKeywords(value) {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (trimmed.startsWith("[")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (Array.isArray(parsed) || typeof parsed === "string") return parseKeywordList(parsed);
+      } catch { /* keep the raw keyword string */ }
+    }
+    return parseKeywordList(value);
+  }
+  if (Array.isArray(value)) {
+    return parseKeywordList(value.filter(word => typeof word === "string" || typeof word === "number").map(String));
+  }
+  return [];
+}
+
+export async function loadXhsKeywords(storage) {
+  const store = storageStore(storage);
+  if (!store) return [];
+  try {
+    let value = unwrapStored(await store.get(XHS_KEYWORDS_KEY), XHS_KEYWORDS_KEY);
+    if (typeof value === "string") {
+      try {
+        const parsed = JSON.parse(value);
+        if (Array.isArray(parsed) || typeof parsed === "string") value = parsed;
+      } catch { /* keep the raw keyword string */ }
+    }
+    return storedKeywords(value);
+  } catch {
+    return [];
+  }
+}
+
+export async function saveXhsKeywords(value, storage) {
+  const keywords = storedKeywords(value);
+  const store = storageStore(storage);
+  if (!store || typeof store.set !== "function") return [];
+  try {
+    const chromeArea = (typeof store.remove === "function" && typeof store.clear === "function") || store.set.length < 2;
+    if (chromeArea) await store.set({ [XHS_KEYWORDS_KEY]: keywords });
+    else await store.set(XHS_KEYWORDS_KEY, keywords);
+    return keywords;
+  } catch {
+    return [];
+  }
 }
 
 /* ---------- 运行上下文 / 串行 / 熔断 ---------- */

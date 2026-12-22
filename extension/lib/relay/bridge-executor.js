@@ -23,6 +23,8 @@ export const BRIDGE_ACT_SCOPES = Object.freeze(["tabs:read", "tabs:manage", "pag
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const COOKIE_KEY_RE = /^(?:(?:set|cgw)[-_ ]?)?cookies?2?$/iu;
+const URL_RE = /\b(?:https?|wss?|ftp):\/\/[^\s"'`<>]+/giu;
+const SENSITIVE_URL_QUERY_KEY_RE = /(?:token|secret|password|passwd|authorization|signature|sig|api[_-]?key)$/iu;
 const utf8 = new TextEncoder();
 
 const READ_TOOL_SET = new Set(BRIDGE_READ_TOOLS);
@@ -104,7 +106,42 @@ function safeUtf16Slice(text, maxLength) {
   return text.slice(0, end);
 }
 
+function decodeQueryKey(rawKey) {
+  try {
+    return decodeURIComponent(rawKey.replace(/\+/gu, " "));
+  } catch {
+    return rawKey;
+  }
+}
+
+function isSensitiveUrlQueryKey(rawKey) {
+  return SENSITIVE_URL_QUERY_KEY_RE.test(decodeQueryKey(rawKey).trim());
+}
+
+function redactUrlQueryTokens(rawUrl) {
+  const queryStart = rawUrl.indexOf("?");
+  if (queryStart < 0) return rawUrl;
+
+  const hashStart = rawUrl.indexOf("#", queryStart + 1);
+  const queryEnd = hashStart < 0 ? rawUrl.length : hashStart;
+  const query = rawUrl.slice(queryStart + 1, queryEnd);
+  if (!query) return rawUrl;
+
+  const parts = query.split("&");
+  const safeParts = parts.filter((part) => !isSensitiveUrlQueryKey(part.split("=", 1)[0]));
+  if (safeParts.length === parts.length) return rawUrl;
+
+  const suffix = hashStart < 0 ? "" : rawUrl.slice(hashStart);
+  return `${rawUrl.slice(0, queryStart)}${safeParts.length ? `?${safeParts.join("&")}` : ""}${suffix}`;
+}
+
+function redactSensitiveUrlTokens(value) {
+  if (typeof value !== "string" || !value.includes("?")) return value;
+  return value.replace(URL_RE, (url) => redactUrlQueryTokens(url));
+}
+
 function stripCookieFields(value, seen = new WeakSet()) {
+  if (typeof value === "string") return redactSensitiveUrlTokens(value);
   if (value == null || typeof value !== "object") return value;
   if (seen.has(value)) throw new TypeError("Circular reference");
   seen.add(value);
