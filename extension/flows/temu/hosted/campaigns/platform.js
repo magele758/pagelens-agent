@@ -394,6 +394,7 @@ async function openForm(ctx) {
 }
 
 export async function collectHostedCampaigns({
+  api = globalThis.chrome,
   platform,
   tabId,
   shopId,
@@ -463,14 +464,14 @@ export async function collectHostedCampaigns({
           step: "读取在售商品分页",
           tabId: tabId ?? inventoryTabId, detail: `已读取 ${pages} 页 · ${skcCount} / ${total} 商品规格`,
           ...(pageSize > 0 && total > 0 && { current: pages, total: Math.max(pages, Math.ceil(total / pageSize)) }),
-        }) });
+        }) }, { api });
       useInventory(inventory, "live");
     } catch (e) {
       signal?.throwIfAborted();
       inventoryIssues = [e.message];
     }
   }
-  if (platform === "temu" && fullInventory && activeInventory && !freshInventory) {
+  if (platform === "temu" && fullInventory && activeInventory && !freshInventory && !api?.privateWindowId) {
     const forNativeWorkbook = workbookReference === true && !readOnlySuggestedPrices && !skuPrefix;
     const cached = await loadTemuCampaignInventory(expectedAccount, { now, signal, forNativeWorkbook }).catch(() => {
       signal?.throwIfAborted();
@@ -486,14 +487,14 @@ export async function collectHostedCampaigns({
   let inventoryTab;
   if (platform === "temu" && fullInventory && !out.coverage.products && parallelRead && Number.isInteger(windowId)) {
     signal?.throwIfAborted();
-    try { inventoryTab = await openTemuInventoryWorker(chrome, { url: "about:blank", windowId,
+    try { inventoryTab = await openTemuInventoryWorker(api, { url: "about:blank", windowId,
       mode: inventoryWorkerMode, count: inventoryTabs,
       visible: inventoryWorkerMode === "tabs" && inventoryTabs === 1 && inventoryPageSize === 500 }); }
     catch { /* The same inventory scan can run sequentially in the main tab. */ }
   }
   if (inventoryTab) {
     try { await Promise.allSettled([loadCatalog(), loadInventory(inventoryTab.id, inventoryWorkerMode)]); }
-    finally { await chrome.tabs.remove(inventoryTab.id).catch(() => {}); }
+    finally { await api.tabs.remove(inventoryTab.id).catch(() => {}); }
     signal?.throwIfAborted();
     if (!out.coverage.catalog) await loadCatalog();
     if (!out.coverage.products && !out.inventory?.pages) await loadInventory(tabId);
@@ -578,7 +579,7 @@ export async function collectHostedCampaigns({
       for (let index = 1; index < Math.min(readable.length, 3); index++) {
         try {
           signal?.throwIfAborted();
-          const helper = await chrome.tabs.create({ url: "about:blank", active: false, windowId });
+          const helper = await api.tabs.create({ url: "about:blank", active: false, windowId });
           helpers.push(helper.id);
         } catch { break; }
       }
@@ -597,7 +598,7 @@ export async function collectHostedCampaigns({
         out.issues.push("已保留本轮核实结果，剩余活动尚未读取。");
       }
     } finally {
-      await Promise.all(helpers.map(id => chrome.tabs.remove(id).catch(() => {})));
+      await Promise.all(helpers.map(id => api.tabs.remove(id).catch(() => {})));
     }
   }
   return out;

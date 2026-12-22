@@ -3,8 +3,8 @@ import { isVerifiedTemuShop, normalizeShopName } from './temu-shop.js';
 
 const sellerCatalog = hostedListUrl('temu');
 
-function isReadyCatalog(tab) {
-  if (!Number.isInteger(tab?.id) || tab.incognito || tab.discarded || tab.pendingUrl || tab.status !== 'complete') return false;
+function isReadyCatalog(tab, api) {
+  if (!Number.isInteger(tab?.id) || Boolean(tab.incognito) !== Number.isInteger(api.privateWindowId) || tab.discarded || tab.pendingUrl || tab.status !== 'complete') return false;
   try {
     const page = new URL(tab.url);
     return !page.username && !page.password && page.origin + page.pathname.replace(/\/$/u, '') === sellerCatalog;
@@ -29,7 +29,7 @@ export async function readCurrentTemuPricingShop(api, { sellerTab, signal, windo
     const original = seller?.tab;
     if (!original) return fail('catalog-unavailable');
     const page = await live(original.id);
-    if (!isReadyCatalog(page) || page.url !== original.url || page.windowId !== original.windowId) return fail('page-changed');
+    if (!isReadyCatalog(page, api) || page.url !== original.url || page.windowId !== original.windowId) return fail('page-changed');
     const read = async documentId => {
       signal?.throwIfAborted();
       const [reply] = await api.scripting.executeScript({
@@ -56,7 +56,7 @@ export async function readCurrentTemuPricingShop(api, { sellerTab, signal, windo
     const current = await live(page.id);
     if (last?.documentId !== first.documentId || last.result?.status !== 'ready' ||
         normalizeShopName(last.result.name) !== shopName || last.result.shopId !== view.shopId ||
-        !isReadyCatalog(current) || current.url !== page.url || current.windowId !== page.windowId) return fail('page-changed');
+        !isReadyCatalog(current, api) || current.url !== page.url || current.windowId !== page.windowId) return fail('page-changed');
     return { shopId: view.shopId, shopName };
   } finally {
     await seller?.release?.().catch(() => {});

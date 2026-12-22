@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { createCrossBorderRelay } from './relay.js';
+import { authorizeTemuWindows, mergeTemuGrant } from './temu-connector.js';
 import { sessionApi } from './browser-session.js';
 import { privateStore, privateTasks, createPrivateRunner, verifyPrivateShop } from './private-temu.js';
 
@@ -71,7 +73,7 @@ test('only approved reads run, in order per endpoint, with independent queues an
   const gate = new Promise(resolve => { release = resolve; });
   let shop = binding;
   const make = () => privateTasks({ binding, verify: async () => {}, probe: async () => shop, signal: options.signal,
-    executor: { capabilities: [{ id: request.flowId, sideEffect: 'read' }],
+    executor: { capabilities: [{ kind: 'cross_border', id: request.flowId, sideEffect: 'read' }],
       async execute(task) { events.push(task.taskId); if (task.taskId === 1) await gate; return { status: 'succeeded' }; } } });
   const first = make(), second = make();
   const a = first.executeDispatchedTask({ ...request, taskId: 1 }, options);
@@ -101,7 +103,7 @@ test('independent storage, close or account change stops routing, never closes u
   const deps = { api, primary: { getStatus: async () => status }, worker: { privateAccount: async () => ({}) },
     probe: async () => ({ shopId: '72', shopName: 'Store B' }),
     makeClient: ({ flowTasks }) => {
-      assert.deepEqual(flowTasks.listCapabilities().map(c => c.id).sort(), ['temu_collect', 'temu_orders', 'temu_shop_probe']);
+      assert.deepEqual(flowTasks.listCapabilities(), createCrossBorderRelay({}).capabilities.filter(c => c.id.startsWith('temu_')));
       return { connect: async () => {}, disconnect: async () => { disconnected++; }, getStatus: async () => status };
     } };
   const runner = createPrivateRunner(deps);
@@ -228,4 +230,78 @@ test('existing session uses authenticated relay without opening the credential d
   assert.deepEqual((await api.storage.session.get('pl.temu.private.window'))['pl.temu.private.window'].shopIds, ['72', '73']);
   await runner.stop();
   assert.ok(await api.tabs.get(2));
+});
+
+test('Temu operations use the private API, enforce local approval and recheck shop after approval', async () => {
+  const api = sessionApi(browser(), 2);
+  let approval = false, shop = binding;
+  const runs = [];
+  const executor = createCrossBorderRelay({ api, confirm: () => ({ approved: approval }),
+    temu(task, context, deps) {
+      assert.equal(deps.api.privateWindowId, 2);
+      runs.push(task);
+      return { status: 'completed' };
+    } });
+  const tasks = privateTasks({ api, binding, executor, verify: async () => {}, probe: async () => shop, signal: options.signal });
+  const send = (flowId, params = {}) => tasks.executeDispatchedTask({ ...request, flowId, params }, options);
+  assert.equal((await send('temu_shop_probe', { identityOnly: true })).result.data.shopName, binding.shopName);
+  assert.equal((await send('temu_inventory')).status, 'succeeded');
+  assert.equal(runs[0].params.inventoryWorkerMode, 'tabs');
+  assert.equal((await send('temu_list', { approved: true })).errorCode, 'approval_required');
+  assert.equal((await send('tiktok_products')).status, 'failed');
+  approval = true;
+  for (const cap of tasks.listCapabilities().filter(c => c.sideEffect === 'write')) {
+    assert.equal((await send(cap.id)).status, 'succeeded', cap.id);
+    assert.equal(runs.at(-1).approved, true);
+  }
+  const count = runs.length;
+  assert.equal((await send('temu_list', { pricingShop: { mallId: '88' } })).status, 'failed');
+  const changed = privateTasks({ binding, api, signal: options.signal, verify: async () => {}, probe: async () => shop,
+    executor: createCrossBorderRelay({ api, confirm: () => { shop = { ...binding, shopId: '88' }; return { approved: true }; },
+      temu: () => { runs.push(null); } }) });
+  assert.equal((await changed.executeDispatchedTask({ ...request, flowId: 'temu_list' }, options)).status, 'failed');
+  assert.equal(runs.length, count);
+});
+
+test('waiting for gateway and extension reload preserve the pinned shop, disconnect removes opt-in', async () => {
+  const api = browser();
+  const status = { scope, baseUrl: binding.baseUrl, enabled: true, authenticated: true, deviceId: 'main', relayId: 'relay' };
+  const deps = { api, primary: { getStatus: async () => status }, probe: async (_, account, signal, login) => {
+    assert.equal(login, false); return binding;
+  }, makeClient: () => ({ connect: async () => {}, kick: async () => {}, disconnect: async () => {}, getStatus: async () => status }) };
+  const runner = createPrivateRunner(deps);
+  await runner.connect(null);
+  status.scope = null;
+  await runner.wake();
+  assert.equal((await runner.status()).enabled, true);
+  status.scope = scope;
+  await runner.wake();
+  assert.equal((await runner.status()).online, true);
+  api.storage.session = area();
+  const next = createPrivateRunner(deps);
+  await next.wake();
+  assert.equal((await next.status()).online, true);
+  await next.stop();
+  await next.wake();
+  assert.equal((await next.status()).enabled, false);
+});
+
+test('one local grant binds only both local devices and Temu capabilities with revision checks', async () => {
+  const primary = { getStatus: async () => ({ enabled: true, authenticated: true, scope, baseUrl: binding.baseUrl,
+    relayId: 'relay', deviceId: 'main' }) };
+  const privateRunner = { status: async () => ({ online: true, deviceId: 'second' }) };
+  let saved = null;
+  const capabilities = createCrossBorderRelay({}).capabilities;
+  await authorizeTemuWindows(primary, privateRunner, capabilities, async (url, init) => {
+    if (url.endsWith('/identity')) return Response.json(scope);
+    if (url.endsWith('/bots')) return Response.json({ bots: [{ name: '跨境助手', botId: 'installed-123' }] });
+    if (init.method === 'PUT') saved = JSON.parse(init.body);
+    return Response.json({ revision: 4, binding: saved?.binding || null });
+  });
+  assert.equal(saved.expectedRevision, 4);
+  const rule = saved.binding.relays[0];
+  assert.deepEqual(rule.browserIds, ['main', 'second']);
+  assert.deepEqual(rule.cronAllowedCapabilityIds, []);
+  assert.deepEqual(rule.capabilities.map(c => c.id), capabilities.filter(c => c.id.startsWith('temu_')).map(c => c.id));
+  assert.throws(() => mergeTemuGrant(saved.binding, 'relay', ['main', 'third'], capabilities), /其他设备/);
 });

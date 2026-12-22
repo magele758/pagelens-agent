@@ -170,7 +170,7 @@ export async function executeTemuVerifyCreatedProduct(params, context = {}, {
   try {
     signal?.throwIfAborted();
     const candidates = (await api.tabs.query({ url: 'https://agentseller.temu.com/goods/list*' })).filter(tab =>
-      !tab.incognito && !tab.discarded && !tab.pendingUrl && Number.isInteger(tab.id) &&
+      Boolean(tab.incognito) === Number.isInteger(api.privateWindowId) && !tab.discarded && !tab.pendingUrl && Number.isInteger(tab.id) &&
       Number.isInteger(tab.windowId) && isCreatedTemuProductUrl(tab.url, scope.productId));
     if (candidates.length !== 1) return miss('tab-scope', '未找到当前 Chrome 中已打开的唯一 Temu 商品结果页。');
     const [tab] = candidates;
