@@ -48,7 +48,17 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
           el('[role=tab]').onclick = e => e.target.setAttribute('aria-selected', 'true');
           for (const btn of doc.querySelectorAll('.recommend')) btn.onclick = () => vendorClicks++;
           el('#get').onclick = () => el('[role=dialog]').removeAttribute('style');
-          el('#app').onclick = () => { assert.equal(el('#search').value, '探果'); };
+          el('#app').onclick = () => {
+            assert.equal(el('#search').value, '探果');
+            if (!area) {
+              // Product management replaces the searchable modal with an alert.
+              const old = el('[role=dialog]');
+              const form = doc.createElement('div');
+              form.className = 'MDL_outerWrapper_5-120-1 MDL_alert_5-120-1';
+              old.replaceWith(form);
+              win.setTimeout(() => form.append(...old.childNodes), 50);
+            }
+          };
           el('#all').onchange = () => {
             const label = el('#all').closest('label');
             const fresh = label.cloneNode(true);
@@ -58,7 +68,12 @@ for (const [region, area] of Object.entries({ product: '', global: '全球', us:
           el('#confirm').onclick = () => {
             assert.ok(el('#agree').checked && el('#all').checked);
             submitted++;
-            el('[role=dialog]').innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
+            const result = el('#confirm').parentElement;
+            if (area) result.innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
+            else {
+              result.innerHTML = '<div>获取成功</div><div id="issued"></div><div>请将上面一串代码配置到探果系统，详情咨询各自对接系统服务商。</div>';
+              el('#issued').append('已生成access_token: ', secret);
+            }
           };
           return page;
         },
@@ -219,7 +234,7 @@ test('regional login landing on the grant list is rechecked and OAuth is never s
   assert.equal(focused, true);
 });
 
-for (const scenario of ['product', 'us', 'changed selection', 'new grant', 'wrong shop', 'no response']) {
+for (const scenario of ['product', 'us', 'changed selection', 'new grant', 'wrong shop', 'no response', 'wrong provider']) {
   test('live cascader and one-shot confirmation: ' + scenario, async () => {
     const product = scenario === 'product';
     const kind = product ? '商品' : '订单';
@@ -263,13 +278,17 @@ for (const scenario of ['product', 'us', 'changed selection', 'new grant', 'wron
     doc.querySelector('#agree').onchange = () => { button.disabled = menu.isConnected; };
     button.onclick = () => {
       clicks++;
-      if (scenario !== 'no response') doc.querySelector('.MDL_modal_5').innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
+      if (scenario === 'wrong provider') {
+        doc.querySelector('.MDL_modal_5').innerHTML =
+          '<div>获取成功</div><div>已生成access_token: ' + secret + '</div><div>请将上面一串代码配置到其他系统</div>';
+      } else if (scenario !== 'no response') doc.querySelector('.MDL_modal_5').innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
     };
     try {
       const result = await win.eval('(' + grantPageStep.toString() + ')')('submit', url, '51', kind, area);
       const success = scenario === 'us' || product;
-      assert.equal(result, success ? secret : scenario === 'new grant' ? 'existing' : scenario === 'no response' ? null : 'form');
-      assert.equal(clicks, success || scenario === 'no response' ? 1 : 0);
+      const noReceipt = scenario === 'no response' || scenario === 'wrong provider';
+      assert.equal(result, success ? secret : scenario === 'new grant' ? 'existing' : noReceipt ? null : 'form');
+      assert.equal(clicks, success || noReceipt ? 1 : 0);
       assert.equal(doc.querySelector('body > label input').checked, false);
     } finally { win.close(); }
   });
