@@ -12,6 +12,39 @@ const scopeText = (value, limit) => typeof value === 'string' && value.length <=
   Boolean(value.trim()) && !/[\u0000-\u001f\u007f]/u.test(value);
 const positiveCny = value => Number.isFinite(value) && value > 0 && /^\d+(?:\.\d{1,2})?$/u.test(String(value));
 
+// Only the confirmed quick-pricing endpoint issues these site-specific rules.
+// Never borrow a browser's cached quote or apply one style's floor to other styles.
+function workbookLookup(params) {
+  const { styleFloors, site, shopId, shopName, revision, executionMode, decrement } = params;
+  if (!scopeText(shopId, 120) || !scopeText(shopName, 120) || !scopeText(site, 64) ||
+      !scopeText(revision, 160) || !positiveCny(decrement) || !['demo', 'configured'].includes(executionMode) ||
+      !Array.isArray(styleFloors) || !styleFloors.length || styleFloors.length > 2000 ||
+      ['strategyFloor', 'demoFloor', 'pricingSheet', 'minimumCny', 'spuIds'].some(k => params[k] !== undefined)) return;
+  const normalize = s => String(s || '').normalize('NFKC').toUpperCase().trim();
+  const rules = new Map();
+  for (const rule of styleFloors) {
+    const key = normalize(rule?.style);
+    if (!scopeText(rule?.style, 120) || !key || rules.has(key) || !(rule.floor === null || positiveCny(rule.floor))) return;
+    rules.set(key, rule);
+  }
+  return row => {
+    if (row.currency !== 'CNY' || countryName(row.country) !== countryName(site)) return null;
+    const codes = [row.skcCode, ...(row.skuCodes || [])].map(normalize).filter(Boolean);
+    const matches = new Set();
+    for (const code of codes) {
+      // Match A2 or UK-A2-123, never A20, product titles or fuzzy substrings.
+      const candidates = [code];
+      const prefix = code.match(/^([A-Z]{2})[-_]/u);
+      if (prefix && countryName(prefix[1]) === countryName(site)) candidates.push(code.slice(3));
+      for (const [key, rule] of rules) {
+        if (candidates.some(v => v === key || v.startsWith(key + '-') || v.startsWith(key + '_'))) matches.add(rule);
+      }
+    }
+    const [match] = matches;
+    return matches.size === 1 && match.floor ? { ...match, country: site, currency: 'CNY' } : null;
+  };
+}
+
 export async function executePricingPreview(params, context = {}, {
   api = globalThis.chrome,
   session = hostedSession,
@@ -20,12 +53,14 @@ export async function executePricingPreview(params, context = {}, {
 } = {}) {
   const { platform, shopName, site, decrement, pricingSource, pricingSheet, executionMode, demoFloor, strategyFloor, minimumCny,
     pricingShop, spuIds } = params || {};
+  const styles = pricingSource === 'workbook_styles';
+  const lookup = styles && workbookLookup(params);
   const published = pricingSource === 'shop_pricing';
   const batch = published ? publishedWorkbookPricing(params) : undefined;
   if (platform !== 'temu' || (shopName !== undefined && !scopeText(shopName, 120)) ||
       (site !== undefined && !scopeText(site, 64)) ||
       (decrement !== undefined && !positiveCny(decrement)) ||
-      (pricingSource !== undefined && pricingSource !== 'online' && !published) ||
+      (pricingSource !== undefined && pricingSource !== 'online' && !published && !lookup) ||
       (published && (!batch || !positiveWorkbookCny(decrement) || executionMode !== 'demo' || demoFloor !== undefined ||
         strategyFloor !== undefined || batch.quotes.some(quote => !scopeText(quote.style, 120)))) ||
       (!published && (minimumCny !== undefined || spuIds !== undefined)) ||
@@ -43,11 +78,12 @@ export async function executePricingPreview(params, context = {}, {
     return review('浏览器助手尚未获得 Temu 店铺访问权限。');
   const book = pricingSource === 'online' ? onlinePricingBook(pricingSheet) : undefined;
   if (pricingSource === 'online' && !book) return review('未读取到可用的腾讯核价表同步记录。');
-  const state = published ? undefined : await loadPricing(book ? { book } : undefined);
-  if (!published && !state?.book?.quotes?.length && demoFloor === undefined && strategyFloor === undefined)
+  const state = published || styles ? undefined : await loadPricing(book ? { book } : undefined);
+  if (!published && !styles && !state?.book?.quotes?.length && demoFloor === undefined && strategyFloor === undefined)
     return review('未读取到核价表。请先在 Bot 同步腾讯核价表，或在浏览器助手导入 Excel。');
+  if (styles) Object.assign(data, { pricingSource, revision: params.revision });
   if (state?.book?.quotes?.length) data.pricingSource = book ? 'online' : 'local';
-  data.executionMode = executionMode === 'configured' && (state?.options?.executionMode === 'live' || strategyFloor !== undefined) ? 'live' : 'demo';
+  data.executionMode = executionMode === 'configured' && (styles || state?.options?.executionMode === 'live' || strategyFloor !== undefined) ? 'live' : 'demo';
   data.decrement = decrement ?? state?.options?.decrement ?? 1;
   if (demoFloor !== undefined) data.demoFloor = demoFloor;
   if (strategyFloor !== undefined) data.strategyFloor = strategyFloor;
@@ -63,6 +99,7 @@ export async function executePricingPreview(params, context = {}, {
     data.shopName = account;
     const byProduct = published ? new Map(batch.quotes.map(quote => [quote.identity, { ...quote, country: batch.market }])) : undefined;
     const getQuote = product => {
+      if (styles) return lookup(product);
       if (published) return product.currency === 'CNY' && temuCampaignMarket(product.country) === batch.market
         ? byProduct.get(product.productId) ?? null : null;
       const fallbackFloor = demoFloor ?? strategyFloor;

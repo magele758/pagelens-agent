@@ -229,3 +229,32 @@ test('listing uses the verified browser site and shop only when explicitly reque
   assert.deepEqual(calls, [['英国站'], ['美国站']]);
   await assert.rejects(run({ ...params, useCurrentShop: false }), /准确的店铺名称/);
 });
+
+test('quick pricing uses only confirmed shop and site rules with exact seller styles', async () => {
+  const input = { platform: 'temu', shopId: '123', shopName: 'My Shop', site: '英国', decrement: 1,
+    executionMode: 'configured', pricingSource: 'workbook_styles', revision: 'r1',
+    styleFloors: [{ style: 'A2', floor: 152.94 }, { style: 'CCLY', floor: 125 }, { style: 'VOID', floor: null }] };
+  const row = { currency: 'CNY', country: 'GB', skcCode: 'UK-A2-123' };
+  const deps = {
+    api: { permissions: { contains: async () => true } },
+    session: async () => ({ name: 'My Shop', tab: { windowId: 4 }, release: async () => {} }),
+    loadPricing: () => assert.fail('must not load cached quotes'),
+    prepare: async ({ getQuote, approvedSubmission, executionMode }) => {
+      assert.equal(approvedSubmission, executionMode === 'live');
+      assert.equal(getQuote(row).floor, 152.94);
+      assert.equal(getQuote({ ...row, skcCode: '', skuCodes: ['CCLY-123'] }).floor, 125);
+      for (const patch of [{ skcCode: 'A20' }, { skcCode: 'DE-A2-123' }, { country: 'DE' }, { currency: 'USD' },
+        { skuCodes: ['CCLY-123'] }, { skcCode: 'VOID' }, { skcCode: '', productName: 'A2' }])
+        assert.equal(getQuote({ ...row, ...patch }), null);
+      return { status: 'empty', total: 0, filled: 0, skipped: 0 };
+    },
+  };
+  for (const executionMode of ['configured', 'demo']) {
+    const res = await executePricingPreview({ ...input, executionMode }, { signal }, deps);
+    assert.equal(res.data.executionMode, executionMode === 'configured' ? 'live' : 'demo');
+    assert.equal(res.data.revision, 'r1');
+  }
+  for (const patch of [{ revision: '' }, { strategyFloor: 1 }, { styleFloors: [] },
+    { styleFloors: [...input.styleFloors, { style: 'a2', floor: 2 }] }])
+    await assert.rejects(executePricingPreview({ ...input, ...patch }, { signal }, deps), /参数不正确/);
+});
