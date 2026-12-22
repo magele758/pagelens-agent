@@ -1177,3 +1177,28 @@ test('the workbench can delete an account during login but cannot start a second
   await worker.managePlatformAccounts({ action: 'delete', ...fields }, actualSource);
   assert.deepEqual(calls, [{ action: 'delete', payload: fields }]);
 });
+
+test('inventory hands off only the verified shop on the current lease and accepts a legacy host', async () => {
+  for (const legacy of [false, true]) {
+    const requests = [];
+    const { worker } = fixture({
+      async fetcher(url, options) {
+        if (url.endsWith('/next')) return json({ task: { ...job, action: 'temu_inventory', catalogMode: 'parallel' } });
+        if (url.endsWith('/inventory-snapshot')) {
+          requests.push(JSON.parse(options.body));
+          return legacy ? new Response('', { status: 400 }) : json({ source: 'background' });
+        }
+        assert.ok(url.endsWith('/complete'));
+        requests.push(JSON.parse(options.body).result.status);
+        return json({});
+      },
+      async execute(_task, { startCatalog, signal }) {
+        const response = await startCatalog({ shopName: 'Cup', shopId: '11' }, { signal });
+        assert.deepEqual(response, legacy ? null : { source: 'background' });
+        return { status: 'completed' };
+      },
+    });
+    await worker.tick();
+    assert.deepEqual(requests, [{ shopName: 'Cup', shopId: '11', phase: 'background', id: job.id, lease: job.lease }, 'completed']);
+  }
+});

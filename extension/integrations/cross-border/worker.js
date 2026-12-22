@@ -258,6 +258,18 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
         }),
         ...(['temu_inventory', 'temu_listing_review'].includes(task.action) && {
           ...(task.action === 'temu_inventory' && {
+            ...(task.catalogMode === 'parallel' && {
+              async startCatalog(fields, { signal }) {
+                try {
+                  return await post(config, 'inventory-snapshot', { ...fields, phase: 'background', ...leaseBody }, { signal });
+                } catch (error) {
+                  // A rolling deployment may route this request to an older schema.
+                  if (error?.status === 400) return null;
+                  throw error;
+                }
+              },
+            }),
+            ...(task.catalogMode === 'supplement' && { supplementShopId: task.catalogShopId }),
             readCatalogPage: (fields, { signal }) =>
               post(config, 'inventory-snapshot', { ...fields, phase: 'catalog', ...leaseBody }, { signal, timeout: 95000 }),
           }),

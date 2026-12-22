@@ -1,3 +1,4 @@
+import { readTemuAccountShops } from './temu-account-shops.js';
 import { readCatalog, mergeBrowserCatalog } from './temu-catalog.js';
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
 import { openTemuTaskSession } from './temu-task-session.js';
@@ -23,7 +24,7 @@ function inventoryIssue(message) {
 
 export async function executeTemuInventory(params, context = {}, {
   api = globalThis.chrome, session = hostedSession, scan = readTemuInventory, loadInventory = loadTemuInventory,
-  membership, saveInventory = saveTemuInventory, recordServerSnapshot = recordTemuInventoryServerSnapshot, now = Date.now,
+  membership = readTemuAccountShops, enrich = enrichTemuShopOperations, saveInventory = saveTemuInventory, recordServerSnapshot = recordTemuInventoryServerSnapshot, now = Date.now,
 } = {}) {
   const { signal: callerSignal, reportProgress, uploadInventory, uploadOpsData, workerBase } = context;
   const { platform, shopName, inventoryScope = 'active', inventoryTabs = 1, inventoryPageSize = 200,
@@ -113,6 +114,32 @@ export async function executeTemuInventory(params, context = {}, {
           (stats.recycled ? " 重建" : "") + (stats.fallback ? " 补扫" : "") + (stats.gapPass ? " 查漏" : "") : ""),
       tabId, current: completedPages, total: Math.max(completedPages, expectedPages), verifiedSkcCount: verifiedSkcs.size });
   }
+  async function readOperations() {
+    if (!fullCloudScan || !uploadOpsData || context.supplementShopId) return null;
+    const orderRegion = context.resolveInventoryRegion
+      ? await Promise.resolve().then(() => context.resolveInventoryRegion(account)).catch(() => null) ?? null
+      : undefined;
+    let opsSummary = orderRegion === null ? { error: '未核实账号经营区域，未同步经营数据' } : await enrich({
+      orderRegion,
+      recoverAuthorizedTemuLogin: context.recoverAuthorizedTemuLogin,
+      ...(singleTab && { inventoryTab: workerTab }),
+      api,
+      windowId: seller?.tab?.windowId,
+      shopName: account,
+      sellerUrl: seller?.tab?.url,
+      cacheMode,
+      signal,
+      reportProgress: progress => {
+        signal.throwIfAborted();
+        restartIdleTimer();
+        return reportProgress?.(progress);
+      },
+      uploadOpsData,
+    }).catch(() => null);
+    signal.throwIfAborted();
+    if (!opsSummary) opsSummary = { error: '未能读取店铺经营数据' };
+    return opsSummary;
+  }
   restartIdleTimer();
   try {
     await reportProgress?.({ step: '核对 Temu 店铺' });
@@ -125,6 +152,23 @@ export async function executeTemuInventory(params, context = {}, {
       return { status: 'needs_review', message: '当前 Temu 店铺与任务指定店铺不同。', data: base };
     workerTab = singleTab ? seller.tab : await openTemuInventoryWorker(api, { url: 'about:blank', windowId: seller.tab.windowId,
       mode: inventoryWorkerMode, count: inventoryTabs });
+    // Only negotiate with a worker host that advertised the split on this lease.
+    // The cloud owns pagination; this tab can navigate away immediately.
+    if (fullCloudScan && singleTab && shopName && (context.supplementShopId || (context.startCatalog && uploadOpsData))) {
+      const shopId = (await membership(api, seller, signal))?.shopId;
+      signal.throwIfAborted();
+      if (context.supplementShopId && context.supplementShopId !== shopId)
+        return { status: 'needs_review', message: '店铺已变化，未继续补采。', data: base };
+      if (!context.supplementShopId && typeof shopId === 'string' && /^[1-9]\d{0,18}$/u.test(shopId)) {
+        const response = await context.startCatalog({ shopName: account, shopId }, { signal });
+        if (response?.source === 'background') {
+          const opsSummary = await readOperations();
+          signal.throwIfAborted();
+          return { status: 'completed', message: '经营采集已结束，商品由后台单独核对。',
+            data: { ...base, shopName: account, catalogBackground: true, opsSummary } };
+        }
+      }
+    }
     let reuseCurrent = singleTab;
     let catalogRead;
     if (fullCloudScan && context.readCatalogPage && singleTab) {
@@ -254,32 +298,8 @@ export async function executeTemuInventory(params, context = {}, {
         { pages, total, pageSize, productCount, skcCount, skuCount });
     }
     signal.throwIfAborted();
-    let opsSummary = null;
-    if (fullCloudScan && uploadOpsData && !inventoryMaxPages) {
-      const orderRegion = context.resolveInventoryRegion
-        ? await Promise.resolve().then(() => context.resolveInventoryRegion(account)).catch(() => null) ?? null
-        : undefined;
-      opsSummary = orderRegion === null ? { error: '未核实账号经营区域，未同步经营数据' } : await enrichTemuShopOperations({
-        orderRegion,
-        recoverAuthorizedTemuLogin: context.recoverAuthorizedTemuLogin,
-        ...(singleTab && { inventoryTab: workerTab }),
-        api,
-        windowId: seller?.tab?.windowId,
-        shopName: account,
-        sellerUrl: seller?.tab?.url,
-        cacheMode,
-        signal,
-        reportProgress: progress => {
-          signal.throwIfAborted();
-          restartIdleTimer();
-          return reportProgress?.(progress);
-        },
-        uploadOpsData,
-      }).catch(() => null);
-      signal.throwIfAborted();
-      if (!opsSummary) opsSummary = { error: '未能读取店铺经营数据' };
-      if (opsSummary.error) resultIssues.unshift(inventoryIssue(opsSummary.error) || '未能核实本轮经营数据');
-    }
+    const opsSummary = await readOperations();
+    if (opsSummary?.error) resultIssues.unshift(inventoryIssue(opsSummary.error) || '未能核实本轮经营数据');
     if (catalogRead && complete) {
       const missingPrices = new Set(result.products.filter(r => !(r.price > 0) || !r.currency).map(r => r.skuId));
       const missingCodes = new Set(result.products.filter(r => !r.sourceSku).map(r => r.skuId));

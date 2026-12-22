@@ -353,3 +353,37 @@ test('catalogue probes one page then reads at most four pages, preserving order 
   assert.equal(result.products[250].skcId, '600');
   assert.equal(result.needScan, false);
 });
+
+test('cloud pagination releases the browser after operations without waiting for the catalog', async () => {
+  const { deps, options } = fixture([]);
+  const events = [];
+  deps.membership = async () => ({ shopId: '11' });
+  deps.enrich = async ({ inventoryTab }) => {
+    assert.equal(inventoryTab.id, 21);
+    events.push('operations');
+    return { orderCount: 4 };
+  };
+  deps.api.tabs.remove = async () => events.push('released');
+  const result = await executeTemuInventory(params, {
+    uploadInventory() { assert.fail(); }, uploadOpsData() {},
+    async startCatalog(input) {
+      assert.deepEqual(input, { shopName: account, shopId: '11' });
+      events.push('accepted');
+      return { source: 'background' };
+    },
+    readCatalogPage() { assert.fail(); },
+  }, deps);
+  assert.deepEqual(events, ['accepted', 'operations', 'released']);
+  assert.equal(result.data.catalogBackground, true);
+  assert.equal(result.data.opsSummary.orderCount, 4);
+  assert.equal(options.length, 0);
+});
+
+test('a browser supplement cannot follow an account switch or rerun operations', async () => {
+  const { deps, options } = fixture([]);
+  deps.membership = async () => ({ shopId: '12' });
+  deps.enrich = async () => assert.fail();
+  const result = await executeTemuInventory(params, { supplementShopId: '11', uploadInventory() {}, uploadOpsData() {} }, deps);
+  assert.equal(result.status, 'needs_review');
+  assert.equal(options.length, 0);
+});
