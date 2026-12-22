@@ -218,3 +218,59 @@ test('regional login landing on the grant list is rechecked and OAuth is never s
   assert.deepEqual(steps, ['prepare', 'submit']);
   assert.equal(focused, true);
 });
+
+for (const scenario of ['product', 'us', 'changed selection', 'new grant', 'wrong shop', 'no response']) {
+  test('live cascader and one-shot confirmation: ' + scenario, async () => {
+    const product = scenario === 'product';
+    const kind = product ? '商品' : '订单';
+    const area = product ? '' : '美国';
+    const url = product ? 'https://agentseller.temu.com/open/system-manage/client-manage'
+      : 'https://agentseller-us.temu.com/open-platform/system-manage/client-manage';
+    const win = new JSDOM(`
+      <div>授权管理(${kind}) · ${area || '全球'}</div>
+      <table><tr><th>应用信息</th><th>授权类型</th><th>授权内容</th></tr><tr><td>暂无数据</td></tr></table>
+      <label><input type="checkbox"><span>全选</span></label>
+      <div class="MDL_modal_5">
+        <div class="MDL_header_5">获取授权</div>
+        <div><label>请选择对接系统</label><input value="探果"></div>
+        <div data-testid="beast-core-form-item"><label>特殊授权</label>
+          <div data-testid="beast-core-cascader-input"></div></div>
+        <label><input type="checkbox" id="agree">您同意将上述特殊授权接口，授权给到探果使用</label>
+        <button disabled><span>确认</span></button>
+      </div>`, { url, runScripts: 'outside-only' }).window;
+    const doc = win.document;
+    doc.cookie = 'mallid=51; path=/';
+    win.HTMLElement.prototype.getClientRects = function () { return this.isConnected ? [{}] : []; };
+    let now = 0, clicks = 0;
+    win.Date.now = () => now;
+    win.setTimeout = resolve => { now += 250; resolve(); };
+    const cascader = doc.querySelector('[data-testid="beast-core-cascader-input"]');
+    const menu = doc.createElement('div');
+    menu.className = 'CSD_menuWrapper_5';
+    menu.innerHTML = '<label><input type="checkbox"><div>全选</div></label>';
+    cascader.onclick = () => doc.body.append(menu);
+    menu.onchange = () => {
+      menu.innerHTML = '<label><input type="checkbox" checked><div>全选</div></label>';
+      cascader.innerHTML = '<span data-testid="beast-core-tagGroup-tag">权限 A</span>';
+    };
+    doc.querySelector('.MDL_header_5').onmousedown = () => {
+      menu.remove();
+      if (scenario === 'changed selection') cascader.textContent = '';
+      if (scenario === 'wrong shop') doc.cookie = 'mallid=52; path=/';
+      if (scenario === 'new grant') doc.querySelector('td').textContent = '探果';
+    };
+    const button = doc.querySelector('button');
+    doc.querySelector('#agree').onchange = () => { button.disabled = menu.isConnected; };
+    button.onclick = () => {
+      clicks++;
+      if (scenario !== 'no response') doc.querySelector('.MDL_modal_5').innerHTML = '<span>授权成功</span><code>' + secret + '</code>';
+    };
+    try {
+      const result = await win.eval('(' + grantPageStep.toString() + ')')('submit', url, '51', kind, area);
+      const success = scenario === 'us' || product;
+      assert.equal(result, success ? secret : scenario === 'new grant' ? 'existing' : scenario === 'no response' ? null : 'form');
+      assert.equal(clicks, success || scenario === 'no response' ? 1 : 0);
+      assert.equal(doc.querySelector('body > label input').checked, false);
+    } finally { win.close(); }
+  });
+}

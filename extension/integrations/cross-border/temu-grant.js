@@ -104,6 +104,12 @@ export async function grantTemuToken(api, target, check, onSaved, recoverLogin) 
       if (prepared === 'unsupported') throw fail('unsupported');
       if (prepared !== 'ready') throw fail(prepared === 'existing' ? 'existing' : 'form');
       const token = await run('submit');
+      // Only an explicit pre-click reply is safe to retry. A lost script
+      // response may mean the seller has already issued the credential.
+      if (token === 'form' || token === 'existing') {
+        submitted = false;
+        throw fail(token);
+      }
       if (token === 'oauth') {
         await browser.tabs.update(tab.id, { active: true }).catch(() => {});
         throw fail('oauth');
@@ -222,10 +228,14 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     const list = dialogs().filter(n => text(n).includes('请选择对接系统') && exact(n, '确认'));
     return one(list.filter(n => !list.some(s => s !== n && n.contains(s))));
   };
+  const formRow = n => n?.closest('[data-testid="beast-core-form-item"],[class*="Form_item_"]');
   const field = (root, label) => {
     let n = exact(root, label);
     if (!n && label === '请选择对接系统')
       return one(shown(root, 'input:not([type=checkbox]):not([readonly])'));
+    // The collapsed cascader has no input. Do not walk up to the ERP search field.
+    const row = formRow(n);
+    if (label === '特殊授权' && row) return one(shown(row, '[data-testid="beast-core-cascader-input"]'));
     while (n && n !== root) {
       const options = shown(n, 'input:not([type=checkbox]),[role=combobox],[class*="select" i]');
       if (options.length) return options.find(x => x.matches('input,[role=combobox]')) || options[0];
@@ -249,6 +259,7 @@ export async function grantPageStep(step, href, shopId, kind, area) {
     const input = field(root, '请选择对接系统');
     return input?.value === '探果' || !!exact(root, '探果');
   };
+  let clicked = false;
   try {
     if (step === 'prepare' || step === 'inspect') {
       const selected = await wait(() => correctView() ? true :
@@ -291,30 +302,59 @@ export async function grantPageStep(step, href, shopId, kind, area) {
       if (vendor === 'unsupported') return vendor;
       click(vendor);
       await wait(() => system(root));
-      const special = await wait(() => field(root, '特殊授权'));
-      click(special);
-      const all = await wait(() => exact(document, '全选'));
-      // The cascader replaces the checkbox DOM on selection.
-      const checkAll = (current = exact(document, '全选')) =>
-        current && checked(current.closest('label,[role=checkbox],li,[role=option]') || current.parentElement);
-      if (!checkAll()) click(all);
-      await wait(checkAll);
-      const selectedAll = exact(document, '全选');
-      click(exact(root, '请选择授权内容') || exact(root, '特殊授权'));
-      const agree = await wait(() => agreement(root));
-      if (!checked(agree)) click(agree);
-      await wait(() => checked(agree) && enabled(action(root, '确认')));
-      globalThis.__plTemuGrant = { root, shopId, href, checkAll, all: selectedAll };
       return 'ready';
     }
+
+    // The caller rechecked the workbench, seller and pinned document after
+    // choosing the ERP. Keep the cascader and confirmation in one injection:
+    // Temu remounts the checkbox nodes when the selection changes.
     const root = panel();
-    const prepared = globalThis.__plTemuGrant;
-    delete globalThis.__plTemuGrant;
-    if (!prepared || prepared.root !== root || prepared.href !== href || prepared.shopId !== shopId ||
-        (prepared.all.isConnected && !prepared.checkAll(prepared.all))) return null;
-    if (step !== 'submit' || !root || !guard() || !correctView() || !system(root) || records() !== 'loaded' ||
-        !checked(agreement(root)) || !exact(root, '特殊授权')) return null;
-    click(action(root, '确认'));
+    const valid = () => root && guard() && panel() === root && correctView() && system(root);
+    if (step !== 'submit' || !valid()) return 'form';
+    const special = await wait(() => field(root, '特殊授权'));
+    click(special);
+    const menuSelector = '[class*="CSD_menuWrapper_"],[role=listbox]';
+    const all = () => {
+      const menus = shown(document, menuSelector);
+      return menus.length ? menus.length === 1 && exact(menus[0], '全选') : exact(root, '全选');
+    };
+    const checkAll = () => {
+      const current = all();
+      return current && checked(current.closest('label,[role=checkbox],li,[role=option]') || current.parentElement);
+    };
+    const option = await wait(all);
+    if (!checkAll()) click(option);
+    await wait(checkAll);
+
+    // Beast closes a portal on outside mousedown, not a label's click().
+    // Wait for its selected tags before dismissing the menu, then read them
+    // back from the special-permissions field, never from the floating list.
+    const popup = all()?.closest(menuSelector);
+    const selectedTags = () => {
+      const row = formRow(exact(root, '特殊授权'));
+      return row && shown(row, '[data-testid="beast-core-tagGroup-tag"]').map(text).join('\n');
+    };
+    let tags;
+    if (popup) {
+      tags = await wait(() => checkAll() && selectedTags());
+      const heading = one(shown(root, '[class*="MDL_header_"]')) || exact(root, '获取授权');
+      if (!valid() || !heading || text(heading) !== '获取授权') return 'form';
+      for (const type of ['mousedown', 'mouseup'])
+        heading.dispatchEvent(new MouseEvent(type, { bubbles: true, view: window }));
+      click(heading);
+      await wait(() => !all() && !popup.getClientRects().length);
+    }
+    const agree = await wait(() => agreement(root));
+    if (!checked(agree)) click(agree);
+    await wait(() => checked(agreement(root)) && enabled(action(root, '确认')));
+    const state = records();
+    if (state === 'existing') return state;
+    if (state !== 'loaded' || !valid() || !checked(agreement(root)) || !exact(root, '特殊授权') ||
+        (popup ? all() || selectedTags() !== tags : !checkAll())) return 'form';
+    const confirm = action(root, '确认');
+    if (!enabled(confirm) || !confirm.matches('button,[role=button]') || !root.contains(confirm)) return 'form';
+    clicked = true;
+    click(confirm);
     return await wait(() => {
       // Some 探果 apps use OAuth. A login prompt or a callback code is
       // never an access token. Keep the original tab for the seller.
@@ -330,5 +370,5 @@ export async function grantPageStep(step, href, shopId, kind, area) {
       }
       return one([...values]);
     });
-  } catch { return null; }
+  } catch { return step === 'submit' && !clicked ? 'form' : null; }
 }
