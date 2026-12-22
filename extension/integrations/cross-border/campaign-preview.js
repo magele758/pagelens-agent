@@ -168,7 +168,7 @@ export async function executeCampaignPreview(params, context, {
   if (!await api.permissions.contains({ origins: [temuOrigin + '/*'] }))
     return review('浏览器助手尚未获得 Temu 店铺访问权限。');
   await progress('核对 Temu 店铺和站点', { detail: country });
-  const seller = await openTemuTaskSession(session, { signal, keep: true, ...(published && { fresh: true }) }, context);
+  const seller = await openTemuTaskSession(session, { signal, chromeApi: api, keep: true, ...(published && { fresh: true }) }, context);
   let tab, keep = false;
   const created = [];
   const retained = [];
@@ -198,6 +198,7 @@ export async function executeCampaignPreview(params, context, {
     const refFor = id => campaignRef(account, id, onlineBook?.snapshotId, scoped);
     const matchCampaign = async campaign => meetsScope(campaign) && (!requestedRef || await refFor(campaign.id) === requestedRef);
     const read = await scan({
+      api,
       platform, tabId: tab.id, signal, now: now(), expectedAccount: seller.name, matchCampaign,
       ...(reportProgress && { onProgress: progress }),
       ...(fullInventory && { fullInventory, activeInventory: true, site: country, inventoryTabs, inventoryPageSize, inventoryWorkerMode }),

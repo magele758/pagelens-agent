@@ -9,7 +9,7 @@ export function sessionApi(api, privateWindowId) {
   const get = async id => {
     if (!Number.isInteger(id)) throw denied();
     const tab = await api.tabs.get(id);
-    if (!owns(tab)) throw denied();
+    if (!owns(tab) || privateMode && tab.windowId !== privateWindowId) throw denied();
     return tab;
   };
   const windowFor = async requested => {
@@ -53,10 +53,12 @@ export function sessionApi(api, privateWindowId) {
   });
   const windows = wrap(api.windows, {
     async update(id, changes) {
-      if (!owns(await api.windows.get(id))) throw denied();
+      await windowFor(id);
       return api.windows.update(id, changes);
     },
-    create: options => api.windows.create({ ...options, incognito: privateMode }),
+    // Private operations open owned tabs in the pinned window only.
+    ...(privateMode ? { create: undefined, remove: undefined } :
+      { create: options => api.windows.create({ ...options, incognito: false }) }),
   });
   const scripting = wrap(api.scripting, {
     async executeScript(options) {
@@ -65,5 +67,5 @@ export function sessionApi(api, privateWindowId) {
     },
   });
   // Never persist private order watermarks in the regular profile.
-  return wrap(api, { tabs, windows, scripting, ...(privateMode && { privateWindowId, storage: {} }) });
+  return wrap(api, { tabs, windows, scripting, ...(privateMode && { privateWindowId, storage: { local: null } }) });
 }

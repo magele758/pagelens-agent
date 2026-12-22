@@ -730,6 +730,8 @@
               </summary>
               <div class="inner">
                 <section id="block-cross-border-worker">
+                  <p class="status" role="status" data-cross-border="relay-state" hidden></p>
+                  <details data-cross-border="legacy" open><summary>工作台专用任务连接</summary>
                   <p class="status" role="status" data-cross-border="status">未连接</p>
                   <label class="field">工作台地址（可选）
                     <input type="url" data-cross-border="workbench" spellcheck="false" />
@@ -749,6 +751,7 @@
                     <button class="compact" type="button" data-cross-border="poll">立即接收任务</button>
                     <button class="compact secondary" type="button" data-cross-border="disconnect">断开连接</button>
                   </div>
+                  </details>
                   <div class="row-btns" aria-label="按需授权">
                     <button class="compact secondary" type="button" data-cross-border-access="fangguo">方果</button>
                     <button class="compact secondary" type="button" data-cross-border-access="temu">Temu 欧洲站</button>
@@ -774,13 +777,15 @@
                     </div>
                     <fieldset>
                       <legend>Temu 隐身执行端</legend>
-                      <p class="hint">仅使用已登录店铺时不会登录或切店。若需自动登录，请先选择上方账号。连接后，授权的 Bot 可通过中继读取店铺、订单和经营数据。</p>
+                      <p class="hint">仅使用已登录店铺时不会登录或切店。若需自动登录，请先选择上方账号。断线后自动恢复原窗口。授权后两个窗口均可执行 Temu 操作，核价、上架、报名等写操作仍需本机确认。</p>
                       <div class="row-btns">
                         <button class="compact" type="button" data-cross-border="private-current">仅使用已登录店铺</button>
                         <button class="compact secondary" type="button" data-cross-border="private-connect">使用所选账号连接</button>
                         <button class="compact secondary" type="button" data-cross-border="private-stop" hidden>停止接单</button>
                       </div>
                       <p class="status" role="status" data-cross-border="private-status"></p>
+                      <button class="compact" type="button" data-cross-border="private-authorize" hidden>授权跨境助手使用两个窗口的全部 Temu 操作</button>
+                      <p class="status" role="status" data-cross-border="grant-status"></p>
                     </fieldset>
                     <form autocomplete="off" data-cross-border="temu-login-form">
                       <label class="field">名称<input type="text" maxlength="64" data-cross-border="temu-login-label" required /></label>

@@ -32,6 +32,23 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     || get('summary-state');
   const workbench = get('workbench');
   let savedWorkbench = '';
+  let relaySummary = '';
+  const showRelay = state => {
+    const note = get('relay-state');
+    if (!note) return;
+    const online = state?.authenticated && state.scope && ['relay_token', 'leader_proxy'].includes(state.mode);
+    relaySummary = !state?.enabled ? '' : online ? '中继在线' : '中继重连中';
+    note.hidden = !relaySummary;
+    note.textContent = online ? 'Bot 中继在线 · ' + state.browserCount + ' 个窗口。Temu 中继派单无需打开本地工作台。'
+      : '正在恢复中继，请确认版本与远程工作流中的网关账号已登录。';
+    if (summaryState && relaySummary) summaryState.textContent = relaySummary;
+    if (online && get('legacy') && !get('legacy').dataset.initialized) {
+      get('legacy').open = false;
+      get('legacy').dataset.initialized = '1';
+    }
+  };
+  if (get('relay-state')) void api.runtime.sendMessage({ type: 'pl.relay.status' })
+    .then(response => showRelay(response?.value)).catch(() => {});
   const send = async (name, fields) => {
     const answer = await api.runtime.sendMessage({ type: 'pl.crossBorder.' + name, ...fields });
     if (!answer?.ok) throw Error(answer?.error || '插件任务服务未响应。');
@@ -41,7 +58,7 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     get('status').textContent = data.paired
       ? [data.name, stateLabel[data.status] || stateLabel.paired, data.taskId, data.message].filter(Boolean).join(' · ')
       : '未连接';
-    if (summaryState) {
+    if (summaryState && !relaySummary) {
       summaryState.textContent = !data.paired
         ? '未连接'
         : data.status === 'running'
@@ -115,6 +132,10 @@ export function bindCrossBorderWorkerPanel(root, api = chrome) {
     } catch (error) { get('status').textContent = error.message; }
   });
   api.storage.onChanged.addListener((changes, area) => {
+    if (area === 'local' && changes['pagelens.relay.status.v1']) {
+      showRelay(changes['pagelens.relay.status.v1'].newValue);
+      if (!relaySummary) void sync();
+    }
     if (area === 'local' && ['pl.crossBorderWorker.status', 'pl.crossBorderWorker.connection'].some(key => Object.hasOwn(changes, key)))
       void sync();
   });
@@ -199,6 +220,18 @@ function bindTemuLogin(get, send, api) {
   const stop = get('private-stop');
   const note = get('private-status');
   if (!connect || !existing || !stop || !note) return;
+  const authorize = get('private-authorize');
+  authorize?.addEventListener('click', async event => {
+    if (!event.isTrusted || authorize.disabled) return;
+    authorize.disabled = true;
+    const message = get('grant-status');
+    message.textContent = '正在核对中继、店铺和 Bot 授权…';
+    try {
+      const response = await api.runtime.sendMessage({ type: 'pl.privateTemu', action: 'authorize' });
+      message.textContent = response?.ok ? response.value : response?.error || '未能保存授权。';
+    } catch { message.textContent = '未能连接插件，请重试。'; }
+    finally { authorize.disabled = false; }
+  });
   let busy = false;
   async function privateAction(action) {
     if (busy) return;
@@ -216,6 +249,7 @@ function bindTemuLogin(get, send, api) {
       const state = response.value;
       connect.hidden = existing.hidden = state.enabled;
       stop.hidden = !state.enabled;
+      if (authorize) authorize.hidden = !state.online;
       note.textContent = state.enabled ? [state.shopName, state.online ? '中继在线' : state.message || '正在连接中继'].filter(Boolean).join(' · ') : '未连接';
     } catch (error) { note.textContent = error.message; }
     finally { connect.disabled = existing.disabled = false; busy = false; }

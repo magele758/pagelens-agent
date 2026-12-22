@@ -91,7 +91,7 @@ function inventoryRows(products) {
 const failure = (errorCode, errorMessage, result = null) => ({ status: 'failed', errorCode, errorMessage, result });
 
 export function createCrossBorderRelay({ api, confirm, worker, temu = executeCrossBorderTask, tiktok = manageTiktokShop }) {
-  async function execute({ taskId, flowId, params = {} }, { signal, scope, baseUrl, check }) {
+  async function execute({ taskId, flowId, params = {} }, { signal, scope, baseUrl, check, confirmShop }) {
     const op = operations.get(flowId);
     if (!op) return failure('unsupported_capability', '未注册的跨境操作');
     const { platform, action, approval, descriptor } = op;
@@ -105,11 +105,13 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
     if (approval) {
       const preview = JSON.stringify(input, (key, value) =>
         /^(?:password|cookie|authorization|token|data)$/i.test(key) ? '[已省略]' : value, 2);
+      if (!confirm) return failure('approval_required', '请在本机确认操作。');
       const decision = await confirm({ source: 'cross_border', action: flowId, title: descriptor.title,
         origin: new URL(baseUrl).origin, jobId: taskId, tabTitle: input.shopName || input.name || '当前店铺',
         platforms: [platform], chars: preview.length, preview });
       await check();
       if (decision?.approved !== true) return failure('approval_required', '未获得本机确认，未执行操作。');
+      await confirmShop?.();
     }
     let result;
     if (platform === 'temu') {
@@ -119,9 +121,24 @@ export function createCrossBorderRelay({ api, confirm, worker, temu = executeCro
           accountOnly: action === 'temu_shop_probe' || action === 'temu_orders', requireCatalog: action === 'temu_inventory' }),
         workerBase: baseUrl, workerOrigin: new URL(baseUrl).origin,
         onInventory: products => { items = page(inventoryRows(products), offset, limit); } };
+      if (action === 'temu_shop_probe' && input.identityOnly === true) {
+        const seller = await context.relaySellerSession('temu', { chromeApi: api, signal, keep: true });
+        try {
+          await check();
+          const shopName = normalizeShopName(seller.name);
+          if (!isVerifiedTemuShop(shopName)) return failure('shop_unavailable', '未核实当前店铺。');
+          return { status: 'succeeded', result: { status: 'completed', data: { shopName, platform } } };
+        } finally { await seller.release(); }
+      }
       if (action === 'list' && worker) {
         Object.assign(context, await worker.relayListingContext(scope, baseUrl));
         await check();
+      }
+      if (confirmShop) {
+        context.validateTemuSession = async ({ shopName }) => {
+          if (input.shopName && shopName !== input.shopName) throw Error('店铺已变化，请核对。');
+          await confirmShop();
+        };
       }
       if (action === 'collect' && input.days != null) {
         if (![1, 7, 14, 30].includes(input.days) || (input.metrics != null &&

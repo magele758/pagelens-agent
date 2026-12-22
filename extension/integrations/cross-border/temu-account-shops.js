@@ -73,7 +73,7 @@ export async function fetchSellerAccountShops(expectedUrl, shopName, match) {
   } catch { return null; }
 }
 
-export async function readTemuAccountShops(api, seller, signal, { reportSignOut = false, matchPhone, privateWindowId } = {}) {
+export async function readTemuAccountShops(api, seller, signal, { reportSignOut = false, matchPhone, privateWindowId = api.privateWindowId } = {}) {
   if (!accountTab(seller?.tab, privateWindowId)) return null;
   const { id, url, windowId } = seller.tab;
   const name = normalizeShopName(seller.name);

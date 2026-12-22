@@ -1361,7 +1361,7 @@ export async function readTemuInventory(options = {}, dependencies = {}) {
   } : undefined;
   const account = normalizeShopName(expectedAccount);
   const scope = activeOnly ? "active" : "all";
-  const cacheOptions = { scope, storage, idb, signal };
+  const cacheOptions = { scope, storage, idb: api?.privateWindowId ? false : idb, signal };
   const cached = cacheMode === "auto" && !maxPages
     ? await loadInventoryCache(account, storage, cacheOptions).catch(() => null) : null;
   const nativePageSize = options.preferPageSize;

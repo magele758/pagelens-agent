@@ -45,7 +45,7 @@ async function openWorkbookDraftTabs(href, api) {
   const draftId = new URL(href).searchParams.get('productDraftId');
   const sameDraft = value => isTemuDraftEditor(value) && new URL(value).searchParams.get('productDraftId') === draftId;
   return (await api.tabs.query({ url: 'https://agentseller.temu.com/goods/edit*' })).filter(tab =>
-    !tab.incognito && Number.isInteger(tab.id) && Number.isInteger(tab.windowId) &&
+    Boolean(tab.incognito) === Number.isInteger(api.privateWindowId) && Number.isInteger(tab.id) && Number.isInteger(tab.windowId) &&
     (sameDraft(tab.url) || sameDraft(tab.pendingUrl)));
 }
 

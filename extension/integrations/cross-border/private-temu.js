@@ -8,7 +8,7 @@ import { RELAY_CONFIG_STORAGE_KEY } from '../../lib/relay/identity.js';
 import { FLOW_RELEASE_STORAGE_KEYS } from '../../lib/flow-release/contract.js';
 
 const prefix = 'pl.temu.private.';
-const allowed = new Set(['temu_shop_probe', 'temu_orders', 'temu_collect']);
+const resumeKey = prefix + 'resume';
 const fail = message => ({ status: 'failed', errorCode: 'private_session', errorMessage: message });
 const mismatch = '登录账号、店铺或中继已变化，请重新连接隐身窗口。';
 
@@ -55,11 +55,11 @@ export async function verifyPrivateShop(api, account, signal, login = false, {
 }
 
 export function privateTasks({ api, binding, verify, account, signal, probe = verifyPrivateShop,
-  executor = createCrossBorderRelay({ api }) }) {
+  worker, confirm, executor = createCrossBorderRelay({ api, worker, confirm }) }) {
   let queue = Promise.resolve();
-  const capabilities = executor.capabilities.filter(c => allowed.has(c.id) && c.sideEffect === 'read');
+  const capabilities = executor.capabilities.filter(c => c.kind === 'cross_border' && c.id.startsWith('temu_'));
   async function run(task, options) {
-    const scopedSignal = AbortSignal.any([signal, options.signal, AbortSignal.timeout(300000)]);
+    const scopedSignal = AbortSignal.any([signal, options.signal, AbortSignal.timeout(30 * 60_000)]);
     const check = async () => {
       scopedSignal.throwIfAborted();
       if (options.relayBaseUrl !== binding.baseUrl ||
@@ -76,18 +76,31 @@ export function privateTasks({ api, binding, verify, account, signal, probe = ve
       await check();
     };
     const params = { ...task.params };
-    if (params.shopName && params.shopName !== binding.shopName || params.shopId && String(params.shopId) !== binding.shopId)
+    if (params.shopName && params.shopName !== binding.shopName ||
+        params.shopId && String(params.shopId) !== binding.shopId ||
+        params.pricingShop?.mallId && String(params.pricingShop.mallId) !== binding.shopId ||
+        params.pricingShop?.shopName && params.pricingShop.shopName !== binding.shopName)
       return fail('指定店铺与隐身窗口不一致。');
     await confirmShop();
+    if (task.flowId === 'temu_shop_probe' && params.identityOnly === true) {
+      return { status: 'succeeded', result: { status: 'completed', data: { shopName: binding.shopName, platform: 'temu' } } };
+    }
     if (task.flowId === 'temu_shop_probe') {
       delete params.shopName;
       delete params.shopId;
+    } else if (task.flowId === 'temu_workbook_read') {
+      delete params.shopName;
+      params.shopId = binding.shopId;
     } else params.shopName = binding.shopName;
+    if (['temu_inventory', 'temu_listing_review', 'temu_campaign_preview'].includes(task.flowId)) {
+      params.inventoryWorkerMode = 'tabs';
+      params.cacheMode = 'full';
+    }
     if (task.flowId === 'temu_orders' && account && !params.orderRegion) {
       params.orderRegion = account.shops.find(shop => String(shop.shopId) === binding.shopId)?.orderRegion;
     }
     const receipt = await executor.execute({ ...task, params }, { signal: scopedSignal, scope: binding.scope,
-      baseUrl: binding.baseUrl, check });
+      baseUrl: binding.baseUrl, check, confirmShop });
     const reported = receipt.result?.data?.shopName;
     if (reported && reported !== binding.shopName) return fail(mismatch);
     await confirmShop();
@@ -100,8 +113,10 @@ export function privateTasks({ api, binding, verify, account, signal, probe = ve
     listCapabilities: () => capabilities,
     executeDispatchedTask(task, options) {
       if (task.capabilityKind !== 'cross_border' || !capabilities.some(c => c.id === task.flowId))
-        return Promise.resolve(fail('隐身窗口仅支持已授权的 Temu 读取任务。'));
-      queue = queue.then(() => run(task, options)).catch(() => fail(mismatch));
+        return Promise.resolve(fail('隐身窗口只接受已授权的 Temu 业务操作。'));
+      queue = queue.then(() => run(task, options)).catch(() =>
+        fail(capabilities.find(c => c.id === task.flowId)?.sideEffect === 'write'
+          ? '隐身窗口任务未能核实结果，请在卖家后台检查，不要重复提交。' : mismatch));
       return queue;
     },
   };
@@ -114,7 +129,7 @@ function checkPrimary(status, binding) {
       status.deviceId !== binding.primaryId) throw Error('请核对本机中继登录状态，并在设备标识中选择跨境电商行业。');
 }
 
-export function createPrivateRunner({ api, primary, worker, makeClient = createRelayClient, probe = verifyPrivateShop }) {
+export function createPrivateRunner({ api, primary, worker, confirm, makeClient = createRelayClient, probe = verifyPrivateShop }) {
   let current, pending;
   const session = api.storage.session;
   const store = privateStore(api.storage.local);
@@ -122,7 +137,7 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
     const previous = current;
     current = undefined;
     previous?.controller.abort();
-    if (!preserve) await session.remove(bindingKey);
+    if (!preserve) await Promise.all([session.remove(bindingKey), api.storage.local.remove(resumeKey)]);
     await previous?.client?.disconnect();
   }
   async function start(binding, explicit) {
@@ -144,7 +159,7 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
         // Reserve the account before any credentials can be used in either window.
         await verify();
         await session.set({ [bindingKey]: binding });
-        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(300000)]);
+        const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(30 * 60_000)]);
         Object.assign(binding, await probe(scoped, account, signal, !binding.existingOnly));
         await verify();
         await session.set({ [bindingKey]: binding });
@@ -157,15 +172,21 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
         [RELAY_CONFIG_STORAGE_KEY]: { ...relay, enabled: true, preferredLeader: false },
       });
       await verify();
-      const tasks = privateTasks({ api: scoped, binding, verify, account, signal: controller.signal, probe });
+      const tasks = privateTasks({ api: scoped, binding, verify, account, worker, confirm, signal: controller.signal, probe });
       const client = makeClient({ chrome: api, storage: store, sessionStorage: privateStore(session),
         flowTasks: tasks, alarms: { async create() {}, async clear() {} },
         bridgeExecutor: { async execute() { return { ok: false, errorCode: 'unsupported_capability' }; } },
       });
       active.client = client;
       await client.connect();
+      // An extension reload clears storage.session. Resume only this window,
+      // with its original owner and mall. Never persist login details.
+      if (explicit && current === active) {
+        const { scope, baseUrl, relayId, primaryId, windowId, shopId } = binding;
+        await api.storage.local.set({ [resumeKey]: { scope, baseUrl, relayId, primaryId, windowId, shopId } });
+      }
     } catch (error) {
-      if (current === active) await stop();
+      if (current === active) await stop(!explicit);
       throw error;
     }
   }
@@ -174,7 +195,7 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
     const state = await active?.client?.getStatus();
     if (active !== current) return { enabled: false };
     const binding = active?.binding || (await session.get(bindingKey))[bindingKey];
-    return { enabled: Boolean(binding), shopName: binding?.shopName, online: Boolean(state?.authenticated &&
+    return { enabled: Boolean(binding), deviceId: state?.deviceId, shopName: binding?.shopName, online: Boolean(state?.authenticated &&
       state.relayId === active.binding.relayId && matchesPlatformAccountScope(state.scope, active.binding.scope)),
       message: state?.bootstrapError || '' };
   }
@@ -195,7 +216,7 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
         const active = current;
         const status = await primary.getStatus();
         if (active !== current) return;
-        if (status.enabled && !status.authenticated) {
+        if (status.enabled && (!status.authenticated || !status.scope || !status.relayId)) {
           if (active.client) await stop(true);
           return;
         }
@@ -205,16 +226,29 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
         return;
       }
       const binding = (await session.get(bindingKey))[bindingKey];
-      if (!binding || current) return;
-      const status = await primary.getStatus();
       if (current) return;
+      const saved = binding || (await api.storage.local.get(resumeKey))[resumeKey];
+      if (!saved || current) return;
+      const status = await primary.getStatus();
+      if (current || status.enabled && (!status.authenticated || !status.scope || !status.relayId)) return;
+      try { checkPrimary(status, saved); } catch { return stop(); }
+      if (!binding) {
+        const win = await api.windows.get(saved.windowId).catch(() => null);
+        if (!win?.incognito || win.type !== 'normal') return stop();
+        const shop = await probe(sessionApi(api, win.id), null, AbortSignal.timeout(45000), false);
+        if (shop.shopId !== saved.shopId) return stop();
+        if (current || !(await api.storage.local.get(resumeKey))[resumeKey]) return;
+        const resumed = { ...saved, ...shop, id: null, existingOnly: true };
+        await session.set({ [bindingKey]: resumed });
+        return start(resumed, false);
+      }
       if (!binding.shopId || !status.enabled) return stop();
       if (status.authenticated) await start(binding, false);
     })().finally(() => { pending = null; });
     return pending;
   }
   async function removed(id) {
-    const binding = current?.binding || (await session.get(bindingKey))[bindingKey];
+    const binding = current?.binding || (await session.get(bindingKey))[bindingKey] || (await api.storage.local.get(resumeKey))[resumeKey];
     if (binding?.windowId === id && (!current || current.binding.windowId === id)) await stop();
   }
   return { connect, stop, status, wake, removed };

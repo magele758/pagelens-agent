@@ -55,7 +55,7 @@ async function runTemuSellerSupport(params, context, { api, session, loadInvento
     tab = shared?.tab ?? await api.tabs.create({ url: goodsUrl, active: true, windowId: seller.tab.windowId });
     let candidates;
     if (!(price && shared)) {
-      const inventory = shared?.inventory ?? await loadInventory(expectedAccount, { storage: api.storage?.local, signal }).catch(() => null) ??
+      const inventory = shared?.inventory ?? (api.privateWindowId ? null : await loadInventory(expectedAccount, { storage: api.storage?.local, signal }).catch(() => null)) ??
         await scan({ tabId: tab.id, expectedAccount, signal, activeOnly: true, preferPageSize: 500, concurrency: 1 }, { api });
       candidates = inventory?.products?.filter(row => row.listed === true && row[idType === 'SKC' ? 'skcId' : 'skuId'] === itemId);
       if (inventory?.complete !== true || !candidates?.length || candidates.some(row => {
@@ -241,7 +241,7 @@ export async function executeTemuSellerSupportBatch(params, context = {}, {
     seller = await openTemuTaskSession(session, { signal, keep: true, chromeApi: api }, context);
     if (normalizeShopName(seller?.name) !== expectedAccount) return result('needs_review', '当前 Temu 店铺与任务指定店铺不同。');
     tab = await api.tabs.create({ url: goodsUrl, active: true, windowId: seller.tab.windowId });
-    const inventory = operation === 'delist' ? await loadInventory(expectedAccount, { signal }).catch(() => null) ??
+    const inventory = operation === 'delist' ? (api.privateWindowId ? null : await loadInventory(expectedAccount, { signal }).catch(() => null)) ??
       await scan({ tabId: tab.id, expectedAccount, signal, activeOnly: true, preferPageSize: 500, concurrency: 1 }, { api }) : undefined;
     if (operation === 'delist' && inventory?.complete !== true)
       return result('needs_review', '无法核实当前店铺的完整在售清单。');

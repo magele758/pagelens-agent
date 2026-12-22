@@ -76,7 +76,7 @@ export async function executeTemuInventory(params, context = {}, {
   };
   const safeScope = () => isVerifiedTemuShop(account) && (!shopName || normalizeShopName(shopName) === account);
   async function cachedReceipt(issues, stopReason) {
-    if (!safeScope() || inventoryMaxPages) return;
+    if (!safeScope() || inventoryMaxPages || api.privateWindowId) return;
     const snapshot = await loadInventory(account, api.storage?.local,
       { scope: inventoryScope, signal: callerSignal }).catch(() => null);
     callerSignal?.throwIfAborted();
