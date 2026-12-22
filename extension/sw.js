@@ -197,6 +197,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg?.type === "pl.privateTemu") {
     if (!isExtensionPanelSender(_sender) || _sender.tab?.incognito) return false;
     const perform = async () => {
+      if (msg.action === "use-current") return privateTemu.connect(null);
       if (msg.action === "connect" && typeof msg.id === "string" && msg.id) return privateTemu.connect(msg.id);
       if (msg.action === "stop") await privateTemu.stop();
       return privateTemu.status();

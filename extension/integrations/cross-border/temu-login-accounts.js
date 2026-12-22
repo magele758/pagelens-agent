@@ -880,7 +880,7 @@ export function createTemuLoginAccounts(api, {
 
   async function guardRegularLogin(entry) {
     const binding = (await storage.get(privateBindingKey))[privateBindingKey];
-    if (binding && (binding.id === entry.id || entry.shops?.some(shop => binding.shopId && shop.shopId === binding.shopId)))
+    if (binding && (binding.id === entry.id || entry.shops?.some(shop => shop.shopId && (shop.shopId === binding.shopId || binding.shopIds?.includes(shop.shopId)))))
       throw loginError('该账号已分配给隐身窗口，请在普通窗口选择其他账号。');
   }
 

@@ -48,9 +48,9 @@ export async function verifyPrivateShop(api, account, signal, login = false, {
   try {
     if (!seller.tab?.incognito || seller.tab.windowId !== privateWindowId) throw Error(mismatch);
     const info = await membership(api, seller, signal, { privateWindowId });
-    if (!info?.shopId || !account.shops.some(row => String(row.shopId) === info.shopId && row.shopName === seller.name))
+    if (!info?.shopId || (account && !account.shops.some(row => String(row.shopId) === info.shopId && row.shopName === seller.name)))
       throw Error('隐身窗口的当前店铺与所选账号不符或登录已失效，已停止，未退出登录。');
-    return { shopName: seller.name, shopId: info.shopId };
+    return { shopName: seller.name, shopId: info.shopId, ...(account === null && { shopIds: info.shops.map(row => row.shopId) }) };
   } finally { await seller.release(); }
 }
 
@@ -83,7 +83,7 @@ export function privateTasks({ api, binding, verify, account, signal, probe = ve
       delete params.shopName;
       delete params.shopId;
     } else params.shopName = binding.shopName;
-    if (task.flowId === 'temu_orders' && !params.orderRegion) {
+    if (task.flowId === 'temu_orders' && account && !params.orderRegion) {
       params.orderRegion = account.shops.find(shop => String(shop.shopId) === binding.shopId)?.orderRegion;
     }
     const receipt = await executor.execute({ ...task, params }, { signal: scopedSignal, scope: binding.scope,
@@ -111,7 +111,7 @@ function checkPrimary(status, binding) {
   if (!status?.authenticated || !status.enabled || !status.relayId || !status.deviceId ||
       !status.baseUrl || !matchesPlatformAccountScope(status.scope, binding.scope) ||
       status.relayId !== binding.relayId || status.baseUrl !== binding.baseUrl ||
-      status.deviceId !== binding.primaryId) throw Error('请先连接同一工作台账号的本机中继。');
+      status.deviceId !== binding.primaryId) throw Error('请核对本机中继登录状态，并在设备标识中选择跨境电商行业。');
 }
 
 export function createPrivateRunner({ api, primary, worker, makeClient = createRelayClient, probe = verifyPrivateShop }) {
@@ -138,13 +138,14 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
     };
     try {
       await verify();
-      const account = await worker.privateAccount(binding.scope, binding.id, scoped, verify);
+      // The existing-session option never loads a saved account or calls login.
+      const account = binding.existingOnly ? null : await worker.privateAccount(binding.scope, binding.id, scoped, verify);
       if (explicit) {
         // Reserve the account before any credentials can be used in either window.
         await verify();
         await session.set({ [bindingKey]: binding });
         const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(300000)]);
-        Object.assign(binding, await probe(scoped, account, signal, true));
+        Object.assign(binding, await probe(scoped, account, signal, !binding.existingOnly));
         await verify();
         await session.set({ [bindingKey]: binding });
       }
@@ -184,7 +185,7 @@ export function createPrivateRunner({ api, primary, worker, makeClient = createR
     if (windows.length !== 1) throw Error('请允许插件在隐身模式下运行，并只打开一个目标隐身窗口。');
     const { scope, relayId, baseUrl, deviceId } = await primary.getStatus();
     if (current || pending) throw Error('正在连接隐身窗口。');
-    await start({ scope, relayId, baseUrl, primaryId: deviceId, windowId: windows[0].id, id }, true);
+    await start({ scope, relayId, baseUrl, primaryId: deviceId, windowId: windows[0].id, id, existingOnly: id === null }, true);
     return status();
   }
   async function wake() {

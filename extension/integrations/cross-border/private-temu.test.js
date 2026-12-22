@@ -209,3 +209,23 @@ test('two device identities share an actual local relay and report independently
     await rm(privateDir, { recursive: true, force: true });
   }
 });
+
+test('existing session uses authenticated relay without opening the credential directory or logging in', async () => {
+  const api = browser();
+  const status = { scope, baseUrl: binding.baseUrl, enabled: true, authenticated: true, deviceId: 'main', relayId: 'relay' };
+  const runner = createPrivateRunner({ api, primary: { getStatus: async () => status },
+    worker: { privateAccount() { assert.fail('must not load saved credentials'); } },
+    probe: async (scoped, account, signal, login) => {
+      assert.equal(login, false);
+      assert.equal(account, null);
+      return verifyPrivateShop(scoped, account, signal, login, {
+        session: async () => ({ tab: await scoped.tabs.get(2), name: binding.shopName, release: async () => {} }),
+        membership: async () => ({ shopId: '72', shops: [binding, { shopId: '73' }] }),
+      });
+    },
+    makeClient: () => ({ connect: async () => {}, disconnect: async () => {}, getStatus: async () => status }) });
+  assert.equal((await runner.connect(null)).shopName, binding.shopName);
+  assert.deepEqual((await api.storage.session.get('pl.temu.private.window'))['pl.temu.private.window'].shopIds, ['72', '73']);
+  await runner.stop();
+  assert.ok(await api.tabs.get(2));
+});
