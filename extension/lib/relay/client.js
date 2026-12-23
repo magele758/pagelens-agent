@@ -332,7 +332,7 @@ export function createRelayClient(deps = {}) {
   const runtime = deps.runtime ?? chromeApi?.runtime ?? { id: "", getManifest: () => ({}) };
   const nav = deps.navigator ?? globalThis.navigator;
   const now = deps.now ?? (() => Date.now());
-  const recovery = createGatewayRecovery({ chromeApi, sessionStorage, now });
+  const recovery = createGatewayRecovery();
   const random = deps.random ?? Math.random;
   const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
   const clearTimer = deps.clearTimer ?? ((id) => clearTimeout(id));
@@ -2714,15 +2714,13 @@ export function createRelayClient(deps = {}) {
     sendJson({ type: RELAY_MESSAGE_TYPES.PING });
     const probe = await enqueueAuthReport(gen).catch(() => null);
     const previous = recovery.status;
-    await recovery.check({
+    recovery.check({
       baseUrl: probe?.checkedBase || probe?.baseUrl,
       probe,
       eligible: () => isCurrentSession(gen) && isActiveAndConnected() && !daemonStatus.paired
         && !pairingInFlight && !revocation && activeTasks.size === 0
         // The first failed report can precede the daemon's transition to waiting.
         && (daemonStatus.isAuthLeader || !isUpstreamAggregating()),
-      retry: () => enqueueAuthReport(gen),
-      publish: () => persistStatusSnapshot(gen),
     });
     if (previous !== recovery.status && isCurrentSession(gen)) await persistStatusSnapshot(gen);
     return { ok: true, action: "keepalive" };

@@ -68,6 +68,7 @@ try {
     });
     artifacts.push(full.zipPath, full.metaPath);
   }
+  const macNodes = new Map();
   for (const line of fs.readFileSync(path.join(here, "node-sha256.txt"), "utf8").trim().split("\n")) {
     const [digest, file] = line.split(/\s+/);
     const archive = path.resolve(cache, file);
@@ -75,9 +76,9 @@ try {
     const prefix = file.replace(/\.(zip|tar.gz)$/, "");
     const target = prefix.split("-").slice(2).join("-");
     const payload = path.join(tmp, target);
-    fs.cpSync(common, payload, { recursive: true });
-    const dest = path.join(out, "PageLens-" + version + "-" + target);
     if (target === "win-x64") {
+      fs.cpSync(common, payload, { recursive: true });
+      const dest = path.join(out, "PageLens-" + version + "-" + target);
       run("unzip", ["-qj", archive, prefix + "/node.exe", prefix + "/LICENSE", "-d", payload]);
       for (const name of ["setup_windows.go", "host_windows.go"]) fs.copyFileSync(path.join(here, name), path.join(tmp, name));
       go("host_windows.go", path.join(payload, "host.exe"), "-X main.extensionID=" + shell.extensionId);
@@ -85,17 +86,35 @@ try {
       go("setup_windows.go", dest + ".exe");
       artifacts.push(dest + ".exe");
     } else {
+      const arch = { "darwin-arm64": "arm64", "darwin-x64": "x86_64" }[target];
+      if (!arch || macNodes.has(arch)) throw Error("Unexpected runtime: " + target);
+      fs.mkdirSync(payload);
       run("tar", ["-xzf", archive, "-C", payload, "--strip-components=1", prefix + "/bin/node", prefix + "/LICENSE"]);
-      fs.renameSync(path.join(payload, "bin/node"), path.join(payload, "node"));
-      const scripts = path.join(tmp, "scripts");
-      fs.mkdirSync(scripts, { recursive: true });
-      fs.copyFileSync(path.join(here, "postinstall"), path.join(scripts, "postinstall"));
-      run("pkgbuild", ["--root", payload, "--ownership", "recommended", "--identifier", "com.pagelens.helper",
-        "--version", version, "--install-location", "/Library/Application Support/PageLensHelper",
-        "--scripts", scripts, dest + ".pkg"]);
-      artifacts.push(dest + ".pkg");
+      const binary = path.join(payload, "bin/node");
+      run("lipo", [binary, "-verify_arch", arch]);
+      macNodes.set(arch, binary);
     }
   }
+
+  // Ship one universal host at the existing path. macOS selects the slice
+  // for each launch, including the first run in the installer and launchd.
+  if (macNodes.size !== 2) throw Error("Both Mac runtimes are required");
+  const mac = path.join(tmp, "darwin-universal");
+  fs.cpSync(common, mac, { recursive: true });
+  const node = path.join(mac, "node");
+  run("lipo", ["-create", macNodes.get("arm64"), macNodes.get("x86_64"), "-output", node]);
+  for (const arch of macNodes.keys()) run("lipo", [node, "-verify_arch", arch]);
+  const license = arch => path.join(tmp, "darwin-" + arch, "LICENSE");
+  if (sha(license("arm64")) !== sha(license("x64"))) throw Error("Mac Node licenses differ");
+  fs.copyFileSync(license("arm64"), path.join(mac, "LICENSE"));
+  const scripts = path.join(tmp, "scripts");
+  fs.mkdirSync(scripts);
+  fs.copyFileSync(path.join(here, "postinstall"), path.join(scripts, "postinstall"));
+  const pkg = path.join(out, "PageLens-" + version + "-mac-universal.pkg");
+  run("pkgbuild", ["--root", mac, "--ownership", "recommended", "--identifier", "com.pagelens.helper",
+    "--version", version, "--install-location", "/Library/Application Support/PageLensHelper",
+    "--scripts", scripts, pkg]);
+  artifacts.push(pkg);
   fs.writeFileSync(path.join(out, "SHA256SUMS"), artifacts.map(f => sha(f) + "  " + path.relative(out, f) + "\n").join(""));
   console.log("Built", shell.extensionId, baseUrl, out);
 } finally {
