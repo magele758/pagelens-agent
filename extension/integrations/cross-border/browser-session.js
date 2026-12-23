@@ -66,6 +66,34 @@ export function sessionApi(api, privateWindowId) {
       return api.scripting.executeScript(options);
     },
   });
+  // Temu opens its own login window. Keep this exception local to the login
+  // attempt, with no ability to navigate, enumerate or close other windows.
+  function privateLoginPopup(sourceId, observed, isSourcePopup) {
+    const popup = async id => {
+      if (!observed.has(id)) throw denied();
+      await get(sourceId);
+      const tab = await api.tabs.get(id);
+      if (!owns(tab) || !isSourcePopup(tab)) throw denied();
+      return tab;
+    };
+    return {
+      get: popup,
+      async execute(options) {
+        await popup(options.target.tabId);
+        return api.scripting.executeScript(options);
+      },
+      async focus(id) {
+        const tab = await popup(id);
+        await api.tabs.update(id, { active: true });
+        await api.windows.update(tab.windowId, { focused: true });
+      },
+      async close(id) {
+        const tab = await popup(id);
+        if (tab.openerTabId !== sourceId) throw denied();
+        await api.tabs.remove(id);
+      },
+    };
+  }
   // Never persist private order watermarks in the regular profile.
-  return wrap(api, { tabs, windows, scripting, ...(privateMode && { privateWindowId, storage: { local: null } }) });
+  return wrap(api, { tabs, windows, scripting, ...(privateMode && { privateWindowId, privateLoginPopup, storage: { local: null } }) });
 }

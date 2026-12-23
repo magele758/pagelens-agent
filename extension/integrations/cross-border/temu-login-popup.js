@@ -279,14 +279,17 @@ export async function loginTemuFromSource(source, credential, {
         Number.isInteger(details.tabId) && (isPopupUrl(details.url) || details.url === 'about:blank'))
       popupIds.add(details.tabId);
   };
-  const get = id => api.tabs.get(id).catch(() => null);
   const isSourcePopup = tab => Number.isInteger(tab?.id) && tab.id !== source.id && !tab.pendingUrl &&
     isPopupUrl(tab.url) && (tab.openerTabId === undefined || tab.openerTabId === source.id) &&
     Boolean(tab.incognito) === Boolean(source.incognito);
+  const privatePopup = api.privateLoginPopup?.(source.id, popupIds, isSourcePopup);
+  const popupFor = id => id !== source.id && privatePopup;
+  const get = id => (popupFor(id) ? privatePopup.get(id) : api.tabs.get(id)).catch(() => null);
   const executeInDocument = async (id, func, args, documentId) => {
     signal?.throwIfAborted();
     const target = documentId ? { tabId: id, documentIds: [documentId] } : { tabId: id, frameIds: [0] };
-    const [reply] = await api.scripting.executeScript({ target, func, args }).catch(() => []);
+    const options = { target, func, args };
+    const [reply] = await (popupFor(id) ? privatePopup.execute(options) : api.scripting.executeScript(options)).catch(() => []);
     signal?.throwIfAborted();
     if (reply?.frameId === 0 && (!documentId || reply.documentId === documentId)) return reply;
   };
@@ -294,6 +297,7 @@ export async function loginTemuFromSource(source, credential, {
   const focus = async (tab, required = manual) => {
     signal?.throwIfAborted();
     if (!required) return;
+    if (popupFor(tab.id)) return privatePopup.focus(tab.id);
     await api.tabs.update(tab.id, { active: true });
     await api.windows.update(tab.windowId, { focused: true });
   };
@@ -407,7 +411,7 @@ export async function loginTemuFromSource(source, credential, {
               const remaining = await get(loginPopup.id);
               if (isSourcePopup(remaining) && remaining.windowId === loginPopup.windowId &&
                   remaining.url === loginPopup.url && remaining.openerTabId === source.id)
-                await api.tabs.remove(remaining.id).catch(() => {});
+                await (privatePopup ? privatePopup.close(remaining.id) : api.tabs.remove(remaining.id)).catch(() => {});
             }
             return live;
           }

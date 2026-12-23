@@ -305,3 +305,28 @@ test('one local grant binds only both local devices and Temu capabilities with r
   assert.deepEqual(rule.capabilities.map(c => c.id), capabilities.filter(c => c.id.startsWith('temu_')).map(c => c.id));
   assert.throws(() => mergeTemuGrant(saved.binding, 'relay', ['main', 'third'], capabilities), /其他设备/);
 });
+
+test('private login can only act on its observed official popup while the opener remains pinned', async () => {
+  const api = browser(), scoped = sessionApi(api, 2);
+  const source = await scoped.tabs.create({});
+  const popup = { id: 99, windowId: 9, incognito: true, openerTabId: source.id, url: 'https://seller.kuajingmaihuo.com/settle/seller-login' };
+  (await api.tabs.query({})).push(popup);
+  const observed = new Set();
+  const valid = tab => tab.url === 'https://seller.kuajingmaihuo.com/settle/seller-login' && tab.openerTabId === source.id;
+  const login = scoped.privateLoginPopup(source.id, observed, valid);
+  const options = { target: { tabId: popup.id } };
+  await assert.rejects(login.execute(options));
+  observed.add(popup.id);
+  assert.deepEqual(await login.execute(options), []);
+  await assert.rejects(scoped.tabs.get(popup.id));
+  await assert.rejects(scoped.scripting.executeScript(options));
+  for (const change of [{ incognito: false }, { url: 'https://example.org' }, { openerTabId: 1 }]) {
+    const before = { ...popup };
+    Object.assign(popup, change);
+    await assert.rejects(login.execute(options));
+    await assert.rejects(login.close(popup.id));
+    Object.assign(popup, before);
+  }
+  source.windowId = 7;
+  await assert.rejects(login.execute(options));
+});
