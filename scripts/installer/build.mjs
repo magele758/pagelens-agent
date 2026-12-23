@@ -51,7 +51,11 @@ try {
   if (!manifest.permissions.includes("nativeMessaging")) throw Error("Shell lacks nativeMessaging");
   fs.writeFileSync(path.join(common, "extension-id"), shell.extensionId);
   fs.writeFileSync(path.join(common, "package.json"), JSON.stringify({ type: "module", version }));
-  for (const name of ["configure.mjs", "launch.mjs", "guide-session.mjs", "guide.html", "chrome-setup.svg"]) fs.copyFileSync(path.join(here, name), path.join(common, name));
+  for (const name of ["configure.mjs", "launch.mjs", "guide-session.mjs", "chrome-setup.svg"]) fs.copyFileSync(path.join(here, name), path.join(common, name));
+  // Embed the packaged Chrome icon so the file and the temporary page share the same branding.
+  const logo = fs.readFileSync(path.join(common, "extension", manifest.icons["128"]), "base64");
+  const guide = fs.readFileSync(path.join(here, "guide.html"), "utf8");
+  fs.writeFileSync(path.join(common, "guide.html"), guide.replace("../../extension/icons/icon128.png", "data:image/png;base64," + logo));
   fs.cpSync(path.join(repo, "native"), path.join(common, "native"), {
     recursive: true, filter: src => fs.statSync(src).isDirectory() ||
       (/\.mjs$/.test(src) && !/^(test_|live_hub_probe)|\.test\.mjs$/.test(path.basename(src))),

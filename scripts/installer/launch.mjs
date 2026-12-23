@@ -21,7 +21,7 @@ export async function openWindowsGuide({ systemRoot, chrome, accepted, stable, g
   const handler = win32.join(systemRoot, "System32", "rundll32.exe");
   const openUrl = url => launch(handler, ["url.dll,FileProtocolHandler", url]);
   const actions = [];
-  if (accepted) actions.push(() => chrome ? launch(chrome, ["chrome://extensions/"]) : openUrl("https://www.google.com/chrome/"));
+  if (accepted && chrome) actions.push(() => launch(chrome, ["chrome://extensions/"]));
   actions.push(() => openUrl(url || pathToFileURL(guide, { windows: true }).href));
   actions.push(() => launch(explorer, [stable]));
   const results = await Promise.allSettled(actions.map(async action => action()));
@@ -32,7 +32,7 @@ export async function openWindowsGuide({ systemRoot, chrome, accepted, stable, g
 // after showing the guide, even when the Chrome prompt was skipped.
 export function openMacGuide({ chrome, accepted, stable, guide, url }, run) {
   const actions = [[url || guide], [stable]];
-  if (accepted) actions.unshift(chrome ? ["-a", chrome, "chrome://extensions/"] : ["https://www.google.com/chrome/"]);
+  if (accepted && chrome) actions.unshift(["-a", chrome, "chrome://extensions/"]);
   let opened = true;
   for (const args of actions) {
     try { run("/usr/bin/open", args); }

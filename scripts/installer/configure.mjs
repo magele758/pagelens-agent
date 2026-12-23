@@ -92,19 +92,23 @@ if (win) {
     "if ($answer -eq 'Yes') { exit 0 } else { exit 1 }",
   ].join("\n");
   process.env.PL_INFO = (pending ? "已更新本机助手。已有中继正在运行，注销并重新登录 Windows 后切换到新版。\n" : "本机助手已就绪。\n") +
-    (chrome ? "打开 Chrome 扩展管理页？" : "没有找到 Chrome，打开官方下载页？") + "\n选择“否”可跳过并查看手动安装说明。";
+    "打开 Chrome 扩展管理页？\n选择“否”可跳过并查看手动安装说明。";
   let accepted = false;
   try {
-    run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script]);
-    accepted = true;
+    if (chrome) {
+      run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script]);
+      accepted = true;
+    } else if (pending) {
+      run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('注销并重新登录 Windows 后切换到新版中继。','PageLens')"]);
+    }
   } catch { /* Skipping Chrome is supported. */ }
   const opened = await openWindowsGuide({ systemRoot: process.env.SystemRoot, chrome, accepted, stable, guide, url: await guideUrl() });
   if (!opened) console.log("PAGELENS_MANUAL_SETUP");
 } else {
   let accepted = false;
-  const prompt = chrome ? "打开 Chrome 扩展管理页？" : "未检测到 Chrome，打开官方下载页？";
-  try {
-    run("/usr/bin/osascript", ["-e", 'display dialog "本机助手已就绪。' + prompt + '" buttons {"跳过", "打开"} default button "打开" cancel button "跳过" with title "跨境助手" giving up after 20',
+  if (chrome) try {
+    run("/usr/bin/osascript", ["-e", 'display dialog "本机助手已就绪。打开 Chrome 扩展管理页？" buttons {"跳过", "打开"} default button "打开" cancel button "跳过" with title "跨境助手" giving up after 20',
       "-e", "if gave up of result then error number -128"]);
     accepted = true;
   } catch { /* Skipping Chrome is supported. */ }

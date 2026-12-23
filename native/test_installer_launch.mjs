@@ -20,12 +20,11 @@ test("Explorer lives in SystemRoot and the URL handler lives in System32", async
   ]);
 });
 
-test("skipping Chrome still offers the folder and guide, download requires acceptance", async () => {
+test("without Chrome both choices open only the folder and guide", async () => {
   for (const accepted of [true, false]) {
     const calls = [];
     await openWindowsGuide({ ...options, chrome: undefined, accepted }, (...args) => calls.push(args));
-    assert.equal(calls.length, accepted ? 3 : 2);
-    if (accepted) assert.equal(calls[0][1][1], "https://www.google.com/chrome/");
+    assert.equal(calls.length, 2);
     assert.deepEqual(calls.at(-1)[1], [options.stable]);
     assert.match(calls.at(-2)[1][1], /guide\.html$/);
   }
@@ -66,7 +65,7 @@ test("Finder opens the extension directory itself even after a skipped or failed
     calls.push(args);
     if (args[0] === guide) throw Error("blocked");
   }), false);
-  assert.deepEqual(calls, [["https://www.google.com/chrome/"], [guide], [stable]]);
+  assert.deepEqual(calls, [[guide], [stable]]);
 });
 
 test("the offline installer guide links Chrome settings and ships its local tutorial", async () => {
@@ -75,7 +74,10 @@ test("the offline installer guide links Chrome settings and ships its local tuto
   const guide = await read("guide.html");
   assert.match(guide, /<a [^>]*href="chrome:\/\/extensions\/"/);
   assert.match(guide, /<img [^>]*src="chrome-setup.svg"/);
-  assert.match(await read("build.mjs"), /"guide.html", "chrome-setup.svg"/);
+  assert.ok(guide.includes('src="../../extension/icons/icon128.png"'));
+  assert.match(await read("build.mjs"), /manifest.icons\["128"\]/);
+  assert.match(await read("build.mjs"), /"chrome-setup.svg"/);
+  assert.doesNotMatch(guide + await read("launch.mjs") + await read("configure.mjs"), /下载 Chrome|官方下载页|google\.com\/chrome/i);
   const svg = await read("chrome-setup.svg");
   assert.match(svg, /加载已解压的扩展程序/);
   assert.doesNotMatch(guide + svg + await read("setup_windows.go"), /brave/i);
