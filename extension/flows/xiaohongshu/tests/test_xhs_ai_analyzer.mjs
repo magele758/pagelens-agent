@@ -1143,6 +1143,161 @@ test("analyzeXhsLeadsWithModel keeps rule scores across re-analysis", async () =
   assert.equal(second.leads[0].suggestedAngle, "补充一个使用场景");
 });
 
+test("analyzeXhsLeadsWithModel promotes watch resource-interest leads without downgrading high or rescuing irrelevant", async () => {
+  const result = await analyzeXhsLeadsWithModel({
+    notesWithDetails: [
+      { noteId: "relevant-note", title: "跨境店铺工作流与成本测算方法", content: "分享实操模板" },
+      { noteId: "offtopic-note", title: "手工烘焙教程", content: "分享方法" },
+    ],
+    leads: [
+      {
+        userId: "watch-user",
+        nickname: "求资料卖家",
+        role: "commenter",
+        sourceNoteId: "relevant-note",
+        commentExcerpt: "求",
+        resourceInterest: true,
+        intentScore: 34,
+        tier: "medium",
+      },
+      {
+        userId: "high-user",
+        nickname: "急购卖家",
+        role: "commenter",
+        sourceNoteId: "relevant-note",
+        commentExcerpt: "求教程，顺便问下你们系统怎么报价",
+        resourceInterest: true,
+        intentScore: 78,
+        tier: "high",
+      },
+      {
+        userId: "spam-user",
+        nickname: "引流同行",
+        role: "commenter",
+        sourceNoteId: "relevant-note",
+        commentExcerpt: "需要代运营来找我",
+        resourceInterest: true,
+        intentScore: 44,
+        tier: "medium",
+      },
+      {
+        userId: "offtopic-user",
+        nickname: "烘焙路人",
+        role: "commenter",
+        sourceNoteId: "offtopic-note",
+        commentExcerpt: "求",
+        resourceInterest: true,
+        intentScore: 34,
+        tier: "medium",
+      },
+    ],
+    marketingGoal: "寻找跨境电商运营需求",
+    complete: async () => leadReply({
+      insights: [
+        { noteId: "relevant-note", relevanceScore: 88, category: "实操", summary: "跨境工作流分享", worthReading: true },
+        { noteId: "offtopic-note", relevanceScore: 5, category: "生活", summary: "与跨境无关", worthReading: false },
+      ],
+      leads: [
+        {
+          leadKey: "watch-user",
+          qualified: false,
+          fitScore: 8,
+          tier: "watch",
+          buyerStage: "了解",
+          painPoint: "希望获取资料",
+          matchReason: "模型原本判为观察",
+          suggestedAngle: SAFE_ANGLE,
+        },
+        {
+          leadKey: "high-user",
+          qualified: true,
+          fitScore: 92,
+          tier: "high",
+          buyerStage: "选型",
+          painPoint: "寻找运营系统",
+          matchReason: "明确询问报价",
+          suggestedAngle: SAFE_ANGLE,
+        },
+        {
+          leadKey: "spam-user",
+          qualified: false,
+          fitScore: 5,
+          tier: "irrelevant",
+          buyerStage: "",
+          painPoint: "",
+          matchReason: "同行引流广告",
+          suggestedAngle: "",
+        },
+        {
+          leadKey: "offtopic-user",
+          qualified: false,
+          fitScore: 10,
+          tier: "watch",
+          buyerStage: "了解",
+          painPoint: "",
+          matchReason: "原帖与目标无关",
+          suggestedAngle: "",
+        },
+      ],
+      market: { overview: "资料需求", topPainPoints: ["希望获取资料"], recommendedKeywords: [] },
+    }),
+  });
+  const byId = new Map(result.leads.map(lead => [lead.userId, lead]));
+  const promoted = byId.get("watch-user");
+  assert.equal(promoted.tier, "medium");
+  assert.equal(promoted.aiTier, "medium");
+  assert.equal(promoted.aiQualified, true);
+  assert.equal(promoted.intentScore, 34);
+  assert.equal(promoted.aiScore, 34);
+  assert.match(promoted.matchReason, /原帖明确提供.*模型原本判为观察/);
+
+  const high = byId.get("high-user");
+  assert.equal(high.tier, "high");
+  assert.equal(high.aiTier, "high");
+  assert.equal(high.aiQualified, true);
+  assert.equal(high.intentScore, 92);
+
+  const spam = byId.get("spam-user");
+  assert.equal(spam.tier, "irrelevant");
+  assert.equal(spam.aiTier, "irrelevant");
+  assert.equal(spam.aiQualified, false);
+
+  const offtopic = byId.get("offtopic-user");
+  assert.equal(offtopic.tier, "irrelevant");
+  assert.equal(offtopic.aiTier, "watch");
+  assert.equal(offtopic.aiQualified, false);
+
+  const excluded = await analyzeXhsLeadsWithModel({
+    leads: [{
+      userId: "excluded-user",
+      nickname: "代运营工作室",
+      role: "commenter",
+      sourceNoteId: "relevant-note",
+      commentExcerpt: "求",
+      resourceInterest: true,
+      intentScore: 34,
+      tier: "medium",
+    }],
+    marketingGoal: "寻找跨境电商运营需求",
+    excludeKeywords: ["代运营"],
+    complete: async () => leadReply({
+      leads: [{
+        leadKey: "excluded-user",
+        qualified: false,
+        fitScore: 12,
+        tier: "watch",
+        buyerStage: "了解",
+        painPoint: "",
+        matchReason: "模型漏排",
+        suggestedAngle: SAFE_ANGLE,
+      }],
+    }),
+  });
+  assert.equal(excluded.leads[0].tier, "irrelevant");
+  assert.equal(excluded.leads[0].aiQualified, false);
+  assert.equal(excluded.leads[0].excludedByKeyword, true);
+});
+
 test("analyzeXhsLeadsWithModel batches notes, leads, and truncated text", async () => {
   assert.equal(MAX_BATCH_LEADS, 8);
   const three = [1, 2, 3].map(index => ({

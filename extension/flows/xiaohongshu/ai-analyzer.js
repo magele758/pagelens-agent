@@ -1118,7 +1118,7 @@ function analysisMessages({ goal, keywords, pieces, excludeKeywords = [], maxLea
         '{"noteInsights":[{"noteId":"","relevanceScore":0,"category":"","summary":"","worthReading":true}],"leads":[{"leadKey":"","qualified":true,"fitScore":0,"tier":"high","buyerStage":"","painPoint":"","matchReason":"","suggestedAngle":""}],"marketInsight":{"overview":"","topPainPoints":[],"recommendedKeywords":[]}}',
         "请保持字段简洁：每条线索 buyerStage <= 12字、painPoint <= 36字、matchReason <= 48字、suggestedAngle <= 48字，noteInsights.summary <= 80字。",
         "tier 只能是 high、medium、watch、irrelevant。",
-        "高意向须同时匹配客户画像、出现明确购买或选型信号。中意向须有相关具体需求或痛点。仅点赞、收藏、求资料、蹲后续等信息不足时标 watch。广告、同行引流或不匹配画像的候选标 irrelevant。",
+        "高意向须同时匹配客户画像、出现明确购买或选型信号。中意向须有相关具体需求或痛点。单独的求资料或蹲后续可以标 watch，但当原帖明确提供教程、案例、工作流、指南、模板、清单或成本方法，且评论表达求、想要、需要、想了解、求分享等资源获取意愿并符合目标客户画像时，标 medium，并在 matchReason 中说明原帖资源上下文。广告、同行引流或不匹配画像的候选标 irrelevant。",
         "仅按用户本人公开表达判断。不要把笔记作者的需求归到评论者身上，不要推测未出现的预算、职业或联系方式。",
         "leadKey 和 noteId 必须原样回传输入中的值，不要编造。",
         ...(exclusion.length ? ["命中排除词的候选必须 qualified=false、tier=irrelevant，相关笔记 worthReading=false。"] : []),
@@ -1219,22 +1219,41 @@ function baselineLead(lead, index, leadKey = leadKeyOf(lead, index)) {
   return next;
 }
 
-function applyLeadUpdate(lead, update) {
-  const aiQualified = Boolean(update.qualified && update.tier !== "irrelevant");
+function applyLeadUpdate(lead, update, { noteWorthReading = true } = {}) {
+  const modelTier = TIERS.has(update?.tier) ? update.tier : "watch";
+  // Only promote conservative "watch" classifications to "medium" when the rule
+  // scorer detected deterministic resource-request context and neither the lead
+  // nor its source note was rejected as irrelevant. Never downgrade "high" to
+  // "medium", and never rescue "irrelevant" (spam/competitor/off-persona).
+  const resourceOverride = lead?.resourceInterest === true
+    && modelTier === "watch"
+    && noteWorthReading !== false;
+  const effectiveTier = resourceOverride ? "medium" : modelTier;
+  const aiQualified = resourceOverride || Boolean(update.qualified && modelTier !== "irrelevant");
+  const effectiveScore = resourceOverride
+    ? Math.max(update.fitScore, Math.min(59, Math.max(30, numeric(lead?.ruleIntentScore))))
+    : update.fitScore;
   const next = {
     ...lead,
     aiAnalyzed: true,
-    aiScore: update.fitScore,
-    aiTier: update.tier,
+    aiScore: effectiveScore,
+    aiTier: effectiveTier,
     aiQualified,
     buyerStage: update.buyerStage,
     painPoint: update.painPoint,
     matchReason: update.matchReason,
     suggestedAngle: update.suggestedAngle,
     scoreSource: "ai",
-    intentScore: update.fitScore,
-    tier: aiQualified ? update.tier : "irrelevant",
+    intentScore: effectiveScore,
+    tier: aiQualified ? effectiveTier : "irrelevant",
   };
+  if (resourceOverride) {
+    const contextNote = "原帖明确提供资料、教程、案例或工作流，评论表达资源获取意愿";
+    const modelReason = clean(update.matchReason, 200);
+    next.matchReason = modelReason && !modelReason.includes("原帖明确提供")
+      ? clean(`${contextNote}；${modelReason}`, 120)
+      : contextNote;
+  }
   delete next.recommendedChannel;
   return next;
 }
@@ -1671,9 +1690,21 @@ export async function analyzeXhsLeadsWithModel({
       failures.push(...slot.failures);
       failureCodes.push(...slot.failureCodes);
     }
-    const analyzed = enforceExclusions(keyed.map((lead, idx) => (
-      updatesByIndex.has(idx) ? applyLeadUpdate(lead, updatesByIndex.get(idx)) : lead
-    )));
+    const noteWorthById = new Map();
+    for (const insight of noteInsights) {
+      const previous = noteWorthById.get(insight.noteId);
+      if (!previous || insight.relevanceScore > previous.relevanceScore) {
+        noteWorthById.set(insight.noteId, insight);
+      }
+    }
+    const analyzed = enforceExclusions(keyed.map((lead, idx) => {
+      if (!updatesByIndex.has(idx)) return lead;
+      const noteId = ident(lead?.sourceNoteId);
+      const noteWorthReading = noteId && noteWorthById.has(noteId)
+        ? noteWorthById.get(noteId).worthReading
+        : true;
+      return applyLeadUpdate(lead, updatesByIndex.get(idx), { noteWorthReading });
+    }));
     const status = succeeded && failedBatches ? "partial" : succeeded ? "complete" : "failed";
     const warning = failedBatches
       ? `${status === "partial" ? "部分批次分析失败，已保留未完成线索的规则评分。" : "线索分析失败，已保留规则评分。"}${failures[0]}`
