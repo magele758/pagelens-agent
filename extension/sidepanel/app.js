@@ -62,9 +62,7 @@ import {
   applyMerchantDefaultModel,
   isMerchantProfileLocked,
   loadUiProfile,
-  readMerchantSupportUnlocked,
   resolveMerchantWorkbenchUrl,
-  writeMerchantSupportUnlocked,
 } from "../lib/ui-profile.js";
 import { renderMultimodalFields, renderSettingsForm, stageCustomMultimodal } from "./settings-form.js";
 import { createSettingsPage, settingsFormPatch } from "./settings-page.js";
@@ -1237,37 +1235,19 @@ async function initMerchantProfile(uiProfile, flowRelease, { flowReleaseBaseUrl 
   if (!uiProfile?.isMerchant) return;
   const docEl = document.documentElement;
   docEl.dataset.uiProfile = "merchant";
-  if (readMerchantSupportUnlocked()) docEl.dataset.merchantUnlocked = "1";
+  delete docEl.dataset.merchantUnlocked;
   const brandEl = document.querySelector(".brand-name");
   if (brandEl && uiProfile.brandName) brandEl.textContent = uiProfile.brandName;
-
-  // 5-click on brand toggles engineer diagnostics view for remote support.
-  const brandBox = document.querySelector(".brand");
-  if (brandBox) {
-    let clicks = 0;
-    let timer = null;
-    brandBox.addEventListener("click", (event) => {
-      if (event.target?.closest?.("a")) return;
-      clicks += 1;
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(() => { clicks = 0; }, 2500);
-      if (clicks >= 5) {
-        clicks = 0;
-        const nextUnlocked = docEl.dataset.merchantUnlocked !== "1";
-        if (nextUnlocked) docEl.dataset.merchantUnlocked = "1";
-        else delete docEl.dataset.merchantUnlocked;
-        writeMerchantSupportUnlocked(nextUnlocked);
-        flashStatus(nextUnlocked ? "已开启工程师诊断视图（再点 5 次恢复精简版）" : "已恢复客户精简版界面", true);
-      }
-    });
-  }
 
   const updateConnectionUi = async () => {
     try {
       const data = await chrome.storage.local.get(["pl.crossBorderWorker.connection", "pl.crossBorderWorker.status"]);
       const conn = data?.["pl.crossBorderWorker.connection"];
       const st = data?.["pl.crossBorderWorker.status"];
-      const connected = Boolean(conn?.token && (st?.connected !== false));
+      const relay = (await chrome.runtime.sendMessage({ type: "pl.relay.status" }).catch(() => null))?.value;
+      const connected = relay?.enabled
+        ? relay.authenticated && relay.scope && ["relay_token", "leader_proxy"].includes(relay.mode)
+        : Boolean(conn?.token && st?.connected === true);
       const flowReleaseStatus = await readFlowReleaseStatus(flowRelease);
       const workbenchHref = resolveMerchantWorkbenchUrl({
         profileWorkbenchUrl: uiProfile.workbenchUrl,
@@ -1299,7 +1279,7 @@ async function initMerchantProfile(uiProfile, flowRelease, { flowReleaseBaseUrl 
   if (chrome?.storage?.onChanged?.addListener) {
     chrome.storage.onChanged.addListener((changes, area) => {
       if (area !== "local") return;
-      if (changes["pl.crossBorderWorker.connection"] || changes["pl.crossBorderWorker.status"]) {
+      if (changes["pagelens.relay.status.v1"] || changes["pl.crossBorderWorker.connection"] || changes["pl.crossBorderWorker.status"]) {
         void updateConnectionUi();
       }
     });

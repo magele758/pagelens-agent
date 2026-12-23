@@ -8647,6 +8647,20 @@ test("P1: setEnabled(false, { ifDisconnected: true }) preserves a connected rela
   }
 });
 
+test("bundled relay initializes once and respects saved preferences on upgrade", async () => {
+  for (const enabled of [undefined, false, true]) {
+    const storage = createMemoryStorage();
+    if (enabled !== undefined) await saveRelayConfig({ enabled }, storage);
+    const client = createRelayClient({ storage, sessionStorage: createMemoryStorage() });
+    await client.migrateDefaultDirect({ bundledRelay: true });
+    assert.equal((await loadRelayConfig(storage)).enabled, enabled ?? true);
+    await saveRelayConfig({ enabled: false }, storage);
+    const restarted = createRelayClient({ storage, sessionStorage: createMemoryStorage() });
+    await restarted.migrateDefaultDirect({ bundledRelay: true });
+    assert.equal((await loadRelayConfig(storage)).enabled, false);
+  }
+});
+
 test("migrateDefaultDirect disables legacy relay once, wakes direct polling, and preserves later opt-in", async () => {
   const storage = createMemoryStorage();
   const pollerEvents = [];

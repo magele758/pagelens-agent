@@ -27,6 +27,7 @@ import { restrictedUrl } from "../lib/chrome.js";
 import { clearActiveId, mergePage, saveSession, setActiveId } from "../lib/sessions.js";
 
 function setView(view) {
+  if (document.documentElement?.dataset?.uiProfile === "merchant") view = "chat";
   state.view = view;
   $("view-chat")?.classList.toggle("hidden", view !== "chat");
   $("view-settings")?.classList.toggle("hidden", view !== "settings");

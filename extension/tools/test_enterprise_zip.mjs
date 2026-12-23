@@ -1022,3 +1022,39 @@ test("企业打包拒绝带通配符的网关主机，绝不写入 host_permissi
     }
   }
 });
+
+test("installer profile pins the production ID, merchant UI and cross-border relay without a device identity", async () => {
+  const config = JSON.parse(readFileSync(new URL("../../scripts/installer/production.json", import.meta.url)));
+  const root = writeFixture();
+  const out = mkdtempSync(join(tmpdir(), "pagelens-installer-"));
+  try {
+    const panel = join(root, "extension", "sidepanel");
+    mkdirSync(panel, { recursive: true });
+    writeFileSync(join(panel, "index.html"), '<html lang="zh-CN">');
+    const built = await buildEnterpriseZip({
+      rootDir: root, outDir: out, channel: config.channel, manifestKey: config.key,
+      versionOverride: "0.14.0", flowReleaseBaseUrl: config.baseUrl, signingKeys: config.trustedPublicKeys,
+      uiProfile: "merchant", bundledRelay: true,
+    });
+    assert.equal(built.extensionId, "ancgkjlgkdeeihbaldclghfklikkcdfd");
+    assert.equal(built.extensionId, config.extensionId);
+    const files = readZip(readFileSync(built.zipPath));
+    const read = name => JSON.parse(entry(files, name).data.toString());
+    assert.equal(read("manifest.json").incognito, "spanning");
+    assert.equal(JSON.parse(readFileSync(built.metaPath)).incognito, "spanning");
+    assert.equal(read("ui-profile.json").bundledRelay, true);
+    assert.match(entry(files, "sidepanel/index.html").data.toString(), /data-ui-profile="merchant"/);
+    const defaults = read("flow-release-defaults.json");
+    assert.equal(defaults.industryCode, "6");
+    assert.equal(defaults.deviceId, "");
+    assert.equal(defaults.accountSlot, "");
+    assert.equal(defaults.locked, true);
+    assert.equal(defaults.allowUnverifiedDev, false);
+    assert.equal(defaults.channel, "prod");
+    assert.equal(defaults.baseUrl, "https://allinone.uban360.com/aipaas-cgw/ai-agent-node");
+    assert.ok(defaults.trustedPublicKeys["plf-prod-20261211"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(out, { recursive: true, force: true });
+  }
+});

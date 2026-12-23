@@ -31,6 +31,7 @@ import {
   isValidDeviceId,
   loadRelayConfig,
   readProfileMarker,
+  RELAY_CONFIG_STORAGE_KEY,
   RELAY_DEFAULT_DIRECT_MIGRATION_KEY,
   RELAY_LEASES_STORAGE_KEY,
   RELAY_STATUS_STORAGE_KEY,
@@ -2617,7 +2618,7 @@ export function createRelayClient(deps = {}) {
     return buildStatusSnapshot();
   }
 
-  function migrateDefaultDirect() {
+  function migrateDefaultDirect({ bundledRelay = false } = {}) {
     if (defaultDirectMigrated) return Promise.resolve({ migrated: false, disabledRelay: false });
     if (defaultDirectMigrationPromise) return defaultDirectMigrationPromise;
     const run = (async () => {
@@ -2635,6 +2636,16 @@ export function createRelayClient(deps = {}) {
         await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
         defaultDirectMigrated = true;
         return { migrated: false, disabledRelay: false };
+      }
+      if (bundledRelay) {
+        // Only initialize a clean profile. Never re-enable an opted-out or revoked device.
+        if (await storage.get(RELAY_CONFIG_STORAGE_KEY) == null &&
+            !await readRelayRevocation() && !await readSharedRevocation() && !explicitRelayOptIn) {
+          await saveRelayConfig({ enabled: true }, storage);
+        }
+        await storage.set(RELAY_DEFAULT_DIRECT_MIGRATION_KEY, true);
+        defaultDirectMigrated = true;
+        return { migrated: true, disabledRelay: false };
       }
       const config = await loadRelayConfig(storage);
       if (explicitRelayOptIn) {

@@ -1,0 +1,9 @@
+{
+  "baseUrl": "https://allinone.uban360.com/aipaas-cgw/ai-agent-node",
+  "channel": "prod",
+  "trustedPublicKeys": {
+    "plf-prod-20261211": "MCowBQYDK2VwAyEAiU/WPcewn8K9hkLCeq2a8TXT8uSdU/VmTucdOosIVC8="
+  },
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApwmTHUAxR6PVhTQXo4U0kfB7pO1EuYMJEp1tIQxlIODF6bAWYDJwq6iqMxwGI+FNmUOU6ukoiUkW8uLYbY9Q5EhugPzMYwNp3B8CmKGLARw/BGUuIRjx60YixksuXqQ8F3OF06gEr02z6o6KvjSWriIHkw/LzAA3o+B2l68VN2BrIrtCdGys/vdbVTkfzf1DjzqTztgkT+0lbmH7p2d/iK203cyAH1g0+5pafwA9q0UM2iCKRyRgtO9352YKSoFt/zcBa8K+cn7dFzUeW3NzHR9rcfnTV28GaZtGEm6Br3hDcpB36zwe2f7ornShQ7Csyga639P275+8SyXKCs7JXQIDAQAB",
+  "extensionId": "ancgkjlgkdeeihbaldclghfklikkcdfd"
+}

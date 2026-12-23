@@ -10,7 +10,7 @@
  * 这里使用固定 DOS 时间戳；能缩小的文件用确定性 DEFLATE（method 8），否则 STORE。
  */
 import { createHash } from "node:crypto";
-import { copyFileSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { crc32, deflateRawSync } from "node:zlib";
@@ -193,14 +193,14 @@ function mergeGatewayWorkbenchPattern(manifest, baseUrl) {
   }
 }
 
-export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl, uiProfile = "full" }) {
+export function buildEnterpriseManifest(source, { version, manifestKey, baseUrl, uiProfile = "full", bundledRelay = false }) {
   if (!source || typeof source !== "object" || Array.isArray(source)) fail("manifest.json 必须是对象");
   if (source.manifest_version !== 3) fail("企业 ZIP 只打包 Manifest V3");
   const manifest = structuredClone(source);
   manifest.version = assertPackVersion(version);
   const key = normalizeManifestKey(manifestKey);
   manifest.key = key.base64;
-  manifest.incognito = "not_allowed";
+  manifest.incognito = bundledRelay && uiProfile === "merchant" ? "spanning" : "not_allowed";
   // 企业工作流可以在没有用户手势的情况下从 Service Worker 执行；仅提升源清单已声明的可选权限。
   const elevatedPermissions = ENTERPRISE_ELEVATED_PERMISSIONS.filter((permission) =>
     manifest.optional_permissions?.includes(permission),
@@ -403,9 +403,10 @@ function zipStore(files) {
   return Buffer.concat([...parts, cd, eocd]);
 }
 
-function defaultsDocument({ channel, baseUrl, signingKeys, deviceId = "", accountSlot = "" }) {
+function defaultsDocument({ bundledRelay, channel, baseUrl, signingKeys, deviceId = "", accountSlot = "" }) {
   return {
     accountSlot,
+    ...(bundledRelay ? { industryCode: "6", taskPollingEnabled: true } : {}),
     allowUnverifiedDev: false,
     baseUrl,
     channel,
@@ -442,13 +443,13 @@ function writeUnpacked(files, destRoot) {
   }
 }
 
-function releaseMetaDocument({ channel, extensionId, fileName, version, zipSha256, sizeBytes }) {
+function releaseMetaDocument({ incognito, channel, extensionId, fileName, version, zipSha256, sizeBytes }) {
   return {
     channel,
     extensionId,
     extension_id: extensionId,
     fileName,
-    incognito: "not_allowed",
+    incognito,
     schemaMax: FLOW_SCHEMA_VERSION_MAX,
     schema_max: FLOW_SCHEMA_VERSION_MAX,
     shellVersion: version,
@@ -603,6 +604,7 @@ export async function buildEnterpriseZip({
   uiProfile = "full",
   workbenchUrl = "",
   merchantBundle = false,
+  bundledRelay = false,
   fetchKeys = false,
   cookie = "",
   fetchImpl,
@@ -646,6 +648,7 @@ export async function buildEnterpriseZip({
     manifestKey: resolvedManifestKey,
     baseUrl,
     uiProfile: resolvedUiProfile,
+    bundledRelay,
   });
   const fileName = `pagelens-enterprise-${packChannel}-${version}.zip`;
   const staging = join(output, `.staging-${process.pid}-${Date.now()}`);
@@ -660,10 +663,18 @@ export async function buildEnterpriseZip({
         signingKeys: keys,
         deviceId: packedDeviceId,
         accountSlot: packedAccountSlot,
+        bundledRelay: bundledRelay && resolvedUiProfile === "merchant",
       })));
     }
     if (resolvedUiProfile === "merchant") {
+      // Apply the profile before first paint, including during a slow SW wake.
+      const panel = join(staging, "sidepanel/index.html");
+      if (existsSync(panel)) {
+        const html = readFileSync(panel, "utf8").replace(/<html\b/i, '<html data-ui-profile="merchant"');
+        writeFileSync(panel, html);
+      }
       writeFileSync(join(staging, "ui-profile.json"), stableStringify({
+        ...(bundledRelay ? { bundledRelay: true } : {}),
         brandName: MERCHANT_BRAND_NAME,
         gatewayBaseUrl: baseUrl,
         profile: "merchant",
@@ -675,6 +686,7 @@ export async function buildEnterpriseZip({
     const zipSha256 = createHash("sha256").update(zipBytes).digest("hex");
     const sizeBytes = zipBytes.length;
     const releaseMeta = releaseMetaDocument({
+      incognito: manifest.incognito,
       channel: packChannel,
       extensionId,
       fileName,
@@ -697,6 +709,7 @@ export async function buildEnterpriseZip({
       const bundleSha256 = zipSha256;
       const bundleMetaPath = join(output, "release-meta-merchant.json");
       const bundleMeta = releaseMetaDocument({
+        incognito: manifest.incognito,
         channel: packChannel,
         extensionId,
         fileName: bundleFileName,

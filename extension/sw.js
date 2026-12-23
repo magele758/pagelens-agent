@@ -1,3 +1,4 @@
+import { loadUiProfile } from "./lib/ui-profile.js";
 import { applyOptionalLocalSettings } from "./lib/storage.js";
 import { installBridge } from "./lib/bridge/index.js";
 import {
@@ -131,11 +132,12 @@ chrome.tabs.onUpdated.addListener(onHostedTabUpdated);
 restoreDailyOperations().catch(() => {});
 restoreHosted().catch(() => {});
 syncAgentInboxAlarm().catch(() => {});
-const defaultDirectReady = relayClient.migrateDefaultDirect()
+const defaultDirectReady = loadUiProfile()
+  .then(profile => relayClient.migrateDefaultDirect({ bundledRelay: profile.bundledRelay === true }))
   .catch(() => ({ migrated: false, disabledRelay: false }));
 defaultDirectReady.then(async () => {
-  await relayClient.kick();
-  await flowTasks.restoreAlarmOnWake();
+  await relayClient.kick().catch(() => {});
+  await flowTasks.restoreAlarmOnWake().catch(() => {});
   await privateTemu.wake();
 }).catch(() => {});
 // Kick once shortly after SW starts so agents do not wait a full alarm period (no-op when disabled).
@@ -151,7 +153,7 @@ chrome.runtime.onInstalled.addListener((details) => {
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
   defaultDirectReady.then(async () => {
-    await relayClient.kick();
+    await relayClient.kick().catch(() => {});
     await flowTasks.kick();
   }).catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -180,7 +182,7 @@ chrome.runtime.onStartup.addListener(() => {
   hubService.ensureAlarm().catch(() => {});
   hubService.kick();
   defaultDirectReady.then(async () => {
-    await relayClient.kick();
+    await relayClient.kick().catch(() => {});
     await flowTasks.kick();
   }).catch(() => {});
   chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});

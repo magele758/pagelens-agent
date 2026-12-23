@@ -132,6 +132,10 @@ test('panel fixture preserves focus-stage flex layout and hides focus/merchant-o
     // Verify merchant-mode.css rules also remain active when data-ui-profile="merchant" is enabled.
     document.documentElement.dataset.uiProfile = 'merchant';
     assert.equal(window.getComputedStyle(merchantBadge).display, 'inline-flex', '#merchant-conn-badge should show in merchant profile');
+    for (const button of document.querySelectorAll('.header .icon-btns > button')) {
+      const hidden = window.getComputedStyle(button).display === 'none';
+      assert.equal(hidden, button.id !== 'btn-new', 'merchant toolbar: ' + button.id);
+    }
     assert.equal(window.getComputedStyle(document.getElementById('btn-debug-export')).display, 'none', 'merchant profile should hide developer chrome');
   } finally {
     dom.window.close();

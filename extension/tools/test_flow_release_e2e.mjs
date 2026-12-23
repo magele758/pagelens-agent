@@ -201,6 +201,7 @@ test("enterprise sidepanel gates both entry points and uses newly resolved, sign
   assert.equal(byId("workflow-shell-update-link").getAttribute("href"), "https://downloads.example.test/pagelens-0.12.2.zip");
   assert.equal(byId("btn-ptc-flow").dataset.updateAvailable, "true");
   assert.equal(byId("btn-settings").dataset.updateAvailable, "true");
+  assert.match(byId("merchant-update").textContent, /0\.12\.2.*新版安装包.*重新加载/);
 
   const zipSha = "0123456789abcdef".repeat(4);
   byId("workflow-catalog-close").click();

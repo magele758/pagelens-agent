@@ -19,6 +19,7 @@ export function normalizeUiProfile(raw) {
   return {
     profile,
     isMerchant: profile === MERCHANT_PROFILE,
+    ...(profile === MERCHANT_PROFILE && input.bundledRelay === true ? { bundledRelay: true } : {}),
     gatewayBaseUrl,
     workbenchUrl,
     brandName,
