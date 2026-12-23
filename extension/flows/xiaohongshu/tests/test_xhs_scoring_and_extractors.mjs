@@ -183,6 +183,43 @@ test("scoreLeadIntent separates high, medium, and watch", () => {
   assert.ok(scoreLeadIntent("求链接").reasons.some(reason => reason.includes("高意向")));
 });
 
+test("resource requests inherit intent from the note context and ignore negations/false positives", () => {
+  const noteContext = "后续会分享真实店铺案例、具体工作流和成本测算方法";
+  const resource = scoreLeadIntent("求", DEFAULT_INTENT_KEYWORDS, noteContext);
+  assert.equal(resource.resourceInterest, true);
+  assert.equal(resource.intentScore, 34);
+  assert.equal(resource.tier, "medium");
+  assert.ok(resource.reasons.some(reason => reason.includes("原帖明确提供")));
+  assert.equal(scoreLeadIntent("求分享", DEFAULT_INTENT_KEYWORDS, noteContext).resourceInterest, true);
+  assert.equal(scoreLeadIntent("想要一份", DEFAULT_INTENT_KEYWORDS, noteContext).resourceInterest, true);
+  assert.equal(scoreLeadIntent("求", DEFAULT_INTENT_KEYWORDS, "普通生活记录").resourceInterest, false);
+  for (const text of ["不需要", "我不需要，谢谢", "不想要这个", "要求太高了", "市场需求很大", "供不应求"]) {
+    assert.equal(scoreLeadIntent(text, DEFAULT_INTENT_KEYWORDS, noteContext).resourceInterest, false, text);
+  }
+  const extracted = extractAndRankLeads([{
+    noteId: "note-resource-1",
+    url: "https://www.xiaohongshu.com/explore/note-resource-1",
+    title: "跨境店铺实操工作流与成本测算方法",
+    content: "评论区留言发模板",
+    likes: 120,
+    commentCount: 3,
+    commentsKnown: true,
+    authorId: "author-res",
+    authorName: "分享作者",
+    comments: [
+      { userId: "buyer-res", nickname: "求模板卖家", text: "求" },
+      { userId: "neg-res", nickname: "路人甲", text: "我不需要" },
+    ],
+  }], { minLikes: 50, minComments: 3, includeAuthors: true });
+  const buyer = extracted.leads.find(lead => lead.userId === "buyer-res");
+  const neg = extracted.leads.find(lead => lead.userId === "neg-res");
+  const author = extracted.leads.find(lead => lead.userId === "author-res");
+  assert.equal(buyer?.resourceInterest, true);
+  assert.equal(buyer?.tier, "medium");
+  assert.equal(neg?.resourceInterest, false);
+  assert.equal(author?.resourceInterest, false);
+});
+
 test("extractAndRankLeads merges people across notes and keeps the strongest intent", () => {
   const notes = [
     {

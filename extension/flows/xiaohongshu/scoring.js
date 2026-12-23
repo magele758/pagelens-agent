@@ -25,6 +25,15 @@ const QUESTION_MARKERS = Object.freeze(["?", "？", "吗", "呢", "请问", "求
 const PAIN_PATTERNS = Object.freeze(["怎么办", "太难", "踩坑", "避坑", "纠结", "求助", "不会", "搞不定", "踩雷", "难用", "崩溃", "焦虑", "迷茫"]);
 const DEMAND_PATTERNS = Object.freeze(["想要", "需要", "求推荐", "有没有", "哪里", "怎么", "多少钱", "链接", "购买", "想买", "想入", "种草", "适合", "想了解", "蹲一个", "怎么买", "求链接"]);
 const COMMERCIAL_BONUS = /多少钱|怎么买|求链接|哪里买|有同款|求推荐/u;
+const RESOURCE_REQUEST_RE = /(?:求分享|求教程|求资料|求案例|求模板|求清单|求工作流|求一份|求发|求带|求指路|求链接|蹲资料|蹲一份|蹲一个|想了解|想要|需要|求)/u;
+const RESOURCE_CONTEXT_RE = /资料|教程|案例|工作流|流程|指南|手册|模板|清单|实操|成本测算|方法/u;
+
+function hasResourceRequest(text) {
+  const stripped = String(text ?? "")
+    .replace(/(?:不|没|无)(?:需要|想要)/gu, "")
+    .replace(/(?:要求|需求|追求|请求|哀求|乞求|苛求|强求|供不应求|实事求是|求同存异|求之不得|求学|求职|求医|求证|求稳|求快|求生)/gu, "");
+  return RESOURCE_REQUEST_RE.test(stripped);
+}
 
 const CSV_COLUMNS = Object.freeze([
   "用户ID", "昵称", "角色", "意向等级", "意向分", "匹配话题", "命中意向词",
@@ -510,18 +519,21 @@ export function filterAndRankNotes(notes = [], criteria = DEFAULT_COLLECTION_CRI
   };
 }
 
-export function scoreLeadIntent(text, intentKeywords = DEFAULT_INTENT_KEYWORDS) {
+export function scoreLeadIntent(text, intentKeywords = DEFAULT_INTENT_KEYWORDS, context = "") {
   const raw = String(text ?? "");
+  const contextText = String(context ?? "");
   const keywords = parseKeywordList(intentKeywords);
   const hits = keywords.filter(keyword => keyword && raw.includes(keyword));
   const questionHits = QUESTION_MARKERS.filter(marker => raw.includes(marker));
   const painHits = PAIN_PATTERNS.filter(pattern => raw.includes(pattern));
   const demandHits = DEMAND_PATTERNS.filter(pattern => raw.includes(pattern));
+  const resourceInterest = hasResourceRequest(raw) && RESOURCE_CONTEXT_RE.test(contextText);
   let intentScore = Math.min(54, hits.length * 18);
   if (questionHits.length) intentScore += 16;
   if (questionHits.length >= 2) intentScore += 8;
   intentScore += Math.min(24, (painHits.length + demandHits.length) * 8);
   if (COMMERCIAL_BONUS.test(raw)) intentScore += 10;
+  if (resourceInterest) intentScore += 18;
   intentScore = Math.round(clamp(intentScore, 0, 100));
   const tier = tierOf(intentScore);
   const reasons = [
@@ -531,6 +543,7 @@ export function scoreLeadIntent(text, intentKeywords = DEFAULT_INTENT_KEYWORDS) 
   if (painHits.length || demandHits.length) {
     reasons.push(`包含需求/痛点表达：${uniqueTexts([...painHits, ...demandHits]).join("、")}`);
   }
+  if (resourceInterest) reasons.push("原帖明确提供资料、教程、案例或工作流，评论表达了资源获取意愿");
   reasons.push(`意向分 ${intentScore}，等级${tierLabel(tier)}`);
   return {
     intentScore,
@@ -540,6 +553,7 @@ export function scoreLeadIntent(text, intentKeywords = DEFAULT_INTENT_KEYWORDS) 
     questionHits,
     painHits,
     demandHits,
+    resourceInterest,
     reasons,
   };
 }
@@ -668,6 +682,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
           leadTimestamp: authorTiming.leadTimestamp,
           leadAgeDays: authorTiming.leadAgeDays,
           reasons: intent.reasons,
+          resourceInterest: false,
         });
       }
     }
@@ -694,7 +709,8 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
         excludedExpired += 1;
         continue;
       }
-      const intent = scoreLeadIntent(text, rules.intentKeywords);
+      const noteContext = [note.title, note.content].filter(Boolean).join("\n");
+      const intent = scoreLeadIntent(text, rules.intentKeywords, noteContext);
       remember({
         userId,
         nickname,
@@ -717,6 +733,7 @@ export function extractAndRankLeads(notesWithDetails = [], criteria = DEFAULT_CO
         leadTimestamp: commentTiming.leadTimestamp,
         leadAgeDays: commentTiming.leadAgeDays,
         reasons: intent.reasons,
+        resourceInterest: intent.resourceInterest,
       });
     }
   }
