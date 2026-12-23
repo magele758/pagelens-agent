@@ -1,7 +1,8 @@
+import { startGuideSession } from "./guide-session.mjs";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { launchDetached, openWindowsGuide } from "./launch.mjs";
+import { launchDetached, openMacGuide, openWindowsGuide } from "./launch.mjs";
 import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { verifyWindowsStorage } from "./native/private-storage.mjs";
@@ -83,7 +84,7 @@ const chrome = win
     .filter(Boolean).map(dir => path.join(dir, "Google/Chrome/Application/chrome.exe")).find(file => fs.existsSync(file))
   : ["/Applications/Google Chrome.app", path.join(home, "Applications/Google Chrome.app")].find(file => fs.existsSync(file));
 const guide = path.join(root, "guide.html");
-const download = "https://www.google.com/chrome/";
+const guideUrl = async () => chrome ? startGuideSession(chrome, stable).catch(() => undefined) : undefined;
 if (win) {
   const script = [
     "Add-Type -AssemblyName System.Windows.Forms",
@@ -91,23 +92,27 @@ if (win) {
     "if ($answer -eq 'Yes') { exit 0 } else { exit 1 }",
   ].join("\n");
   process.env.PL_INFO = (pending ? "已更新本机助手。已有中继正在运行，注销并重新登录 Windows 后切换到新版。\n" : "本机助手已就绪。\n") +
-    (chrome ? "打开 Chrome 扩展管理页？" : "没有找到 Chrome，打开官方下载页？") + "\n选择“否”可跳过并查看手动安装说明。";
+    "打开 Chrome 扩展管理页？\n选择“否”可跳过并查看手动安装说明。";
   let accepted = false;
   try {
-    run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script]);
-    accepted = true;
+    if (chrome) {
+      run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command", script]);
+      accepted = true;
+    } else if (pending) {
+      run(system("WindowsPowerShell/v1.0/powershell.exe"), ["-NoProfile", "-NonInteractive", "-Command",
+        "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.MessageBox]::Show('注销并重新登录 Windows 后切换到新版中继。','PageLens')"]);
+    }
   } catch { /* Skipping Chrome is supported. */ }
-  const opened = await openWindowsGuide({ systemRoot: process.env.SystemRoot, chrome, accepted, stable, guide });
+  const opened = await openWindowsGuide({ systemRoot: process.env.SystemRoot, chrome, accepted, stable, guide, url: await guideUrl() });
   if (!opened) console.log("PAGELENS_MANUAL_SETUP");
 } else {
-  const prompt = chrome ? "打开 Chrome 扩展管理页？" : "未检测到 Chrome，打开官方下载页？";
-  try {
-    run("/usr/bin/osascript", ["-e", 'display dialog "本机助手已就绪。' + prompt + '" buttons {"跳过", "打开"} default button "打开" cancel button "跳过" with title "跨境助手" giving up after 20',
+  let accepted = false;
+  if (chrome) try {
+    run("/usr/bin/osascript", ["-e", 'display dialog "本机助手已就绪。打开 Chrome 扩展管理页？" buttons {"跳过", "打开"} default button "打开" cancel button "跳过" with title "跨境助手" giving up after 20',
       "-e", "if gave up of result then error number -128"]);
-    run("/usr/bin/open", chrome ? ["-a", chrome, "chrome://extensions/"] : [download]);
-  } catch { /* The guide has a manual fallback. */ }
-  for (const args of [["-R", stable], [guide]]) {
-    try { run("/usr/bin/open", args); }
-    catch { console.warn("本机助手已安装，请手动加载插件目录", stable); }
+    accepted = true;
+  } catch { /* Skipping Chrome is supported. */ }
+  if (!openMacGuide({ chrome, accepted, stable, guide, url: await guideUrl() }, run)) {
+    console.warn("本机助手已安装，请手动加载插件目录", stable);
   }
 }
