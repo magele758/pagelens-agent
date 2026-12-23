@@ -5463,3 +5463,47 @@ test("relay hands off only a confirmed, disconnected browser instance and isolat
   const clonePoll = await waitForRegistration(local, cloud, token, clone.welcome.deviceId);
   assert.equal(clonePoll.previousInstanceId, undefined);
 });
+
+test("renews only the active relay lease and stops on cloud rejection", testOptions, async (t) => {
+  let now = Date.now();
+  const local = await fixture(t, { now: () => now, pollIntervalMs: 60_000 });
+  const cloud = await mockCloud(t);
+  const company = scope("lease-renewal");
+  const token = "plr_mock-lease-renewal";
+  const account = cloud.addAccount(token, local.info.relayId);
+  const leader = await connectBrowser(t, local, localBootstrap(local));
+  reportLogin(leader, cloud, company);
+  replyToMintAt(leader, await leader.waitFor(TYPE.AUTH_MINT_RELAY_TOKEN), local, token, company, now + 600_000);
+  const follower = await connectBrowser(t, local, await pairWithLeader(local, leader));
+  reportDevice(follower);
+  const { deviceId } = follower.welcome;
+  await waitForRegistration(local, cloud, token, deviceId);
+  await until(() => account.streams.size, "lease renewal stream");
+  const task = { ...taskFor(deviceId), leaseExpiresAt: new Date(now + 60_000).toISOString() };
+  cloud.enqueue(token, task);
+  await follower.waitFor(TYPE.TASK_DISPATCH, (message) => message.task?.taskId === task.taskId);
+  const route = RELAY_ROUTES.heartbeat(task.taskId);
+  const session = [...local.daemon.sessions].find((s) => s.deviceId === deviceId);
+  const extended = now + 225_000;
+  cloud.responses.set(route, { ok: true, task: {
+    taskId: task.taskId, status: "claimed", leaseExpiresAt: new Date(extended).toISOString(),
+  } });
+  now += 45_001;
+  local.daemon.tick();
+  await until(() => session.lease?.expiresAt === extended, "renewed deadline");
+  const heartbeats = () => cloud.requests.filter((r) => r.path === route);
+  assert.equal(heartbeats().length, 1);
+  assert.equal(heartbeats()[0].token, token);
+  assert.equal(heartbeats()[0].body.deviceId, deviceId);
+  assert.equal(heartbeats()[0].body.leaseToken, task.leaseToken);
+  await until(() => !session.awaitingPong, "pong after heartbeat");
+  now += 20_000;
+  local.daemon.tick();
+  assert.equal(session.lease.taskId, task.taskId);
+  account.denials.set(route, { status: 409, body: { code: "lease_mismatch" } });
+  now += 26_000;
+  local.daemon.tick();
+  await follower.waitFor(TYPE.TASK_CANCEL, (message) => message.taskId === task.taskId);
+  assert.equal(session.lease, null);
+  assert.equal(heartbeats().length, 2);
+});

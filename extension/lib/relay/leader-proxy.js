@@ -23,6 +23,7 @@ export const LEADER_PROXY_ALLOWED_PATHS = Object.freeze([
   "/api/pagelens/flows/report",
   "/api/pagelens/flows/tasks/poll",
   "/api/pagelens/flows/tasks/:taskId/report",
+  "/api/pagelens/flows/tasks/:taskId/heartbeat",
   "/api/pagelens/relays/issue",
 ]);
 
@@ -39,7 +40,7 @@ const STATIC_POST_PATHS = new Set([
   RELAY_ISSUE_PATH,
 ]);
 
-const TASK_REPORT_PATH_RE = /^\/api\/pagelens\/flows\/tasks\/([A-Za-z0-9._~%-]{1,256})\/report$/;
+const TASK_LEASE_PATH_RE = /^\/api\/pagelens\/flows\/tasks\/([A-Za-z0-9._~%-]{1,256})\/(report|heartbeat)$/;
 const ENCODED_SLASH_RE = /%(?:2f|5c)/i;
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const COOKIE_FIELD_RE = /^(?:(?:set|cgw)[-_ ]?)?cookies?2?$/iu;
@@ -59,8 +60,8 @@ function isPlainObject(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
 
-function isValidTaskReportPath(path) {
-  const match = TASK_REPORT_PATH_RE.exec(path);
+function isValidTaskLeasePath(path) {
+  const match = TASK_LEASE_PATH_RE.exec(path);
   if (!match) return false;
   const rawTaskId = match[1];
   if (!rawTaskId || rawTaskId.includes("..") || ENCODED_SLASH_RE.test(rawTaskId)) return false;
@@ -87,7 +88,7 @@ export function isAllowedLeaderProxyPath(path, method = null) {
   let requiredMethod = "";
   if (path === IDENTITY_PATH) {
     requiredMethod = "GET";
-  } else if (STATIC_POST_PATHS.has(path) || isValidTaskReportPath(path)) {
+  } else if (STATIC_POST_PATHS.has(path) || isValidTaskLeasePath(path)) {
     requiredMethod = "POST";
   } else {
     return false;
@@ -618,14 +619,14 @@ export async function executeLeaderProxyFetch(request, deps = {}) {
   let relayToken;
   let target = path;
   if (deps.getTaskToken && req.body?.relayMode === "loopback"
-      && (path === FLOW_TASK_ROUTES.poll || isValidTaskReportPath(path))) {
+      && (path === FLOW_TASK_ROUTES.poll || isValidTaskLeasePath(path))) {
     relayToken = await deps.getTaskToken(beforeScope);
     if (!relayToken) {
       return { requestId, ok: false, status: 503, verifiedScope: null,
         body: { ok: false, code: "relay_credential_unavailable" } };
     }
     target = path === FLOW_TASK_ROUTES.poll ? RELAY_ROUTES.poll
-      : RELAY_ROUTES.report(decodeURIComponent(TASK_REPORT_PATH_RE.exec(path)[1]));
+      : RELAY_ROUTES[path.endsWith("/heartbeat") ? "heartbeat" : "report"](decodeURIComponent(TASK_LEASE_PATH_RE.exec(path)[1]));
   }
   const isDeviceEndpoint = path !== RELAY_ISSUE_PATH;
   const res = await performWhitelistedPost({

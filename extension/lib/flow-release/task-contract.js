@@ -47,6 +47,7 @@ export const RELAY_ROUTES = Object.freeze({
   revoke: (relayId) => `/api/pagelens/relays/${encodeURIComponent(String(relayId || ""))}/revoke`,
   status: (deviceId) => `/api/pagelens/relays/devices/${encodeURIComponent(String(deviceId || ""))}/status`,
   cancel: (taskId) => `/api/pagelens/flows/tasks/${encodeURIComponent(String(taskId || ""))}/cancel`,
+  heartbeat: (taskId) => `/api/pagelens/relays/tasks/${encodeURIComponent(String(taskId || ""))}/heartbeat`,
   report: (taskId) => `/api/pagelens/relays/tasks/${encodeURIComponent(String(taskId || ""))}/report`,
   resolve: "/api/pagelens/relays/flows/resolve",
   payload: "/api/pagelens/relays/flows/payload",

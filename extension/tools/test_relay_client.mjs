@@ -614,6 +614,7 @@ test("leader-proxy enforces strict PageLens path whitelist, never forwards arbit
     ["POST", "/api/pagelens/flows/report"],
     ["POST", "/api/pagelens/flows/tasks/poll"],
     ["POST", "/api/pagelens/flows/tasks/plt_12345/report"],
+    ["POST", "/api/pagelens/flows/tasks/plt_12345/heartbeat"],
     ["POST", "/api/pagelens/relays/issue"],
   ]) {
     assert.equal(isAllowedLeaderProxyPath(allowedPath, method), true, `expected allowed: ${method} ${allowedPath}`);
@@ -628,6 +629,7 @@ test("leader-proxy enforces strict PageLens path whitelist, never forwards arbit
     ["GET", "https://evil.example/api/identity"],
     ["GET", "//evil.example/api/identity"],
     ["POST", "/api/pagelens/flows/tasks/..%2fadmin/report"],
+    ["POST", "/api/pagelens/flows/tasks/..%2fadmin/heartbeat"],
     ["POST", "/api/pagelens/flows/tasks/a/b/report"],
     ["GET", "/api/identity?token=1"],
     ["POST", "/api/pagelens/flows/tasks/plt_1/report#frag"],
