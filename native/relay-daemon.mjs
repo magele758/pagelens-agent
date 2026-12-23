@@ -1852,6 +1852,8 @@ class RelayDaemon {
         this.send(session, MSG.TASK_CANCEL, { taskId: session.lease.taskId });
         session.lease = null;
         this.queuePoll(session);
+      } else if (session.lease?.nextHeartbeat <= now && session.ws.readyState === 1 && !session.awaitingPong) {
+        void this.renewTaskLease(session);
       }
       if (now >= session.nextPing && session.ws.readyState === 1) {
         if (session.awaitingPong) {
@@ -1863,6 +1865,45 @@ class RelayDaemon {
         session.ws.ping();
       }
       if (now >= session.nextPoll) this.pollSession(session);
+    }
+  }
+
+  async renewTaskLease(session) {
+    const { lease, scopeState: state, generation, deviceId } = session;
+    if (!lease || !state || lease.renewing || state.mode === "revoked" ||
+        (lease.edition && state.scope?.edition && lease.edition !== state.scope.edition)) return;
+    const epoch = state.editionEpoch;
+    lease.renewing = true;
+    try {
+      const response = await this.upstream(state, "heartbeat", {
+        deviceId, leaseToken: lease.leaseToken,
+      }, lease.taskId, { expectedEdition: lease.edition, session });
+      if (!this.sessions.has(session) || session.scopeState !== state || session.generation !== generation ||
+          state.editionEpoch !== epoch || session.lease !== lease || lease.expiresAt <= this.now()) return;
+      if (isDeviceRevokedResponse(response.status, response.body, { isDeviceEndpoint: true })) {
+        this.revokeDevice({ deviceId, state, reason: deviceRevokedReason(response.body) });
+        return;
+      }
+      const codes = errorCodesOf(response.body);
+      if ((response.status === 409 && codes.has("lease_mismatch")) ||
+          (response.status === 404 && codes.has("task_not_found"))) {
+        this.send(session, MSG.TASK_CANCEL, { taskId: lease.taskId });
+        session.lease = null;
+        this.queuePoll(session);
+        return;
+      }
+      const task = response.body?.task;
+      const deadline = Date.parse(task?.leaseExpiresAt);
+      if (response.status === 200 && response.body?.ok === true && task?.taskId === lease.taskId &&
+          task.status === "claimed" && Number.isFinite(deadline) && deadline > lease.expiresAt) {
+        lease.expiresAt = deadline;
+        lease.nextHeartbeat = this.now() + 45_000;
+      }
+    } catch {
+      // A transport failure never extends the local deadline or replays the task.
+    } finally {
+      lease.renewing = false;
+      if (lease.nextHeartbeat <= this.now()) lease.nextHeartbeat = this.now() + 10_000;
     }
   }
 
@@ -2590,8 +2631,8 @@ class RelayDaemon {
     if (state.mode === "relay_token" && token) {
       const tokenScope = state.tokenScope ?? state.scope;
       if (expectedEdition && tokenScope?.edition !== expectedEdition) return leaseMismatch();
-      const route = operation === "report"
-        ? RELAY_ROUTES.report(taskId)
+      const route = operation === "report" || operation === "heartbeat"
+        ? RELAY_ROUTES[operation](taskId)
         : (RELAY_ROUTES[operation] ?? (FLOW_OPERATIONS.has(operation) ? `/api/pagelens/relays/flows/${operation}` : ""));
       const response = await this.directRequest(state, route, token, body, { session });
       if (state.mode === "revoked") return revoked();
@@ -2612,7 +2653,7 @@ class RelayDaemon {
       this.fallback(state, token);
     }
     const route = operation === "poll" ? FLOW_TASK_ROUTES.poll
-      : operation === "report" ? FLOW_TASK_ROUTES.report(taskId) : `/api/pagelens/flows/${operation}`;
+      : operation === "report" || operation === "heartbeat" ? FLOW_TASK_ROUTES[operation](taskId) : `/api/pagelens/flows/${operation}`;
     const request = {
       method: "POST",
       path: route,
@@ -2902,6 +2943,7 @@ class RelayDaemon {
         taskId,
         leaseToken,
         edition: responseEdition,
+        nextHeartbeat: this.now() + 45_000,
         expiresAt: Number.isFinite(expiresAt) ? expiresAt : this.now() + 180_000,
       };
     }
