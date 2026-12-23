@@ -1,22 +1,148 @@
 <!doctype html>
-<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>跨境助手 · 连接浏览器</title>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="same-origin">
+<title>跨境助手 · Chrome 安装指南</title>
 <style>
-*{box-sizing:border-box}body{margin:0;color:#162542;background:linear-gradient(145deg,#edf4ff,#f8fbfe);min-height:100vh;font:16px/1.65 system-ui}
-main{margin:auto;padding:9vh 22px;width:min(100%,740px)}article{border:1px solid #dae6f8;padding:clamp(20px,5vw,44px);background:white;border-radius:24px;box-shadow:0 14px 56px #19427710}
-b{color:#06785c}h1{font-size:28px;margin:10px 0}ol{padding-left:24px}li{margin-bottom:14px}li::marker{font-weight:bold;color:#215bd4}
-code{background:#edf4ff;border-radius:6px;padding:3px 6px;overflow-wrap:anywhere}footer{border-top:1px solid #dae6f8;padding-top:16px;color:#49617f;font-size:14px}a{color:#154cb7}
+*{box-sizing:border-box}
+:root{font:15px/1.6 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;color:#182844;background:#f3f6fb;--blue:#2459da;--muted:#526580}
+body{margin:0;padding:clamp(16px,5vh,60px) 16px;background:radial-gradient(ellipse at top,#e2ecff,transparent 70%);min-height:100vh}
+main{max-width:1000px;margin:auto}
+header,.brand,.ready,.path,.steps,.actions,footer{display:flex;align-items:center;gap:10px}
+header,footer{justify-content:space-between;flex-wrap:wrap}
+header{margin:0 5px 18px}
+.brand{font-size:18px;font-weight:750}
+.ready{color:#08755c;font-weight:600;font-size:14px;gap:6px}
+article{background:white;padding:clamp(22px,4vw,44px);border-radius:24px;box-shadow:0 12px 45px #2449870c,0 0 0 1px #1e42800c}
+h1{font-size:clamp(25px,3.5vw,34px);letter-spacing:-.03em;line-height:1.3;margin:0 0 8px}
+p{margin:0;color:var(--muted)}
+.steps{gap:4%;margin:30px 0;justify-content:space-between}
+ol{padding:0;margin:0;list-style:none;flex:1}
+li{position:relative;padding-left:41px}
+li+li{margin-top:24px}
+li b{position:absolute;left:0;top:0;background:#e9f0ff;color:var(--blue);width:28px;line-height:28px;text-align:center;border-radius:50%}
+h2{font-size:17px;line-height:28px;margin:0 0 4px}
+li p,footer,details{font-size:14px}
+.actions{flex-wrap:wrap;gap:8px;margin:10px 0}
+a{color:var(--blue);text-decoration:none}
+a:hover{text-decoration:underline}
+button,.primary{display:inline-flex;align-items:center;gap:7px;cursor:pointer;line-height:1.4;font-family:inherit;font-size:14px;font-weight:600;min-height:38px;padding:7px 12px;border:1px solid #d8e1f1;border-radius:10px;background:white;color:#284572}
+button:hover{background:#f1f6ff;border-color:#b4c8ec;text-decoration:none}
+.primary{background:var(--blue);color:white;border-color:var(--blue)}
+.primary:hover{background:#1846bf;text-decoration:none}
+:focus-visible{outline:3px solid #709cfb;outline-offset:3px}
+.picture{width:52%;display:block}
+img{display:block;width:100%;height:auto;border-radius:18px}
+.path{background:#f5f8fd;border:1px solid #e3eaf5;padding:14px 16px;border-radius:14px;gap:14px;flex-wrap:wrap}
+.address{flex:1 1 255px;min-width:0}
+.address strong{font-size:13px;color:var(--muted)}
+code{display:block;overflow-wrap:anywhere;user-select:all;font:14px/1.5 ui-monospace,Consolas,monospace}
+footer{color:var(--muted);margin:18px 5px}
+summary{cursor:pointer;color:#324b73;font-weight:600}
+details[open]{flex-basis:100%}
+details p{margin:8px 0}
+@media(max-width:790px){main{max-width:590px}.steps{flex-direction:column;align-items:stretch;gap:24px}.picture{width:100%}.path{gap:10px}.address{flex-basis:100%}li+li{margin-top:20px}}
+@media(max-width:420px){body{padding:14px 10px}article{padding:20px 16px}.brand{font-size:16px}.ready{font-size:12px}.steps{margin:22px 0}.actions{gap:6px}button,.primary{padding:7px 9px;font-size:13px}}
 </style>
-<main><article><b>✓ 本机助手已安装</b>
-<h1>最后一步，连接你的浏览器</h1>
-<p>使用你平时经营店铺的浏览器和个人资料。已安装同一目录的插件时，点「重新加载」即可。</p>
-<ol><li>在 Chrome 地址栏输入 <code>chrome://extensions/</code> 并回车。使用 Brave 时输入 <code>brave://extensions/</code>。</li>
-<li>打开右上角的「开发者模式」，点「加载已解压的扩展程序」。</li>
-<li>选择已高亮的整个 <strong>extension</strong> 文件夹，也可以将它拖到扩展管理页。不要选外层目录，也不要删除或移动这个文件夹。<br><code id="folder"></code></li>
-<li>固定「跨境助手」，打开并登录跨境工作台。请在 Bot 确认浏览器在线，按提示授权。需要隐身窗口时，在扩展详情中开启「在无痕模式下启用」。</li></ol>
-<footer>暂时不安装插件可直接关闭此页。<a href="https://www.google.com/chrome/">下载 Chrome</a> · 升级前等正在执行的任务结束。运行新版安装包，到扩展管理页点「重新加载」，再刷新工作台。无需卸载旧插件。若 Windows 提示旧中继运行中，注销并重新登录后生效。</footer></article></main>
+</head>
+<body>
+<main>
+<header>
+  <div class="brand"><svg width="34" height="34" viewBox="0 0 34 34" aria-hidden="true"><rect width="34" height="34" rx="11" fill="#285de0"/><path d="M8 14h18v9a4 4 0 0 1-4 4H12a4 4 0 0 1-4-4Z" fill="#fff"/><path d="m6 14 4-7h14l4 7a4 4 0 0 1-7 2 5 5 0 0 1-8 0 4 4 0 0 1-7-2Z" fill="#a6d9ff"/><path d="M13 21q4 5 8 0" fill="none" stroke="#285de0" stroke-linecap="round" stroke-width="2"/></svg>跨境助手</div>
+  <div class="ready"><svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><circle cx="9" cy="9" r="9" fill="#098369"/><path d="m5 9 3 3 5-6" stroke="white" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>本机助手已安装</div>
+</header>
+<article>
+<h1>把跨境助手添加到 Chrome</h1>
+<p>请使用平时管理店铺的 Chrome 个人资料。已经安装过？在扩展管理页点「重新加载」即可。</p>
+<div class="steps">
+  <ol>
+    <li><b>1</b><h2>打开扩展管理页</h2>
+      <div class="actions"><a class="primary" id="extensions" href="chrome://extensions/" target="_blank" rel="noopener">chrome://extensions/ ↗</a>
+      <button type="button" data-copy="extensions">复制地址</button></div>
+      <p id="hint" role="status">若链接未打开，复制地址到 Chrome 地址栏，按回车。</p>
+    </li>
+    <li><b>2</b><h2>开启「开发者模式」</h2><p>打开页面右上角的开关，再点击左上角的<br>「加载已解压的扩展程序」。</p></li>
+    <li><b>3</b><h2>选择 extension 文件夹</h2><p>在选择框中定位到下方路径，选中整个文件夹并确认。完成后，登录跨境工作台查看浏览器是否在线。</p></li>
+  </ol>
+  <a class="picture" href="chrome-setup.svg" target="_blank" rel="noopener" aria-label="放大查看安装示意图"><img src="chrome-setup.svg" width="520" height="380" alt="扩展管理页示意图，标出了开发者模式、加载按钮和 extension 文件夹"></a>
+</div>
+<div class="path">
+  <div class="address"><strong>插件文件夹</strong><code id="folder" data-path=""></code></div>
+  <button type="button" data-copy="folder" aria-live="polite">复制路径</button>
+</div>
+</article>
+<footer>
+  <details><summary>找不到文件夹、升级或使用无痕窗口</summary>
+    <p id="locate"></p>
+    <p>请保留原文件夹。升级前等当前任务完成，覆盖安装后重新加载扩展，再刷新工作台。<span id="restart" hidden>若提示旧中继仍在运行，请注销并重新登录 Windows。</span></p>
+    <p>使用无痕窗口时，请在扩展的「详细信息」中打开「在无痕模式下启用」。</p>
+  </details>
+  <a href="https://www.google.com/chrome/" target="_blank" rel="noopener">下载 Chrome ↗</a>
+</footer>
+</main>
 <script>
-const windows = /^\/[A-Za-z]:/.test(location.pathname)
-const folder = decodeURIComponent(new URL(windows ? '../extension' : 'extension', location.href).pathname)
-document.getElementById('folder').textContent = windows ? folder.slice(1).replaceAll('/', '\\') : folder
-</script></html>
+const folder = document.getElementById('folder')
+const installed = decodeURIComponent(folder.dataset.path)
+const windows = installed ? /^[A-Za-z]:/.test(installed) : /^\/[A-Za-z]:/.test(location.pathname)
+const path = decodeURIComponent(new URL(windows ? '../extension' : 'extension', location.href).pathname)
+folder.textContent = installed || (windows ? path.slice(1).replaceAll('/', '\\') : path)
+const link = document.getElementById('extensions')
+const hint = document.getElementById('hint')
+const copyUrl = document.querySelector('[data-copy="extensions"]')
+link.addEventListener('click', async event => {
+  event.preventDefault()
+  if (installed && location.hostname === '127.0.0.1') {
+    try {
+      const result = await fetch('./extensions', {
+        method: 'POST', headers: { 'X-PageLens-Guide': 'open' }, credentials: 'omit',
+        redirect: 'error', signal: AbortSignal.timeout(3000),
+      })
+      if (result.status === 204) return
+    } catch { /* The temporary installation session may have ended. */ }
+  }
+  copyUrl.click()
+  hint.textContent = '请将地址粘贴到 Chrome 地址栏，按回车。'
+})
+document.getElementById('restart').hidden = !windows
+document.getElementById('locate').textContent = windows
+  ? '复制路径，粘贴到文件夹选择框的地址栏，按回车，再点「选择文件夹」。'
+  : '复制路径，在文件夹选择框按 ⇧ Shift + ⌘ Command + G，粘贴路径并按回车，再点「选择」。'
+for (const button of document.querySelectorAll('[data-copy]')) {
+  const label = button.textContent
+  let timer
+  button.addEventListener('click', async () => {
+    const source = document.getElementById(button.dataset.copy)
+    const text = source.href || source.textContent
+    try {
+      await navigator.clipboard.writeText(text)
+      button.textContent = '已复制 ✓'
+    } catch {
+      const input = document.createElement('textarea')
+      input.value = text
+      input.style.position = 'fixed'
+      input.style.opacity = '0'
+      document.body.append(input)
+      input.select()
+      let copied = false
+      try { copied = document.execCommand('copy') } catch {}
+      input.remove()
+      button.focus()
+      if (copied) button.textContent = '已复制 ✓'
+      else {
+        const range = document.createRange()
+        range.setStart(source.firstChild, 0)
+        range.setEnd(source.firstChild, text.length)
+        window.getSelection().removeAllRanges()
+        window.getSelection().addRange(range)
+        button.textContent = windows ? '按 Ctrl+C 复制' : '按 ⌘C 复制'
+      }
+    }
+    clearTimeout(timer)
+    timer = setTimeout(() => { button.textContent = label }, 2400)
+  })
+}
+</script>
+</body>
+</html>

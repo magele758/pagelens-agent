@@ -51,7 +51,7 @@ try {
   if (!manifest.permissions.includes("nativeMessaging")) throw Error("Shell lacks nativeMessaging");
   fs.writeFileSync(path.join(common, "extension-id"), shell.extensionId);
   fs.writeFileSync(path.join(common, "package.json"), JSON.stringify({ type: "module", version }));
-  for (const name of ["configure.mjs", "launch.mjs", "guide.html"]) fs.copyFileSync(path.join(here, name), path.join(common, name));
+  for (const name of ["configure.mjs", "launch.mjs", "guide-session.mjs", "guide.html", "chrome-setup.svg"]) fs.copyFileSync(path.join(here, name), path.join(common, name));
   fs.cpSync(path.join(repo, "native"), path.join(common, "native"), {
     recursive: true, filter: src => fs.statSync(src).isDirectory() ||
       (/\.mjs$/.test(src) && !/^(test_|live_hub_probe)|\.test\.mjs$/.test(path.basename(src))),
