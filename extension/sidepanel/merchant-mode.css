@@ -1,9 +1,4 @@
-/* Customer-lite ("merchant") sidepanel profile.
- * Activated ONLY when html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]).
- * Preserves native New Chat + History + simplified Settings + workbench connection pill,
- * while hiding developer/debugging/API-key/workflow chrome.
- */
-
+/* Merchant builds expose only New Chat in the header toolbar. */
 .merchant-conn-badge {
   display: none;
   align-items: center;
@@ -54,8 +49,14 @@ html[data-ui-profile="merchant"] .merchant-conn-badge {
   display: inline-flex;
 }
 
-html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
-  /* Header: keep brand, connection pill, New Chat, History, Flows, Settings */
+html[data-ui-profile="merchant"] {
+  .header .icon-btns > :not(#btn-new),
+  #btn-focus-rail-toggle,
+  #focus-sidebar,
+  #workflow-shortcuts,
+  #view-settings,
+  #view-history,
+  #view-review,
   #btn-debug-export,
   #btn-review,
   #btn-obsidian,
@@ -67,35 +68,15 @@ html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
     display: none !important;
   }
 
-  /* Chat view: hide internal developer/agent-hub chrome (keep workflow shortcuts visible) */
+  /* Chat view: hide internal developer/agent-hub chrome */
   #trust-bar,
   #recall-banner,
   #hub-online-bar,
   #hub-followup-strip,
   #delegate-tasks,
+  #model-line,
   #text-model-pick {
     display: none !important;
-  }
-
-  /* Settings view: hide advanced tabs, API-key provider editor, Obsidian, dev flow-release form */
-  .settings-tabs,
-  #settings-advanced,
-  #block-text,
-  #settings-heading-model,
-  #block-library,
-  #settings-heading-library,
-  #flow-release-dev-form,
-  #flow-release-ops-link,
-  [data-flow-release="base"],
-  [data-flow-release="device"],
-  [data-flow-release="local-guide"] {
-    display: none !important;
-  }
-
-  /* Show the friendly merchant status card in settings */
-  #settings-heading-merchant,
-  #block-merchant-status {
-    display: block !important;
   }
 }
 
@@ -121,4 +102,22 @@ html[data-ui-profile="merchant"]:not([data-merchant-unlocked="1"]) {
 .merchant-status-meta small {
   color: var(--muted, #666);
   font-size: 12px;
+}
+
+html:not([data-ui-profile="merchant"]) #merchant-update {
+  display: none;
+}
+
+html[data-ui-profile="merchant"] #merchant-update:not([hidden]) {
+  margin: 6px 10px;
+  padding: 8px 10px;
+  font-size: 12px;
+  border-radius: 8px;
+  background: #eff6ff;
+  color: #1e40af;
+}
+
+#merchant-update[data-required="true"] {
+  background: #fff7ed;
+  color: #9a3412;
 }

@@ -9,13 +9,26 @@ import { buildEnterpriseZip } from "../build-enterprise-zip.mjs";
 
 const here = import.meta.dirname;
 const repo = path.resolve(here, "../..");
-const [reference, cache, output, version] = process.argv.slice(2);
-if (!version || process.platform !== "darwin") throw Error("Usage: node scripts/installer/build.mjs <trusted merchant extension> <node archives> <output> <version> (macOS)");
-const read = name => JSON.parse(fs.readFileSync(path.join(reference, name), "utf8"));
-const { key } = read("manifest.json");
-const { baseUrl, trustedPublicKeys, channel } = read("flow-release-defaults.json");
+const [reference, cache, output, override] = process.argv.slice(2);
+const prod = reference === "--production";
+if (!output || process.platform !== "darwin" || (prod ? override : !override)) {
+  throw Error("Usage (macOS): npm run build:merchant -- <node archives> <empty output>");
+}
+const read = name => JSON.parse(fs.readFileSync(name, "utf8"));
+const version = prod ? read(path.join(repo, "package.json")).version : override;
+const config = prod ? read(path.join(here, "production.json")) : {
+  ...read(path.join(reference, "flow-release-defaults.json")),
+  key: read(path.join(reference, "manifest.json")).key,
+};
+const { key, baseUrl, trustedPublicKeys, channel } = config;
+if (prod && (version !== read(path.join(repo, "extension/manifest.json")).version ||
+    baseUrl !== "https://allinone.uban360.com/aipaas-cgw/ai-agent-node" || channel !== "prod" ||
+    !trustedPublicKeys?.["plf-prod-20261211"] || process.env.NODE_TLS_REJECT_UNAUTHORIZED === "0")) {
+  throw Error("Check production version, gateway, TLS and signing keys");
+}
 if (!key || !baseUrl?.startsWith("https://") || !Object.keys(trustedPublicKeys ?? {}).length) throw Error("Missing gateway, public keys or extension key");
 const out = path.resolve(output);
+if (fs.existsSync(out) && fs.readdirSync(out).length) throw Error("Use an empty output directory");
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "pagelens-build-"));
 const common = path.join(tmp, "common");
 const run = (bin, args, opts) => execFileSync(bin, args, { stdio: "inherit", ...opts });
@@ -26,10 +39,15 @@ try {
   fs.mkdirSync(common);
   const shell = await buildEnterpriseZip({
     rootDir: repo, outDir: out, versionOverride: version, channel, manifestKey: key,
-    uiProfile: "merchant", flowReleaseBaseUrl: baseUrl, signingKeys: trustedPublicKeys,
+    uiProfile: "merchant", bundledRelay: true, flowReleaseBaseUrl: baseUrl, signingKeys: trustedPublicKeys,
     unpackedDir: path.join(common, "extension"),
   });
   const manifest = JSON.parse(fs.readFileSync(path.join(common, "extension/manifest.json")));
+  if (prod && shell.extensionId !== config.extensionId) throw Error("Unexpected production extension ID");
+  const defaults = read(path.join(common, "extension/flow-release-defaults.json"));
+  if (defaults.baseUrl !== baseUrl || !defaults.locked || defaults.allowUnverifiedDev ||
+      defaults.accountSlot || defaults.deviceId || defaults.industryCode !== "6" ||
+      !read(path.join(common, "extension/ui-profile.json")).bundledRelay) throw Error("Invalid merchant defaults");
   if (!manifest.permissions.includes("nativeMessaging")) throw Error("Shell lacks nativeMessaging");
   fs.writeFileSync(path.join(common, "extension-id"), shell.extensionId);
   fs.writeFileSync(path.join(common, "package.json"), JSON.stringify({ type: "module", version }));
@@ -43,6 +61,13 @@ try {
     fs.copyFileSync(path.join(repo, "tools", name), path.join(common, "tools", name));
   }
   const artifacts = [shell.zipPath, shell.metaPath];
+  if (prod) {
+    const full = await buildEnterpriseZip({
+      rootDir: repo, outDir: path.join(out, "internal-full"), versionOverride: version,
+      channel, manifestKey: key, uiProfile: "full", flowReleaseBaseUrl: baseUrl, signingKeys: trustedPublicKeys,
+    });
+    artifacts.push(full.zipPath, full.metaPath);
+  }
   for (const line of fs.readFileSync(path.join(here, "node-sha256.txt"), "utf8").trim().split("\n")) {
     const [digest, file] = line.split(/\s+/);
     const archive = path.resolve(cache, file);
@@ -71,7 +96,7 @@ try {
       artifacts.push(dest + ".pkg");
     }
   }
-  fs.writeFileSync(path.join(out, "SHA256SUMS"), artifacts.map(f => sha(f) + "  " + path.basename(f) + "\n").join(""));
+  fs.writeFileSync(path.join(out, "SHA256SUMS"), artifacts.map(f => sha(f) + "  " + path.relative(out, f) + "\n").join(""));
   console.log("Built", shell.extensionId, baseUrl, out);
 } finally {
   fs.rmSync(tmp, { recursive: true, force: true });

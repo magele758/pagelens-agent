@@ -18,6 +18,16 @@ export { formatShellUpdateNotice };
 
 function renderTopbarUpdateIndicators(notice, doc = globalThis.document) {
   if (!doc) return;
+  const merchantUpdate = doc.getElementById("merchant-update");
+  if (merchantUpdate) {
+    merchantUpdate.hidden = !notice;
+    merchantUpdate.dataset.required = String(Boolean(notice?.required));
+    merchantUpdate.textContent = notice
+      ? (notice.required ? "请先升级跨境助手" : "跨境助手有新版本") +
+        (notice.latest ? " " + notice.latest : "") +
+        "。请向管理员领取新版安装包，安装后到扩展管理页重新加载。"
+      : "";
+  }
   const flowBtn = doc.getElementById("btn-ptc-flow");
   const settingsBtn = doc.getElementById("btn-settings");
   const buttons = [

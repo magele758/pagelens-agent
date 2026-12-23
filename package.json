@@ -1,11 +1,12 @@
 {
   "name": "pagelens",
-  "version": "0.12.32",
+  "version": "0.12.33",
   "private": true,
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
     "bundle:agent-loop": "node scripts/bundle-agent-loop.mjs",
+    "build:merchant": "npm run bundle:agent-loop && node scripts/installer/build.mjs --production",
     "build:company": "node scripts/build-enterprise-zip.mjs",
     "dev:company": "node scripts/setup-company-dev.mjs",
     "host:install": "node native/install-native-host.mjs",

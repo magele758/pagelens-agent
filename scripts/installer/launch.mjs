@@ -22,7 +22,7 @@ export async function openWindowsGuide({ systemRoot, chrome, accepted, stable, g
   const openUrl = url => launch(handler, ["url.dll,FileProtocolHandler", url]);
   const actions = [];
   if (accepted) actions.push(() => chrome ? launch(chrome, ["chrome://extensions/"]) : openUrl("https://www.google.com/chrome/"));
-  actions.push(() => launch(explorer, [stable]));
+  actions.push(() => launch(explorer, ["/select,", stable]));
   actions.push(() => openUrl(pathToFileURL(guide, { windows: true }).href));
   const results = await Promise.allSettled(actions.map(async action => action()));
   return results.every(result => result.status === "fulfilled");

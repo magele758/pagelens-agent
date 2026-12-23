@@ -12,9 +12,9 @@ code{background:#edf4ff;border-radius:6px;padding:3px 6px;overflow-wrap:anywhere
 <p>使用你平时经营店铺的浏览器和个人资料。已安装同一目录的插件时，点「重新加载」即可。</p>
 <ol><li>在 Chrome 地址栏输入 <code>chrome://extensions/</code> 并回车。使用 Brave 时输入 <code>brave://extensions/</code>。</li>
 <li>打开右上角的「开发者模式」，点「加载已解压的扩展程序」。</li>
-<li>选择 <strong>extension</strong> 文件夹。不要选外层目录，也不要删除或移动这个文件夹。<br><code id="folder"></code></li>
-<li>固定「跨境助手」，打开工作台并登录，检查插件设置里的本机中继状态。</li></ol>
-<footer>暂时不安装插件可直接关闭此页。<a href="https://www.google.com/chrome/">下载 Chrome</a> · 更新时重新运行安装包，再到扩展管理页刷新插件。若 Windows 提示旧中继运行中，注销并重新登录后生效。</footer></article></main>
+<li>选择已高亮的整个 <strong>extension</strong> 文件夹，也可以将它拖到扩展管理页。不要选外层目录，也不要删除或移动这个文件夹。<br><code id="folder"></code></li>
+<li>固定「跨境助手」，打开并登录跨境工作台。请在 Bot 确认浏览器在线，按提示授权。需要隐身窗口时，在扩展详情中开启「在无痕模式下启用」。</li></ol>
+<footer>暂时不安装插件可直接关闭此页。<a href="https://www.google.com/chrome/">下载 Chrome</a> · 升级前等正在执行的任务结束。运行新版安装包，到扩展管理页点「重新加载」，再刷新工作台。无需卸载旧插件。若 Windows 提示旧中继运行中，注销并重新登录后生效。</footer></article></main>
 <script>
 const windows = /^\/[A-Za-z]:/.test(location.pathname)
 const folder = decodeURIComponent(new URL(windows ? '../extension' : 'extension', location.href).pathname)

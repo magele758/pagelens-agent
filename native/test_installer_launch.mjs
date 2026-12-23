@@ -15,7 +15,7 @@ test("Explorer lives in SystemRoot and the URL handler lives in System32", async
   assert.equal(await openWindowsGuide(options, (...args) => calls.push(args)), true);
   assert.deepEqual(calls, [
     [options.chrome, ["chrome://extensions/"]],
-    ["D:\\Windows\\explorer.exe", [options.stable]],
+    ["D:\\Windows\\explorer.exe", ["/select,", options.stable]],
     ["D:\\Windows\\System32\\rundll32.exe", ["url.dll,FileProtocolHandler", "file:///C:/Users/%E5%BC%A0%20%E6%96%87/PageLens/app-1/guide.html"]],
   ]);
 });
@@ -26,7 +26,7 @@ test("skipping Chrome still offers the folder and guide, download requires accep
     await openWindowsGuide({ ...options, chrome: undefined, accepted }, (...args) => calls.push(args));
     assert.equal(calls.length, accepted ? 3 : 2);
     if (accepted) assert.equal(calls[0][1][1], "https://www.google.com/chrome/");
-    assert.equal(calls.at(-2)[1][0], options.stable);
+    assert.deepEqual(calls.at(-2)[1], ["/select,", options.stable]);
     assert.match(calls.at(-1)[1][1], /guide\.html$/);
   }
 });
