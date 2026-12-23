@@ -167,6 +167,7 @@ const QUICK_CONNECT_IDLE = "点击即可直接连接网关并接收 Bot 任务�
 const QUICK_CONNECT_OK = "已一键连接，可直接接收 Bot 任务（无需安装命令行或配对码）。";
 const QUICK_CONNECT_RELAY = "已通过本机中继连接，可直接接收 Bot 任务。";
 const QUICK_CONNECT_NEED_URL = "请先在下方填写公司网关地址后再点「一键连接」。";
+const PASSIVE_LOGIN = "工作台登录已失效，请点击「打开管理台 / 登录」。登录后会自动检测连接。";
 const QUICK_CONNECT_LOGIN = "尚未登录公司工作台，已为你打开登录页；登录完成后回来再点一次「一键连接」即可，无需命令行或配对码。";
 const QUICK_CONNECT_BUSY = "连接中…";
 const QUICK_CONNECT_PENDING = "连接配置已保存，正在等待轮询确认登录状态…";
@@ -1957,8 +1958,8 @@ export function bindFlowReleasePanel(root, {
         || /正在等待轮询确认登录状态/.test(String(status?.textContent || ""));
       if (statusStale || quickStale || connected || waiting) {
         quickConnectAwaitingConfirmation = false;
-        presentQuickConnectAlert(QUICK_CONNECT_LOGIN);
-        void openLoginTab(revealOpsLink());
+        presentQuickConnectAlert(PASSIVE_LOGIN);
+        revealOpsLink();
         return;
       }
       revealOpsLink();
@@ -1979,8 +1980,8 @@ export function bindFlowReleasePanel(root, {
     if (relayHealthy && !quickConnectInFlight && lastPollerStatus?.state === "relay_connected"
         && !pollerBlocksQuickConnect(lastPollerStatus) && !isDeviceRevoked(current, lastPollerStatus)) {
       quickConnectViaRelay = true;
-      if (quickStatus?.textContent === QUICK_CONNECT_LOGIN) quickStatusLocked = false;
-      if (status?.textContent === QUICK_CONNECT_LOGIN) setStatus(QUICK_CONNECT_RELAY, "ok");
+      if ([QUICK_CONNECT_LOGIN, PASSIVE_LOGIN].includes(quickStatus?.textContent)) quickStatusLocked = false;
+      if ([QUICK_CONNECT_LOGIN, PASSIVE_LOGIN].includes(status?.textContent)) setStatus(QUICK_CONNECT_RELAY, "ok");
     }
     if (quickStatusLocked || quickConnectInFlight) {
       if (quickConnect) {
