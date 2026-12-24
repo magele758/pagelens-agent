@@ -8,7 +8,7 @@ const key = name => normalizeShopName(name).toLowerCase();
 
 // Only the verified local relay can open a local supplier form. Keep contact
 // data off the task queue on the server and out of the conversation.
-export async function routeFulfillment({ action, payload, api, scope, check, normal, primary, privateRunner,
+export async function routeFulfillment({ action, payload, api, scope, check, normal, recover, primary, privateRunner,
   request = fetch, identity = fetchGatewayIdentity, prepare = prepareTemuFulfillment }) {
   const { route, shopName, shopId } = payload;
   const state = await primary.getStatus();
@@ -32,6 +32,13 @@ export async function routeFulfillment({ action, payload, api, scope, check, nor
     return rule.browserIds;
   };
   const ids = await authorize();
+  // A signed-out browser has no shop to probe. Prove the local regular
+  // window is still authorized without implying any seller is logged in.
+  if (action === 'temu-fulfillment-shop' && payload.verifyWindow === true) {
+    if (!ids.includes(state.deviceId) || payload.windowMode !== 'normal' || route) reject();
+    await check();
+    return { windowMode: 'normal', route: { botId, relayId: state.relayId, deviceId: state.deviceId } };
+  }
   const second = await privateRunner.status();
   const candidates = [];
   const include = (deviceId, mode) => ids.includes(deviceId) && (!route || route.deviceId === deviceId) &&
@@ -63,8 +70,9 @@ export async function routeFulfillment({ action, payload, api, scope, check, nor
     return matches[0];
   }
   if (candidates.length !== 1) reject();
-  return candidates[0].run((scoped, read) => prepare(scoped, payload, async () => {
+  const [candidate] = candidates;
+  return candidate.run((scoped, read, privateLogin) => prepare(scoped, payload, async () => {
     const shop = await read();
     if (!match(shop) || (shop.accountId || '') !== payload.accountId || !(await authorize()).includes(route.deviceId)) reject();
-  }));
+  }, candidate.mode === 'private' ? privateLogin : payload.accountId ? recover : undefined));
 }

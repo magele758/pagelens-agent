@@ -442,6 +442,12 @@ export function platformAccountRequest(input) {
       }
       if ((routed || action === 'temu-fulfillment-shop') && ['.', '..'].includes((route || input).botId)) invalid();
       if (action === 'temu-fulfillment-shop') {
+        if (input.verifyWindow === true) {
+          exactFields(input, ['action', 'shopName', 'windowMode', 'botId', 'verifyWindow']);
+          if (input.windowMode !== 'normal' || input.shopName !== '') invalid();
+          field(input, 'botId', 180, true);
+          return { action, payload: input };
+        }
         exactFields(input, ['action', 'shopName', 'windowMode', ...(routed ? ['route', 'shopId'] : ['botId'])]);
         if (!['normal', 'private', ''].includes(input.windowMode) || (!input.shopName && !input.windowMode) ||
             (routed && (!input.shopName || !numericIdentity.test(field(input, 'shopId', 24, true))))) invalid();

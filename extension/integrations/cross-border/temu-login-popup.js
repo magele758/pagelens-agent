@@ -399,7 +399,8 @@ export async function loginTemuFromSource(source, credential, {
         // Regional authentication can return directly to the homepage, orders or traffic.
         // The caller verifies the shop and resumes its own allowlisted URL, never redirectUrl.
         if (listPaths.has(route) || regional && (sellerHomes.has(route) ||
-            ['/main/flux-analysis', '/activity/marketing-activity/log'].includes(route))) {
+            ['/main/flux-analysis', '/activity/marketing-activity/log', '/mmsos/shipping-address.html',
+              '/mmsos/shipping-templates.html'].includes(route))) {
           const view = await execute(original.id, inspectHostedSellerPage, regional
             ? ['temu', { identityOnly: true, preferSellerHeader: true, expectedUrl: original.url }] : ['temu']);
           const live = await get(original.id);
