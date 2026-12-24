@@ -50,7 +50,7 @@ function fixture(existing, delayedMeasurements = false) {
       <p>确认切换填写方式？切换后将清空原填写的尺码和参数信息</p><button>确认</button><button>取消</button>
     </div>
     <div id="notice" hidden>
-      <h3>【新功能】高合身率 TOP 商品</h3><button>我知道了</button>
+      <h3>【新功能】高合身率 TOP 商品</h3><button>关闭</button><button>我知道了</button>
     </div>
     <div id="other-notice"><h3>其他平台提示</h3><button>我知道了</button></div>
   </main>`, { url: href, runScripts: "outside-only" });
@@ -88,7 +88,8 @@ function fixture(existing, delayedMeasurements = false) {
     editor.hidden = false;
     id("notice").hidden = false;
   });
-  button(id("notice"), "我知道了").addEventListener("click", () => { actions.noticed++; id("notice").hidden = true; });
+  button(id("notice"), "我知道了").addEventListener("click", () => { actions.forbidden++; });
+  button(id("notice"), "关闭").addEventListener("click", () => { actions.noticed++; id("notice").hidden = true; });
   mode.addEventListener("click", event => { event.preventDefault(); id("switch").hidden = false; });
   button(id("switch"), "确认").addEventListener("click", () => {
     actions.switched++;

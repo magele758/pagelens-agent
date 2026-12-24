@@ -445,24 +445,23 @@ export async function temuApparelPage({ href, kind, key, value, alternate, allow
   function sizeTip() {
     const title = "【新功能】高合身率TOP商品";
     const isTitle = node => visible(node) && clean(node.textContent).replace(/\s+/gu, "") === title;
-    const buttons = [...document.querySelectorAll('button,[role="button"]')].filter(node => visible(node) &&
-      clean(node.textContent) === "我知道了" && !node.disabled && !node.matches('[aria-disabled="true"],[data-disabled="true"]'));
-    const matches = buttons.filter(node => {
-      for (let area = node.parentElement, depth = 0; area && depth < 7 && !area.matches("body,main") && area !== root; area = area.parentElement, depth++) {
-        if (buttons.some(other => other !== node && area.contains(other))) return false;
-        const headings = [...area.querySelectorAll("h1,h2,h3,h4,[role=heading],span,div")].filter(isTitle);
-        if (headings.length) return true;
-      }
-      return false;
-    });
-    return matches.length === 1 ? matches[0] : null;
+    const heading = [...document.querySelectorAll("h1,h2,h3,h4,[role=heading],span,div")].find(isTitle);
+    for (let area = heading?.parentElement, depth = 0; area && depth < 7 && !area.matches("body,main") && area !== root; area = area.parentElement, depth++) {
+      const buttons = [...area.querySelectorAll('button,[role="button"],[data-testid="beast-core-modal-icon-close"]')].filter(visible);
+      if (!buttons.length) continue;
+      const closes = buttons.filter(node => !node.closest('a,[disabled],[type="submit"],[aria-disabled="true"],[data-disabled="true"]') &&
+        (clean(node.textContent) === "关闭" || (node.dataset.testid === "beast-core-modal-icon-close" && !node.closest('button,[role="button"]'))));
+      return { close: closes.length === 1 ? closes[0] : null };
+    }
+    return null;
   }
 
   async function dismissSizeTip() {
     if (!onPage()) return fail("PAGE_CHANGED", "Temu 商品草稿已变化。");
     const tip = sizeTip();
     if (!tip) return { ok: true, status: "unchanged" };
-    tip.click();
+    if (!tip.close) return fail("MODAL_BLOCKED", "尺码提示没有关闭入口，未点击确认。");
+    tip.close.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
     const deadline = Date.now() + 2800;
     let absent = 0;
     do {
