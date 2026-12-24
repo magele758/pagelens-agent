@@ -203,6 +203,7 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
     // Supplier sheets and the workbench often use Chinese names, but Temu's
     // Chinese UI renders the origin selector in English. Never infer origin from site.
     let us = false;
+    let uk = false;
     if (draft.country) {
       const regions = ['zh', 'en'].map(lang => new Intl.DisplayNames(lang, { type: 'region', fallback: 'none' }));
       const aliases = code => regions.map(r => r.of(code)).filter(Boolean);
@@ -216,6 +217,7 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
       }
       const regionBox = () => group('国家/地区')?.querySelector('input[data-testid*="select"]');
       us = names.includes('United States');
+      uk = names.includes('United Kingdom');
       if (!names.includes(regionBox()?.value) &&
           (!await select('国家/地区', names) || !await until(() => names.includes(regionBox()?.value)))) return 'unverified';
     }
@@ -260,7 +262,17 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
     if (draft.country && draft.address && location.href === expectedUrl) {
       const address = input('详细地址');
       const search = group('地址搜索')?.querySelector('input[placeholder*="街道"]');
-      const parts = us && draft.address.match(/^([^,]+),\s*([^,]+),\s*([a-z .]+?)\s+(\d{5})(?:,\s*(?:USA|US|United States(?: of America)?|美国))?$/iu);
+      let parts = us && draft.address.match(/^([^,]+),\s*([^,]+),\s*([a-z .]+?)\s+(\d{5})(?:,\s*(?:USA|US|United States(?: of America)?|美国))?$/iu);
+      if (uk) {
+        // UK warehouse records may put the building before the street.
+        // Match the postcode + county + town exactly, keeping both street components.
+        const fields = draft.address.trim().replace(/,\s*(?:United Kingdom|UK|GB|英国)$/iu, '').split(/\s*,\s*/u);
+        const postal = fields.pop().match(/^([a-z]{1,2}\d[\da-z]?)\s*(\d[a-z]{2})$/iu);
+        const county = fields.pop();
+        const town = fields.pop();
+        if (postal && county && town && fields.length && fields.every(Boolean))
+          parts = [draft.address, fields.join(', '), town, county, (postal[1] + ' ' + postal[2]).toUpperCase()];
+      }
       const manual = parts && one(all('div,span,button,a').filter(n =>
         text(n) === '手动输入地址' && ![...n.children].some(c => text(c) === '手动输入地址')));
       if (address) {
