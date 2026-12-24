@@ -16,6 +16,7 @@ export async function prepareTemuFulfillment(api, target, check) {
   const tab = await api.tabs.create({ url: origin + path, active: true });
   const targetFrame = { tabId: tab.id, frameIds: [0] };
   let opened = false;
+  let checkedUrl;
   while (!signal.aborted) {
     await new Promise(resolve => setTimeout(resolve, 350));
     const page = await api.tabs.get(tab.id);
@@ -27,10 +28,14 @@ export async function prepareTemuFulfillment(api, target, check) {
     if (url.origin !== origin || (!createPath && url.pathname !== path)) break;
     if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) return { status: 'region-shop' };
     await check();
-    const notice = await clearTemuNotices(api, page);
+    const notice = await clearTemuNotices(api, page, checkedUrl === page.url ? 0 : 3200);
+    checkedUrl = page.url;
     if (notice === 'blocked') return { status: 'blocked' };
     if (notice === 'closed' || notice === 'changed') continue;
+    if (notice === 'protected' && !opened && !target.viewOnly) return { status: 'blocked' };
     if (target.viewOnly) return { status: 'view' };
+    await check();
+    if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) return { status: 'region-shop' };
     const [reply] = await api.scripting.executeScript({ target: targetFrame, func: fulfillmentStep,
       args: [page.url, kind, opened ? draft : { warehouse: draft.warehouse, template: draft.template || '' }, opened] });
     const result = reply?.result;
@@ -52,6 +57,7 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   const warehouse = kind === 'warehouse';
   if (!opened) {
+    if (all('[data-testid="beast-core-modal"],[role="dialog"],[role="alertdialog"],[aria-modal=true]').length) return 'wait';
     const label = warehouse ? '创建发货仓库' : '创建运费模板';
     const btn = one(all('button').filter(n => text(n) === label && !n.disabled));
     const heading = warehouse ? '仓库名称' : '模板名称';

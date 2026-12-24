@@ -1,6 +1,6 @@
 // Serialized into the top frame. Close one visible overlay at a time and recheck
 // the page. Never accept a notice, toggle consent, or dismiss a task's form.
-export async function dismissTemuNotices(expectedUrl) {
+export async function dismissTemuNotices(expectedUrl, settleMs = 0) {
   const allowed = () => location.href === expectedUrl &&
     /^https:\/\/agentseller(?:-us|-eu)?\.temu\.com\/(?!auth(?:\/|$)|login)/i.test(location.href);
   const modal = '[data-testid="beast-core-modal"],[role="dialog"],[role="alertdialog"],[aria-modal="true"],dialog[open]';
@@ -11,6 +11,9 @@ export async function dismissTemuNotices(expectedUrl) {
   };
   const label = n => (n.innerText || n.textContent || '').trim();
   const close = /^(关闭|稍后再说|暂不|暂不开启|稍后提醒|跳过|close|not now|dismiss|×|✕|x)$/iu;
+  // Temu loads the store header before the shipping list and free-shipping overlay.
+  // Bound the extra observation to initial navigation, never leave an observer behind.
+  const deadline = Date.now() + Math.min(settleMs, 3500);
   const clicked = new Set();
   while (allowed()) {
     const dialogs = [...document.querySelectorAll(modal)].filter(visible);
@@ -19,6 +22,10 @@ export async function dismissTemuNotices(expectedUrl) {
       const box = n.getBoundingClientRect();
       return document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)?.closest(modal) === n;
     });
+    if ((!top || !label(top)) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      continue;
+    }
     if (!top) return clicked.size ? 'closed' : 'clear';
     const text = label(top);
     if (top.querySelector('input:not([type="hidden"]):not([type="checkbox"]),textarea,select,iframe,[contenteditable=true],[role=combobox]') ||
@@ -39,6 +46,10 @@ export async function dismissTemuNotices(expectedUrl) {
       const box = n.getBoundingClientRect();
       return n.contains(document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2));
     });
+    if (!button && notice && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 120));
+      continue;
+    }
     if (!button) return notice ? 'blocked' : 'protected';
     if (!notice && [...top.querySelectorAll('button,[role=button]')].some(n =>
       /^(确定|确认|提交|保存|同意|继续|ok|confirm|submit|save)$/i.test(label(n)))) return 'protected';
@@ -52,9 +63,9 @@ export async function dismissTemuNotices(expectedUrl) {
   return 'changed';
 }
 
-export async function clearTemuNotices(api, tab) {
+export async function clearTemuNotices(api, tab, settleMs = 0) {
   const [result] = await api.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] },
-    world: 'ISOLATED', func: dismissTemuNotices, args: [tab.url] });
+    world: 'ISOLATED', func: dismissTemuNotices, args: [tab.url, settleMs] });
   return result?.result ?? 'changed';
 }
 

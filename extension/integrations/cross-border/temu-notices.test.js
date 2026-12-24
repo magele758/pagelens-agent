@@ -13,7 +13,7 @@ function page(html, current = url) {
     e.target.closest('[data-testid=beast-core-modal],[role=dialog]')?.remove();
   });
   const run = window.eval('(' + dismissTemuNotices.toString() + ')');
-  return { clicks, run: () => run(url) };
+  return { clicks, doc: window.document, run: ms => run(url, ms) };
 }
 
 const terms = '<div data-testid="beast-core-modal"><svg data-testid="beast-core-modal-icon-close" id="x"></svg>' +
@@ -50,4 +50,12 @@ test('rechecks for late popups before each script on flow-created seller tabs on
   await step();
   await assert.rejects(step, /提示未能关闭/);
   assert.deepEqual(calls, ['business', 'dismissTemuNotices', 'business', 'dismissTemuNotices']);
+});
+
+test('initial shipping page waits for the asynchronously mounted agreement, closes it without accepting', async () => {
+  const p = page('<button>创建运费模板</button>');
+  const result = p.run(400);
+  setTimeout(() => p.doc.body.insertAdjacentHTML('beforeend', terms), 65);
+  assert.equal(await result, 'closed');
+  assert.deepEqual(p.clicks, ['x']);
 });
