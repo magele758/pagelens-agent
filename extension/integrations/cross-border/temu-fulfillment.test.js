@@ -27,7 +27,7 @@ test('a different seller or a regional login redirect never receives any draft f
       if (func === fulfillmentStep) sent++;
       return [{ result: { status: 'ready', name: 'Store', shopId: '999' } }];
     } } };
-    assert.equal((await prepareTemuFulfillment(api, target, async () => {})).status, 'unverified');
+    assert.equal((await prepareTemuFulfillment(api, target, async () => {})).status, redirect ? 'region-login' : 'region-shop');
   }
   assert.equal(sent, 0);
 });

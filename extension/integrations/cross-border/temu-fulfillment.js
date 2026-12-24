@@ -1,3 +1,4 @@
+import { clearTemuNotices } from './temu-notices.js';
 import { TEMU_REGION_ORIGINS } from '../../flows/temu/hosted/sessions.js';
 import { confirmTemuPageShop } from './temu-shop.js';
 
@@ -22,9 +23,13 @@ export async function prepareTemuFulfillment(api, target, check) {
     if (page.pendingUrl || page.status !== 'complete' || page.url === 'about:blank') continue;
     const url = new URL(page.url);
     const createPath = kind === 'template' && opened && url.pathname === '/mmsos/shipping-templates-create.html';
+    if (url.origin === origin && url.pathname.startsWith('/auth/')) return { status: 'region-login' };
     if (url.origin !== origin || (!createPath && url.pathname !== path)) break;
-    if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) break;
+    if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) return { status: 'region-shop' };
     await check();
+    const notice = await clearTemuNotices(api, page);
+    if (notice === 'blocked') return { status: 'blocked' };
+    if (notice === 'closed' || notice === 'changed') continue;
     if (target.viewOnly) return { status: 'view' };
     const [reply] = await api.scripting.executeScript({ target: targetFrame, func: fulfillmentStep,
       args: [page.url, kind, opened ? draft : { warehouse: draft.warehouse, template: draft.template || '' }, opened] });

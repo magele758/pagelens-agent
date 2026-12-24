@@ -1,3 +1,4 @@
+import { withTemuNotices } from './temu-notices.js';
 import { hostedSession } from '../../flows/temu/hosted/sessions.js';
 import { enrichTemuShopOperations } from './temu-ops-enrichment.js';
 import { normalizeShopName, isVerifiedTemuShop } from './temu-shop.js';
@@ -28,7 +29,7 @@ const labels = {
 
 export async function executeCrossBorderTask(task, context, overrides = {}) {
   return withTaskIndicator(overrides.api ?? globalThis.chrome, labels[task.action],
-    api => dispatch(task, context, overrides, { api }), context?.signal);
+    api => dispatch(task, context, overrides, { api: withTemuNotices(api, context?.signal) }), context?.signal);
 }
 
 async function dispatch(task, context, {
