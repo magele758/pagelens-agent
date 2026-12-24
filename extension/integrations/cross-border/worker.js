@@ -181,6 +181,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
     }
     const fillsTemuForm = task.action === 'list' && task.params?.platform === 'temu' && task.params.mode === 'fill';
     const mayWrite = mutatingActions.has(task.action) && !fillsTemuForm ||
+      task.action === 'campaign_preview' && task.params?.submitEnrollment === true ||
       task.action === 'pricing_preview' && task.params?.executionMode === 'configured';
     const entry = { deviceId: config.deviceId, id: task.id, lease: task.lease, action: task.action, mayWrite };
     await storage.set({ [JOURNAL]: entry });
