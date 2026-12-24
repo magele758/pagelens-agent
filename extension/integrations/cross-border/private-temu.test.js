@@ -108,6 +108,12 @@ test('independent storage, close or account change stops routing, never closes u
     } };
   const runner = createPrivateRunner(deps);
   assert.equal((await runner.connect('target')).online, true);
+  await runner.withShop(scope, 'main', async (scoped, read) => {
+    assert.equal(scoped.privateWindowId, 2);
+    assert.equal((await read()).shopId, '72');
+  });
+  await assert.rejects(runner.withShop({ ...scope, userId: 'other' }, 'main', assert.fail));
+  await assert.rejects(runner.withShop(scope, 'other', assert.fail));
   await runner.removed(1);
   assert.equal(disconnected, 0);
   await runner.removed(2);

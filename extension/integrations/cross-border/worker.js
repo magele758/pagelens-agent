@@ -1,3 +1,4 @@
+import { routeFulfillment } from './fulfillment-route.js';
 import { prepareTemuFulfillment } from './temu-fulfillment.js';
 import { grantTemuToken } from './temu-grant.js';
 import { manageTiktokShop } from './tiktok-shop.js';
@@ -75,7 +76,7 @@ export function workerEndpoint(input) {
 
 export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute, setAlarm, clearAlarm, temuLogin,
     focusTab = async () => false,
-    readWorkbenchScope, contentWorkbench, loginPermissionFlow, readCurrentPricingShop,
+    fulfillmentRelay, readWorkbenchScope, contentWorkbench, loginPermissionFlow, readCurrentPricingShop,
     interval = setInterval, clearInterval: clear = clearInterval,
     schedule = setTimeout, unschedule = clearTimeout, now = Date.now } = {}) {
   let running;
@@ -693,6 +694,16 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
       return { closed: true };
     }
     const invoke = async (operation = action) => {
+      if (operation === 'temu-fulfillment-shop' || operation === 'temu-fulfillment-draft' && payload.route) {
+        if (!fulfillmentRelay) throw platformAccountError('platform-account-fulfillment-route');
+        return routeFulfillment({ ...fulfillmentRelay(), api, action, payload, scope: browserScope,
+          normal: () => temuLogin.managePlatformAccounts('check-shop', {}, config, browserScope),
+          check: async () => {
+            await requireWorkbenchScope(sender, browserScope);
+            await requireConnection(config);
+          },
+        });
+      }
       if (operation === 'temu-grant' || operation === 'temu-fulfillment-draft') {
         const check = async () => {
           await requireConnection(config);
@@ -775,11 +786,11 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
   } };
 }
 
-export function installCrossBorderWorker({ api = chrome, execute }) {
+export function installCrossBorderWorker({ api = chrome, execute, fulfillmentRelay }) {
   const contentWorkbench = createContentWorkbenchTransport(api);
   const loginPermissionFlow = installTemuLoginPermissionFlow(api, (...args) => worker.resumeTemuLogin(...args));
   const worker = createCrossBorderWorker({
-    api, storage: api.storage.local, fetcher: createWorkerFetcher(api), execute,
+    fulfillmentRelay, api, storage: api.storage.local, fetcher: createWorkerFetcher(api), execute,
     temuLogin: api.storage.session && createTemuLoginAccounts(api),
     contentWorkbench, loginPermissionFlow,
     focusTab: (tabId, isCurrent) => focusTemuTaskTab(api, tabId, isCurrent),

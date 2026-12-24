@@ -109,6 +109,22 @@ export function privateTasks({ api, binding, verify, account, signal, probe = ve
     return receipt;
   }
   return {
+    withShop(fn) {
+      // Serialize local cards with incoming relay tasks for this exact binding.
+      const operation = queue.then(async () => {
+        const read = async () => {
+          await verify();
+          await account?.check?.();
+          const shop = await probe(api, account, AbortSignal.any([signal, AbortSignal.timeout(30000)]), false);
+          await verify();
+          if (shop.shopId !== binding.shopId || shop.shopName !== binding.shopName) throw Error(mismatch);
+          return shop;
+        };
+        return fn(api, read);
+      });
+      queue = operation.catch(() => {});
+      return operation;
+    },
     listSupportedFlows: () => [],
     listCapabilities: () => capabilities,
     executeDispatchedTask(task, options) {
@@ -177,6 +193,7 @@ export function createPrivateRunner({ api, primary, worker, confirm, makeClient 
         flowTasks: tasks, alarms: { async create() {}, async clear() {} },
         bridgeExecutor: { async execute() { return { ok: false, errorCode: 'unsupported_capability' }; } },
       });
+      active.tasks = tasks;
       active.client = client;
       await client.connect();
       // An extension reload clears storage.session. Resume only this window,
@@ -251,5 +268,20 @@ export function createPrivateRunner({ api, primary, worker, confirm, makeClient 
     const binding = current?.binding || (await session.get(bindingKey))[bindingKey] || (await api.storage.local.get(resumeKey))[resumeKey];
     if (binding?.windowId === id && (!current || current.binding.windowId === id)) await stop();
   }
-  return { connect, stop, status, wake, removed };
+  async function withShop(scope, deviceId, fn) {
+    const active = current;
+    const verify = async () => {
+      const snapshot = await status();
+      if (!active?.tasks || current !== active || !snapshot.online || snapshot.deviceId !== deviceId ||
+          !matchesPlatformAccountScope(scope, active.binding.scope)) throw Error(mismatch);
+    };
+    await verify();
+    return active.tasks.withShop((scoped, read) => fn(scoped, async () => {
+      await verify();
+      const shop = await read();
+      await verify();
+      return shop;
+    }));
+  }
+  return { connect, stop, status, wake, removed, withShop };
 }
