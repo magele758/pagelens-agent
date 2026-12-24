@@ -90,6 +90,7 @@ export async function executeCampaignPreview(params, context, {
   const submit = params?.submitEnrollment === true;
   if (submit && (approved !== true || !auto || !fullInventory || !site || !shopName || program || fixed))
     throw Error('仅支持已核实店铺和站点的自动报名。');
+  const scopedBook = pricingSource === 'campaign_workbook';
   const published = pricingSource === 'shop_pricing';
   const publishedBook = published ? publishedWorkbookPricing(params) : undefined;
   if (platform !== 'temu' || !['scan', 'prefill', 'auto'].includes(phase) ||
@@ -102,7 +103,7 @@ export async function executeCampaignPreview(params, context, {
     (site !== undefined && !site) || (keyword !== undefined && !keyword) ||
     !idList(activityIds, /^[\w.-]{1,128}$/u) || !idList(spuIds, spuPattern) ||
     (requestedRef != null && (phase !== 'prefill' || !campaignRefPattern.test(requestedRef))) ||
-    (pricingSource != null && pricingSource !== 'online' && !published) ||
+    (pricingSource != null && pricingSource !== 'online' && !published && !scopedBook) ||
     (published && (!auto || !publishedBook || program !== undefined || enrollmentPolicy !== undefined)) ||
     (minimumCny !== undefined && !published) ||
     (program !== undefined && (program !== 'traffic' || !auto)) ||
@@ -142,31 +143,43 @@ export async function executeCampaignPreview(params, context, {
   await progress('读取活动报价规则');
   const onlineBook = pricingSource === 'online' ? onlinePricingBook(pricingSheet) : undefined;
   if (!auto && pricingSource === 'online' && !onlineBook) return review('没有可用于本次活动核算的腾讯核价表，请先同步。');
+  if (scopedBook) {
+    const positive = value => Number.isFinite(value) && value > 0;
+    const rows = pricingSheet?.quotes;
+    if (!shopName || pricingSheet?.shopName !== shopName || !pricingSheet.snapshotId || !pricingSheet.shopId ||
+        !Array.isArray(rows) || !rows.length || rows.some(row => !row?.style || !row.country ||
+          row.currency !== 'CNY' || !positive(row.listing) || !positive(row.floor) || !positive(row.activity) ||
+          !positive(row.costAfterSales) || row.listing < row.floor || !Array.isArray(row.skuIds) ||
+          !row.skuIds.length || !row.skuIds.every(id => typeof id === 'string' && spuPattern.test(id))))
+      return review('请先同步该店货盘和在售商品，核对站点、SKU 与活动底价。');
+  }
   let local;
   try {
-    local = fixed || published ? undefined : await loadPricing(onlineBook ? { book: onlineBook } : undefined);
+    local = fixed || published || scopedBook ? undefined : await loadPricing(onlineBook ? { book: onlineBook } : undefined);
   } catch (error) {
     if (!auto) throw error;
     data.issues.push('当前本地报价无法读取。');
   }
   const minMargin = requestedMargin ?? (auto ? local?.campaignMarginPct : undefined) ?? 20;
   if (!fixed) data.minMargin = minMargin;
-  const book = onlineBook || local?.book;
+  const book = scopedBook ? { quotes: pricingSheet.quotes, bySku: true } : onlineBook || local?.book;
   if (!auto && !fixed && !book?.quotes?.length) {
     data.issues.push('请在浏览器助手的「款式核价与活动价」导入本地 Excel 并关联商品货号，然后重新核算。');
     return review('未读取到活动核价表。');
   }
   const pricing = { book, bindings: local?.bindings };
   const referencePolicy = auto && !enrollmentPolicy && book?.quotes?.length
-    ? { kind: 'workbookReference', book: { quotes: book.quotes }, bindings: local?.bindings || [], marginPct: minMargin } : undefined;
+    ? { kind: 'workbookReference', book: { quotes: book.quotes, ...(scopedBook && { bySku: true }) }, bindings: local?.bindings || [], marginPct: minMargin } : undefined;
   const workbookReference = referencePolicy?.book.quotes.some(row => row.currency === 'CNY' &&
     Number.isFinite(row.floor) && row.floor > 0 && Number.isFinite(row.listing) && row.listing >= row.floor &&
     temuCountryInMarket(row.country, country)) === true;
-  if (referencePolicy) data.referencePricing = true;
-  const resolveQuote = campaignPriceResolver(pricing, { reference: Boolean(referencePolicy) });
+  if (scopedBook && referencePolicy) referencePolicy.requireExactPrice = true;
+  if (referencePolicy && !scopedBook && !submit) data.referencePricing = true;
+  const resolveQuote = campaignPriceResolver(pricing, { reference: Boolean(referencePolicy) && !scopedBook && !submit });
   if (book) {
-    const source = onlineBook ? '腾讯文档' : bookSource(book);
+    const source = scopedBook ? '店铺货盘' : onlineBook ? '腾讯文档' : bookSource(book);
     data.book = {
+      ...(scopedBook && { snapshotId: pricingSheet.snapshotId }),
       styleCount: new Set(book.quotes.map((quote) => quote.style)).size,
       quoteCount: book.quotes.length,
       ...(source && { source }),
@@ -232,7 +245,7 @@ export async function executeCampaignPreview(params, context, {
       return review(inspected.data.status === 'empty' ? '已读取 Temu 商品流量页，当前待开启商品列表为空。'
         : '已核对当前店铺的流量加速入口和报价资料。');
     }
-    const refFor = id => campaignRef(account, id, onlineBook?.snapshotId, scoped);
+    const refFor = id => campaignRef(account, id, scopedBook ? pricingSheet.snapshotId : onlineBook?.snapshotId, scoped);
     const matchCampaign = async campaign => meetsScope(campaign) && (!requestedRef || await refFor(campaign.id) === requestedRef);
     const read = await scan({
       api,

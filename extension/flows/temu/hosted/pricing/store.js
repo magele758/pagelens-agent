@@ -97,6 +97,13 @@ export async function bindStyle(aliases, style, country) {
 }
 export function lookupProductQuote(state, product = {}) {
   if (!state?.book) return null;
+  if (state.book.bySku === true) {
+    // Shop campaigns must never inherit another shop's local SKU aliases or title guesses.
+    const country = countryName(product.pricingCountry || product.country || product.site);
+    const matches = state.book.quotes.filter(q => country && countryName(q.country) === country &&
+      q.skuIds.includes(String(product.skuId)));
+    return matches.length === 1 ? matches[0] : null;
+  }
   const aliases = productAliases(product);
   const sites = [].concat(product.pricingCountry || product.targetCountry || product.country || product.site || product.input?.pricingCountry || product.input?.targetCountry || product.input?.temu?.sites || product.input?.temu?.site || product.input?.sites || []).map(countryName).filter(Boolean);
   if (sites.length>1) return null;
