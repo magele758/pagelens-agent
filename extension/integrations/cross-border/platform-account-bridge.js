@@ -12,6 +12,7 @@ let configuredWorkbenchOrigins = new Set();
 let configuredOriginsPromise = null;
 
 const failures = {
+  'platform-account-fulfillment-route': '未能唯一核实已授权的店铺窗口，请检查中继在线状态和店铺名称。',
   'platform-account-grant-login': '请先登录对应区域的 Temu 商家后台。',
   'platform-account-grant-unsupported': '当前区域暂未找到探果，可稍后补齐授权。',
   'platform-account-grant-shop': '未核实店铺或区域，已停止授权。',
@@ -429,8 +430,29 @@ export function platformAccountRequest(input) {
     throw platformAccountError('platform-account-invalid');
   const { action } = input;
   switch (action) {
+    case 'temu-fulfillment-shop':
     case 'temu-fulfillment-draft': {
-      exactFields(input, ['action', 'kind', 'draft', 'shopId', 'accountId', 'shopName']);
+      const invalid = () => { throw platformAccountError('platform-account-invalid'); };
+      const routed = Object.hasOwn(input, 'route');
+      const route = input.route;
+      if (routed) {
+        if (!route || typeof route !== 'object') invalid();
+        exactFields(route, ['botId', 'relayId', 'deviceId']);
+        for (const k of Object.keys(route)) field(route, k, 180, true);
+      }
+      if ((routed || action === 'temu-fulfillment-shop') && ['.', '..'].includes((route || input).botId)) invalid();
+      if (action === 'temu-fulfillment-shop') {
+        exactFields(input, ['action', 'shopName', 'windowMode', ...(routed ? ['route', 'shopId'] : ['botId'])]);
+        if (!['normal', 'private', ''].includes(input.windowMode) || (!input.shopName && !input.windowMode) ||
+            (routed && (!input.shopName || !numericIdentity.test(field(input, 'shopId', 24, true))))) invalid();
+        if (input.shopName !== '') field(input, 'shopName', 80, true);
+        if (!routed) field(input, 'botId', 180, true);
+        return { action, payload: input };
+      }
+      const viewOnly = input.viewOnly === true;
+      if (viewOnly && !routed) invalid();
+      exactFields(input, ['action', 'kind', 'draft', 'shopId', 'accountId', 'shopName',
+        ...(routed ? ['route'] : []), ...(viewOnly ? ['viewOnly'] : [])]);
       const { kind, draft, shopId } = input;
       const keys = kind === 'warehouse' ? ['site', 'warehouse', 'type', 'country', 'contact', 'address', 'phone']
         : kind === 'template' ? ['site', 'warehouse', 'template', 'currency', 'fee', 'extra', 'transit'] : [];
@@ -440,8 +462,11 @@ export function platformAccountRequest(input) {
           (draft.currency !== undefined && !/^[A-Z]{3}$/u.test(draft.currency)) ||
           [draft.fee, draft.extra].some(x => x !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/u.test(x)))
         throw platformAccountError('platform-account-invalid');
-      for (const k of keys) field(draft, k, 220, ['site', 'warehouse', 'template'].includes(k));
-      return { action, payload: { kind, draft, shopId, shopName: field(input, 'shopName', 80, true),
+      if (viewOnly) {
+        exactFields(draft, ['site']);
+        field(draft, 'site', 2, true);
+      } else for (const k of keys) field(draft, k, 220, ['site', 'warehouse', 'template'].includes(k));
+      return { action, payload: { kind, draft, shopId, ...(routed && { route }), ...(viewOnly && { viewOnly }), shopName: field(input, 'shopName', 80, true),
         accountId: input.accountId === '' ? '' : field(input, 'accountId', 128, true) } };
     }
     case 'temu-grant-saved':

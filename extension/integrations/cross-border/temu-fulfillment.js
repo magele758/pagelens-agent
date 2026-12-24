@@ -25,6 +25,7 @@ export async function prepareTemuFulfillment(api, target, check) {
     if (url.origin !== origin || (!createPath && url.pathname !== path)) break;
     if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) break;
     await check();
+    if (target.viewOnly) return { status: 'view' };
     const [reply] = await api.scripting.executeScript({ target: targetFrame, func: fulfillmentStep,
       args: [page.url, kind, opened ? draft : { warehouse: draft.warehouse, template: draft.template || '' }, opened] });
     const result = reply?.result;

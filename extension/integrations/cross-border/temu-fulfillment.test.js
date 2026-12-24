@@ -104,3 +104,68 @@ test('missing origin option does not send phone or address into a default US for
   assert.equal(await step(true), 'unverified');
   assert.deepEqual(Array.from(doc.querySelectorAll('input'), n => n.value), ['CD', 'United States', '', '']);
 });
+
+import { routeFulfillment } from './fulfillment-route.js';
+
+function relayFixture() {
+  const scope = { tenantId: 'tenant', userId: 'user', identify: '1', edition: '0-6' };
+  const rule = { relayId: 'local', browserIds: ['regular', 'incognito'],
+    capabilities: [{ kind: 'cross_border', id: 'temu_shop_probe' }] };
+  const seller = { shopName: 'Store B', shopId: '72' };
+  const regular = { shopName: 'Store A', shopId: '71', status: 'logged-in', platformId: 'temu' };
+  const privateRunner = { status: async () => ({ online: true, deviceId: 'incognito' }),
+    withShop: async (owner, id, run) => {
+      assert.deepEqual(owner, scope);
+      assert.equal(id, 'incognito');
+      return run('private-api', async () => seller);
+    } };
+  const probe = { action: 'temu-fulfillment-shop', botId: 'bot1', shopName: 'Store B', windowMode: '' };
+  const options = { scope, privateRunner, api: 'regular-api', check: async () => {},
+    primary: { getStatus: async () => ({ enabled: true, authenticated: true, scope, relayId: 'local',
+      deviceId: 'regular', baseUrl: 'https://gateway.example' }) },
+    identity: async () => scope, normal: async () => ({ current: regular }),
+    request: async url => {
+      assert.equal(url, 'https://gateway.example/api/bots/bot1/browser-connector');
+      return Response.json({ binding: { mode: 'selected', relays: [rule] } });
+    },
+    prepare: async (api, payload, check) => { await check(); return api; },
+  };
+  const send = input => routeFulfillment({ ...options, ...platformAccountRequest(input) });
+  return { options, rule, seller, regular, probe, send };
+}
+
+test('named fulfillment pins the unique authorized shop through recheck, view and draft', async () => {
+  const { send, probe, seller } = relayFixture();
+  const { route, windowMode } = await send(probe);
+  assert.equal(windowMode, 'private');
+  assert.equal((await send({ ...probe, shopName: 'Store A' })).windowMode, 'normal');
+  const recheck = { action: probe.action, route, windowMode, ...seller };
+  assert.deepEqual((await send(recheck)).route, route);
+  const draft = { ...target, ...seller, action: 'temu-fulfillment-draft', route, accountId: '' };
+  assert.equal(await send(draft), 'private-api');
+  const view = { ...draft, viewOnly: true, draft: { site: 'GB' } };
+  assert.equal(await send(view), 'private-api');
+  assert.throws(() => send({ ...view, draft: { site: ['GB'] } }));
+  assert.throws(() => send({ ...view, draft: draft.draft }));
+  assert.throws(() => send({ ...probe, botId: '..' }));
+  seller.shopId = '73';
+  await assert.rejects(send(recheck));
+  await assert.rejects(send(draft));
+});
+
+test('wrong window, missing or ambiguous shop, changed binding and foreign owner fail closed', async () => {
+  const { send, probe, regular, seller, options, rule } = relayFixture();
+  const { route } = await send(probe);
+  await assert.rejects(send({ ...probe, windowMode: 'normal' }));
+  await assert.rejects(send({ ...probe, shopName: 'Unknown' }));
+  regular.shopName = seller.shopName;
+  await assert.rejects(send(probe));
+  const draft = { ...target, ...seller, action: 'temu-fulfillment-draft', route, accountId: '' };
+  rule.browserIds = ['regular'];
+  await assert.rejects(send(draft));
+  rule.capabilities = [];
+  await assert.rejects(send(probe));
+  rule.capabilities = [{ kind: 'cross_border', id: 'temu_shop_probe' }];
+  options.identity = async () => ({ ...options.scope, userId: 'other' });
+  await assert.rejects(send(probe));
+});

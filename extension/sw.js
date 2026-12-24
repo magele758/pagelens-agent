@@ -54,6 +54,7 @@ installAgentGateway(bridge);
 const hubService = installHubService({ bridge, singleton: true });
 const regularSellerApi = sessionApi(chrome);
 const sellerWorker = installCrossBorderWorker({ api: regularSellerApi,
+  fulfillmentRelay: () => ({ primary: relayClient, privateRunner: privateTemu }),
   execute: (task, context) => executeCrossBorderTask(task, context, { api: regularSellerApi }),
 });
 const inboxConfirm = installInboxConfirm();
