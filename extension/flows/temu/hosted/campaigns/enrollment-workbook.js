@@ -62,7 +62,7 @@ export function filterTemuEnrollmentWorkbook(workbook, {
     throw Error('Temu 报名模板的实际站点超出本轮经营范围。');
   const siteAllowed = value => inMarket(value) && (!expectedMarkets ||
     expectedMarkets.has(marketOf(value)) || expectedMarkets.size === 1 && expectedMarkets.has(market));
-  const resolve = reference ? campaignPriceResolver(policy, { reference: true }) : null;
+  const resolve = reference ? campaignPriceResolver(policy, { reference: !policy.requireExactPrice }) : null;
   const skuPrefix = policy?.skuPrefix;
   const minimumCny = policy?.minimumSuggestedCny;
   const requiredCategory = clean(policy?.requiredCategory);
