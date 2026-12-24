@@ -89,11 +89,22 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
     return true;
   };
   if (warehouse) {
+    // Supplier sheets and the workbench often use Chinese names, but Temu's
+    // Chinese UI renders the origin selector in English. Never infer origin from site.
     if (draft.country) {
-      const code = draft.country.toUpperCase();
-      const names = /^[A-Z]{2}$/u.test(code)
-        ? ['en','zh'].map(lang => new Intl.DisplayNames(lang, { type: 'region' }).of(code)) : [draft.country];
-      await select('国家/地区', names);
+      const regions = ['zh', 'en'].map(lang => new Intl.DisplayNames(lang, { type: 'region', fallback: 'none' }));
+      const aliases = code => regions.map(r => r.of(code)).filter(Boolean);
+      let names = [draft.country];
+      if (/^[a-z]{2}$/iu.test(draft.country)) names = aliases(draft.country.toUpperCase());
+      else {
+        for (let a = 65; a <= 90; a++) for (let b = 65; b <= 90; b++) {
+          const pair = aliases(String.fromCharCode(a, b));
+          if (pair.includes(draft.country)) names = pair;
+        }
+      }
+      const regionBox = () => group('国家/地区')?.querySelector('input[data-testid*="select"]');
+      if (!names.includes(regionBox()?.value) &&
+          (!await select('国家/地区', names) || !names.includes(regionBox()?.value))) return 'unverified';
     }
     if (location.href !== expectedUrl) return 'stop';
     const type = group('仓库类型');
@@ -101,8 +112,36 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
       one(all('label', type).filter(n => text(n).split('\n')[0] === draft.type && n.querySelector('input[type=radio]')))?.click();
     await wait(200);
     write(input('联系人'), draft.contact);
-    write(input('联系方式'), draft.phone);
-    write(input('详细地址') || group('地址搜索')?.querySelector('input[placeholder*="街道"]'), draft.address);
+    // Temu's masked phone field consumes one keystroke per change. A bulk
+    // value setter leaves only the last digit. Do not type into a moved focus.
+    const phone = input('联系方式');
+    if (phone && !phone.value && draft.phone && draft.country) {
+      const digits = draft.phone.replace(/\s/gu, '');
+      if (!/^\d{1,15}$/u.test(digits)) return 'unverified';
+      phone.focus();
+      let typed = '';
+      for (const key of digits) {
+        if (location.href !== expectedUrl || document.activeElement !== phone ||
+            phone.value.replace(/\D/gu, '') !== typed) return 'unverified';
+        phone.setSelectionRange(phone.value.length, phone.value.length);
+        const event = { key, code: 'Digit' + key, keyCode: key.charCodeAt(0), bubbles: true };
+        phone.dispatchEvent(new KeyboardEvent('keydown', event));
+        if (document.activeElement !== phone || !document.execCommand('insertText', false, key)) return 'unverified';
+        phone.dispatchEvent(new KeyboardEvent('keyup', event));
+        typed += key;
+        await wait(60);
+      }
+      if (phone.value.replace(/\D/gu, '') !== digits) return 'unverified';
+    }
+    if (draft.country && draft.address && location.href === expectedUrl) {
+      const address = input('详细地址');
+      const search = group('地址搜索')?.querySelector('input[placeholder*="街道"]');
+      if (address) write(address, draft.address);
+      else if (search && visible(search) && !search.value && !search.disabled && !search.readOnly) {
+        search.focus();
+        if (document.activeElement === search) document.execCommand('insertText', false, draft.address);
+      }
+    }
   } else {
     if (!await select('发货仓库', [draft.warehouse])) return 'review';
     const selected = text(group('发货仓库')).split('\n').map(s => s.trim());
