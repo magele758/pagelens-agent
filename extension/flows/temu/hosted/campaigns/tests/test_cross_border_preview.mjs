@@ -529,3 +529,16 @@ test('automatic enrollment requires a complete Excel preview and reports the fin
     if (outcome === 'unknown') assert.equal(result.status, 'submission_unknown');
   }
 });
+
+test('campaign workbook is bound to this shop, SKU and country without a local Excel dependency', async () => {
+  const { run } = harness({ loadPricing: () => assert.fail('must not use unrelated local pricing') });
+  const row = { ...quote, listing: 240, floor: 160, skuIds: [product.skuId] };
+  const pricingSheet = { shopName: 'SAMPLE SHOP', shopId: '123', snapshotId: 'r1', quotes: [row] };
+  const scan = patch => run({ phase: 'scan', pricingSource: 'campaign_workbook', pricingSheet: { ...pricingSheet, ...patch } });
+  const ok = await scan({});
+  assert.equal(ok.data.book.source, '店铺货盘');
+  assert.equal(ok.data.unmatchedProducts, 0);
+  assert.equal((await scan({ shopName: 'Other' })).status, 'needs_review');
+  assert.equal((await scan({ quotes: [{ ...row, skuIds: ['111111'] }] })).data.unmatchedProducts, 1);
+  assert.equal((await scan({ quotes: [{ ...row, country: '英国' }] })).data.unmatchedProducts, 1);
+});
