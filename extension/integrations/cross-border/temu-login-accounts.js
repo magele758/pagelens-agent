@@ -926,15 +926,15 @@ export function createTemuLoginAccounts(api, {
       return {
         shops,
         async check() { await checkAccount(); },
-        async login(source, signal) {
+        async login(source, signal, region = 'global') {
           if (!source?.incognito || source.windowId !== privateApi.privateWindowId ||
-              !isTemuAuthentication(source.url, 'global')) throw loginError('请核对隐身窗口的官方登录页。');
+              !isTemuAuthentication(source.url, region)) throw loginError('请核对隐身窗口的官方登录页。');
           const selected = await checkAccount();
           await guardPrivateLogin(selected, signal);
           const value = await credentials(selected, config, signal);
           await check();
           return withTaskIndicator(privateApi, '登录隐身窗口 Temu', loginApi =>
-            recoverFromSource(source, value, { api: loginApi, signal, region: 'global', targetPath: '/',
+            recoverFromSource(source, value, { api: loginApi, signal, region, targetPath: '/',
               approvedOfficialLogin: knownOfficialApproval(selected) }), signal);
         },
       };

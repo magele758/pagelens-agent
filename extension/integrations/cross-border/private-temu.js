@@ -120,7 +120,10 @@ export function privateTasks({ api, binding, verify, account, signal, probe = ve
           if (shop.shopId !== binding.shopId || shop.shopName !== binding.shopName) throw Error(mismatch);
           return shop;
         };
-        return fn(api, read);
+        // Only the selected account of this local binding may reauthenticate.
+        // Existing-session-only bindings never receive a credential callback.
+        return fn(api, read, account?.login && ((region, page, authSignal) =>
+          account.login(page, AbortSignal.any([signal, authSignal]), region)));
       });
       queue = operation.catch(() => {});
       return operation;
@@ -276,12 +279,12 @@ export function createPrivateRunner({ api, primary, worker, confirm, makeClient 
           !matchesPlatformAccountScope(scope, active.binding.scope)) throw Error(mismatch);
     };
     await verify();
-    return active.tasks.withShop((scoped, read) => fn(scoped, async () => {
+    return active.tasks.withShop((scoped, read, login) => fn(scoped, async () => {
       await verify();
       const shop = await read();
       await verify();
       return shop;
-    }));
+    }, login));
   }
   return { connect, stop, status, wake, removed, withShop };
 }

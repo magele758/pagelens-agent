@@ -84,7 +84,12 @@ test('matches a Chinese origin against English options and types a masked phone 
     const option = doc.createElement('li');
     option.setAttribute('role', 'option');
     option.textContent = 'Canada';
-    option.onclick = () => { region.value = option.textContent; option.remove(); };
+    option.onclick = () => {
+      region.value = option.textContent;
+      const name = doc.querySelector('input');
+      name.replaceWith(doc.createElement('input'));
+      option.remove();
+    };
     doc.body.append(option);
   };
   doc.execCommand = (command, _, value) => {
@@ -95,6 +100,7 @@ test('matches a Chinese origin against English options and types a masked phone 
   };
   assert.equal(await step(true), 'review');
   assert.equal(region.value, 'Canada');
+  assert.equal(doc.querySelector('input').value, 'CD');
   assert.equal(phone.value, '4165550100');
   assert.equal(search.value, '12 Example Road');
 });
@@ -102,7 +108,7 @@ test('matches a Chinese origin against English options and types a masked phone 
 test('missing origin option does not send phone or address into a default US form', async () => {
   const { step, doc } = fixture(warehouseForm, { warehouse: 'CD', country: 'CA', phone: '4165550100', address: '12 Example Road' });
   assert.equal(await step(true), 'unverified');
-  assert.deepEqual(Array.from(doc.querySelectorAll('input'), n => n.value), ['CD', 'United States', '', '']);
+  assert.deepEqual(Array.from(doc.querySelectorAll('input'), n => n.value), ['', 'United States', '', '']);
 });
 
 import { routeFulfillment } from './fulfillment-route.js';
@@ -168,4 +174,118 @@ test('wrong window, missing or ambiguous shop, changed binding and foreign owner
   rule.capabilities = [{ kind: 'cross_border', id: 'temu_shop_probe' }];
   options.identity = async () => ({ ...options.scope, userId: 'other' });
   await assert.rejects(send(probe));
+});
+
+test('regional sign-in resumes the same US tab, checks the mall and never loops or follows a foreign redirect', async () => {
+  const base = 'https://agentseller-us.temu.com';
+  const path = '/mmsos/shipping-address.html';
+  for (const [dest, id, expected] of [['/', '123', 'view'], [path, '999', 'region-shop'],
+    ['/auth/authentication', '123', 'region-login'], ['https://example.org/', '123', 'region-login']]) {
+    const page = { id: 6, windowId: 2, status: 'complete', incognito: false, url: base + '/auth/authentication' };
+    let calls = 0;
+    const api = {
+      tabs: { create: async () => page, get: async () => ({ ...page }),
+        update: async (tab, change) => {
+          assert.equal(tab, page.id);
+          assert.equal(change.url, base + path);
+          page.url = change.url;
+        } },
+      scripting: { executeScript: async ({ func }) => {
+        assert.notEqual(func, fulfillmentStep);
+        return [{ result: func.name === 'inspectHostedSellerPage' ? { status: 'ready', name: 'Store', shopId: id } : 'clear' }];
+      } },
+    };
+    const result = await prepareTemuFulfillment(api, { ...target, viewOnly: true, draft: { site: 'US' } },
+      async () => {}, async (region, source) => {
+        calls++;
+        assert.equal(region, 'us');
+        assert.equal(source.id, page.id);
+        page.url = new URL(dest, base).href;
+        return { ...page };
+      });
+    assert.equal(calls, 1);
+    assert.equal(result.status, expected);
+  }
+});
+
+test('US warehouse handles a formatted phone and binds an exact city and zip before filling street', async () => {
+  const item = (label, html) => '<div data-testid="beast-core-form-item"><label>' + label + '</label>' + html + '</div>';
+  const { step, doc } = fixture(warehouseForm + item('地址邮编', '<input id="zip">') +
+    item('省州/城市', '<input id="city">') + item('街道/门牌号', '<textarea></textarea>') +
+    '<input type="checkbox">', { warehouse: 'US stock', country: 'US', phone: '+1(202)555-0123',
+      address: '12 Example Street, Seattle, Washington 98101, United States' });
+  const zip = doc.querySelector('#zip');
+  doc.execCommand = (_, __, digit) => {
+    doc.activeElement.value += digit;
+    if (doc.activeElement === zip) {
+      const option = doc.createElement('li');
+      option.setAttribute('role', 'option');
+      option.textContent = '98101, Washington, Seattle';
+      option.onclick = () => { doc.querySelector('#city').value = 'Washington / Seattle'; };
+      doc.body.append(option);
+    }
+    return true;
+  };
+  assert.equal(await step(true), 'review');
+  assert.equal(doc.querySelectorAll('input')[2].value, '2025550123');
+  assert.equal(zip.value, '98101');
+  assert.equal(doc.querySelector('textarea').value, '12 Example Street');
+  assert.equal(doc.querySelector('[type=checkbox]').checked, false);
+});
+
+test('mismatched country calling code stops before entering a number', async () => {
+  const { step, doc } = fixture(warehouseForm, { warehouse:'US', country:'美国', phone:'+44 7700900123' });
+  assert.equal(await step(true), 'invalid-phone');
+  assert.equal(doc.querySelectorAll('input')[2].value, '');
+});
+
+test('login recovery proves this Bot can use the regular window without asserting a seller', async () => {
+  const { send, probe, rule, regular } = relayFixture();
+  regular.status = 'signed-out';
+  const verify = { ...probe, shopName: '', windowMode: 'normal', verifyWindow: true };
+  const proof = await send(verify);
+  assert.equal(proof.route.deviceId, 'regular');
+  assert.equal(proof.current, undefined);
+  assert.throws(() => send({ ...verify, windowMode: 'private' }));
+  assert.throws(() => send({ ...verify, shopName: 'Store A' }));
+  rule.browserIds = ['incognito'];
+  await assert.rejects(send(verify));
+});
+
+test('a regional redirect to the account home restores only a unique verified target and returns to shipping', async () => {
+  const base = 'https://agentseller-us.temu.com';
+  const shipping = base + '/mmsos/shipping-address.html';
+  for (const verified of [true, false]) {
+    const page = { id: 6, windowId: 2, status: 'complete', incognito: false, url: base + '/' };
+    let current = { shopId: '456', name: 'Other' };
+    let switches = 0;
+    const api = {
+      tabs: { create: async () => ({ ...page }), get: async () => ({ ...page }),
+        update: async (id, change) => {
+          assert.equal(id, page.id);
+          assert.equal(change.url, shipping);
+          assert.equal(current.shopId, '123');
+          page.url = change.url;
+        } },
+      scripting: { executeScript: async ({ func, args }) => {
+        let result;
+        if (func.name === 'inspectHostedSellerPage') result = { status: 'ready', ...current };
+        else if (func.name === 'fetchSellerAccountShops') result = { shopId: current.shopId,
+          shops: [{ shopName: 'Store', shopId: verified ? '123' : '789' }, { shopName: 'Other', shopId: '456' }] };
+        else if (func.name === 'inspectShopMenu') {
+          switches++;
+          assert.equal(args[2], 'Store');
+          current = { shopId: '123', name: 'Store' };
+          result = [];
+        } else {
+          assert.notEqual(func, fulfillmentStep);
+          result = 'clear';
+        }
+        return [{ result, documentId: 'home', frameId: 0 }];
+      } },
+    };
+    const outcome = await prepareTemuFulfillment(api, { ...target, viewOnly: true, draft: { site: 'US' } }, async () => {});
+    assert.equal(outcome.status, verified ? 'view' : 'region-shop');
+    assert.equal(switches, verified ? 1 : 0);
+  }
 });

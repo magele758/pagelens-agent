@@ -697,6 +697,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
       if (operation === 'temu-fulfillment-shop' || operation === 'temu-fulfillment-draft' && payload.route) {
         if (!fulfillmentRelay) throw platformAccountError('platform-account-fulfillment-route');
         return routeFulfillment({ ...fulfillmentRelay(), api, action, payload, scope: browserScope,
+          recover: (region, page, signal) => temuLogin.recoverForGrant(config, { ...payload, region }, page.id, signal),
           normal: () => temuLogin.managePlatformAccounts('check-shop', {}, config, browserScope),
           check: async () => {
             await requireWorkbenchScope(sender, browserScope);
@@ -713,7 +714,8 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
               shop.shopName !== payload.shopName || String(shop.shopId) !== payload.shopId)
             throw platformAccountError('platform-account-grant-shop');
         };
-        if (operation === 'temu-fulfillment-draft') return prepareTemuFulfillment(api, payload, check);
+        if (operation === 'temu-fulfillment-draft') return prepareTemuFulfillment(api, payload, check,
+          payload.accountId ? (region, page, signal) => temuLogin.recoverForGrant(config, { ...payload, region }, page.id, signal) : undefined);
         return grantTemuToken(api, payload, check, (key, close) => {
           grantReceipts.set(key, { tab: sender.tabId, scope: browserScope, close });
           setTimeout(() => grantReceipts.delete(key), 120000);
