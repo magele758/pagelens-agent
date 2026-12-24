@@ -59,7 +59,7 @@ function browser({ outcome, staged = true, obscured = false, resultRole = true, 
     },
   };
   return {
-    run: (expectedRows, signal) => previewTemuEnrollmentImport({ api, cdp, tabId: 5, expectedUrl, expectedAccount,
+    document, run: (expectedRows, signal, onValidated) => previewTemuEnrollmentImport({ onValidated, api, cdp, tabId: 5, expectedUrl, expectedAccount,
       fileName, sessionCount: 3, expectedRows, signal, exclusiveActivation:loseFocusBeforePress }),
     focusCount: () => focusChanges, releaseCount: () => releases, attached: () => attached, events, close: () => window.close(),
   };
@@ -136,4 +136,24 @@ test('losing focus after arming is repaired in the same document before one poin
     assert.equal(page.events.filter(e=>e.type==='mousePressed').length,1);
     assert.equal(page.releaseCount(),1);
   } finally { page.close(); }
+});
+
+test('only the validated document can submit once, with a distinct Temu success receipt', async () => {
+  for (const change of ['none', 'account', 'counts', 'disabled', 'duplicate', 'failure']) {
+    const page = browser({ outcome: '<h3>导入成功 2 条校验成功 0 条校验失败</h3><button>确认并报名活动</button>' });
+    try {
+      let confirm, clicks = 0;
+      await page.run(2, undefined, (id, rows, run) => { assert.equal(id, 5); assert.equal(rows, 2); confirm = run; });
+      const root = page.document.querySelector('#result');
+      const button = root.querySelector('button');
+      button.onclick = () => { clicks++; root.textContent = change === 'failure' ? '报名失败' : '报名成功'; };
+      if (change === 'account') page.document.querySelector('header').textContent = 'Other Shop';
+      if (change === 'counts') root.querySelector('h3').textContent = '导入成功 1 条校验成功 0 条校验失败';
+      if (change === 'disabled') button.disabled = true;
+      if (change === 'duplicate') root.append(button.cloneNode(true));
+      assert.equal(await confirm(), change === 'none' ? 'confirmed' : change === 'failure' ? 'unknown' : 'blocked');
+      assert.equal(await confirm(), 'blocked');
+      assert.equal(clicks, ['none','failure'].includes(change) ? 1 : 0);
+    } finally { page.close(); }
+  }
 });

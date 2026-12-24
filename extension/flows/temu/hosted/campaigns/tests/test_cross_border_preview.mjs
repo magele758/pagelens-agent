@@ -506,3 +506,26 @@ test('a failed native workbook produces a review receipt even with complete hist
   assert.equal(result.status, 'needs_review');
   assert.ok(result.data.issues.includes('Temu 未返回原生模板'));
 });
+
+test('automatic enrollment requires a complete Excel preview and reports the final receipt separately', async () => {
+  for (const outcome of ['preview', 'confirmed', 'unknown', 'wrong-count']) {
+    let clicks = 0;
+    const { run } = harness({
+      loadPricing: async () => ({ book: { ...book, quotes: [{ ...quote, listing: 240, floor: 160 }] }, bindings: [] }),
+      scan: async () => ({ campaigns: [campaign], products: [product], coverage: { catalog: true, products: true },
+        workbookOnly: true, inventory: { complete: true } }),
+      prepareExcel: async ({ tabId, policy }, create, register) => {
+        if (outcome !== 'preview') assert.equal(policy.requireExactPrice, true);
+        register(tabId, outcome === 'wrong-count' ? 2 : 1, async () => { clicks++; return outcome; });
+        return { tabId, url: 'https://agentseller.temu.com/activity/marketing-activity', status: 'staged',
+          importStatus: 'validated', importAccepted: 1, importRejected: 0, filledCount: 1, qualifyingSkuCount: 1, submitted: false };
+      },
+    });
+    const params = { phase: 'auto', site: '美国站', fullInventory: true, submitEnrollment: outcome !== 'preview' };
+    if (params.submitEnrollment) await assert.rejects(run(params), /自动报名/);
+    const result = await run(params, true);
+    assert.equal(clicks, ['confirmed', 'unknown'].includes(outcome) ? 1 : 0, result.message);
+    assert.equal(result.data.submitted === true, outcome === 'confirmed');
+    if (outcome === 'unknown') assert.equal(result.status, 'submission_unknown');
+  }
+});

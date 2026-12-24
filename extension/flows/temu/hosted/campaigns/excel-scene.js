@@ -167,7 +167,7 @@ export function operateTemuImportPreview({ expectedUrl, expectedAccount, fileNam
   const accountNodes = [...document.querySelectorAll('[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]')];
   const visibleAccounts = accountNodes.filter(visible);
   // Temu can make the rest of the page inert while its receipt overlay is open.
-  const account = new Set((action === 'read' && sameOperation && !visibleAccounts.length ? accountNodes.filter(rendered) : visibleAccounts)
+  const account = new Set((['read', 'submit', 'receipt'].includes(action) && sameOperation && !visibleAccounts.length ? accountNodes.filter(rendered) : visibleAccounts)
     .map(text).filter(Boolean));
   if (account.size !== 1 || !account.has(expectedAccount.normalize('NFKC').trim())) return failure('当前店铺与活动文件不一致。');
   const drawerSelector = '[role=dialog],[aria-modal=true],[data-testid=beast-core-drawer],[class*="DRW_content_"]';
@@ -200,6 +200,29 @@ export function operateTemuImportPreview({ expectedUrl, expectedAccount, fileNam
     }
   }
   for (const button of final) readAncestors(button);
+  if (action === 'submit' || action === 'receipt') {
+    if (!sameOperation) return failure('活动导入页面已变化。');
+    const messages = () => [...new Set([...dialogs, ...all(document, toastSelector)].map(text)
+      .filter(value => value.length <= 240 && /^(?:活动)?报名(?:成功|已提交|提交成功|失败)|^已成功报名|^提交报名成功/u.test(value)))];
+    if (action === 'receipt') {
+      if (!state.confirmSent) return failure('尚未提交报名。');
+      const fresh = messages().filter(value => !state.beforeConfirm.includes(value));
+      if (fresh.length === 1 && !/失败|部分|未成功|异常|错误/u.test(fresh[0]) && !final.length)
+        return { ok: true, submitted: true, accepted: expectedRows };
+      return failure('等待 Temu 报名回执。', fresh.length ? 'uncertain' : 'processing');
+    }
+    const [button] = final;
+    if (state.confirmSent || !state.validatedButton || state.validatedButton !== button || final.length !== 1 ||
+        receipt.size !== 1 || !receipt.has(expectedRows + ',0') || !state.receiptRoot?.contains(button) ||
+        text(state.receiptRoot) !== state.receiptText || button.matches(':disabled,[disabled],[aria-disabled=true]') ||
+        button.closest('[aria-disabled=true]') || all(state.receiptRoot, busySelector).length)
+      return failure('报名预览已变化或确认按钮不可用，未重复提交。');
+    state.beforeConfirm = messages();
+    state.confirmSent = true;
+    state.disarm?.();
+    button.click();
+    return { ok: true, clicked: true };
+  }
   if (action === 'read' && !receipt.size) {
     const receiptHeadings = [...document.querySelectorAll('h1,h2,h3,h4,header,span,p,div')].filter(node => {
       const value = node.textContent.trim();
@@ -214,7 +237,16 @@ export function operateTemuImportPreview({ expectedUrl, expectedAccount, fileNam
       const [[accepted, rejected]] = [...receipt.values()];
       if (accepted !== expectedRows || rejected !== 0)
         return { ...failure('Temu 导入预览有未通过或数量不一致的报价。', 'rejected'), accepted, rejected, submitted: false };
-      if (final.length === 1) return { ok: true, accepted, rejected, submitted: false };
+      if (final.length === 1) {
+        for (let root = final[0].parentElement; root && root !== document.body; root = root.parentElement) {
+          if (!acceptedPattern.test(text(root)) || text(root).includes('下载导入模板')) continue;
+          state.validatedButton = final[0];
+          state.receiptRoot = root;
+          state.receiptText = text(root);
+          break;
+        }
+        return { ok: true, accepted, rejected, submitted: false };
+      }
       return failure('Temu 已返回校验数量，报名预览仍未完整显示。', 'processing');
     }
     const warning = alerts().find(message => !state.alerts.includes(message));
@@ -329,14 +361,14 @@ async function activateAndOpenImport(api, tabId, open, signal) {
 }
 
 export async function previewTemuEnrollmentImport({ api = globalThis.chrome, tabId, expectedUrl, expectedAccount,
-  fileName, sessionCount, expectedRows, signal, expectedDocumentId, exclusiveActivation = false, cdp = api === globalThis.chrome && cdpAvailable() ? getCdp() : null }) {
+  fileName, sessionCount, expectedRows, signal, onValidated, expectedDocumentId, exclusiveActivation = false, cdp = api === globalThis.chrome && cdpAvailable() ? getCdp() : null }) {
   const operationId = crypto.randomUUID();
   const wait = ms => new Promise(resolve => setTimeout(resolve, ms));
   let documentId = expectedDocumentId;
   let usingNativeClick = false;
   const pageChanged = () => ({ ok: false, status: 'blocked', reason: 'Temu 活动报名页面已变化。' });
-  async function execute(action, point) {
-    signal?.throwIfAborted();
+  async function execute(action, point, activeSignal = signal) {
+    activeSignal?.throwIfAborted();
     const target = documentId ? { tabId, documentIds: [documentId] } : { tabId, frameIds: [0] };
     const [result] = await api.scripting.executeScript({ target, func: operateTemuImportPreview,
       args: [{ expectedUrl, expectedAccount, fileName, sessionCount, expectedRows, action, operationId, point, requireStaged: true }] });
@@ -407,6 +439,20 @@ export async function previewTemuEnrollmentImport({ api = globalThis.chrome, tab
   const deadline = Date.now() + (exclusiveActivation ? 300_000 : 75_000);
   while (Date.now() < deadline && !signal?.aborted) {
     const result = await execute('read');
+    if (result.ok && documentId && onValidated) {
+      // Keep the document and operation capability local to this task, never in a serialized receipt.
+      onValidated(tabId, expectedRows, async taskSignal => {
+        const pressed = await execute('submit', undefined, taskSignal);
+        if (!pressed.clicked) return 'blocked';
+        for (let i = 0; i < 60; i++) {
+          await wait(250);
+          const receipt = await execute('receipt', undefined, taskSignal);
+          if (receipt.submitted === true && receipt.accepted === expectedRows) return 'confirmed';
+          if (receipt.status !== 'processing') break;
+        }
+        return 'unknown';
+      });
+    }
     if (result.status !== 'processing') return result;
     await wait(500);
   }
