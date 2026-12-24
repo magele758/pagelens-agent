@@ -1,3 +1,4 @@
+import { prepareTemuFulfillment } from './temu-fulfillment.js';
 import { grantTemuToken } from './temu-grant.js';
 import { manageTiktokShop } from './tiktok-shop.js';
 import { loopbackMediaWorkerBase, normalizeMediaOrigins } from './media.js';
@@ -691,7 +692,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
       return { closed: true };
     }
     const invoke = async (operation = action) => {
-      if (operation === 'temu-grant') {
+      if (operation === 'temu-grant' || operation === 'temu-fulfillment-draft') {
         const check = async () => {
           await requireConnection(config);
           await requireWorkbenchScope(sender, browserScope);
@@ -700,6 +701,7 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
               shop.shopName !== payload.shopName || String(shop.shopId) !== payload.shopId)
             throw platformAccountError('platform-account-grant-shop');
         };
+        if (operation === 'temu-fulfillment-draft') return prepareTemuFulfillment(api, payload, check);
         return grantTemuToken(api, payload, check, (key, close) => {
           grantReceipts.set(key, { tab: sender.tabId, scope: browserScope, close });
           setTimeout(() => grantReceipts.delete(key), 120000);

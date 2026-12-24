@@ -429,6 +429,21 @@ export function platformAccountRequest(input) {
     throw platformAccountError('platform-account-invalid');
   const { action } = input;
   switch (action) {
+    case 'temu-fulfillment-draft': {
+      exactFields(input, ['action', 'kind', 'draft', 'shopId', 'accountId', 'shopName']);
+      const { kind, draft, shopId } = input;
+      const keys = kind === 'warehouse' ? ['site', 'warehouse', 'type', 'country', 'contact', 'address', 'phone']
+        : kind === 'template' ? ['site', 'warehouse', 'template', 'currency', 'fee', 'extra', 'transit'] : [];
+      if (typeof shopId !== 'string' || !numericIdentity.test(shopId) || !keys.length || !draft ||
+          typeof draft !== 'object' || Array.isArray(draft) || Object.keys(draft).some(k => !keys.includes(k)) ||
+          !/^[A-Z]{2}$/u.test(draft.site) || draft.site === 'EU' ||
+          (draft.currency !== undefined && !/^[A-Z]{3}$/u.test(draft.currency)) ||
+          [draft.fee, draft.extra].some(x => x !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/u.test(x)))
+        throw platformAccountError('platform-account-invalid');
+      for (const k of keys) field(draft, k, 220, ['site', 'warehouse', 'template'].includes(k));
+      return { action, payload: { kind, draft, shopId, shopName: field(input, 'shopName', 80, true),
+        accountId: input.accountId === '' ? '' : field(input, 'accountId', 128, true) } };
+    }
     case 'temu-grant-saved':
       exactFields(input, ['action', 'receipt']);
       return { action, payload: { receipt: uuidField(input, 'receipt') } };
