@@ -755,6 +755,8 @@ test('remote stop aborts the exact live lease and preserves write uncertainty an
     { action: 'temu_inventory', expected: 'cancelled' },
     { action: 'list', expected: 'submission_unknown' },
     { action: 'list', params: { platform: 'temu', mode: 'fill' }, expected: 'cancelled' },
+    { action: 'campaign_preview', params: { phase: 'auto', submitEnrollment: true }, expected: 'submission_unknown' },
+    { action: 'campaign_preview', params: { phase: 'auto' }, expected: 'cancelled' },
     { action: 'pricing_preview', params: { executionMode: 'configured' }, expected: 'submission_unknown' },
     { action: 'pricing_preview', params: { executionMode: 'demo' }, expected: 'cancelled' },
     { action: 'list', preserve: { status: 'completed', data: { submitted: true } }, expected: 'completed' },
