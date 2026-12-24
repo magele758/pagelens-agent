@@ -124,8 +124,12 @@ export async function prepareTemuFulfillment(api, target, check, recover) {
     const [reply] = await api.scripting.executeScript({ target: targetFrame, func: fulfillmentStep,
       args: [page.url, kind, opened ? draft : { warehouse: draft.warehouse, template: draft.template || '' }, opened] });
     const result = reply?.result;
-    if (result === 'opened') opened = true;
-    else if (['duplicate', 'review', 'partial', 'invalid-phone'].includes(result)) return { status: result };
+    if (result === 'opened') {
+      opened = true;
+      // Private-window identity checks can use most of the first page budget.
+      // Give the new form its own load window, still under the overall timeout.
+      deadline = Date.now() + 45000;
+    } else if (['duplicate', 'review', 'partial', 'invalid-phone'].includes(result)) return { status: result };
     else if (result !== 'wait') break;
   }
   return { status: 'unverified' };
@@ -286,6 +290,7 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
         if (!postcode()) manual?.click();
         const box = await until(postcode);
         if (!box || box.disabled || box.readOnly || box.value || area()?.value) return 'partial';
+        const background = !document.hasFocus();
         box.focus();
         box.click();
         if (document.activeElement !== box || !document.execCommand('insertText', false, zip)) return 'partial';
@@ -295,7 +300,12 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
         const option = await until(() => one(all('[data-testid="beast-core-ellipsis"],[role=option]').filter(n =>
           text(n).startsWith(zip) && normalize(text(n)) === exact &&
           !n.querySelector('[data-testid="beast-core-ellipsis"]') && n.getAttribute('aria-disabled') !== 'true')), 5000);
-        if (!option || document.activeElement !== box || box.value !== zip) return 'partial';
+        // When the incognito window is behind the Bot, Temu clears the
+        // search text while still showing the matching result. Only accept
+        // that state on the same focused input with the exact unique option.
+        const cleared = background && !document.hasFocus() && box.value === '';
+        if (!option || postcode() !== box || document.activeElement !== box ||
+            (!cleared && box.value !== zip)) return 'partial';
         option.click();
         if (!await until(() => postcode()?.value === zip &&
             normalize(area()?.value || '') === normalize(state + ' / ' + city))) return 'partial';

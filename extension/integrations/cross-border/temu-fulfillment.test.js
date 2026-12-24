@@ -241,14 +241,20 @@ test('UK warehouse binds the exact postcode, county and town and keeps the build
       warehouse: 'Example stock', country: '英国', address: 'Unit B, 12 Example Road, Leeds, West Yorkshire, ls11aa, United Kingdom',
     });
   const zip = doc.querySelector('#zip');
+  doc.hasFocus = () => false;
   doc.execCommand = (_, __, value) => {
     assert.equal(doc.activeElement, zip);
-    zip.value = value;
+    assert.equal(value, 'LS1 1AA');
+    // Temu in a background window only shows the postcode after selection.
+    zip.value = '';
     for (const town of ['Other town', 'Leeds']) {
       const option = doc.createElement('li');
       option.setAttribute('role', 'option');
       option.textContent = 'LS1 1AA, West Yorkshire, ' + town;
-      option.onclick = () => { doc.querySelector('#city').value = 'West Yorkshire / ' + town; };
+      option.onclick = () => {
+        zip.value = value;
+        doc.querySelector('#city').value = 'West Yorkshire / ' + town;
+      };
       doc.body.append(option);
     }
     return true;
