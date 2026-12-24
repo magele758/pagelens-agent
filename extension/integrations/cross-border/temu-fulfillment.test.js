@@ -233,6 +233,38 @@ test('US warehouse handles a formatted phone and binds an exact city and zip bef
   assert.equal(doc.querySelector('[type=checkbox]').checked, false);
 });
 
+test('UK warehouse binds the exact postcode, county and town and keeps the building name', async () => {
+  const { step, doc } = fixture(warehouseForm.replace('United States', 'United Kingdom') +
+    '<div data-testid="beast-core-form-item"><label>地址邮编</label><input id="zip"></div>' +
+    '<div data-testid="beast-core-form-item"><label>省州/城市</label><input id="city"></div>' +
+    '<div data-testid="beast-core-form-item"><label>街道/门牌号</label><textarea></textarea></div>', {
+      warehouse: 'Example stock', country: '英国', address: 'Unit B, 12 Example Road, Leeds, West Yorkshire, ls11aa, United Kingdom',
+    });
+  const zip = doc.querySelector('#zip');
+  doc.hasFocus = () => false;
+  doc.execCommand = (_, __, value) => {
+    assert.equal(doc.activeElement, zip);
+    assert.equal(value, 'LS1 1AA');
+    // Temu in a background window only shows the postcode after selection.
+    zip.value = '';
+    for (const town of ['Other town', 'Leeds']) {
+      const option = doc.createElement('li');
+      option.setAttribute('role', 'option');
+      option.textContent = 'LS1 1AA, West Yorkshire, ' + town;
+      option.onclick = () => {
+        zip.value = value;
+        doc.querySelector('#city').value = 'West Yorkshire / ' + town;
+      };
+      doc.body.append(option);
+    }
+    return true;
+  };
+  assert.equal(await step(true), 'review');
+  assert.equal(zip.value, 'LS1 1AA');
+  assert.equal(doc.querySelector('#city').value, 'West Yorkshire / Leeds');
+  assert.equal(doc.querySelector('textarea').value, 'Unit B, 12 Example Road');
+});
+
 test('mismatched country calling code stops before entering a number', async () => {
   const { step, doc } = fixture(warehouseForm, { warehouse:'US', country:'美国', phone:'+44 7700900123' });
   assert.equal(await step(true), 'invalid-phone');
