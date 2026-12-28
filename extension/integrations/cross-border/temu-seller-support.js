@@ -157,8 +157,8 @@ async function runTemuSellerSupport(params, context, { api, session, loadInvento
     }
     await progress('打开官方客服的自助工具');
     await page('open-tools', 60_000);
-    await page('choose-tool');
-    await page('open-form');
+    await page('choose-tool', 30_000);
+    await page('open-form', 30_000);
     const form = await page('inspect');
     if (!form.correctIdType && !price) {
       await page('open-id-type');

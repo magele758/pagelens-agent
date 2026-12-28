@@ -130,3 +130,36 @@ test("refreshes only the exact SKU result from the current query", t => {
   assert.equal(run("receipt").status, "verified");
   assert.deepEqual(scenario.state, { submissions: 1, oldLinkClicks: 0, toolClicks: 1, queries: 1 });
 });
+
+test("selects the official price refresh panel once when the hover menu duplicates the same actions", t => {
+  const f = fixture("price-refresh");
+  t.after(f.close);
+  const panel = document.createElement("aside");
+  const menu = "<div><button>商品下架</button><button>商品发布到站点</button><button>价格刷新</button><button>商品站点/信息异常查询</button></div>";
+  panel.innerHTML = "<h3>自助工具</h3>" + menu;
+  const tool = document.getElementById("tool");
+  panel.querySelectorAll("button")[2].replaceWith(tool);
+  tool.hidden = false;
+  const main = document.querySelector("main");
+  main.append(panel);
+  main.insertAdjacentHTML("beforeend", menu);
+  main.hidden = false;
+  document.getElementById("tools").onclick = () => { throw Error("menu already open"); };
+  assert.equal(f.actions("open-tools").clicked, false);
+  assert.equal(f.actions("choose-tool").ok, true);
+  assert.equal(f.actions("choose-tool").ok, true);
+  assert.equal(f.state.toolClicks, 1);
+  assert.equal(f.actions("open-form").ok, true);
+  assert.equal(f.state.oldLinkClicks, 0);
+  assert.equal(f.state.submissions, 0);
+});
+
+test("a matching old chat message is not a service menu", t => {
+  const f = fixture("price-refresh");
+  t.after(f.close);
+  document.querySelector("main").hidden = false;
+  document.getElementById("history").insertAdjacentHTML("afterbegin", "<div>价格刷新</div>");
+  assert.notEqual(f.actions("choose-tool").clicked, true);
+  assert.equal(f.actions("open-tools").clicked, true);
+  assert.equal(f.state.toolClicks, 0);
+});
