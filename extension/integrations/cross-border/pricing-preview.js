@@ -111,6 +111,7 @@ export async function executePricingPreview(params, context = {}, {
       api,
       signal,
       expectedShop: account,
+      ...(styles && /^[1-9]\d{0,31}$/u.test(params.shopId) && !/^99\d{13}$/u.test(params.shopId) && { expectedMallId: params.shopId }),
       windowId: seller.tab.windowId,
       site: published ? batch.market : site,
       decrement: data.decrement,

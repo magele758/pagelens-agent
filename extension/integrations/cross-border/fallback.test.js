@@ -239,7 +239,8 @@ test('quick pricing uses only confirmed shop and site rules with exact seller st
     api: { permissions: { contains: async () => true } },
     session: async () => ({ name: 'My Shop', tab: { windowId: 4 }, release: async () => {} }),
     loadPricing: () => assert.fail('must not load cached quotes'),
-    prepare: async ({ getQuote, approvedSubmission, executionMode }) => {
+    prepare: async ({ getQuote, approvedSubmission, executionMode, expectedMallId }) => {
+      assert.equal(expectedMallId, input.shopId);
       assert.equal(approvedSubmission, executionMode === 'live');
       assert.equal(getQuote(row).floor, 152.94);
       assert.equal(getQuote({ ...row, skcCode: '', skuCodes: ['CCLY-123'] }).floor, 125);

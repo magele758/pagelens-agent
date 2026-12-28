@@ -38,7 +38,7 @@ export function quoteLookupRows(rows) {
 }
 
 // Pricing is prepared for review by default. A live run requires its own approval and a verified shop.
-export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowId, expectedShop, site, signal, api = chrome,
+export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowId, expectedShop, expectedMallId, site, signal, api = chrome,
   executionMode = 'demo', approvedSubmission = false, productIds } = {}) {
   if (typeof getQuote !== 'function') throw Error('报价表尚未配置');
   if (!(cents(decrement) > 0)) throw Error('降价金额必须为正数，最多两位小数');
@@ -65,7 +65,7 @@ export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowI
   const run = async command => {
     signal?.throwIfAborted();
     const target = documentId ? { tabId: tab.id, documentIds: [documentId] } : { tabId: tab.id, frameIds: [0] };
-    const [response] = await api.scripting.executeScript({ target, func: declarationPage, args: [{ ...command, expectedShop, productScope }] });
+    const [response] = await api.scripting.executeScript({ target, func: declarationPage, args: [{ ...command, expectedShop, expectedMallId, productScope }] });
     if (!response?.result || documentId && response.documentId !== documentId) return { ok: false, reason: '原核价文档已离开' };
     documentId ||= response.documentId;
     return response.result;
