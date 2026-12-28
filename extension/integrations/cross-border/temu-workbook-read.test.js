@@ -117,16 +117,13 @@ function workbookBrowser(sheetCount, onRead) {
   const tabs = Array.from({ length: sheetCount }, (_, index) => ({ id: `tab-${index}`, name: `工作表 ${index + 1}` }));
   const api = {
     permissions: { contains: async () => true },
-    windows: {
+    windows: { create: () => assert.fail('No new window'), remove: () => assert.fail('Never close a window') },
+    tabs: {
       create: async options => {
-        assert.deepEqual(options, { url, type: 'normal', focused: false });
-        return { id: 1, tabs: [{ id: 11, active: true }] };
+        assert.deepEqual(options, { url, active: false });
+        return { id: 11, active: false };
       },
       remove: async id => close.push(id),
-    },
-    tabs: {
-      create: () => assert.fail('An owned normal window is available'),
-      remove: () => assert.fail('Only the owned window may be closed'),
       get: async id => { assert.equal(id, 11); return { url, status: 'complete' }; },
     },
     scripting: { executeScript: async ({ target, args, world }) => {
@@ -145,7 +142,7 @@ function workbookBrowser(sheetCount, onRead) {
   return { api, close };
 }
 
-test('35 sheets can progress past 150 seconds in a single owned normal window', async t => {
+test('35 sheets can progress past 150 seconds in a single owned background tab', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let elapsed = 0;
   const { api, close } = workbookBrowser(35, () => { t.mock.timers.tick(5_000); elapsed += 5_000; });
@@ -157,7 +154,7 @@ test('35 sheets can progress past 150 seconds in a single owned normal window', 
   assert.equal(result.status, 'completed');
   assert.equal(elapsed, 175_000);
   assert.equal(result.data.sheets.length, 35);
-  assert.deepEqual(close, [1]);
+  assert.deepEqual(close, [11]);
   assert.deepEqual(frames, Array.from({ length: 36 }, (_, current) =>
     ({ step: '读取腾讯工作表', tabId: 11, current, total: 35 })));
 });
@@ -176,7 +173,7 @@ test('a stalled sheet returns a scoped issue with its last completed count and n
   assert.equal(result.status, 'needs_review');
   assert.match(result.message, /已读取 1\/3 张/u);
   assert.equal(result.data, undefined);
-  assert.deepEqual(close, [1]);
+  assert.deepEqual(close, [11]);
 });
 
 test('cancellation interrupts an unresponsive workbook and only closes the owned window', async () => {
@@ -190,7 +187,7 @@ test('cancellation interrupts an unresponsive workbook and only closes the owned
   await assert.rejects(executeTemuWorkbookRead(full, { approved: true, signal: cancellation.signal }, {
     read: (link, options) => readOnlineWorkbook(link, { ...options, api }),
   }), error => error === reason);
-  assert.deepEqual(close, [1]);
+  assert.deepEqual(close, [11]);
 });
 
 test('the rendered reader captures only the visible worksheet whose name and ID were discovered', async () => {
