@@ -10,7 +10,7 @@ import { requestRichImageCatalog, RICH_IMAGE_CATALOG_MESSAGE } from "./rich-imag
 import { createTemuLoginAccounts } from './temu-login-accounts.js';
 import { readCurrentTemuPricingShop } from './temu-pricing-shop.js';
 import { installTemuLoginPermissionFlow } from './temu-login-permission.js';
-import { preferredWorkbench, workbenchOrigins } from './workbench-recovery.js';
+import { preferredWorkbench, preferredWorkbenchTab, workbenchOrigins } from './workbench-recovery.js';
 import { checkPlatformAccountPairing, loadConfiguredWorkbenchOrigins, matchesPlatformAccountScope,
   PLATFORM_ACCOUNT_MESSAGE, platformAccountError, platformAccountFailure, platformAccountRequest,
   platformAccountSender, platformAccountContentSender, readPlatformAccountScope,
@@ -93,6 +93,8 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
     retryTimer = undefined;
   }
 
+  // Only browser-supplied sender IDs. Never accept a window ID from a task or a document.
+  const workbookSenders = new Map();
   async function post({ base, token, workbenchUrl, workbenchTransport }, route, body, { timeout = 12000, signal, source } = {}) {
     const deadline = AbortSignal.timeout(timeout);
     const gatewaySession = workbenchUrl || usesGatewaySession(base);
@@ -245,7 +247,16 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
     let result;
     try {
       controller.signal.throwIfAborted();
+      // Pin both worksheet readers to the paired workbench, even if another Chrome
+      // window receives focus while the worker is waiting for the task.
+      const workbookTab = ['temu_workbook_read', 'pricing_sheet_read'].includes(task.action) &&
+        config.workbenchUrl && api?.tabs?.query &&
+        await preferredWorkbenchTab(api, new Set([new URL(config.workbenchUrl).origin]), workbookSenders.get(task.id))
+          .catch(() => null);
+      workbookSenders.delete(task.id);
+      controller.signal.throwIfAborted();
       result = await execute(task, { signal: controller.signal, mediaOrigins: config.mediaOrigins,
+        ...(Number.isInteger(workbookTab?.windowId) && { workbookWindowId: workbookTab.windowId }),
         workerOrigin: new URL(config.base).origin, workerBase: config.base,
         ...(config.workbenchTransport === 'content-script' && {
           loopbackMediaBase: config.loopbackMediaBase,
@@ -621,6 +632,12 @@ export function createCrossBorderWorker({ api, storage, fetcher = fetch, execute
       }
     }
     const result = await relay();
+    const props = result?.ui?.props;
+    if (action === 'workbook-sources' && payload.operation === 'read' && props?.action === 'temu_workbook_read' &&
+        props.taskId && Number.isInteger(sender.tabId)) {
+      workbookSenders.set(props.taskId, sender.tabId);
+      if (workbookSenders.size > 40) workbookSenders.delete(workbookSenders.keys().next().value);
+    }
     const active = executing;
     if (payload.action === 'cancel' && result?.task?.id === payload.id && result.task.status === 'stopping' &&
         active?.id === payload.id && sameConnection(active.config, config))

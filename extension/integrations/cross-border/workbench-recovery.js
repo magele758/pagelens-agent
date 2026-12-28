@@ -41,10 +41,17 @@ async function workbenchTabs(api, origins) {
 
 // The worker owns one task queue. Never let background tabs race a foreground
 // workbench to claim it when Chrome reloads several environments together.
-export async function preferredWorkbench(api, origins) {
+export async function preferredWorkbenchTab(api, origins, tabId) {
   const tabs = await workbenchTabs(api, origins);
+  const sender = tabs.find(tab => tab.id === tabId);
+  if (sender) return sender;
   const [preferred] = tabs.sort((a, b) => Number(!!b.active) - Number(!!a.active) ||
     (b.lastAccessed || 0) - (a.lastAccessed || 0) || a.id - b.id);
+  return preferred;
+}
+
+export async function preferredWorkbench(api, origins) {
+  const preferred = await preferredWorkbenchTab(api, origins);
   return preferred && new URL(preferred.url).origin;
 }
 

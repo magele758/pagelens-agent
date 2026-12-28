@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
-import { merchantWorkbench, preferredWorkbench, recoverWorkbenches, refreshIdleWorkbench, workbenchOrigins } from './workbench-recovery.js';
+import { merchantWorkbench, preferredWorkbench, preferredWorkbenchTab, recoverWorkbenches, refreshIdleWorkbench, workbenchOrigins } from './workbench-recovery.js';
 import { resetConfiguredWorkbenchOrigins, setConfiguredWorkbenchOrigins } from './platform-account-bridge.js';
 
 const test2 = 'https://10.2.31.12:21006';
@@ -251,4 +251,18 @@ test('marker and recovery enforce exact origin + port for default and dynamic ho
   assert.equal((await merchantWorkbench(merchant('https://aio-test.uban360.com')))?.origin, 'https://aio-test.uban360.com');
   assert.equal((await merchantWorkbench(merchant('https://10.2.31.10:21006')))?.origin, 'https://10.2.31.10:21006');
   assert.equal(await merchantWorkbench(merchant('https://10.2.31.12:21007')), null);
+});
+
+test('workbook tabs stay with their sender instead of the most recent Chrome window', async () => {
+  const tabs = [
+    { id: 1, windowId: 101, url: test2 + page },
+    { id: 2, windowId: 102, url: test2 + page, active: true },
+    { id: 3, windowId: 103, url: prod + page },
+    { id: 4, windowId: 104, url: test2 + page, incognito: true },
+  ];
+  const api = { tabs: { query: async () => tabs } };
+  const choose = id => preferredWorkbenchTab(api, new Set([test2]), id);
+  assert.equal((await choose(1)).windowId, 101);
+  assert.equal((await choose(3)).windowId, 102);
+  assert.equal((await choose(4)).windowId, 102);
 });

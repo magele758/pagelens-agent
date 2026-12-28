@@ -182,7 +182,7 @@ function byFormPosition(first, second) {
 
 export function createTemuListingToolCaller({
   tabId, url, signal, confirmUpload, resume, materialNames, workbookParcelOptions, workbookStock,
-  uploadIndividually = false, verifyStockSite = false, api = globalThis.chrome, cdp = getCdp(),
+  ownedSiteProbe = false, uploadIndividually = false, verifyStockSite = false, api = globalThis.chrome, cdp = getCdp(),
   optionCache = createTemuOptionCache({ storage: api?.storage?.local }),
 } = {}) {
   let href = url;
@@ -788,7 +788,7 @@ export function createTemuListingToolCaller({
         return { ok: true, href, status: "verified", ...(resume.publishExisting && { documentId }),
           ...(resume.titleRecovery && { titleValidationRecovery: true }) };
       } else if (stage === "category") {
-        if (tool === "temu_sites") return await runInPage(temuStagePage, { kind: "sites", expectedHref: href });
+        if (tool === "temu_sites") return await runInPage(temuStagePage, { kind: "sites", expectedHref: href, ...(ownedSiteProbe && { ownedSiteProbe }) });
         if (tool === "temu_category") {
           const selection = { expectedHref: href, siteId: args.site, category: args.categoryPath };
           const applied = await runInPage(temuStagePage, { ...selection, kind: "select" });

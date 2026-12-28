@@ -258,3 +258,17 @@ test('quick pricing uses only confirmed shop and site rules with exact seller st
     { styleFloors: [...input.styleFloors, { style: 'a2', floor: 2 }] }])
     await assert.rejects(executePricingPreview({ ...input, ...patch }, { signal }, deps), /参数不正确/);
 });
+
+test('both workbook readers use a background tab in the paired workbench window', async () => {
+  const calls = [];
+  const api = { tabs: { create: async options => { calls.push(options); } } };
+  const url = 'https://docs.qq.com/sheet/Test?tab=foo';
+  const read = async (_params, _context, { api }) => api.tabs.create({ url });
+  for (const action of ['temu_workbook_read', 'pricing_sheet_read']) {
+    await executeCrossBorderTask({ action, params: { platform: 'temu' } }, { workbookWindowId: 42 },
+      { api, pricingSheet: read, temuWorkbookRead: read });
+  }
+  assert.deepEqual(calls, Array(2).fill({ url, active: false, windowId: 42 }));
+  await api.tabs.create({ url });
+  assert.deepEqual(calls[2], { url });
+});
