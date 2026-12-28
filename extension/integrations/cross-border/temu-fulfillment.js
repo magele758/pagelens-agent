@@ -19,9 +19,9 @@ export async function prepareTemuFulfillment(api, target, check, recover) {
   let attemptedRestore = false;
   let requestedHome = false;
   let identityWait = 0;
-  let deadline = Date.now() + 55000;
+  let deadline = Date.now() + (target.syncOnly ? 20000 : 55000);
   await check();
-  const tab = await api.tabs.create({ url: origin + path, active: true });
+  const tab = await api.tabs.create({ url: origin + path, active: !target.syncOnly });
   const targetFrame = { tabId: tab.id, frameIds: [0] };
   const readIdentity = async page => {
     const [reply] = await api.scripting.executeScript({ target: targetFrame, func: inspectHostedSellerPage,
@@ -40,7 +40,7 @@ export async function prepareTemuFulfillment(api, target, check, recover) {
     const home = sellerHome.has(url.pathname);
     const createPath = kind === 'template' && opened && url.pathname === '/mmsos/shipping-templates-create.html';
     if (url.origin === origin && url.pathname.startsWith('/auth/')) {
-      if (attemptedLogin || opened || !isTemuAuthentication(page.url, region) ||
+      if (target.syncOnly || attemptedLogin || opened || !isTemuAuthentication(page.url, region) ||
           (!recover && !api.webNavigation?.onCreatedNavigationTarget)) return { status: 'region-login' };
       attemptedLogin = true;
       await check();
@@ -71,7 +71,7 @@ export async function prepareTemuFulfillment(api, target, check, recover) {
     // A regional session can default to a different mall even though the
     // global session is correct. Restore only through the native switcher on
     // our own regional home, after matching the exact membership and mall ID.
-    const canRestore = !opened && !attemptedRestore && region !== 'global' && !page.incognito;
+    const canRestore = !target.syncOnly && !opened && !attemptedRestore && region !== 'global' && !page.incognito;
     if (canRestore && url.origin === origin && home) {
       const view = await readIdentity(page);
       if (view?.status === 'loading' || view?.identityFailure === 'id-missing') continue;
@@ -121,6 +121,17 @@ export async function prepareTemuFulfillment(api, target, check, recover) {
     if (target.viewOnly) return { status: 'view' };
     await check();
     if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) return { status: 'region-shop' };
+    if (target.syncOnly) {
+      const [read] = await api.scripting.executeScript({ target: targetFrame, func: readFulfillmentResources,
+        args: [page.url, kind, region === 'eu' ? [...europe] : [draft.site]] });
+      if (!Array.isArray(read?.result)) continue;
+      await check();
+      if (!await confirmTemuPageShop(page, shopName, signal, api, { mallId: shopId })) return { status: 'region-shop' };
+      const current = await api.tabs.get(tab.id);
+      if (current.url !== page.url || current.windowId !== tab.windowId || current.pendingUrl) return { status: 'unverified' };
+      if (!current.active && api.tabs.remove) await api.tabs.remove(tab.id).catch(() => {});
+      return { status: 'synced', resources: read.result };
+    }
     const [reply] = await api.scripting.executeScript({ target: targetFrame, func: fulfillmentStep,
       args: [page.url, kind, opened ? draft : { warehouse: draft.warehouse, template: draft.template || '' }, opened] });
     const result = reply?.result;
@@ -346,4 +357,45 @@ export async function fulfillmentStep(expectedUrl, kind, draft, opened) {
     if (draft.transit) await select('运输时效', [draft.transit]);
   }
   return 'review';
+}
+
+// Serialized by chrome.scripting. Match the destination locally. Never return an address or a contact.
+export function readFulfillmentResources(url, kind, sites) {
+  if (location.href !== url || document.querySelector('[aria-busy=true]')) return null;
+  const text = n => (n?.innerText || n?.textContent || '').trim();
+  const warehouse = kind === 'warehouse';
+  const label = warehouse ? '仓库名称' : '模板名称';
+  const headers = [...document.querySelectorAll('thead tr')].filter(row =>
+    [...row.cells].some(cell => text(cell) === label) && row.getClientRects().length);
+  if (headers.length !== 1) return null;
+  const columns = [...headers[0].cells].map(cell => text(cell).replace(/\s/g, '').toUpperCase());
+  const cell = (row, name) => text(row.cells[columns.indexOf(name)]);
+  const widget = headers[0].closest('[class*="TB_innerMiddle_"]') ||
+    headers[0].closest('[data-testid=beast-core-table]') || headers[0].closest('table');
+  const rows = [...widget.querySelectorAll('tbody tr')].filter(row => row.getClientRects().length);
+  if (!rows.length && !text(widget).includes('暂无数据')) return null;
+  const zh = new Intl.DisplayNames(['zh-CN'], { type: 'region' });
+  const en = new Intl.DisplayNames(['en'], { type: 'region' });
+  const countries = sites.map(site => ({ site, names: [zh.of(site), en.of(site), site, ...(site === 'GB' ? ['UK'] : [])] }));
+  const records = new Map();
+  for (const row of rows) {
+    const raw = cell(row, warehouse ? '仓库ID' : '模板ID');
+    const id = raw.match(warehouse ? /^WH-\d+/ : /^HFT-\d+/)?.[0];
+    const name = cell(row, label);
+    const coverage = cell(row, warehouse ? '详细地址' : '生效国家/地区');
+    const parts = coverage.split(/[,，、;；\n/]+/u).map(s => s.trim().replace(/站$/u, ''));
+    // A warehouse address ends with a country, not a destination list. Ignore ambiguous addresses.
+    const hits = countries.filter(({ names }) => parts.some(part => names.includes(part)));
+    if (!id || !name || !hits.length || (warehouse && hits.length !== 1) ||
+        /无法用于发货|不可用|禁用|失效|已停用|未启用|已暂停|已关闭/u.test(text(row))) continue;
+    const warehouseName = !warehouse && cell(row, '发货仓库');
+    const isDefault = /^(?:默认|默认仓库|默认模板)$/u.test(raw.slice(id.length).trim()) ||
+      /^(?:默认|默认仓库|默认模板)$/u.test(cell(row, '默认'));
+    for (const { site } of hits) {
+      const key = site + ':' + id;
+      if (records.has(key)) return null;
+      records.set(key, { site, id, name, isDefault, ...(warehouseName && { warehouseName }) });
+    }
+  }
+  return [...records.values()];
 }

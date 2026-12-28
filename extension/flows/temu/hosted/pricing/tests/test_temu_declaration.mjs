@@ -256,3 +256,16 @@ test('switches both tabs, deselects unrelated statuses and opens only the batch 
  assert.equal(dr.hidden,false);assert.equal(all.getAttribute('data-checked'),'true');
  assert.deepEqual(statuses.filter(n=>n.getAttribute('data-checked')==='true').map(n=>n.textContent),['待卖家确认']);assert.equal(f.submits(),0);
 });
+
+test('reads a drawer with an empty first tbody and a separate SKC body', async t => {
+  const f = fixture();
+  t.after(() => f.dom.window.close());
+  const body = f.dom.window.document.querySelector('[data-testid="beast-core-drawer"] tbody');
+  body.before(f.dom.window.document.createElement('tbody'));
+  body.rows[0].cells[1].textContent = '商品名称\nSKC ID ： 123\nSKC货号：TEST';
+  const { rows } = await f.run({ kind: 'read' });
+  assert.equal(rows[0].skcId, '123');
+  assert.equal((await f.run({ kind: 'fill', row:rows[0], amount:9, floor:8 })).amount, 9);
+  assert.equal(f.amount.value, '9');
+  assert.equal(f.submits(), 0);
+});

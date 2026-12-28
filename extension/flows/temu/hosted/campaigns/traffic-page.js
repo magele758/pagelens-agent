@@ -38,12 +38,22 @@ export function readTemuTrafficPage({ url, account, action }) {
   }
   if (!filter) return review('尚未找到「流量加速器待开启」筛选。');
   const otherFilters = ['流量加速中', 'Max模式待开启', '商品流量待优化'];
-  const selectedMark = '[aria-pressed=true],[aria-selected=true],[data-state=active],[data-checked=true]';
-  const marked = filter.closest(selectedMark);
-  const pending = (marked && group.contains(marked)) || !otherFilters.some(text => label(group).includes(text));
+  // Beast may mark the individual chip, its label, or a nested native checkbox.
+  // Never inherit the state of the entire filter group or a neighbouring chip.
+  const selectedMark = '[aria-pressed=true],[aria-selected=true],[aria-checked=true],[data-state=active],[data-state=checked],[data-checked=true],input:checked';
+  let marked = false;
+  for (let node = filter; node && node !== group; node = node.parentElement) {
+    if (otherFilters.some(text => label(node).includes(text)) || label(node).includes('快速筛选')) break;
+    if (node.matches(selectedMark) || node.querySelector(selectedMark) ||
+        [...node.classList].some(name => /(?:^|[-_])(?:active|selected|checked)(?:[-_]|$)/i.test(name))) {
+      marked = true;
+      break;
+    }
+  }
+  const pending = marked || !otherFilters.some(text => label(group).includes(text));
   if (action === 'select-pending') {
     if (pending) return { ok: true };
-    const control = filter.closest('button,[role=button]') || filter;
+    const control = filter.closest('button,[role=button],label,[role=checkbox],[role=radio]') || filter;
     if (!group.contains(control) || control.closest('a[href],[disabled],[aria-disabled=true],form') ||
         control.matches('[type=submit],[type=reset]')) return review('流量加速筛选控件已变化。');
     control.click();

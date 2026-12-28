@@ -204,14 +204,21 @@ export async function declarationPage(command) {
     return await poll(drawer, 6000) ? { ...opened(), ...(scope && { productIds }) } : fail('批量核价抽屉未打开');
   }
   if (!drawer() || !filterReady()) return fail('抽屉或状态筛选已发生变化');
-  const table = await poll(priceTable);
+  // An early header can precede some of the SKC bodies. Do not relax count checks on timeout.
+  const table = await poll(() => {
+    const current = priceTable();
+    if (!current || command.kind !== 'read') return current;
+    const count = Number(norm(text(current.tHead)).match(/SKC信息[（(](\d+)[）)]/)?.[1]);
+    const ids = Array.from(current.tBodies).flatMap(body => [...text(body).matchAll(/SKC\s*(?:ID\s*)?[：:]\s*(\d+)/gi)]);
+    return (!count || ids.length >= count) && current;
+  }, 5000) || priceTable();
   if (!table) return fail('未读到核价抽屉表格');
   const headers = [...table.tHead.rows[0].cells].map(c => norm(text(c)));
   const col = key => headers.findIndex(h => h.startsWith(key));
   const ix = { skc: col('SKC信息'), sku: col('SKU属性集'), country: col('站点'), previous: col('原申报价格'), action: col('操作'), next: col('新申报价格') };
   if (Object.values(ix).some(v => v < 0)) return fail('价格表的列发生变化');
   const cny = index => /[（(]CNY[）)]/i.test(headers[index]);
-  const adjustedColumn = col('调整后申报价格');
+  const adjustedColumn = col('调整后申报价格') >= 0 ? col('调整后申报价格') : col('调整后价格方案');
   if (!cny(ix.previous) || !cny(ix.next)) {
     if (command.kind !== 'read') return fail('币种未切换为人民币');
     const controls = nodes(drawer(),'[data-testid="beast-core-select-header"]').filter(n =>
@@ -225,13 +232,22 @@ export async function declarationPage(command) {
   }
   // Rebuild the logical table so merged SKC/country/price cells stay associated with every SKU.
   function expand(t) {
-    const carry=[];const out=[];
-    for(const row of Array.from(t?.tBodies?.[0]?.rows || [])){
-      if (!visible(row)) continue;
-      const logical=[]; let i=0;
-      for(const c of row.cells){while(carry[i]?.left>0)i++;carry[i]={cell:c,left:c.rowSpan||1};i++;}
-      for(let j=0;j<carry.length;j++){if(carry[j]?.left){logical[j]=carry[j].cell;carry[j].left--;}}
-      out.push(logical);
+    const out=[];
+    for (const body of Array.from(t?.tBodies || [])) {
+      const carry=[];
+      for (const row of body.rows) {
+        if (!visible(row)) continue;
+        const logical = [];
+        let i = 0;
+        for (const cell of row.cells) {
+          while (carry[i]?.left > 0) i++;
+          for (let col = 0; col < (cell.colSpan || 1); col++) carry[i++] = { cell, left: cell.rowSpan || 1 };
+        }
+        carry.forEach((span, j) => {
+          if (span.left > 0) { logical[j] = span.cell; span.left--; }
+        });
+        out.push(logical);
+      }
     }
     return out;
   }
@@ -241,7 +257,8 @@ export async function declarationPage(command) {
   const groups = new Map();
   for (const line of expand(table)) {
     const cell = line[ix.skc], site = line[ix.country];if (!cell||!site) continue;
-    const value = text(cell), skcId = value.match(/\bSKC[：:]\s*(\d+)/i)?.[1], name=value.split(/\n|\bSKC[：:]/)[0].trim(), country=text(site);
+    const value = text(cell), marker = /SKC\s*(?:ID\s*)?[：:]\s*(\d+)/i.exec(value);
+    const skcId = marker?.[1], name = value.slice(0, marker?.index).trim().split('\n')[0], country=text(site);
     if (!skcId||!name||!country) continue;
     const key = skcId+'|'+country;
     const first=groups.get(key);
@@ -280,7 +297,7 @@ export async function declarationPage(command) {
   const rowOperation = item => only(nodes(item.line[ix.action], '[data-testid="beast-core-select-header"]'));
   const selection = item => {
     const selector = rowOperation(item);
-    return selector?.querySelector('input')?.value || text(selector);
+    return norm(selector?.querySelector('input')?.value || text(selector));
   };
   const editablePrice = item => only(nodes(item.line[ix.next], 'input').filter(node =>
     !node.closest('[data-testid="beast-core-select"]') && enabled(node) && !node.readOnly && node.type !== 'checkbox'));
@@ -344,7 +361,7 @@ export async function declarationPage(command) {
   if (!selector || !enabled(selector)) return fail('缺少可用的行操作下拉');
   if (selection(item) !== actionName) {
     selector.click();
-    const choice = await poll(() => only(nodes(document, '[role="option"]').filter(node => text(node) === actionName && enabled(node))));
+    const choice = await poll(() => only(nodes(document, '[role="option"]').filter(node => norm(text(node)) === actionName && enabled(node))));
     if (!choice || !sameDrawer()) return fail('未找到可核实的「' + actionName + '」选项');
     choice.click();
     if (!await poll(() => selection(item) === actionName)) return fail('未确认「' + actionName + '」');

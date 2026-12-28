@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { JSDOM } from 'jsdom';
 import { platformAccountRequest } from './platform-account-bridge.js';
-import { fulfillmentStep, prepareTemuFulfillment } from './temu-fulfillment.js';
+import { readFulfillmentResources, fulfillmentStep, prepareTemuFulfillment } from './temu-fulfillment.js';
 
 const target = { shopId: '123', shopName: 'Store', accountId: 'A', kind: 'warehouse',
   draft: { site: 'GB', warehouse: 'London', country: 'GB', contact: 'Example' } };
@@ -320,4 +320,26 @@ test('a regional redirect to the account home restores only a unique verified ta
     assert.equal(outcome.status, verified ? 'view' : 'region-shop');
     assert.equal(switches, verified ? 1 : 0);
   }
+});
+
+test('read-only fulfillment sync returns eligible resource IDs and defaults without contacts', () => {
+  const input = { ...target, action: 'temu-fulfillment-draft', draft: { site: 'GB' }, syncOnly: true };
+  assert.equal(platformAccountRequest(input).payload.syncOnly, true);
+  assert.throws(() => platformAccountRequest({ ...input, draft: target.draft }));
+  assert.throws(() => platformAccountRequest({ ...input, viewOnly: true }));
+  const { window } = new JSDOM(`<div class="TB_innerMiddle_hash"><table><thead><tr><th>仓库ID</th><th>仓库名称</th><th>详细地址</th><th>操作</th></tr></thead></table><table>
+    <tbody><tr><td>WH-01234<span>默认</span></td><td>Home</td><td>Private, United Kingdom</td><td>编辑</td></tr>
+    <tr><td>WH-4</td><td>Closed</td><td>英国</td><td>无法用于发货</td></tr>
+    <tr><td>WH-5</td><td>Abroad</td><td>德国</td><td>设为默认</td></tr></tbody></table></div>
+    <table><thead><tr><th>模板id</th><th>模板名称</th><th>发货仓库</th><th>生效国家/地区</th><th>收费方式</th></tr></thead>
+    <tbody><tr><td>HFT-01234567890123456789</td><td>Ship</td><td>Home</td><td>英国</td><td>按商品重量收费</td></tr></tbody></table>`,
+    { runScripts: 'outside-only' });
+  window.HTMLElement.prototype.getClientRects = () => [{}];
+  const read = window.eval('(' + readFulfillmentResources.toString() + ')');
+  assert.deepEqual(JSON.parse(JSON.stringify(read(window.location.href, 'warehouse', ['GB','DE']))),
+    [{ site:'GB', id: 'WH-01234', name: 'Home', isDefault: true },
+      { site:'DE', id:'WH-5', name:'Abroad', isDefault:false }]);
+  assert.deepEqual(JSON.parse(JSON.stringify(read(window.location.href, 'template', ['GB','DE']))),
+    [{ site:'GB', id: 'HFT-01234567890123456789', name: 'Ship', warehouseName: 'Home', isDefault: false }]);
+  window.close();
 });

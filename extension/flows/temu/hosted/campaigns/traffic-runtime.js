@@ -25,7 +25,7 @@ export async function readHostedTemuTraffic({ tabId, seller, site, pricing, fall
       const [read] = await api.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: 'ISOLATED',
         func: readTemuTrafficPage, args: [{ url: tab.url, account: seller.name, action: filteredAt == null ? 'select-pending' : 'read' }] });
       if (read?.frameId === 0 && read.result?.ok) {
-        if (filteredAt == null) filteredAt = now();
+        if (filteredAt == null) { filteredAt = now(); await pause(signal, 800); }
         else if (read.result.total > 0) { result = read.result; break; }
         else if (read.result.empty === true) {
           emptySince ??= now();
@@ -38,6 +38,8 @@ export async function readHostedTemuTraffic({ tabId, seller, site, pricing, fall
     }
     await pause(signal, 200);
   } while (now() < until);
+  if (!result && reason === '等待 Temu 应用待开启筛选。')
+    reason = '未能核实「流量加速器待开启」筛选已生效，未开启加速。请检查商品流量页后重试。';
   if (!result) return { data, issues: [reason || '未能读取当前店铺的流量加速入口。'] };
   data.candidateCount = result.total;
   if (result.empty) {

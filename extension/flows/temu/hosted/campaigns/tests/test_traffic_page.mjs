@@ -57,3 +57,16 @@ test('the browser runtime waits for a stable empty list and skips an unnecessary
   assert.ok(read > 5);
   assert.match(out.issues[0], /全球商品流量页/);
 });
+
+test('detects a Beast selected chip or native checkbox, never the neighbouring selection', () => {
+  const { document, run } = fixture();
+  const chip = document.querySelector('#pending');
+  chip.removeAttribute('aria-pressed');
+  chip.nextElementSibling.className = 'filter_active_34';
+  assert.equal(run('read').ok, false);
+  chip.className = 'filter_selected_34';
+  assert.equal(run('read').empty, true);
+  chip.className = 'inactive';
+  chip.insertAdjacentHTML('beforeend', '<input type="checkbox" checked>');
+  assert.equal(run('read').empty, true);
+});
