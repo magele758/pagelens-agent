@@ -20,13 +20,34 @@ export async function declarationPage(command) {
       !Array.isArray(scope.productIds) || !scope.productIds.length || scope.productIds.length > 50 ||
       new Set(scope.productIds).size !== scope.productIds.length || !scope.productIds.every(id => typeof id === 'string' && /^[1-9]\d{0,23}$/u.test(id)) ||
       ['submit', 'abandon'].includes(command.kind))) return fail('本批核价仅允许核对指定商品和站点');
-  const sameShop = () => {
-    if (!command.expectedShop) return true;
-    const header = nodes(document, '[class*="account-info_mallInfo__"],._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]');
-    const names = new Set(header.map(node => normalizedShop(text(node))).filter(Boolean));
-    return names.size === 1 && names.has(normalizedShop(command.expectedShop));
+  // The seller switcher renders another copy of the header for each available shop.
+  // A modal can make the verified header inert without removing it from the layout.
+  const identityError = () => {
+    if (!command.expectedShop) return '';
+    if (command.expectedMallId) {
+      const ids = new Set(document.cookie.split(';').flatMap(part => {
+        const match = /^mallid=(.*)$/u.exec(part.trim());
+        if (!match) return [];
+        try { return [decodeURIComponent(match[1]).trim()]; } catch { return ['invalid']; }
+      }));
+      if (!ids.size) return '未读到核价页店铺编号，请在同一浏览器窗口登录目标店铺后重试';
+      if (ids.size !== 1 || !ids.has(command.expectedMallId)) return '核价页店铺编号与本次任务不一致，请切回目标店铺后重试';
+    }
+    const primary = '[class*="account-info_mallInfo__"]';
+    const candidates = [...document.querySelectorAll(primary + ',._Wrz4-O9w,[class*="mallName"],[class*="mall-name"]')]
+      .filter(n => !n.closest('[class*="account-info_accountUserInfo__"],table,[role="listbox"],[data-testid="beast-core-drawer"]'))
+      .filter(n => visible(n) || (command.expectedMallId && n.matches(primary) && n.getClientRects().length &&
+        !n.closest('[hidden]') && getComputedStyle(n).visibility !== 'hidden' && nodes(document, '[data-testid="beast-core-drawer"]').length));
+    const header = candidates.filter(n => n.matches(primary));
+    const names = new Set((header.length ? header : candidates).map(n => normalizedShop(text(n))).filter(Boolean));
+    if (!names.size) return '未读到核价页当前店铺名称，请等待页面加载完毕后重试';
+    if (names.size !== 1) return '核价页显示多个店铺，请收起店铺切换列表后重试';
+    return names.has(normalizedShop(command.expectedShop)) ? '' : '核价页店名与本次任务不一致，请切回目标店铺后重试';
   };
-  if (command.kind === 'open' ? !await poll(sameShop, 3000) : !sameShop()) return fail('未能核实核价页面属于本次店铺');
+  const sameShop = () => !identityError();
+  if (command.kind === 'open') await poll(sameShop, 12000);
+  const mismatch = identityError();
+  if (mismatch) return fail(mismatch);
   const drawers = () => nodes(document, '[data-testid="beast-core-drawer"]');
   const drawer = () => only(drawers().filter(n => text(n.querySelector('[data-testid="bgb-pc-show-drawer-title"]')).includes('批量查看并确认申报价格')));
   const tab = (shape) => only(nodes(document, '[data-testid="beast-core-tab-itemLabel"]').filter(n =>

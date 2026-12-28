@@ -320,3 +320,28 @@ test('only prefills the verified quote and never submits when another virtual ro
   assert.equal(f.next.querySelector('[name=amount]').value, '9.05');
   assert.equal(f.submits(), 0);
 });
+
+test('pricing waits for the actual seller header and checks the mall again before filling', async t => {
+  const f = fixture(); t.after(() => f.dom.window.close());
+  const { document } = f.dom.window;
+  const header = document.querySelector('header');
+  const command = { expectedShop: 'This shop', expectedMallId: '123' };
+  document.cookie = 'mallid=123';
+  header.textContent = '';
+  header.insertAdjacentHTML('afterend', '<div class="account-info_accountUserInfo__test"><div class="account-info_mallInfo__test">Other shop</div></div>');
+  setTimeout(() => { header.textContent = 'This   shop'; }, 180);
+  assert.equal((await f.run({ kind: 'open', ...command })).ok, true);
+  header.setAttribute('aria-hidden', 'true');
+  const read = await f.run({ kind: 'read', ...command });
+  assert.equal(read.ok, true);
+  document.cookie = 'mallid=456';
+  const wrong = await f.run({ kind: 'fill', ...command, row: read.rows[0], amount: 8.05, floor: 8 });
+  assert.match(wrong.reason, /店铺编号/);
+  assert.equal(f.amountChanges(), 0);
+  document.cookie = 'mallid=123';
+  header.textContent = 'Other shop';
+  assert.match((await f.run({ kind: 'context', ...command })).reason, /店名/);
+  header.remove();
+  assert.match((await f.run({ kind: 'context', ...command })).reason, /未读到/);
+  assert.equal(f.submits(), 0);
+});
