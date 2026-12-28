@@ -31,7 +31,9 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
   const review = message => ({ status: 'needs_review', message, data });
   if (!await api.permissions.contains({ origins: ['https://agentseller.temu.com/*'] }))
     return review('请允许浏览器助手读取 Temu 卖家中心。');
-  const sessionOptions = { signal, keep: true, chromeApi: api, fresh: true };
+  // This probe only needs the seller header. Reuse an existing global seller tab
+  // without navigating it. The owned category page verifies the name again twice.
+  const sessionOptions = { signal, keep: true, chromeApi: api, accountOnly: true, region: 'global' };
   let seller, tab;
   try {
     await reportProgress?.({ step: '核对 Temu 店铺登录状态' });
@@ -40,7 +42,7 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
     } catch (error) {
       if (!recoverTemuLogin || !['hosted-login', 'login-required'].includes(error.code)) throw error;
       const ready = await recoverTemuLogin({ signal, reportProgress, sourceTabId: error.login?.tabId });
-      seller = await session('temu', { ...sessionOptions, windowId: ready.windowId, keepLoginTab: false });
+      seller = await session('temu', { ...sessionOptions, fresh: true, windowId: ready.windowId, keepLoginTab: false });
     }
     const shopName = normalizeShopName(seller.name);
     if (!isVerifiedTemuShop(shopName)) return review('未能核实浏览器正在使用的 Temu 店铺。');
@@ -58,7 +60,7 @@ export async function executeTemuShopProbe(params, { signal: externalSignal, rep
       return review('未能核对卖家中心与商品表单中的店铺。');
     await reportProgress?.({ step: '读取可用经营站点', tabId: page.id });
     data.shopName = shopName;
-    const call = createCaller({ tabId: page.id, url: page.url, signal, api });
+    const call = createCaller({ tabId: page.id, url: page.url, signal, api, ownedSiteProbe: true });
     const options = await call('temu_sites', { tabId: page.id });
     if (!await confirmTemuPageShop(page, shopName, signal, api)) {
       delete data.shopName;

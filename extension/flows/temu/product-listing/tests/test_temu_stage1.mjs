@@ -213,3 +213,35 @@ console.log("Temu stage one hydration, category commitment and origin control ow
   assert.equal(result.ok, true, result.message);
   fixture.close();
 }
+
+{
+  // The read-only probe owns this tab. The Beast list stays visible and wraps
+  // each ARIA option in an option node carrying the disabled state.
+  const fixture = page(category, `<div><label>经营站点</label><div ${header}>
+    <input placeholder="请选择"></div></div>`);
+  const input = fixture.document.querySelector("input");
+  let clicks = 0;
+  const names = ["美国站", "加拿大站", "英国站", "澳大利亚、新西兰站", "欧盟地区", "欧盟地区+英国"];
+  input.parentElement.onclick = () => {
+    clicks++;
+    input.setAttribute("aria-expanded", "true");
+    input.blur();
+    const list = fixture.document.createElement("section");
+    list.dataset.testid = "beast-core-select-options";
+    list.innerHTML = [...names, "禁用站"].map(name =>
+      `<div data-testid="beast-core-select-option" aria-disabled="${name === '禁用站'}"><span role="option">${name}</span></div>`).join("");
+    fixture.document.body.append(list);
+  };
+  const result = await fixture.run({ kind: "sites", ownedSiteProbe: true });
+  assert.equal(result.ok, true, result.message);
+  assert.deepEqual(Array.from(result.sites).filter(item => !item.disabled).map(item => item.id), names);
+  assert.equal(clicks, 1);
+  assert.equal(input.value, "");
+  fixture.close();
+}
+{
+  const fixture = page(category, `<div><label>经营站点</label><div ${header}><input placeholder="请选择"></div></div>
+    <section data-testid="beast-core-select-options"><div role="option">无关选项</div></section>`);
+  assert.equal((await fixture.run({ kind: "sites", ownedSiteProbe: true })).ok, false);
+  fixture.close();
+}

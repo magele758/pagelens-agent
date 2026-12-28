@@ -12,7 +12,7 @@ export function isTemuCategoryPage(value) {
 }
 
 // Serialized and injected into the bound top-level document by chrome.scripting.
-export async function temuStagePage({ kind, expectedHref, siteId, category = [], origin = [] }) {
+export async function temuStagePage({ kind, expectedHref, ownedSiteProbe = false, siteId, category = [], origin = [] }) {
   const originMode = kind === "origin";
   const path = originMode ? "/goods/edit" : "/goods/create/category";
   const onPage = () => location.origin === "https://agentseller.temu.com" && location.pathname === path && location.href === expectedHref;
@@ -65,9 +65,11 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
   }
 
   function portalMenus() {
-    const visibleLists = [...document.querySelectorAll('[role="listbox"]')].filter(shown);
-    return [...visibleLists, ...[...document.querySelectorAll('[class*="ST_dropdown_"]')].filter(node =>
-      shown(node) && node.querySelector(optionSelector) && !visibleLists.some(list => node.contains(list)))];
+    const selectors = '[role="listbox"],[class*="ST_dropdown_"]' +
+      (kind === 'sites' ? ',[data-testid="beast-core-select-options"]' : '');
+    const menus = [...document.querySelectorAll(selectors)].filter(node =>
+      shown(node) && (node.matches('[role="listbox"]') || node.querySelector(optionSelector)));
+    return menus.filter(node => !menus.some(child => child !== node && node.contains(child)));
   }
 
   const choices = menu => [...menu.querySelectorAll(optionSelector)].filter(shown);
@@ -77,12 +79,20 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
     return clean(field.head.querySelector('[class*="ST_selectValueSingle_"],[class*="ST_selectValue_"]')?.textContent || field.input.value);
   }
 
-  function relatedMenu(field) {
+  function relatedMenu(field, openedHere = false) {
     const menus = portalMenus();
     const referenced = [field.input, field.head, field.wrapper].flatMap(node =>
       clean(node.getAttribute("aria-controls") || node.getAttribute("aria-owns")).split(/\s+/u).filter(Boolean));
     const associated = menus.filter(menu => field.wrapper.contains(menu) ||
       referenced.some(id => document.getElementById(id)?.contains(menu)));
+    // On an owned, read-only tab Beast can transfer focus to its portal, or blur
+    // the input. Never accept a pre-existing, ambiguous or differently bound menu.
+    if (openedHere && kind === 'sites' && ownedSiteProbe && !associated.length && !referenced.length) {
+      const menu = unique(menus);
+      if (menu && (menu.contains(document.activeElement) ||
+          field.wrapper.querySelector('[aria-expanded="true"]') ||
+          field.wrapper.getAttribute('aria-expanded') === 'true')) return menu;
+    }
     return unique(associated) || (!associated.length && !referenced.length &&
       field.wrapper.contains(document.activeElement) ? unique(menus) : null);
   }
@@ -97,7 +107,7 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
     if (!onPage() || modal()) return null;
     if (!portalMenus().length) field.head.click();
     const menu = await until(() => {
-      const current = relatedMenu(field);
+      const current = relatedMenu(field, true);
       return current && choices(current).length ? current : null;
     }, 2200);
     return menu && { menu, options: choices(menu) };
@@ -227,10 +237,15 @@ export async function temuStagePage({ kind, expectedHref, siteId, category = [],
   if (kind === "sites") {
     const opened = await open(site);
     if (!opened) return fail("未能定位经营站点下拉，请关闭其他下拉后重试。");
-    const names = opened.options.map(entry => ({ label: clean(entry.textContent),
+    // A label may carry role=option inside a Beast option. Keep the outer
+    // disabled state and do not discard both entries as duplicate markets.
+    const names = opened.options.filter(entry => !opened.options.some(other =>
+      other !== entry && other.contains(entry))).map(entry => ({ label: clean(entry.textContent),
       selected: ["true", "checked"].includes(entry.getAttribute("aria-selected") || entry.getAttribute("data-checked")) || selected(site) === clean(entry.textContent),
       disabled: unavailable(entry) }));
-    if (!await close(site, opened.menu)) return fail("经营站点下拉尚未关闭。");
+    // The probe closes its dedicated tab in finally. Don't click the field again
+    // or discard verified options when the portal stays open in a background tab.
+    if (!ownedSiteProbe && !await close(site, opened.menu)) return fail("经营站点下拉尚未关闭。");
     const sites = names.filter(entry => entry.label && names.filter(other => other.label === entry.label).length === 1)
       .map(entry => ({ id: entry.label, ...entry }));
     return sites.length ? { ok: true, sites } : fail("经营站点列表未加载或没有可识别的选项。");

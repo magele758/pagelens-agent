@@ -28,7 +28,16 @@ const labels = {
 };
 
 export async function executeCrossBorderTask(task, context, overrides = {}) {
-  return withTaskIndicator(overrides.api ?? globalThis.chrome, labels[task.action],
+  let source = overrides.api ?? globalThis.chrome;
+  if (['pricing_sheet_read', 'temu_workbook_read'].includes(task.action) && Number.isInteger(context?.workbookWindowId)) {
+    const tabs = source.tabs;
+    source = Object.assign(Object.create(source), {
+      tabs: Object.assign(Object.create(tabs), {
+        create: options => tabs.create({ ...options, active: false, windowId: context.workbookWindowId }),
+      }),
+    });
+  }
+  return withTaskIndicator(source, labels[task.action],
     api => dispatch(task, context, overrides, { api: withTemuNotices(api, context?.signal) }), context?.signal);
 }
 
