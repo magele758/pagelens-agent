@@ -234,18 +234,7 @@ export async function readRenderedWorkbook(key, limits, requestedSheet, capture)
   return capture ? {sheets, examinedCells, outputUnits} : {sheets};
 }
 
-async function openWorkbookWindow(api, url, signal) {
-  if (api.windows?.create && api.windows?.remove) {
-    let owned;
-    try {
-      owned = await api.windows.create({ url, type: "normal", focused: false });
-      const tab = owned?.tabs?.[0] || (Number.isInteger(owned?.id) &&
-        (await api.tabs.query({ windowId: owned.id }))[0]);
-      if (Number.isInteger(owned?.id) && Number.isInteger(tab?.id))
-        return { id: tab.id, close: () => api.windows.remove(owned.id) };
-    } catch { /* Retain the private-tab fallback if normal windows are unavailable. */ }
-    if (Number.isInteger(owned?.id)) await api.windows.remove(owned.id).catch(() => {});
-  }
+async function openWorkbookTab(api, url, signal) {
   signal.throwIfAborted();
   const tab = await api.tabs.create({ url, active: false });
   if (!Number.isInteger(tab?.id)) throw new TencentWorkbookReadError("未能打开用于读取腾讯文档的 Chrome 标签。");
@@ -271,9 +260,9 @@ async function workbookStage(signal, message, operation, timeoutMs = 45_000) {
 }
 
 async function readWorkbookByWorksheet(url, { api, key, signal, sheet, limits, reportProgress }) {
-  const owned = await workbookStage(signal, "打开腾讯表格窗口超时，请稍后重试。", async stageSignal => {
+  const owned = await workbookStage(signal, "打开腾讯表格标签页超时，请稍后重试。", async stageSignal => {
     stageSignal.throwIfAborted();
-    const window = await openWorkbookWindow(api, url, stageSignal);
+    const window = await openWorkbookTab(api, url, stageSignal);
     if (stageSignal.aborted) {
       await window.close().catch(() => {});
       stageSignal.throwIfAborted();
@@ -707,9 +696,9 @@ async function readFeishuWorkbook(url, { api, signal, sheet, limits, reportProgr
   if (!await api.permissions.contains({ origins: [origin] })) {
     throw Error(feishuSheetPermissionError);
   }
-  const owned = await workbookStage(signal, "打开飞书表格窗口超时，请稍后重试。", async stageSignal => {
+  const owned = await workbookStage(signal, "打开飞书表格标签页超时，请稍后重试。", async stageSignal => {
     stageSignal.throwIfAborted();
-    const win = await openWorkbookWindow(api, url, stageSignal);
+    const win = await openWorkbookTab(api, url, stageSignal);
     if (stageSignal.aborted) {
       await win.close().catch(() => {});
       stageSignal.throwIfAborted();

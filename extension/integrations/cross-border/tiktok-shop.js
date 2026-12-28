@@ -154,7 +154,7 @@ export async function readTikTokWorkbook(api, url, read = readOnlineWorkbook) {
   if (!isOnlineSheetUrl(url)) return { error: '请粘贴飞书表格或腾讯文档的链接。' };
   const limits = { sheets: 100, cells: 500000, textUnits: 2 * 1024 * 1024 };
   try {
-    const raw = await read(url, { api, limits, signal: AbortSignal.timeout(75000), progressive: true });
+    const raw = await read(url, { api, limits, signal: AbortSignal.timeout(180000), progressive: true });
     const sheets = raw.sheets.map(({name, rows}) => ({name, rows}));
     if (!sheets.length || sheets.length > limits.sheets ||
         new TextEncoder().encode(JSON.stringify(sheets)).length > 8 * 1024 * 1024) return { error: tencentSheetLimitError };
@@ -223,6 +223,18 @@ const taskLabels = {
 
 export async function manageTiktokShop(api, payload, checkConnection, callerId, scope, signal) {
   const label = taskLabels[payload.operation] || (payload.operation.startsWith('campaign-') ? '处理活动报名' : '操作 TikTok Shop');
+  // Keep the seller check and both document readers in the initiating workbench window.
+  // Relay tasks without a caller tab retain the assigned browser session.
+  if (payload.operation === 'workbook' && Number.isInteger(callerId) && api.tabs.get) {
+    const caller = await api.tabs.get(callerId);
+    if (caller?.incognito) return { error: '请从已连接的普通窗口读取 TikTok Shop 表格。' };
+    if (Number.isInteger(caller?.windowId)) {
+      const tabs = api.tabs;
+      api = Object.assign(Object.create(api), { tabs: Object.assign(Object.create(tabs), {
+        create: options => tabs.create({ ...options, active: false, windowId: caller.windowId }),
+      }) });
+    }
+  }
   return withTaskIndicator(api, label, scoped => runShop(scoped, payload, checkConnection, callerId, scope, signal), signal);
 }
 
