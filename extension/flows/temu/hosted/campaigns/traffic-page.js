@@ -50,6 +50,22 @@ export function readTemuTrafficPage({ url, account, action }) {
       break;
     }
   }
+  // Some builds expose no selected attribute, only a colored border and a corner tick.
+  // Require both on the named chip and never trust hover color alone.
+  if (!marked) {
+    for (let node = filter; node && node !== group && label(node) === filterName; node = node.parentElement) {
+      const style = getComputedStyle(node);
+      const rgb = style.borderTopColor?.match(/^rgb\((\d+),\s*(\d+),\s*(\d+)\)$/);
+      if (!rgb || !parseFloat(style.borderTopWidth) || +rgb[1] < 200 || +rgb[1] - +rgb[2] < 60 || +rgb[3] > 100) continue;
+      const rect = node.getBoundingClientRect();
+      marked = all('svg,i,img,span,div', node).some(child => {
+        const tick = child.getBoundingClientRect();
+        return !label(child) && tick.width > 0 && tick.width <= 28 && tick.height > 0 && tick.height <= 28 &&
+          Math.abs(rect.right - tick.right) < 12 && Math.abs(rect.top - tick.top) < 12;
+      });
+      if (marked) break;
+    }
+  }
   const pending = marked || !otherFilters.some(text => label(group).includes(text));
   if (action === 'select-pending') {
     if (pending) return { ok: true };
@@ -70,7 +86,18 @@ export function readTemuTrafficPage({ url, account, action }) {
     footer = unique(pagination.filter(candidate => !pagination.some(inner => inner !== candidate && candidate.contains(inner))));
     if (footer) { detail = node; break; }
   }
-  if (!footer) return review('等待商品流量分页加载。');
+  if (!footer) {
+    // The native zero-result layout removes pagination altogether. A verified filter,
+    // an idle, empty product table and a disabled start button are all required.
+    const widget = table.closest('[data-testid=beast-core-table]') || table.closest('[class*="TB_innerMiddle_"]') || table;
+    const start = matches('批量开启流量加速器')[0]?.closest('button,[role=button]');
+    const busy = '[aria-busy=true],[role=progressbar],[class*="SPN_spinning_"]';
+    if (marked && start?.matches('[disabled],[aria-disabled=true]') && !widget.closest(busy) && !all(busy, widget).length &&
+        all('td,span,div,p', widget).some(node => label(node) === '暂无数据') &&
+        !all('tbody tr', widget).some(row => row.cells.length > 1 || (label(row) && label(row) !== '暂无数据')))
+      return { ok:true, total:0, empty:true, variants:[], offers:[] };
+    return review('等待商品流量分页加载。');
+  }
   const totalLabel = /^(?:共有?|合计)\s*([\d,]+)\s*条$/u;
   const totals = new Set(all('li,span,div,p', footer).map(node => totalLabel.exec(label(node))?.[1]).filter(Boolean)
     .map(value => Number(value.replaceAll(',', ''))));

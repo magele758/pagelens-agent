@@ -128,16 +128,17 @@ export async function prepareTemuDeclarations({ getQuote, decrement = 1, windowI
       }
       decisions.push({ row, plan, operation: plan.status === 'abandon' ? 'abandon' : 'adjust' });
     }
-    if (executionMode === 'live' && (result.skipped || !decisions.length))
-      return pause('本次抽屉有未核实的报价，正式提交已停止');
     for (const { row, plan, operation } of decisions) {
       const applied = await run({ kind: operation === 'abandon' ? 'abandon' : 'fill', row, amount: plan.amount,
+        ...(snapshot.positions && { position: snapshot.positions[row.key], expectedCount: result.total }),
         floor: plan.floor, proposed: plan.proposed });
       if (!applied.ok) return pause(applied.reason);
       const status = operation === 'abandon' ? 'abandoned' : 'filled';
       result[status]++;
       result.rows.push({ ...row, ...plan, status });
     }
+    if (executionMode === 'live' && (result.skipped || !decisions.length))
+      return pause('已预填可核实项，另有 ' + result.skipped + ' 项未核实。请核对货号、站点与底价，未提交整批。');
     if (executionMode === 'live') {
       signal?.throwIfAborted();
       dispatching = true;

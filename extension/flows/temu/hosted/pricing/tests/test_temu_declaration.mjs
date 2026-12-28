@@ -269,3 +269,54 @@ test('reads a drawer with an empty first tbody and a separate SKC body', async t
   assert.equal(f.amount.value, '9');
   assert.equal(f.submits(), 0);
 });
+
+function virtualDrawer() {
+  const f = fixture({ preset:'重新调整报价', acknowledgement:'申报价格提交成功' });
+  const doc = f.dom.window.document;
+  const [source, body] = doc.querySelectorAll('tbody');
+  const sourceCopy = source.cloneNode(true);
+  sourceCopy.innerHTML = sourceCopy.innerHTML.replaceAll('123', '124').replaceAll('211','311').replaceAll('212','312');
+  source.after(sourceCopy);
+  const drawer = body.closest('[data-testid=beast-core-drawer]');
+  drawer.querySelectorAll('th')[1].textContent = 'SKC信息(2)';
+  drawer.querySelector('button').textContent = '全部提交(2项)';
+  const next = body.cloneNode(true);
+  next.rows[0].cells[1].textContent = '另款\nSKC：124\nSKC货号：B';
+  const viewport = body.parentElement.parentElement;
+  viewport.style.overflowY = 'auto';
+  const table = body.parentElement;
+  let top = 0;
+  Object.defineProperties(viewport, {
+    clientHeight: { value: 100 }, scrollHeight: { value: 175 },
+    scrollTop: { get: () => top, set(value) {
+      top = value;
+      table.replaceChildren(top ? next : body);
+    } },
+  });
+  return { ...f, next };
+}
+
+test('reconciles recycled rows by SKC, seeks to each quote and rereads a complete live plan', async t => {
+  const f = virtualDrawer();
+  t.after(() => f.dom.window.close());
+  const result = await prepareTemuDeclarations({ api:browser(f), executionMode:'live', approvedSubmission:true,
+    expectedShop:'This shop', getQuote:() => ({ style:'Test', country:'US', floor:8 }) });
+  assert.equal(result.total, 2);
+  assert.equal(result.filled, 2);
+  assert.equal(f.amount.value, '9');
+  assert.equal(f.next.querySelector('[name=amount]').value, '9');
+  assert.equal(f.submits(), 1);
+});
+
+test('only prefills the verified quote and never submits when another virtual row lacks a floor', async t => {
+  const f = virtualDrawer();
+  t.after(() => f.dom.window.close());
+  const result = await prepareTemuDeclarations({ api:browser(f), executionMode:'live', approvedSubmission:true,
+    expectedShop:'This shop', getQuote:row => row.skcId === '123' ? { style:'Test', country:'US', floor:8 } : null });
+  assert.equal(result.status, 'paused');
+  assert.equal(result.skipped, 1);
+  assert.equal(result.filled, 1);
+  assert.equal(f.amount.value, '9');
+  assert.equal(f.next.querySelector('[name=amount]').value, '9.05');
+  assert.equal(f.submits(), 0);
+});
