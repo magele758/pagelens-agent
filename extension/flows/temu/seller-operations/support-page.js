@@ -80,6 +80,7 @@ export function operateTemuSupport({
     return uniq([...new Set(hits.map(control))]);
   };
   const support = entry("客服"), contact = entry("联系官方客服"), tools = entry("自助工具");
+  const hasTools = Boolean(navigation.get("自助工具")?.length);
   const panelHeading = navigation.get("官方客服")?.some(node =>
     text(node) === "官方客服" && !node.closest("button,a,[role=button]") &&
     !node.matches("svg,title,img"));
@@ -98,7 +99,7 @@ export function operateTemuSupport({
     return { ok: true, clicked: true, step };
   };
   if (action === "support-point" || action === "contact-point") {
-    if (tools || (action === "support-point" && contactPanel)) return { ok: true, alreadyOpen: true };
+    if (hasTools || (action === "support-point" && contactPanel)) return { ok: true, alreadyOpen: true };
     const target = action === "support-point" ? support : contact;
     if (!clickable(target)) return pending(action);
     const bounds = target.getBoundingClientRect();
@@ -121,26 +122,43 @@ export function operateTemuSupport({
     }
     return { ok: true, x, y };
   }
-  if (action === "open-support") return contactPanel || tools
+  if (action === "open-support") return contactPanel || hasTools
     ? { ok: true, clicked: false, step: action } : click(support, action);
-  if (action === "open-contact") return tools
+  if (action === "open-contact") return hasTools
     ? { ok: true, clicked: false, step: action } : click(contact, action);
-  if (action === "open-tools") return click(tools, action);
   const entryState = { ok: true, shopName: expectedAccount, support: Boolean(support), contact: Boolean(contact),
-    contactPanel, tools: Boolean(tools) };
+    contactPanel, tools: hasTools };
   if (action === "inspect" && entryOnly) return entryState;
   const supportLabel = operation === "delist" ? "商品下架" : "价格刷新";
   const supportTool = () => {
     const labels = ["商品发布到站点", "商品下架", "价格刷新", "商品站点/信息异常查询"];
-    const candidates = exactNodes(supportLabel).filter(target => {
-      for (let node = target.parentElement, depth = 0; node && node !== document.body && depth < 5; node = node.parentElement, depth++) {
-        if (text(node).length > 250 || exact("自助工具", node)) break;
-        if (labels.every(label => exact(label, node))) return true;
+    const targets = exactNodes(supportLabel);
+    // The permanent side panel and the hover menu can coexist. Prefer the
+    // complete, titled panel. Never pick an arbitrary matching chat message.
+    const panels = [], menus = [];
+    for (const target of targets) {
+      let menu = false;
+      for (let node = target.parentElement, depth = 0; node && node !== node.ownerDocument.body && depth < 8; node = node.parentElement, depth++) {
+        if (text(node).length > 250 || exactNodes(supportLabel, node).length !== 1) break;
+        if (!menu && labels.every(label => exact(label, node))) {
+          menu = true;
+          menus.push(target);
+        }
+        if (menu && exact("自助工具", node)) {
+          panels.push(target);
+          break;
+        }
       }
-      return false;
-    });
-    return uniq(candidates) || exact(supportLabel);
+    }
+    if (panels.length) return uniq(panels);
+    if (menus.length) return uniq(menus);
+    const target = uniq(targets);
+    return target?.closest("button,[role=menuitem],[role=button]") || undefined;
   };
+  if (action === "open-tools") {
+    if (hasTools && supportTool()) return { ok: true, clicked: false, step: action };
+    return click(tools, action);
+  }
   const formLinkLabel = operation === "delist" ? "发商品" : "发SKU信息";
   const promptPattern = operation === "delist" ? /请发送商品信息给客服/u : /请发送\s*SKU\s*信息给客服/iu;
   const title = operation === "delist" ? "发送下架商品信息" : "请选择要咨询的商品";
@@ -268,7 +286,7 @@ export function operateTemuSupport({
     if (context?.submitted && context.account === expectedAccount && context.operation === operation && context.itemId === itemId)
       return fail("already-requested");
     const target = supportTool();
-    if (!clickable(target) || !exact("自助工具")) return pending(action);
+    if (!clickable(target) || !hasTools) return pending(action);
     window[store] = { nonce, account: expectedAccount, operation, itemId, idType, reason,
       formLinkCount: links().length, promptCount: toolPrompt().length };
     return click(target, action);
