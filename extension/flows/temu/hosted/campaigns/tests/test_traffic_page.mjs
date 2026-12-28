@@ -57,3 +57,43 @@ test('the browser runtime waits for a stable empty list and skips an unnecessary
   assert.ok(read > 5);
   assert.match(out.issues[0], /全球商品流量页/);
 });
+
+test('detects a Beast selected chip or native checkbox, never the neighbouring selection', () => {
+  const { document, run } = fixture();
+  const chip = document.querySelector('#pending');
+  chip.removeAttribute('aria-pressed');
+  chip.nextElementSibling.className = 'filter_active_34';
+  assert.equal(run('read').ok, false);
+  chip.className = 'filter_selected_34';
+  assert.equal(run('read').empty, true);
+  chip.className = 'inactive';
+  chip.insertAdjacentHTML('beforeend', '<input type="checkbox" checked>');
+  assert.equal(run('read').empty, true);
+});
+
+test('recognizes an idle filtered empty table without pagination, never a stale or busy result', () => {
+  const { document, run } = fixture();
+  document.querySelector('nav').remove();
+  assert.equal(run('read').ok, false);
+  run('select-pending');
+  assert.equal(run('read').empty, true);
+  const table = document.querySelector('table');
+  table.setAttribute('aria-busy', 'true');
+  assert.equal(run('read').ok, false);
+  table.removeAttribute('aria-busy');
+  table.tBodies[0].insertRow().insertCell().textContent = 'SPU ID: 123456';
+  assert.equal(run('read').ok, false);
+});
+
+test('a CSS-only selected filter must show the corner tick as well as the active border', () => {
+  const { document, run } = fixture();
+  const chip = document.querySelector('#pending');
+  chip.removeAttribute('aria-pressed');
+  chip.style.border = '1px solid rgb(255, 108, 0)';
+  chip.getBoundingClientRect = () => ({ right:220, top:10 });
+  assert.equal(run('read').ok, false);
+  const tick = document.createElement('i');
+  chip.append(tick);
+  tick.getBoundingClientRect = () => ({ right:218, top:11, width:12, height:12 });
+  assert.equal(run('read').empty, true);
+});

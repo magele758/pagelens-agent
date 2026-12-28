@@ -204,14 +204,17 @@ export async function declarationPage(command) {
     return await poll(drawer, 6000) ? { ...opened(), ...(scope && { productIds }) } : fail('批量核价抽屉未打开');
   }
   if (!drawer() || !filterReady()) return fail('抽屉或状态筛选已发生变化');
-  const table = await poll(priceTable);
+  const table = await poll(() => {
+    const current = priceTable();
+    return current && Array.from(current.tBodies).some(body => /SKC\s*(?:ID\s*)?[：:]\s*\d+/i.test(text(body))) && current;
+  }, 5000) || priceTable();
   if (!table) return fail('未读到核价抽屉表格');
   const headers = [...table.tHead.rows[0].cells].map(c => norm(text(c)));
   const col = key => headers.findIndex(h => h.startsWith(key));
   const ix = { skc: col('SKC信息'), sku: col('SKU属性集'), country: col('站点'), previous: col('原申报价格'), action: col('操作'), next: col('新申报价格') };
   if (Object.values(ix).some(v => v < 0)) return fail('价格表的列发生变化');
   const cny = index => /[（(]CNY[）)]/i.test(headers[index]);
-  const adjustedColumn = col('调整后申报价格');
+  const adjustedColumn = col('调整后申报价格') >= 0 ? col('调整后申报价格') : col('调整后价格方案');
   if (!cny(ix.previous) || !cny(ix.next)) {
     if (command.kind !== 'read') return fail('币种未切换为人民币');
     const controls = nodes(drawer(),'[data-testid="beast-core-select-header"]').filter(n =>
@@ -225,53 +228,58 @@ export async function declarationPage(command) {
   }
   // Rebuild the logical table so merged SKC/country/price cells stay associated with every SKU.
   function expand(t) {
-    const carry=[];const out=[];
-    for(const row of Array.from(t?.tBodies?.[0]?.rows || [])){
-      if (!visible(row)) continue;
-      const logical=[]; let i=0;
-      for(const c of row.cells){while(carry[i]?.left>0)i++;carry[i]={cell:c,left:c.rowSpan||1};i++;}
-      for(let j=0;j<carry.length;j++){if(carry[j]?.left){logical[j]=carry[j].cell;carry[j].left--;}}
-      out.push(logical);
+    const out=[];
+    for (const body of Array.from(t?.tBodies || [])) {
+      const carry=[];
+      for (const row of body.rows) {
+        if (!visible(row)) continue;
+        const logical = [];
+        let i = 0;
+        for (const cell of row.cells) {
+          while (carry[i]?.left > 0) i++;
+          for (let col = 0; col < (cell.colSpan || 1); col++) carry[i++] = { cell, left: cell.rowSpan || 1 };
+        }
+        carry.forEach((span, j) => {
+          if (span.left > 0) { logical[j] = span.cell; span.left--; }
+        });
+        out.push(logical);
+      }
     }
     return out;
   }
   const sourceTable = mainTable();
   const evidence = sourceTable && sourcePrices(sourceTable);
   if (!evidence?.complete) return fail('无法复核当前店铺待卖家确认的原报价');
-  const groups = new Map();
-  for (const line of expand(table)) {
-    const cell = line[ix.skc], site = line[ix.country];if (!cell||!site) continue;
-    const value = text(cell), skcId = value.match(/\bSKC[：:]\s*(\d+)/i)?.[1], name=value.split(/\n|\bSKC[：:]/)[0].trim(), country=text(site);
-    if (!skcId||!name||!country) continue;
-    const key = skcId+'|'+country;
-    const first=groups.get(key);
-    const previous = money(line[ix.previous]);
-    const adjusted = cny(adjustedColumn) ? money(line[adjustedColumn]) : null;
-    if (first) {
-      if (first.cell !== cell || first.line[ix.action] !== line[ix.action] || first.line[ix.next] !== line[ix.next] ||
-          first.data.previous !== previous) first.invalid = true;
-      if (first.data.adjusted !== adjusted) first.data.adjusted = null;
-      continue;
+  function mountedRows(current) {
+    const groups = new Map();
+    for (const line of expand(current)) {
+      const cell = line[ix.skc], site = line[ix.country];if (!cell||!site) continue;
+      const value = text(cell), marker = /SKC\s*(?:ID\s*)?[：:]\s*(\d+)/i.exec(value);
+      const skcId = marker?.[1], name = value.slice(0, marker?.index).trim().split('\n')[0], country=text(site);
+      if (!skcId||!name||!country) continue;
+      const key = skcId+'|'+country;
+      const first=groups.get(key);
+      const previous = money(line[ix.previous]);
+      const adjusted = cny(adjustedColumn) ? money(line[adjustedColumn]) : null;
+      if (first) {
+        if (first.cell !== cell || first.line[ix.action] !== line[ix.action] || first.line[ix.next] !== line[ix.next] ||
+            first.data.previous !== previous) first.invalid = true;
+        if (first.data.adjusted !== adjusted) first.data.adjusted = null;
+        continue;
+      }
+      const refs=evidence.source.get(skcId);
+      const code=value.match(/SKC货号[：:]\s*([^\n]+)/)?.[1]?.trim();
+      const verifiedPrice = evidence.pending.get(pendingPriceKey(skcId, country));
+      groups.set(key,{ cell, line, invalid:!refs || !line[ix.action] || !line[ix.next] || previous !== verifiedPrice, data:{key,skcId,productId:refs?.productId||'',skuIds:refs?.skuIds||[],skuCodes:refs?.skuCodes||[],skcCode:code&&code!=='-'?code:'',name,productName:name,country,currency:'CNY',previous,adjusted} });
     }
-    const refs=evidence.source.get(skcId);
-    const code=value.match(/SKC货号[：:]\s*([^\n]+)/)?.[1]?.trim();
-    const verifiedPrice = evidence.pending.get(pendingPriceKey(skcId, country));
-    groups.set(key,{ cell, line, invalid:!refs || !line[ix.action] || !line[ix.next] || previous !== verifiedPrice, data:{key,skcId,productId:refs?.productId||'',skuIds:refs?.skuIds||[],skuCodes:refs?.skuCodes||[],skcCode:code&&code!=='-'?code:'',name,productName:name,country,currency:'CNY',previous,adjusted} });
+    return groups;
   }
-  const available=[...groups.values()].filter(g=>!g.invalid);
   const expected = Number(headers[ix.skc].match(/[（(](\d+)[）)]/)?.[1]);
-  if (!groups.size || !Number.isInteger(expected) || expected!==groups.size) return fail('抽屉行数与 SKC 数不一致，请核对价格表');
-  if (scope && (available.length !== groups.size || available.some(({ data }) =>
-    !scope.productIds.includes(data.productId) || siteKey(data.country) !== siteKey(scope.site))))
-    return fail('核价抽屉含其他商品、站点或无法核对的报价');
-  if (command.kind === 'read') return { ok: true, rows: available.map(group => group.data), ambiguous: groups.size - available.length };
-
+  if (!Number.isSafeInteger(expected) || expected < 1) return fail('核价抽屉缺少 SKC 总数');
   const operationNames = { adjust: '重新调整报价', abandon: '放弃调整报价' };
   const enabled = node => !node.matches(':disabled,[disabled],[aria-disabled="true"],[data-disabled="true"]');
-  const lookupRow = row => {
-    const item = groups.get(row?.key);
-    if (item && !item.invalid && Object.keys(item.data).every(key => key === 'adjusted' || JSON.stringify(item.data[key]) === JSON.stringify(row[key]))) return item;
-  };
+  const matchesRow = (item, row) => item && !item.invalid && item.data.key === row?.key &&
+    Object.keys(item.data).every(key => key === 'adjusted' || JSON.stringify(item.data[key]) === JSON.stringify(row[key]));
   const validAmount = (item, amount) => /^\d+(?:\.\d{1,2})?$/u.test(String(amount)) &&
     Number.isFinite(amount) && amount > 0 && amount < item.data.previous;
   const validFloor = floor => Number.isFinite(floor) && floor > 0 && /^\d+(?:\.\d{1,2})?$/u.test(String(floor));
@@ -280,7 +288,7 @@ export async function declarationPage(command) {
   const rowOperation = item => only(nodes(item.line[ix.action], '[data-testid="beast-core-select-header"]'));
   const selection = item => {
     const selector = rowOperation(item);
-    return selector?.querySelector('input')?.value || text(selector);
+    return norm(selector?.querySelector('input')?.value || text(selector));
   };
   const editablePrice = item => only(nodes(item.line[ix.next], 'input').filter(node =>
     !node.closest('[data-testid="beast-core-select"]') && enabled(node) && !node.readOnly && node.type !== 'checkbox'));
@@ -297,23 +305,80 @@ export async function declarationPage(command) {
     return validAmount(item, amount) && rowCurrency(item) && input?.value.trim() && Number(input.value) === amount;
   };
   const sameDrawer = () => sameShop() && filterReady() && drawer() && table.tHead.isConnected;
-  if (command.kind === 'submit') {
-    if (command.approvedSubmission !== true || !command.expectedShop || !Array.isArray(command.decisions) ||
-        command.decisions.length !== groups.size || new Set(command.decisions.map(plan => plan?.row?.key)).size !== groups.size)
-      return fail('正式提交缺少本次操作确认或完整报价计划');
-    for (const plan of command.decisions) {
-      const item = lookupRow(plan.row);
-      const checked = item && nodes(item.line[0], 'label[data-testid="beast-core-checkbox"]');
-      if (!item || !decisionVerified(item, plan.operation, plan.amount) || !(plan.operation === 'abandon'
-          ? validAbandon(item, plan) : validFloor(plan.floor) && plan.amount >= plan.floor) ||
-          checked.some(node => node.getAttribute('data-checked') !== 'true')) return fail('报价明细与已核对计划不同，正式提交已停止');
+  // The drawer virtualizes entire SKCs. Re-resolve the table on each stop and keep only
+  // scalar evidence, never detached controls. Changing one row requires the original full read.
+  const currentRows = () => {
+    const current = priceTable();
+    if (!sameDrawer() || current?.tHead !== table.tHead ||
+        JSON.stringify([...current.tHead.rows[0].cells].map(c => norm(text(c)))) !== JSON.stringify(headers)) return null;
+    return mountedRows(current);
+  };
+  let scroll;
+  for (let n = table.tBodies[0]?.parentElement; n && drawer()?.contains(n); n = n.parentElement) {
+    if (n.clientHeight && n.scrollHeight > n.clientHeight + 2 && /auto|scroll/.test(getComputedStyle(n).overflowY)) {
+      scroll = n;
+      break;
     }
+  }
+  const seek = async top => {
+    if (!scroll?.isConnected || !sameDrawer()) return null;
+    scroll.scrollTop = top;
+    await wait(180);
+    return Math.abs(scroll.scrollTop - top) < 2 ? currentRows() : null;
+  };
+  const verify = command.kind === 'submit';
+  const decisions = new Map();
+  if (verify) {
+    if (command.approvedSubmission !== true || !command.expectedShop || !Array.isArray(command.decisions) ||
+        command.decisions.length !== expected) return fail('正式提交缺少本次操作确认或完整报价计划');
+    for (const plan of command.decisions) decisions.set(plan?.row?.key, plan);
+    if (decisions.size !== expected) return fail('正式提交缺少本次操作确认或完整报价计划');
+  }
+  let groups = mountedRows(table);
+  const seen = new Map();
+  const positions = {};
+  const checks = new Set();
+  if (command.kind === 'read' || verify) {
+    const virtual = groups.size < expected && scroll;
+    if (virtual) groups = await seek(0);
+    for (let step = 0; groups && step < 90; step++) {
+      for (const [key, item] of groups) {
+        const old = seen.get(key);
+        if (old && (old.invalid !== item.invalid || JSON.stringify(old.data) !== JSON.stringify(item.data)))
+          return fail('滚动核对时发现同一 SKC 报价发生变化');
+        seen.set(key, { invalid: item.invalid, data: item.data });
+        if (virtual) positions[key] = scroll.scrollTop;
+        if (!verify) continue;
+        const plan = decisions.get(key);
+        if (!matchesRow(item, plan?.row) || !decisionVerified(item, plan.operation, plan.amount) ||
+            !(plan.operation === 'abandon' ? validAbandon(item, plan) : validFloor(plan.floor) && plan.amount >= plan.floor))
+          return fail('报价明细与已核对计划不同，正式提交已停止');
+        for (const label of nodes(item.line[0], 'label[data-testid="beast-core-checkbox"]'))
+          checks.add(label.getAttribute('data-checked'));
+      }
+      if (!virtual || seen.size >= expected) break;
+      const next = Math.min(scroll.scrollHeight - scroll.clientHeight, scroll.scrollTop + Math.floor(scroll.clientHeight * 0.75));
+      if (next <= scroll.scrollTop) break;
+      groups = await seek(next);
+    }
+    if (seen.size !== expected || !sameDrawer()) return fail('未读全核价抽屉，已核实 ' + seen.size + ' / ' + expected + ' 项，已停止');
+    const available = [...seen.values()].filter(item => !item.invalid).map(item => item.data);
+    if (scope && (available.length !== expected || available.some(row =>
+      !scope.productIds.includes(row.productId) || siteKey(row.country) !== siteKey(scope.site))))
+      return fail('核价抽屉含其他商品、站点或无法核对的报价');
+    if (!verify) return { ok: true, rows: available, ambiguous: expected - available.length, ...(virtual && { positions }) };
+  }
+  if (verify) {
+    // On the counted "submit all" variant, unchecked boxes apply to the separate bulk-edit bar.
+    // Mixed selections or an uncounted submission with unchecked rows are never actionable.
+    if (checks.size > 1 || [...checks].some(v => !['true', 'false'].includes(v)))
+      return fail('核价抽屉勾选范围已变化');
     if (!sameDrawer() || nodes(document, '[role="dialog"],[aria-modal="true"]').some(node => !node.contains(drawer())))
       return fail('正式提交前核价抽屉已变化');
     const button = only(nodes(drawer(), 'button,[role="button"]').filter(node => {
       const label = norm(text(node));
       const count = /^全部提交[（(](\d+)项[）)]$/u.exec(label)?.[1];
-      return enabled(node) && (label === '全部提交' || Number(count) === groups.size);
+      return enabled(node) && ((label === '全部提交' && !checks.has('false')) || Number(count) === expected);
     }));
     if (!button) return fail('未找到唯一且范围一致的全部提交按钮');
     const feedback = () => nodes(document, '[role="status"],[role="alert"],[class*="Toast_"],[class*="message_content"]');
@@ -333,8 +398,14 @@ export async function declarationPage(command) {
       : { ok: false, reason: '已触发全部提交，未取得可核对的成功回执', drawerOpen: Boolean(drawer()) };
   }
   if (!['fill', 'abandon'].includes(command.kind)) return fail('未知核价操作');
-  const item = lookupRow(command.row);
-  if (!item) return fail('核价行或申报价已变动');
+  if (command.expectedCount != null && command.expectedCount !== expected) return fail('核价抽屉范围已变动');
+  if (groups.size !== expected) {
+    if (command.expectedCount !== expected || !Number.isFinite(command.position) || command.position < 0)
+      return fail('核价抽屉范围已变动');
+    if (!groups.has(command.row?.key)) groups = await seek(command.position);
+  }
+  const item = groups?.get(command.row?.key);
+  if (!matchesRow(item, command.row) || !sameDrawer()) return fail('核价行或申报价已变动');
   const operation = command.kind === 'fill' ? 'adjust' : 'abandon';
   const actionName = operationNames[operation];
   if (operation === 'adjust' && (!validAmount(item, command.amount) || !validFloor(command.floor) || command.amount < command.floor))
@@ -344,7 +415,8 @@ export async function declarationPage(command) {
   if (!selector || !enabled(selector)) return fail('缺少可用的行操作下拉');
   if (selection(item) !== actionName) {
     selector.click();
-    const choice = await poll(() => only(nodes(document, '[role="option"]').filter(node => text(node) === actionName && enabled(node))));
+    const choice = await poll(() => only(nodes(document, '[role="option"],[data-testid=beast-core-select-option],[class*="ST_option_"]')
+      .filter(node => norm(text(node)) === actionName && enabled(node))));
     if (!choice || !sameDrawer()) return fail('未找到可核实的「' + actionName + '」选项');
     choice.click();
     if (!await poll(() => selection(item) === actionName)) return fail('未确认「' + actionName + '」');

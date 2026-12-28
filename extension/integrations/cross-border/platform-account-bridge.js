@@ -456,9 +456,10 @@ export function platformAccountRequest(input) {
         return { action, payload: input };
       }
       const viewOnly = input.viewOnly === true;
-      if (viewOnly && !routed) invalid();
+      const syncOnly = input.syncOnly === true;
+      if (viewOnly && (!routed || syncOnly)) invalid();
       exactFields(input, ['action', 'kind', 'draft', 'shopId', 'accountId', 'shopName',
-        ...(routed ? ['route'] : []), ...(viewOnly ? ['viewOnly'] : [])]);
+        ...(routed ? ['route'] : []), ...(viewOnly ? ['viewOnly'] : []), ...(syncOnly ? ['syncOnly'] : [])]);
       const { kind, draft, shopId } = input;
       const keys = kind === 'warehouse' ? ['site', 'warehouse', 'type', 'country', 'contact', 'address', 'phone']
         : kind === 'template' ? ['site', 'warehouse', 'template', 'currency', 'fee', 'extra', 'transit'] : [];
@@ -468,11 +469,11 @@ export function platformAccountRequest(input) {
           (draft.currency !== undefined && !/^[A-Z]{3}$/u.test(draft.currency)) ||
           [draft.fee, draft.extra].some(x => x !== undefined && !/^(?:0|[1-9]\d{0,5})(?:\.\d{1,2})?$/u.test(x)))
         throw platformAccountError('platform-account-invalid');
-      if (viewOnly) {
+      if (viewOnly || syncOnly) {
         exactFields(draft, ['site']);
         field(draft, 'site', 2, true);
       } else for (const k of keys) field(draft, k, 220, ['site', 'warehouse', 'template'].includes(k));
-      return { action, payload: { kind, draft, shopId, ...(routed && { route }), ...(viewOnly && { viewOnly }), shopName: field(input, 'shopName', 80, true),
+      return { action, payload: { kind, draft, shopId, ...(routed && { route }), ...(viewOnly && { viewOnly }), ...(syncOnly && { syncOnly }), shopName: field(input, 'shopName', 80, true),
         accountId: input.accountId === '' ? '' : field(input, 'accountId', 128, true) } };
     }
     case 'temu-grant-saved':

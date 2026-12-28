@@ -157,6 +157,9 @@ async function runTemuSellerSupport(params, context, { api, session, loadInvento
     }
     await progress('打开官方客服的自助工具');
     await page('open-tools', 60_000);
+    // The hover menu mounts before the permanent tools panel. Let both settle,
+    // then re-query the current document instead of clicking a detached item.
+    await pause(signal, 1_000);
     await page('choose-tool', 30_000);
     await page('open-form', 30_000);
     const form = await page('inspect');

@@ -242,7 +242,8 @@ export async function executeCampaignPreview(params, context, {
         fallbackPricing: onlineBook ? () => loadPricing().catch(() => undefined) : undefined, minMargin, signal, link });
       data.traffic = inspected.data;
       data.issues.push(...inspected.issues.map(issue => shortText(issue)));
-      return review(inspected.data.status === 'empty' ? '已读取 Temu 商品流量页，当前待开启商品列表为空。'
+      return review(inspected.data.status === 'unavailable' && data.issues.length ? data.issues.at(-1)
+        : inspected.data.status === 'empty' ? '已读取 Temu 商品流量页，当前待开启商品列表为空。'
         : '已核对当前店铺的流量加速入口和报价资料。');
     }
     const refFor = id => campaignRef(account, id, scopedBook ? pricingSheet.snapshotId : onlineBook?.snapshotId, scoped);
